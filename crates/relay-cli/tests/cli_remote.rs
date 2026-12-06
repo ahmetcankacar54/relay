@@ -38,6 +38,9 @@ impl TurnRunner for Recorder {
         while self.hold.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        if cancel.load(Ordering::SeqCst) {
+            return json!({ "ok": false, "error": "Stopped before it finished." });
+        }
         assert_ne!(
             turn.agent,
             Agent::Claude,
@@ -486,4 +489,82 @@ fn the_server_answers_over_a_real_socket_with_headers_that_keep_the_page_to_itse
     assert!(other.starts_with("HTTP/1.1 403"), "{other}");
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
+}
+
+#[test]
+fn only_a_few_turns_run_at_once_and_a_session_outside_today_s_folder_does_not_run() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    r.runner.hold.store(true, Ordering::SeqCst);
+    let start = || {
+        r.send(
+            "POST",
+            "/api/sessions",
+            Some(&cookie),
+            json!({ "agent": "codex", "folder": r.root, "prompt": "x" }),
+        )
+    };
+    let ids: Vec<String> = (0..4)
+        .map(|_| {
+            let made = start();
+            assert_eq!(made.status, 200, "{}", made.body);
+            json_of(&made)["id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(start().status, 429);
+    let state = json_of(&r.send("GET", "/api/state", Some(&cookie), json!(null)));
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 4);
+    r.runner.hold.store(false, Ordering::SeqCst);
+    for id in &ids {
+        r.wait_idle(&cookie, id);
+    }
+    // The server starts again for another folder: the old session stays readable but idle.
+    let other = r.root.parent().unwrap().join("elsewhere");
+    let moved = Remote::new(
+        r.files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![other],
+            accounts: Vec::new(),
+        },
+        r.runner.clone(),
+        Arc::new(|| 0),
+    );
+    let before = r.runner.turns.lock().unwrap().len();
+    let body = json!({ "prompt": "again" }).to_string();
+    let refused = moved.handle(&Incoming {
+        method: "POST",
+        path: &format!("/api/sessions/{}/messages", ids[0]),
+        host: Some("localhost"),
+        origin: None,
+        cookie: Some(&cookie),
+        marker: true,
+        body: &body,
+    });
+    assert_eq!(refused.status, 403);
+    assert_eq!(r.runner.turns.lock().unwrap().len(), before);
+}
+
+#[test]
+fn an_origin_on_another_port_or_scheme_is_another_site() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    let body = json!({ "agent": "codex", "folder": r.root, "prompt": "x" }).to_string();
+    for origin in [
+        "http://127.0.0.1:3000",
+        "https://127.0.0.1:8318",
+        "http://127.0.0.1",
+    ] {
+        let reply = r.remote.handle(&Incoming {
+            method: "POST",
+            path: "/api/sessions",
+            host: Some("127.0.0.1:8318"),
+            origin: Some(origin),
+            cookie: Some(&cookie),
+            marker: true,
+            body: &body,
+        });
+        assert_eq!(reply.status, 403, "{origin}");
+    }
+    assert!(r.runner.turns.lock().unwrap().is_empty());
 }

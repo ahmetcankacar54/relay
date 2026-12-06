@@ -288,7 +288,9 @@ fn codex_runs_in_its_workspace_sandbox_and_reports_the_last_message_and_new_file
     assert_eq!(again["session"], "thread-9");
     let log = m.log("codex").join(" ");
     assert!(
-        log.starts_with("exec resume thread-9 --skip-git-repo-check --json -o "),
+        log.starts_with(
+            "exec resume thread-9 -c sandbox_mode=\"read-only\" --skip-git-repo-check --json -o "
+        ),
         "{log}"
     );
 }
@@ -361,6 +363,25 @@ fn a_delegate_call_needs_a_known_agent_a_task_and_an_existing_absolute_folder() 
         bad(json!({ "to": "codex", "task": "x", "cwd": cwd, "out_dir": "out" }))
             .contains("`out_dir`")
     );
+    // A session id or an image path is never read as a flag or as a way out of a folder.
+    for resume in ["--last", "../../x", "-c", "a b"] {
+        assert!(
+            bad(json!({ "to": "codex", "task": "x", "cwd": cwd, "resume": resume }))
+                .contains("`resume`")
+        );
+    }
+    assert!(
+        bad(json!({ "to": "codex", "task": "x", "cwd": cwd, "images": ["--oss"] }))
+            .contains("`images`")
+    );
+    let resumed = Request::from_arguments(&json!({
+        "to": "codex", "task": "x", "cwd": cwd, "resume": "01a24cf8-aba6-74b0-8b38-db4e20dbe437",
+    }))
+    .unwrap();
+    assert_eq!(
+        resumed.resume.as_deref(),
+        Some("01a24cf8-aba6-74b0-8b38-db4e20dbe437")
+    );
     let request = Request::from_arguments(&json!({
         "to": "antigravity", "task": "x", "cwd": cwd, "timeout_seconds": 999999, "read_only": true,
     }))
@@ -413,4 +434,65 @@ fn the_limits_tool_gives_relay_s_accounts_and_the_antigravity_cli_s_own_quota() 
     // Nothing the tool read was printed to the server's own stdout.
     assert_eq!(f.out(), "");
     assert!(tools.call("switch", &json!({})).is_err());
+}
+
+#[test]
+fn claude_gets_the_message_after_a_double_dash_so_a_leading_dash_is_not_an_option() {
+    let m = Machine::new();
+    m.script(
+        "claude",
+        "echo '{\"result\":\"ok then\",\"session_id\":\"sess-1\",\"is_error\":false}'",
+    );
+    let mut request = m.request(Agent::Claude, "--help me\n- and this");
+    request.read_only = true;
+    request.resume = Some("sess-0".into());
+    let result = m
+        .delegates()
+        .claude(&m.home.join("bin/claude"), m.env(), &request);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["session"], "sess-1");
+    let log = m.log("claude").join("\n");
+    assert!(
+        log.starts_with("-p\n--output-format\njson\n--permission-mode\nplan\n--resume\nsess-0\n--\n--help me\n- and this\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn stopping_a_task_ends_what_the_cli_started_too() {
+    let m = Machine::new();
+    // A wrapper whose child holds the output pipes, as the vendors' launchers do.
+    m.script(
+        "codex",
+        &format!(
+            "(sleep 30; echo late > \"{}\") &\nwait",
+            m.home.join("late.txt").display()
+        ),
+    );
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut request = m.request(Agent::Codex, "x");
+    request.cancel = Some(cancel.clone());
+    let delegates = m.delegates();
+    let started = std::time::Instant::now();
+    let waiter = std::thread::spawn(move || delegates.run(&request));
+    std::thread::sleep(Duration::from_millis(400));
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = waiter.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["error"], "Stopped before it finished.");
+    let sleeping = std::process::Command::new("pgrep")
+        .args([
+            "-f",
+            &format!("echo late > \"{}", m.home.join("late.txt").display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sleeping.stdout.is_empty(),
+        "the wrapper's child is still running"
+    );
 }

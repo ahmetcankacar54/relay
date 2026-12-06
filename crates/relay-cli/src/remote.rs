@@ -23,6 +23,12 @@ pub const PAIR_TTL_MS: i64 = 5 * 60_000;
 const PAIR_ATTEMPTS: u32 = 5;
 const MAX_PROMPT: usize = 20_000;
 const MAX_SESSIONS: usize = 100;
+/// Turns that may run at once, over all sessions.
+const MAX_RUNNING: usize = 4;
+/// The messages one session keeps; older ones are dropped.
+const MAX_MESSAGES: usize = 400;
+/// One pairing attempt at a time, so the attempt count and the device list are not raced.
+static PAIRING: Mutex<()> = Mutex::new(());
 const MAX_FOLDERS: usize = 300;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const INDEX: &str = include_str!("remote.html");
@@ -118,6 +124,7 @@ impl RemoteFiles {
     }
 
     fn pair(&self, code: &str, name: &str, now: i64) -> Option<String> {
+        let _one = lock(&PAIRING);
         let mut pairing: Pairing = self.read("pairing.json")?;
         let file = self.dir.join("pairing.json");
         if now > pairing.expires_at || pairing.attempts >= PAIR_ATTEMPTS {
@@ -367,12 +374,22 @@ impl Remote {
         let cancel = Arc::new(AtomicBool::new(false));
         let turn = {
             let mut sessions = lock(&self.sessions);
+            if sessions.iter().filter(|s| s.running).count() >= MAX_RUNNING {
+                return Err(refuse(
+                    429,
+                    "Too many sessions are working. Wait for one to finish.",
+                ));
+            }
             let Some(session) = sessions.iter_mut().find(|s| s.id == id) else {
                 return Err(refuse(404, "No such session."));
             };
             if session.running {
                 return Err(refuse(409, "This session is still working."));
             }
+            // The folder is checked again: the server may have been started for another one.
+            let Some(folder) = self.folder(&session.folder) else {
+                return Err(refuse(403, "That folder is not open to remote sessions."));
+            };
             let Some(agent) = (match session.agent.as_str() {
                 "claude" => Some(Agent::Claude),
                 other => Agent::parse(other),
@@ -401,7 +418,6 @@ impl Remote {
                 at: now,
                 files: Vec::new(),
             });
-            let folder = PathBuf::from(&session.folder);
             let turn = Turn {
                 agent,
                 account,
@@ -424,7 +440,11 @@ impl Remote {
         lock(&self.cancels).insert(id.to_string(), cancel.clone());
         let (this, id, (turn, summary)) = (self.clone(), id.to_string(), turn);
         std::thread::spawn(move || {
-            let result = this.runner.run(&turn);
+            // Whatever happens to the turn, the session stops being "working".
+            let run = std::panic::AssertUnwindSafe(|| this.runner.run(&turn));
+            let result = std::panic::catch_unwind(run).unwrap_or_else(
+                |_| json!({ "ok": false, "error": "The turn failed unexpectedly." }),
+            );
             this.finish(&id, &result, cancel.load(Ordering::SeqCst));
         });
         Ok(summary)
@@ -435,7 +455,7 @@ impl Remote {
         let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
         let mut body = text("response").trim().to_string();
-        if stopped {
+        if stopped && !ok {
             body = "Stopped.".into();
         } else if !text("error").is_empty() {
             body = text("error").to_string();
@@ -467,6 +487,8 @@ impl Remote {
                 at: session.updated_at,
                 files,
             });
+            let extra = session.messages.len().saturating_sub(MAX_MESSAGES);
+            session.messages.drain(..extra);
         }
         self.save(&sessions);
     }
@@ -491,6 +513,9 @@ impl Remote {
             .folder(text("folder"))
             .ok_or_else(|| refuse(400, "That folder is not open to remote sessions."))?;
         let prompt = text("prompt").trim().to_string();
+        if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
+            return Err(refuse(400, "The message is empty or too long."));
+        }
         let now = (self.now)();
         let session = Session {
             id: secret()[..12].to_string(),
@@ -506,19 +531,25 @@ impl Remote {
             messages: Vec::new(),
         };
         let id = session.id.clone();
-        {
-            let mut sessions = lock(&self.sessions);
-            sessions.insert(0, session);
-            // The oldest idle sessions make room.
-            while sessions.len() > MAX_SESSIONS {
-                match sessions.iter().rposition(|s| !s.running) {
-                    Some(at) => sessions.remove(at),
-                    None => break,
-                };
-            }
-        }
+        lock(&self.sessions).insert(0, session);
         match self.start_turn(&id, prompt) {
-            Ok(summary) => Ok(summary),
+            Ok(summary) => {
+                // The idle sessions untouched for longest make room, never the new one.
+                let mut sessions = lock(&self.sessions);
+                while sessions.len() > MAX_SESSIONS {
+                    let oldest = sessions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.running && s.id != id)
+                        .min_by_key(|(_, s)| s.updated_at)
+                        .map(|(at, _)| at);
+                    match oldest {
+                        Some(at) => sessions.remove(at),
+                        None => break,
+                    };
+                }
+                Ok(summary)
+            }
             Err(reply) => {
                 lock(&self.sessions).retain(|s| s.id != id);
                 Err(reply)
@@ -573,9 +604,11 @@ impl Remote {
             return refuse(404, "Not found.");
         };
         if request.method == "POST" {
+            // The page is served over plain HTTP on this very name and port.
             let same_site = request.origin.is_none_or(|origin| {
-                let origin = origin.split("://").nth(1).unwrap_or("");
-                Some(host_name(origin)) == request.host.map(host_name)
+                request.host.is_some_and(|host| {
+                    origin.eq_ignore_ascii_case(&format!("http://{}", host.trim()))
+                })
             });
             if !request.marker || !same_site {
                 return refuse(403, "This request did not come from Relay's page.");

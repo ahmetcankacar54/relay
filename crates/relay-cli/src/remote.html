@@ -111,7 +111,9 @@ function showPair() {
 }
 async function showList() {
   view = "list"; chrome(L.sessions, false, true);
-  state = await api("state");
+  const next = await api("state");
+  if (view !== "list") return;
+  state = next;
   const kids = state.sessions.map((s) => {
     const card = el("button", { className:"card" },
       el("div", { className:"row" }, el("span", { className:"dot" + (s.running ? " on" : "") }), el("span", { className:"title", textContent:s.title || s.agent })),
@@ -166,6 +168,7 @@ async function showLimits() {
   view = "limits"; chrome(L.limits, true, false);
   main.replaceChildren(el("p", { className:"note", textContent:"…" }));
   const data = await api("limits");
+  if (view !== "limits") return;
   const bar = (label, pct) => el("div", {}, el("div", { className:"meta", textContent:label }), el("div", { className:"bar" }, el("i", { style:"width:" + Math.max(0, Math.min(100, pct)) + "%" })));
   const cards = (data.accounts || []).filter((a) => a.issue !== "unsupported").map((a) => {
     const card = el("div", { className:"card" }, el("div", { className:"title", textContent:a.name }));

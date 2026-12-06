@@ -101,7 +101,7 @@ impl Request {
             .and_then(Value::as_u64)
             .map_or(DEFAULT_TIMEOUT, Duration::from_secs)
             .clamp(Duration::from_secs(5), MAX_TIMEOUT);
-        let images = arguments
+        let images: Vec<String> = arguments
             .get("images")
             .and_then(Value::as_array)
             .map(|list| {
@@ -111,12 +111,20 @@ impl Request {
                     .collect()
             })
             .unwrap_or_default();
+        if images.iter().any(|image| !Path::new(image).is_absolute()) {
+            return Err("`images` must be absolute paths.".into());
+        }
+        let resume = match text("resume") {
+            Some(id) if is_session_id(id) => Some(id.to_string()),
+            Some(_) => return Err("`resume` is not a session id.".into()),
+            None => None,
+        };
         Ok(Request {
             to,
             task,
             cwd,
             out,
-            resume: text("resume").map(str::to_string),
+            resume,
             read_only: arguments.get("read_only").and_then(Value::as_bool) == Some(true),
             timeout,
             images,
@@ -125,11 +133,43 @@ impl Request {
     }
 }
 
+/// A session id as the CLIs print them: never a flag, never a path.
+pub fn is_session_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.len() <= 128
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 struct Finished {
     code: Option<i32>,
     stdout: String,
     stderr: String,
     timed_out: bool,
+    /// Ended because the task was cancelled or the server is going away.
+    stopped: bool,
+}
+
+/// Ends the CLI and everything it started. The vendor CLIs are often a wrapper around the real
+/// binary, which would outlive a kill of the wrapper alone and keep the output pipes open.
+fn end(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: killpg only sends a signal; the group is the one this child was started in.
+        unsafe { libc::killpg(group, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: as above.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 enum Job {
@@ -294,15 +334,21 @@ impl Delegates {
         env: Env,
         cancel: Option<&AtomicBool>,
     ) -> Finished {
-        let spawned = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args(args)
             .current_dir(cwd)
             .env_clear()
             .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let spawned = command.spawn();
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
@@ -311,6 +357,7 @@ impl Delegates {
                     stdout: String::new(),
                     stderr: error.to_string(),
                     timed_out: false,
+                    stopped: false,
                 };
             }
         };
@@ -326,20 +373,18 @@ impl Delegates {
         let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
         let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
         let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
+        let (mut timed_out, mut stopped) = (false, false);
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {}
                 Err(_) => break None,
             }
-            if Instant::now() >= deadline
-                || self.stopping.load(Ordering::SeqCst)
-                || cancel.is_some_and(|c| c.load(Ordering::SeqCst))
-            {
-                timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
+            stopped = self.stopping.load(Ordering::SeqCst)
+                || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+            timed_out = !stopped && Instant::now() >= deadline;
+            if stopped || timed_out {
+                end(&mut child);
                 break None;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -349,6 +394,7 @@ impl Delegates {
             stdout: stdout.join().unwrap_or_default(),
             stderr: stderr.join().unwrap_or_default(),
             timed_out,
+            stopped,
         }
     }
 
@@ -361,7 +407,9 @@ impl Delegates {
     }
 
     fn failed(agent: Agent, done: &Finished, timeout: Duration) -> Value {
-        let error = if done.timed_out {
+        let error = if done.stopped {
+            "Stopped before it finished.".into()
+        } else if done.timed_out {
             format!(
                 "Stopped after {} seconds without finishing.",
                 timeout.as_secs()
@@ -465,14 +513,20 @@ impl Delegates {
         let last =
             std::env::temp_dir().join(format!("relay-delegate-{}.txt", uuid::Uuid::new_v4()));
         let mut args: Vec<String> = vec!["exec".into()];
+        let sandbox = if request.read_only {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
         match &request.resume {
-            Some(id) => args.extend(["resume".into(), id.clone()]),
+            // `exec resume` has no -s: the sandbox goes in as a config value.
+            Some(id) => args.extend([
+                "resume".into(),
+                id.clone(),
+                "-c".into(),
+                format!("sandbox_mode=\"{sandbox}\""),
+            ]),
             None => {
-                let sandbox = if request.read_only {
-                    "read-only"
-                } else {
-                    "workspace-write"
-                };
                 args.extend([
                     "-s".into(),
                     sandbox.into(),
@@ -559,7 +613,6 @@ impl Delegates {
         };
         let mut args: Vec<String> = vec![
             "-p".into(),
-            request.task.clone(),
             "--output-format".into(),
             "json".into(),
             "--permission-mode".into(),
@@ -568,6 +621,8 @@ impl Delegates {
         if let Some(id) = &request.resume {
             args.extend(["--resume".into(), id.clone()]);
         }
+        // A message that starts with a dash must not be read as an option.
+        args.extend(["--".into(), request.task.clone()]);
         self.running.fetch_add(1, Ordering::SeqCst);
         let done = self.execute(
             exe,
@@ -632,7 +687,10 @@ impl Delegates {
         lock(&self.jobs).insert(id.clone(), Job::Running);
         let (this, job) = (self.clone(), id.clone());
         std::thread::spawn(move || {
-            let result = this.run(&request);
+            let run = std::panic::AssertUnwindSafe(|| this.run(&request));
+            let result = std::panic::catch_unwind(run).unwrap_or_else(
+                |_| json!({ "ok": false, "error": "The task failed unexpectedly." }),
+            );
             lock(&this.jobs).insert(job, Job::Done(result));
         });
         id
