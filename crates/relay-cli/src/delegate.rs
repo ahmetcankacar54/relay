@@ -1,0 +1,598 @@
+//! Hands one task to another vendor's own CLI (`codex` or Antigravity's `agy`) and reports what
+//! came back. The task text goes to that CLI unchanged, on the sign-in the CLI already has:
+//! nothing here reads a credential or sends a model request itself.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Map, Value, json};
+
+use crate::io::{Env, env_get};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+/// How much of a CLI's error output goes back to the caller.
+const ERROR_TAIL: usize = 800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Codex,
+    Antigravity,
+}
+
+impl Agent {
+    pub fn parse(name: &str) -> Option<Agent> {
+        match name {
+            "codex" => Some(Agent::Codex),
+            "antigravity" | "agy" => Some(Agent::Antigravity),
+            _ => None,
+        }
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Agent::Codex => "codex",
+            Agent::Antigravity => "antigravity",
+        }
+    }
+    const fn binary(self) -> &'static str {
+        match self {
+            Agent::Codex => "codex",
+            Agent::Antigravity => "agy",
+        }
+    }
+}
+
+/// One task for one delegate.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub to: Agent,
+    pub task: String,
+    /// Where the delegate works.
+    pub cwd: PathBuf,
+    /// Where the files it produced are gathered; the cwd when not given.
+    pub out: PathBuf,
+    /// The delegate's own conversation to continue.
+    pub resume: Option<String>,
+    pub read_only: bool,
+    pub timeout: Duration,
+    /// Images attached to the prompt (Codex).
+    pub images: Vec<String>,
+}
+
+impl Request {
+    /// Reads a tool call's arguments.
+    pub fn from_arguments(arguments: &Value) -> Result<Request, String> {
+        let text = |key: &str| {
+            arguments
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let to = text("to")
+            .and_then(Agent::parse)
+            .ok_or("`to` must be \"codex\" or \"antigravity\".")?;
+        let task = text("task").ok_or("`task` is required.")?.to_string();
+        let cwd = PathBuf::from(text("cwd").ok_or("`cwd` is required.")?);
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(format!(
+                "`cwd` must be an existing absolute folder: {}",
+                cwd.display()
+            ));
+        }
+        let out = match text("out_dir") {
+            Some(out) if Path::new(out).is_absolute() => PathBuf::from(out),
+            Some(_) => return Err("`out_dir` must be an absolute path.".into()),
+            None => cwd.clone(),
+        };
+        let timeout = arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_TIMEOUT, Duration::from_secs)
+            .clamp(Duration::from_secs(5), MAX_TIMEOUT);
+        let images = arguments
+            .get("images")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Request {
+            to,
+            task,
+            cwd,
+            out,
+            resume: text("resume").map(str::to_string),
+            read_only: arguments.get("read_only").and_then(Value::as_bool) == Some(true),
+            timeout,
+            images,
+        })
+    }
+}
+
+struct Finished {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+enum Job {
+    Running,
+    Done(Value),
+}
+
+/// Runs delegates for one server and remembers the ones started in the background.
+pub struct Delegates {
+    env: Env,
+    home: PathBuf,
+    /// Where a CLI is looked for when PATH does not have it.
+    fallback: Vec<PathBuf>,
+    stopping: AtomicBool,
+    running: AtomicUsize,
+    jobs: Mutex<HashMap<String, Job>>,
+}
+
+fn home_of(env: &Env) -> PathBuf {
+    env_get(env, "HOME")
+        .or_else(|| env_get(env, "USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let skip = text.chars().count().saturating_sub(max);
+    text.chars().skip(skip).collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Files directly in `dir` (not hidden) changed at or after `since`.
+fn fresh_files(dir: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let visible = path
+                .file_name()
+                .is_some_and(|n| !n.to_string_lossy().starts_with('.'));
+            let fresh = std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|at| at >= since);
+            visible && fresh
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Copies what the delegate left in its own folder into `out`, unless it is already there.
+fn gather(own: &Path, out: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let mut gathered = Vec::new();
+    for file in fresh_files(own, since) {
+        let Some(name) = file.file_name() else {
+            continue;
+        };
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let already = std::fs::read_dir(out)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.extension() == file.extension()
+                    && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size)
+            });
+        if let Some(existing) = already {
+            gathered.push(existing);
+            continue;
+        }
+        let dest = out.join(name);
+        if std::fs::create_dir_all(out).is_ok() && std::fs::copy(&file, &dest).is_ok() {
+            gathered.push(dest);
+        }
+    }
+    gathered
+}
+
+fn paths(mut files: Vec<PathBuf>) -> Value {
+    files.sort();
+    files.dedup();
+    json!(
+        files
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    )
+}
+
+impl Delegates {
+    pub fn new(env: Env) -> Arc<Delegates> {
+        let home = home_of(&env);
+        let fallback = vec![
+            home.join(".local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        Delegates::with_fallback(env, fallback)
+    }
+
+    /// As [`Delegates::new`], looking for a CLI in `fallback` after PATH.
+    pub fn with_fallback(env: Env, fallback: Vec<PathBuf>) -> Arc<Delegates> {
+        Arc::new(Delegates {
+            home: home_of(&env),
+            env,
+            fallback,
+            stopping: AtomicBool::new(false),
+            running: AtomicUsize::new(0),
+            jobs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The CLI on PATH, else where its installer puts it (an app's PATH is often short).
+    fn executable(&self, name: &str) -> Option<PathBuf> {
+        let file = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        let on_path = env_get(&self.env, "PATH")
+            .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        on_path
+            .into_iter()
+            .chain(self.fallback.iter().cloned())
+            .map(|dir| dir.join(&file))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// The delegate signs in as itself: keys meant for the caller stay behind.
+    fn child_env(&self) -> Env {
+        const DROP: &[&str] = &[
+            "ANTHROPIC_",
+            "CLAUDE_CODE_",
+            "CLAUDECODE",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+        ];
+        self.env
+            .iter()
+            .filter(|(key, _)| !DROP.iter().any(|prefix| key.starts_with(prefix)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn execute(&self, exe: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Finished {
+        let spawned = Command::new(exe)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.child_env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                return Finished {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: error.to_string(),
+                    timed_out: false,
+                };
+            }
+        };
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut text);
+                }
+                String::from_utf8_lossy(&text).into_owned()
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            if Instant::now() >= deadline || self.stopping.load(Ordering::SeqCst) {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        Finished {
+            code,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+            timed_out,
+        }
+    }
+
+    fn missing(agent: Agent) -> Value {
+        json!({
+            "agent": agent.as_str(),
+            "ok": false,
+            "error": format!("The {} command was not found on this computer.", agent.binary()),
+        })
+    }
+
+    fn failed(agent: Agent, done: &Finished, timeout: Duration) -> Value {
+        let error = if done.timed_out {
+            format!(
+                "Stopped after {} seconds without finishing.",
+                timeout.as_secs()
+            )
+        } else {
+            let text = if done.stderr.trim().is_empty() {
+                &done.stdout
+            } else {
+                &done.stderr
+            };
+            let text = tail(text, ERROR_TAIL);
+            if text.is_empty() {
+                "The command printed nothing.".into()
+            } else {
+                text
+            }
+        };
+        json!({ "agent": agent.as_str(), "ok": false, "error": error })
+    }
+
+    fn antigravity(&self, request: &Request, since: SystemTime) -> Value {
+        let Some(exe) = self.executable(Agent::Antigravity.binary()) else {
+            return Self::missing(Agent::Antigravity);
+        };
+        // With --sandbox the default mode lets a headless run use the shell and write files;
+        // without it, or in accept-edits mode, those are refused and the turn ends early.
+        let mut args: Vec<String> = vec![
+            "-p".into(),
+            request.task.clone(),
+            "--output-format".into(),
+            "json".into(),
+            "--sandbox".into(),
+            "--print-timeout".into(),
+            format!("{}s", request.timeout.as_secs()),
+        ];
+        if request.read_only {
+            args.extend(["--mode".into(), "plan".into()]);
+        }
+        if let Some(id) = &request.resume {
+            args.extend(["--conversation".into(), id.clone()]);
+        }
+        if request.out != request.cwd {
+            let _ = std::fs::create_dir_all(&request.out);
+            args.extend([
+                "--add-dir".into(),
+                request.out.to_string_lossy().into_owned(),
+            ]);
+        }
+        let done = self.execute(
+            &exe,
+            &args,
+            &request.cwd,
+            request.timeout + Duration::from_secs(30),
+        );
+        let Ok(answer) = serde_json::from_str::<Value>(done.stdout.trim()) else {
+            return Self::failed(Agent::Antigravity, &done, request.timeout);
+        };
+        let session = answer
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let response = answer
+            .get("response")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let denied = answer
+            .get("denied_actions")
+            .cloned()
+            .filter(|d| d.as_array().is_some_and(|a| !a.is_empty()));
+        let mut files = fresh_files(&request.out, since);
+        if !session.is_empty() {
+            let own = self
+                .home
+                .join(".gemini/antigravity-cli/brain")
+                .join(session);
+            files.extend(gather(&own, &request.out, since));
+        }
+        let succeeded = answer.get("status").and_then(Value::as_str) == Some("SUCCESS");
+        let mut out = Map::new();
+        out.insert("agent".into(), json!(Agent::Antigravity.as_str()));
+        out.insert(
+            "ok".into(),
+            json!(succeeded && denied.is_none() && !response.trim().is_empty()),
+        );
+        out.insert("session".into(), json!(session));
+        out.insert("response".into(), json!(response));
+        if let Some(denied) = denied {
+            // A headless run cannot ask for a permission: it refuses and still exits with 0.
+            out.insert("denied".into(), denied);
+        }
+        out.insert("files".into(), paths(files));
+        Value::Object(out)
+    }
+
+    fn codex(&self, request: &Request, since: SystemTime) -> Value {
+        let Some(exe) = self.executable(Agent::Codex.binary()) else {
+            return Self::missing(Agent::Codex);
+        };
+        let last =
+            std::env::temp_dir().join(format!("relay-delegate-{}.txt", uuid::Uuid::new_v4()));
+        let mut args: Vec<String> = vec!["exec".into()];
+        match &request.resume {
+            Some(id) => args.extend(["resume".into(), id.clone()]),
+            None => {
+                let sandbox = if request.read_only {
+                    "read-only"
+                } else {
+                    "workspace-write"
+                };
+                args.extend([
+                    "-s".into(),
+                    sandbox.into(),
+                    "-C".into(),
+                    request.cwd.to_string_lossy().into_owned(),
+                ]);
+                if request.out != request.cwd {
+                    let _ = std::fs::create_dir_all(&request.out);
+                    args.extend([
+                        "--add-dir".into(),
+                        request.out.to_string_lossy().into_owned(),
+                    ]);
+                }
+            }
+        }
+        args.extend([
+            "--skip-git-repo-check".into(),
+            "--json".into(),
+            "-o".into(),
+            last.to_string_lossy().into_owned(),
+        ]);
+        for image in &request.images {
+            args.extend(["-i".into(), image.clone()]);
+        }
+        args.extend(["--".into(), request.task.clone()]);
+        let done = self.execute(&exe, &args, &request.cwd, request.timeout);
+        let response = std::fs::read_to_string(&last).unwrap_or_default();
+        let _ = std::fs::remove_file(&last);
+        let mut session = request.resume.clone().unwrap_or_default();
+        let mut failures = Vec::new();
+        for event in done
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            match event.get("type").and_then(Value::as_str) {
+                Some("thread.started") => {
+                    if let Some(id) = event.get("thread_id").and_then(Value::as_str) {
+                        session = id.to_string();
+                    }
+                }
+                Some("error" | "turn.failed") => failures.push(event),
+                _ => {}
+            }
+        }
+        if done.code != Some(0) && response.trim().is_empty() && failures.is_empty() {
+            return Self::failed(Agent::Codex, &done, request.timeout);
+        }
+        let mut files = fresh_files(&request.out, since);
+        if !session.is_empty() {
+            let own = self.home.join(".codex/generated_images").join(&session);
+            files.extend(gather(&own, &request.out, since));
+        }
+        let mut out = Map::new();
+        out.insert("agent".into(), json!(Agent::Codex.as_str()));
+        out.insert(
+            "ok".into(),
+            json!(done.code == Some(0) && !response.trim().is_empty() && failures.is_empty()),
+        );
+        out.insert("session".into(), json!(session));
+        out.insert("response".into(), json!(response.trim()));
+        if !failures.is_empty() {
+            out.insert("errors".into(), Value::Array(failures));
+        }
+        out.insert("files".into(), paths(files));
+        Value::Object(out)
+    }
+
+    /// Runs the task and waits for it.
+    pub fn run(&self, request: &Request) -> Value {
+        // A file written in the same second as the start still counts.
+        let since = SystemTime::now() - Duration::from_secs(1);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let result = match request.to {
+            Agent::Antigravity => self.antigravity(request, since),
+            Agent::Codex => self.codex(request, since),
+        };
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    /// Starts the task and returns the job to ask about later.
+    pub fn start(self: &Arc<Self>, request: Request) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        lock(&self.jobs).insert(id.clone(), Job::Running);
+        let (this, job) = (self.clone(), id.clone());
+        std::thread::spawn(move || {
+            let result = this.run(&request);
+            lock(&this.jobs).insert(job, Job::Done(result));
+        });
+        id
+    }
+
+    /// A background job's result, waiting up to `wait` for it to finish.
+    pub fn result(&self, job: &str, wait: Duration) -> Result<Value, String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match lock(&self.jobs).get(job) {
+                None => return Err(format!("No job called {job} was started by this server.")),
+                Some(Job::Done(result)) => {
+                    return Ok(json!({ "job": job, "status": "done", "result": result }));
+                }
+                Some(Job::Running) => {}
+            }
+            if Instant::now() >= deadline || self.stopping.load(Ordering::SeqCst) {
+                return Ok(json!({ "job": job, "status": "running" }));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// What `agy usage` reports for the account signed in to the Antigravity CLI.
+    pub fn antigravity_usage(&self) -> Option<Value> {
+        let exe = self.executable(Agent::Antigravity.binary())?;
+        let done = self.execute(&exe, &["usage".into()], &self.home, Duration::from_secs(30));
+        let rows: Vec<Value> = done
+            .stdout
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .filter(|cells| cells.len() >= 3)
+            .map(|cells| {
+                let mut row = Map::new();
+                row.insert("group".into(), json!(cells[0]));
+                row.insert("window".into(), json!(cells[1]));
+                row.insert("remaining".into(), json!(cells[2]));
+                if let Some(at) = cells.get(3).filter(|at| !at.is_empty()) {
+                    row.insert("resetsAt".into(), json!(at));
+                }
+                Value::Object(row)
+            })
+            .collect();
+        (!rows.is_empty()).then(|| Value::Array(rows))
+    }
+
+    /// Stops every delegate still running and waits a little for them to end.
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.running.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

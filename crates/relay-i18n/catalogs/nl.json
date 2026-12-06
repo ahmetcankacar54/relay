@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "Aanmelden om het gebruik van het account te lezen, of dit vernieuwen",
   "help.startTheSignInVaultOver": "De aanmeldingskluis opnieuw beginnen als de sleutel in de sleutelhanger kwijt is",
   "help.theClaudeAppTheOpenAccount": "De Claude-app, het open account en de status van Relay",
+  "help.toolsForCodingAgentsOverMcp": "Tools voor codeeragents via MCP: limieten, delegeren",
   "help.usageRelayCommandOptions": "Gebruik: relay <command> [options]",
   "help.version": "Versie",
   "history.codeHistory": "Code-geschiedenis: {historyModeText}",

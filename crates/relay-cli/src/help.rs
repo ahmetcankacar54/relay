@@ -30,6 +30,7 @@ const LINES: &[(&str, &str)] = &[
         "help.accountAndLimitsInClaudeCode",
     ),
     ("relay doctor", "help.checkTheSetup"),
+    ("relay mcp", "help.toolsForCodingAgentsOverMcp"),
     ("relay reset-vault", "help.startTheSignInVaultOver"),
 ];
 

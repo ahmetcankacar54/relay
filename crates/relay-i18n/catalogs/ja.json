@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "アカウントの使用量を読み取るためにサインイン、または更新",
   "help.startTheSignInVaultOver": "キーチェーンのキーが失われたときにサインインの保管庫を作り直す",
   "help.theClaudeAppTheOpenAccount": "Claude アプリ、開いているアカウント、Relay の状態",
+  "help.toolsForCodingAgentsOverMcp": "コーディングエージェント向けMCPツール：上限、委任",
   "help.usageRelayCommandOptions": "使い方: relay <command> [options]",
   "help.version": "バージョン",
   "history.codeHistory": "Code の履歴: {historyModeText}",

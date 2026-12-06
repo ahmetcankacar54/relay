@@ -1350,6 +1350,7 @@ export default {
   "help.signInToReadTheAccount": "登入以讀取帳號用量，或更新登入",
   "help.startTheSignInVaultOver": "鑰匙圈金鑰遺失時，重新建立登入保險庫",
   "help.theClaudeAppTheOpenAccount": "Claude App、開啟中的帳號和 Relay 的狀態",
+  "help.toolsForCodingAgentsOverMcp": "適用於程式代理的 MCP 工具：限額、委派",
   "help.usageRelayCommandOptions": "用法：relay <command> [options]",
   "help.version": "版本",
   "history.codeHistory": "Code 歷史記錄：{historyModeText}",

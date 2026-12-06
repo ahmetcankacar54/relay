@@ -152,6 +152,29 @@ back. Relay.app has the same switch: Settings → Advanced → Relay in Claude C
 writes the path of the `relay` it finds, and while none is installed it stays off and offers the
 install command.
 
+## Tools for coding agents (MCP)
+
+`relay mcp` is a Model Context Protocol server on stdin and stdout. Add it to Claude Code with:
+
+```bash
+claude mcp add relay -- relay mcp
+```
+
+It gives the agent three tools:
+
+| Tool | What it does |
+| --- | --- |
+| `limits` | The 5-hour and weekly use of every Claude and Codex account saved in Relay, and the remaining quota of the account signed in to the Antigravity CLI (`agy usage`). |
+| `delegate` | Hands one task to Codex (`codex exec`) or Antigravity (`agy -p`) and returns the answer, the session id for a follow-up, and the files it produced. |
+| `delegate_result` | The outcome of a `delegate` call started in the background. |
+
+A delegate is the vendor's own CLI, unmodified, on the sign-in it already has. Relay passes the task
+text on as it is, reads no credential for it and sends no model request itself, and the call does
+not go through the gateway. The delegate runs in its CLI's sandbox (`codex -s workspace-write`,
+`agy --sandbox`), or read-only when asked. A headless run cannot ask for a permission: when the
+delegate is refused one, the result says `ok: false` and lists what was refused. When the agent
+that called the server goes away, delegates still running are stopped.
+
 ## Commands
 
 | Command | What it does |
@@ -172,6 +195,7 @@ install command.
 | `relay run <name> [-- <claude args>]` | Run Claude Code as `<name>`. |
 | `relay tokens [--days 7\|30\|90] [--account <name>] [--json]` | Daily token usage recorded by Relay.app. |
 | `relay doctor [--json]` | Check the setup. |
+| `relay mcp` | Tools for coding agents over MCP: limits, delegate. |
 | `relay statusline [--color]` | The line Claude Code shows under its prompt (reads Claude Code's JSON on stdin). |
 | `relay statusline install` / `uninstall` | Add Relay to Claude Code's status line, or take it out. |
 | `relay reset-vault [--yes]` | Start the vault over when its Keychain key is lost. |

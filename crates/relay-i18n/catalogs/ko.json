@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "계정 사용량을 읽기 위해 로그인하거나 갱신",
   "help.startTheSignInVaultOver": "키체인 키를 잃어버렸을 때 로그인 보관소를 새로 시작",
   "help.theClaudeAppTheOpenAccount": "Claude 앱, 열린 계정, Relay 상태",
+  "help.toolsForCodingAgentsOverMcp": "코딩 에이전트용 MCP 도구: 한도, 위임",
   "help.usageRelayCommandOptions": "사용법: relay <command> [options]",
   "help.version": "버전",
   "history.codeHistory": "Code 기록: {historyModeText}",

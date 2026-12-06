@@ -1350,6 +1350,7 @@ export default {
   "help.signInToReadTheAccount": "Увійти для читання використання акаунта або поновити вхід",
   "help.startTheSignInVaultOver": "Почати сховище входів спочатку, якщо його ключ у Зв’язці ключів утрачено",
   "help.theClaudeAppTheOpenAccount": "Застосунок Claude, відкритий акаунт і стан Relay",
+  "help.toolsForCodingAgentsOverMcp": "Інструменти для агентів через MCP: ліміти, делегування",
   "help.usageRelayCommandOptions": "Використання: relay <command> [options]",
   "help.version": "Версія",
   "history.codeHistory": "Історія Code: {historyModeText}",

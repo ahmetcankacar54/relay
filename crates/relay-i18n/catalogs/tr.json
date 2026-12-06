@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "Hesabın limit okuma girişini yap ya da yenile",
   "help.startTheSignInVaultOver": "Anahtarlık’taki anahtar kaybolduysa kayıtlı girişlerin kasasını sıfırla",
   "help.theClaudeAppTheOpenAccount": "Claude uygulamasının, açık hesabın ve Relay’in durumu",
+  "help.toolsForCodingAgentsOverMcp": "Kod ajanları için MCP araçları: limitler, devretme",
   "help.usageRelayCommandOptions": "Kullanım: relay <komut> [seçenekler]",
   "help.version": "Sürüm",
   "history.codeHistory": "Code geçmişi: {historyModeText}",

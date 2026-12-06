@@ -1351,6 +1351,7 @@ export default {
   "help.signInToReadTheAccount": "Anmelden, um die Nutzung des Kontos zu lesen, oder Anmeldung erneuern",
   "help.startTheSignInVaultOver": "Anmeldetresor neu anlegen, wenn sein Schlüsselbund-Schlüssel verloren ist",
   "help.theClaudeAppTheOpenAccount": "Die Claude-App, das geöffnete Konto und der Status von Relay",
+  "help.toolsForCodingAgentsOverMcp": "Werkzeuge für Coding-Agenten über MCP: Limits, Delegieren",
   "help.usageRelayCommandOptions": "Verwendung: relay <command> [options]",
   "help.version": "Version",
   "history.codeHistory": "Code-Verlauf: {historyModeText}",

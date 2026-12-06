@@ -1345,6 +1345,7 @@ export const en = {
   "help.signInToReadTheAccount": "Sign in to read the account’s usage, or renew it",
   "help.startTheSignInVaultOver": "Start the sign-in vault over when its Keychain key is lost",
   "help.theClaudeAppTheOpenAccount": "The Claude app, the open account and Relay’s state",
+  "help.toolsForCodingAgentsOverMcp": "Tools for coding agents over MCP: limits, delegate",
   "help.usageRelayCommandOptions": "Usage: relay <command> [options]",
   "help.version": "Version",
   "history.codeHistory": "Code history: {historyModeText}",

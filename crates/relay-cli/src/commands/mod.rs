@@ -5,6 +5,7 @@ mod connect;
 mod doctor;
 mod history;
 mod list;
+pub mod mcp;
 mod proxy;
 mod recover;
 mod remove;
@@ -39,6 +40,7 @@ pub fn command(name: &str) -> Option<Command> {
         "run" => run::run,
         "tokens" => tokens::tokens,
         "doctor" => doctor::doctor,
+        "mcp" => mcp::mcp,
         "proxy" => proxy::proxy_command,
         "statusline" => statusline::statusline_command,
         "reset-vault" => reset_vault::reset_vault,

@@ -1349,6 +1349,7 @@ export default {
   "help.signInToReadTheAccount": "Iniciar sesión para leer el uso de la cuenta, o renovarla",
   "help.startTheSignInVaultOver": "Empezar de cero la bóveda de sesiones cuando se pierde su clave del Llavero",
   "help.theClaudeAppTheOpenAccount": "La app de Claude, la cuenta abierta y el estado de Relay",
+  "help.toolsForCodingAgentsOverMcp": "Herramientas para agentes de código por MCP: límites, delegar",
   "help.usageRelayCommandOptions": "Uso: relay <command> [options]",
   "help.version": "Versión",
   "history.codeHistory": "Historial de Code: {historyModeText}",

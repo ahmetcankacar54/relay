@@ -1349,6 +1349,7 @@ export default {
   "help.signInToReadTheAccount": "登录以读取账号用量，或续期该登录",
   "help.startTheSignInVaultOver": "钥匙串密钥丢失时重新建立登录保管库",
   "help.theClaudeAppTheOpenAccount": "Claude 应用、当前打开的账号和 Relay 的状态",
+  "help.toolsForCodingAgentsOverMcp": "面向编程智能体的 MCP 工具：限额、委派",
   "help.usageRelayCommandOptions": "用法：relay <command> [options]",
   "help.version": "版本",
   "history.codeHistory": "Code 历史：{historyModeText}",

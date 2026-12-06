@@ -1350,6 +1350,7 @@ export default {
   "help.signInToReadTheAccount": "Accedi per leggere i dati d’uso dell’account o rinnova l’accesso",
   "help.startTheSignInVaultOver": "Ricrea da capo l’archivio degli accessi quando la sua chiave del Portachiavi è persa",
   "help.theClaudeAppTheOpenAccount": "L’app Claude, l’account aperto e lo stato di Relay",
+  "help.toolsForCodingAgentsOverMcp": "Strumenti per agenti di codice via MCP: limiti, delega",
   "help.usageRelayCommandOptions": "Uso: relay <command> [options]",
   "help.version": "Versione",
   "history.codeHistory": "Cronologia Code: {historyModeText}",

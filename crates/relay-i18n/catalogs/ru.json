@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "Войти для чтения лимитов аккаунта или обновить вход",
   "help.startTheSignInVaultOver": "Создать хранилище входов заново, если его ключ в Связке ключей утерян",
   "help.theClaudeAppTheOpenAccount": "Приложение Claude, открытый аккаунт и состояние Relay",
+  "help.toolsForCodingAgentsOverMcp": "Инструменты для агентов через MCP: лимиты, делегирование",
   "help.usageRelayCommandOptions": "Использование: relay <command> [options]",
   "help.version": "Версия",
   "history.codeHistory": "История Code: {historyModeText}",

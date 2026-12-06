@@ -1341,6 +1341,7 @@
   "help.signInToReadTheAccount": "Fazer login para ler o uso da conta, ou renová-lo",
   "help.startTheSignInVaultOver": "Recriar o cofre de logins quando a chave dele no Chaveiro se perder",
   "help.theClaudeAppTheOpenAccount": "O app Claude, a conta aberta e o estado do Relay",
+  "help.toolsForCodingAgentsOverMcp": "Ferramentas para agentes de código via MCP: limites, delegar",
   "help.usageRelayCommandOptions": "Uso: relay <command> [options]",
   "help.version": "Versão",
   "history.codeHistory": "Histórico do Code: {historyModeText}",
