@@ -23,6 +23,8 @@ pub mod json;
 pub mod mcp;
 pub mod output;
 pub mod process_io;
+pub mod remote;
+pub mod remote_server;
 pub mod risk;
 pub mod shield;
 pub mod statusline;

@@ -1,0 +1,635 @@
+//! `relay remote`: the user's own paired devices see and steer coding-agent sessions on this
+//! computer. Each message is one turn of the vendor's own CLI (`claude -p`, `codex exec`,
+//! `agy -p`), continued by its session id, so nothing here holds a credential or a model
+//! connection. This module is the state and the answers; `remote_server` puts it on a socket.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use relay_core::shared::proxy_url::{is_loopback_host, is_tailscale_ipv4};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::delegate::{Agent, Request};
+
+pub const COOKIE: &str = "relay_device";
+/// The header a browser cannot add across sites without a preflight this server never answers.
+pub const MARKER_HEADER: &str = "x-relay-remote";
+pub const PAIR_TTL_MS: i64 = 5 * 60_000;
+const PAIR_ATTEMPTS: u32 = 5;
+const MAX_PROMPT: usize = 20_000;
+const MAX_SESSIONS: usize = 100;
+const MAX_FOLDERS: usize = 300;
+const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const INDEX: &str = include_str!("remote.html");
+
+pub fn sha(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn secret() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A paired device. Only the hash of its secret is kept.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub hash: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pairing {
+    hash: String,
+    expires_at: i64,
+    attempts: u32,
+}
+
+/// What `relay remote` keeps in Relay's data folder, readable by this user only. The server
+/// reads devices and the pairing code again on every use, so `relay remote pair` and `relay
+/// remote revoke` take effect while it runs.
+#[derive(Clone)]
+pub struct RemoteFiles {
+    pub dir: PathBuf,
+}
+
+impl RemoteFiles {
+    fn read<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Option<T> {
+        serde_json::from_str(&std::fs::read_to_string(self.dir.join(name)).ok()?).ok()
+    }
+
+    fn write<T: Serialize>(&self, name: &str, value: &T) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let (file, temp) = (
+            self.dir.join(name),
+            self.dir
+                .join(format!(".{name}.{}", uuid::Uuid::new_v4().simple())),
+        );
+        std::fs::write(
+            &temp,
+            serde_json::to_string_pretty(value).unwrap_or_default(),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(temp, file)
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        self.read("devices.json").unwrap_or_default()
+    }
+
+    pub fn save_devices(&self, devices: &[Device]) -> std::io::Result<()> {
+        self.write("devices.json", &devices)
+    }
+
+    /// A new one-time code that pairs one device within five minutes; it replaces any other.
+    pub fn new_pairing(&self, now: i64) -> std::io::Result<String> {
+        let code = secret()[..20].to_string();
+        self.write(
+            "pairing.json",
+            &Pairing {
+                hash: sha(&code),
+                expires_at: now + PAIR_TTL_MS,
+                attempts: 0,
+            },
+        )?;
+        Ok(code)
+    }
+
+    fn pair(&self, code: &str, name: &str, now: i64) -> Option<String> {
+        let mut pairing: Pairing = self.read("pairing.json")?;
+        let file = self.dir.join("pairing.json");
+        if now > pairing.expires_at || pairing.attempts >= PAIR_ATTEMPTS {
+            let _ = std::fs::remove_file(file);
+            return None;
+        }
+        if sha(code) != pairing.hash {
+            pairing.attempts += 1;
+            let _ = self.write("pairing.json", &pairing);
+            return None;
+        }
+        let _ = std::fs::remove_file(file);
+        let (id, secret) = (secret()[..8].to_string(), secret());
+        let mut devices = self.devices();
+        devices.push(Device {
+            id: id.clone(),
+            name: name.chars().take(60).collect(),
+            hash: sha(&secret),
+            created_at: now,
+        });
+        self.save_devices(&devices).ok()?;
+        Some(format!("{id}.{secret}"))
+    }
+
+    fn device(&self, cookies: Option<&str>) -> Option<Device> {
+        let token = cookies?.split(';').find_map(|part| {
+            part.trim()
+                .strip_prefix(COOKIE)
+                .and_then(|rest| rest.strip_prefix('='))
+        })?;
+        let (id, secret) = token.split_once('.')?;
+        self.devices()
+            .into_iter()
+            .find(|d| d.id == id && d.hash == sha(secret))
+    }
+}
+
+/// A Claude account the remote may run Claude Code as.
+#[derive(Clone, Debug)]
+pub struct AccountChoice {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct Config {
+    /// The address the server listens on.
+    pub bind: String,
+    /// Sessions work in these folders or one level below them.
+    pub roots: Vec<PathBuf>,
+    /// Claude accounts allowed here; none means no Claude Code sessions.
+    pub accounts: Vec<AccountChoice>,
+}
+
+/// One turn for the vendor CLI: the remote's only way to make an agent do anything.
+pub struct Turn {
+    pub agent: Agent,
+    pub account: Option<AccountChoice>,
+    pub request: Request,
+}
+
+pub trait TurnRunner: Send + Sync {
+    /// The result as `delegate` gives it: `ok`, `session`, `response`, `denied`, `files`, `error`.
+    fn run(&self, turn: &Turn) -> Value;
+    /// Every account's limits, as `relay usage --json` and `agy usage` report them.
+    fn limits(&self) -> Result<Value, String>;
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Message {
+    role: String,
+    text: String,
+    at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Session {
+    id: String,
+    agent: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    folder: String,
+    read_only: bool,
+    title: String,
+    #[serde(default)]
+    native: Option<String>,
+    #[serde(default)]
+    running: bool,
+    updated_at: i64,
+    messages: Vec<Message>,
+}
+
+impl Session {
+    fn summary(&self) -> Value {
+        json!({
+            "id": self.id, "agent": self.agent, "account": self.account, "folder": self.folder,
+            "readOnly": self.read_only, "title": self.title, "running": self.running,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+pub struct Incoming<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub host: Option<&'a str>,
+    pub origin: Option<&'a str>,
+    pub cookie: Option<&'a str>,
+    /// Whether the request carries [`MARKER_HEADER`].
+    pub marker: bool,
+    pub body: &'a str,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+    pub cookie: Option<String>,
+}
+
+fn reply(status: u16, body: Value) -> Reply {
+    Reply {
+        status,
+        content_type: "application/json",
+        body: body.to_string(),
+        cookie: None,
+    }
+}
+
+fn refuse(status: u16, message: &str) -> Reply {
+    reply(status, json!({ "error": message }))
+}
+
+fn host_name(host: &str) -> String {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, port)| {
+            if port.bytes().all(|b| b.is_ascii_digit()) {
+                name
+            } else {
+                host
+            }
+        }),
+    };
+    name.to_ascii_lowercase()
+}
+
+/// Only the names the server is reached by are answered, as the gateway does: loopback, the
+/// address it listens on, and on a Tailscale address the tailnet's own names.
+pub fn host_allowed(host: Option<&str>, bind: &str) -> bool {
+    let Some(name) = host.map(host_name).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    is_loopback_host(&name)
+        || name == bind
+        || (is_tailscale_ipv4(bind) && name.ends_with(".ts.net"))
+}
+
+pub struct Remote {
+    files: RemoteFiles,
+    config: Config,
+    runner: Arc<dyn TurnRunner>,
+    now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    sessions: Mutex<Vec<Session>>,
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl Remote {
+    pub fn new(
+        files: RemoteFiles,
+        config: Config,
+        runner: Arc<dyn TurnRunner>,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Arc<Remote> {
+        // A turn that was running when the server stopped did not finish.
+        let mut sessions: Vec<Session> = files.read("sessions.json").unwrap_or_default();
+        for session in &mut sessions {
+            session.running = false;
+        }
+        Arc::new(Remote {
+            files,
+            config,
+            runner,
+            now,
+            sessions: Mutex::new(sessions),
+            cancels: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn save(&self, sessions: &[Session]) {
+        let _ = self.files.write("sessions.json", &sessions);
+    }
+
+    /// The folders a session may work in: each root and the folders directly inside it.
+    fn folders(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for root in &self.config.roots {
+            out.push(root.to_string_lossy().into_owned());
+            let mut children: Vec<PathBuf> = std::fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+                })
+                .collect();
+            children.sort();
+            out.extend(children.iter().map(|p| p.to_string_lossy().into_owned()));
+        }
+        out.truncate(MAX_FOLDERS);
+        out
+    }
+
+    fn folder(&self, asked: &str) -> Option<PathBuf> {
+        let folder = std::fs::canonicalize(asked).ok().filter(|f| f.is_dir())?;
+        self.config
+            .roots
+            .iter()
+            .any(|root| folder == *root || folder.parent() == Some(root.as_path()))
+            .then_some(folder)
+    }
+
+    fn state(&self) -> Value {
+        let sessions: Vec<Value> = lock(&self.sessions).iter().map(Session::summary).collect();
+        json!({
+            "agents": ["claude", "codex", "antigravity"],
+            "accounts": self.config.accounts.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
+            "folders": self.folders(),
+            "sessions": sessions,
+        })
+    }
+
+    fn start_turn(self: &Arc<Self>, id: &str, prompt: String) -> Result<Value, Reply> {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
+            return Err(refuse(400, "The message is empty or too long."));
+        }
+        let now = (self.now)();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let turn = {
+            let mut sessions = lock(&self.sessions);
+            let Some(session) = sessions.iter_mut().find(|s| s.id == id) else {
+                return Err(refuse(404, "No such session."));
+            };
+            if session.running {
+                return Err(refuse(409, "This session is still working."));
+            }
+            let Some(agent) = (match session.agent.as_str() {
+                "claude" => Some(Agent::Claude),
+                other => Agent::parse(other),
+            }) else {
+                return Err(refuse(400, "Unknown agent."));
+            };
+            let account = match agent {
+                Agent::Claude => {
+                    let allowed = self
+                        .config
+                        .accounts
+                        .iter()
+                        .find(|a| Some(&a.id) == session.account_id.as_ref());
+                    let Some(account) = allowed else {
+                        return Err(refuse(403, "This account is not open to remote sessions."));
+                    };
+                    Some(account.clone())
+                }
+                _ => None,
+            };
+            session.running = true;
+            session.updated_at = now;
+            session.messages.push(Message {
+                role: "user".into(),
+                text: prompt.clone(),
+                at: now,
+                files: Vec::new(),
+            });
+            let folder = PathBuf::from(&session.folder);
+            let turn = Turn {
+                agent,
+                account,
+                request: Request {
+                    to: agent,
+                    task: prompt,
+                    cwd: folder.clone(),
+                    out: folder,
+                    resume: session.native.clone(),
+                    read_only: session.read_only,
+                    timeout: TURN_TIMEOUT,
+                    images: Vec::new(),
+                    cancel: Some(cancel.clone()),
+                },
+            };
+            let summary = session.summary();
+            self.save(&sessions);
+            (turn, summary)
+        };
+        lock(&self.cancels).insert(id.to_string(), cancel.clone());
+        let (this, id, (turn, summary)) = (self.clone(), id.to_string(), turn);
+        std::thread::spawn(move || {
+            let result = this.runner.run(&turn);
+            this.finish(&id, &result, cancel.load(Ordering::SeqCst));
+        });
+        Ok(summary)
+    }
+
+    fn finish(&self, id: &str, result: &Value, stopped: bool) {
+        lock(&self.cancels).remove(id);
+        let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
+        let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
+        let mut body = text("response").trim().to_string();
+        if stopped {
+            body = "Stopped.".into();
+        } else if !text("error").is_empty() {
+            body = text("error").to_string();
+        } else if result.get("denied").is_some() {
+            body.push_str(
+                "\n\nA step needed a permission that a remote turn cannot give, so it was skipped.",
+            );
+        }
+        let files = result
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sessions = lock(&self.sessions);
+        if let Some(session) = sessions.iter_mut().find(|s| s.id == id) {
+            if !text("session").is_empty() {
+                session.native = Some(text("session").to_string());
+            }
+            session.running = false;
+            session.updated_at = (self.now)();
+            session.messages.push(Message {
+                role: if ok { "agent" } else { "error" }.into(),
+                text: body.trim().to_string(),
+                at: session.updated_at,
+                files,
+            });
+        }
+        self.save(&sessions);
+    }
+
+    fn create(self: &Arc<Self>, body: &Value) -> Result<Value, Reply> {
+        let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+        let agent = text("agent");
+        if !["claude", "codex", "antigravity"].contains(&agent) {
+            return Err(refuse(400, "Unknown agent."));
+        }
+        let account = if agent == "claude" {
+            let found = self
+                .config
+                .accounts
+                .iter()
+                .find(|a| a.name == text("account"));
+            Some(found.ok_or_else(|| refuse(403, "This account is not open to remote sessions."))?)
+        } else {
+            None
+        };
+        let folder = self
+            .folder(text("folder"))
+            .ok_or_else(|| refuse(400, "That folder is not open to remote sessions."))?;
+        let prompt = text("prompt").trim().to_string();
+        let now = (self.now)();
+        let session = Session {
+            id: secret()[..12].to_string(),
+            agent: agent.to_string(),
+            account_id: account.map(|a| a.id.clone()),
+            account: account.map(|a| a.name.clone()),
+            folder: folder.to_string_lossy().into_owned(),
+            read_only: body.get("readOnly").and_then(Value::as_bool) == Some(true),
+            title: prompt.chars().take(80).collect(),
+            native: None,
+            running: false,
+            updated_at: now,
+            messages: Vec::new(),
+        };
+        let id = session.id.clone();
+        {
+            let mut sessions = lock(&self.sessions);
+            sessions.insert(0, session);
+            // The oldest idle sessions make room.
+            while sessions.len() > MAX_SESSIONS {
+                match sessions.iter().rposition(|s| !s.running) {
+                    Some(at) => sessions.remove(at),
+                    None => break,
+                };
+            }
+        }
+        match self.start_turn(&id, prompt) {
+            Ok(summary) => Ok(summary),
+            Err(reply) => {
+                lock(&self.sessions).retain(|s| s.id != id);
+                Err(reply)
+            }
+        }
+    }
+
+    fn session_route(self: &Arc<Self>, request: &Incoming<'_>, rest: &str) -> Reply {
+        let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+        match (request.method, action) {
+            ("GET", "") => match lock(&self.sessions).iter().find(|s| s.id == id) {
+                Some(session) => reply(200, json!(session)),
+                None => refuse(404, "No such session."),
+            },
+            ("POST", "messages") => {
+                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
+                let prompt = body
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.start_turn(id, prompt.to_string()) {
+                    Ok(summary) => reply(200, summary),
+                    Err(refused) => refused,
+                }
+            }
+            ("POST", "stop") => match lock(&self.cancels).get(id) {
+                Some(cancel) => {
+                    cancel.store(true, Ordering::SeqCst);
+                    reply(200, json!({ "ok": true }))
+                }
+                None => refuse(409, "This session is not working."),
+            },
+            _ => refuse(404, "Not found."),
+        }
+    }
+
+    /// The answer to one request.
+    pub fn handle(self: &Arc<Self>, request: &Incoming<'_>) -> Reply {
+        if !host_allowed(request.host, &self.config.bind) {
+            return refuse(403, "This name is not served.");
+        }
+        let path = request.path.split('?').next().unwrap_or("");
+        if request.method == "GET" && (path == "/" || path == "/pair") {
+            return Reply {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: INDEX.to_string(),
+                cookie: None,
+            };
+        }
+        let Some(api) = path.strip_prefix("/api/") else {
+            return refuse(404, "Not found.");
+        };
+        if request.method == "POST" {
+            let same_site = request.origin.is_none_or(|origin| {
+                let origin = origin.split("://").nth(1).unwrap_or("");
+                Some(host_name(origin)) == request.host.map(host_name)
+            });
+            if !request.marker || !same_site {
+                return refuse(403, "This request did not come from Relay's page.");
+            }
+        }
+        if (request.method, api) == ("POST", "pair") {
+            let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
+            let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+            return match self.files.pair(text("code"), text("name"), (self.now)()) {
+                Some(token) => Reply {
+                    cookie: Some(format!(
+                        "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+                    )),
+                    ..reply(200, json!({ "ok": true }))
+                },
+                None => refuse(401, "That pairing code is not valid any more."),
+            };
+        }
+        if self.files.device(request.cookie).is_none() {
+            return refuse(401, "This device is not paired.");
+        }
+        match (request.method, api) {
+            ("GET", "state") => reply(200, self.state()),
+            ("GET", "limits") => match self.runner.limits() {
+                Ok(limits) => reply(200, limits),
+                Err(message) => refuse(502, &message),
+            },
+            ("POST", "sessions") => {
+                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
+                match self.create(&body) {
+                    Ok(summary) => reply(200, summary),
+                    Err(refused) => refused,
+                }
+            }
+            (_, other) => match other.strip_prefix("sessions/") {
+                Some(rest) => self.session_route(request, rest),
+                None => refuse(404, "Not found."),
+            },
+        }
+    }
+
+    /// Stops every turn still running.
+    pub fn stop_all(&self) {
+        for cancel in lock(&self.cancels).values() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.config.roots
+    }
+}
+
+/// The folder the server may open sessions in, as a real path.
+pub fn real_root(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
+}

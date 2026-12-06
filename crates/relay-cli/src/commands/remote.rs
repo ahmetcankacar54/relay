@@ -1,0 +1,262 @@
+//! `relay remote`: agent sessions on this computer from the user's own paired devices.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use relay_core::profile_lock::{ProfileLockKind, acquire_profile_lock};
+use relay_core::shared::proxy_url::gateway_host_allowed;
+use relay_core::shared::types::AccountProvider;
+use relay_core::store::Store;
+use relay_i18n::{Args, Locale};
+use serde_json::{Value, json};
+
+use super::mcp::RelayTools;
+use crate::CommandRun;
+use crate::accounts::resolve_account;
+use crate::args::parse_command;
+use crate::confirm::confirm;
+use crate::context::{Needs, open_context};
+use crate::delegate::{Agent, Delegates};
+use crate::deps::CliDeps;
+use crate::environment::cli_environment;
+use crate::errors::CliResult;
+use crate::i18n::T;
+use crate::io::{CliError, CliIo, exit};
+use crate::mcp::Tools;
+use crate::output::table;
+use crate::remote::{AccountChoice, Config, Remote, RemoteFiles, Turn, TurnRunner, real_root};
+use crate::remote_server::serve;
+
+pub const DEFAULT_PORT: u16 = 8318;
+
+/// Runs turns with the vendors' own CLIs, Claude Code as the account the session names.
+struct CliRunner {
+    io: CliIo,
+    deps: CliDeps,
+    store: Arc<Store>,
+    locks: PathBuf,
+    delegates: Arc<Delegates>,
+    t: T,
+    lang: Locale,
+}
+
+impl CliRunner {
+    fn claude(&self, turn: &Turn, account: &AccountChoice) -> Result<Value, String> {
+        let executable = self.store.with_state(|s| s.executable.clone());
+        let exe = (self.deps.claude)(executable.as_deref())
+            .ok_or("The Claude Code CLI was not found on this computer.")?;
+        // As `relay run`: the account's own profile, held so nothing renews its sign-in meanwhile.
+        let mut guard = acquire_profile_lock(&self.locks, &account.id, ProfileLockKind::Shared)
+            .map_err(|_| "This account's Claude Code profile is busy.")?;
+        let profile = self.store.profile(&account.id).map_err(|e| e.to_string())?;
+        let env = cli_environment(&profile.to_string_lossy(), &self.io.env);
+        let result = self
+            .delegates
+            .claude(&PathBuf::from(exe), env, &turn.request);
+        guard.release();
+        Ok(result)
+    }
+}
+
+impl TurnRunner for CliRunner {
+    fn run(&self, turn: &Turn) -> Value {
+        match (turn.agent, &turn.account) {
+            (Agent::Claude, Some(account)) => self
+                .claude(turn, account)
+                .unwrap_or_else(|error| json!({ "agent": "claude", "ok": false, "error": error })),
+            (Agent::Claude, None) => {
+                json!({ "agent": "claude", "ok": false, "error": "No account was chosen." })
+            }
+            _ => self.delegates.run(&turn.request),
+        }
+    }
+
+    fn limits(&self) -> Result<Value, String> {
+        let argv = ["mcp".to_string()];
+        let parsed = parse_command(&argv).map_err(|e| e.message)?;
+        let run = CommandRun {
+            io: &self.io,
+            deps: &self.deps,
+            parsed: &parsed,
+            t: self.t,
+            lang: self.lang,
+            argv: &argv,
+        };
+        RelayTools::new(&run).call("limits", &json!({}))
+    }
+}
+
+fn usage(t: T) -> CliError {
+    CliError::new(t.t("remote.usageRelayRemote"), exit::USAGE)
+}
+
+fn files(run: &CommandRun<'_>) -> CliResult<RemoteFiles> {
+    let ctx = open_context(run.io, run.deps, &run.parsed.flags, Needs::READ)?;
+    Ok(RemoteFiles {
+        dir: ctx.paths.data.join("remote"),
+    })
+}
+
+fn start(run: &CommandRun<'_>) -> CliResult<i32> {
+    let (io, t, flags) = (run.io, run.t, &run.parsed.flags);
+    let host = flags.str("host").unwrap_or("127.0.0.1").trim().to_string();
+    let port = match flags.str("port") {
+        None => DEFAULT_PORT,
+        Some(raw) => raw
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| CliError::new(t.t("proxy.portMustBeANumberFrom"), exit::USAGE))?,
+    };
+    if !gateway_host_allowed(&host) {
+        return Err(CliError::new(t.t("proxy.use127001Localhost"), exit::USAGE).into());
+    }
+    let ctx = open_context(io, run.deps, flags, Needs::READ)?;
+    let registry = ctx.store.state();
+    let mut accounts = Vec::new();
+    for name in flags
+        .str("accounts")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        let account = resolve_account(&registry.accounts, name, t)?;
+        let claude = account.provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude;
+        if !claude || !account.auth.as_ref().is_some_and(|a| a.logged_in) {
+            return Err(CliError::new(
+                t.f(
+                    "run.sClaudeCodeProfileIsNot",
+                    Args::new().set("accountName", account.name.as_str()),
+                ),
+                exit::FAILED,
+            )
+            .into());
+        }
+        accounts.push(AccountChoice {
+            id: account.id.clone(),
+            name: account.name.clone(),
+        });
+    }
+    let asked = flags.str("root").map_or(io.cwd.clone(), PathBuf::from);
+    let root = real_root(&asked).ok_or_else(|| usage(t))?;
+    confirm(
+        io,
+        t,
+        &[t.t("remote.aPairedDeviceCanStartCoding")],
+        flags.truthy("yes"),
+    )?;
+
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let listener = std::net::TcpListener::bind(&address).map_err(|error| {
+        CliError::new(
+            t.f(
+                "remote.couldNotBeOpened",
+                Args::new()
+                    .set("address", address.as_str())
+                    .set("error", error.to_string()),
+            ),
+            exit::FAILED,
+        )
+    })?;
+    let files = RemoteFiles {
+        dir: ctx.paths.data.join("remote"),
+    };
+    let code = files.new_pairing(io.now())?;
+    let delegates = Delegates::new(io.env.clone());
+    let runner = Arc::new(CliRunner {
+        io: io.clone(),
+        deps: run.deps.clone(),
+        store: ctx.store.clone(),
+        locks: ctx.paths.locks.clone(),
+        delegates: delegates.clone(),
+        t,
+        lang: run.lang,
+    });
+    let now = io.now.clone();
+    let remote = Remote::new(
+        files,
+        Config {
+            bind: host,
+            roots: vec![root],
+            accounts,
+        },
+        runner,
+        Arc::new(move || now()),
+    );
+    let url = format!("http://{address}");
+    io.out(&t.f(
+        "remote.remoteSessionsAreServedAt",
+        Args::new().set("url", url.as_str()),
+    ));
+    io.out(&t.f(
+        "remote.pairADeviceWithin5Minutes",
+        Args::new().set("url", format!("{url}/pair#{code}")),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    io.signal(Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))));
+    let served = serve(remote.clone(), listener, stop);
+    io.signal(None);
+    remote.stop_all();
+    delegates.shutdown();
+    served?;
+    Ok(exit::OK)
+}
+
+pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
+    let (io, t) = (run.io, run.t);
+    let positionals = &run.parsed.positionals;
+    match positionals.first().map(String::as_str) {
+        Some("start") if positionals.len() == 1 => start(run),
+        Some("pair") if positionals.len() == 1 => {
+            let code = files(run)?.new_pairing(io.now())?;
+            let host = run.parsed.flags.str("host").unwrap_or("127.0.0.1");
+            let port = run
+                .parsed
+                .flags
+                .str("port")
+                .map_or(DEFAULT_PORT.to_string(), str::to_string);
+            io.out(&t.f(
+                "remote.pairADeviceWithin5Minutes",
+                Args::new().set("url", format!("http://{host}:{port}/pair#{code}")),
+            ));
+            Ok(exit::OK)
+        }
+        Some("devices") if positionals.len() == 1 => {
+            let devices = files(run)?.devices();
+            if devices.is_empty() {
+                io.out(&t.t("remote.noDeviceIsPaired"));
+                return Ok(exit::OK);
+            }
+            let rows: Vec<Vec<String>> = devices
+                .iter()
+                .map(|d| vec![d.id.clone(), d.name.clone()])
+                .collect();
+            io.out(&table(&["ID".to_string(), t.t("list.name")], &rows));
+            Ok(exit::OK)
+        }
+        Some("revoke") if positionals.len() == 2 => {
+            let files = files(run)?;
+            let mut devices = files.devices();
+            let Some(at) = devices.iter().position(|d| d.id == positionals[1]) else {
+                return Err(
+                    CliError::new(t.t("remote.noPairedDeviceHasThatId"), exit::FAILED).into(),
+                );
+            };
+            let gone = devices.remove(at);
+            files.save_devices(&devices)?;
+            io.out(&t.f(
+                "remote.canNoLongerConnect",
+                Args::new().set("name", gone.name.as_str()),
+            ));
+            Ok(exit::OK)
+        }
+        _ => Err(usage(t).into()),
+    }
+}

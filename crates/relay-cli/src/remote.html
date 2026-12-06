@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Relay</title>
+<style>
+:root { --bg:#f6f5f2; --card:#fff; --ink:#1c1b19; --mute:#6f6b63; --line:#e3e0d8; --accent:#b4532a; --bad:#a3271f; --ok:#2f6f4f; }
+@media (prefers-color-scheme: dark) { :root { --bg:#161513; --card:#201f1c; --ink:#eeeae2; --mute:#9d978b; --line:#34322d; --accent:#e08a5b; --bad:#ef8279; --ok:#7fc9a0; } }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; }
+body { background:var(--bg); color:var(--ink); font:16px/1.45 -apple-system, system-ui, sans-serif; -webkit-text-size-adjust:100%; }
+header { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 14px 10px; background:var(--bg); border-bottom:1px solid var(--line); }
+header h1 { flex:1; margin:0; font-size:17px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+main { padding:12px 14px calc(96px + env(safe-area-inset-bottom)); max-width:720px; margin:0 auto; }
+button, select, textarea, input { font:inherit; color:inherit; }
+button { min-height:44px; padding:0 14px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+button.plain { border:0; background:none; color:var(--accent); padding:0 6px; }
+button:disabled { opacity:.5; }
+.card { display:block; width:100%; text-align:left; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:0 0 10px; height:auto; }
+.row { display:flex; align-items:center; gap:8px; }
+.title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.meta { color:var(--mute); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dot { width:8px; height:8px; border-radius:50%; background:var(--line); flex:none; }
+.dot.on { background:var(--accent); animation:pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity:.35; } }
+@media (prefers-reduced-motion: reduce) { .dot.on { animation:none; } }
+label { display:block; margin:14px 0 6px; font-size:13px; color:var(--mute); }
+select, textarea, input[type=text] { width:100%; min-height:44px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+textarea { min-height:110px; resize:vertical; }
+.check { display:flex; align-items:center; gap:10px; margin-top:14px; min-height:44px; }
+.check input { width:22px; height:22px; }
+.msg { margin:0 0 12px; padding:10px 12px; border-radius:12px; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid var(--line); background:var(--card); }
+.msg.user { margin-left:36px; background:transparent; }
+.msg.error { border-color:var(--bad); color:var(--bad); }
+.files { margin-top:8px; font-size:13px; color:var(--mute); }
+footer { position:fixed; left:0; right:0; bottom:0; padding:10px 14px calc(10px + env(safe-area-inset-bottom)); background:var(--bg); border-top:1px solid var(--line); }
+footer .row { max-width:720px; margin:0 auto; align-items:flex-end; }
+footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
+.note { color:var(--mute); font-size:14px; margin:16px 0; }
+.bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden; margin-top:6px; }
+.bar i { display:block; height:100%; background:var(--accent); }
+.err { color:var(--bad); margin:12px 0; min-height:1.4em; }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <button class="plain" id="back" hidden aria-label="Back">‹</button>
+  <h1 id="heading">Relay</h1>
+  <button class="plain" id="limitsBtn" hidden></button>
+  <button class="plain" id="newBtn" hidden></button>
+</header>
+<main id="main"></main>
+<footer id="composer" hidden><div class="row">
+  <textarea id="prompt" rows="1"></textarea>
+  <button class="primary" id="send"></button>
+  <button id="stop" hidden></button>
+</div></footer>
+<script>
+"use strict";
+const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
+const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
+const TURKISH = (navigator.language || "en").toLowerCase().startsWith("tr");
+const L = TURKISH ? TR : EN;
+const pct = (n) => TURKISH ? "%" + n : n + "%";
+const $ = (id) => document.getElementById(id);
+const main = $("main");
+let state = null, current = null, timer = null, view = "list";
+
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  Object.assign(node, props || {});
+  for (const kid of kids) node.append(kid);
+  return node;
+}
+async function api(path, body) {
+  const res = await fetch("/api/" + path, body === undefined ? {} : {
+    method: "POST", headers: { "content-type": "application/json", "x-relay-remote": "1" }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== "pair") { showPair(); throw new Error(data.error || "401"); }
+  if (!res.ok) throw new Error(data.error || String(res.status));
+  return data;
+}
+function chrome(heading, back, list) {
+  $("heading").textContent = heading;
+  $("back").hidden = !back;
+  $("newBtn").hidden = $("limitsBtn").hidden = !list;
+  $("composer").hidden = view !== "session";
+  clearTimeout(timer);
+}
+function short(path) { return path.split("/").filter(Boolean).slice(-2).join("/"); }
+function when(ms) { return new Date(ms).toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" }); }
+
+function showPair() {
+  view = "pair"; chrome("Relay", false, false);
+  const code = location.hash.slice(1);
+  const name = el("input", { type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || "Browser" });
+  const error = el("div", { className:"err" });
+  const go = el("button", { className:"primary", textContent:L.pair, disabled:!code });
+  go.onclick = async () => {
+    go.disabled = true;
+    try { await api("pair", { code, name: name.value }); history.replaceState(null, "", "/"); await showList(); }
+    catch (e) { error.textContent = e.message; go.disabled = false; }
+  };
+  main.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", textContent: code ? "" : L.pairText }),
+    el("label", { textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
+}
+async function showList() {
+  view = "list"; chrome(L.sessions, false, true);
+  state = await api("state");
+  const kids = state.sessions.map((s) => {
+    const card = el("button", { className:"card" },
+      el("div", { className:"row" }, el("span", { className:"dot" + (s.running ? " on" : "") }), el("span", { className:"title", textContent:s.title || s.agent })),
+      el("div", { className:"meta", textContent:[s.agent, s.account, short(s.folder), s.running ? L.working : when(s.updatedAt)].filter(Boolean).join(" · ") }));
+    card.onclick = () => showSession(s.id);
+    return card;
+  });
+  main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]));
+  timer = setTimeout(() => view === "list" && showList().catch(() => {}), 5000);
+}
+function showNew() {
+  view = "new"; chrome(L.newSession, true, false);
+  const pick = (items, label) => el("select", { ariaLabel:label }, ...items.map((v) => el("option", { value:v, textContent:v })));
+  const agent = pick(state.agents, L.agent), account = pick(state.accounts, L.account), folder = el("select", { ariaLabel:L.folder }, ...state.folders.map((f) => el("option", { value:f, textContent:short(f) })));
+  const accountLabel = el("label", { textContent:L.account });
+  const readOnly = el("input", { type:"checkbox", ariaLabel:L.readOnly }), task = el("textarea", { ariaLabel:L.task });
+  const error = el("div", { className:"err" });
+  const go = el("button", { className:"primary", textContent:L.start });
+  const sync = () => {
+    const claude = agent.value === "claude";
+    account.hidden = accountLabel.hidden = !claude;
+    error.textContent = claude && !state.accounts.length ? L.noAccounts : "";
+    go.disabled = claude && !state.accounts.length;
+  };
+  agent.value = "codex"; agent.onchange = sync; sync();
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const s = await api("sessions", { agent:agent.value, account:account.value, folder:folder.value, readOnly:readOnly.checked, prompt:task.value });
+      await showSession(s.id);
+    } catch (e) { error.textContent = e.message; go.disabled = false; }
+  };
+  main.replaceChildren(el("label", { textContent:L.agent }), agent, accountLabel, account, el("label", { textContent:L.folder }), folder,
+    el("label", { className:"check" }, readOnly, el("span", { textContent:L.readOnly })), el("label", { textContent:L.task }), task,
+    el("div", { style:"height:14px" }), go, error);
+}
+async function showSession(id) {
+  view = "session"; current = id;
+  const s = await api("sessions/" + id);
+  if (view !== "session" || current !== id) return;
+  chrome(s.title || s.agent, true, false);
+  const atEnd = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[s.agent, s.account, short(s.folder)].filter(Boolean).join(" · ") }),
+    ...s.messages.map((m) => el("div", { className:"msg " + m.role }, m.text,
+      ...(m.files && m.files.length ? [el("div", { className:"files", textContent:L.files + ": " + m.files.map(short).join(", ") })] : []))),
+    ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.working + "…")] : []));
+  $("send").hidden = s.running; $("stop").hidden = !s.running; $("prompt").disabled = s.running;
+  if (atEnd) window.scrollTo(0, document.body.scrollHeight);
+  timer = setTimeout(() => view === "session" && showSession(id).catch(() => {}), s.running ? 2000 : 8000);
+}
+async function showLimits() {
+  view = "limits"; chrome(L.limits, true, false);
+  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  const data = await api("limits");
+  const bar = (label, pct) => el("div", {}, el("div", { className:"meta", textContent:label }), el("div", { className:"bar" }, el("i", { style:"width:" + Math.max(0, Math.min(100, pct)) + "%" })));
+  const cards = (data.accounts || []).filter((a) => a.issue !== "unsupported").map((a) => {
+    const card = el("div", { className:"card" }, el("div", { className:"title", textContent:a.name }));
+    if (a.status !== "ready") card.append(el("div", { className:"meta", textContent:L.unread }));
+    if (a.fiveHour && a.fiveHour.usedPercent != null) card.append(bar(L.fiveHour + " · " + pct(a.fiveHour.usedPercent) + " " + L.used, a.fiveHour.usedPercent));
+    if (a.sevenDay && a.sevenDay.usedPercent != null) card.append(bar(L.week + " · " + pct(a.sevenDay.usedPercent) + " " + L.used, a.sevenDay.usedPercent));
+    return card;
+  });
+  if (data.antigravityCli) {
+    const card = el("div", { className:"card" }, el("div", { className:"title", textContent:"Antigravity CLI" }));
+    for (const r of data.antigravityCli) card.append(el("div", { className:"meta", textContent:r.group + " · " + r.window.replace(" Remaining", "") + ": " + r.remaining + " " + L.left }));
+    cards.push(card);
+  }
+  main.replaceChildren(...cards);
+}
+$("back").onclick = () => showList().catch(() => {});
+$("newBtn").textContent = L.newSession; $("newBtn").onclick = showNew;
+$("limitsBtn").textContent = L.limits; $("limitsBtn").onclick = () => showLimits().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
+$("send").textContent = L.send; $("stop").textContent = L.stop; $("prompt").placeholder = L.message; $("prompt").ariaLabel = L.message; $("back").ariaLabel = TURKISH ? "Geri" : "Back";
+$("send").onclick = async () => {
+  const text = $("prompt").value.trim();
+  if (!text) return;
+  $("send").disabled = true;
+  try { await api("sessions/" + current + "/messages", { prompt:text }); $("prompt").value = ""; await showSession(current); }
+  catch (e) { alert(e.message); }
+  $("send").disabled = false;
+};
+$("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch(() => {});
+(location.hash.length > 1 ? Promise.reject() : showList()).catch(() => showPair());
+</script>
+</body>
+</html>

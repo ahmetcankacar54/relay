@@ -8,6 +8,7 @@ mod list;
 pub mod mcp;
 mod proxy;
 mod recover;
+pub mod remote;
 mod remove;
 mod rename;
 mod reset_vault;
@@ -41,6 +42,7 @@ pub fn command(name: &str) -> Option<Command> {
         "tokens" => tokens::tokens,
         "doctor" => doctor::doctor,
         "mcp" => mcp::mcp,
+        "remote" => remote::remote,
         "proxy" => proxy::proxy_command,
         "statusline" => statusline::statusline_command,
         "reset-vault" => reset_vault::reset_vault,

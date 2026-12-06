@@ -175,6 +175,37 @@ not go through the gateway. The delegate runs in its CLI's sandbox (`codex -s wo
 delegate is refused one, the result says `ok: false` and lists what was refused. When the agent
 that called the server goes away, delegates still running are stopped.
 
+## Sessions from your phone
+
+`relay remote start` serves a small page from which your own paired devices start agent sessions on
+this computer, send messages to them and read the answers and every account's limits.
+
+```bash
+relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
+```
+
+- **Where it listens:** `127.0.0.1` by default, or this computer's Tailscale address with `--host`.
+  No other address is accepted. With Tailscale on the computer and the phone, the phone reaches the
+  page over your tailnet.
+- **Pairing:** the command prints a link that pairs one device within five minutes. Open it on the
+  device. `relay remote pair` prints a new link while the server runs; `relay remote devices` lists
+  paired devices and `relay remote revoke <id>` removes one at once.
+- **What a session is:** each message is one turn of the vendor's own CLI (`claude -p`,
+  `codex exec`, `agy -p`), continued by that CLI's session id. Relay reads no credential for it and
+  nothing goes through the gateway. A session keeps working across account switches: Codex and
+  Antigravity use the sign-in their CLI has, and Claude Code runs as the account you picked, on that
+  account's own profile, as `relay run` does.
+- **Which Claude accounts:** only the ones named in `--accounts`. Without it, no Claude Code session
+  can be started remotely. Leave out an account whose organisation has not allowed remote use.
+- **Which folders:** the folder given with `--root` (default: the current one) and the folders
+  directly inside it.
+- **Permissions:** a remote turn cannot answer a permission prompt. Turns run in each CLI's sandbox
+  (`claude --permission-mode acceptEdits`, `codex -s workspace-write`, `agy --sandbox`), or read-only
+  when the session was started that way; a step that needed more is skipped and the answer says so.
+
+Starting it asks for confirmation (`--yes` in a script): a paired device can make agents change
+files and run commands in the folders you opened.
+
 ## Commands
 
 | Command | What it does |
@@ -196,6 +227,8 @@ that called the server goes away, delegates still running are stopped.
 | `relay tokens [--days 7\|30\|90] [--account <name>] [--json]` | Daily token usage recorded by Relay.app. |
 | `relay doctor [--json]` | Check the setup. |
 | `relay mcp` | Tools for coding agents over MCP: limits, delegate. |
+| `relay remote start [--host <address>] [--port <n>] [--accounts <a,b>] [--root <folder>]` | Serve agent sessions to your own paired devices. |
+| `relay remote pair` / `devices` / `revoke <id>` | Print a new pairing link, list paired devices, remove one. |
 | `relay statusline [--color]` | The line Claude Code shows under its prompt (reads Claude Code's JSON on stdin). |
 | `relay statusline install` / `uninstall` | Add Relay to Claude Code's status line, or take it out. |
 | `relay reset-vault [--yes]` | Start the vault over when its Keychain key is lost. |

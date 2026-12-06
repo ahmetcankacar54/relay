@@ -98,6 +98,7 @@ impl Machine {
             read_only: false,
             timeout: Duration::from_secs(20),
             images: Vec::new(),
+            cancel: None,
         }
     }
 }

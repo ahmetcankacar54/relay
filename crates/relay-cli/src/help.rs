@@ -31,6 +31,10 @@ const LINES: &[(&str, &str)] = &[
     ),
     ("relay doctor", "help.checkTheSetup"),
     ("relay mcp", "help.toolsForCodingAgentsOverMcp"),
+    (
+        "relay remote [start|pair|devices|revoke]",
+        "help.agentSessionsFromYourOwnPaired",
+    ),
     ("relay reset-vault", "help.startTheSignInVaultOver"),
 ];
 

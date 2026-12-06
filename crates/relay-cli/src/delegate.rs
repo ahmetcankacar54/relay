@@ -23,6 +23,8 @@ const ERROR_TAIL: usize = 800;
 pub enum Agent {
     Codex,
     Antigravity,
+    /// Claude Code, which only Relay's remote sessions run: it is never a delegate.
+    Claude,
 }
 
 impl Agent {
@@ -37,12 +39,14 @@ impl Agent {
         match self {
             Agent::Codex => "codex",
             Agent::Antigravity => "antigravity",
+            Agent::Claude => "claude",
         }
     }
     const fn binary(self) -> &'static str {
         match self {
             Agent::Codex => "codex",
             Agent::Antigravity => "agy",
+            Agent::Claude => "claude",
         }
     }
 }
@@ -62,6 +66,8 @@ pub struct Request {
     pub timeout: Duration,
     /// Images attached to the prompt (Codex).
     pub images: Vec<String>,
+    /// Set to stop this one task.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Request {
@@ -114,6 +120,7 @@ impl Request {
             read_only: arguments.get("read_only").and_then(Value::as_bool) == Some(true),
             timeout,
             images,
+            cancel: None,
         })
     }
 }
@@ -278,12 +285,20 @@ impl Delegates {
             .collect()
     }
 
-    fn execute(&self, exe: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Finished {
+    fn execute(
+        &self,
+        exe: &Path,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        env: Env,
+        cancel: Option<&AtomicBool>,
+    ) -> Finished {
         let spawned = Command::new(exe)
             .args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(self.child_env())
+            .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -318,7 +333,10 @@ impl Delegates {
                 Ok(None) => {}
                 Err(_) => break None,
             }
-            if Instant::now() >= deadline || self.stopping.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline
+                || self.stopping.load(Ordering::SeqCst)
+                || cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+            {
                 timed_out = true;
                 let _ = child.kill();
                 let _ = child.wait();
@@ -397,6 +415,8 @@ impl Delegates {
             &args,
             &request.cwd,
             request.timeout + Duration::from_secs(30),
+            self.child_env(),
+            request.cancel.as_deref(),
         );
         let Ok(answer) = serde_json::from_str::<Value>(done.stdout.trim()) else {
             return Self::failed(Agent::Antigravity, &done, request.timeout);
@@ -478,7 +498,14 @@ impl Delegates {
             args.extend(["-i".into(), image.clone()]);
         }
         args.extend(["--".into(), request.task.clone()]);
-        let done = self.execute(&exe, &args, &request.cwd, request.timeout);
+        let done = self.execute(
+            &exe,
+            &args,
+            &request.cwd,
+            request.timeout,
+            self.child_env(),
+            request.cancel.as_deref(),
+        );
         let response = std::fs::read_to_string(&last).unwrap_or_default();
         let _ = std::fs::remove_file(&last);
         let mut session = request.resume.clone().unwrap_or_default();
@@ -521,6 +548,66 @@ impl Delegates {
         Value::Object(out)
     }
 
+    /// One Claude Code turn as an account: the official CLI in print mode with the environment
+    /// `relay run` gives it (`env`), so it works on that account's own profile.
+    pub fn claude(&self, exe: &Path, env: Env, request: &Request) -> Value {
+        let since = SystemTime::now() - Duration::from_secs(1);
+        let mode = if request.read_only {
+            "plan"
+        } else {
+            "acceptEdits"
+        };
+        let mut args: Vec<String> = vec![
+            "-p".into(),
+            request.task.clone(),
+            "--output-format".into(),
+            "json".into(),
+            "--permission-mode".into(),
+            mode.into(),
+        ];
+        if let Some(id) = &request.resume {
+            args.extend(["--resume".into(), id.clone()]);
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let done = self.execute(
+            exe,
+            &args,
+            &request.cwd,
+            request.timeout,
+            env,
+            request.cancel.as_deref(),
+        );
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        let Ok(answer) = serde_json::from_str::<Value>(done.stdout.trim()) else {
+            return Self::failed(Agent::Claude, &done, request.timeout);
+        };
+        let response = answer
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let denied = answer
+            .get("permission_denials")
+            .cloned()
+            .filter(|d| d.as_array().is_some_and(|a| !a.is_empty()));
+        let failed = answer.get("is_error").and_then(Value::as_bool) == Some(true);
+        let mut out = Map::new();
+        out.insert("agent".into(), json!("claude"));
+        out.insert(
+            "ok".into(),
+            json!(!failed && denied.is_none() && !response.trim().is_empty()),
+        );
+        out.insert(
+            "session".into(),
+            answer.get("session_id").cloned().unwrap_or(json!("")),
+        );
+        out.insert("response".into(), json!(response));
+        if let Some(denied) = denied {
+            out.insert("denied".into(), denied);
+        }
+        out.insert("files".into(), paths(fresh_files(&request.out, since)));
+        Value::Object(out)
+    }
+
     /// Runs the task and waits for it.
     pub fn run(&self, request: &Request) -> Value {
         // A file written in the same second as the start still counts.
@@ -529,6 +616,11 @@ impl Delegates {
         let result = match request.to {
             Agent::Antigravity => self.antigravity(request, since),
             Agent::Codex => self.codex(request, since),
+            Agent::Claude => json!({
+                "agent": "claude",
+                "ok": false,
+                "error": "Claude Code is not a delegate.",
+            }),
         };
         self.running.fetch_sub(1, Ordering::SeqCst);
         result
@@ -567,7 +659,14 @@ impl Delegates {
     /// What `agy usage` reports for the account signed in to the Antigravity CLI.
     pub fn antigravity_usage(&self) -> Option<Value> {
         let exe = self.executable(Agent::Antigravity.binary())?;
-        let done = self.execute(&exe, &["usage".into()], &self.home, Duration::from_secs(30));
+        let done = self.execute(
+            &exe,
+            &["usage".into()],
+            &self.home,
+            Duration::from_secs(30),
+            self.child_env(),
+            None,
+        );
         let rows: Vec<Value> = done
             .stdout
             .lines()

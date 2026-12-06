@@ -1,0 +1,489 @@
+//! `relay remote`: who may talk to the server, and what a paired device can make it do. Turns
+//! run through a stand-in runner that records what it was asked.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use relay_cli::delegate::Agent;
+use relay_cli::remote::{
+    AccountChoice, Config, Incoming, PAIR_TTL_MS, Remote, RemoteFiles, Reply, Turn, TurnRunner,
+    host_allowed,
+};
+use relay_cli::remote_server::serve;
+use serde_json::{Value, json};
+
+/// A turn as the runner saw it: agent, task, session to resume, account, read-only.
+type Seen = (String, String, Option<String>, Option<String>, bool);
+
+#[derive(Default)]
+struct Recorder {
+    turns: Mutex<Vec<Seen>>,
+    /// While set, a turn waits until its cancel flag or this is cleared.
+    hold: AtomicBool,
+}
+
+impl TurnRunner for Recorder {
+    fn run(&self, turn: &Turn) -> Value {
+        self.turns.lock().unwrap().push((
+            turn.agent.as_str().to_string(),
+            turn.request.task.clone(),
+            turn.request.resume.clone(),
+            turn.account.as_ref().map(|a| a.id.clone()),
+            turn.request.read_only,
+        ));
+        let cancel = turn.request.cancel.clone().unwrap();
+        while self.hold.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            turn.agent,
+            Agent::Claude,
+            "claude turns are refused in these tests"
+        );
+        json!({ "ok": true, "session": "native-1", "response": format!("did: {}", turn.request.task), "files": ["/x/a.png"] })
+    }
+    fn limits(&self) -> Result<Value, String> {
+        Ok(json!({ "accounts": [] }))
+    }
+}
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    files: RemoteFiles,
+    remote: Arc<Remote>,
+    runner: Arc<Recorder>,
+    now: Arc<AtomicI64>,
+}
+
+fn rig(accounts: Vec<AccountChoice>) -> Rig {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("projects");
+    std::fs::create_dir_all(root.join("app/deep")).unwrap();
+    std::fs::create_dir_all(root.join(".hidden")).unwrap();
+    std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+    let files = RemoteFiles {
+        dir: base.join("data/remote"),
+    };
+    let runner = Arc::new(Recorder::default());
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let clock = now.clone();
+    let remote = Remote::new(
+        files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![root.clone()],
+            accounts,
+        },
+        runner.clone(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    Rig {
+        _temp: temp,
+        root,
+        files,
+        remote,
+        runner,
+        now,
+    }
+}
+
+impl Rig {
+    fn send(&self, method: &str, path: &str, cookie: Option<&str>, body: Value) -> Reply {
+        self.remote.handle(&Incoming {
+            method,
+            path,
+            host: Some("127.0.0.1:8318"),
+            origin: None,
+            cookie,
+            marker: method == "POST",
+            body: &body.to_string(),
+        })
+    }
+    /// Pairs a device and returns its cookie.
+    fn paired(&self) -> String {
+        let code = self
+            .files
+            .new_pairing(self.now.load(Ordering::SeqCst))
+            .unwrap();
+        let reply = self.send(
+            "POST",
+            "/api/pair",
+            None,
+            json!({ "code": code, "name": "Phone" }),
+        );
+        assert_eq!(reply.status, 200);
+        reply.cookie.unwrap().split(';').next().unwrap().to_string()
+    }
+    fn wait_idle(&self, cookie: &str, id: &str) -> Value {
+        for _ in 0..500 {
+            let session = json_of(&self.send(
+                "GET",
+                &format!("/api/sessions/{id}"),
+                Some(cookie),
+                json!(null),
+            ));
+            if session["running"] == false {
+                return session;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the session never finished");
+    }
+}
+
+fn json_of(reply: &Reply) -> Value {
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+#[test]
+fn only_the_names_the_server_listens_on_are_answered() {
+    assert!(host_allowed(Some("127.0.0.1:8318"), "127.0.0.1"));
+    assert!(host_allowed(Some("localhost"), "127.0.0.1"));
+    assert!(host_allowed(
+        Some("100.101.102.103:8318"),
+        "100.101.102.103"
+    ));
+    assert!(host_allowed(
+        Some("mac.tail1234.ts.net:8318"),
+        "100.101.102.103"
+    ));
+    assert!(!host_allowed(Some("mac.tail1234.ts.net"), "127.0.0.1"));
+    assert!(!host_allowed(Some("evil.example"), "127.0.0.1"));
+    assert!(!host_allowed(Some("192.168.1.5:8318"), "100.101.102.103"));
+    assert!(!host_allowed(None, "127.0.0.1"));
+    let r = rig(Vec::new());
+    let reply = r.remote.handle(&Incoming {
+        method: "GET",
+        path: "/",
+        host: Some("evil.example"),
+        origin: None,
+        cookie: None,
+        marker: false,
+        body: "",
+    });
+    assert_eq!(reply.status, 403);
+}
+
+#[test]
+fn nothing_but_the_page_and_pairing_is_served_to_a_device_that_is_not_paired() {
+    let r = rig(Vec::new());
+    let page = r.send("GET", "/", None, json!(null));
+    assert_eq!(page.status, 200);
+    assert!(page.content_type.starts_with("text/html"));
+    for path in ["/api/state", "/api/limits", "/api/sessions/abc"] {
+        assert_eq!(r.send("GET", path, None, json!(null)).status, 401, "{path}");
+    }
+    let start = json!({ "agent": "codex", "folder": r.root, "prompt": "x" });
+    assert_eq!(
+        r.send("POST", "/api/sessions", None, start.clone()).status,
+        401
+    );
+    assert_eq!(
+        r.send("POST", "/api/sessions", Some("relay_device=abc.def"), start)
+            .status,
+        401
+    );
+    assert!(r.runner.turns.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_pairing_code_works_once_for_five_minutes_and_gives_up_after_five_wrong_tries() {
+    let r = rig(Vec::new());
+    let code = r.files.new_pairing(1_000_000).unwrap();
+    let wrong = r.send(
+        "POST",
+        "/api/pair",
+        None,
+        json!({ "code": "nope", "name": "x" }),
+    );
+    assert_eq!(wrong.status, 401);
+    let ok = r.send(
+        "POST",
+        "/api/pair",
+        None,
+        json!({ "code": code, "name": "Phone" }),
+    );
+    assert_eq!(ok.status, 200);
+    let cookie = ok.cookie.unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    // Only a hash of the device's secret is stored.
+    let stored = std::fs::read_to_string(r.files.dir.join("devices.json")).unwrap();
+    let secret = cookie.split(';').next().unwrap().split('.').nth(1).unwrap();
+    assert!(!stored.contains(secret));
+    assert_eq!(
+        r.send(
+            "POST",
+            "/api/pair",
+            None,
+            json!({ "code": code, "name": "again" })
+        )
+        .status,
+        401
+    );
+
+    let late = r.files.new_pairing(1_000_000).unwrap();
+    r.now.store(1_000_000 + PAIR_TTL_MS + 1, Ordering::SeqCst);
+    assert_eq!(
+        r.send(
+            "POST",
+            "/api/pair",
+            None,
+            json!({ "code": late, "name": "x" })
+        )
+        .status,
+        401
+    );
+
+    let guarded = r.files.new_pairing(r.now.load(Ordering::SeqCst)).unwrap();
+    for _ in 0..5 {
+        r.send(
+            "POST",
+            "/api/pair",
+            None,
+            json!({ "code": "guess", "name": "x" }),
+        );
+    }
+    assert_eq!(
+        r.send(
+            "POST",
+            "/api/pair",
+            None,
+            json!({ "code": guarded, "name": "x" })
+        )
+        .status,
+        401
+    );
+    assert_eq!(r.files.devices().len(), 1);
+}
+
+#[test]
+fn a_post_from_another_site_or_without_the_page_s_header_is_refused() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    let body = json!({ "agent": "codex", "folder": r.root, "prompt": "x" }).to_string();
+    let post = |origin: Option<&str>, marker: bool| {
+        r.remote
+            .handle(&Incoming {
+                method: "POST",
+                path: "/api/sessions",
+                host: Some("127.0.0.1:8318"),
+                origin,
+                cookie: Some(&cookie),
+                marker,
+                body: &body,
+            })
+            .status
+    };
+    assert_eq!(post(None, false), 403);
+    assert_eq!(post(Some("https://evil.example"), true), 403);
+    assert!(r.runner.turns.lock().unwrap().is_empty());
+    assert_eq!(post(Some("http://127.0.0.1:8318"), true), 200);
+}
+
+#[test]
+fn a_session_runs_each_message_as_one_turn_and_continues_the_agent_s_own_conversation() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    let state = json_of(&r.send("GET", "/api/state", Some(&cookie), json!(null)));
+    let app = r.root.join("app").to_string_lossy().into_owned();
+    assert_eq!(state["folders"], json!([r.root.to_string_lossy(), app]));
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        Some(&cookie),
+        json!({ "agent": "codex", "folder": app, "readOnly": true, "prompt": "  Fix the test.\nKeep it small.  " }),
+    );
+    assert_eq!(made.status, 200, "{}", made.body);
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let session = r.wait_idle(&cookie, &id);
+    assert_eq!(session["messages"][0]["role"], "user");
+    assert_eq!(session["messages"][1]["role"], "agent");
+    assert_eq!(
+        session["messages"][1]["text"],
+        "did: Fix the test.\nKeep it small."
+    );
+    assert_eq!(session["messages"][1]["files"], json!(["/x/a.png"]));
+
+    let next = r.send(
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        Some(&cookie),
+        json!({ "prompt": "And the docs." }),
+    );
+    assert_eq!(next.status, 200);
+    r.wait_idle(&cookie, &id);
+    let turns = r.runner.turns.lock().unwrap().clone();
+    assert_eq!(
+        turns,
+        vec![
+            (
+                "codex".into(),
+                "Fix the test.\nKeep it small.".into(),
+                None,
+                None,
+                true
+            ),
+            (
+                "codex".into(),
+                "And the docs.".into(),
+                Some("native-1".into()),
+                None,
+                true
+            ),
+        ]
+    );
+    // The conversation is still there after the server starts again.
+    let again = Remote::new(
+        r.files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![r.root.clone()],
+            accounts: Vec::new(),
+        },
+        r.runner.clone(),
+        Arc::new(|| 0),
+    );
+    let kept = again.handle(&Incoming {
+        method: "GET",
+        path: &format!("/api/sessions/{id}"),
+        host: Some("localhost"),
+        origin: None,
+        cookie: Some(&cookie),
+        marker: false,
+        body: "",
+    });
+    assert_eq!(json_of(&kept)["messages"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn a_session_opens_only_in_an_allowed_folder_and_claude_only_as_an_allowed_account() {
+    let r = rig(vec![AccountChoice {
+        id: "acc-1".into(),
+        name: "Personal".into(),
+    }]);
+    let cookie = r.paired();
+    let start = |body: Value| r.send("POST", "/api/sessions", Some(&cookie), body).status;
+    let outside = r.root.parent().unwrap().join("elsewhere");
+    assert_eq!(
+        start(json!({ "agent": "codex", "folder": outside, "prompt": "x" })),
+        400
+    );
+    assert_eq!(
+        start(json!({ "agent": "codex", "folder": r.root.join("app/deep"), "prompt": "x" })),
+        400
+    );
+    assert_eq!(
+        start(
+            json!({ "agent": "codex", "folder": r.root.join("app/../../elsewhere"), "prompt": "x" })
+        ),
+        400
+    );
+    assert_eq!(
+        start(json!({ "agent": "gemini", "folder": r.root, "prompt": "x" })),
+        400
+    );
+    assert_eq!(
+        start(json!({ "agent": "codex", "folder": r.root, "prompt": "  " })),
+        400
+    );
+    assert_eq!(
+        start(json!({ "agent": "claude", "account": "Work", "folder": r.root, "prompt": "x" })),
+        403
+    );
+    assert_eq!(
+        start(json!({ "agent": "claude", "folder": r.root, "prompt": "x" })),
+        403
+    );
+    assert!(r.runner.turns.lock().unwrap().is_empty());
+    let state = json_of(&r.send("GET", "/api/state", Some(&cookie), json!(null)));
+    assert_eq!(state["accounts"], json!(["Personal"]));
+    assert_eq!(state["sessions"], json!([]));
+}
+
+#[test]
+fn a_working_session_takes_no_second_message_and_can_be_stopped_and_a_revoked_device_is_out() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    r.runner.hold.store(true, Ordering::SeqCst);
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        Some(&cookie),
+        json!({ "agent": "antigravity", "folder": r.root, "prompt": "long job" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let busy = r.send(
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        Some(&cookie),
+        json!({ "prompt": "more" }),
+    );
+    assert_eq!(busy.status, 409);
+    assert_eq!(
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/stop"),
+            Some(&cookie),
+            json!({})
+        )
+        .status,
+        200
+    );
+    let session = r.wait_idle(&cookie, &id);
+    assert_eq!(session["messages"][1]["text"], "Stopped.");
+    assert_eq!(
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/stop"),
+            Some(&cookie),
+            json!({})
+        )
+        .status,
+        409
+    );
+
+    r.files.save_devices(&[]).unwrap();
+    assert_eq!(
+        r.send("GET", "/api/state", Some(&cookie), json!(null))
+            .status,
+        401
+    );
+}
+
+#[test]
+fn the_server_answers_over_a_real_socket_with_headers_that_keep_the_page_to_itself() {
+    let r = rig(Vec::new());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (remote, flag) = (r.remote.clone(), stop.clone());
+    let server = std::thread::spawn(move || serve(remote, listener, flag).unwrap());
+    let ask = |request: String| {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    };
+    let page = ask(format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("content-security-policy: default-src 'none'"));
+    assert!(page.contains("x-frame-options: DENY"));
+    assert!(page.contains("<title>Relay</title>"));
+    let api = ask(format!(
+        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(api.starts_with("HTTP/1.1 401"), "{api}");
+    let other =
+        ask("GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".to_string());
+    assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
