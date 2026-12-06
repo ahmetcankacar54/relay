@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use relay_core::profile_lock::{ProfileLockKind, acquire_profile_lock};
-use relay_core::shared::proxy_url::gateway_host_allowed;
+use relay_core::remote_notify::{FetchRequest, RemoteRequest, default_fetch};
+use relay_core::shared::proxy_url::{gateway_host_allowed, is_loopback_host};
 use relay_core::shared::types::AccountProvider;
 use relay_core::store::Store;
 use relay_i18n::{Args, Locale};
@@ -25,7 +26,9 @@ use crate::i18n::T;
 use crate::io::{CliError, CliIo, exit};
 use crate::mcp::Tools;
 use crate::output::table;
-use crate::remote::{AccountChoice, Config, Remote, RemoteFiles, Turn, TurnRunner, real_root};
+use crate::remote::{
+    AccountChoice, Config, Notify, Remote, RemoteFiles, Turn, TurnRunner, real_root,
+};
 use crate::remote_server::serve;
 
 pub const DEFAULT_PORT: u16 = 8318;
@@ -87,6 +90,40 @@ impl TurnRunner for CliRunner {
     }
 }
 
+/// Posts one line to an ntfy topic when a turn ends: which agent, and whether it went well.
+/// The URL is https, or http to this computer, as Relay's other notifications require.
+fn notifier(url: &str, t: T) -> Result<Notify, CliError> {
+    let refused = || CliError::new(t.t("remote.theNotifyAddressMustBeHttps"), exit::USAGE);
+    let url = reqwest::Url::parse(url.trim()).map_err(|_| refused())?;
+    let local = url.scheme() == "http" && url.host_str().is_some_and(is_loopback_host);
+    if url.scheme() != "https" && !local {
+        return Err(refused());
+    }
+    Ok(Arc::new(move |agent: &str, ok: bool| {
+        let id = if ok {
+            "remote.finishedATurn"
+        } else {
+            "remote.stoppedWithAProblem"
+        };
+        let request = RemoteRequest {
+            body: t.f(id, Args::new().set("agent", agent)),
+            headers: vec![
+                ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                ("Title".into(), "Relay".into()),
+                ("Tags".into(), "relay".into()),
+            ],
+        };
+        let url = url.clone();
+        std::thread::spawn(move || {
+            let _ = default_fetch(&FetchRequest {
+                url: &url,
+                request: &request,
+                timeout: std::time::Duration::from_secs(10),
+            });
+        });
+    }))
+}
+
 fn usage(t: T) -> CliError {
     CliError::new(t.t("remote.usageRelayRemote"), exit::USAGE)
 }
@@ -139,6 +176,10 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
             name: account.name.clone(),
         });
     }
+    let notify = match flags.str("notify") {
+        Some(url) => Some(notifier(url, t)?),
+        None => None,
+    };
     let asked = flags.str("root").map_or(io.cwd.clone(), PathBuf::from);
     let root = real_root(&asked).ok_or_else(|| usage(t))?;
     confirm(
@@ -185,6 +226,7 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
             bind: host,
             roots: vec![root],
             accounts,
+            notify,
         },
         runner,
         Arc::new(move || now()),

@@ -202,6 +202,13 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
 - **Permissions:** a remote turn cannot answer a permission prompt. Turns run in each CLI's sandbox
   (`claude --permission-mode acceptEdits`, `codex -s workspace-write`, `agy --sandbox`), or read-only
   when the session was started that way; a step that needed more is skipped and the answer says so.
+- **A notification when a turn ends:** `--notify https://ntfy.sh/<your-topic>` posts one line to an
+  [ntfy](https://ntfy.sh) topic when a turn finishes by itself or stops with a problem. It says
+  which agent, never anything from the conversation. The address must be `https://`.
+- **Limits:** at most four turns run at once, and the limits screen reads the accounts again at most
+  once a minute.
+- **Tailnet names:** a device that pairs through the computer's `…ts.net` name is answered on that
+  name and on the address itself, not on another name that points here.
 
 Starting it asks for confirmation (`--yes` in a script): a paired device can make agents change
 files and run commands in the folders you opened.
@@ -227,7 +234,7 @@ files and run commands in the folders you opened.
 | `relay tokens [--days 7\|30\|90] [--account <name>] [--json]` | Daily token usage recorded by Relay.app. |
 | `relay doctor [--json]` | Check the setup. |
 | `relay mcp` | Tools for coding agents over MCP: limits, delegate. |
-| `relay remote start [--host <address>] [--port <n>] [--accounts <a,b>] [--root <folder>]` | Serve agent sessions to your own paired devices. |
+| `relay remote start [--host <address>] [--port <n>] [--accounts <a,b>] [--root <folder>] [--notify <ntfy-url>]` | Serve agent sessions to your own paired devices. |
 | `relay remote pair` / `devices` / `revoke <id>` | Print a new pairing link, list paired devices, remove one. |
 | `relay statusline [--color]` | The line Claude Code shows under its prompt (reads Claude Code's JSON on stdin). |
 | `relay statusline install` / `uninstall` | Add Relay to Claude Code's status line, or take it out. |

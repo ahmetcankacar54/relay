@@ -60,6 +60,7 @@ struct Rig {
     remote: Arc<Remote>,
     runner: Arc<Recorder>,
     now: Arc<AtomicI64>,
+    notices: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 fn rig(accounts: Vec<AccountChoice>) -> Rig {
@@ -75,12 +76,17 @@ fn rig(accounts: Vec<AccountChoice>) -> Rig {
     let runner = Arc::new(Recorder::default());
     let now = Arc::new(AtomicI64::new(1_000_000));
     let clock = now.clone();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let seen = notices.clone();
+    let notify: relay_cli::remote::Notify =
+        Arc::new(move |agent: &str, ok: bool| seen.lock().unwrap().push((agent.to_string(), ok)));
     let remote = Remote::new(
         files.clone(),
         Config {
             bind: "127.0.0.1".into(),
             roots: vec![root.clone()],
             accounts,
+            notify: Some(notify),
         },
         runner.clone(),
         Arc::new(move || clock.load(Ordering::SeqCst)),
@@ -92,6 +98,7 @@ fn rig(accounts: Vec<AccountChoice>) -> Rig {
         remote,
         runner,
         now,
+        notices,
     }
 }
 
@@ -347,6 +354,7 @@ fn a_session_runs_each_message_as_one_turn_and_continues_the_agent_s_own_convers
             bind: "127.0.0.1".into(),
             roots: vec![r.root.clone()],
             accounts: Vec::new(),
+            notify: None,
         },
         r.runner.clone(),
         Arc::new(|| 0),
@@ -526,6 +534,7 @@ fn only_a_few_turns_run_at_once_and_a_session_outside_today_s_folder_does_not_ru
             bind: "127.0.0.1".into(),
             roots: vec![other],
             accounts: Vec::new(),
+            notify: None,
         },
         r.runner.clone(),
         Arc::new(|| 0),
@@ -567,4 +576,184 @@ fn an_origin_on_another_port_or_scheme_is_another_site() {
         assert_eq!(reply.status, 403, "{origin}");
     }
     assert!(r.runner.turns.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_turn_that_ends_by_itself_is_told_without_its_text_and_a_stopped_one_is_not() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        Some(&cookie),
+        json!({ "agent": "codex", "folder": r.root, "prompt": "secret plan" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.wait_idle(&cookie, &id);
+    assert_eq!(
+        *r.notices.lock().unwrap(),
+        vec![("codex".to_string(), true)]
+    );
+    r.runner.hold.store(true, Ordering::SeqCst);
+    r.send(
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        Some(&cookie),
+        json!({ "prompt": "more" }),
+    );
+    r.send(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&cookie),
+        json!({}),
+    );
+    r.wait_idle(&cookie, &id);
+    assert_eq!(r.notices.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_tailnet_name_is_answered_only_for_the_device_that_paired_through_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let files = RemoteFiles {
+        dir: base.join("remote"),
+    };
+    let remote = Remote::new(
+        files.clone(),
+        Config {
+            bind: "100.101.102.103".into(),
+            roots: vec![base.clone()],
+            accounts: Vec::new(),
+            notify: None,
+        },
+        Arc::new(Recorder::default()),
+        Arc::new(|| 0),
+    );
+    let ask = |method: &str, path: &str, host: &str, cookie: Option<&str>, body: &str| {
+        remote.handle(&Incoming {
+            method,
+            path,
+            host: Some(host),
+            origin: None,
+            cookie,
+            marker: method == "POST",
+            body,
+        })
+    };
+    let code = files.new_pairing(0).unwrap();
+    let paired = ask(
+        "POST",
+        "/api/pair",
+        "mac.tail1.ts.net:8318",
+        None,
+        &json!({ "code": code, "name": "Phone" }).to_string(),
+    );
+    assert_eq!(paired.status, 200);
+    let cookie = paired
+        .cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        ask(
+            "GET",
+            "/api/state",
+            "mac.tail1.ts.net:8318",
+            Some(&cookie),
+            ""
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        ask(
+            "GET",
+            "/api/state",
+            "100.101.102.103:8318",
+            Some(&cookie),
+            ""
+        )
+        .status,
+        200
+    );
+    // Another name that points here, as a rebinding page would use.
+    assert_eq!(
+        ask(
+            "GET",
+            "/api/state",
+            "evil.tail9.ts.net:8318",
+            Some(&cookie),
+            ""
+        )
+        .status,
+        401
+    );
+}
+
+#[test]
+fn limits_are_read_once_a_minute_at_most() {
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl TurnRunner for Counting {
+        fn run(&self, _: &Turn) -> Value {
+            json!({})
+        }
+        fn limits(&self) -> Result<Value, String> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "read": n }))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let files = RemoteFiles {
+        dir: base.join("remote"),
+    };
+    let now = Arc::new(AtomicI64::new(0));
+    let clock = now.clone();
+    let remote = Remote::new(
+        files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![base.clone()],
+            accounts: Vec::new(),
+            notify: None,
+        },
+        Arc::new(Counting(Default::default())),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    let code = files.new_pairing(0).unwrap();
+    let body = json!({ "code": code, "name": "Phone" }).to_string();
+    let paired = remote.handle(&Incoming {
+        method: "POST",
+        path: "/api/pair",
+        host: Some("localhost"),
+        origin: None,
+        cookie: None,
+        marker: true,
+        body: &body,
+    });
+    let cookie = paired
+        .cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let read = || {
+        json_of(&remote.handle(&Incoming {
+            method: "GET",
+            path: "/api/limits",
+            host: Some("localhost"),
+            origin: None,
+            cookie: Some(&cookie),
+            marker: false,
+            body: "",
+        }))["read"]
+            .clone()
+    };
+    assert_eq!(read(), 0);
+    assert_eq!(read(), 0);
+    now.store(60_001, Ordering::SeqCst);
+    assert_eq!(read(), 1);
 }

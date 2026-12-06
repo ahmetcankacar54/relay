@@ -496,3 +496,23 @@ fn stopping_a_task_ends_what_the_cli_started_too() {
         "the wrapper's child is still running"
     );
 }
+
+#[test]
+fn files_written_in_subfolders_are_reported_and_tool_folders_are_not() {
+    let m = Machine::new();
+    m.script(
+        "codex",
+        "while [ $# -gt 0 ]; do [ \"$1\" = \"-o\" ] && last=\"$2\"; shift; done\nprintf 'done\\n' > \"$last\"\nmkdir -p src/deep node_modules/x .cache && printf a > src/deep/new.rs && printf b > node_modules/x/i.js && printf c > .cache/t\necho '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'",
+    );
+    let result = m.delegates().run(&m.request(Agent::Codex, "x"));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        files(&result),
+        vec![
+            m.work
+                .join("src/deep/new.rs")
+                .to_string_lossy()
+                .into_owned()
+        ]
+    );
+}

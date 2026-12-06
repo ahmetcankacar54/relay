@@ -205,33 +205,61 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Files directly in `dir` (not hidden) changed at or after `since`.
-fn fresh_files(dir: &Path, since: SystemTime) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+/// How far below the folder changed files are looked for, and how many are reported.
+const FILE_DEPTH: usize = 4;
+const MAX_FILES: usize = 200;
+
+fn changed_since(path: &Path, since: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|at| at >= since)
+}
+
+/// Files in `dir` and up to `depth` folders below it changed at or after `since`. Hidden
+/// entries, links and the folders tools fill by themselves are left out.
+fn fresh_files_to(dir: &Path, since: SystemTime, depth: usize, found: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            let visible = path
-                .file_name()
-                .is_some_and(|n| !n.to_string_lossy().starts_with('.'));
-            let fresh = std::fs::metadata(path)
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| m.modified().ok())
-                .is_some_and(|at| at >= since);
-            visible && fresh
-        })
         .collect();
-    found.sort();
+    entries.sort();
+    for path in entries {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') || found.len() >= MAX_FILES {
+            continue;
+        }
+        let Ok(kind) = std::fs::symlink_metadata(&path).map(|m| m.file_type()) else {
+            continue;
+        };
+        if kind.is_dir() {
+            if depth > 0 && !["node_modules", "target", "__pycache__"].contains(&name.as_str()) {
+                fresh_files_to(&path, since, depth - 1, found);
+            }
+        } else if kind.is_file() && changed_since(&path, since) {
+            found.push(path);
+        }
+    }
+}
+
+fn fresh_files(dir: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    fresh_files_to(dir, since, FILE_DEPTH, &mut found);
     found
 }
 
 /// Copies what the delegate left in its own folder into `out`, unless it is already there.
 fn gather(own: &Path, out: &Path, since: SystemTime) -> Vec<PathBuf> {
     let mut gathered = Vec::new();
-    for file in fresh_files(own, since) {
+    let mut left = Vec::new();
+    fresh_files_to(own, since, 0, &mut left);
+    for file in left {
         let Some(name) = file.file_name() else {
             continue;
         };
@@ -242,8 +270,10 @@ fn gather(own: &Path, out: &Path, since: SystemTime) -> Vec<PathBuf> {
             .flatten()
             .map(|e| e.path())
             .find(|p| {
+                // The delegate's own copy: same kind and size, written during this task.
                 p.extension() == file.extension()
-                    && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size)
+                    && changed_since(p, since)
+                    && std::fs::metadata(p).is_ok_and(|m| m.len() == size)
             });
         if let Some(existing) = already {
             gathered.push(existing);
@@ -271,11 +301,15 @@ fn paths(mut files: Vec<PathBuf>) -> Value {
 impl Delegates {
     pub fn new(env: Env) -> Arc<Delegates> {
         let home = home_of(&env);
-        let fallback = vec![
+        let mut fallback = vec![
             home.join(".local/bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ];
+        // Where npm puts a global install's launchers on Windows.
+        if let Some(roaming) = env_get(&env, "APPDATA").filter(|v| !v.is_empty()) {
+            fallback.push(PathBuf::from(roaming).join("npm"));
+        }
         Delegates::with_fallback(env, fallback)
     }
 
@@ -293,10 +327,14 @@ impl Delegates {
 
     /// The CLI on PATH, else where its installer puts it (an app's PATH is often short).
     fn executable(&self, name: &str) -> Option<PathBuf> {
-        let file = if cfg!(windows) {
-            format!("{name}.exe")
+        // On Windows an npm install is a .cmd launcher, a native one an .exe.
+        let files: Vec<String> = if cfg!(windows) {
+            ["exe", "cmd", "bat"]
+                .iter()
+                .map(|ext| format!("{name}.{ext}"))
+                .collect()
         } else {
-            name.to_string()
+            vec![name.to_string()]
         };
         let on_path = env_get(&self.env, "PATH")
             .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
@@ -304,7 +342,12 @@ impl Delegates {
         on_path
             .into_iter()
             .chain(self.fallback.iter().cloned())
-            .map(|dir| dir.join(&file))
+            .flat_map(|dir| {
+                files
+                    .iter()
+                    .map(move |file| dir.join(file))
+                    .collect::<Vec<_>>()
+            })
             .find(|candidate| candidate.is_file())
     }
 

@@ -59,6 +59,9 @@ pub struct Device {
     pub name: String,
     pub hash: String,
     pub created_at: i64,
+    /// The tailnet name the device paired through; it is answered on that name only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,7 +126,7 @@ impl RemoteFiles {
         Ok(code)
     }
 
-    fn pair(&self, code: &str, name: &str, now: i64) -> Option<String> {
+    fn pair(&self, code: &str, name: &str, now: i64, host: Option<String>) -> Option<String> {
         let _one = lock(&PAIRING);
         let mut pairing: Pairing = self.read("pairing.json")?;
         let file = self.dir.join("pairing.json");
@@ -144,6 +147,7 @@ impl RemoteFiles {
             name: name.chars().take(60).collect(),
             hash: sha(&secret),
             created_at: now,
+            host,
         });
         self.save_devices(&devices).ok()?;
         Some(format!("{id}.{secret}"))
@@ -176,7 +180,14 @@ pub struct Config {
     pub roots: Vec<PathBuf>,
     /// Claude accounts allowed here; none means no Claude Code sessions.
     pub accounts: Vec<AccountChoice>,
+    /// Told when a turn ends by itself: the agent's name and whether it went well. Never any
+    /// text of the conversation.
+    pub notify: Option<Notify>,
 }
+
+pub type Notify = Arc<dyn Fn(&str, bool) + Send + Sync>;
+/// How long limits read for one device's screen are shown again without reading.
+const LIMITS_TTL_MS: i64 = 60_000;
 
 /// One turn for the vendor CLI: the remote's only way to make an agent do anything.
 pub struct Turn {
@@ -295,6 +306,7 @@ pub struct Remote {
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     sessions: Mutex<Vec<Session>>,
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    limits: Mutex<Option<(i64, Value)>>,
 }
 
 impl Remote {
@@ -316,6 +328,7 @@ impl Remote {
             now,
             sessions: Mutex::new(sessions),
             cancels: Mutex::new(HashMap::new()),
+            limits: Mutex::new(None),
         })
     }
 
@@ -347,7 +360,7 @@ impl Remote {
     }
 
     fn folder(&self, asked: &str) -> Option<PathBuf> {
-        let folder = std::fs::canonicalize(asked).ok().filter(|f| f.is_dir())?;
+        let folder = real_root(Path::new(asked))?;
         self.config
             .roots
             .iter()
@@ -474,8 +487,10 @@ impl Remote {
                     .collect()
             })
             .unwrap_or_default();
+        let mut agent = None;
         let mut sessions = lock(&self.sessions);
         if let Some(session) = sessions.iter_mut().find(|s| s.id == id) {
+            agent = Some(session.agent.clone());
             if !text("session").is_empty() {
                 session.native = Some(text("session").to_string());
             }
@@ -491,6 +506,11 @@ impl Remote {
             session.messages.drain(..extra);
         }
         self.save(&sessions);
+        drop(sessions);
+        // Someone who pressed Stop is looking at the page already.
+        if let (Some(notify), Some(agent), false) = (&self.config.notify, agent, stopped) {
+            notify(&agent, ok);
+        }
     }
 
     fn create(self: &Arc<Self>, body: &Value) -> Result<Value, Reply> {
@@ -617,7 +637,14 @@ impl Remote {
         if (request.method, api) == ("POST", "pair") {
             let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
             let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
-            return match self.files.pair(text("code"), text("name"), (self.now)()) {
+            let tailnet = request
+                .host
+                .map(host_name)
+                .filter(|name| name.ends_with(".ts.net"));
+            return match self
+                .files
+                .pair(text("code"), text("name"), (self.now)(), tailnet)
+            {
                 Some(token) => Reply {
                     cookie: Some(format!(
                         "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
@@ -627,15 +654,32 @@ impl Remote {
                 None => refuse(401, "That pairing code is not valid any more."),
             };
         }
-        if self.files.device(request.cookie).is_none() {
+        let Some(device) = self.files.device(request.cookie) else {
+            return refuse(401, "This device is not paired.");
+        };
+        // A tailnet name is answered only for the device that paired through it.
+        let name = request.host.map(host_name).unwrap_or_default();
+        if name.ends_with(".ts.net") && device.host.as_deref() != Some(name.as_str()) {
             return refuse(401, "This device is not paired.");
         }
         match (request.method, api) {
             ("GET", "state") => reply(200, self.state()),
-            ("GET", "limits") => match self.runner.limits() {
-                Ok(limits) => reply(200, limits),
-                Err(message) => refuse(502, &message),
-            },
+            ("GET", "limits") => {
+                let mut cached = lock(&self.limits);
+                let now = (self.now)();
+                if let Some((at, limits)) = cached.as_ref()
+                    && now - at < LIMITS_TTL_MS
+                {
+                    return reply(200, limits.clone());
+                }
+                match self.runner.limits() {
+                    Ok(limits) => {
+                        *cached = Some((now, limits.clone()));
+                        reply(200, limits)
+                    }
+                    Err(message) => refuse(502, &message),
+                }
+            }
             ("POST", "sessions") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
                 match self.create(&body) {
@@ -664,5 +708,7 @@ impl Remote {
 
 /// The folder the server may open sessions in, as a real path.
 pub fn real_root(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
+    relay_core::fs_util::real_path(path)
+        .ok()
+        .filter(|p| p.is_dir())
 }

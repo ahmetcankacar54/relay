@@ -59,7 +59,8 @@ network. It does not protect them from programs running as your own user:
   pairing link as a password. The page is plain HTTP: on a Tailscale address the
   tailnet encrypts it, and Relay does not offer it on any other network. The
   text of a remote session leaves this computer for the paired device; nothing
-  else Relay sends off the device carries conversation text.
+  else Relay sends off the device carries conversation text. The optional
+  `--notify` post names the agent and whether its turn went well, nothing more.
 
 Reports that need code already running as the same user, physical access to an
 unlocked session, or a compromised operating system are outside this model.
