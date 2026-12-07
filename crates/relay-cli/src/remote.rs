@@ -34,6 +34,47 @@ static PAIRING: Mutex<()> = Mutex::new(());
 const MAX_FOLDERS: usize = 300;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const INDEX: &str = include_str!("remote.html");
+/// What a phone needs to put the page on its home screen as an app.
+const MANIFEST: &str = r##"{"name":"Relay","short_name":"Relay","start_url":"/","display":"standalone","background_color":"#161513","theme_color":"#161513","icons":[{"src":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23b4532a'/%3E%3Cpath d='M176 144h104a72 72 0 0 1 22 140l50 84h-56l-44-78h-28v78h-48zm48 44v58h52a29 29 0 0 0 0-58z' fill='%23fff'/%3E%3C/svg%3E","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
+/// How much of a folder's changes one answer carries.
+const MAX_DIFF: usize = 300 * 1024;
+
+/// What changed in a session's folder since its last commit, as git tells it. Nothing is
+/// run from the repository's own configuration: no external diff, no text conversion.
+fn changes(folder: &Path) -> Value {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(["-c", "core.fsmonitor=false", "-c", "diff.external="])
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let Some(status) = git(&["status", "--short", "--untracked-files=all"]) else {
+        return json!({ "repository": false });
+    };
+    let diff = git(&[
+        "diff",
+        "HEAD",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ])
+    .or_else(|| git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv"]))
+    .unwrap_or_default();
+    let cut = diff.len() > MAX_DIFF;
+    let diff: String = if cut {
+        diff.chars().take(MAX_DIFF).collect()
+    } else {
+        diff
+    };
+    json!({ "repository": true, "status": status, "diff": diff, "truncated": cut })
+}
 
 pub fn sha(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -866,6 +907,16 @@ impl Remote {
                 }
                 reply(200, shown)
             }
+            ("GET", "changes") => {
+                let folder = lock(&self.sessions)
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| self.folder(&s.folder));
+                match folder {
+                    Some(folder) => reply(200, changes(&folder)),
+                    None => refuse(404, "No such session."),
+                }
+            }
             ("POST", "approve") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
                 self.approve(id, &body)
@@ -907,6 +958,14 @@ impl Remote {
                 status: 200,
                 content_type: "text/html; charset=utf-8",
                 body: INDEX.to_string(),
+                cookie: None,
+            };
+        }
+        if request.method == "GET" && path == "/manifest.webmanifest" {
+            return Reply {
+                status: 200,
+                content_type: "application/manifest+json",
+                body: MANIFEST.to_string(),
                 cookie: None,
             };
         }

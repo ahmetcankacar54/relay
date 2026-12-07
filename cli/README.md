@@ -210,6 +210,14 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
 - **This computer's own sessions:** the Claude Code sessions of the allowed accounts in the open
   folders are listed too. You can read the last messages of one and continue it from the device. A
   session still open in a terminal is not locked: continue it from one place at a time.
+- **Changes:** a session's page shows what git says changed in its folder: the status and the diff
+  against the last commit.
+- **On the home screen:** the page can be added to a phone's home screen and opens like an app. An
+  iPhone keeps a home-screen app's sign-in apart from Safari's, so pair once more from inside it:
+  run `relay remote pair` and type the code after the `#` of the link.
+- **Starting by itself:** on macOS, `relay remote install` with the same options as `start` makes the
+  server start when you log in and start again if it stops; `relay remote uninstall` ends that. Its
+  output goes to `remote/server.log` in Relay's data folder.
 - **Model and images:** a session may name a model (any name its CLI takes), and a message may carry
   up to four images. They are kept in Relay's data folder under `remote/uploads`, and the agent is
   given their paths.
@@ -247,6 +255,7 @@ files and run commands in the folders you opened.
 | `relay mcp` | Tools for coding agents over MCP: limits, delegate. |
 | `relay remote start [--host <address>] [--port <n>] [--accounts <a,b>] [--root <folder>] [--notify <ntfy-url>]` | Serve agent sessions to your own paired devices. |
 | `relay remote pair` / `devices` / `revoke <id>` | Print a new pairing link, list paired devices, remove one. |
+| `relay remote install [options of start]` / `uninstall` | Start the server at login (macOS), or stop doing so. |
 | `relay statusline [--color]` | The line Claude Code shows under its prompt (reads Claude Code's JSON on stdin). |
 | `relay statusline install` / `uninstall` | Add Relay to Claude Code's status line, or take it out. |
 | `relay reset-vault [--yes]` | Start the vault over when its Keychain key is lost. |

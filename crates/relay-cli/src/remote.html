@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#161513">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Relay">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Relay</title>
 <style>
 :root { --bg:#f6f5f2; --card:#fff; --ink:#1c1b19; --mute:#6f6b63; --line:#e3e0d8; --accent:#b4532a; --bad:#a3271f; --ok:#2f6f4f; }
@@ -48,6 +54,8 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 .live.tool::before { content:"› "; }
 .ask { border:1px solid var(--accent); border-radius:12px; padding:12px; margin:0 0 12px; background:var(--card); }
 .ask pre { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.4 ui-monospace, Menlo, monospace; max-height:220px; overflow:auto; }
+.diff { font:12px/1.45 ui-monospace, Menlo, monospace; white-space:pre; overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:0 0 12px; }
+.diff .add { color:var(--ok); } .diff .del { color:var(--bad); } .diff .hunk { color:var(--mute); }
 .section { margin:18px 0 8px; font-size:13px; color:var(--mute); text-transform:none; }
 .pick { display:inline-flex; align-items:center; gap:8px; margin-top:14px; min-height:44px; color:var(--accent); }
 .pick input { position:absolute; opacity:0; width:1px; height:1px; }
@@ -58,6 +66,7 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 <header>
   <button class="plain" id="back" hidden aria-label="Back">‹</button>
   <h1 id="heading">Relay</h1>
+  <button class="plain" id="changesBtn" hidden></button>
   <button class="plain" id="limitsBtn" hidden></button>
   <button class="plain" id="newBtn" hidden></button>
 </header>
@@ -70,8 +79,8 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 </div></footer>
 <script>
 "use strict";
-const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", model:"Model (isteğe bağlı)", addImage:"Görsel ekle", images:"görsel", allow:"İzin ver", deny:"Reddet", asks:"şunu çalıştırmak istiyor", onComputer:"Bu bilgisayardaki oturumlar", continueHere:"Buradan devam et", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
-const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", model:"Model (optional)", addImage:"Add image", images:"image(s)", allow:"Allow", deny:"Deny", asks:"wants to run", onComputer:"Sessions on this computer", continueHere:"Continue here", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
+const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", model:"Model (isteğe bağlı)", addImage:"Görsel ekle", images:"görsel", allow:"İzin ver", deny:"Reddet", asks:"şunu çalıştırmak istiyor", changes:"Değişiklikler", noChanges:"Değişiklik yok.", noRepo:"Bu klasör bir git deposu değil.", cut:"Devamı gösterilmiyor.", code:"Eşleştirme kodu", onComputer:"Bu bilgisayardaki oturumlar", continueHere:"Buradan devam et", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
+const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", model:"Model (optional)", addImage:"Add image", images:"image(s)", allow:"Allow", deny:"Deny", asks:"wants to run", changes:"Changes", noChanges:"No changes.", noRepo:"This folder is not a git repository.", cut:"The rest is not shown.", code:"Pairing code", onComputer:"Sessions on this computer", continueHere:"Continue here", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
 const TURKISH = (navigator.language || "en").toLowerCase().startsWith("tr");
 const L = TURKISH ? TR : EN;
 const pct = (n) => TURKISH ? "%" + n : n + "%";
@@ -111,6 +120,7 @@ function chrome(heading, back, list) {
   $("back").hidden = !back;
   $("newBtn").hidden = $("limitsBtn").hidden = !list;
   $("composer").hidden = view !== "session";
+  $("changesBtn").hidden = view !== "session";
   if (view !== "list" && view !== "session") drawn = "";
   clearTimeout(timer);
 }
@@ -119,17 +129,17 @@ function when(ms) { return new Date(ms).toLocaleString([], { month:"short", day:
 
 function showPair() {
   view = "pair"; chrome("Relay", false, false);
-  const code = location.hash.slice(1);
+  const typed = el("input", { type:"text", ariaLabel:L.code, placeholder:L.code, value:location.hash.slice(1), autocapitalize:"off", autocomplete:"off", spellcheck:false });
   const name = el("input", { type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || "Browser" });
   const error = el("div", { className:"err" });
-  const go = el("button", { className:"primary", textContent:L.pair, disabled:!code });
+  const go = el("button", { className:"primary", textContent:L.pair });
   go.onclick = async () => {
     go.disabled = true;
-    try { await api("pair", { code, name: name.value }); history.replaceState(null, "", "/"); await showList(); }
+    try { await api("pair", { code: typed.value.trim().replace(/^.*#/, ""), name: name.value }); history.replaceState(null, "", "/"); await showList(); }
     catch (e) { error.textContent = e.message; go.disabled = false; }
   };
-  main.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", textContent: code ? "" : L.pairText }),
-    el("label", { textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
+  main.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", textContent: typed.value ? "" : L.pairText }),
+    el("label", { textContent:L.code }), typed, el("label", { textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
 }
 async function showList() {
   view = "list"; chrome(L.sessions, false, true);
@@ -234,6 +244,21 @@ async function showSession(id) {
     ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.working + "…")] : []));
   if (atEnd) window.scrollTo(0, document.body.scrollHeight);
 }
+async function showChanges() {
+  const id = current;
+  view = "changes"; chrome(L.changes, true, false);
+  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  const c = await api("sessions/" + id + "/changes");
+  if (view !== "changes") return;
+  if (!c.repository) { main.replaceChildren(el("p", { className:"note", textContent:L.noRepo })); return; }
+  if (!c.status.trim()) { main.replaceChildren(el("p", { className:"note", textContent:L.noChanges })); return; }
+  const lines = c.diff.split("\n").map((line) => el("div", {
+    className: line.startsWith("@@") ? "hunk" : line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "del" : "",
+    textContent: line || " ",
+  }));
+  main.replaceChildren(el("div", { className:"diff", textContent:c.status }), ...(c.diff ? [el("div", { className:"diff" }, ...lines)] : []),
+    ...(c.truncated ? [el("p", { className:"note", textContent:L.cut })] : []));
+}
 function approvalCard(id, ask) {
   const answer = (allow) => {
     yes.disabled = no.disabled = true;
@@ -264,7 +289,8 @@ async function showLimits() {
   }
   main.replaceChildren(...cards);
 }
-$("back").onclick = () => showList().catch(() => {});
+$("back").onclick = () => (view === "changes" ? showSession(current) : showList()).catch(() => {});
+$("changesBtn").textContent = L.changes; $("changesBtn").onclick = () => showChanges().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
 $("newBtn").textContent = L.newSession; $("newBtn").onclick = showNew;
 $("limitsBtn").textContent = L.limits; $("limitsBtn").onclick = () => showLimits().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
 $("send").textContent = L.send; $("stop").textContent = L.stop; $("prompt").placeholder = L.message; $("prompt").ariaLabel = L.message; $("back").ariaLabel = TURKISH ? "Geri" : "Back";

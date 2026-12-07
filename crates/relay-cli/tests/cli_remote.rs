@@ -1059,3 +1059,84 @@ fn the_computer_s_own_sessions_in_an_open_folder_can_be_read_and_continued() {
     );
     assert_eq!(request.cwd, r.root.join("app"));
 }
+
+#[test]
+fn a_session_s_folder_shows_what_git_says_changed_and_the_page_can_go_on_a_home_screen() {
+    let r = rich();
+    let app = r.root.join("app");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&app)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        json!({ "agent": "codex", "folder": app, "prompt": "x" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let changes = |id: &str| r.send("GET", &format!("/api/sessions/{id}/changes"), json!(null));
+    assert_eq!(json_of(&changes(&id)), json!({ "repository": false }));
+    git(&["init", "-q"]);
+    std::fs::write(app.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "first",
+    ]);
+    std::fs::write(app.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(app.join("new.txt"), "x").unwrap();
+    let shown = json_of(&changes(&id));
+    assert_eq!(shown["repository"], true);
+    assert_eq!(shown["status"], " M a.txt\n?? new.txt\n");
+    assert!(shown["diff"].as_str().unwrap().contains("+two"), "{shown}");
+    assert_eq!(shown["truncated"], false);
+    assert_eq!(changes("nope").status, 404);
+
+    let manifest = r.remote.handle(&Incoming {
+        method: "GET",
+        path: "/manifest.webmanifest",
+        host: Some("localhost"),
+        origin: None,
+        cookie: None,
+        marker: false,
+        body: "",
+    });
+    assert_eq!(manifest.content_type, "application/manifest+json");
+    assert_eq!(json_of(&manifest)["display"], "standalone");
+}
+
+#[test]
+fn the_login_item_runs_the_server_with_the_options_it_was_installed_with() {
+    let plist = relay_cli::commands::remote::agent_plist(
+        "/Users/a b/relay",
+        &["--host".into(), "100.1.2.3".into(), "--accounts".into(), "Me & <Work>".into()],
+        "/data/remote/server.log",
+        "/opt/homebrew/bin:/usr/bin",
+    );
+    for line in [
+        "<string>app.relay.remote</string>",
+        "    <string>/Users/a b/relay</string>\n    <string>remote</string>\n    <string>start</string>\n    <string>--yes</string>\n    <string>--host</string>\n    <string>100.1.2.3</string>",
+        "<string>Me &amp; &lt;Work&gt;</string>",
+        "<key>KeepAlive</key>\n  <true/>",
+        "<string>/data/remote/server.log</string>",
+        "<string>/opt/homebrew/bin:/usr/bin</string>",
+    ] {
+        assert!(plist.contains(line), "{line} in\n{plist}");
+    }
+}

@@ -292,11 +292,128 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
     Ok(exit::OK)
 }
 
+/// The label of the login item that keeps the server running.
+const AGENT: &str = "app.relay.remote";
+
+fn agent_file(io: &CliIo) -> PathBuf {
+    PathBuf::from(io.var("HOME").unwrap_or_default())
+        .join("Library/LaunchAgents")
+        .join(format!("{AGENT}.plist"))
+}
+
+/// The launchd job: `relay remote start --yes` with the given options, started at login and
+/// started again if it stops.
+pub fn agent_plist(exe: &str, options: &[String], log: &str, path: &str) -> String {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let arguments: String = [exe, "remote", "start", "--yes"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(options.iter().cloned())
+        .map(|a| format!("    <string>{}</string>\n", escape(&a)))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{AGENT}</string>\n  <key>ProgramArguments</key>\n  <array>\n{arguments}  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>{}</string>\n  </dict>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>ThrottleInterval</key>\n  <integer>30</integer>\n  <key>StandardOutPath</key>\n  <string>{log}</string>\n  <key>StandardErrorPath</key>\n  <string>{log}</string>\n</dict>\n</plist>\n",
+        escape(path),
+        log = escape(log),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> bool {
+    std::process::Command::new("/bin/launchctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn domain() -> String {
+    // SAFETY: getuid only reads the process's own user id.
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+/// Makes the server start when the owner logs in, with the options given now.
+#[cfg(target_os = "macos")]
+fn install(run: &CommandRun<'_>) -> CliResult<i32> {
+    let (io, t, flags) = (run.io, run.t, &run.parsed.flags);
+    let host = flags.str("host").unwrap_or("127.0.0.1").trim().to_string();
+    if !gateway_host_allowed(&host) {
+        return Err(CliError::new(t.t("proxy.use127001Localhost"), exit::USAGE).into());
+    }
+    let asked = flags.str("root").map_or(io.cwd.clone(), PathBuf::from);
+    let root = real_root(&asked).ok_or_else(|| usage(t))?;
+    confirm(
+        io,
+        t,
+        &[t.t("remote.aPairedDeviceCanStartCoding")],
+        flags.truthy("yes"),
+    )?;
+    let mut options = vec![
+        "--host".to_string(),
+        host,
+        "--root".to_string(),
+        root.to_string_lossy().into_owned(),
+    ];
+    for name in ["port", "accounts", "notify"] {
+        if let Some(value) = flags.str(name) {
+            options.extend([format!("--{name}"), value.to_string()]);
+        }
+    }
+    let dir = files(run)?.dir;
+    std::fs::create_dir_all(&dir)?;
+    let file = agent_file(io);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let plist = agent_plist(
+        &run.deps.self_exe.to_string_lossy(),
+        &options,
+        &dir.join("server.log").to_string_lossy(),
+        io.var("PATH").unwrap_or("/usr/bin:/bin"),
+    );
+    std::fs::write(&file, plist)?;
+    let target = format!("{}/{AGENT}", domain());
+    launchctl(&["bootout", &target]);
+    if !launchctl(&["bootstrap", &domain(), &file.to_string_lossy()]) {
+        return Err(CliError::new(t.t("remote.theLoginItemCouldNotBe"), exit::FAILED).into());
+    }
+    io.out(&t.t("remote.remoteSessionsNowStartWhenYou"));
+    Ok(exit::OK)
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall(run: &CommandRun<'_>) -> CliResult<i32> {
+    launchctl(&["bootout", &format!("{}/{AGENT}", domain())]);
+    let _ = std::fs::remove_file(agent_file(run.io));
+    run.io.out(&run.t.t("remote.remoteSessionsNoLongerStartBy"));
+    Ok(exit::OK)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install(run: &CommandRun<'_>) -> CliResult<i32> {
+    let _ = (agent_file(run.io), AGENT);
+    Err(CliError::new(run.t.t("remote.startingAtLoginIsForMacos"), exit::USAGE).into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uninstall(run: &CommandRun<'_>) -> CliResult<i32> {
+    install(run)
+}
+
 pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
     let (io, t) = (run.io, run.t);
     let positionals = &run.parsed.positionals;
     match positionals.first().map(String::as_str) {
         Some("start") if positionals.len() == 1 => start(run),
+        Some("install") if positionals.len() == 1 => install(run),
+        Some("uninstall") if positionals.len() == 1 => uninstall(run),
         Some("pair") if positionals.len() == 1 => {
             let code = files(run)?.new_pairing(io.now())?;
             let host = run.parsed.flags.str("host").unwrap_or("127.0.0.1");
