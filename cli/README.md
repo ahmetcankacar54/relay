@@ -203,10 +203,13 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   its words as they come.
 - **Permissions:** turns run in each CLI's sandbox (`claude --permission-mode acceptEdits`,
   `codex -s workspace-write`, `agy --sandbox`), or read-only when the session was started that way.
-  What Claude Code would ask at a terminal it asks on the device instead: the page shows the tool and
-  the command, and you allow or deny it. An unanswered question is a no after ten minutes. Codex and
-  Antigravity have no such question when run this way: a step their sandbox refuses is skipped and
-  the answer says so.
+  What an agent would ask at a terminal it asks on the device instead: the page shows the tool and
+  the command, and you allow or deny that one step. An unanswered question is a no after ten
+  minutes. For this a turn that may change files runs over the agent's own protocol: Claude Code
+  with a permission tool, Codex through `codex app-server`, Antigravity through `agy acp`. Codex asks
+  for network access and for writes outside the folder; Antigravity asks before every shell command,
+  and again, marked "outside the sandbox", when its sandbox stopped the command. A read-only session
+  asks nothing and changes nothing.
 - **This computer's own sessions:** the Claude Code sessions of the allowed accounts in the open
   folders are listed too. You can read the last messages of one and continue it from the device. A
   session still open in a terminal is not locked: continue it from one place at a time.

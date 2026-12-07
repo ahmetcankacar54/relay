@@ -1125,7 +1125,12 @@ fn a_session_s_folder_shows_what_git_says_changed_and_the_page_can_go_on_a_home_
 fn the_login_item_runs_the_server_with_the_options_it_was_installed_with() {
     let plist = relay_cli::commands::remote::agent_plist(
         "/Users/a b/relay",
-        &["--host".into(), "100.1.2.3".into(), "--accounts".into(), "Me & <Work>".into()],
+        &[
+            "--host".into(),
+            "100.1.2.3".into(),
+            "--accounts".into(),
+            "Me & <Work>".into(),
+        ],
         "/data/remote/server.log",
         "/opt/homebrew/bin:/usr/bin",
     );
