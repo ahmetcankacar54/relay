@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use base64::Engine;
 
-use crate::delegate::{Agent, Progress, Request, is_model, is_session_id};
+use crate::delegate::{Agent, Progress, Request, is_effort, is_model, is_session_id};
 
 pub const COOKIE: &str = "relay_device";
 /// The header a browser cannot add across sites without a preflight this server never answers.
@@ -305,7 +305,8 @@ pub trait TurnRunner: Send + Sync {
     fn run(&self, turn: &Turn) -> Value;
     /// Every account's limits, as `relay usage --json` and `agy usage` report them.
     fn limits(&self) -> Result<Value, String>;
-    /// Model names to offer for each agent; any other name may still be typed.
+    /// The models to offer for each agent: `id`, `name`, and where known a `note`, the
+    /// `efforts` it takes and whether it is the `default`.
     fn models(&self) -> Value {
         json!({})
     }
@@ -334,6 +335,9 @@ const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 /// What the agent is doing now, kept while a turn runs.
 const MAX_LIVE: usize = 200;
+/// How much of what an agent did is kept with its answer.
+const MAX_STEPS: usize = 60;
+const MAX_STEP_TEXT: usize = 600;
 /// The most one of those entries holds.
 const MAX_LIVE_TEXT: usize = 8000;
 /// How long the list of this computer's own sessions is shown again without reading.
@@ -373,6 +377,9 @@ struct Message {
     at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<String>,
+    /// What the agent did on the way to this answer: `kind` ("tool" or "text") and `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -392,6 +399,8 @@ struct Session {
     running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     updated_at: i64,
     messages: Vec<Message>,
 }
@@ -401,9 +410,28 @@ impl Session {
         json!({
             "id": self.id, "agent": self.agent, "account": self.account, "folder": self.folder,
             "readOnly": self.read_only, "title": self.title, "running": self.running,
-            "updatedAt": self.updated_at,
+            "updatedAt": self.updated_at, "model": self.model, "effort": self.effort,
+            "failed": self.messages.last().is_some_and(|m| m.role == "error"),
         })
     }
+}
+
+/// The model and the effort a request names; an empty name is the CLI's own default.
+fn chosen(body: &Value) -> Result<(Option<String>, Option<String>), Reply> {
+    let named = |key: &str, fits: fn(&str) -> bool, refusal: &str| match body
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+    {
+        "" => Ok(None),
+        name if fits(name) => Ok(Some(name.to_string())),
+        _ => Err(refuse(400, refusal)),
+    };
+    Ok((
+        named("model", is_model, "That is not a model name.")?,
+        named("effort", is_effort, "That is not an effort level.")?,
+    ))
 }
 
 pub struct Incoming<'a> {
@@ -550,13 +578,19 @@ impl Remote {
     }
 
     fn state(&self) -> Value {
-        let sessions: Vec<Value> = lock(&self.sessions).iter().map(Session::summary).collect();
+        let mut sessions: Vec<Value> = lock(&self.sessions).iter().map(Session::summary).collect();
+        for session in &mut sessions {
+            let asks = session["running"] == true
+                && self
+                    .pending_approval(session["id"].as_str().unwrap_or_default())
+                    .is_some();
+            session["waiting"] = json!(asks);
+        }
         json!({
             "agents": ["claude", "codex", "antigravity"],
             "accounts": self.config.accounts.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
             "folders": self.folders(),
             "sessions": sessions,
-            "models": self.models.get_or_init(|| self.runner.models()),
         })
     }
 
@@ -777,6 +811,7 @@ impl Remote {
                 text: prompt.clone(),
                 at: now,
                 files: image_paths.clone(),
+                steps: Vec::new(),
             });
             // Codex and Antigravity are handed an image as an image; Claude Code has no such
             // way in, so it is told where the image is.
@@ -834,6 +869,7 @@ impl Remote {
                     },
                     cancel: Some(cancel.clone()),
                     model: session.model.clone(),
+                    effort: session.effort.clone(),
                     progress: Some(progress),
                     extra_dirs: images
                         .first()
@@ -863,7 +899,22 @@ impl Remote {
 
     fn finish(&self, id: &str, result: &Value, stopped: bool) {
         lock(&self.cancels).remove(id);
-        lock(&self.live).remove(id);
+        // What the agent did stays with its answer, shortened: the answer itself is the
+        // last thing it wrote, so that is not kept twice.
+        let mut steps = lock(&self.live).remove(id).unwrap_or_default();
+        if steps.last().is_some_and(|last| last["kind"] == "text") {
+            steps.pop();
+        }
+        let skip = steps.len().saturating_sub(MAX_STEPS);
+        let steps: Vec<Value> = steps
+            .into_iter()
+            .skip(skip)
+            .map(|step| {
+                let text = step["text"].as_str().unwrap_or_default();
+                let short: String = text.chars().take(MAX_STEP_TEXT).collect();
+                json!({ "kind": step["kind"], "text": short })
+            })
+            .collect();
         let _ = std::fs::remove_dir_all(self.approvals(id));
         // The images were for this turn; the agent has read them.
         let _ = std::fs::remove_dir_all(self.files.dir.join("uploads").join(id));
@@ -902,6 +953,7 @@ impl Remote {
                 role: if ok { "agent" } else { "error" }.into(),
                 text: body.trim().to_string(),
                 at: session.updated_at,
+                steps,
                 files,
             });
             let extra = session.messages.len().saturating_sub(MAX_MESSAGES);
@@ -931,11 +983,7 @@ impl Remote {
         } else {
             None
         };
-        let model = match text("model").trim() {
-            "" => None,
-            name if is_model(name) => Some(name.to_string()),
-            _ => return Err(refuse(400, "That is not a model name.")),
-        };
+        let (model, effort) = chosen(body)?;
         // Continuing one of this computer's own sessions: it must be one the list shows.
         let resumed = match text("resume") {
             "" => None,
@@ -984,6 +1032,7 @@ impl Remote {
                 .and_then(|s| s["id"].as_str().map(str::to_string)),
             running: false,
             model,
+            effort,
             updated_at: now,
             messages: Vec::new(),
         };
@@ -1068,6 +1117,23 @@ impl Remote {
                     Ok(images) => images,
                     Err(refused) => return refused,
                 };
+                // A message may change how the session goes on: its model, how hard the
+                // model thinks and whether files may change. What it does not name stays.
+                let (model, effort) = match chosen(&body) {
+                    Ok(chosen) => chosen,
+                    Err(refused) => return refused,
+                };
+                if let Some(session) = lock(&self.sessions).iter_mut().find(|s| s.id == id) {
+                    if body.get("model").is_some() {
+                        session.model = model;
+                    }
+                    if body.get("effort").is_some() {
+                        session.effort = effort;
+                    }
+                    if let Some(read_only) = body.get("readOnly").and_then(Value::as_bool) {
+                        session.read_only = read_only;
+                    }
+                }
                 match self.start_turn(id, prompt.to_string(), images) {
                     Ok(summary) => reply(200, summary),
                     Err(refused) => refused,
@@ -1175,6 +1241,11 @@ impl Remote {
         }
         match (request.method, api) {
             ("GET", "state") => reply(200, self.state()),
+            // Asked for apart from the state: two CLIs are started to answer it once.
+            ("GET", "models") => reply(
+                200,
+                self.models.get_or_init(|| self.runner.models()).clone(),
+            ),
             ("GET", "desktop") => reply(200, json!({ "sessions": self.desktop_new() })),
             ("POST", "desktop/transcript") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);

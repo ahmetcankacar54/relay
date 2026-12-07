@@ -60,6 +60,11 @@ impl Agent {
 /// last text, "tool") and its words.
 pub type Progress = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// How hard a model is asked to think, as the CLIs name it ("low", "xhigh"): never a flag.
+pub fn is_effort(name: &str) -> bool {
+    (2..=12).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase())
+}
+
 /// A model name as the CLIs take it: never a flag.
 pub fn is_model(name: &str) -> bool {
     let mut chars = name.chars();
@@ -97,6 +102,9 @@ pub struct Request {
     pub cancel: Option<Arc<AtomicBool>>,
     /// The model to ask for; the CLI's own default when not given.
     pub model: Option<String>,
+    /// How hard the model is asked to think; the CLI's own default when not given.
+    /// Antigravity names it in the model instead.
+    pub effort: Option<String>,
     pub progress: Option<Progress>,
     /// More folders the agent may read, such as the one attached images are in.
     pub extra_dirs: Vec<PathBuf>,
@@ -169,6 +177,7 @@ impl Request {
             images,
             cancel: None,
             model,
+            effort: None,
             progress: None,
             extra_dirs: Vec::new(),
             approval_dir: None,
@@ -890,6 +899,9 @@ impl Delegates {
         if let Some(model) = &request.model {
             args.extend(["-c".into(), format!("model=\"{model}\"")]);
         }
+        if let Some(effort) = &request.effort {
+            args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+        }
         match &request.resume {
             Some(_) => {}
             None => {
@@ -998,6 +1010,9 @@ impl Delegates {
         ];
         if let Some(model) = &request.model {
             args.extend(["--model".into(), model.clone()]);
+        }
+        if let Some(effort) = &request.effort {
+            args.extend(["--effort".into(), effort.clone()]);
         }
         if let Some(id) = &request.resume {
             args.extend(["--resume".into(), id.clone()]);
@@ -1192,8 +1207,17 @@ impl Delegates {
         ))
     }
 
-    /// The model names `agy models` lists.
-    pub fn antigravity_models(&self) -> Vec<String> {
+    /// The models Codex offers: `id`, `name`, `note`, the `efforts` each takes and which is
+    /// the `default`. Read from the CLI's own server.
+    pub fn codex_models(&self) -> Vec<Value> {
+        match self.executable(Agent::Codex.binary()) {
+            Some(exe) => crate::codex_app::models(&exe, self.child_env()),
+            None => Vec::new(),
+        }
+    }
+
+    /// The models `agy models` lists: `id` and `name` each.
+    pub fn antigravity_models(&self) -> Vec<Value> {
         let Some(exe) = self.executable(Agent::Antigravity.binary()) else {
             return Vec::new();
         };
@@ -1210,10 +1234,15 @@ impl Delegates {
         );
         done.stdout
             .lines()
-            .filter_map(|line| line.split('\t').next())
-            .map(str::trim)
-            .filter(|name| is_model(name))
-            .map(str::to_string)
+            .filter_map(|line| {
+                let (id, name) = line.split_once('\t').unwrap_or((line, ""));
+                let (id, name) = (id.trim(), name.trim());
+                let name: String = if name.is_empty() { id } else { name }
+                    .chars()
+                    .take(80)
+                    .collect();
+                is_model(id).then(|| json!({ "id": id, "name": name }))
+            })
             .collect()
     }
 

@@ -252,6 +252,7 @@ impl Machine {
             read_only: false,
             timeout: Duration::from_secs(30),
             images: Vec::new(),
+            effort: None,
             cancel: None,
             model: None,
             progress: Some(Arc::new(move |kind: &str, text: &str| {
@@ -924,6 +925,7 @@ fn live() {
         read_only: var("AGY_LIVE_READ_ONLY").is_some(),
         timeout: Duration::from_secs(180),
         images: var("AGY_LIVE_IMAGE").into_iter().collect(),
+        effort: None,
         cancel: None,
         model: var("AGY_LIVE_MODEL"),
         progress: Some(Arc::new(|kind: &str, text: &str| {

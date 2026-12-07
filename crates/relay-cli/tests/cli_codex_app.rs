@@ -145,6 +145,7 @@ impl Machine {
             read_only: false,
             timeout: Duration::from_secs(30),
             images: Vec::new(),
+            effort: None,
             cancel: None,
             model: None,
             progress: None,
@@ -497,6 +498,7 @@ fn live() {
         read_only: false,
         timeout: Duration::from_secs(300),
         images: Vec::new(),
+        effort: None,
         cancel: None,
         model: var("CODEX_LIVE_MODEL"),
         progress: Some(Arc::new(|kind: &str, text: &str| {
@@ -852,4 +854,15 @@ fn live_threads() {
         "list unchanged by reading: {}",
         sessions(&exe, env()) == listed
     );
+}
+
+#[test]
+fn an_effort_is_named_on_the_turn() {
+    let machine = Machine::new();
+    let mut request = machine.request("Think.");
+    request.effort = Some("high".into());
+    machine.turn("whole", request, &["allow", "allow"], Stop::Never);
+    let sent = machine.sent();
+    assert_eq!(sent[3]["method"], "turn/start");
+    assert_eq!(sent[3]["params"]["effort"], "high");
 }

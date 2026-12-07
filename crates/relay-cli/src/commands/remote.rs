@@ -33,6 +33,8 @@ use crate::remote::{
 use crate::remote_server::serve;
 
 pub const DEFAULT_PORT: u16 = 8318;
+/// The file in Relay's remote folder that holds the address the server last listened on.
+const SERVING: &str = "serving";
 
 /// Runs turns with the vendors' own CLIs, Claude Code as the account the session names.
 struct CliRunner {
@@ -96,9 +98,16 @@ impl TurnRunner for CliRunner {
     }
 
     fn models(&self) -> Value {
+        // Claude Code takes these names for the newest model of each kind.
+        let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
         json!({
-            "claude": ["fable", "opus", "sonnet", "haiku"],
-            "codex": [],
+            "claude": [
+                { "id": "fable", "name": "Fable", "efforts": efforts },
+                { "id": "opus", "name": "Opus", "efforts": efforts },
+                { "id": "sonnet", "name": "Sonnet", "efforts": efforts },
+                { "id": "haiku", "name": "Haiku" },
+            ],
+            "codex": self.delegates.codex_models(),
             "antigravity": self.delegates.antigravity_models(),
         })
     }
@@ -318,6 +327,11 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
         Arc::new(move || now()),
     );
     let url = format!("http://{address}");
+    // `relay remote pair` prints its link for the address this server answers on.
+    let _ = std::fs::write(
+        ctx.paths.data.join("remote").join(SERVING),
+        address.as_bytes(),
+    );
     io.out(&t.f(
         "remote.remoteSessionsAreServedAt",
         Args::new().set("url", url.as_str()),
@@ -487,12 +501,22 @@ pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
         Some("install") if positionals.len() == 1 => install(run),
         Some("uninstall") if positionals.len() == 1 => uninstall(run),
         Some("pair") if positionals.len() == 1 => {
-            let code = files(run)?.new_pairing(io.now())?;
-            let host = run.parsed.flags.str("host").unwrap_or("127.0.0.1");
-            let port = run
-                .parsed
-                .flags
+            let files = files(run)?;
+            let code = files.new_pairing(io.now())?;
+            // Where the server said it listens, unless the command names the address.
+            let served = std::fs::read_to_string(files.dir.join(SERVING)).unwrap_or_default();
+            let served = served
+                .trim()
+                .rsplit_once(':')
+                .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            let flags = &run.parsed.flags;
+            let host = flags
+                .str("host")
+                .or(served.map(|s| s.0))
+                .unwrap_or("127.0.0.1");
+            let port = flags
                 .str("port")
+                .or(served.map(|s| s.1))
                 .map_or(DEFAULT_PORT.to_string(), str::to_string);
             io.out(&t.f(
                 "remote.pairADeviceWithin5Minutes",

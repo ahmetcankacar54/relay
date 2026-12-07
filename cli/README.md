@@ -215,9 +215,16 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   last messages of one and continue it from the device. A session still open in a terminal is not
   locked: continue it from one place at a time. Codex's and Antigravity's lists are read by starting
   their CLI, so they are read again at most every five minutes.
-- **The page:** on a wide screen the sessions stay in a list beside the open one; on a phone the
-  list is its own screen. With a keyboard, Enter sends and Shift+Enter starts a new line. Remove
-  takes a session off Relay's list; the agent's own conversation stays on the computer.
+- **The page:** the open folders are projects in a list, each with its sessions and their state
+  (working, needs approval, failed). On a wide screen the list stays beside the open session; on a
+  phone it is its own screen. A new session is the message box with its choices on it: agent and
+  model, how hard the model thinks, whether files may change, and the folder. A later message may
+  change the model, the effort and the access. An answer keeps the steps the agent took, folded
+  away. With a keyboard, Enter sends and Shift+Enter starts a new line. Remove takes a session off
+  Relay's list; the agent's own conversation stays on the computer.
+- **Models:** the lists are the CLIs' own: Codex's from `codex app-server`, Antigravity's from
+  `agy models`, and Claude Code's model names. The effort goes to Claude Code as `--effort` and to
+  Codex as its reasoning effort; Antigravity names it in the model.
 - **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
 - **Changes:** a session's page shows what git says changed in its folder: the status and the diff
   against the last commit. Only a folder that is itself a repository is read, and a repository
@@ -231,8 +238,8 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
 - **Starting by itself:** on macOS, `relay remote install` with the same options as `start` makes the
   server start when you log in and start again if it stops; `relay remote uninstall` ends that. Its
   output goes to `remote/server.log` in Relay's data folder.
-- **Model and images:** a session may name a model (any name its CLI takes), and a message may carry
-  up to four images. They are kept in Relay's data folder under `remote/uploads` until the turn is
+- **Images:** a message may carry up to four images, picked, pasted or dropped on the message
+  box. They are kept in Relay's data folder under `remote/uploads` until the turn is
   over. Codex and Antigravity are handed an image as an image, beside your words, which stay as you
   wrote them. Claude Code has no such way in: your message ends with where the images are.
 - **A notification when a turn ends:** `--notify https://ntfy.sh/<your-topic>` posts one line to an

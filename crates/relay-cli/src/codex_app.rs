@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::approval;
-use crate::delegate::{Listed, Live, Outcome, Request, end, spawn_piped};
+use crate::delegate::{Listed, Live, Outcome, Request, end, is_effort, is_model, spawn_piped};
 use crate::io::Env;
 
 /// How long the server has to answer the first request before it counts as unusable.
@@ -141,10 +141,11 @@ fn turn_input(request: &Request) -> Value {
 /// Starts the turn and follows it to its end.
 fn run_turn(live: &Live<'_>, server: &mut Server, session: String) -> Outcome {
     let request = live.request;
-    let start = server.request(
-        "turn/start",
-        json!({ "threadId": session, "input": turn_input(request) }),
-    );
+    let mut params = json!({ "threadId": session, "input": turn_input(request) });
+    if let Some(effort) = &request.effort {
+        params["effort"] = json!(effort);
+    }
+    let start = server.request("turn/start", params);
     let mut turn = Turn {
         session,
         ..Turn::default()
@@ -593,6 +594,56 @@ pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
     let listed = list(&mut reader).unwrap_or_default();
     reader.close();
     listed
+}
+
+/// The models the CLI offers, as its own server lists them. Empty when it cannot be asked.
+pub fn models(exe: &Path, env: Env) -> Vec<Value> {
+    let Some(mut reader) = Reader::open(exe, env) else {
+        return Vec::new();
+    };
+    let found = match reader.call("model/list", json!({})) {
+        Reply::Result(result) => {
+            let models = result["data"].as_array().into_iter().flatten();
+            models.filter_map(listed_model).collect()
+        }
+        _ => Vec::new(),
+    };
+    reader.close();
+    found
+}
+
+/// One model of the listing: its name as the CLI takes it, the words the vendor shows for
+/// it, and how hard it can be asked to think.
+fn listed_model(model: &Value) -> Option<Value> {
+    if model["hidden"] == true {
+        return None;
+    }
+    let id = model["model"].as_str().or(model["id"].as_str())?;
+    if !is_model(id) {
+        return None;
+    }
+    let words = |key: &str, most: usize| -> String {
+        one_line(model[key].as_str().unwrap_or_default())
+            .chars()
+            .take(most)
+            .collect()
+    };
+    let efforts: Vec<&str> = model["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["reasoningEffort"].as_str())
+        .filter(|e| is_effort(e))
+        .collect();
+    let name = words("displayName", 80);
+    Some(json!({
+        "id": id,
+        "name": if name.is_empty() { id.to_string() } else { name },
+        "note": words("description", 160),
+        "efforts": efforts,
+        "effort": model["defaultReasoningEffort"].as_str().filter(|e| is_effort(e)),
+        "default": model["isDefault"] == true,
+    }))
 }
 
 /// The last messages of one of them, oldest first: who spoke ("user" or "assistant") and

@@ -776,7 +776,7 @@ impl TurnRunner for Rich {
         Ok(json!({}))
     }
     fn models(&self) -> Value {
-        json!({ "claude": ["opus"] })
+        json!({ "claude": [{ "id": "opus", "name": "Opus" }] })
     }
     fn desktop_sessions(&self, account: &AccountChoice) -> Vec<Value> {
         let root = std::env::var("RICH_ROOT").unwrap_or_default();
@@ -1024,8 +1024,11 @@ fn attached_images_are_checked_saved_privately_and_handed_to_the_agent() {
 #[test]
 fn the_computer_s_own_sessions_in_an_open_folder_can_be_read_and_continued() {
     let r = rich();
-    let state = json_of(&r.send("GET", "/api/state", json!(null)));
-    assert_eq!(state["models"], json!({ "claude": ["opus"] }));
+    let models = json_of(&r.send("GET", "/api/models", json!(null)));
+    assert_eq!(
+        models,
+        json!({ "claude": [{ "id": "opus", "name": "Opus" }] })
+    );
     let listed = json_of(&r.send("GET", "/api/desktop", json!(null)));
     let app = r.root.join("app").to_string_lossy().into_owned();
     assert_eq!(
@@ -1431,4 +1434,51 @@ fn a_session_at_rest_can_be_removed_from_the_list_and_a_working_one_cannot() {
     let state = json_of(&r.send("GET", "/api/state", Some(&cookie), Value::Null));
     assert_eq!(state["sessions"], json!([]));
     assert_eq!(remove(Some(&cookie)).status, 404);
+}
+
+#[test]
+fn an_answer_keeps_what_the_agent_did_and_a_message_can_change_how_the_session_goes_on() {
+    let r = rich();
+    let start = |body: Value| r.send("POST", "/api/sessions", body);
+    let refused = start(
+        json!({ "agent": "codex", "folder": r.root, "prompt": "Go.", "effort": "--high" }),
+    );
+    assert_eq!(refused.status, 400);
+    let made = start(json!({
+        "agent": "codex", "folder": r.root, "prompt": "Go.", "model": "gpt-a", "effort": "high",
+    }));
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let done = r.idle(&id);
+    // The steps stay with the answer; the words it was writing last are the answer itself.
+    assert_eq!(
+        done["messages"][1]["steps"],
+        json!([{ "kind": "tool", "text": "Bash cargo test" }])
+    );
+    let last = || r.runner.last.lock().unwrap().clone().unwrap();
+    assert_eq!(last().model.as_deref(), Some("gpt-a"));
+    assert_eq!(last().effort.as_deref(), Some("high"));
+    assert!(!last().read_only);
+
+    let state = json_of(&r.send("GET", "/api/state", json!(null)));
+    let listed = &state["sessions"][0];
+    assert_eq!(listed["model"], "gpt-a");
+    assert_eq!(listed["effort"], "high");
+    assert_eq!(listed["failed"], false);
+    assert_eq!(listed["waiting"], false);
+    assert!(state.get("models").is_none());
+
+    // A message names another effort, no model and no file changes: the turn runs so.
+    let more = |body: Value| r.send("POST", &format!("/api/sessions/{id}/messages"), body);
+    let sent = more(json!({ "prompt": "More.", "model": "", "effort": "low", "readOnly": true }));
+    assert_eq!(sent.status, 200);
+    r.idle(&id);
+    assert_eq!(last().model, None);
+    assert_eq!(last().effort.as_deref(), Some("low"));
+    assert!(last().read_only);
+    // One that names nothing leaves the session as it was.
+    assert_eq!(more(json!({ "prompt": "Again." })).status, 200);
+    r.idle(&id);
+    assert_eq!(last().effort.as_deref(), Some("low"));
+    assert!(last().read_only);
+    assert_eq!(more(json!({ "prompt": "No.", "model": "-rf" })).status, 400);
 }

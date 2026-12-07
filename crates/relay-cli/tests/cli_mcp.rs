@@ -98,6 +98,7 @@ impl Machine {
             read_only: false,
             timeout: Duration::from_secs(20),
             images: Vec::new(),
+            effort: None,
             cancel: None,
             model: None,
             progress: None,
@@ -759,4 +760,18 @@ fn headless_antigravity_is_told_where_an_image_is_because_it_cannot_be_handed_on
         "{log}"
     );
     assert!(log.contains("--add-dir\n/pictures\n"), "{log}");
+}
+
+#[test]
+fn an_effort_reaches_codex_as_its_own_setting() {
+    let m = Machine::new();
+    m.script("codex", "echo '{}'");
+    let mut request = m.request(Agent::Codex, "Think.");
+    request.effort = Some("high".into());
+    let _ = m.delegates().run(&request);
+    let log = m.log("codex");
+    assert!(
+        log.iter().any(|a| a == "model_reasoning_effort=\"high\""),
+        "{log:?}"
+    );
 }

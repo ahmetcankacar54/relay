@@ -75,7 +75,7 @@ fn respond(reply: Reply) -> Response<Full<Bytes>> {
         .header("referrer-policy", "no-referrer")
         .header(
             "content-security-policy",
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'",
         );
     if let Some(cookie) = reply.cookie {
         response = response.header("set-cookie", cookie);
