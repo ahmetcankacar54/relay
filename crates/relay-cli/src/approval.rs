@@ -9,11 +9,29 @@ use serde_json::json;
 
 /// How long a question waits for the owner before the answer is no.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
-/// How much of what the tool wants to do the question shows.
-const DETAIL: usize = 1500;
+/// The longest action a question can show. A longer one is refused unasked: the owner must
+/// never allow something whose end they could not read.
+pub const MAX_DETAIL: usize = 8000;
+
+/// The text as the owner must see it: every character that could hide or reorder what
+/// follows (control characters, direction marks) is written out as its code point.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = (c.is_control() && c != '\n')
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}');
+        match c {
+            '\t' => out.push(' '),
+            c if hidden => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
 
 /// Asks whether `tool` may do `detail`. `Some(true)` is yes, `Some(false)` no, and `None`
-/// that nobody answered: the time ran out, the turn's folder is gone, or `stopped` said so.
+/// that nobody answered: the time ran out, the turn's folder is gone, `stopped` said so, or
+/// the question could not be put honestly (nothing to show, or too long to show whole).
 pub fn ask(
     dir: &Path,
     tool: &str,
@@ -21,7 +39,8 @@ pub fn ask(
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    if !dir.is_dir() {
+    let detail = visible(detail);
+    if !dir.is_dir() || detail.is_empty() || detail.chars().count() > MAX_DETAIL {
         return None;
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -29,8 +48,7 @@ pub fn ask(
         dir.join(format!("{id}.request.json")),
         dir.join(format!("{id}.decision")),
     );
-    let detail: String = detail.chars().take(DETAIL).collect();
-    let question = json!({ "tool": tool, "detail": detail });
+    let question = json!({ "tool": visible(tool), "detail": detail });
     std::fs::write(&request, question.to_string()).ok()?;
     let deadline = Instant::now() + timeout;
     let answer = loop {

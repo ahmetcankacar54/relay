@@ -53,7 +53,7 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 .live.tool { font-family:ui-monospace, Menlo, monospace; font-size:12.5px; }
 .live.tool::before { content:"› "; }
 .ask { border:1px solid var(--accent); border-radius:12px; padding:12px; margin:0 0 12px; background:var(--card); }
-.ask pre { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.4 ui-monospace, Menlo, monospace; max-height:220px; overflow:auto; }
+.ask pre { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.4 ui-monospace, Menlo, monospace; }
 .diff { font:12px/1.45 ui-monospace, Menlo, monospace; white-space:pre; overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:0 0 12px; }
 .diff .add { color:var(--ok); } .diff .del { color:var(--bad); } .diff .hunk { color:var(--mute); }
 .section { margin:18px 0 8px; font-size:13px; color:var(--mute); text-transform:none; }
@@ -140,11 +140,13 @@ function showPair() {
   main.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", textContent: typed.value ? "" : L.pairText }),
     el("label", { textContent:L.code }), typed, el("label", { textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
 }
-async function showList() {
-  view = "list"; chrome(L.sessions, false, true);
-  const next = await api("state");
-  if (view !== "list") return;
-  state = next;
+// The computer's own sessions take a moment to read (two CLIs are asked): the device's
+// sessions are drawn at once and the others join the list when they arrive.
+let ownSessions = [];
+function drawList() {
+  const shown = "list" + JSON.stringify([state.sessions, ownSessions]);
+  if (shown === drawn) return;
+  drawn = shown;
   const kids = state.sessions.map((s) => {
     const card = el("button", { className:"card" },
       el("div", { className:"row" }, el("span", { className:"dot" + (s.running ? " on" : "") }), el("span", { className:"title", textContent:s.title || s.agent })),
@@ -152,21 +154,23 @@ async function showList() {
     card.onclick = () => showSession(s.id);
     return card;
   });
-  const own = (await api("desktop").catch(() => ({ sessions: [] }))).sessions;
-  if (view !== "list") return;
-  const desk = own.map((d) => {
+  const desk = ownSessions.map((d) => {
     const card = el("button", { className:"card" },
       el("div", { className:"title", textContent:d.title || d.id }),
       el("div", { className:"meta", textContent:[d.agent, d.account, short(d.folder), d.updatedAt ? when(Date.parse(d.updatedAt)) : ""].filter(Boolean).join(" · ") }));
     card.onclick = () => showDesktop(d).catch(() => {});
     return card;
   });
-  const shown = "list" + JSON.stringify([state.sessions, own]);
-  if (shown !== drawn) {
-    drawn = shown;
-    main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]),
-      ...(desk.length ? [el("div", { className:"section", textContent:L.onComputer }), ...desk] : []));
-  }
+  main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]),
+    ...(desk.length ? [el("div", { className:"section", textContent:L.onComputer }), ...desk] : []));
+}
+async function showList() {
+  view = "list"; chrome(L.sessions, false, true);
+  const next = await api("state");
+  if (view !== "list") return;
+  state = next;
+  drawList();
+  api("desktop").then((d) => { ownSessions = d.sessions; if (view === "list") drawList(); }).catch(() => {});
   timer = setTimeout(() => view === "list" && showList().catch(() => {}), 5000);
 }
 async function showDesktop(d) {
@@ -249,6 +253,7 @@ async function showChanges() {
   main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const c = await api("sessions/" + id + "/changes");
   if (view !== "changes") return;
+  if (c.hidden) { main.replaceChildren(el("p", { className:"note", textContent:L.changesHidden })); return; }
   if (!c.repository) { main.replaceChildren(el("p", { className:"note", textContent:L.noRepo })); return; }
   if (!c.status.trim()) { main.replaceChildren(el("p", { className:"note", textContent:L.noChanges })); return; }
   const lines = c.diff.split("\n").map((line) => el("div", {
@@ -258,13 +263,25 @@ async function showChanges() {
   main.replaceChildren(el("div", { className:"diff", textContent:c.status }), ...(c.diff ? [el("div", { className:"diff" }, ...lines)] : []),
     ...(c.truncated ? [el("p", { className:"note", textContent:L.cut })] : []));
 }
+let askCard = null;
+// One card per question, kept as it is while the page redraws around it: what the owner
+// read is what the tap answers. A new question cannot be answered for a moment.
 function approvalCard(id, ask) {
+  if (askCard && askCard.id === ask.id) return askCard.node;
+  const node = buildCard(id, ask);
+  askCard = { id: ask.id, node };
+  return node;
+}
+function buildCard(id, ask) {
+  let answered = false;
   const answer = (allow) => {
-    yes.disabled = no.disabled = true;
-    api("sessions/" + id + "/approve", { id:ask.id, allow }).then(() => showSession(id)).catch((e) => { alert(e.message); yes.disabled = no.disabled = false; });
+    answered = true; yes.disabled = no.disabled = true;
+    api("sessions/" + id + "/approve", { id:ask.id, allow }).then(() => showSession(id)).catch((e) => { alert(e.message); answered = false; yes.disabled = no.disabled = false; });
   };
   const yes = el("button", { className:"primary", textContent:L.allow }), no = el("button", { textContent:L.deny });
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
+  yes.disabled = no.disabled = true;
+  setTimeout(() => { if (!answered) yes.disabled = no.disabled = false; }, 600);
   return el("div", { className:"ask" }, el("div", { className:"title", textContent:fill(L.asks, { tool:ask.tool }) }),
     el("pre", { textContent:ask.detail }), el("div", { className:"row" }, yes, no));
 }

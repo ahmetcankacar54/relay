@@ -63,6 +63,10 @@ network. It does not protect them from programs running as your own user:
   text of a remote session leaves this computer for the paired device; nothing
   else Relay sends off the device carries conversation text. The optional
   `--notify` post names the agent and whether its turn went well, nothing more.
+- A remote turn's permission question and its answer are files in Relay's data
+  folder. An agent kept to its folder by its CLI's sandbox cannot write there,
+  and Relay refuses to open a folder that holds its data; a program running as
+  you outside such a sandbox could answer a question itself.
 
 Reports that need code already running as the same user, physical access to an
 unlocked session, or a compromised operating system are outside this model.

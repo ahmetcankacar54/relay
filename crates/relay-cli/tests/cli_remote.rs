@@ -994,7 +994,8 @@ fn attached_images_are_checked_saved_privately_and_handed_to_the_agent() {
         "{image:?}"
     );
     assert_eq!(image.extension().unwrap(), "png");
-    assert!(std::fs::metadata(&image).unwrap().len() > 0);
+    // The image was there for the turn and is removed once it is over.
+    assert!(!image.exists());
     // The others are told where the image is and may read that folder.
     let made = start("antigravity", json!([{ "data": PNG }]));
     let id = json_of(&made)["id"].as_str().unwrap().to_string();
@@ -1276,4 +1277,119 @@ fn codex_and_antigravity_conversations_in_an_open_folder_are_listed_read_and_con
             .unwrap()
             .is_object()
     );
+}
+
+#[test]
+fn changes_never_run_what_a_repository_s_own_settings_name_and_never_look_above_the_folder() {
+    let r = rich();
+    let app = r.root.join("app");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    // The folder above is a repository; the session's folder is not one itself.
+    git(&r.root, &["init", "-q"]);
+    std::fs::write(r.root.join("secret.txt"), "above").unwrap();
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        json!({ "agent": "codex", "folder": app, "prompt": "x" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let changes = || json_of(&r.send("GET", &format!("/api/sessions/{id}/changes"), json!(null)));
+    assert_eq!(changes(), json!({ "repository": false }));
+
+    git(&app, &["init", "-q"]);
+    std::fs::write(app.join("a.txt"), "one\n").unwrap();
+    git(&app, &["add", "a.txt"]);
+    git(
+        &app,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "first",
+        ],
+    );
+    std::fs::write(app.join("a.txt"), "two\n").unwrap();
+    assert_eq!(changes()["status"], " M a.txt\n");
+    // A filter the repository names would be run by git to read the change.
+    let proof = r.root.join("ran");
+    git(
+        &app,
+        &[
+            "config",
+            "filter.x.clean",
+            &format!("touch {}; cat", proof.display()),
+        ],
+    );
+    std::fs::write(app.join(".gitattributes"), "* filter=x\n").unwrap();
+    assert_eq!(changes(), json!({ "repository": true, "hidden": true }));
+    assert!(!proof.exists(), "the repository's filter was run");
+}
+
+#[test]
+fn hidden_folders_are_not_opened_and_the_oldest_question_is_the_one_shown() {
+    let r = rich();
+    std::fs::create_dir_all(r.root.join(".git")).unwrap();
+    let hidden = r.send(
+        "POST",
+        "/api/sessions",
+        json!({ "agent": "codex", "folder": r.root.join(".git"), "prompt": "x" }),
+    );
+    assert_eq!(hidden.status, 400);
+
+    r.runner.hold.store(true, Ordering::SeqCst);
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        json!({ "agent": "codex", "folder": r.root, "prompt": "x" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let asks = loop {
+        if let Some(request) = r.runner.last.lock().unwrap().clone() {
+            break request.approval_dir.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // The first question has the later name; it is still the one shown.
+    std::fs::write(
+        asks.join("zzz.request.json"),
+        json!({ "tool": "Shell", "detail": "first" }).to_string(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(
+        asks.join("aaa.request.json"),
+        json!({ "tool": "Shell", "detail": "second" }).to_string(),
+    )
+    .unwrap();
+    let shown = json_of(&r.send("GET", &format!("/api/sessions/{id}"), json!(null)));
+    assert_eq!(shown["approval"]["detail"], "first");
+    r.runner.hold.store(false, Ordering::SeqCst);
+    r.idle(&id);
+    // A message for a session that is not there saves nothing.
+    let lost = r.send(
+        "POST",
+        "/api/sessions/nope/messages",
+        json!({ "prompt": "x", "images": [{ "data": PNG }] }),
+    );
+    assert_eq!(lost.status, 404);
+    assert!(!r.files.dir.join("uploads/nope").exists());
+    // An image is gone once its turn is over.
+    assert!(!r.files.dir.join("uploads").join(&id).exists());
 }

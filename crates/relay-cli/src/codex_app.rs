@@ -309,7 +309,7 @@ impl Turn {
             let detail = match (detail.trim(), reason.trim()) {
                 (detail, "") => detail.to_string(),
                 ("", reason) => reason.to_string(),
-                (detail, reason) => format!("{detail}\n{reason}"),
+                (detail, reason) => format!("{detail}\n\nCodex says: {reason}"),
             };
             let Some(dir) = &live.request.approval_dir else {
                 return false;
@@ -340,8 +340,9 @@ impl Turn {
             "item/fileChange/requestApproval" => {
                 let files = self.changes.get(item).cloned().unwrap_or_default();
                 let files = match params["grantRoot"].as_str() {
-                    Some(root) if files.is_empty() => root.to_string(),
-                    _ => files,
+                    Some(root) if files.is_empty() => format!("Anywhere under: {root}"),
+                    Some(root) => format!("{files}\n\nAnd anywhere under: {root}"),
+                    None => files,
                 };
                 Ok(decision(ask("Edit files", &files)))
             }

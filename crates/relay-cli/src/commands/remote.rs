@@ -184,6 +184,23 @@ fn files(run: &CommandRun<'_>) -> CliResult<RemoteFiles> {
     })
 }
 
+/// The folder sessions open in. It may not hold Relay's own data, nor lie inside it: an
+/// agent working there could answer its own permission questions or pair a device.
+fn open_root(run: &CommandRun<'_>, data: &std::path::Path) -> CliResult<PathBuf> {
+    let (io, t) = (run.io, run.t);
+    let asked = run
+        .parsed
+        .flags
+        .str("root")
+        .map_or(io.cwd.clone(), PathBuf::from);
+    let root = real_root(&asked).ok_or_else(|| usage(t))?;
+    let data = real_root(data).unwrap_or_else(|| data.to_path_buf());
+    if root.starts_with(&data) || data.starts_with(&root) {
+        return Err(CliError::new(t.t("remote.thatFolderHoldsRelaySOwn"), exit::USAGE).into());
+    }
+    Ok(root)
+}
+
 fn start(run: &CommandRun<'_>) -> CliResult<i32> {
     let (io, t, flags) = (run.io, run.t, &run.parsed.flags);
     let host = flags.str("host").unwrap_or("127.0.0.1").trim().to_string();
@@ -229,8 +246,7 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
         Some(url) => Some(notifier(url, t)?),
         None => None,
     };
-    let asked = flags.str("root").map_or(io.cwd.clone(), PathBuf::from);
-    let root = real_root(&asked).ok_or_else(|| usage(t))?;
+    let root = open_root(run, &ctx.paths.data)?;
     confirm(
         io,
         t,
@@ -257,7 +273,12 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
     let files = RemoteFiles {
         dir: ctx.paths.data.join("remote"),
     };
-    let code = files.new_pairing(io.now())?;
+    // A link is printed for someone at a terminal. A server started by the login item writes
+    // to a log file, where a pairing code has no business: `relay remote pair` gives one.
+    let code = match io.is_tty {
+        true => Some(files.new_pairing(io.now())?),
+        false => None,
+    };
     let delegates = Delegates::new(io.env.clone());
     let runner = Arc::new(CliRunner {
         io: io.clone(),
@@ -285,10 +306,12 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
         "remote.remoteSessionsAreServedAt",
         Args::new().set("url", url.as_str()),
     ));
-    io.out(&t.f(
-        "remote.pairADeviceWithin5Minutes",
-        Args::new().set("url", format!("{url}/pair#{code}")),
-    ));
+    if let Some(code) = code {
+        io.out(&t.f(
+            "remote.pairADeviceWithin5Minutes",
+            Args::new().set("url", format!("{url}/pair#{code}")),
+        ));
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     io.signal(Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))));
@@ -355,8 +378,27 @@ fn install(run: &CommandRun<'_>) -> CliResult<i32> {
     if !gateway_host_allowed(&host) {
         return Err(CliError::new(t.t("proxy.use127001Localhost"), exit::USAGE).into());
     }
-    let asked = flags.str("root").map_or(io.cwd.clone(), PathBuf::from);
-    let root = real_root(&asked).ok_or_else(|| usage(t))?;
+    // What `start` would refuse is refused now, not every thirty seconds by launchd.
+    if let Some(raw) = flags.str("port")
+        && !raw.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return Err(CliError::new(t.t("proxy.portMustBeANumberFrom"), exit::USAGE).into());
+    }
+    if let Some(url) = flags.str("notify") {
+        notifier(url, t)?;
+    }
+    let ctx = open_context(io, run.deps, flags, Needs::READ)?;
+    let registry = ctx.store.state();
+    for name in flags
+        .str("accounts")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        resolve_account(&registry.accounts, name, t)?;
+    }
+    let root = open_root(run, &ctx.paths.data)?;
     confirm(
         io,
         t,
@@ -384,7 +426,13 @@ fn install(run: &CommandRun<'_>) -> CliResult<i32> {
         &run.deps.self_exe.to_string_lossy(),
         &options,
         &dir.join("server.log").to_string_lossy(),
-        io.var("PATH").unwrap_or("/usr/bin:/bin"),
+        // Only absolute folders: the job starts in `/`, where a relative entry means nothing.
+        &io.var("PATH")
+            .unwrap_or("/usr/bin:/bin")
+            .split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .collect::<Vec<_>>()
+            .join(":"),
     );
     std::fs::write(&file, plist)?;
     let target = format!("{}/{AGENT}", domain());

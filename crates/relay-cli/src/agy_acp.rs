@@ -299,12 +299,21 @@ fn subject(call: &Value) -> String {
         .iter()
         .find_map(|input| KEYS.iter().find_map(|key| input.get(key)?.as_str()));
     let located = || call.pointer("/locations/0/path").and_then(Value::as_str);
-    let title = || call.get("title").and_then(Value::as_str);
-    named
-        .or_else(located)
-        .or_else(title)
-        .unwrap_or_default()
-        .to_string()
+    if let Some(known) = named.or_else(located) {
+        return known.to_string();
+    }
+    // A tool this does not know: its arguments as they are, before the title the agent wrote.
+    match input
+        .iter()
+        .find(|i| i.as_object().is_some_and(|o| !o.is_empty()))
+    {
+        Some(arguments) => serde_json::to_string_pretty(arguments).unwrap_or_default(),
+        None => call
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 /// The name a tool call goes by: the tool's own name, else its title or its kind.

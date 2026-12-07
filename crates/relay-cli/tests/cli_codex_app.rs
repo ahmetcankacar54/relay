@@ -343,7 +343,10 @@ fn an_approval_is_asked_with_the_command_or_the_files_and_a_no_declines_it() {
     assert_eq!(
         seen.asked,
         pairs(&[
-            ("Shell", "touch /outside\nwrites outside the workspace"),
+            (
+                "Shell",
+                "touch /outside\n\nCodex says: writes outside the workspace"
+            ),
             ("Edit files", "/etc/a.txt\n/etc/b.txt"),
         ])
     );

@@ -39,41 +39,102 @@ const MANIFEST: &str = r##"{"name":"Relay","short_name":"Relay","start_url":"/",
 /// How much of a folder's changes one answer carries.
 const MAX_DIFF: usize = 300 * 1024;
 
-/// What changed in a session's folder since its last commit, as git tells it. Nothing is
-/// run from the repository's own configuration: no external diff, no text conversion.
+/// How much of the status one answer carries, and how long git may take.
+const MAX_STATUS: usize = 64 * 1024;
+const GIT_TIME: Duration = Duration::from_secs(10);
+
+/// Runs git on the repository that is this very folder, reads at most `cap` bytes of what it
+/// prints and ends it. `None` when it failed, printed nothing readable, or took too long.
+fn git(folder: &Path, args: &[&str], cap: usize) -> Option<(String, bool)> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("git")
+        .arg(format!("--git-dir={}", folder.join(".git").display()))
+        .arg(format!("--work-tree={}", folder.display()))
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(folder)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    let read = rx.recv_timeout(GIT_TIME).ok();
+    let cut = read.as_ref().is_some_and(|bytes| bytes.len() > cap);
+    // Whatever it still wanted to print is not wanted.
+    if cut || read.is_none() {
+        let _ = child.kill();
+    }
+    let done = child.wait().ok()?;
+    let mut bytes = read?;
+    if !cut && !done.success() {
+        return None;
+    }
+    bytes.truncate(cap);
+    Some((String::from_utf8_lossy(&bytes).into_owned(), cut))
+}
+
+/// What changed in a session's folder since its last commit, as git tells it. Only a folder
+/// that is itself a repository is read, with its own `.git` named outright, so that nothing
+/// above it, no other work tree and no submodule is looked at. A repository whose own
+/// configuration names filters is not read at all: git would run them.
 fn changes(folder: &Path) -> Value {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(folder)
-            .args(["-c", "core.fsmonitor=false", "-c", "diff.external="])
-            .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let Some(status) = git(&["status", "--short", "--untracked-files=all"]) else {
+    if !folder.join(".git").is_dir() {
+        return json!({ "repository": false });
+    }
+    let filters = git(
+        folder,
+        &[
+            "config",
+            "--local",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\.",
+        ],
+        4096,
+    );
+    if filters.is_some_and(|(names, _)| !names.trim().is_empty()) {
+        return json!({ "repository": true, "hidden": true });
+    }
+    let status = git(
+        folder,
+        &[
+            "status",
+            "--short",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
+        MAX_STATUS,
+    );
+    let Some((status, status_cut)) = status else {
         return json!({ "repository": false });
     };
-    let diff = git(&[
-        "diff",
-        "HEAD",
+    let shape = [
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-    ])
-    .or_else(|| git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv"]))
-    .unwrap_or_default();
-    let cut = diff.len() > MAX_DIFF;
-    let diff: String = if cut {
-        diff.chars().take(MAX_DIFF).collect()
-    } else {
-        diff
-    };
-    json!({ "repository": true, "status": status, "diff": diff, "truncated": cut })
+        "--ignore-submodules=all",
+    ];
+    let against_head: Vec<&str> = ["diff", "HEAD"].into_iter().chain(shape).collect();
+    let unstaged: Vec<&str> = ["diff"].into_iter().chain(shape).collect();
+    let (diff, diff_cut) = git(folder, &against_head, MAX_DIFF)
+        .or_else(|| git(folder, &unstaged, MAX_DIFF))
+        .unwrap_or_default();
+    json!({ "repository": true, "status": status, "diff": diff, "truncated": status_cut || diff_cut })
 }
 
 pub fn sha(text: &str) -> String {
@@ -273,6 +334,8 @@ const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 /// What the agent is doing now, kept while a turn runs.
 const MAX_LIVE: usize = 200;
+/// The most one of those entries holds.
+const MAX_LIVE_TEXT: usize = 8000;
 /// How long the list of this computer's own sessions is shown again without reading.
 const DESKTOP_TTL_MS: i64 = 20_000;
 /// Codex's and Antigravity's lists start their CLI to be read, so they are read far less often.
@@ -412,6 +475,7 @@ pub struct Remote {
     live: Mutex<HashMap<String, Vec<Value>>>,
     desktop: Mutex<Option<(i64, Vec<Value>)>>,
     agent_list: Mutex<Option<(i64, Vec<Value>)>>,
+    reading: Mutex<()>,
     models: std::sync::OnceLock<Value>,
 }
 
@@ -438,6 +502,7 @@ impl Remote {
             live: Mutex::new(HashMap::new()),
             desktop: Mutex::new(None),
             agent_list: Mutex::new(None),
+            reading: Mutex::new(()),
             models: std::sync::OnceLock::new(),
         })
     }
@@ -474,7 +539,13 @@ impl Remote {
         self.config
             .roots
             .iter()
-            .any(|root| folder == *root || folder.parent() == Some(root.as_path()))
+            .any(|root| {
+                // A hidden folder (.git, .ssh) is never one to work in.
+                let hidden = folder
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                folder == *root || (folder.parent() == Some(root.as_path()) && !hidden)
+            })
             .then_some(folder)
     }
 
@@ -502,7 +573,11 @@ impl Remote {
             .map(|e| e.path())
             .filter(|p| p.to_string_lossy().ends_with(".request.json"))
             .collect();
-        asked.sort();
+        // The oldest question first, and it stays first until it is answered.
+        asked.sort_by_key(|file| {
+            let made = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+            (made, file.clone())
+        });
         asked.into_iter().find_map(|file| {
             let name = file.file_name()?.to_string_lossy().into_owned();
             let ask = name.strip_suffix(".request.json")?.to_string();
@@ -524,7 +599,11 @@ impl Remote {
         }
         let allow = body.get("allow").and_then(Value::as_bool) == Some(true);
         let decision = if allow { "allow" } else { "deny" };
-        match std::fs::write(dir.join(format!("{ask}.decision")), decision) {
+        // Written whole or not at all: the one who asked reads it as soon as it is there.
+        let temp = dir.join(format!(".{ask}.answer"));
+        let written = std::fs::write(&temp, decision)
+            .and_then(|()| std::fs::rename(&temp, dir.join(format!("{ask}.decision"))));
+        match written {
             Ok(()) => reply(200, json!({ "ok": true })),
             Err(_) => refuse(500, "The answer could not be saved."),
         }
@@ -715,11 +794,15 @@ impl Remote {
                 match entries.last_mut() {
                     Some(last) if kind == "delta" && last["kind"] == "text" => {
                         let so_far = last["text"].as_str().unwrap_or_default();
-                        last["text"] = json!(format!("{so_far}{text}"));
+                        // The end of a long answer is what is being written now.
+                        let joined = format!("{so_far}{text}");
+                        let skip = joined.chars().count().saturating_sub(MAX_LIVE_TEXT);
+                        last["text"] = json!(joined.chars().skip(skip).collect::<String>());
                     }
                     _ if text.trim().is_empty() => {}
                     _ => {
                         let kind = if kind == "tool" { "tool" } else { "text" };
+                        let text: String = text.chars().take(MAX_LIVE_TEXT).collect();
                         entries.push(json!({ "kind": kind, "text": text }));
                         let extra = entries.len().saturating_sub(MAX_LIVE);
                         entries.drain(..extra);
@@ -780,6 +863,8 @@ impl Remote {
         lock(&self.cancels).remove(id);
         lock(&self.live).remove(id);
         let _ = std::fs::remove_dir_all(self.approvals(id));
+        // The images were for this turn; the agent has read them.
+        let _ = std::fs::remove_dir_all(self.files.dir.join("uploads").join(id));
         let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
         let mut body = text("response").trim().to_string();
@@ -806,7 +891,7 @@ impl Remote {
         let mut sessions = lock(&self.sessions);
         if let Some(session) = sessions.iter_mut().find(|s| s.id == id) {
             agent = Some(session.agent.clone());
-            if !text("session").is_empty() {
+            if is_session_id(text("session")) {
                 session.native = Some(text("session").to_string());
             }
             session.running = false;
@@ -852,8 +937,9 @@ impl Remote {
         // Continuing one of this computer's own sessions: it must be one the list shows.
         let resumed = match text("resume") {
             "" => None,
+            // One a device already continues is not continued a second time.
             id => Some(
-                self.desktop()
+                self.desktop_new()
                     .into_iter()
                     .find(|s| {
                         s["id"] == id
@@ -968,6 +1054,14 @@ impl Remote {
                     .get("prompt")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                // Nothing is saved for a session that is not there or is still working.
+                match lock(&self.sessions).iter().find(|s| s.id == id) {
+                    None => return refuse(404, "No such session."),
+                    Some(session) if session.running => {
+                        return refuse(409, "This session is still working.");
+                    }
+                    Some(_) => {}
+                }
                 let images = match self.save_images(id, &body) {
                     Ok(images) => images,
                     Err(refused) => return refused,
@@ -1086,8 +1180,12 @@ impl Remote {
                         .iter()
                         .find(|a| a.name == text("account"))
                         .and_then(|a| self.runner.desktop_transcript(a, text("id"))),
-                    (true, other) => Agent::parse(other)
-                        .and_then(|agent| self.runner.agent_transcript(agent, text("id"))),
+                    (true, other) => {
+                        // Reading one starts the agent's CLI: one at a time.
+                        let _one = lock(&self.reading);
+                        Agent::parse(other)
+                            .and_then(|agent| self.runner.agent_transcript(agent, text("id")))
+                    }
                 };
                 match messages {
                     Some(messages) => reply(200, json!({ "messages": messages })),
@@ -1121,6 +1219,19 @@ impl Remote {
                 Some(rest) => self.session_route(request, rest),
                 None => refuse(404, "Not found."),
             },
+        }
+    }
+
+    /// How large a body this request may send and how long it may take: the few routes that
+    /// carry images are roomy for a paired device only.
+    pub fn body_limit(&self, method: &str, path: &str, cookie: Option<&str>) -> (usize, Duration) {
+        let images = method == "POST"
+            && (path == "/api/sessions" || path.ends_with("/messages"))
+            && self.files.device(cookie).is_some();
+        if images {
+            (20 * 1024 * 1024, Duration::from_secs(90))
+        } else {
+            (128 * 1024, Duration::from_secs(10))
         }
     }
 

@@ -217,7 +217,11 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   their CLI, so they are read again at most every five minutes.
 - **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
 - **Changes:** a session's page shows what git says changed in its folder: the status and the diff
-  against the last commit.
+  against the last commit. Only a folder that is itself a repository is read, and a repository
+  whose own settings name filters is not read at all, because git would run them.
+- **What a question shows:** the whole action, with hidden and direction-changing characters written
+  out. An action too long to show whole (8000 characters) is refused without asking.
+- **Not Relay's own folder:** `--root` may not be, hold or lie inside Relay's data folder.
 - **On the home screen:** the page can be added to a phone's home screen and opens like an app. An
   iPhone keeps a home-screen app's sign-in apart from Safari's, so pair once more from inside it:
   run `relay remote pair` and type the code after the `#` of the link.
