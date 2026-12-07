@@ -1440,9 +1440,8 @@ fn a_session_at_rest_can_be_removed_from_the_list_and_a_working_one_cannot() {
 fn an_answer_keeps_what_the_agent_did_and_a_message_can_change_how_the_session_goes_on() {
     let r = rich();
     let start = |body: Value| r.send("POST", "/api/sessions", body);
-    let refused = start(
-        json!({ "agent": "codex", "folder": r.root, "prompt": "Go.", "effort": "--high" }),
-    );
+    let refused =
+        start(json!({ "agent": "codex", "folder": r.root, "prompt": "Go.", "effort": "--high" }));
     assert_eq!(refused.status, 400);
     let made = start(json!({
         "agent": "codex", "folder": r.root, "prompt": "Go.", "model": "gpt-a", "effort": "high",
@@ -1481,4 +1480,60 @@ fn an_answer_keeps_what_the_agent_did_and_a_message_can_change_how_the_session_g
     assert_eq!(last().effort.as_deref(), Some("low"));
     assert!(last().read_only);
     assert_eq!(more(json!({ "prompt": "No.", "model": "-rf" })).status, 400);
+}
+
+#[test]
+fn a_session_runs_with_the_access_chosen_and_only_one_its_agent_offers() {
+    let r = rich();
+    let start = |agent: &str, access: &str| {
+        r.send(
+            "POST",
+            "/api/sessions",
+            json!({ "agent": agent, "folder": r.root, "prompt": "Go.", "access": access }),
+        )
+    };
+    let state = json_of(&r.send("GET", "/api/state", json!(null)));
+    assert_eq!(
+        state["access"]["claude"],
+        json!(["read", "ask", "edit", "auto", "full", "refuse"])
+    );
+    assert_eq!(
+        state["access"]["codex"],
+        json!(["read", "ask", "edit", "auto", "full"])
+    );
+    assert_eq!(start("codex", "refuse").status, 400);
+    assert_eq!(start("codex", "everything").status, 400);
+    assert!(r.runner.last.lock().unwrap().is_none());
+
+    let made = start("codex", "full");
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let last = || r.runner.last.lock().unwrap().clone().unwrap();
+    assert_eq!(last().access, Some(relay_cli::delegate::Access::Full));
+    assert!(!last().read_only);
+    assert!(last().approval_dir.is_some());
+    let state = json_of(&r.send("GET", "/api/state", json!(null)));
+    assert_eq!(state["sessions"][0]["access"], "full");
+
+    // A message may make the session read only, and then ask first.
+    let more = |body: Value| r.send("POST", &format!("/api/sessions/{id}/messages"), body);
+    assert_eq!(
+        more(json!({ "prompt": "Look.", "access": "read" })).status,
+        200
+    );
+    r.idle(&id);
+    assert!(last().read_only);
+    assert_eq!(last().access, None);
+    assert!(last().approval_dir.is_none());
+    assert_eq!(
+        more(json!({ "prompt": "Fix.", "access": "ask" })).status,
+        200
+    );
+    r.idle(&id);
+    assert!(!last().read_only);
+    assert_eq!(last().access, Some(relay_cli::delegate::Access::Ask));
+    assert_eq!(
+        more(json!({ "prompt": "No.", "access": "refuse" })).status,
+        400
+    );
 }

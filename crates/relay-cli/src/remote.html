@@ -151,6 +151,8 @@ details.worked[open] summary svg { transform:rotate(90deg); }
 .opt .d { font-size:12px; color:var(--faint); white-space:normal; }
 .opt .d.warn { color:var(--warn); }
 .opt svg { color:var(--accent); }
+.opt .lead { color:var(--mute); }
+.opt.danger .n, .chip.danger { color:var(--bad); }
 .sect { margin:8px 10px 2px; font-size:11.5px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--faint); }
 
 /* What git says changed. */
@@ -270,7 +272,7 @@ const ICONS = {
   diff:"M6 3h9l4 4v14H6zM12 8v5M9.5 10.5h5M9.5 17h5", gauge:"M12 14l4-4M4.5 18a9 9 0 1 1 15 0",
   image:"M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM8.5 11a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 16l-5-5-8 8",
   lock:"M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3", pen:"M12 20h8M16.5 4.5l3 3L8 19l-4 1 1-4z", check:"M5 12l5 5 9-10",
-  copy:"M9 9h11v11H9zM5 15V5a1 1 0 0 1 1-1h10", term:"M5 8l4 4-4 4M12 16h7", x:"M6 6l12 12M18 6L6 18", bolt:"M13 3L5 14h6l-1 7 8-11h-6z",
+  copy:"M9 9h11v11H9zM5 15V5a1 1 0 0 1 1-1h10", unlock:"M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 6.8-1.2", term:"M5 8l4 4-4 4M12 16h7", x:"M6 6l12 12M18 6L6 18", bolt:"M13 3L5 14h6l-1 7 8-11h-6z",
   alert:"M12 9v4M12 17h.01M10.3 4.3L2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0z",
 };
 function icon(name, size) {
@@ -288,7 +290,7 @@ function el(tag, props, ...kids) {
   return node;
 }
 
-let state = { agents:[], accounts:[], folders:[], sessions:[] }, ownSessions = [], models = null, limits = null;
+let state = { agents:[], accounts:[], folders:[], sessions:[], access:{} }, ownSessions = [], models = null, limits = null;
 // view: what the pane shows. mode: what Send does there ("new", "session", "desktop" or nothing).
 let view = "", mode = "", current = null, resume = null, wasRunning = false, sending = false, session = null;
 let listTimer = null, paneTimer = null, drawnList = "", drawnPane = "", nodes = new Map();
@@ -522,6 +524,15 @@ async function start() {
   api("limits").then((l) => { limits = l; }).catch(() => {});
 }
 
+const ACCESS = {
+  read:{ icon:"lock", name:() => L.readOnly, note:() => L.accessReadNote },
+  ask:{ icon:"alert", name:() => L.accessAsk, note:() => L.accessAskNote },
+  edit:{ icon:"pen", name:() => L.canEdit, note:() => L.accessEditNote },
+  auto:{ icon:"bolt", name:() => L.accessAuto, note:() => L.accessAutoNote },
+  full:{ icon:"unlock", name:() => L.accessFull, note:() => L.accessFullNote },
+  refuse:{ icon:"x", name:() => L.accessRefuse, note:() => L.accessRefuseNote },
+};
+const ways = (agent) => (state.access && state.access[agent]) || ["read", "edit"];
 // What the chips say. A model is one of the agent's own list; none is the CLI's own default.
 const listed = (agent) => (models && models[agent]) || [];
 const model = () => listed(draft.agent).find((m) => m.id === draft.model) || (draft.model ? { id:draft.model, name:draft.model } : listed(draft.agent).find((m) => m.default));
@@ -533,6 +544,7 @@ function chips() {
   const fresh = mode === "new";
   if (models && draft.model && fresh && listed(draft.agent).length && !listed(draft.agent).some((m) => m.id === draft.model)) draft.model = "";
   if (draft.effort && !efforts().includes(draft.effort)) draft.effort = models ? "" : draft.effort;
+  if (!ways(draft.agent).includes(draft.access)) draft.access = "edit";
   const m = model(), who = el("span", { className:"who" });
   who.style.background = TINTS[draft.agent] || "var(--mute)";
   const account = draft.agent === "claude" && (state.accounts.length > 1 || !fresh) && draft.account ? " · " + draft.account : "";
@@ -541,8 +553,10 @@ function chips() {
   $("effortChip").hidden = !efforts().length;
   $("effortChip").replaceChildren(icon("bolt", 14), el("span", { textContent:draft.effort ? title(draft.effort) : L.effort }), icon("down", 13));
   $("effortChip").ariaLabel = L.effort;
-  $("accessChip").replaceChildren(icon(draft.readOnly ? "lock" : "pen", 14), el("span", { textContent:draft.readOnly ? L.readOnly : L.canEdit }));
-  $("accessChip").setAttribute("aria-pressed", String(!!draft.readOnly));
+  const way = ACCESS[draft.access] || ACCESS.edit;
+  $("accessChip").replaceChildren(icon(way.icon, 14), el("span", { textContent:way.name() }), icon("down", 13));
+  $("accessChip").ariaLabel = L.access;
+  $("accessChip").classList.toggle("danger", draft.access === "full");
   $("folderChip").hidden = !fresh;
   $("folderChip").replaceChildren(icon("folder", 14), el("span", { className:"ell", textContent:base(draft.folder) }), icon("down", 13));
   $("folderChip").ariaLabel = L.folder; $("folderChip").title = draft.folder || "";
@@ -551,7 +565,7 @@ function chips() {
   $("send").disabled = blocked;
   $("send").ariaLabel = mode === "desktop" ? L.continueHere : fresh ? L.start : L.send;
   $("prompt").placeholder = fresh ? L.askAnything : L.message; $("prompt").ariaLabel = $("prompt").placeholder;
-  if (fresh) { choice = { agent:draft.agent, account:draft.account, folder:draft.folder, readOnly:draft.readOnly, model:draft.model, effort:draft.effort }; store("relay.choice", choice); }
+  if (fresh) { choice = { agent:draft.agent, account:draft.account, folder:draft.folder, access:draft.access === "full" ? "edit" : draft.access, model:draft.model, effort:draft.effort }; store("relay.choice", choice); }
 }
 // Menus. One is open at a time; a tap outside or Escape closes it.
 function closeMenu() { $("menu").hidden = true; $("veil").hidden = true; $("menu").replaceChildren(); }
@@ -622,6 +636,22 @@ function effortMenu() {
       option(L.default, usual ? title(usual) : "", !draft.effort, pick("")), ...efforts().map((e) => option(title(e), "", e === draft.effort, pick(e))))];
   });
 }
+// Full access is never kept as the choice for the next session: it is asked for each time.
+function accessMenu() {
+  openMenu($("accessChip"), () => {
+    const pick = (name) => () => {
+      if (name === "full" && draft.access !== "full" && !confirm(L.fullAsk)) return;
+      draft.access = name; chips(); closeMenu(); $("prompt").focus();
+    };
+    return [el("div", { className:"scroll" }, el("div", { className:"sect", textContent:L.access }),
+      ...ways(draft.agent).map((name) => {
+        const way = ACCESS[name], row = option(way.name(), way.note(), name === draft.access, pick(name));
+        row.prepend(el("span", { className:"lead" }, icon(way.icon, 16)));
+        if (name === "full") row.classList.add("danger");
+        return row;
+      }))];
+  });
+}
 function folderMenu() {
   openMenu($("folderChip"), () => [el("div", { className:"scroll" }, el("div", { className:"sect", textContent:L.folder }),
     ...state.folders.map((f) => option(base(f), f, f === draft.folder, () => { draft.folder = f; chips(); closeMenu(); $("prompt").focus(); })))]);
@@ -630,7 +660,7 @@ function folderMenu() {
 // A new session is the composer alone: who works, how and where are its chips.
 function showNew(folder) {
   current = null; resume = null;
-  draft = { agent:choice.agent, account:choice.account, folder:typeof folder === "string" ? folder : choice.folder, readOnly:!!choice.readOnly, model:choice.model || "", effort:choice.effort || "" };
+  draft = { agent:choice.agent, account:choice.account, folder:typeof folder === "string" ? folder : choice.folder, access:choice.access || (choice.readOnly ? "read" : "edit"), model:choice.model || "", effort:choice.effort || "" };
   if (!state.agents.includes(draft.agent)) draft.agent = state.agents.includes("codex") ? "codex" : state.agents[0];
   if (!state.accounts.includes(draft.account)) draft.account = state.accounts[0] || "";
   if (!state.folders.includes(draft.folder)) draft.folder = state.folders[0] || "";
@@ -646,7 +676,7 @@ async function showSession(id) {
     const known = state.sessions.find((s) => s.id === id);
     open("session", known ? known.title : "");
     thread.replaceChildren();
-    if (known) { draft = { agent:known.agent, account:known.account, folder:known.folder, readOnly:known.readOnly, model:known.model || "", effort:known.effort || "" }; chips(); }
+    if (known) { draft = { agent:known.agent, account:known.account, folder:known.folder, access:known.access || "edit", model:known.model || "", effort:known.effort || "" }; chips(); }
     loadChanges(id);
   }
   clearTimeout(paneTimer);
@@ -655,7 +685,7 @@ async function showSession(id) {
   try { s = await api("sessions/" + id); }
   catch (e) { if (view === "session" && current === id) again(4000); throw e; }
   if (view !== "session" || current !== id) return;
-  if (!session) { draft = { agent:s.agent, account:s.account, folder:s.folder, readOnly:s.read_only, model:s.model || "", effort:s.effort || "" }; }
+  if (!session) { draft = { agent:s.agent, account:s.account, folder:s.folder, access:s.read_only ? "read" : (s.access || "edit"), model:s.model || "", effort:s.effort || "" }; }
   session = s;
   $("heading").textContent = s.title || NAMES[s.agent]; titles();
   $("sub").textContent = [base(s.folder), NAMES[s.agent], s.account].filter(Boolean).join(" · ");
@@ -687,7 +717,7 @@ async function showSession(id) {
 }
 async function showDesktop(d) {
   current = null; resume = d;
-  draft = { agent:d.agent, account:d.account || "", folder:d.folder, readOnly:false, model:"", effort:"" };
+  draft = { agent:d.agent, account:d.account || "", folder:d.folder, access:"edit", model:"", effort:"" };
   open("desktop", d.title || NAMES[d.agent] || d.agent, [base(d.folder), NAMES[d.agent] || d.agent, d.account].filter(Boolean).join(" · "));
   chips();
   thread.replaceChildren(el("p", { className:"note", textContent:L.loading }));
@@ -821,7 +851,7 @@ async function send() {
   sending = true; $("send").disabled = true; $("composerErr").textContent = "";
   try {
     const images = await readImages(pending);
-    const how = { model:draft.model || "", effort:efforts().includes(draft.effort) ? draft.effort : "", readOnly:!!draft.readOnly };
+    const how = { model:draft.model || "", effort:efforts().includes(draft.effort) ? draft.effort : "", access:draft.access || "edit" };
     let id = current;
     if (mode === "new") id = (await api("sessions", { agent:draft.agent, account:draft.account || "", folder:draft.folder, prompt:text, images, ...how })).id;
     else if (mode === "desktop") id = (await api("sessions", { agent:resume.agent, account:resume.account || "", resume:resume.id, prompt:text, ...how })).id;
@@ -848,7 +878,7 @@ $("attach").onchange = () => { addImages([...$("attach").files]); $("attach").va
 $("modelChip").onclick = modelMenu;
 $("effortChip").onclick = effortMenu;
 $("folderChip").onclick = folderMenu;
-$("accessChip").onclick = () => { draft.readOnly = !draft.readOnly; chips(); };
+$("accessChip").onclick = accessMenu;
 $("veil").onclick = closeMenu;
 document.onkeydown = (e) => { if (e.key === "Escape") { if (!$("menu").hidden) closeMenu(); else if (diffOpen) closeDiff(); } };
 $("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch((e) => { $("composerErr").textContent = e.message; });

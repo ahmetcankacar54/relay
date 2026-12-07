@@ -60,6 +60,50 @@ impl Agent {
 /// last text, "tool") and its words.
 pub type Progress = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// How freely an agent may act, as the owner chose it; each CLI has its own words for it.
+/// A turn that may change nothing is `read_only` instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Asks before every edit and command.
+    Ask,
+    /// Edits files in its folder without asking and asks for anything else.
+    Edit,
+    /// Approves what it judges safe and asks before the rest.
+    Auto,
+    /// Runs anything without asking, outside any sandbox.
+    Full,
+    /// Asks nothing and refuses what is not already allowed. Claude Code only.
+    Refuse,
+}
+
+impl Access {
+    pub fn parse(name: &str) -> Option<Access> {
+        Some(match name {
+            "ask" => Access::Ask,
+            "edit" => Access::Edit,
+            "auto" => Access::Auto,
+            "full" => Access::Full,
+            "refuse" => Access::Refuse,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Ask => "ask",
+            Access::Edit => "edit",
+            Access::Auto => "auto",
+            Access::Full => "full",
+            Access::Refuse => "refuse",
+        }
+    }
+
+    /// Whether the agent has a way to work so.
+    pub fn offered_by(self, agent: Agent) -> bool {
+        self != Access::Refuse || agent == Agent::Claude
+    }
+}
+
 /// How hard a model is asked to think, as the CLIs name it ("low", "xhigh"): never a flag.
 pub fn is_effort(name: &str) -> bool {
     (2..=12).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase())
@@ -80,6 +124,7 @@ impl std::fmt::Debug for Request {
             .field("cwd", &self.cwd)
             .field("resume", &self.resume)
             .field("read_only", &self.read_only)
+            .field("access", &self.access)
             .finish_non_exhaustive()
     }
 }
@@ -105,6 +150,9 @@ pub struct Request {
     /// How hard the model is asked to think; the CLI's own default when not given.
     /// Antigravity names it in the model instead.
     pub effort: Option<String>,
+    /// How freely the agent may act when it may change files; the way each CLI usually
+    /// runs a delegate when not given.
+    pub access: Option<Access>,
     pub progress: Option<Progress>,
     /// More folders the agent may read, such as the one attached images are in.
     pub extra_dirs: Vec<PathBuf>,
@@ -178,6 +226,7 @@ impl Request {
             cancel: None,
             model,
             effort: None,
+            access: None,
             progress: None,
             extra_dirs: Vec::new(),
             approval_dir: None,
@@ -789,7 +838,11 @@ impl Delegates {
             task,
             "--output-format".into(),
             "stream-json".into(),
-            "--sandbox".into(),
+            if request.access == Some(Access::Full) {
+                "--dangerously-skip-permissions".into()
+            } else {
+                "--sandbox".into()
+            },
             "--print-timeout".into(),
             format!("{}s", request.timeout.as_secs()),
         ];
@@ -882,10 +935,10 @@ impl Delegates {
         let last =
             std::env::temp_dir().join(format!("relay-delegate-{}.txt", uuid::Uuid::new_v4()));
         let mut args: Vec<String> = vec!["exec".into()];
-        let sandbox = if request.read_only {
-            "read-only"
-        } else {
-            "workspace-write"
+        let sandbox = match (request.read_only, request.access) {
+            (true, _) => "read-only",
+            (_, Some(Access::Full)) => "danger-full-access",
+            _ => "workspace-write",
         };
         if let Some(id) = &request.resume {
             // `exec resume` has no -s: the sandbox goes in as a config value.
@@ -997,10 +1050,13 @@ impl Delegates {
         approver: Option<&Path>,
     ) -> Value {
         let since = SystemTime::now() - Duration::from_secs(1);
-        let mode = if request.read_only {
-            "plan"
-        } else {
-            "acceptEdits"
+        let mode = match (request.read_only, request.access) {
+            (true, _) => "plan",
+            (_, Some(Access::Ask)) => "manual",
+            (_, Some(Access::Auto)) => "auto",
+            (_, Some(Access::Full)) => "bypassPermissions",
+            (_, Some(Access::Refuse)) => "dontAsk",
+            (_, Some(Access::Edit) | None) => "acceptEdits",
         };
         let mut args: Vec<String> = vec![
             "-p".into(),
@@ -1078,6 +1134,10 @@ impl Delegates {
             answer.get("session_id").cloned().unwrap_or(json!("")),
         );
         out.insert("response".into(), json!(response));
+        // Claude Code reports a failure, such as an ended sign-in, as its result.
+        if failed && !response.trim().is_empty() {
+            out.insert("error".into(), json!(response.trim()));
+        }
         if let Some(denied) = denied {
             out.insert("denied".into(), denied);
         }

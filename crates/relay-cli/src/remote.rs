@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use base64::Engine;
 
-use crate::delegate::{Agent, Progress, Request, is_effort, is_model, is_session_id};
+use crate::delegate::{Access, Agent, Progress, Request, is_effort, is_model, is_session_id};
 
 pub const COOKIE: &str = "relay_device";
 /// The header a browser cannot add across sites without a preflight this server never answers.
@@ -401,16 +401,29 @@ struct Session {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
+    /// How freely the agent may act when it may change files: an [`Access`] name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<String>,
     updated_at: i64,
     messages: Vec<Message>,
 }
 
 impl Session {
+    /// What the agent may do: "read", or one of [`Access`]'s names.
+    fn access_name(&self) -> &str {
+        match (self.read_only, &self.access) {
+            (true, _) => "read",
+            (_, Some(name)) => name,
+            _ => "edit",
+        }
+    }
+
     fn summary(&self) -> Value {
         json!({
             "id": self.id, "agent": self.agent, "account": self.account, "folder": self.folder,
             "readOnly": self.read_only, "title": self.title, "running": self.running,
             "updatedAt": self.updated_at, "model": self.model, "effort": self.effort,
+            "access": self.access_name(),
             "failed": self.messages.last().is_some_and(|m| m.role == "error"),
         })
     }
@@ -432,6 +445,28 @@ fn chosen(body: &Value) -> Result<(Option<String>, Option<String>), Reply> {
         named("model", is_model, "That is not a model name.")?,
         named("effort", is_effort, "That is not an effort level.")?,
     ))
+}
+
+/// What a request says the agent may do: whether it may change files, and how freely.
+/// `None` when it says nothing, so a session goes on as it was. `access` is "read" or one
+/// of [`Access`]'s names the agent offers; an older page sends only `readOnly`.
+fn access_of(body: &Value, agent: &str) -> Result<Option<(bool, Option<String>)>, Reply> {
+    let agent = match agent {
+        "claude" => Agent::Claude,
+        "antigravity" => Agent::Antigravity,
+        _ => Agent::Codex,
+    };
+    match body.get("access").and_then(Value::as_str) {
+        Some("read") => Ok(Some((true, None))),
+        Some(name) => match Access::parse(name).filter(|a| a.offered_by(agent)) {
+            Some(access) => Ok(Some((false, Some(access.as_str().to_string())))),
+            None => Err(refuse(400, "That is not a way this agent can work.")),
+        },
+        None => Ok(body
+            .get("readOnly")
+            .and_then(Value::as_bool)
+            .map(|read_only| (read_only, None))),
+    }
 }
 
 pub struct Incoming<'a> {
@@ -586,7 +621,29 @@ impl Remote {
                     .is_some();
             session["waiting"] = json!(asks);
         }
+        // Each agent's ways to run, most careful first.
+        let offered = |agent: Agent| {
+            let mut names = vec!["read"];
+            let all = [
+                Access::Ask,
+                Access::Edit,
+                Access::Auto,
+                Access::Full,
+                Access::Refuse,
+            ];
+            names.extend(
+                all.iter()
+                    .filter(|a| a.offered_by(agent))
+                    .map(|a| a.as_str()),
+            );
+            names
+        };
         json!({
+            "access": {
+                "claude": offered(Agent::Claude),
+                "codex": offered(Agent::Codex),
+                "antigravity": offered(Agent::Antigravity),
+            },
             "agents": ["claude", "codex", "antigravity"],
             "accounts": self.config.accounts.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
             "folders": self.folders(),
@@ -861,6 +918,7 @@ impl Remote {
                     out: folder,
                     resume: session.native.clone(),
                     read_only: session.read_only,
+                    access: session.access.as_deref().and_then(Access::parse),
                     timeout: TURN_TIMEOUT,
                     images: if agent == Agent::Claude {
                         Vec::new()
@@ -984,6 +1042,7 @@ impl Remote {
             None
         };
         let (model, effort) = chosen(body)?;
+        let (read_only, access) = access_of(body, agent)?.unwrap_or((false, None));
         // Continuing one of this computer's own sessions: it must be one the list shows.
         let resumed = match text("resume") {
             "" => None,
@@ -1017,7 +1076,7 @@ impl Remote {
             account_id: account.map(|a| a.id.clone()),
             account: account.map(|a| a.name.clone()),
             folder: folder.to_string_lossy().into_owned(),
-            read_only: body.get("readOnly").and_then(Value::as_bool) == Some(true),
+            read_only,
             title: match &resumed {
                 Some(session) => session["title"]
                     .as_str()
@@ -1033,6 +1092,7 @@ impl Remote {
             running: false,
             model,
             effort,
+            access,
             updated_at: now,
             messages: Vec::new(),
         };
@@ -1123,6 +1183,15 @@ impl Remote {
                     Ok(chosen) => chosen,
                     Err(refused) => return refused,
                 };
+                let agent = lock(&self.sessions)
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.agent.clone())
+                    .unwrap_or_default();
+                let access = match access_of(&body, &agent) {
+                    Ok(access) => access,
+                    Err(refused) => return refused,
+                };
                 if let Some(session) = lock(&self.sessions).iter_mut().find(|s| s.id == id) {
                     if body.get("model").is_some() {
                         session.model = model;
@@ -1130,8 +1199,9 @@ impl Remote {
                     if body.get("effort").is_some() {
                         session.effort = effort;
                     }
-                    if let Some(read_only) = body.get("readOnly").and_then(Value::as_bool) {
+                    if let Some((read_only, access)) = access {
                         session.read_only = read_only;
+                        session.access = access;
                     }
                 }
                 match self.start_turn(id, prompt.to_string(), images) {

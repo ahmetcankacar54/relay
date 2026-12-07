@@ -99,6 +99,7 @@ impl Machine {
             timeout: Duration::from_secs(20),
             images: Vec::new(),
             effort: None,
+            access: None,
             cancel: None,
             model: None,
             progress: None,
@@ -774,4 +775,66 @@ fn an_effort_reaches_codex_as_its_own_setting() {
         log.iter().any(|a| a == "model_reasoning_effort=\"high\""),
         "{log:?}"
     );
+}
+
+#[test]
+fn each_access_is_claude_code_s_own_permission_mode_and_a_failure_is_an_error() {
+    let m = Machine::new();
+    m.script(
+        "claude",
+        "echo '{\"result\":\"Failed to authenticate: this login reached its time limit\",\"session_id\":\"s\",\"is_error\":true}'",
+    );
+    use relay_cli::delegate::Access;
+    for (access, mode) in [
+        (None, "acceptEdits"),
+        (Some(Access::Ask), "manual"),
+        (Some(Access::Edit), "acceptEdits"),
+        (Some(Access::Auto), "auto"),
+        (Some(Access::Full), "bypassPermissions"),
+        (Some(Access::Refuse), "dontAsk"),
+    ] {
+        let _ = std::fs::remove_file(m.home.join("claude.log"));
+        let mut request = m.request(Agent::Claude, "Go.");
+        request.access = access;
+        let result = m
+            .delegates()
+            .claude(&m.home.join("bin/claude"), m.env(), &request, None);
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to authenticate"),
+            "{result}"
+        );
+        let log = m.log("claude");
+        let at = log.iter().rposition(|a| a == "--permission-mode").unwrap();
+        assert_eq!(log[at + 1], mode, "{access:?}");
+    }
+}
+
+#[test]
+fn full_access_takes_codex_and_headless_antigravity_out_of_their_sandboxes() {
+    let m = Machine::new();
+    m.script("codex", "echo '{}'");
+    m.script(
+        "agy",
+        "echo '{\"conversation_id\":\"c9\",\"status\":\"SUCCESS\",\"response\":\"ok\"}'",
+    );
+    let mut request = m.request(Agent::Codex, "Go.");
+    request.access = Some(relay_cli::delegate::Access::Full);
+    let _ = m.delegates().run(&request);
+    let log = m.log("codex");
+    let at = log.iter().position(|a| a == "-s").unwrap();
+    assert_eq!(log[at + 1], "danger-full-access");
+
+    let mut request = m.request(Agent::Antigravity, "Go.");
+    request.access = Some(relay_cli::delegate::Access::Full);
+    let _ = m.delegates().run(&request);
+    let log = m.log("agy");
+    assert!(
+        log.contains(&"--dangerously-skip-permissions".to_string()),
+        "{log:?}"
+    );
+    assert!(!log.contains(&"--sandbox".to_string()), "{log:?}");
 }

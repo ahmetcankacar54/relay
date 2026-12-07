@@ -201,15 +201,25 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   directly inside it.
 - **While a turn runs** the page shows what the agent is doing: the commands and files it touches and
   its words as they come.
-- **Permissions:** turns run in each CLI's sandbox (`claude --permission-mode acceptEdits`,
-  `codex -s workspace-write`, `agy --sandbox`), or read-only when the session was started that way.
-  What an agent would ask at a terminal it asks on the device instead: the page shows the tool and
-  the command, and you allow or deny that one step. An unanswered question is a no after ten
-  minutes. For this a turn that may change files runs over the agent's own protocol: Claude Code
-  with a permission tool, Codex through `codex app-server`, Antigravity through `agy acp`. Codex asks
-  for network access and for writes outside the folder; Antigravity asks before every shell command,
-  and again, marked "outside the sandbox", when its sandbox stopped the command. A read-only session
-  asks nothing and changes nothing.
+- **Access:** each session, and each later message, says how freely the agent may act. These are
+  the CLIs' own modes:
+
+  | Access | Claude Code | Codex | Antigravity |
+  | --- | --- | --- | --- |
+  | Read only | `plan` | `read-only` sandbox | `plan` mode |
+  | Ask first | `manual` | `untrusted` approvals | default mode |
+  | Can edit (default) | `acceptEdits` | `on-request` approvals | `accept-edits` mode |
+  | Auto | `auto` | Codex's auto review answers its questions | `auto` mode |
+  | Full access | `bypassPermissions` | `danger-full-access`, never asks | `--dangerously-skip-permissions` |
+  | Don't ask | `dontAsk` | — | — |
+
+  Except on full access, turns run in each CLI's sandbox. What an agent would ask at a terminal
+  it asks on the device instead: the page shows the tool and the command, and you allow or deny
+  that one step. An unanswered question is a no after ten minutes. For this a turn that may change
+  files runs over the agent's own protocol: Claude Code with a permission tool, Codex through
+  `codex app-server`, Antigravity through `agy acp`. A read-only session asks nothing and changes
+  nothing. Full access asks nothing either: the agent may change any file and run any command as
+  you. The page asks before a session is given it and never keeps it as the choice for the next.
 - **This computer's own sessions:** the Claude Code sessions of the allowed accounts, and the Codex
   and Antigravity CLI conversations, that work in the open folders are listed too. You can read the
   last messages of one and continue it from the device. A session still open in a terminal is not
@@ -223,7 +233,8 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   away. With a keyboard, Enter sends and Shift+Enter starts a new line. Remove takes a session off
   Relay's list; the agent's own conversation stays on the computer.
 - **Models:** the lists are the CLIs' own: Codex's from `codex app-server`, Antigravity's from
-  `agy models`, and Claude Code's model names. The effort goes to Claude Code as `--effort` and to
+  `agy models`, and for Claude Code the newest model of each kind by its short name plus the
+  models Claude Code was told of for the open accounts, read from their profiles. The effort goes to Claude Code as `--effort` and to
   Codex as its reasoning effort; Antigravity names it in the model.
 - **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
 - **Changes:** a session's page shows what git says changed in its folder: the status and the diff

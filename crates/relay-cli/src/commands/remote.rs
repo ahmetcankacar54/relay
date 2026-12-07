@@ -19,7 +19,7 @@ use crate::accounts::resolve_account;
 use crate::args::parse_command;
 use crate::confirm::confirm;
 use crate::context::{Needs, open_context};
-use crate::delegate::{Agent, Delegates};
+use crate::delegate::{Agent, Delegates, is_model};
 use crate::deps::CliDeps;
 use crate::environment::cli_environment;
 use crate::errors::CliResult;
@@ -38,6 +38,8 @@ const SERVING: &str = "serving";
 
 /// Runs turns with the vendors' own CLIs, Claude Code as the account the session names.
 struct CliRunner {
+    /// The Claude accounts open to remote sessions.
+    accounts: Vec<AccountChoice>,
     io: CliIo,
     deps: CliDeps,
     store: Arc<Store>,
@@ -76,6 +78,109 @@ fn signed_out(account: &str) -> String {
     )
 }
 
+impl CliRunner {
+    /// The models Claude Code offers the open accounts, as its `/model` menu does: the newest
+    /// of each kind by its short name, then the ones Claude Code was told of for the account
+    /// (kept in the profile's `.claude.json`), in the vendor's own words.
+    fn claude_models(&self) -> Vec<Value> {
+        let configs: Vec<Value> = self
+            .accounts
+            .iter()
+            .filter_map(|account| self.store.profile(&account.id).ok())
+            .filter_map(|profile| std::fs::read_to_string(profile.join(".claude.json")).ok())
+            .filter_map(|text| serde_json::from_str(&text).ok())
+            .collect();
+        claude_models(&configs)
+    }
+}
+
+/// See [`CliRunner::claude_models`]. `configs` are the accounts' `.claude.json`.
+fn claude_models(configs: &[Value]) -> Vec<Value> {
+    let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
+    let words = |value: &Value, most: usize| -> String {
+        let text = value.as_str().unwrap_or_default();
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(most)
+            .collect()
+    };
+    let mut offered: Vec<Value> = Vec::new();
+    for config in configs {
+        for option in config["additionalModelOptionsCache"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = option["value"].as_str().filter(|id| is_model(id)) else {
+                continue;
+            };
+            if offered.iter().any(|m| m["id"] == id) {
+                continue;
+            }
+            let name = words(&option["label"], 60);
+            offered.push(json!({
+                "id": id,
+                "name": if name.is_empty() { id.to_string() } else { name },
+                "note": words(&option["description"], 160),
+                "efforts": efforts,
+            }));
+        }
+    }
+    // The newest version of each kind Claude Code knows, for the short names' labels.
+    let known: Vec<&str> = configs
+        .iter()
+        .filter_map(|c| c["additionalModelCostsCache"].as_object())
+        .flat_map(|costs| costs.keys().map(String::as_str))
+        .collect();
+    let newest = |kind: &str| -> Option<String> {
+        let prefix = format!("claude-{kind}-");
+        known
+            .iter()
+            .filter_map(|id| id.strip_prefix(prefix.as_str()))
+            .filter_map(|rest| {
+                // "5-5", "5", or "4-5-20251001" whose last part is a date.
+                let parts: Vec<u32> = rest
+                    .split('-')
+                    .filter(|p| p.len() < 8)
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<_>>()?;
+                (!parts.is_empty() && parts.len() <= 2).then_some(parts)
+            })
+            .max()
+            .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+    };
+    let mut models = Vec::new();
+    for (kind, name) in [
+        ("opus", "Opus"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+        ("fable", "Fable"),
+    ] {
+        // A kind the account is offered by its full name is listed so, once.
+        if offered.iter().any(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&format!("claude-{kind}")))
+        }) {
+            continue;
+        }
+        let name = match newest(kind) {
+            Some(version) => format!("{name} {version}"),
+            None => name.to_string(),
+        };
+        let mut model = json!({ "id": kind, "name": name });
+        // Haiku takes no effort.
+        if kind != "haiku" {
+            model["efforts"] = efforts.clone();
+        }
+        models.push(model);
+    }
+    models.extend(offered);
+    models
+}
+
 impl TurnRunner for CliRunner {
     fn run(&self, turn: &Turn) -> Value {
         match (turn.agent, &turn.account) {
@@ -85,7 +190,13 @@ impl TurnRunner for CliRunner {
                 );
                 // Claude Code's own words name commands that sign in the wrong profile.
                 let said = result["error"].as_str().unwrap_or_default();
-                if said.contains("Failed to authenticate") || said.contains("claude auth login") {
+                let signed_out_words = [
+                    "Failed to authenticate",
+                    "claude auth login",
+                    "Not logged in",
+                    "/login",
+                ];
+                if signed_out_words.iter().any(|w| said.contains(w)) {
                     result["error"] = json!(signed_out(&account.name));
                 }
                 result
@@ -98,15 +209,8 @@ impl TurnRunner for CliRunner {
     }
 
     fn models(&self) -> Value {
-        // Claude Code takes these names for the newest model of each kind.
-        let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
         json!({
-            "claude": [
-                { "id": "fable", "name": "Fable", "efforts": efforts },
-                { "id": "opus", "name": "Opus", "efforts": efforts },
-                { "id": "sonnet", "name": "Sonnet", "efforts": efforts },
-                { "id": "haiku", "name": "Haiku" },
-            ],
+            "claude": self.claude_models(),
             "codex": self.delegates.codex_models(),
             "antigravity": self.delegates.antigravity_models(),
         })
@@ -306,6 +410,7 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
     };
     let delegates = Delegates::new(io.env.clone());
     let runner = Arc::new(CliRunner {
+        accounts: accounts.clone(),
         io: io.clone(),
         deps: run.deps.clone(),
         store: ctx.store.clone(),
@@ -554,5 +659,46 @@ pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
             Ok(exit::OK)
         }
         _ => Err(usage(t).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_models;
+    use serde_json::json;
+
+    #[test]
+    fn claude_s_models_are_its_short_names_with_their_versions_and_what_the_account_was_offered() {
+        let config = json!({
+            "additionalModelOptionsCache": [
+                { "value": "claude-fable-5-2[1m]", "label": "Fable", "description": "Fable 5.2 · Most capable" },
+                { "value": "--bad", "label": "Bad" },
+            ],
+            "additionalModelCostsCache": {
+                "claude-opus-4-8": {}, "claude-opus-5-5": {}, "claude-opus-5": {},
+                "claude-haiku-4-5-20251001": {}, "claude-haiku-5-5": {}, "claude-sonnet-5-5": {},
+            },
+        });
+        let models = claude_models(&[config.clone(), config]);
+        let names: Vec<(&str, &str)> = models
+            .iter()
+            .map(|m| (m["id"].as_str().unwrap(), m["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("opus", "Opus 5.5"),
+                ("sonnet", "Sonnet 5.5"),
+                ("haiku", "Haiku 5.5"),
+                ("claude-fable-5-2[1m]", "Fable"),
+            ]
+        );
+        assert_eq!(models[3]["note"], "Fable 5.2 · Most capable");
+        assert!(models[2].get("efforts").is_none());
+        assert_eq!(models[0]["efforts"][4], "max");
+        // Without anything Claude Code kept, the short names are still offered.
+        let bare = claude_models(&[]);
+        assert_eq!(bare.len(), 4);
+        assert_eq!(bare[3]["name"], "Fable");
     }
 }

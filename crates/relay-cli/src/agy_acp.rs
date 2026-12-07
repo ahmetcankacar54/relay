@@ -28,7 +28,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::approval::{ANSWER_TIMEOUT, ask};
-use crate::delegate::{Listed, Live, Outcome, end, is_session_id, spawn_piped};
+use crate::delegate::{Access, Listed, Live, Outcome, end, is_session_id, spawn_piped};
 use crate::io::Env;
 
 /// The protocol version this client speaks.
@@ -93,7 +93,13 @@ impl Agent {
     /// headless mode is given too.
     fn start(live: &Live<'_>) -> Option<Agent> {
         let request = live.request;
-        let mut args: Vec<String> = vec!["acp".into(), "--sandbox".into()];
+        // Full access is the agent's own flag for it; everything else runs in the sandbox.
+        let sandbox = if request.access == Some(Access::Full) {
+            "--dangerously-skip-permissions"
+        } else {
+            "--sandbox"
+        };
+        let mut args: Vec<String> = vec!["acp".into(), sandbox.into()];
         if request.out != request.cwd {
             let _ = std::fs::create_dir_all(&request.out);
             args.extend([
@@ -506,9 +512,16 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
     }
 
     // A session that may change nothing runs in the agent's own plan mode; here there is
-    // nobody to ask either, so any permission it still asks for is refused.
-    if request.read_only {
-        let params = json!({ "sessionId": session, "modeId": "plan" });
+    // nobody to ask either, so any permission it still asks for is refused. The other
+    // accesses are the agent's modes; asking about everything is its default.
+    let mode = match (request.read_only, request.access) {
+        (true, _) => Some("plan"),
+        (_, Some(Access::Edit)) => Some("accept-edits"),
+        (_, Some(Access::Auto)) => Some("auto"),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        let params = json!({ "sessionId": session, "modeId": mode });
         if agent
             .call("session/set_mode", params, limit, live.stopped, &mut early)
             .is_err()

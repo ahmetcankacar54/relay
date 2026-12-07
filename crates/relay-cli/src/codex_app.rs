@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::approval;
-use crate::delegate::{Listed, Live, Outcome, Request, end, is_effort, is_model, spawn_piped};
+use crate::delegate::{
+    Access, Listed, Live, Outcome, Request, end, is_effort, is_model, spawn_piped,
+};
 use crate::io::Env;
 
 /// How long the server has to answer the first request before it counts as unusable.
@@ -102,12 +104,23 @@ fn failure(session: String, response: String, error: String) -> Outcome {
 /// The request that opens the thread: a new one, or the one to continue. Both carry the
 /// sandbox, because a resumed thread otherwise takes whatever the user's config says.
 fn thread_request(request: &Request) -> (&'static str, Value) {
+    // Codex asks before it leaves the sandbox, and it is the owner who answers; asked to
+    // ask about everything it does not trust, it does; with full access it asks nothing.
+    let (sandbox, policy) = match request.access {
+        Some(Access::Full) => ("danger-full-access", "never"),
+        Some(Access::Ask) => ("workspace-write", "untrusted"),
+        _ => ("workspace-write", "on-request"),
+    };
+    // On auto, Codex's own reviewer answers its questions instead of the owner.
+    let reviewer = match request.access {
+        Some(Access::Auto) => "auto_review",
+        _ => "user",
+    };
     let mut params = json!({
         "cwd": request.cwd.to_string_lossy(),
-        "sandbox": "workspace-write",
-        // Codex asks before it leaves the sandbox, and it is the owner who answers.
-        "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
+        "sandbox": sandbox,
+        "approvalPolicy": policy,
+        "approvalsReviewer": reviewer,
     });
     if request.out != request.cwd {
         let _ = std::fs::create_dir_all(&request.out);

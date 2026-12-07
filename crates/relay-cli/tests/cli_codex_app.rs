@@ -146,6 +146,7 @@ impl Machine {
             timeout: Duration::from_secs(30),
             images: Vec::new(),
             effort: None,
+            access: None,
             cancel: None,
             model: None,
             progress: None,
@@ -499,6 +500,7 @@ fn live() {
         timeout: Duration::from_secs(300),
         images: Vec::new(),
         effort: None,
+        access: var("CODEX_LIVE_ACCESS").and_then(|a| relay_cli::delegate::Access::parse(&a)),
         cancel: None,
         model: var("CODEX_LIVE_MODEL"),
         progress: Some(Arc::new(|kind: &str, text: &str| {
@@ -865,4 +867,30 @@ fn an_effort_is_named_on_the_turn() {
     let sent = machine.sent();
     assert_eq!(sent[3]["method"], "turn/start");
     assert_eq!(sent[3]["params"]["effort"], "high");
+}
+
+#[test]
+fn each_access_is_a_sandbox_and_an_approval_policy_of_codex_s_own() {
+    use relay_cli::delegate::Access;
+    for (access, sandbox, policy, reviewer) in [
+        (None, "workspace-write", "on-request", "user"),
+        (Some(Access::Ask), "workspace-write", "untrusted", "user"),
+        (Some(Access::Edit), "workspace-write", "on-request", "user"),
+        (
+            Some(Access::Auto),
+            "workspace-write",
+            "on-request",
+            "auto_review",
+        ),
+        (Some(Access::Full), "danger-full-access", "never", "user"),
+    ] {
+        let machine = Machine::new();
+        let mut request = machine.request("Go.");
+        request.access = access;
+        machine.turn("whole", request, &["allow", "allow"], Stop::Never);
+        let thread = &machine.sent()[2]["params"];
+        assert_eq!(thread["sandbox"], sandbox, "{access:?}");
+        assert_eq!(thread["approvalPolicy"], policy, "{access:?}");
+        assert_eq!(thread["approvalsReviewer"], reviewer, "{access:?}");
+    }
 }

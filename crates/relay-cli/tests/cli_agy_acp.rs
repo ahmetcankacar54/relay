@@ -253,6 +253,7 @@ impl Machine {
             timeout: Duration::from_secs(30),
             images: Vec::new(),
             effort: None,
+            access: None,
             cancel: None,
             model: None,
             progress: Some(Arc::new(move |kind: &str, text: &str| {
@@ -926,6 +927,7 @@ fn live() {
         timeout: Duration::from_secs(180),
         images: var("AGY_LIVE_IMAGE").into_iter().collect(),
         effort: None,
+        access: var("AGY_LIVE_ACCESS").and_then(|a| relay_cli::delegate::Access::parse(&a)),
         cancel: None,
         model: var("AGY_LIVE_MODEL"),
         progress: Some(Arc::new(|kind: &str, text: &str| {
@@ -998,4 +1000,39 @@ fn an_image_that_cannot_be_read_or_an_agent_without_modes_leaves_the_turn_to_the
     assert_eq!(machine.run("no-modes", &request), None);
     assert!(!machine.methods().contains(&"session/prompt".to_string()));
     assert!(machine.all_gone());
+}
+
+#[test]
+fn each_access_is_a_mode_of_antigravity_s_own_and_full_access_leaves_the_sandbox() {
+    use relay_cli::delegate::Access;
+    for (access, mode) in [
+        (None, None),
+        (Some(Access::Ask), None),
+        (Some(Access::Edit), Some("accept-edits")),
+        (Some(Access::Auto), Some("auto")),
+        (Some(Access::Full), None),
+    ] {
+        let machine = Machine::new();
+        let mut request = machine.request("Go.");
+        request.access = access;
+        let outcome = machine.run("plain", &request).unwrap();
+        assert!(outcome.ok, "{outcome:?}");
+        let sent = machine.sent();
+        let asked = sent.iter().find(|m| m["method"] == "session/set_mode");
+        assert_eq!(
+            asked.map(|m| m["params"]["modeId"].as_str().unwrap()),
+            mode,
+            "{access:?}"
+        );
+        let args = machine.args();
+        let full = access == Some(Access::Full);
+        assert_eq!(
+            args[1],
+            if full {
+                "--dangerously-skip-permissions"
+            } else {
+                "--sandbox"
+            }
+        );
+    }
 }

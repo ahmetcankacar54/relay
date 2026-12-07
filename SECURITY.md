@@ -57,8 +57,11 @@ network. It does not protect them from programs running as your own user:
   tool configurations; the `0600` mode keeps out other users only.
 - The usage credentials in each CLI profile are as exposed as Claude Code's own.
 - A device paired with `relay remote` can start coding agents that change files
-  and run commands in the folder you opened, in each CLI's sandbox. Treat a
-  pairing link as a password. The page is plain HTTP: on a Tailscale address the
+  and run commands in the folder you opened, in each CLI's sandbox. It can also
+  give a session full access, which runs the agent outside any sandbox and
+  without asking: it can then change any file and run any command as you. The
+  page asks before each session it is given to. Treat a pairing link as a
+  password. The page is plain HTTP: on a Tailscale address the
   tailnet encrypts it, and Relay does not offer it on any other network. The
   text of a remote session leaves this computer for the paired device; nothing
   else Relay sends off the device carries conversation text. The optional
