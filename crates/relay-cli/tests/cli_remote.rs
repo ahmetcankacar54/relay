@@ -1021,7 +1021,7 @@ fn the_computer_s_own_sessions_in_an_open_folder_can_be_read_and_continued() {
     let app = r.root.join("app").to_string_lossy().into_owned();
     assert_eq!(
         listed["sessions"],
-        json!([{ "id": "11111111-1111-4111-8111-111111111111", "folder": app, "title": "Fix login", "updatedAt": "2026-12-07T10:00:00Z", "account": "Personal" }])
+        json!([{ "id": "11111111-1111-4111-8111-111111111111", "folder": app, "title": "Fix login", "updatedAt": "2026-12-07T10:00:00Z", "account": "Personal", "agent": "claude" }])
     );
     let read = |id: &str, account: &str| {
         r.send(
@@ -1144,4 +1144,136 @@ fn the_login_item_runs_the_server_with_the_options_it_was_installed_with() {
     ] {
         assert!(plist.contains(line), "{line} in\n{plist}");
     }
+}
+
+#[test]
+fn codex_and_antigravity_conversations_in_an_open_folder_are_listed_read_and_continued() {
+    struct Others(Mutex<Option<relay_cli::delegate::Request>>, PathBuf);
+    impl TurnRunner for Others {
+        fn run(&self, turn: &Turn) -> Value {
+            *self.0.lock().unwrap() = Some(turn.request.clone());
+            json!({ "ok": true, "session": "thread-1", "response": "on it" })
+        }
+        fn limits(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn agent_sessions(&self) -> Vec<Value> {
+            vec![
+                json!({ "agent": "codex", "id": "thread-1", "folder": self.1.join("app"), "title": "Refactor", "updatedAt": "2026-12-07T09:00:00Z" }),
+                json!({ "agent": "antigravity", "id": "conv-1", "folder": "/not/open", "title": "Elsewhere", "updatedAt": "2026-12-07T08:00:00Z" }),
+                json!({ "agent": "antigravity", "id": "conv-2", "folder": "", "title": "No folder", "updatedAt": "" }),
+            ]
+        }
+        fn agent_transcript(&self, agent: relay_cli::delegate::Agent, id: &str) -> Option<Value> {
+            Some(json!([{ "role": "user", "text": format!("{} {id}", agent.as_str()) }]))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("projects");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    let files = RemoteFiles {
+        dir: base.join("remote"),
+    };
+    let runner = Arc::new(Others(Mutex::new(None), root.clone()));
+    let remote = Remote::new(
+        files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![root.clone()],
+            accounts: Vec::new(),
+            notify: None,
+        },
+        runner.clone(),
+        Arc::new(|| 5),
+    );
+    let code = files.new_pairing(0).unwrap();
+    let body = json!({ "code": code, "name": "Phone" }).to_string();
+    let paired = remote.handle(&Incoming {
+        method: "POST",
+        path: "/api/pair",
+        host: Some("localhost"),
+        origin: None,
+        cookie: None,
+        marker: true,
+        body: &body,
+    });
+    let cookie = paired
+        .cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let send = |method: &str, path: &str, body: Value| {
+        remote.handle(&Incoming {
+            method,
+            path,
+            host: Some("localhost"),
+            origin: None,
+            cookie: Some(&cookie),
+            marker: method == "POST",
+            body: &body.to_string(),
+        })
+    };
+    let app = root.join("app").to_string_lossy().into_owned();
+    let listed = json_of(&send("GET", "/api/desktop", json!(null)));
+    assert_eq!(
+        listed["sessions"],
+        json!([{ "agent": "codex", "id": "thread-1", "folder": app, "title": "Refactor", "updatedAt": "2026-12-07T09:00:00Z" }])
+    );
+    let read = |agent: &str, id: &str| {
+        send(
+            "POST",
+            "/api/desktop/transcript",
+            json!({ "agent": agent, "id": id }),
+        )
+    };
+    assert_eq!(
+        json_of(&read("codex", "thread-1"))["messages"][0]["text"],
+        "codex thread-1"
+    );
+    assert_eq!(read("antigravity", "conv-1").status, 404);
+    assert_eq!(read("antigravity", "thread-1").status, 404);
+    let go = |agent: &str, id: &str| {
+        send(
+            "POST",
+            "/api/sessions",
+            json!({ "agent": agent, "resume": id, "prompt": "Go on." }),
+        )
+    };
+    assert_eq!(go("antigravity", "conv-1").status, 404);
+    assert_eq!(go("antigravity", "thread-1").status, 404);
+    let made = go("codex", "thread-1");
+    assert_eq!(made.status, 200, "{}", made.body);
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    for _ in 0..500 {
+        if json_of(&send("GET", &format!("/api/sessions/{id}"), json!(null)))["running"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let request = runner.0.lock().unwrap().clone().unwrap();
+    assert_eq!(request.resume.as_deref(), Some("thread-1"));
+    assert_eq!(request.cwd, root.join("app"));
+    // Once continued from a device it is one of the device's sessions, not listed twice.
+    assert_eq!(
+        json_of(&send("GET", "/api/desktop", json!(null)))["sessions"],
+        json!([])
+    );
+    let strings = remote.handle(&Incoming {
+        method: "GET",
+        path: "/strings/tr",
+        host: Some("localhost"),
+        origin: None,
+        cookie: None,
+        marker: false,
+        body: "",
+    });
+    assert_eq!(strings.status, 200);
+    assert!(
+        serde_json::from_str::<Value>(&strings.body)
+            .unwrap()
+            .is_object()
+    );
 }

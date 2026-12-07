@@ -490,3 +490,19 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
         error,
     })
 }
+
+/// The agent's own conversations on this computer, newest first, for `relay remote` to list.
+/// Empty when they cannot be read.
+pub fn sessions(_exe: &std::path::Path, _env: crate::io::Env) -> Vec<crate::delegate::Listed> {
+    Vec::new()
+}
+
+/// The last messages of one of them, oldest first: who spoke ("user" or "assistant") and
+/// what they said. `None` when it cannot be read.
+pub fn transcript(
+    _exe: &std::path::Path,
+    _env: crate::io::Env,
+    _id: &str,
+) -> Option<Vec<(String, String)>> {
+    None
+}

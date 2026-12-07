@@ -87,6 +87,14 @@ impl TurnRunner for CliRunner {
         })
     }
 
+    fn agent_sessions(&self) -> Vec<Value> {
+        self.delegates.agent_sessions()
+    }
+
+    fn agent_transcript(&self, agent: Agent, id: &str) -> Option<Value> {
+        self.delegates.agent_transcript(agent, id)
+    }
+
     fn desktop_sessions(&self, account: &AccountChoice) -> Vec<Value> {
         let Ok(profile) = self.store.profile(&account.id) else {
             return Vec::new();

@@ -207,6 +207,18 @@ pub struct Live<'a> {
     pub stopped: &'a (dyn Fn() -> bool + Sync),
 }
 
+/// One of an agent's own conversations on this computer.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The id the agent continues it by.
+    pub id: String,
+    /// The folder it works in, as an absolute path; empty when the agent does not say.
+    pub folder: String,
+    pub title: String,
+    /// When it last changed, as an RFC 3339 time; empty when unknown.
+    pub updated_at: String,
+}
+
 /// How such a turn ended.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -1128,6 +1140,44 @@ impl Delegates {
             })
             .collect();
         (!rows.is_empty()).then(|| Value::Array(rows))
+    }
+
+    /// Codex's and Antigravity's own conversations on this computer: `agent`, `id`, `folder`,
+    /// `title`, `updatedAt` each.
+    pub fn agent_sessions(&self) -> Vec<Value> {
+        let mut all = Vec::new();
+        for agent in [Agent::Codex, Agent::Antigravity] {
+            let Some(exe) = self.executable(agent.binary()) else {
+                continue;
+            };
+            let listed = match agent {
+                Agent::Codex => crate::codex_app::sessions(&exe, self.child_env()),
+                _ => crate::agy_acp::sessions(&exe, self.child_env()),
+            };
+            all.extend(listed.into_iter().filter(|s| is_session_id(&s.id)).map(|s| {
+                json!({
+                    "agent": agent.as_str(), "id": s.id, "folder": s.folder, "title": s.title,
+                    "updatedAt": s.updated_at,
+                })
+            }));
+        }
+        all
+    }
+
+    /// The last messages of one of those conversations: `role` and `text` each.
+    pub fn agent_transcript(&self, agent: Agent, id: &str) -> Option<Value> {
+        let exe = self.executable(agent.binary())?;
+        let messages = match agent {
+            Agent::Codex => crate::codex_app::transcript(&exe, self.child_env(), id),
+            Agent::Antigravity => crate::agy_acp::transcript(&exe, self.child_env(), id),
+            Agent::Claude => None,
+        }?;
+        Some(json!(
+            messages
+                .iter()
+                .map(|(role, text)| json!({ "role": role, "text": text }))
+                .collect::<Vec<_>>()
+        ))
     }
 
     /// The model names `agy models` lists.

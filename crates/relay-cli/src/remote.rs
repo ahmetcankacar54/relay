@@ -257,6 +257,15 @@ pub trait TurnRunner: Send + Sync {
     fn desktop_transcript(&self, _account: &AccountChoice, _id: &str) -> Option<Value> {
         None
     }
+    /// Codex's and Antigravity's own conversations on this computer: `agent`, `id`, `folder`,
+    /// `title`, `updatedAt`.
+    fn agent_sessions(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// The last messages of one of those.
+    fn agent_transcript(&self, _agent: Agent, _id: &str) -> Option<Value> {
+        None
+    }
 }
 
 /// An attached image: at most this many, each at most this large.
@@ -578,8 +587,21 @@ impl Remote {
                 };
                 session["folder"] = json!(folder.to_string_lossy());
                 session["account"] = json!(account.name);
+                session["agent"] = json!("claude");
                 list.push(session);
             }
+        }
+        // The other agents' conversations have no account here: their CLI is signed in as one.
+        for mut session in self.runner.agent_sessions() {
+            let folder = session
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(folder) = self.folder(folder) else {
+                continue;
+            };
+            session["folder"] = json!(folder.to_string_lossy());
+            list.push(session);
         }
         list.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
         list.truncate(60);
@@ -812,15 +834,18 @@ impl Remote {
             _ => return Err(refuse(400, "That is not a model name.")),
         };
         // Continuing one of this computer's own sessions: it must be one the list shows.
-        let resumed = match (text("resume"), account) {
-            ("", _) => None,
-            (id, Some(account)) => Some(
+        let resumed = match text("resume") {
+            "" => None,
+            id => Some(
                 self.desktop()
                     .into_iter()
-                    .find(|s| s["id"] == id && s["account"] == account.name.as_str())
+                    .find(|s| {
+                        s["id"] == id
+                            && s["agent"] == agent
+                            && account.is_none_or(|a| s["account"] == a.name.as_str())
+                    })
                     .ok_or_else(|| refuse(404, "That session is not open to remote sessions."))?,
             ),
-            _ => return Err(refuse(400, "Only a Claude Code session can be continued.")),
         };
         let asked = match &resumed {
             Some(session) => session["folder"].as_str().unwrap_or_default().to_string(),
@@ -961,6 +986,17 @@ impl Remote {
                 cookie: None,
             };
         }
+        if let Some(locale) = path
+            .strip_prefix("/strings/")
+            .filter(|_| request.method == "GET")
+        {
+            return Reply {
+                status: 200,
+                content_type: "application/json",
+                body: crate::remote_strings::strings(locale),
+                cookie: None,
+            };
+        }
         if request.method == "GET" && path == "/manifest.webmanifest" {
             return Reply {
                 status: 200,
@@ -1017,19 +1053,27 @@ impl Remote {
             ("POST", "desktop/transcript") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
                 let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
-                let listed = self
-                    .desktop()
-                    .into_iter()
-                    .any(|s| s["id"] == text("id") && s["account"] == text("account"));
-                let account = self
-                    .config
-                    .accounts
-                    .iter()
-                    .find(|a| a.name == text("account"));
-                match account
-                    .filter(|_| listed)
-                    .and_then(|a| self.runner.desktop_transcript(a, text("id")))
-                {
+                let agent = match text("agent") {
+                    "" => "claude",
+                    agent => agent,
+                };
+                let listed = self.desktop().into_iter().any(|s| {
+                    s["id"] == text("id")
+                        && s["agent"] == agent
+                        && (agent != "claude" || s["account"] == text("account"))
+                });
+                let messages = match (listed, agent) {
+                    (false, _) => None,
+                    (true, "claude") => self
+                        .config
+                        .accounts
+                        .iter()
+                        .find(|a| a.name == text("account"))
+                        .and_then(|a| self.runner.desktop_transcript(a, text("id"))),
+                    (true, other) => Agent::parse(other)
+                        .and_then(|agent| self.runner.agent_transcript(agent, text("id"))),
+                };
+                match messages {
                     Some(messages) => reply(200, json!({ "messages": messages })),
                     None => refuse(404, "That session is not open to remote sessions."),
                 }

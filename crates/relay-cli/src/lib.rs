@@ -28,6 +28,7 @@ pub mod output;
 pub mod process_io;
 pub mod remote;
 pub mod remote_server;
+pub mod remote_strings;
 pub mod risk;
 pub mod shield;
 pub mod statusline;

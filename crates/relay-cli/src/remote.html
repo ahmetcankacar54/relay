@@ -153,12 +153,12 @@ async function showList() {
     card.onclick = () => showSession(s.id);
     return card;
   });
-  const own = state.accounts.length ? (await api("desktop").catch(() => ({ sessions: [] }))).sessions : [];
+  const own = (await api("desktop").catch(() => ({ sessions: [] }))).sessions;
   if (view !== "list") return;
   const desk = own.map((d) => {
     const card = el("button", { className:"card" },
       el("div", { className:"title", textContent:d.title || d.id }),
-      el("div", { className:"meta", textContent:["claude", d.account, short(d.folder), when(Date.parse(d.updatedAt))].filter(Boolean).join(" · ") }));
+      el("div", { className:"meta", textContent:[d.agent, d.account, short(d.folder), d.updatedAt ? when(Date.parse(d.updatedAt)) : ""].filter(Boolean).join(" · ") }));
     card.onclick = () => showDesktop(d).catch(() => {});
     return card;
   });
@@ -171,9 +171,9 @@ async function showList() {
   timer = setTimeout(() => view === "list" && showList().catch(() => {}), 5000);
 }
 async function showDesktop(d) {
-  view = "desktop"; chrome(d.title || "claude", true, false);
+  view = "desktop"; chrome(d.title || d.agent, true, false);
   main.replaceChildren(el("p", { className:"note", textContent:"…" }));
-  const data = await api("desktop/transcript", { account:d.account, id:d.id });
+  const data = await api("desktop/transcript", { agent:d.agent, account:d.account || "", id:d.id });
   if (view !== "desktop") return;
   const task = el("textarea", { ariaLabel:L.message, placeholder:L.message });
   const error = el("div", { className:"err" });
@@ -181,11 +181,11 @@ async function showDesktop(d) {
   go.onclick = async () => {
     go.disabled = true;
     try {
-      const s = await api("sessions", { agent:"claude", account:d.account, resume:d.id, prompt:task.value });
+      const s = await api("sessions", { agent:d.agent, account:d.account || "", resume:d.id, prompt:task.value });
       await showSession(s.id);
     } catch (e) { error.textContent = e.message; go.disabled = false; }
   };
-  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:["claude", d.account, short(d.folder)].join(" · ") }),
+  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[d.agent, d.account, short(d.folder)].filter(Boolean).join(" · ") }),
     ...data.messages.map((m) => el("div", { className:"msg " + (m.role === "user" ? "user" : "agent") }, m.text)),
     task, el("div", { style:"height:14px" }), go, error);
   window.scrollTo(0, document.body.scrollHeight);
