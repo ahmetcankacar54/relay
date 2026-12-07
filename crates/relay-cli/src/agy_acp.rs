@@ -10,8 +10,15 @@
 //! No client capability is advertised (`fs/*`, `terminal/*`): the agent then reads, writes
 //! and runs commands with its own tools, which are the ones its sandbox and its permission
 //! questions cover.
+//!
+//! The same protocol reads the conversations the CLI keeps on this computer, for `relay
+//! remote` to list and show: [`sessions`] is `session/list`, and [`transcript`] is
+//! `session/load`, which sends a conversation's history again as `session/update`
+//! notifications before it answers. Neither runs the model.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -20,7 +27,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::approval::{ANSWER_TIMEOUT, ask};
-use crate::delegate::{Live, Outcome, end, spawn_piped};
+use crate::delegate::{Listed, Live, Outcome, end, is_session_id, spawn_piped};
+use crate::io::Env;
 
 /// The protocol version this client speaks.
 const PROTOCOL: u64 = 1;
@@ -34,6 +42,19 @@ const TICK: Duration = Duration::from_millis(100);
 const ERROR_TAIL: usize = 800;
 /// JSON-RPC's code for a method the other side does not have.
 const METHOD_NOT_FOUND: i64 = -32601;
+/// How long listing the conversations, or reading one, may take from start to end.
+const READING: Duration = Duration::from_secs(20);
+/// How many conversations a list holds.
+const LISTED: usize = 100;
+/// How many pages of `session/list` are read. The agent's order is not by time, so the
+/// newest can be on any page; this only bounds an agent that never stops paging.
+const PAGES: usize = 50;
+/// How long a listed title may be, in characters.
+const TITLE: usize = 120;
+/// How many messages a transcript holds: the last ones.
+const MESSAGES: usize = 60;
+/// How long one message of a transcript may be, in characters.
+const MESSAGE: usize = 12_000;
 
 /// Why a request got no result.
 enum Failed {
@@ -82,7 +103,12 @@ impl Agent {
         for dir in &request.extra_dirs {
             args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
         }
-        let mut child = spawn_piped(live.exe, &args, &request.cwd, live.env.clone()).ok()?;
+        Agent::spawn(live.exe, &args, &request.cwd, live.env.clone())
+    }
+
+    /// Starts the CLI in `cwd` and the two threads that read what it prints.
+    fn spawn(exe: &Path, args: &[String], cwd: &Path, env: Env) -> Option<Agent> {
+        let mut child = spawn_piped(exe, args, cwd, env).ok()?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -184,6 +210,34 @@ impl Agent {
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// Says hello and gives back what the agent can do (`agentCapabilities`). An error when
+    /// it does not answer, or speaks another version of the protocol.
+    fn greet(
+        &mut self,
+        limit: Option<Duration>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Value, Failed> {
+        let hello = json!({
+            "protocolVersion": PROTOCOL,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+            },
+            "clientInfo": { "name": "relay", "version": env!("CARGO_PKG_VERSION") },
+        });
+        // Before a session exists nothing the agent sends matters, except that a request
+        // of its own must not be left waiting.
+        let mut early = |agent: &mut Agent, message: &Value| agent.decline(message);
+        let greeting = self.call("initialize", hello, limit, stopped, &mut early)?;
+        if greeting.get("protocolVersion").and_then(Value::as_u64) != Some(PROTOCOL) {
+            return Err(Failed::Stopped);
+        }
+        Ok(greeting
+            .get("agentCapabilities")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     /// Answers a request of the agent's that this client has no method for.
@@ -357,19 +411,7 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
     let mut early = |agent: &mut Agent, message: &Value| agent.decline(message);
     let limit = Some(HANDSHAKE);
 
-    let hello = json!({
-        "protocolVersion": PROTOCOL,
-        "clientCapabilities": {
-            "fs": { "readTextFile": false, "writeTextFile": false },
-            "terminal": false,
-        },
-        "clientInfo": { "name": "relay", "version": env!("CARGO_PKG_VERSION") },
-    });
-    let Ok(greeting) = agent.call("initialize", hello, limit, live.stopped, &mut early) else {
-        agent.kill();
-        return None;
-    };
-    if greeting.get("protocolVersion").and_then(Value::as_u64) != Some(PROTOCOL) {
+    if agent.greet(limit, live.stopped).is_err() {
         agent.kill();
         return None;
     }
@@ -491,18 +533,338 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
     })
 }
 
+/// An agent started only to read what the CLI keeps: no session is made, no prompt is sent.
+struct Reader {
+    agent: Agent,
+    /// What the agent says it can do.
+    can: Value,
+    /// The empty folder it was started in, which is removed with it.
+    dir: PathBuf,
+    /// When the whole reading must be over.
+    deadline: Instant,
+}
+
+impl Reader {
+    /// Starts the agent in an empty folder of its own and says hello. The folder matters:
+    /// for a conversation that has no folder the agent reports the one it was started in,
+    /// and in a folder no conversation can be in, those are told apart from the real ones.
+    fn open(exe: &Path, env: Env) -> Option<Reader> {
+        let deadline = Instant::now() + READING;
+        let dir = std::env::temp_dir().join(format!("relay-agy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).ok()?;
+        // The agent reports its folder as the system names it, with links resolved.
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let Some(mut agent) = Agent::spawn(exe, &["acp".to_string()], &dir, env) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        };
+        match agent.greet(Some(READING), &|| false) {
+            Ok(can) => Some(Reader {
+                agent,
+                can,
+                dir,
+                deadline,
+            }),
+            Err(_) => {
+                agent.kill();
+                let _ = std::fs::remove_dir_all(&dir);
+                None
+            }
+        }
+    }
+
+    /// Sends a request and waits for its result, for as long as the reading still has.
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        other: &mut dyn FnMut(&mut Agent, &Value),
+    ) -> Result<Value, Failed> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        self.agent
+            .call(method, params, Some(left), &|| false, other)
+    }
+
+    /// Ends the agent: after a reading that worked it may exit by itself first, so that it
+    /// closes its files; after one that did not it is not waited for.
+    fn close(self, worked: bool) {
+        if worked {
+            self.agent.finish();
+        } else {
+            self.agent.kill();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar.
+fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// Seconds since 1970 as an RFC 3339 time in UTC; empty for a year that takes no four digits.
+fn stamp(seconds: i64) -> String {
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = (shifted_month + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return String::new();
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The seconds since 1970 of a written time: a date and a time of day, with or without
+/// fractions of a second, in UTC unless it ends in an offset.
+fn written_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if !text.is_ascii() || bytes.len() < 19 {
+        return None;
+    }
+    let number = |from: usize, to: usize| {
+        let digits = &text[from..to];
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| digits.parse::<i64>().ok())
+            .flatten()
+    };
+    let marks = bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && matches!(bytes[10], b'T' | b't' | b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':';
+    if !marks {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let zone = text[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone {
+        "" | "Z" | "z" => 0,
+        _ => {
+            let sign = match zone.as_bytes()[0] {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (hours, minutes) = digits.split_at(2);
+            sign * (hours.parse::<i64>().ok()? * 3600 + minutes.parse::<i64>().ok()? * 60)
+        }
+    };
+    Some(days_to(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// A time as the agent gave it, as an RFC 3339 time in UTC to the second: written out, or
+/// counted from 1970 in seconds or milliseconds. Empty when it is neither.
+fn utc(time: &Value) -> String {
+    let seconds = match time {
+        Value::String(text) => written_time(text),
+        // Counted in seconds, a number this large is a year past 5000: it is milliseconds.
+        Value::Number(number) => number.as_f64().map(|count| {
+            if count.abs() >= 1e11 {
+                (count / 1000.0) as i64
+            } else {
+                count as i64
+            }
+        }),
+        _ => None,
+    };
+    seconds.map(stamp).unwrap_or_default()
+}
+
+/// One row of `session/list` as a conversation to show. `own` is the folder the agent was
+/// started in, which it reports for a conversation that has none: such a conversation is
+/// left out, since nobody could tell where it would continue.
+fn listed(row: &Value, own: &Path) -> Option<Listed> {
+    let id = row["sessionId"].as_str().filter(|id| !id.is_empty())?;
+    let folder = row["cwd"].as_str()?;
+    if !Path::new(folder).is_absolute() || Path::new(folder) == own {
+        return None;
+    }
+    let title = row["title"].as_str().unwrap_or_default();
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(Listed {
+        id: id.to_string(),
+        folder: folder.to_string(),
+        title: title.chars().take(TITLE).collect(),
+        updated_at: utc(&row["updatedAt"]),
+    })
+}
+
 /// The agent's own conversations on this computer, newest first, for `relay remote` to list.
 /// Empty when they cannot be read.
-pub fn sessions(_exe: &std::path::Path, _env: crate::io::Env) -> Vec<crate::delegate::Listed> {
-    Vec::new()
+pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
+    let Some(mut reader) = Reader::open(exe, env) else {
+        return Vec::new();
+    };
+    if reader
+        .can
+        .pointer("/sessionCapabilities/list")
+        .is_none_or(Value::is_null)
+    {
+        reader.close(true);
+        return Vec::new();
+    }
+    let mut rows: Vec<Listed> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut whole = false;
+    for _ in 0..PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let mut meanwhile = |agent: &mut Agent, message: &Value| agent.decline(message);
+        let Ok(page) = reader.call("session/list", params, &mut meanwhile) else {
+            break;
+        };
+        for row in page["sessions"].as_array().into_iter().flatten() {
+            if let Some(row) = listed(row, &reader.dir)
+                && !rows.iter().any(|known| known.id == row.id)
+            {
+                rows.push(row);
+            }
+        }
+        cursor = page["nextCursor"]
+            .as_str()
+            .filter(|next| !next.is_empty())
+            .map(str::to_string);
+        if cursor.is_none() {
+            whole = true;
+            break;
+        }
+    }
+    reader.close(whole);
+    // The agent's order is not by time, so a part of the list could lack the newest ones
+    // and still look whole: it is not shown.
+    if !whole {
+        return Vec::new();
+    }
+    // One format, so the order of the text is the order in time; no time sorts last.
+    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows.truncate(LISTED);
+    rows
+}
+
+/// The messages of a conversation, put together from the updates the agent sends again
+/// when it is loaded. Only the last ones are kept.
+#[derive(Default)]
+struct Replay {
+    messages: VecDeque<(&'static str, String)>,
+    /// How many characters the last message has.
+    length: usize,
+    /// The id the last message's pieces carried, when the agent gives one.
+    piece_of: Option<String>,
+    /// The next piece of text starts a new message: a step of the agent's came in between.
+    closed: bool,
+}
+
+impl Replay {
+    /// Takes one `session/update`. Text of the user and of the agent is kept; the agent's
+    /// thoughts and tool calls only end the message before them.
+    fn take(&mut self, update: &Value) {
+        let role = match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "user_message_chunk" => "user",
+            "agent_message_chunk" => "assistant",
+            "agent_thought_chunk" | "tool_call" => {
+                self.closed = true;
+                return;
+            }
+            _ => return,
+        };
+        let Some(text) = update.pointer("/content/text").and_then(Value::as_str) else {
+            return;
+        };
+        let piece_of = update["messageId"].as_str().map(str::to_string);
+        let same_speaker = self.messages.back().is_some_and(|(last, _)| *last == role);
+        let same_message = match (&self.piece_of, &piece_of) {
+            (Some(last), Some(this)) => last == this,
+            _ => true,
+        };
+        if self.closed || !same_speaker || !same_message {
+            if text.trim().is_empty() {
+                return;
+            }
+            self.messages.push_back((role, String::new()));
+            if self.messages.len() > MESSAGES {
+                self.messages.pop_front();
+            }
+            self.length = 0;
+            self.closed = false;
+        }
+        self.piece_of = piece_of;
+        let room = MESSAGE - self.length;
+        if let Some((_, message)) = self.messages.back_mut() {
+            message.extend(text.chars().take(room));
+            self.length += text.chars().take(room).count();
+        }
+    }
+
+    /// The messages kept, oldest first.
+    fn messages(self) -> Vec<(String, String)> {
+        self.messages
+            .into_iter()
+            .map(|(role, text)| (role.to_string(), text.trim().to_string()))
+            .collect()
+    }
 }
 
 /// The last messages of one of them, oldest first: who spoke ("user" or "assistant") and
 /// what they said. `None` when it cannot be read.
-pub fn transcript(
-    _exe: &std::path::Path,
-    _env: crate::io::Env,
-    _id: &str,
-) -> Option<Vec<(String, String)>> {
-    None
+///
+/// The conversation is loaded, not resumed with a prompt: the agent sends its history and
+/// answers, and nothing is asked of the model or written to the conversation.
+pub fn transcript(exe: &Path, env: Env, id: &str) -> Option<Vec<(String, String)>> {
+    if !is_session_id(id) {
+        return None;
+    }
+    let mut reader = Reader::open(exe, env)?;
+    if reader.can["loadSession"] != true {
+        reader.close(true);
+        return None;
+    }
+    let mut replay = Replay::default();
+    // A folder must be named. The agent's own one is: the conversation keeps its folder,
+    // and no turn runs here that would work in this one.
+    let params = json!({
+        "sessionId": id,
+        "cwd": reader.dir.to_string_lossy(),
+        "mcpServers": [],
+    });
+    let loaded = reader.call("session/load", params, &mut |agent, message| {
+        if message["method"] != "session/update" {
+            agent.decline(message);
+        } else if message["params"]["sessionId"] == id {
+            replay.take(&message["params"]["update"]);
+        }
+    });
+    reader.close(loaded.is_ok());
+    loaded.ok()?;
+    Some(replay.messages())
 }

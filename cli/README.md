@@ -210,9 +210,12 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   for network access and for writes outside the folder; Antigravity asks before every shell command,
   and again, marked "outside the sandbox", when its sandbox stopped the command. A read-only session
   asks nothing and changes nothing.
-- **This computer's own sessions:** the Claude Code sessions of the allowed accounts in the open
-  folders are listed too. You can read the last messages of one and continue it from the device. A
-  session still open in a terminal is not locked: continue it from one place at a time.
+- **This computer's own sessions:** the Claude Code sessions of the allowed accounts, and the Codex
+  and Antigravity CLI conversations, that work in the open folders are listed too. You can read the
+  last messages of one and continue it from the device. A session still open in a terminal is not
+  locked: continue it from one place at a time. Codex's and Antigravity's lists are read by starting
+  their CLI, so they are read again at most every five minutes.
+- **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
 - **Changes:** a session's page shows what git says changed in its folder: the status and the diff
   against the last commit.
 - **On the home screen:** the page can be added to a phone's home screen and opens like an app. An

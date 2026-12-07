@@ -1,5 +1,6 @@
-//! One Codex turn over `codex app-server`, run against a stand-in `codex` script that speaks
-//! the protocol lines of the real server and records what it was sent.
+//! One Codex turn over `codex app-server`, and the listing and reading of Codex's own threads,
+//! run against stand-in `codex` scripts that speak the protocol lines of the real server and
+//! record what they were sent.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -8,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use relay_cli::codex_app::turn;
-use relay_cli::delegate::{Agent, Live, Outcome, Request};
+use relay_cli::codex_app::{sessions, transcript, turn};
+use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
 use serde_json::Value;
 
@@ -525,4 +526,327 @@ fn live() {
     println!("took {:?}", started.elapsed());
     println!("asked {:#?}", asked.lock().unwrap());
     println!("outcome {outcome:#?}");
+}
+
+/// The stand-in server for listing and reading Codex's own threads. It answers each request
+/// with the id it came with, as the real server does, and leaves its process id behind so
+/// that a test can see it is gone. `MODE` picks a server that dies, one that never runs out
+/// of threads, one whose second page fails, or one from before a thread's turns came in pages.
+const SHELF: &str = r#"#!/bin/sh
+log="@LOG@"
+echo $$ > "@PID@"
+if [ "$1" != "app-server" ]; then
+  echo "Error: stdin is not a terminal" >&2
+  exit 1
+fi
+n=0
+take() { IFS= read -r line || exit 0; printf '%s\n' "$line" >> "$log"; }
+ask() { take; n=$((n+1)); }
+say() { printf '%s\n' "$1"; }
+answer() { say '{"id":'"$n"',"result":'"$1"'}'; }
+refuse() { say '{"error":{"code":-32600,"message":"'"$1"'"},"id":'"$n"'}'; }
+many() {
+  i=0; out=
+  while [ $i -lt "$2" ]; do out="$out$(printf "$1" $i),"; i=$((i+1)); done
+  printf '%s' "${out%,}"
+}
+user() { printf '{"type":"userMessage","id":"u","clientId":null,"content":[{"type":"text","text":"%s","text_elements":[]}]}' "$1"; }
+agent() { printf '{"type":"agentMessage","id":"a","text":"%s","phase":"%s","memoryCitation":null}' "$1" "$2"; }
+turn() { printf '{"id":"turn","status":"completed","itemsView":"full","error":null,"startedAt":1,"items":[%s]}' "$1"; }
+first=$(turn "$(user first),$(agent '   ' commentary),$(agent 'answer one' final_answer)")
+second=$(turn '{"type":"userMessage","id":"u","clientId":null,"content":[{"type":"text","text":"second","text_elements":[]},{"type":"image","url":"data:image/png;base64,AAAA"},{"type":"text","text":"  more  ","text_elements":[]}]},'"$(agent '@BIG@' final_answer)")
+third=$(turn "$(user third)"',{"type":"reasoning","id":"r","summary":["thinking"],"content":[]},'"$(agent looking commentary)"',{"type":"commandExecution","id":"c","command":"ls","aggregatedOutput":"a.txt","status":"completed"},{"type":"fileChange","id":"f","changes":[],"status":"completed"},'"$(agent 'done three' final_answer)")
+ask
+answer '{"userAgent":"stand-in","codexHome":"/h","platformFamily":"unix","platformOs":"macos"}'
+take
+say '{"method":"remoteControl/status/changed","params":{"status":"disabled"}}'
+say 'not json at all'
+while :; do
+  ask
+  if [ "$MODE" = "dies" ]; then
+    echo "boom: the state database is locked" >&2
+    exit 3
+  fi
+  case "$MODE $line" in
+    many*'"method":"thread/list"'*)
+      answer '{"data":['"$(many '{"id":"t-'"$n"'-%d","name":"n","preview":"","cwd":"/w","updatedAt":1,"turns":[]}' 60)"'],"nextCursor":"more","backwardsCursor":"back"}';;
+    breaks*'"method":"thread/list"'*'"cursor"'*)
+      refuse 'invalid cursor';;
+    *'"method":"thread/list"'*'"cursor":"page-2"'*)
+      answer '{"data":[{"id":"t-5","name":"","preview":"","cwd":"/w/five","updatedAt":null,"turns":[]}],"nextCursor":null,"backwardsCursor":"back"}';;
+    *'"method":"thread/list"'*)
+      answer '{"data":[{"id":"t-1","name":"Named thread","preview":"not shown","cwd":"/w/one","createdAt":5,"updatedAt":1796634000,"source":"vscode","status":{"type":"notLoaded"},"turns":[]},{"id":"t-2","name":null,"preview":"  First line\n\tsecond   line @LONG@","cwd":"/w/two","updatedAt":1796634000999,"source":"exec","turns":[]},{"id":"t-3","name":"no folder","preview":"","cwd":null,"updatedAt":3,"turns":[]},{"id":"t-4","name":"folder not absolute","preview":"","cwd":"w/four","updatedAt":2,"turns":[]}],"nextCursor":"page-2","backwardsCursor":"back"}';;
+    *'"threadId":"missing"'*)
+      refuse 'thread not loaded: missing';;
+    old*'"method":"thread/turns/list"'*)
+      say '{"error":{"code":-32601,"message":"Method not found"},"id":'"$n"'}';;
+    old*'"method":"thread/read"'*)
+      answer '{"thread":{"id":"thread-1","cwd":"/w","turns":['"$first,$second,$third"']}}';;
+    *'"method":"thread/turns/list"'*'"threadId":"long"'*)
+      answer '{"data":['"$(turn "$(user ask),$(many "$(agent 'm%d' commentary)" 70)")"'],"nextCursor":"older","backwardsCursor":"back"}';;
+    *'"method":"thread/turns/list"'*'"cursor":"older"'*)
+      answer '{"data":['"$first"'],"nextCursor":null,"backwardsCursor":"back"}';;
+    *'"method":"thread/turns/list"'*)
+      answer '{"data":['"$third,$second"'],"nextCursor":"older","backwardsCursor":"back"}';;
+    *)
+      refuse 'not a request of this stand-in';;
+  esac
+done
+"#;
+
+/// A temp folder with the stand-in that lists and reads threads.
+struct Shelf {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    exe: PathBuf,
+}
+
+impl Shelf {
+    fn new() -> Shelf {
+        let temp = tempfile::Builder::new()
+            .prefix("relay-codex-shelf-")
+            .tempdir()
+            .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let exe = home.join("codex");
+        let script = SHELF
+            .replace("@LOG@", &home.join("codex.log").to_string_lossy())
+            .replace("@PID@", &home.join("codex.pid").to_string_lossy())
+            .replace("@LONG@", &"x".repeat(300))
+            .replace("@BIG@", &"y".repeat(13_000));
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Shelf {
+            _temp: temp,
+            home,
+            exe,
+        }
+    }
+
+    fn env(&self, mode: &str) -> Env {
+        Env::from([
+            ("HOME".to_string(), self.home.to_string_lossy().into_owned()),
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("MODE".to_string(), mode.to_string()),
+        ])
+    }
+
+    /// The messages the stand-in was sent, in order.
+    fn sent(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.home.join("codex.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Whether the stand-in that was last started still runs.
+    fn runs(&self) -> bool {
+        let pid = std::fs::read_to_string(self.home.join("codex.pid")).unwrap();
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+#[test]
+fn the_listing_asks_page_after_page_and_maps_each_thread() {
+    let shelf = Shelf::new();
+    let listed = sessions(&shelf.exe, shelf.env("whole"));
+
+    let sent = shelf.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0]["method"], "initialize");
+    assert_eq!(sent[0]["params"]["clientInfo"]["name"], "relay");
+    assert_eq!(sent[1]["method"], "initialized");
+    assert_eq!(sent[2]["method"], "thread/list");
+    assert_eq!(
+        sent[2]["params"],
+        serde_json::json!({
+            "limit": 100, "sortKey": "updated_at",
+            "sourceKinds": ["cli", "vscode", "exec", "appServer"],
+        })
+    );
+    assert_eq!(sent[3]["method"], "thread/list");
+    assert_eq!(sent[3]["params"]["cursor"], "page-2");
+    assert_eq!(sent[3]["params"]["sortKey"], "updated_at");
+
+    // A thread without a folder, or with one that is not a whole path, is not listed.
+    let ids: Vec<&str> = listed.iter().map(|thread| thread.id.as_str()).collect();
+    assert_eq!(ids, ["t-1", "t-2", "t-5"]);
+    assert_eq!(
+        listed[0],
+        Listed {
+            id: "t-1".into(),
+            folder: "/w/one".into(),
+            title: "Named thread".into(),
+            updated_at: "2026-12-07T09:00:00Z".into(),
+        }
+    );
+    // No name: the start of the first message, on one line, and a time in milliseconds.
+    let start = "First line second line xxx";
+    assert_eq!(&listed[1].title[..start.len()], start);
+    assert_eq!(listed[1].title.chars().count(), 120);
+    assert_eq!(listed[1].folder, "/w/two");
+    assert_eq!(listed[1].updated_at, "2026-12-07T09:00:00Z");
+    assert_eq!(listed[2].title, "");
+    assert_eq!(listed[2].updated_at, "");
+    assert!(!shelf.runs());
+}
+
+#[test]
+fn the_listing_stops_at_a_hundred_threads() {
+    let shelf = Shelf::new();
+    let listed = sessions(&shelf.exe, shelf.env("many"));
+    assert_eq!(listed.len(), 100);
+    assert_eq!(listed[0].id, "t-2-0");
+    assert_eq!(listed[99].id, "t-3-39");
+    assert_eq!(listed[0].updated_at, "1970-01-01T00:00:01Z");
+    // Two pages were enough, so a third was not asked for.
+    assert_eq!(shelf.sent().len(), 4);
+    assert!(!shelf.runs());
+}
+
+#[test]
+fn a_transcript_is_the_user_and_agent_messages_oldest_first() {
+    let shelf = Shelf::new();
+    let said = transcript(&shelf.exe, shelf.env("whole"), "thread-1").unwrap();
+
+    let sent = shelf.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[2]["method"], "thread/turns/list");
+    assert_eq!(
+        sent[2]["params"],
+        serde_json::json!({
+            "threadId": "thread-1", "limit": 10, "sortDirection": "desc", "itemsView": "full",
+        })
+    );
+    assert_eq!(sent[3]["method"], "thread/turns/list");
+    assert_eq!(sent[3]["params"]["cursor"], "older");
+    assert_eq!(sent[3]["params"]["threadId"], "thread-1");
+    // Nothing that would start a turn or load the thread.
+    assert!(sent.iter().all(|message| {
+        let method = message["method"].as_str().unwrap();
+        !method.starts_with("turn/") && method != "thread/resume" && method != "thread/start"
+    }));
+
+    let big = "y".repeat(12_000);
+    assert_eq!(
+        said,
+        pairs(&[
+            ("user", "first"),
+            ("assistant", "answer one"),
+            // The text parts of what the user sent, without the image.
+            ("user", "second\n  more"),
+            ("assistant", &big),
+            ("user", "third"),
+            ("assistant", "looking"),
+            ("assistant", "done three"),
+        ])
+    );
+    assert!(!shelf.runs());
+}
+
+#[test]
+fn a_transcript_is_the_last_sixty_messages() {
+    let shelf = Shelf::new();
+    let said = transcript(&shelf.exe, shelf.env("whole"), "long").unwrap();
+    assert_eq!(said.len(), 60);
+    assert_eq!(said[0], ("assistant".to_string(), "m10".to_string()));
+    assert_eq!(said[59], ("assistant".to_string(), "m69".to_string()));
+    // The newest turn had enough of them, so the older ones were not asked for.
+    assert_eq!(shelf.sent().len(), 3);
+}
+
+#[test]
+fn a_server_without_paged_turns_is_asked_for_the_whole_thread() {
+    let shelf = Shelf::new();
+    let said = transcript(&shelf.exe, shelf.env("old"), "thread-1").unwrap();
+    let sent = shelf.sent();
+    assert_eq!(sent[2]["method"], "thread/turns/list");
+    assert_eq!(sent[3]["method"], "thread/read");
+    assert_eq!(
+        sent[3]["params"],
+        serde_json::json!({ "threadId": "thread-1", "includeTurns": true })
+    );
+    assert_eq!(said.len(), 7);
+    assert_eq!(said[0], ("user".to_string(), "first".to_string()));
+    assert_eq!(said[6], ("assistant".to_string(), "done three".to_string()));
+    assert!(!shelf.runs());
+}
+
+#[test]
+fn an_unknown_thread_or_a_dead_server_gives_nothing() {
+    let shelf = Shelf::new();
+    assert_eq!(transcript(&shelf.exe, shelf.env("whole"), "missing"), None);
+    assert!(!shelf.runs());
+
+    let shelf = Shelf::new();
+    let started = Instant::now();
+    assert_eq!(sessions(&shelf.exe, shelf.env("dies")), Vec::new());
+    assert!(!shelf.runs());
+    assert_eq!(transcript(&shelf.exe, shelf.env("dies"), "thread-1"), None);
+    assert!(!shelf.runs());
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // A page that fails leaves no half list behind.
+    let shelf = Shelf::new();
+    assert_eq!(sessions(&shelf.exe, shelf.env("breaks")), Vec::new());
+    assert_eq!(shelf.sent().len(), 4);
+    assert!(!shelf.runs());
+
+    // Not Codex at all, and no such program.
+    assert_eq!(sessions(Path::new("/bin/echo"), Env::new()), Vec::new());
+    let missing = shelf.home.join("no-such-codex");
+    assert_eq!(sessions(&missing, Env::new()), Vec::new());
+    assert_eq!(transcript(&missing, Env::new(), "thread-1"), None);
+}
+
+/// Lists the real Codex's threads and reads one back; no turn is started. Not part of the
+/// suite: `cargo test --test cli_codex_app live_threads -- --ignored --nocapture`, with
+/// `CODEX_LIVE_THREAD` to read another thread than the newest.
+#[test]
+#[ignore = "runs the real Codex"]
+fn live_threads() {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let exe = PathBuf::from(var("CODEX_LIVE_EXE").unwrap_or("/opt/homebrew/bin/codex".into()));
+    let env = || -> Env { std::env::vars().collect() };
+    let short = |text: &str| text.chars().take(60).collect::<String>().replace('\n', " ");
+
+    let started = Instant::now();
+    let listed = sessions(&exe, env());
+    println!("{} threads in {:?}", listed.len(), started.elapsed());
+    for thread in listed.iter().take(3) {
+        println!(
+            "  {:?} | {} | {}",
+            short(&thread.title),
+            thread.folder,
+            thread.updated_at
+        );
+    }
+    let newest_first = listed
+        .windows(2)
+        .all(|pair| pair[0].updated_at >= pair[1].updated_at);
+    println!("newest first: {newest_first}");
+
+    let id = var("CODEX_LIVE_THREAD").unwrap_or_else(|| listed[0].id.clone());
+    let started = Instant::now();
+    let said = transcript(&exe, env(), &id).expect("a transcript");
+    println!("{} messages of {id} in {:?}", said.len(), started.elapsed());
+    for (role, text) in &said {
+        println!(
+            "  {role}: {:?} ({} chars)",
+            short(text),
+            text.chars().count()
+        );
+    }
+    let unknown = "00000000-0000-7000-8000-000000000000";
+    println!("unknown id: {:?}", transcript(&exe, env(), unknown));
+    println!(
+        "list unchanged by reading: {}",
+        sessions(&exe, env()) == listed
+    );
 }

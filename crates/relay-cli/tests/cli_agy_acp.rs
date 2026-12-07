@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use relay_cli::agy_acp::turn;
-use relay_cli::delegate::{Agent, Live, Outcome, Request};
+use relay_cli::agy_acp::{sessions, transcript, turn};
+use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
 use serde_json::{Value, json};
 
@@ -23,6 +23,8 @@ mode = os.environ.get("AGY_MODE", "plain")
 with open(home + "/agy.args", "a") as f:
     f.write("\n".join(sys.argv[1:]) + "\n")
     f.write("cwd=" + os.getcwd() + "\n")
+with open(home + "/agy.pid", "a") as f:
+    f.write(str(os.getpid()) + "\n")
 if mode == "noacp" or sys.argv[1:2] != ["acp"]:
     sys.stderr.write("unknown command: acp\n")
     sys.exit(2)
@@ -56,8 +58,11 @@ while True:
     method, params, mid = m.get("method"), m.get("params", {}), m.get("id")
     session = params.get("sessionId", "")
     if method == "initialize":
+        can = {"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}, "list": {}}}
+        if mode == "nolist":
+            can = {"loadSession": False, "sessionCapabilities": {"resume": {}}}
         send({"id": mid, "result": {"protocolVersion": 1 if mode != "oldproto" else 0,
-              "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}}},
+              "agentCapabilities": can,
               "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.25"}}})
     elif method == "session/new":
         send({"id": mid, "result": {"sessionId": "conv-new", "models": {"currentModelId": "m"}}})
@@ -67,6 +72,68 @@ while True:
             send({"id": mid, "result": {"sessionId": session}})
         else:
             send({"id": mid, "error": {"code": -32603, "message": "Failed to read session " + session}})
+    elif method == "session/list":
+        def row(sid, cwd, title, at):
+            return {"sessionId": sid, "cwd": cwd, "title": title, "updatedAt": at}
+        if mode == "listhang":
+            child = subprocess.Popen(["sleep", "300"])
+            with open(home + "/agy.child", "w") as f:
+                f.write(str(child.pid))
+            while True:
+                read()
+        elif mode == "many":
+            rows = [row("conv-%03d" % n, "/work/many", "Number %d" % n, "2026-12-01T00:%02d:%02dZ" % (n // 60, n % 60))
+                    for n in range(130)]
+            send({"id": mid, "result": {"sessions": rows}})
+        elif "cursor" not in params:
+            # The agent's order is not by time, and a conversation without a folder comes
+            # with the folder the agent was started in.
+            send({"id": mid, "result": {"nextCursor": "p2", "sessions": [
+                row("conv-a", "/work/a", "First question", "2026-12-01T10:00:00Z"),
+                row("conv-nofolder", os.getcwd(), "No folder", "2026-12-07T23:00:00Z"),
+                row("conv-relative", "relative/dir", "A folder that is no path", "2026-12-07T23:00:00Z"),
+                {"sessionId": "conv-nocwd", "title": "No folder at all", "updatedAt": "2026-12-07T23:00:00Z"},
+                row("", "/work/a", "No id", "2026-12-07T23:00:00Z"),
+            ]}})
+        elif mode == "listdie":
+            sys.exit(3)
+        elif params["cursor"] == "p2":
+            send({"id": "9", "method": "fs/read_text_file", "params": {"path": "/etc/hosts"}})
+            send({"id": mid, "result": {"nextCursor": "", "sessions": [
+                row("conv-b", "/work/b", "  A title\nover two\tlines " + "x" * 200, "2026-12-07T12:00:00.123+03:00"),
+                row("conv-c", "/work/c", "Milliseconds", 1796515200000),
+                row("conv-d", "/work/d", "No time", "yesterday"),
+                row("conv-a", "/work/elsewhere", "Listed twice", "2026-12-07T23:00:00Z"),
+            ]}})
+        else:
+            send({"id": mid, "error": {"code": -32602, "message": "Unknown cursor"}})
+    elif method == "session/load" and session == "conv-history":
+        def said(kind, text, **more):
+            update(session, dict({"sessionUpdate": kind, "content": {"type": "text", "text": text}}, **more))
+        said("user_message_chunk", "An old question that is cut away")
+        said("agent_message_chunk", "An old answer that is cut away")
+        for n in range(28):
+            said("user_message_chunk", "Question %d" % n)
+            said("agent_thought_chunk", "thinking about %d" % n)
+            said("agent_message_chunk", "Answer %d" % n)
+        said("user_message_chunk", "  What is ")
+        said("user_message_chunk", "6 x 7?\n")
+        update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "image", "data": "AAAA"}})
+        said("agent_message_chunk", "Let me look. ")
+        chunk("another-session", "NOT OURS")
+        if mode == "loaddie":
+            sys.exit(3)
+        tool(session, "read_file", {"Path": "/x/a.rs"}, "File a.rs")
+        said("agent_message_chunk", " ")
+        said("agent_message_chunk", "It is ")
+        said("agent_message_chunk", "42.")
+        said("agent_message_chunk", "One id. ", messageId="m1")
+        said("agent_message_chunk", "Another id.", messageId="m2")
+        said("user_message_chunk", "é" * 11000)
+        said("user_message_chunk", "é" * 2000 + "END")
+        send({"id": mid, "result": {"sessionId": session, "models": {"currentModelId": "m"}}})
+        update(session, {"sessionUpdate": "available_commands_update", "availableCommands": []})
+        update(session, {"sessionUpdate": "usage_update", "used": 1, "size": 2})
     elif method == "session/load":
         if session == "conv-load-only":
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old question"}})
@@ -232,6 +299,19 @@ impl Machine {
 
     fn said(&self) -> Vec<(String, String)> {
         self.said.lock().unwrap().clone()
+    }
+
+    /// The folder the stand-in was last started in.
+    fn started_in(&self) -> PathBuf {
+        let args = self.args();
+        let cwd = args.iter().rev().find_map(|line| line.strip_prefix("cwd="));
+        PathBuf::from(cwd.unwrap())
+    }
+
+    /// Every stand-in that was started has ended.
+    fn all_gone(&self) -> bool {
+        let pids = std::fs::read_to_string(self.home.join("agy.pid")).unwrap();
+        pids.lines().count() > 0 && !pids.lines().any(alive)
     }
 
     /// Answers the next permission question as the owner's device would, and gives back
@@ -565,6 +645,231 @@ fn stopping_a_turn_ends_the_agent_and_what_it_started() {
     );
     let pid = std::fs::read_to_string(machine.home.join("agy.child")).unwrap();
     assert!(!alive(pid.trim()), "the agent's child outlived the stop");
+}
+
+fn listed(id: &str, folder: &str, title: &str, updated_at: &str) -> Listed {
+    Listed {
+        id: id.into(),
+        folder: folder.into(),
+        title: title.into(),
+        updated_at: updated_at.into(),
+    }
+}
+
+#[test]
+fn conversations_are_read_page_by_page_and_listed_newest_first() {
+    let machine = Machine::new();
+    let found = sessions(&machine.exe, machine.env("plain"));
+    let long = format!("A title over two lines {}", "x".repeat(97));
+    assert_eq!(long.chars().count(), 120);
+    assert_eq!(
+        found,
+        [
+            // A time with an offset and one in milliseconds become UTC to the second.
+            listed("conv-b", "/work/b", &long, "2026-12-07T09:00:00Z"),
+            listed("conv-c", "/work/c", "Milliseconds", "2026-12-06T00:00:00Z"),
+            listed(
+                "conv-a",
+                "/work/a",
+                "First question",
+                "2026-12-01T10:00:00Z"
+            ),
+            listed("conv-d", "/work/d", "No time", ""),
+        ]
+    );
+
+    let sent = machine.sent();
+    assert_eq!(
+        machine.methods(),
+        ["initialize", "session/list", "session/list"]
+    );
+    assert_eq!(sent[0]["params"]["protocolVersion"], 1);
+    assert_eq!(sent[1]["params"], json!({}));
+    assert_eq!(sent[2]["params"], json!({ "cursor": "p2" }));
+    // The agent's own request is refused, not left waiting.
+    assert_eq!(sent[3]["id"], "9");
+    assert_eq!(sent[3]["error"]["code"], -32601);
+
+    // It ran as `agy acp` in a folder of its own, which is gone again, and so is it.
+    let dir = machine.started_in();
+    assert_eq!(machine.args()[0], "acp");
+    assert_eq!(machine.args().len(), 2);
+    assert!(!dir.starts_with(&machine.home), "{dir:?}");
+    assert!(!dir.exists(), "{dir:?}");
+    assert!(machine.all_gone());
+}
+
+#[test]
+fn a_long_list_is_cut_to_the_hundred_newest() {
+    let machine = Machine::new();
+    let found = sessions(&machine.exe, machine.env("many"));
+    assert_eq!(found.len(), 100);
+    assert_eq!(
+        found[0],
+        listed(
+            "conv-129",
+            "/work/many",
+            "Number 129",
+            "2026-12-01T00:02:09Z"
+        )
+    );
+    assert_eq!(found[99].id, "conv-030");
+    assert_eq!(machine.methods(), ["initialize", "session/list"]);
+}
+
+#[test]
+fn a_transcript_is_the_last_messages_of_the_replayed_history() {
+    let machine = Machine::new();
+    let messages = transcript(&machine.exe, machine.env("plain"), "conv-history").unwrap();
+    assert_eq!(messages.len(), 60);
+    let pair = |role: &str, text: &str| (role.to_string(), text.to_string());
+    // 63 messages were replayed: the oldest three are cut away.
+    assert_eq!(messages[0], pair("assistant", "Answer 0"));
+    assert_eq!(messages[1], pair("user", "Question 1"));
+    assert_eq!(messages[53], pair("user", "Question 27"));
+    assert_eq!(messages[54], pair("assistant", "Answer 27"));
+    // Pieces of one message are joined; a tool call in between makes two messages, and so
+    // do two message ids. Thoughts, tool calls and other sessions' text are not in it.
+    assert_eq!(messages[55], pair("user", "What is 6 x 7?"));
+    assert_eq!(messages[56], pair("assistant", "Let me look."));
+    assert_eq!(messages[57], pair("assistant", "It is 42.One id."));
+    assert_eq!(messages[58], pair("assistant", "Another id."));
+    assert_eq!(messages[59].0, "user");
+    assert_eq!(messages[59].1, "é".repeat(12_000));
+    assert!(
+        !messages
+            .iter()
+            .any(|(_, text)| text.contains("thinking") || text.contains("NOT OURS"))
+    );
+
+    let sent = machine.sent();
+    assert_eq!(machine.methods(), ["initialize", "session/load"]);
+    let dir = machine.started_in();
+    assert_eq!(
+        sent[1]["params"],
+        json!({ "sessionId": "conv-history", "cwd": dir.to_string_lossy(), "mcpServers": [] })
+    );
+    assert!(!dir.exists(), "{dir:?}");
+    assert!(machine.all_gone());
+}
+
+#[test]
+fn an_unknown_conversation_has_no_transcript_and_a_flag_is_no_id() {
+    let machine = Machine::new();
+    assert_eq!(
+        transcript(&machine.exe, machine.env("plain"), "conv-gone"),
+        None
+    );
+    assert_eq!(machine.methods(), ["initialize", "session/load"]);
+    assert!(machine.all_gone());
+
+    let machine = Machine::new();
+    assert_eq!(
+        transcript(&machine.exe, machine.env("plain"), "--help"),
+        None
+    );
+    assert_eq!(transcript(&machine.exe, machine.env("plain"), ""), None);
+    assert!(machine.args().is_empty());
+}
+
+#[test]
+fn an_agent_that_cannot_list_or_load_is_not_asked_to() {
+    let machine = Machine::new();
+    assert_eq!(sessions(&machine.exe, machine.env("nolist")), []);
+    assert_eq!(
+        transcript(&machine.exe, machine.env("nolist"), "conv-history"),
+        None
+    );
+    assert_eq!(machine.methods(), ["initialize", "initialize"]);
+    assert!(machine.all_gone());
+}
+
+#[test]
+fn an_agent_that_dies_or_is_missing_gives_no_list_and_no_transcript() {
+    let machine = Machine::new();
+    // It ends on the second page: a part of the list is not shown as the list.
+    assert_eq!(sessions(&machine.exe, machine.env("listdie")), []);
+    assert_eq!(
+        machine.methods(),
+        ["initialize", "session/list", "session/list"]
+    );
+    assert_eq!(
+        transcript(&machine.exe, machine.env("loaddie"), "conv-history"),
+        None
+    );
+    assert!(machine.all_gone());
+
+    for mode in ["noacp", "oldproto"] {
+        assert_eq!(sessions(&machine.exe, machine.env(mode)), []);
+        assert_eq!(
+            transcript(&machine.exe, machine.env(mode), "conv-history"),
+            None
+        );
+    }
+    assert!(machine.all_gone());
+    let missing = machine.home.join("no-such-agy");
+    assert_eq!(sessions(&missing, machine.env("plain")), []);
+    assert_eq!(
+        transcript(&missing, machine.env("plain"), "conv-history"),
+        None
+    );
+}
+
+#[test]
+fn an_agent_that_never_answers_is_ended_at_the_deadline() {
+    let machine = Machine::new();
+    let started = Instant::now();
+    assert_eq!(sessions(&machine.exe, machine.env("listhang")), []);
+    let took = started.elapsed();
+    assert!(
+        took > Duration::from_secs(15) && took < Duration::from_secs(30),
+        "{took:?}"
+    );
+    assert!(machine.all_gone());
+    let pid = std::fs::read_to_string(machine.home.join("agy.child")).unwrap();
+    assert!(
+        !alive(pid.trim()),
+        "the agent's child outlived the deadline"
+    );
+    assert!(!machine.started_in().exists());
+}
+
+/// Lists the real `agy`'s conversations on this machine and reads one of them: `cargo test
+/// --test cli_agy_acp live_reading -- --ignored --nocapture`. No prompt is sent and the
+/// model does not run. `AGY_LIVE_TRANSCRIPT` picks the conversation to read; otherwise it
+/// is the newest one.
+#[test]
+#[ignore = "starts the real agy twice"]
+fn live_reading() {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let home = PathBuf::from(var("HOME").unwrap());
+    let exe = var("AGY_LIVE_EXE").map_or_else(|| home.join(".local/bin/agy"), PathBuf::from);
+    let started = Instant::now();
+    let found = sessions(&exe, std::env::vars().collect());
+    println!("CONVERSATIONS {} in {:?}", found.len(), started.elapsed());
+    for one in found.iter().take(3) {
+        println!(
+            "  {:?} | {} | {}",
+            one.title.chars().take(60).collect::<String>(),
+            one.folder,
+            one.updated_at
+        );
+    }
+    let Some(id) = var("AGY_LIVE_TRANSCRIPT").or_else(|| found.first().map(|one| one.id.clone()))
+    else {
+        return;
+    };
+    let started = Instant::now();
+    let messages = transcript(&exe, std::env::vars().collect(), &id);
+    println!(
+        "TRANSCRIPT of {id}: {:?} messages in {:?}",
+        messages.as_ref().map(Vec::len),
+        started.elapsed()
+    );
+    for (role, text) in messages.unwrap_or_default() {
+        let start: String = text.chars().take(60).collect();
+        println!("  {role} ({} characters): {start:?}", text.chars().count());
+    }
 }
 
 /// Drives the real `agy` on this machine's sign-in: `cargo test --test cli_agy_acp live --

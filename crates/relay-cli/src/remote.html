@@ -64,7 +64,7 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 </head>
 <body>
 <header>
-  <button class="plain" id="back" hidden aria-label="Back">‹</button>
+  <button class="plain" id="back" hidden>‹</button>
   <h1 id="heading">Relay</h1>
   <button class="plain" id="changesBtn" hidden></button>
   <button class="plain" id="limitsBtn" hidden></button>
@@ -79,11 +79,10 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 </div></footer>
 <script>
 "use strict";
-const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", model:"Model (isteğe bağlı)", addImage:"Görsel ekle", images:"görsel", allow:"İzin ver", deny:"Reddet", asks:"şunu çalıştırmak istiyor", changes:"Değişiklikler", noChanges:"Değişiklik yok.", noRepo:"Bu klasör bir git deposu değil.", cut:"Devamı gösterilmiyor.", code:"Eşleştirme kodu", onComputer:"Bu bilgisayardaki oturumlar", continueHere:"Buradan devam et", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
-const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", model:"Model (optional)", addImage:"Add image", images:"image(s)", allow:"Allow", deny:"Deny", asks:"wants to run", changes:"Changes", noChanges:"No changes.", noRepo:"This folder is not a git repository.", cut:"The rest is not shown.", code:"Pairing code", onComputer:"Sessions on this computer", continueHere:"Continue here", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
-const TURKISH = (navigator.language || "en").toLowerCase().startsWith("tr");
-const L = TURKISH ? TR : EN;
-const pct = (n) => TURKISH ? "%" + n : n + "%";
+// The page's words: /strings/<language> answers them from Relay's catalogs before anything is drawn.
+let L = {};
+const fill = (text, values) => text.replace(/\{(\w+)\}/g, (all, name) => name in values ? values[name] : all);
+const pct = (n) => fill(L.percent, { n });
 const $ = (id) => document.getElementById(id);
 const main = $("main");
 let state = null, current = null, timer = null, view = "list", drawn = "";
@@ -99,8 +98,8 @@ async function api(path, body) {
     method: "POST", headers: { "content-type": "application/json", "x-relay-remote": "1" }, body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== "pair") { showPair(); throw new Error(data.error || "401"); }
-  if (!res.ok) throw new Error(data.error || String(res.status));
+  if (res.status === 401 && path !== "pair") { showPair(); throw new Error(data.error || fill(L.failed, { status:401 })); }
+  if (!res.ok) throw new Error(data.error || fill(L.failed, { status:res.status }));
   return data;
 }
 // A photo from a phone is far larger than an agent needs: scaled down and sent as JPEG.
@@ -130,7 +129,7 @@ function when(ms) { return new Date(ms).toLocaleString([], { month:"short", day:
 function showPair() {
   view = "pair"; chrome("Relay", false, false);
   const typed = el("input", { type:"text", ariaLabel:L.code, placeholder:L.code, value:location.hash.slice(1), autocapitalize:"off", autocomplete:"off", spellcheck:false });
-  const name = el("input", { type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || "Browser" });
+  const name = el("input", { type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || L.browser });
   const error = el("div", { className:"err" });
   const go = el("button", { className:"primary", textContent:L.pair });
   go.onclick = async () => {
@@ -172,7 +171,7 @@ async function showList() {
 }
 async function showDesktop(d) {
   view = "desktop"; chrome(d.title || d.agent, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const data = await api("desktop/transcript", { agent:d.agent, account:d.account || "", id:d.id });
   if (view !== "desktop") return;
   const task = el("textarea", { ariaLabel:L.message, placeholder:L.message });
@@ -201,7 +200,7 @@ function showNew() {
   model.setAttribute("list", "models");
   const photos = el("input", { type:"file", accept:"image/*", multiple:true });
   const photosLabel = el("span", { textContent:L.addImage });
-  photos.onchange = () => { photosLabel.textContent = photos.files.length ? photos.files.length + " " + L.images : L.addImage; };
+  photos.onchange = () => { photosLabel.textContent = photos.files.length ? fill(L.images, { n:photos.files.length }) : L.addImage; };
   const error = el("div", { className:"err" });
   const go = el("button", { className:"primary", textContent:L.start });
   const sync = () => {
@@ -238,16 +237,16 @@ async function showSession(id) {
   const atEnd = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
   main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[s.agent, s.account, short(s.folder)].filter(Boolean).join(" · ") }),
     ...s.messages.map((m) => el("div", { className:"msg " + m.role }, m.text,
-      ...(m.files && m.files.length ? [el("div", { className:"files", textContent:L.files + ": " + m.files.map(short).join(", ") })] : []))),
+      ...(m.files && m.files.length ? [el("div", { className:"files", textContent:fill(L.files, { list:m.files.map(short).join(", ") }) })] : []))),
     ...(s.running ? (s.live || []).map((e) => el("div", { className:"live " + e.kind, textContent:e.text })) : []),
     ...(s.running && s.approval ? [approvalCard(id, s.approval)] : []),
-    ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.working + "…")] : []));
+    ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.workingNow)] : []));
   if (atEnd) window.scrollTo(0, document.body.scrollHeight);
 }
 async function showChanges() {
   const id = current;
   view = "changes"; chrome(L.changes, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const c = await api("sessions/" + id + "/changes");
   if (view !== "changes") return;
   if (!c.repository) { main.replaceChildren(el("p", { className:"note", textContent:L.noRepo })); return; }
@@ -266,34 +265,33 @@ function approvalCard(id, ask) {
   };
   const yes = el("button", { className:"primary", textContent:L.allow }), no = el("button", { textContent:L.deny });
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
-  return el("div", { className:"ask" }, el("div", { className:"title", textContent:ask.tool + " " + L.asks }),
+  return el("div", { className:"ask" }, el("div", { className:"title", textContent:fill(L.asks, { tool:ask.tool }) }),
     el("pre", { textContent:ask.detail }), el("div", { className:"row" }, yes, no));
 }
 async function showLimits() {
   view = "limits"; chrome(L.limits, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const data = await api("limits");
   if (view !== "limits") return;
   const bar = (label, pct) => el("div", {}, el("div", { className:"meta", textContent:label }), el("div", { className:"bar" }, el("i", { style:"width:" + Math.max(0, Math.min(100, pct)) + "%" })));
   const cards = (data.accounts || []).filter((a) => a.issue !== "unsupported").map((a) => {
     const card = el("div", { className:"card" }, el("div", { className:"title", textContent:a.name }));
     if (a.status !== "ready") card.append(el("div", { className:"meta", textContent:L.unread }));
-    if (a.fiveHour && a.fiveHour.usedPercent != null) card.append(bar(L.fiveHour + " · " + pct(a.fiveHour.usedPercent) + " " + L.used, a.fiveHour.usedPercent));
-    if (a.sevenDay && a.sevenDay.usedPercent != null) card.append(bar(L.week + " · " + pct(a.sevenDay.usedPercent) + " " + L.used, a.sevenDay.usedPercent));
+    if (a.fiveHour && a.fiveHour.usedPercent != null) card.append(bar(L.fiveHour + " · " + fill(L.used, { percent:pct(a.fiveHour.usedPercent) }), a.fiveHour.usedPercent));
+    if (a.sevenDay && a.sevenDay.usedPercent != null) card.append(bar(L.week + " · " + fill(L.used, { percent:pct(a.sevenDay.usedPercent) }), a.sevenDay.usedPercent));
     return card;
   });
   if (data.antigravityCli) {
-    const card = el("div", { className:"card" }, el("div", { className:"title", textContent:"Antigravity CLI" }));
-    for (const r of data.antigravityCli) card.append(el("div", { className:"meta", textContent:r.group + " · " + r.window.replace(" Remaining", "") + ": " + r.remaining + " " + L.left }));
+    const card = el("div", { className:"card" }, el("div", { className:"title", textContent:L.antigravityCli }));
+    for (const r of data.antigravityCli) card.append(el("div", { className:"meta", textContent:r.group + " · " + r.window.replace(" Remaining", "") + ": " + fill(L.left, { amount:r.remaining }) }));
     cards.push(card);
   }
   main.replaceChildren(...cards);
 }
 $("back").onclick = () => (view === "changes" ? showSession(current) : showList()).catch(() => {});
-$("changesBtn").textContent = L.changes; $("changesBtn").onclick = () => showChanges().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
-$("newBtn").textContent = L.newSession; $("newBtn").onclick = showNew;
-$("limitsBtn").textContent = L.limits; $("limitsBtn").onclick = () => showLimits().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
-$("send").textContent = L.send; $("stop").textContent = L.stop; $("prompt").placeholder = L.message; $("prompt").ariaLabel = L.message; $("back").ariaLabel = TURKISH ? "Geri" : "Back";
+$("changesBtn").onclick = () => showChanges().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
+$("newBtn").onclick = showNew;
+$("limitsBtn").onclick = () => showLimits().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
 $("send").onclick = async () => {
   const text = $("prompt").value.trim();
   if (!text) return;
@@ -307,9 +305,14 @@ $("send").onclick = async () => {
   $("send").disabled = false;
 };
 $("attach").onchange = () => { $("attachLabel").textContent = $("attach").files.length ? "+" + $("attach").files.length : "+"; };
-$("attach").setAttribute("aria-label", L.addImage);
 $("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch(() => {});
-(location.hash.length > 1 ? Promise.reject() : showList()).catch(() => showPair());
+fetch("/strings/" + (navigator.language || "en")).then((res) => res.ok ? res.json() : Promise.reject()).then((strings) => {
+  L = strings; document.documentElement.lang = L.lang;
+  $("changesBtn").textContent = L.changes; $("newBtn").textContent = L.newSession; $("limitsBtn").textContent = L.limits;
+  $("send").textContent = L.send; $("stop").textContent = L.stop; $("prompt").placeholder = L.message; $("prompt").ariaLabel = L.message; $("back").ariaLabel = L.back;
+  $("attach").setAttribute("aria-label", L.addImage);
+  (location.hash.length > 1 ? Promise.reject() : showList()).catch(() => showPair());
+}, () => { main.replaceChildren(el("div", { className:"err", textContent:"Relay could not load this page. Reload to try again." })); });
 </script>
 </body>
 </html>

@@ -5,9 +5,13 @@
 //! turn with the task as the user's words, and reads what the server reports until the turn is
 //! over. When Codex wants to do something its sandbox does not allow it asks the client, and
 //! each such question goes to the turn's approval folder for the owner's device to answer.
+//!
+//! The same server also lists Codex's own conversations and reads one back, which is what
+//! [`sessions`] and [`transcript`] ask it for: neither starts a turn or loads the thread.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -17,7 +21,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::approval;
-use crate::delegate::{Live, Outcome, Request, end, spawn_piped};
+use crate::delegate::{Listed, Live, Outcome, Request, end, spawn_piped};
+use crate::io::Env;
 
 /// How long the server has to answer the first request before it counts as unusable.
 const HANDSHAKE: Duration = Duration::from_secs(30);
@@ -46,14 +51,10 @@ const UNREAD: &[&str] = &[
 /// available here, and the caller falls back to the CLI's plain headless mode.
 pub fn turn(live: &Live<'_>) -> Option<Outcome> {
     let request = live.request;
-    let mut server = Server::start(live)?;
-    let hello = json!({
-        "clientInfo": { "name": "relay", "title": "Relay", "version": env!("CARGO_PKG_VERSION") },
-        "capabilities": { "optOutNotificationMethods": UNREAD },
-    });
+    let mut server = Server::start(live.exe, live.env.clone(), &request.cwd)?;
     // No answer to the first request: an older CLI without this subcommand, or one that
     // will not start. Nothing has been asked of Codex yet, so the plain mode can still run.
-    match server.call(live, "initialize", hello, HANDSHAKE) {
+    match server.hello(live.stopped, HANDSHAKE) {
         Reply::Result(_) => {}
         // Stopped already: the plain mode would only be started to be stopped as well.
         Reply::Stopped => {
@@ -66,10 +67,9 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
             return None;
         }
     }
-    server.send(&json!({ "method": "initialized" }));
 
     let (method, params) = thread_request(request);
-    let session = match server.call(live, method, params, THREAD) {
+    let session = match server.call(live.stopped, method, params, THREAD) {
         Reply::Result(result) => result
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -423,9 +423,10 @@ struct Server {
 }
 
 impl Server {
-    fn start(live: &Live<'_>) -> Option<Server> {
+    /// Starts the server in `cwd`. `None` when it cannot be started at all.
+    fn start(exe: &Path, env: Env, cwd: &Path) -> Option<Server> {
         let args = ["app-server".to_string()];
-        let mut child = spawn_piped(live.exe, &args, &live.request.cwd, live.env.clone()).ok()?;
+        let mut child = spawn_piped(exe, &args, cwd, env).ok()?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -499,13 +500,35 @@ impl Server {
         }
     }
 
+    /// The handshake every connection starts with: who this client is and, once the server
+    /// has answered, that the client is ready. Returns the server's answer.
+    fn hello(&mut self, stopped: &dyn Fn() -> bool, limit: Duration) -> Reply {
+        let hello = json!({
+            "clientInfo": {
+                "name": "relay", "title": "Relay", "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": { "optOutNotificationMethods": UNREAD },
+        });
+        let reply = self.call(stopped, "initialize", hello, limit);
+        if matches!(reply, Reply::Result(_)) {
+            self.send(&json!({ "method": "initialized" }));
+        }
+        reply
+    }
+
     /// Sends a request and waits for its answer. What else arrives meanwhile is let go: these
-    /// are the requests before the turn, when the server only reports its own start-up.
-    fn call(&mut self, live: &Live<'_>, method: &str, params: Value, limit: Duration) -> Reply {
+    /// are the requests outside a turn, when the server only reports its own start-up.
+    fn call(
+        &mut self,
+        stopped: &dyn Fn() -> bool,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Reply {
         let id = self.request(method, params);
         let deadline = Instant::now() + limit;
         loop {
-            if (live.stopped)() {
+            if stopped() {
                 return Reply::Stopped;
             }
             if Instant::now() >= deadline {
@@ -562,16 +585,244 @@ fn tail(text: &str, limit: usize) -> String {
 
 /// The agent's own conversations on this computer, newest first, for `relay remote` to list.
 /// Empty when they cannot be read.
-pub fn sessions(_exe: &std::path::Path, _env: crate::io::Env) -> Vec<crate::delegate::Listed> {
-    Vec::new()
+pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
+    let Some(mut reader) = Reader::open(exe, env) else {
+        return Vec::new();
+    };
+    let listed = list(&mut reader).unwrap_or_default();
+    reader.close();
+    listed
 }
 
 /// The last messages of one of them, oldest first: who spoke ("user" or "assistant") and
 /// what they said. `None` when it cannot be read.
-pub fn transcript(
-    _exe: &std::path::Path,
-    _env: crate::io::Env,
-    _id: &str,
-) -> Option<Vec<(String, String)>> {
-    None
+pub fn transcript(exe: &Path, env: Env, id: &str) -> Option<Vec<(String, String)>> {
+    let mut reader = Reader::open(exe, env)?;
+    let messages = read(&mut reader, id);
+    reader.close();
+    messages
+}
+
+/// How long listing the conversations, or reading one, may take in all.
+const BROWSE: Duration = Duration::from_secs(20);
+/// How many conversations are listed at most.
+const LISTED: usize = 100;
+/// How many pages are asked for at most, should the server never say there are no more.
+const PAGES: usize = 30;
+/// Where the listed conversations were started: a terminal, an editor or the desktop app,
+/// `codex exec`, another client of the app-server. Left out are the agents Codex starts on
+/// the side, which are not conversations of the owner's.
+const SOURCES: &[&str] = &["cli", "vscode", "exec", "appServer"];
+/// How long a listed title may be, in characters.
+const TITLE: usize = 120;
+/// How many messages of a conversation are read back, and how long each may be.
+const MESSAGES: usize = 60;
+const MESSAGE: usize = 12_000;
+/// How many turns are asked for at a time. A turn comes with all its tool output, so a
+/// page of them can be megabytes.
+const TURNS: usize = 10;
+
+/// A connection that only looks: the handshake is done, and one deadline covers all of it.
+struct Reader {
+    server: Server,
+    deadline: Instant,
+}
+
+impl Reader {
+    /// `None` when the server does not start or does not answer; it is ended then.
+    fn open(exe: &Path, env: Env) -> Option<Reader> {
+        let deadline = Instant::now() + BROWSE;
+        // Nothing runs in the folder the server is started in: any that exists will do.
+        let mut server = Server::start(exe, env, &std::env::temp_dir())?;
+        if !matches!(server.hello(&|| false, BROWSE), Reply::Result(_)) {
+            end(&mut server.child);
+            return None;
+        }
+        Some(Reader { server, deadline })
+    }
+
+    /// One request, with what is left of the deadline to answer it.
+    fn call(&mut self, method: &str, params: Value) -> Reply {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        self.server.call(&|| false, method, params, left)
+    }
+
+    fn close(mut self) {
+        end(&mut self.server.child);
+    }
+}
+
+/// Codex's threads, the last changed first. `None` when a page of them could not be had.
+fn list(reader: &mut Reader) -> Option<Vec<Listed>> {
+    let mut listed = Vec::new();
+    let mut cursor = Value::Null;
+    for _ in 0..PAGES {
+        let mut params = json!({
+            "limit": LISTED, "sortKey": "updated_at", "sourceKinds": SOURCES,
+        });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let Reply::Result(result) = reader.call("thread/list", params) else {
+            return None;
+        };
+        let threads = result["data"].as_array().into_iter().flatten();
+        listed.extend(threads.filter_map(listed_thread));
+        // The cursor is the server's own: it is handed back as it came.
+        cursor = result["nextCursor"].clone();
+        if listed.len() >= LISTED || cursor.is_null() {
+            break;
+        }
+    }
+    listed.truncate(LISTED);
+    Some(listed)
+}
+
+/// One thread of the listing. `None` for a thread without a folder: the caller shows a
+/// conversation only when its folder is one it allows.
+fn listed_thread(thread: &Value) -> Option<Listed> {
+    let id = thread["id"].as_str().filter(|id| !id.is_empty())?;
+    let folder = thread["cwd"]
+        .as_str()
+        .filter(|cwd| Path::new(cwd).is_absolute())?;
+    // The name the thread was given, or else how its first user message starts.
+    let title = [&thread["name"], &thread["preview"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(one_line)
+        .find(|title| !title.is_empty())
+        .unwrap_or_default();
+    Some(Listed {
+        id: id.to_string(),
+        folder: folder.to_string(),
+        title: title.chars().take(TITLE).collect(),
+        updated_at: when(&thread["updatedAt"]),
+    })
+}
+
+/// `text` on one line, every run of white space a single space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A time of the server's as RFC 3339 in UTC. The server counts seconds since 1970; a count
+/// too large for that is taken as milliseconds, and a text is taken as already written out.
+fn when(time: &Value) -> String {
+    let seconds = match time {
+        Value::String(text) => return text.trim().to_string(),
+        Value::Number(number) => match number.as_i64() {
+            Some(whole) => whole,
+            None => number.as_f64().unwrap_or_default() as i64,
+        },
+        _ => return String::new(),
+    };
+    // In seconds this is the year 5138: anything beyond it counts milliseconds.
+    let seconds = if seconds.abs() >= 100_000_000_000 {
+        seconds.div_euclid(1000)
+    } else {
+        seconds
+    };
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // The date of a day count, by the usual arithmetic on 400-year eras that start in March.
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted.div_euclid(146_097), shifted.rem_euclid(146_097));
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// The last messages of the thread `id`, oldest first. Its turns are asked for from the
+/// newest back, a page at a time, until there are messages enough: reading a turn's items
+/// neither loads the thread nor changes it.
+fn read(reader: &mut Reader, id: &str) -> Option<Vec<(String, String)>> {
+    // Each turn's messages, the newest turn first.
+    let mut turns: Vec<Vec<(String, String)>> = Vec::new();
+    let mut count = 0;
+    let mut cursor = Value::Null;
+    for _ in 0..PAGES {
+        let mut params = json!({
+            "threadId": id, "limit": TURNS, "sortDirection": "desc", "itemsView": "full",
+        });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let result = match reader.call("thread/turns/list", params) {
+            Reply::Result(result) => result,
+            // A server from before turns came in pages, or a thread it does not have.
+            Reply::Refused(_) if turns.is_empty() => return read_whole(reader, id),
+            _ => return None,
+        };
+        for turn in result["data"].as_array().into_iter().flatten() {
+            let said = messages(turn);
+            count += said.len();
+            turns.push(said);
+        }
+        cursor = result["nextCursor"].clone();
+        if count >= MESSAGES || cursor.is_null() {
+            break;
+        }
+    }
+    Some(last(turns.into_iter().rev().flatten().collect()))
+}
+
+/// The same from the request that returns the whole thread at once, oldest turn first.
+fn read_whole(reader: &mut Reader, id: &str) -> Option<Vec<(String, String)>> {
+    let params = json!({ "threadId": id, "includeTurns": true });
+    let Reply::Result(result) = reader.call("thread/read", params) else {
+        return None;
+    };
+    let turns = result.pointer("/thread/turns")?.as_array()?;
+    Some(last(turns.iter().flat_map(messages).collect()))
+}
+
+/// The last [`MESSAGES`] of `all`.
+fn last(mut all: Vec<(String, String)>) -> Vec<(String, String)> {
+    let skip = all.len().saturating_sub(MESSAGES);
+    all.drain(..skip);
+    all
+}
+
+/// What the user and the agent said in one turn, in order. The commands, file changes,
+/// reasoning and the rest of a turn's items are not messages and are left out.
+fn messages(turn: &Value) -> Vec<(String, String)> {
+    let mut said = Vec::new();
+    for item in turn["items"].as_array().into_iter().flatten() {
+        let (role, text) = match item["type"].as_str().unwrap_or_default() {
+            // The user's words are the text parts of what was sent; images are not shown.
+            "userMessage" => {
+                let parts: Vec<&str> = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                ("user", parts.join("\n"))
+            }
+            "agentMessage" => (
+                "assistant",
+                item["text"].as_str().unwrap_or_default().to_string(),
+            ),
+            _ => continue,
+        };
+        let text = text.trim();
+        if !text.is_empty() {
+            said.push((role.to_string(), text.chars().take(MESSAGE).collect()));
+        }
+    }
+    said
 }

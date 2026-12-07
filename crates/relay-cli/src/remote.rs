@@ -275,6 +275,8 @@ const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 const MAX_LIVE: usize = 200;
 /// How long the list of this computer's own sessions is shown again without reading.
 const DESKTOP_TTL_MS: i64 = 20_000;
+/// Codex's and Antigravity's lists start their CLI to be read, so they are read far less often.
+const AGENT_LIST_TTL_MS: i64 = 5 * 60_000;
 
 /// The extension an image's first bytes say it has.
 fn image_kind(bytes: &[u8]) -> Option<&'static str> {
@@ -409,6 +411,7 @@ pub struct Remote {
     limits: Mutex<Option<(i64, Value)>>,
     live: Mutex<HashMap<String, Vec<Value>>>,
     desktop: Mutex<Option<(i64, Vec<Value>)>>,
+    agent_list: Mutex<Option<(i64, Vec<Value>)>>,
     models: std::sync::OnceLock<Value>,
 }
 
@@ -434,6 +437,7 @@ impl Remote {
             limits: Mutex::new(None),
             live: Mutex::new(HashMap::new()),
             desktop: Mutex::new(None),
+            agent_list: Mutex::new(None),
             models: std::sync::OnceLock::new(),
         })
     }
@@ -566,7 +570,19 @@ impl Remote {
         Ok(saved)
     }
 
-    /// This computer's own Claude Code sessions in the open folders, newest first.
+    fn agent_list(&self, now: i64) -> Vec<Value> {
+        let mut cached = lock(&self.agent_list);
+        if let Some((at, list)) = cached.as_ref()
+            && now - at < AGENT_LIST_TTL_MS
+        {
+            return list.clone();
+        }
+        let list = self.runner.agent_sessions();
+        *cached = Some((now, list.clone()));
+        list
+    }
+
+    /// This computer's own sessions in the open folders, newest first.
     fn desktop(&self) -> Vec<Value> {
         let now = (self.now)();
         let mut cached = lock(&self.desktop);
@@ -592,7 +608,7 @@ impl Remote {
             }
         }
         // The other agents' conversations have no account here: their CLI is signed in as one.
-        for mut session in self.runner.agent_sessions() {
+        for mut session in self.agent_list(now) {
             let folder = session
                 .get("folder")
                 .and_then(Value::as_str)
