@@ -647,7 +647,7 @@ impl Remote {
                     }
                 }
             });
-            let approval_dir = (agent == Agent::Claude && !session.read_only).then(|| {
+            let approval_dir = (!session.read_only).then(|| {
                 let dir = self.approvals(id);
                 let _ = std::fs::remove_dir_all(&dir);
                 let _ = std::fs::create_dir_all(&dir);

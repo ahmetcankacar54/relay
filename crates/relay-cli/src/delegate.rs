@@ -195,6 +195,55 @@ struct Finished {
 
 type OnLine = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// What a turn run over an agent's own protocol is given.
+pub struct Live<'a> {
+    /// The agent's CLI.
+    pub exe: &'a Path,
+    /// The environment to start it with: the caller's keys are already left out.
+    pub env: Env,
+    pub request: &'a Request,
+    /// True once the turn must end: it was cancelled, ran out of time, or the server is
+    /// going away. The child and what it started must then be ended with [`end`].
+    pub stopped: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// How such a turn ended.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The agent finished the turn and said something.
+    pub ok: bool,
+    /// The agent's own id of the conversation, to continue it later.
+    pub session: String,
+    /// The agent's last message.
+    pub response: String,
+    /// Why it did not finish, when it did not.
+    pub error: Option<String>,
+}
+
+/// Starts `exe` in its own process group with all three pipes, as a protocol client needs.
+pub fn spawn_piped(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: Env,
+) -> std::io::Result<std::process::Child> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
 /// How a running CLI is watched.
 struct Watch<'a> {
     timeout: Duration,
@@ -300,7 +349,7 @@ fn last_event(stdout: &str, key: &str, kind: &str) -> Option<Value> {
 
 /// Ends the CLI and everything it started. The vendor CLIs are often a wrapper around the real
 /// binary, which would outlive a kill of the wrapper alone and keep the output pipes open.
-fn end(child: &mut std::process::Child) {
+pub fn end(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let group = child.id() as libc::pid_t;
@@ -642,10 +691,67 @@ impl Delegates {
         json!({ "agent": agent.as_str(), "ok": false, "error": error })
     }
 
+    /// A turn over the agent's own protocol, when the turn has someone to ask for permission.
+    fn live_turn(&self, agent: Agent, exe: &Path, request: &Request) -> Option<Outcome> {
+        if request.read_only || request.approval_dir.is_none() {
+            return None;
+        }
+        let deadline = Instant::now() + request.timeout;
+        let stopped = || {
+            self.stopping.load(Ordering::SeqCst)
+                || request
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                || Instant::now() >= deadline
+        };
+        let live = Live {
+            exe,
+            env: self.child_env(),
+            request,
+            stopped: &stopped,
+        };
+        match agent {
+            Agent::Codex => crate::codex_app::turn(&live),
+            Agent::Antigravity => crate::agy_acp::turn(&live),
+            Agent::Claude => None,
+        }
+    }
+
+    fn outcome(
+        &self,
+        agent: Agent,
+        outcome: Outcome,
+        request: &Request,
+        since: SystemTime,
+    ) -> Value {
+        let mut files = fresh_files(&request.out, since);
+        if !outcome.session.is_empty() && is_session_id(&outcome.session) {
+            let own = match agent {
+                Agent::Codex => self.home.join(".codex/generated_images"),
+                _ => self.home.join(".gemini/antigravity-cli/brain"),
+            };
+            files.extend(gather(&own.join(&outcome.session), &request.out, since));
+        }
+        let mut out = Map::new();
+        out.insert("agent".into(), json!(agent.as_str()));
+        out.insert("ok".into(), json!(outcome.ok));
+        out.insert("session".into(), json!(outcome.session));
+        out.insert("response".into(), json!(outcome.response));
+        if let Some(error) = outcome.error {
+            out.insert("error".into(), json!(error));
+        }
+        out.insert("files".into(), paths(files));
+        Value::Object(out)
+    }
+
     fn antigravity(&self, request: &Request, since: SystemTime) -> Value {
         let Some(exe) = self.executable(Agent::Antigravity.binary()) else {
             return Self::missing(Agent::Antigravity);
         };
+        if let Some(outcome) = self.live_turn(Agent::Antigravity, &exe, request) {
+            return self.outcome(Agent::Antigravity, outcome, request, since);
+        }
         // With --sandbox the default mode lets a headless run use the shell and write files;
         // without it, or in accept-edits mode, those are refused and the turn ends early.
         let mut args: Vec<String> = vec![
@@ -737,6 +843,9 @@ impl Delegates {
         let Some(exe) = self.executable(Agent::Codex.binary()) else {
             return Self::missing(Agent::Codex);
         };
+        if let Some(outcome) = self.live_turn(Agent::Codex, &exe, request) {
+            return self.outcome(Agent::Codex, outcome, request, since);
+        }
         let last =
             std::env::temp_dir().join(format!("relay-delegate-{}.txt", uuid::Uuid::new_v4()));
         let mut args: Vec<String> = vec!["exec".into()];

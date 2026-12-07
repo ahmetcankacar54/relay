@@ -2,8 +2,11 @@
 //! `cli/src/**`; `run_cli` is `runCli` (cli/src/main.ts) with an injectable terminal and deps.
 
 pub mod accounts;
+pub mod agy_acp;
+pub mod approval;
 pub mod args;
 pub mod claude_cli;
+pub mod codex_app;
 pub mod commands;
 pub mod confirm;
 pub mod context;
