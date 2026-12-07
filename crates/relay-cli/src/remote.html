@@ -43,6 +43,14 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 .bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden; margin-top:6px; }
 .bar i { display:block; height:100%; background:var(--accent); }
 .err { color:var(--bad); margin:12px 0; min-height:1.4em; }
+.live { margin:0 0 8px; color:var(--mute); font-size:14px; overflow-wrap:anywhere; white-space:pre-wrap; }
+.live.tool { font-family:ui-monospace, Menlo, monospace; font-size:12.5px; }
+.live.tool::before { content:"› "; }
+.ask { border:1px solid var(--accent); border-radius:12px; padding:12px; margin:0 0 12px; background:var(--card); }
+.ask pre { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.4 ui-monospace, Menlo, monospace; max-height:220px; overflow:auto; }
+.section { margin:18px 0 8px; font-size:13px; color:var(--mute); text-transform:none; }
+.pick { display:inline-flex; align-items:center; gap:8px; margin-top:14px; min-height:44px; color:var(--accent); }
+.pick input { position:absolute; opacity:0; width:1px; height:1px; }
 [hidden] { display:none !important; }
 </style>
 </head>
@@ -55,20 +63,21 @@ footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
 </header>
 <main id="main"></main>
 <footer id="composer" hidden><div class="row">
+  <label class="pick" style="margin:0"><input id="attach" type="file" accept="image/*" multiple><span id="attachLabel">+</span></label>
   <textarea id="prompt" rows="1"></textarea>
   <button class="primary" id="send"></button>
   <button id="stop" hidden></button>
 </div></footer>
 <script>
 "use strict";
-const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
-const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
+const TR = { sessions:"Oturumlar", newSession:"Yeni", limits:"Limitler", agent:"Ajan", account:"Hesap", folder:"Klasör", readOnly:"Salt okunur (dosya değiştirmesin)", task:"Görev", start:"Başlat", message:"Mesaj", model:"Model (isteğe bağlı)", addImage:"Görsel ekle", images:"görsel", allow:"İzin ver", deny:"Reddet", asks:"şunu çalıştırmak istiyor", onComputer:"Bu bilgisayardaki oturumlar", continueHere:"Buradan devam et", send:"Gönder", stop:"Durdur", working:"çalışıyor", none:"Henüz oturum yok.", pairTitle:"Bu cihazı eşleştir", pairText:"Bu sayfayı, bilgisayarında relay remote komutunun yazdırdığı bağlantıyla aç.", pair:"Eşleştir", deviceName:"Cihaz adı", noAccounts:"Uzaktan kullanıma açılmış Claude hesabı yok.", fiveHour:"5 saat", week:"Hafta", used:"kullanıldı", left:"kaldı", files:"Dosyalar", unread:"okunamadı" };
+const EN = { sessions:"Sessions", newSession:"New", limits:"Limits", agent:"Agent", account:"Account", folder:"Folder", readOnly:"Read only (no file changes)", task:"Task", start:"Start", message:"Message", model:"Model (optional)", addImage:"Add image", images:"image(s)", allow:"Allow", deny:"Deny", asks:"wants to run", onComputer:"Sessions on this computer", continueHere:"Continue here", send:"Send", stop:"Stop", working:"working", none:"No sessions yet.", pairTitle:"Pair this device", pairText:"Open this page with the link that relay remote printed on your computer.", pair:"Pair", deviceName:"Device name", noAccounts:"No Claude account is open to remote sessions.", fiveHour:"5 hours", week:"Week", used:"used", left:"left", files:"Files", unread:"could not be read" };
 const TURKISH = (navigator.language || "en").toLowerCase().startsWith("tr");
 const L = TURKISH ? TR : EN;
 const pct = (n) => TURKISH ? "%" + n : n + "%";
 const $ = (id) => document.getElementById(id);
 const main = $("main");
-let state = null, current = null, timer = null, view = "list";
+let state = null, current = null, timer = null, view = "list", drawn = "";
 
 function el(tag, props, ...kids) {
   const node = document.createElement(tag);
@@ -85,11 +94,24 @@ async function api(path, body) {
   if (!res.ok) throw new Error(data.error || String(res.status));
   return data;
 }
+// A photo from a phone is far larger than an agent needs: scaled down and sent as JPEG.
+async function readImages(input) {
+  const out = [];
+  for (const file of Array.from(input.files || []).slice(0, 4)) {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = el("canvas", { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) });
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    out.push({ name: file.name, data: canvas.toDataURL("image/jpeg", 0.85).split(",")[1] });
+  }
+  return out;
+}
 function chrome(heading, back, list) {
   $("heading").textContent = heading;
   $("back").hidden = !back;
   $("newBtn").hidden = $("limitsBtn").hidden = !list;
   $("composer").hidden = view !== "session";
+  if (view !== "list" && view !== "session") drawn = "";
   clearTimeout(timer);
 }
 function short(path) { return path.split("/").filter(Boolean).slice(-2).join("/"); }
@@ -121,8 +143,42 @@ async function showList() {
     card.onclick = () => showSession(s.id);
     return card;
   });
-  main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]));
+  const own = state.accounts.length ? (await api("desktop").catch(() => ({ sessions: [] }))).sessions : [];
+  if (view !== "list") return;
+  const desk = own.map((d) => {
+    const card = el("button", { className:"card" },
+      el("div", { className:"title", textContent:d.title || d.id }),
+      el("div", { className:"meta", textContent:["claude", d.account, short(d.folder), when(Date.parse(d.updatedAt))].filter(Boolean).join(" · ") }));
+    card.onclick = () => showDesktop(d).catch(() => {});
+    return card;
+  });
+  const shown = "list" + JSON.stringify([state.sessions, own]);
+  if (shown !== drawn) {
+    drawn = shown;
+    main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]),
+      ...(desk.length ? [el("div", { className:"section", textContent:L.onComputer }), ...desk] : []));
+  }
   timer = setTimeout(() => view === "list" && showList().catch(() => {}), 5000);
+}
+async function showDesktop(d) {
+  view = "desktop"; chrome(d.title || "claude", true, false);
+  main.replaceChildren(el("p", { className:"note", textContent:"…" }));
+  const data = await api("desktop/transcript", { account:d.account, id:d.id });
+  if (view !== "desktop") return;
+  const task = el("textarea", { ariaLabel:L.message, placeholder:L.message });
+  const error = el("div", { className:"err" });
+  const go = el("button", { className:"primary", textContent:L.continueHere });
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const s = await api("sessions", { agent:"claude", account:d.account, resume:d.id, prompt:task.value });
+      await showSession(s.id);
+    } catch (e) { error.textContent = e.message; go.disabled = false; }
+  };
+  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:["claude", d.account, short(d.folder)].join(" · ") }),
+    ...data.messages.map((m) => el("div", { className:"msg " + (m.role === "user" ? "user" : "agent") }, m.text)),
+    task, el("div", { style:"height:14px" }), go, error);
+  window.scrollTo(0, document.body.scrollHeight);
 }
 function showNew() {
   view = "new"; chrome(L.newSession, true, false);
@@ -130,6 +186,12 @@ function showNew() {
   const agent = pick(state.agents, L.agent), account = pick(state.accounts, L.account), folder = el("select", { ariaLabel:L.folder }, ...state.folders.map((f) => el("option", { value:f, textContent:short(f) })));
   const accountLabel = el("label", { textContent:L.account });
   const readOnly = el("input", { type:"checkbox", ariaLabel:L.readOnly }), task = el("textarea", { ariaLabel:L.task });
+  const names = el("datalist", { id:"models" });
+  const model = el("input", { type:"text", ariaLabel:L.model, autocapitalize:"off", autocomplete:"off", spellcheck:false });
+  model.setAttribute("list", "models");
+  const photos = el("input", { type:"file", accept:"image/*", multiple:true });
+  const photosLabel = el("span", { textContent:L.addImage });
+  photos.onchange = () => { photosLabel.textContent = photos.files.length ? photos.files.length + " " + L.images : L.addImage; };
   const error = el("div", { className:"err" });
   const go = el("button", { className:"primary", textContent:L.start });
   const sync = () => {
@@ -137,17 +199,20 @@ function showNew() {
     account.hidden = accountLabel.hidden = !claude;
     error.textContent = claude && !state.accounts.length ? L.noAccounts : "";
     go.disabled = claude && !state.accounts.length;
+    names.replaceChildren(...((state.models || {})[agent.value] || []).map((m) => el("option", { value:m })));
   };
   agent.value = "codex"; agent.onchange = sync; sync();
   go.onclick = async () => {
     go.disabled = true;
     try {
-      const s = await api("sessions", { agent:agent.value, account:account.value, folder:folder.value, readOnly:readOnly.checked, prompt:task.value });
+      const s = await api("sessions", { agent:agent.value, account:account.value, folder:folder.value, readOnly:readOnly.checked, prompt:task.value, model:model.value.trim(), images:await readImages(photos) });
       await showSession(s.id);
     } catch (e) { error.textContent = e.message; go.disabled = false; }
   };
   main.replaceChildren(el("label", { textContent:L.agent }), agent, accountLabel, account, el("label", { textContent:L.folder }), folder,
+    el("label", { textContent:L.model }), model, names,
     el("label", { className:"check" }, readOnly, el("span", { textContent:L.readOnly })), el("label", { textContent:L.task }), task,
+    el("label", { className:"pick" }, photos, photosLabel),
     el("div", { style:"height:14px" }), go, error);
 }
 async function showSession(id) {
@@ -155,14 +220,29 @@ async function showSession(id) {
   const s = await api("sessions/" + id);
   if (view !== "session" || current !== id) return;
   chrome(s.title || s.agent, true, false);
+  $("send").hidden = s.running; $("stop").hidden = !s.running; $("prompt").disabled = s.running;
+  timer = setTimeout(() => view === "session" && showSession(id).catch(() => {}), s.running ? 1200 : 8000);
+  const shown = "session" + JSON.stringify(s);
+  if (shown === drawn) return;
+  drawn = shown;
   const atEnd = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
   main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[s.agent, s.account, short(s.folder)].filter(Boolean).join(" · ") }),
     ...s.messages.map((m) => el("div", { className:"msg " + m.role }, m.text,
       ...(m.files && m.files.length ? [el("div", { className:"files", textContent:L.files + ": " + m.files.map(short).join(", ") })] : []))),
+    ...(s.running ? (s.live || []).map((e) => el("div", { className:"live " + e.kind, textContent:e.text })) : []),
+    ...(s.running && s.approval ? [approvalCard(id, s.approval)] : []),
     ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.working + "…")] : []));
-  $("send").hidden = s.running; $("stop").hidden = !s.running; $("prompt").disabled = s.running;
   if (atEnd) window.scrollTo(0, document.body.scrollHeight);
-  timer = setTimeout(() => view === "session" && showSession(id).catch(() => {}), s.running ? 2000 : 8000);
+}
+function approvalCard(id, ask) {
+  const answer = (allow) => {
+    yes.disabled = no.disabled = true;
+    api("sessions/" + id + "/approve", { id:ask.id, allow }).then(() => showSession(id)).catch((e) => { alert(e.message); yes.disabled = no.disabled = false; });
+  };
+  const yes = el("button", { className:"primary", textContent:L.allow }), no = el("button", { textContent:L.deny });
+  yes.onclick = () => answer(true); no.onclick = () => answer(false);
+  return el("div", { className:"ask" }, el("div", { className:"title", textContent:ask.tool + " " + L.asks }),
+    el("pre", { textContent:ask.detail }), el("div", { className:"row" }, yes, no));
 }
 async function showLimits() {
   view = "limits"; chrome(L.limits, true, false);
@@ -192,10 +272,16 @@ $("send").onclick = async () => {
   const text = $("prompt").value.trim();
   if (!text) return;
   $("send").disabled = true;
-  try { await api("sessions/" + current + "/messages", { prompt:text }); $("prompt").value = ""; await showSession(current); }
+  try {
+    await api("sessions/" + current + "/messages", { prompt:text, images:await readImages($("attach")) });
+    $("prompt").value = ""; $("attach").value = ""; $("attachLabel").textContent = "+";
+    await showSession(current);
+  }
   catch (e) { alert(e.message); }
   $("send").disabled = false;
 };
+$("attach").onchange = () => { $("attachLabel").textContent = $("attach").files.length ? "+" + $("attach").files.length : "+"; };
+$("attach").setAttribute("aria-label", L.addImage);
 $("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch(() => {});
 (location.hash.length > 1 ? Promise.reject() : showList()).catch(() => showPair());
 </script>

@@ -39,7 +39,9 @@ reporting, and check that the problem is still there.
 - **Remote sessions (`relay remote`):** off unless you start it. Relay's data
   folder then holds, under `remote/` with mode `0600`, the paired devices (a
   hash of each device's secret, never the secret), the current pairing code's
-  hash, and the text of the remote sessions. The server listens on `127.0.0.1`
+  hash, the text of the remote sessions, the images sent with them, and while
+  a Claude Code turn waits, the permission question it asked (the tool and its
+  command). The server listens on `127.0.0.1`
   unless you choose a Tailscale address, and answers only the names it listens
   on. It uses its own device secrets, not the gateway key.
 

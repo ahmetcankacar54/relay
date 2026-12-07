@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::delegate::{Agent, Request};
+use base64::Engine;
+
+use crate::delegate::{Agent, Progress, Request, is_model, is_session_id};
 
 pub const COOKIE: &str = "relay_device";
 /// The header a browser cannot add across sites without a preflight this server never answers.
@@ -201,6 +203,52 @@ pub trait TurnRunner: Send + Sync {
     fn run(&self, turn: &Turn) -> Value;
     /// Every account's limits, as `relay usage --json` and `agy usage` report them.
     fn limits(&self) -> Result<Value, String>;
+    /// Model names to offer for each agent; any other name may still be typed.
+    fn models(&self) -> Value {
+        json!({})
+    }
+    /// The account's Claude Code sessions on this computer: `id`, `folder`, `title`,
+    /// `updatedAt`.
+    fn desktop_sessions(&self, _account: &AccountChoice) -> Vec<Value> {
+        Vec::new()
+    }
+    /// The last messages of one of those sessions: `role` and `text` each.
+    fn desktop_transcript(&self, _account: &AccountChoice, _id: &str) -> Option<Value> {
+        None
+    }
+}
+
+/// An attached image: at most this many, each at most this large.
+const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+/// What the agent is doing now, kept while a turn runs.
+const MAX_LIVE: usize = 200;
+/// How long the list of this computer's own sessions is shown again without reading.
+const DESKTOP_TTL_MS: i64 = 20_000;
+
+/// The extension an image's first bytes say it has.
+fn image_kind(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("jpg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("webp"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -227,6 +275,8 @@ struct Session {
     native: Option<String>,
     #[serde(default)]
     running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     updated_at: i64,
     messages: Vec<Message>,
 }
@@ -307,6 +357,9 @@ pub struct Remote {
     sessions: Mutex<Vec<Session>>,
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     limits: Mutex<Option<(i64, Value)>>,
+    live: Mutex<HashMap<String, Vec<Value>>>,
+    desktop: Mutex<Option<(i64, Vec<Value>)>>,
+    models: std::sync::OnceLock<Value>,
 }
 
 impl Remote {
@@ -329,6 +382,9 @@ impl Remote {
             sessions: Mutex::new(sessions),
             cancels: Mutex::new(HashMap::new()),
             limits: Mutex::new(None),
+            live: Mutex::new(HashMap::new()),
+            desktop: Mutex::new(None),
+            models: std::sync::OnceLock::new(),
         })
     }
 
@@ -375,10 +431,139 @@ impl Remote {
             "accounts": self.config.accounts.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
             "folders": self.folders(),
             "sessions": sessions,
+            "models": self.models.get_or_init(|| self.runner.models()),
         })
     }
 
-    fn start_turn(self: &Arc<Self>, id: &str, prompt: String) -> Result<Value, Reply> {
+    fn approvals(&self, id: &str) -> PathBuf {
+        self.files.dir.join("approvals").join(id)
+    }
+
+    /// The permission question a running turn is waiting on, if any.
+    fn pending_approval(&self, id: &str) -> Option<Value> {
+        let dir = self.approvals(id);
+        let mut asked: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".request.json"))
+            .collect();
+        asked.sort();
+        asked.into_iter().find_map(|file| {
+            let name = file.file_name()?.to_string_lossy().into_owned();
+            let ask = name.strip_suffix(".request.json")?.to_string();
+            if dir.join(format!("{ask}.decision")).exists() {
+                return None;
+            }
+            let mut question: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
+            question["id"] = json!(ask);
+            Some(question)
+        })
+    }
+
+    fn approve(&self, id: &str, body: &Value) -> Reply {
+        let ask = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        let dir = self.approvals(id);
+        if !is_session_id(ask) || !dir.join(format!("{ask}.request.json")).is_file() {
+            return refuse(404, "That question is not waiting any more.");
+        }
+        let allow = body.get("allow").and_then(Value::as_bool) == Some(true);
+        let decision = if allow { "allow" } else { "deny" };
+        match std::fs::write(dir.join(format!("{ask}.decision")), decision) {
+            Ok(()) => reply(200, json!({ "ok": true })),
+            Err(_) => refuse(500, "The answer could not be saved."),
+        }
+    }
+
+    /// Saves the images a message carries and returns where they are.
+    fn save_images(&self, id: &str, body: &Value) -> Result<Vec<PathBuf>, Reply> {
+        let Some(list) = body.get("images").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        if list.len() > MAX_IMAGES {
+            return Err(refuse(400, "Too many images."));
+        }
+        let dir = self.files.dir.join("uploads").join(id);
+        let mut saved = Vec::new();
+        for image in list {
+            let data = image
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()
+                .filter(|b| b.len() <= MAX_IMAGE_BYTES);
+            let Some((bytes, kind)) = bytes.and_then(|b| image_kind(&b).map(|k| (b, k))) else {
+                return Err(refuse(
+                    400,
+                    "An image is too large or not a PNG, JPEG, GIF or WebP.",
+                ));
+            };
+            let file = dir.join(format!("{}.{kind}", &secret()[..12]));
+            let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+            if written.is_err() {
+                return Err(refuse(500, "An image could not be saved."));
+            }
+            saved.push(file);
+        }
+        Ok(saved)
+    }
+
+    /// This computer's own Claude Code sessions in the open folders, newest first.
+    fn desktop(&self) -> Vec<Value> {
+        let now = (self.now)();
+        let mut cached = lock(&self.desktop);
+        if let Some((at, list)) = cached.as_ref()
+            && now - at < DESKTOP_TTL_MS
+        {
+            return list.clone();
+        }
+        let mut list = Vec::new();
+        for account in &self.config.accounts {
+            for mut session in self.runner.desktop_sessions(account) {
+                let folder = session
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(folder) = self.folder(folder) else {
+                    continue;
+                };
+                session["folder"] = json!(folder.to_string_lossy());
+                session["account"] = json!(account.name);
+                list.push(session);
+            }
+        }
+        list.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+        list.truncate(60);
+        *cached = Some((now, list.clone()));
+        list
+    }
+
+    /// Those sessions without the ones a device already continued or started itself.
+    fn desktop_new(&self) -> Vec<Value> {
+        let taken: Vec<String> = lock(&self.sessions)
+            .iter()
+            .filter_map(|s| s.native.clone())
+            .collect();
+        self.desktop()
+            .into_iter()
+            .filter(|s| !taken.iter().any(|id| s["id"] == id.as_str()))
+            .collect()
+    }
+
+    fn start_turn(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: String,
+        images: Vec<PathBuf>,
+    ) -> Result<Value, Reply> {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
             return Err(refuse(400, "The message is empty or too long."));
@@ -425,25 +610,74 @@ impl Remote {
             };
             session.running = true;
             session.updated_at = now;
+            let image_paths: Vec<String> = images
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
             session.messages.push(Message {
                 role: "user".into(),
                 text: prompt.clone(),
                 at: now,
-                files: Vec::new(),
+                files: image_paths.clone(),
+            });
+            // Codex takes images as its own flag; the others read them from the paths.
+            let mut task = prompt;
+            if agent != Agent::Codex && !image_paths.is_empty() {
+                task.push_str("\n\nAttached images:");
+                for path in &image_paths {
+                    task.push_str(&format!("\n{path}"));
+                }
+            }
+            let this = self.clone();
+            let live_id = id.to_string();
+            let progress: Progress = Arc::new(move |kind: &str, text: &str| {
+                let mut live = lock(&this.live);
+                let entries = live.entry(live_id.clone()).or_default();
+                match entries.last_mut() {
+                    Some(last) if kind == "delta" && last["kind"] == "text" => {
+                        let so_far = last["text"].as_str().unwrap_or_default();
+                        last["text"] = json!(format!("{so_far}{text}"));
+                    }
+                    _ if text.trim().is_empty() => {}
+                    _ => {
+                        let kind = if kind == "tool" { "tool" } else { "text" };
+                        entries.push(json!({ "kind": kind, "text": text }));
+                        let extra = entries.len().saturating_sub(MAX_LIVE);
+                        entries.drain(..extra);
+                    }
+                }
+            });
+            let approval_dir = (agent == Agent::Claude && !session.read_only).then(|| {
+                let dir = self.approvals(id);
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&dir);
+                dir
             });
             let turn = Turn {
                 agent,
                 account,
                 request: Request {
                     to: agent,
-                    task: prompt,
+                    task,
                     cwd: folder.clone(),
                     out: folder,
                     resume: session.native.clone(),
                     read_only: session.read_only,
                     timeout: TURN_TIMEOUT,
-                    images: Vec::new(),
+                    images: if agent == Agent::Codex {
+                        image_paths
+                    } else {
+                        Vec::new()
+                    },
                     cancel: Some(cancel.clone()),
+                    model: session.model.clone(),
+                    progress: Some(progress),
+                    extra_dirs: images
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(|dir| vec![dir.to_path_buf()])
+                        .unwrap_or_default(),
+                    approval_dir,
                 },
             };
             let summary = session.summary();
@@ -465,6 +699,8 @@ impl Remote {
 
     fn finish(&self, id: &str, result: &Value, stopped: bool) {
         lock(&self.cancels).remove(id);
+        lock(&self.live).remove(id);
+        let _ = std::fs::remove_dir_all(self.approvals(id));
         let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
         let mut body = text("response").trim().to_string();
@@ -529,8 +765,28 @@ impl Remote {
         } else {
             None
         };
+        let model = match text("model").trim() {
+            "" => None,
+            name if is_model(name) => Some(name.to_string()),
+            _ => return Err(refuse(400, "That is not a model name.")),
+        };
+        // Continuing one of this computer's own sessions: it must be one the list shows.
+        let resumed = match (text("resume"), account) {
+            ("", _) => None,
+            (id, Some(account)) => Some(
+                self.desktop()
+                    .into_iter()
+                    .find(|s| s["id"] == id && s["account"] == account.name.as_str())
+                    .ok_or_else(|| refuse(404, "That session is not open to remote sessions."))?,
+            ),
+            _ => return Err(refuse(400, "Only a Claude Code session can be continued.")),
+        };
+        let asked = match &resumed {
+            Some(session) => session["folder"].as_str().unwrap_or_default().to_string(),
+            None => text("folder").to_string(),
+        };
         let folder = self
-            .folder(text("folder"))
+            .folder(&asked)
             .ok_or_else(|| refuse(400, "That folder is not open to remote sessions."))?;
         let prompt = text("prompt").trim().to_string();
         if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
@@ -544,15 +800,33 @@ impl Remote {
             account: account.map(|a| a.name.clone()),
             folder: folder.to_string_lossy().into_owned(),
             read_only: body.get("readOnly").and_then(Value::as_bool) == Some(true),
-            title: prompt.chars().take(80).collect(),
-            native: None,
+            title: match &resumed {
+                Some(session) => session["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect(),
+                None => prompt.chars().take(80).collect(),
+            },
+            native: resumed
+                .as_ref()
+                .and_then(|s| s["id"].as_str().map(str::to_string)),
             running: false,
+            model,
             updated_at: now,
             messages: Vec::new(),
         };
         let id = session.id.clone();
         lock(&self.sessions).insert(0, session);
-        match self.start_turn(&id, prompt) {
+        let images = match self.save_images(&id, body) {
+            Ok(images) => images,
+            Err(refused) => {
+                lock(&self.sessions).retain(|s| s.id != id);
+                return Err(refused);
+            }
+        };
+        match self.start_turn(&id, prompt, images) {
             Ok(summary) => {
                 // The idle sessions untouched for longest make room, never the new one.
                 let mut sessions = lock(&self.sessions);
@@ -580,17 +854,33 @@ impl Remote {
     fn session_route(self: &Arc<Self>, request: &Incoming<'_>, rest: &str) -> Reply {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (request.method, action) {
-            ("GET", "") => match lock(&self.sessions).iter().find(|s| s.id == id) {
-                Some(session) => reply(200, json!(session)),
-                None => refuse(404, "No such session."),
-            },
+            ("GET", "") => {
+                let found = lock(&self.sessions).iter().find(|s| s.id == id).cloned();
+                let Some(session) = found else {
+                    return refuse(404, "No such session.");
+                };
+                let mut shown = json!(session);
+                if session.running {
+                    shown["live"] = json!(lock(&self.live).get(id).cloned().unwrap_or_default());
+                    shown["approval"] = json!(self.pending_approval(id));
+                }
+                reply(200, shown)
+            }
+            ("POST", "approve") => {
+                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
+                self.approve(id, &body)
+            }
             ("POST", "messages") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
                 let prompt = body
                     .get("prompt")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                match self.start_turn(id, prompt.to_string()) {
+                let images = match self.save_images(id, &body) {
+                    Ok(images) => images,
+                    Err(refused) => return refused,
+                };
+                match self.start_turn(id, prompt.to_string(), images) {
                     Ok(summary) => reply(200, summary),
                     Err(refused) => refused,
                 }
@@ -664,6 +954,27 @@ impl Remote {
         }
         match (request.method, api) {
             ("GET", "state") => reply(200, self.state()),
+            ("GET", "desktop") => reply(200, json!({ "sessions": self.desktop_new() })),
+            ("POST", "desktop/transcript") => {
+                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
+                let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+                let listed = self
+                    .desktop()
+                    .into_iter()
+                    .any(|s| s["id"] == text("id") && s["account"] == text("account"));
+                let account = self
+                    .config
+                    .accounts
+                    .iter()
+                    .find(|a| a.name == text("account"));
+                match account
+                    .filter(|_| listed)
+                    .and_then(|a| self.runner.desktop_transcript(a, text("id")))
+                {
+                    Some(messages) => reply(200, json!({ "messages": messages })),
+                    None => refuse(404, "That session is not open to remote sessions."),
+                }
+            }
             ("GET", "limits") => {
                 let mut cached = lock(&self.limits);
                 let now = (self.now)();

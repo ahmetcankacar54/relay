@@ -31,6 +31,10 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
 
 fn tool_result(outcome: Result<Value, String>) -> Value {
     match outcome {
+        // A tool that answers with a string is given back as that text alone.
+        Ok(Value::String(text)) => {
+            json!({ "content": [{ "type": "text", "text": text }], "isError": false })
+        }
         Ok(value) => {
             let text = serde_json::to_string_pretty(&value).unwrap_or_default();
             let mut out =

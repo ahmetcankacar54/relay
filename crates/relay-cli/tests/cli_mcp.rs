@@ -99,6 +99,10 @@ impl Machine {
             timeout: Duration::from_secs(20),
             images: Vec::new(),
             cancel: None,
+            model: None,
+            progress: None,
+            extra_dirs: Vec::new(),
+            approval_dir: None,
         }
     }
 }
@@ -218,7 +222,9 @@ fn antigravity_gets_the_task_unchanged_in_its_sandbox_and_its_image_is_gathered(
     assert_eq!(std::fs::read(m.work.join("kite.jpg")).unwrap(), b"jpgbytes");
     let log = m.log("agy").join("\n");
     assert!(
-        log.starts_with(&format!("-p\n{task}\n--output-format\njson\n--sandbox\n")),
+        log.starts_with(&format!(
+            "-p\n{task}\n--output-format\nstream-json\n--sandbox\n"
+        )),
         "{log}"
     );
     assert!(!log.contains("--mode"), "{log}");
@@ -448,12 +454,12 @@ fn claude_gets_the_message_after_a_double_dash_so_a_leading_dash_is_not_an_optio
     request.resume = Some("sess-0".into());
     let result = m
         .delegates()
-        .claude(&m.home.join("bin/claude"), m.env(), &request);
+        .claude(&m.home.join("bin/claude"), m.env(), &request, None);
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["session"], "sess-1");
     let log = m.log("claude").join("\n");
     assert!(
-        log.starts_with("-p\n--output-format\njson\n--permission-mode\nplan\n--resume\nsess-0\n--\n--help me\n- and this\n"),
+        log.starts_with("-p\n--output-format\nstream-json\n--verbose\n--resume\nsess-0\n--permission-mode\nplan\n--\n--help me\n- and this\n"),
         "{log}"
     );
 }
@@ -515,4 +521,198 @@ fn files_written_in_subfolders_are_reported_and_tool_folders_are_not() {
                 .into_owned()
         ]
     );
+}
+
+#[test]
+fn a_claude_turn_streams_what_it_does_and_asks_for_permission_through_the_approver() {
+    let m = Machine::new();
+    m.script(
+        "claude",
+        "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\necho '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}}]}}'\necho '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Two files.\"}]}}'\necho '{\"type\":\"result\",\"result\":\"Two files.\",\"session_id\":\"sess-2\",\"is_error\":false,\"permission_denials\":[]}'",
+    );
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sink = seen.clone();
+    let mut request = m.request(Agent::Claude, "List the files.");
+    request.model = Some("opus".into());
+    request.extra_dirs = vec![m.home.join("uploads")];
+    request.approval_dir = Some(m.home.join("asks"));
+    request.progress = Some(Arc::new(move |kind: &str, text: &str| {
+        sink.lock()
+            .unwrap()
+            .push((kind.to_string(), text.to_string()));
+    }));
+    let result = m.delegates().claude(
+        &m.home.join("bin/claude"),
+        m.env(),
+        &request,
+        Some(std::path::Path::new("/opt/relay")),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["session"], "sess-2");
+    assert_eq!(result["response"], "Two files.");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("tool".to_string(), "Bash ls -la".to_string()),
+            ("text".to_string(), "Two files.".to_string())
+        ]
+    );
+    let log = m.log("claude");
+    let at = |flag: &str| {
+        log.iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("{flag} in {log:?}"))
+    };
+    assert_eq!(log[at("--model") + 1], "opus");
+    assert_eq!(
+        log[at("--add-dir") + 1],
+        m.home.join("uploads").to_string_lossy()
+    );
+    assert_eq!(
+        log[at("--permission-prompt-tool") + 1],
+        "mcp__relay_approval__approve"
+    );
+    let config: Value = serde_json::from_str(&log[at("--mcp-config") + 1]).unwrap();
+    let server = &config["mcpServers"]["relay_approval"];
+    assert_eq!(server["command"], "/opt/relay");
+    assert_eq!(server["args"], json!(["__approver"]));
+    assert_eq!(
+        server["env"]["RELAY_APPROVAL_DIR"],
+        m.home.join("asks").to_string_lossy().as_ref()
+    );
+    // The mode ends the options that take several values, and the message comes after `--`.
+    assert_eq!(
+        &log[at("--permission-mode")..at("--permission-mode") + 4],
+        ["--permission-mode", "acceptEdits", "--", "List the files."]
+    );
+
+    // A read-only turn asks nobody: it may not change anything anyway.
+    std::fs::remove_file(m.home.join("claude.log")).unwrap();
+    request.read_only = true;
+    m.delegates().claude(
+        &m.home.join("bin/claude"),
+        m.env(),
+        &request,
+        Some(std::path::Path::new("/opt/relay")),
+    );
+    assert!(
+        !m.log("claude")
+            .iter()
+            .any(|a| a == "--permission-prompt-tool")
+    );
+}
+
+#[test]
+fn codex_and_antigravity_take_the_model_and_stream_their_steps() {
+    let m = Machine::new();
+    m.script(
+        "codex",
+        "while [ $# -gt 0 ]; do [ \"$1\" = \"-o\" ] && last=\"$2\"; shift; done\nprintf 'Done.\\n' > \"$last\"\necho '{\"type\":\"thread.started\",\"thread_id\":\"t7\"}'\necho '{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"cargo test\"}}'\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done.\"}}'",
+    );
+    m.script(
+        "agy",
+        "echo '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"ACTIVE\",\"tool_name\":\"read_file\",\"tool_info\":{\"parameters\":{\"Path\":\"/x/a.rs\"}}}}'\necho '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"state\":\"ACTIVE\",\"text_delta\":\"All \"}}'\necho '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"state\":\"DONE\",\"text_delta\":\"good.\"}}'\necho '{\"event\":\"result\",\"result\":{\"conversation_id\":\"c7\",\"status\":\"SUCCESS\",\"response\":\"All good.\"}}'",
+    );
+    let run = |agent: Agent| {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = seen.clone();
+        let mut request = m.request(agent, "x");
+        request.model = Some("fast-1".into());
+        request.images = vec!["/tmp/shot.png".into()];
+        request.progress = Some(Arc::new(move |kind: &str, text: &str| {
+            sink.lock()
+                .unwrap()
+                .push((kind.to_string(), text.to_string()));
+        }));
+        let result = m.delegates().run(&request);
+        (result, seen.lock().unwrap().clone())
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let (codex, steps) = run(Agent::Codex);
+    assert_eq!(codex["ok"], true, "{codex}");
+    assert_eq!(
+        steps,
+        vec![pair("tool", "cargo test"), pair("text", "Done.")]
+    );
+    let log = m.log("codex").join(" ");
+    assert!(log.contains("-c model=\"fast-1\""), "{log}");
+    assert!(log.contains("-i /tmp/shot.png"), "{log}");
+    let (agy, steps) = run(Agent::Antigravity);
+    assert_eq!(agy["ok"], true, "{agy}");
+    assert_eq!(agy["session"], "c7");
+    assert_eq!(agy["response"], "All good.");
+    assert_eq!(
+        steps,
+        vec![
+            pair("tool", "read_file /x/a.rs"),
+            pair("delta", "All "),
+            pair("delta", "good.")
+        ]
+    );
+    assert!(m.log("agy").join(" ").contains("--model fast-1"));
+    assert!(
+        Request::from_arguments(
+            &json!({ "to": "codex", "task": "x", "cwd": m.work, "model": "--oss" })
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
+    use relay_cli::commands::approver::Approver;
+    let m = Machine::new();
+    let dir = m.home.join("asks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ask =
+        json!({ "tool_name": "Bash", "input": { "command": "rm -rf build" }, "tool_use_id": "t1" });
+    let answer_with = |decision: Option<&'static str>, timeout: u64| {
+        let approver = Approver {
+            dir: Some(dir.clone()),
+            timeout: Duration::from_millis(timeout),
+        };
+        let folder = dir.clone();
+        let owner = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let asked = std::fs::read_dir(&folder)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.to_string_lossy().ends_with(".request.json"));
+                if let (Some(file), Some(decision)) = (asked, decision) {
+                    let question: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                    assert_eq!(
+                        question,
+                        json!({ "tool": "Bash", "detail": "rm -rf build" })
+                    );
+                    let name = file.to_string_lossy().replace(".request.json", ".decision");
+                    std::fs::write(name, decision).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        // The answer is one text block and nothing else, as Claude Code requires.
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "approve", "arguments": ask } });
+        let reply = handle(&call, &approver).unwrap();
+        owner.join().unwrap();
+        assert!(reply["result"].get("structuredContent").is_none());
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        answer_with(Some("allow"), 5_000),
+        json!({ "behavior": "allow" })
+    );
+    assert_eq!(answer_with(Some("deny"), 5_000)["behavior"], "deny");
+    assert_eq!(answer_with(None, 300)["behavior"], "deny");
+    // Nothing is left behind for the next question.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let nobody = Approver {
+        dir: None,
+        timeout: Duration::from_millis(10),
+    };
+    let refused = nobody.call("approve", &ask).unwrap();
+    assert!(refused.as_str().unwrap().contains("\"deny\""));
 }

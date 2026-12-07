@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relay_cli::delegate::Agent;
 use relay_cli::remote::{
     AccountChoice, Config, Incoming, PAIR_TTL_MS, Remote, RemoteFiles, Reply, Turn, TurnRunner,
     host_allowed,
@@ -41,11 +40,6 @@ impl TurnRunner for Recorder {
         if cancel.load(Ordering::SeqCst) {
             return json!({ "ok": false, "error": "Stopped before it finished." });
         }
-        assert_ne!(
-            turn.agent,
-            Agent::Claude,
-            "claude turns are refused in these tests"
-        );
         json!({ "ok": true, "session": "native-1", "response": format!("did: {}", turn.request.task), "files": ["/x/a.png"] })
     }
     fn limits(&self) -> Result<Value, String> {
@@ -756,4 +750,312 @@ fn limits_are_read_once_a_minute_at_most() {
     assert_eq!(read(), 0);
     now.store(60_001, Ordering::SeqCst);
     assert_eq!(read(), 1);
+}
+
+/// A runner that shows progress, records the request and knows two sessions of the computer.
+#[derive(Default)]
+struct Rich {
+    last: Mutex<Option<relay_cli::delegate::Request>>,
+    hold: AtomicBool,
+}
+
+impl TurnRunner for Rich {
+    fn run(&self, turn: &Turn) -> Value {
+        *self.last.lock().unwrap() = Some(turn.request.clone());
+        let progress = turn.request.progress.clone().unwrap();
+        progress("tool", "Bash cargo test");
+        progress("text", "Run");
+        progress("delta", "ning.");
+        let cancel = turn.request.cancel.clone().unwrap();
+        while self.hold.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        json!({ "ok": true, "session": "native-9", "response": "done" })
+    }
+    fn limits(&self) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+    fn models(&self) -> Value {
+        json!({ "claude": ["opus"] })
+    }
+    fn desktop_sessions(&self, account: &AccountChoice) -> Vec<Value> {
+        let root = std::env::var("RICH_ROOT").unwrap_or_default();
+        vec![
+            json!({ "id": "11111111-1111-4111-8111-111111111111", "folder": format!("{root}/app"), "title": "Fix login", "updatedAt": "2026-12-07T10:00:00Z" }),
+            json!({ "id": "22222222-2222-4222-8222-222222222222", "folder": "/somewhere/else", "title": "Private", "updatedAt": "2026-12-07T11:00:00Z" }),
+        ]
+        .into_iter()
+        .filter(|_| account.id == "acc-1")
+        .collect()
+    }
+    fn desktop_transcript(&self, _: &AccountChoice, id: &str) -> Option<Value> {
+        Some(json!([{ "role": "user", "text": format!("history of {id}") }]))
+    }
+}
+
+struct RichRig {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    files: RemoteFiles,
+    remote: Arc<Remote>,
+    runner: Arc<Rich>,
+    cookie: String,
+}
+
+fn rich() -> RichRig {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("projects");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    // SAFETY: the one test that reads it sets it first and no other thread uses it.
+    unsafe { std::env::set_var("RICH_ROOT", &root) };
+    let files = RemoteFiles {
+        dir: base.join("remote"),
+    };
+    let runner = Arc::new(Rich::default());
+    let remote = Remote::new(
+        files.clone(),
+        Config {
+            bind: "127.0.0.1".into(),
+            roots: vec![root.clone()],
+            accounts: vec![AccountChoice {
+                id: "acc-1".into(),
+                name: "Personal".into(),
+            }],
+            notify: None,
+        },
+        runner.clone(),
+        Arc::new(|| 5),
+    );
+    let code = files.new_pairing(0).unwrap();
+    let body = json!({ "code": code, "name": "Phone" }).to_string();
+    let paired = remote.handle(&Incoming {
+        method: "POST",
+        path: "/api/pair",
+        host: Some("localhost"),
+        origin: None,
+        cookie: None,
+        marker: true,
+        body: &body,
+    });
+    let cookie = paired
+        .cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    RichRig {
+        _temp: temp,
+        root,
+        files,
+        remote,
+        runner,
+        cookie,
+    }
+}
+
+impl RichRig {
+    fn send(&self, method: &str, path: &str, body: Value) -> Reply {
+        self.remote.handle(&Incoming {
+            method,
+            path,
+            host: Some("localhost"),
+            origin: None,
+            cookie: Some(&self.cookie),
+            marker: method == "POST",
+            body: &body.to_string(),
+        })
+    }
+    fn idle(&self, id: &str) -> Value {
+        for _ in 0..500 {
+            let session = json_of(&self.send("GET", &format!("/api/sessions/{id}"), json!(null)));
+            if session["running"] == false {
+                return session;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the session never finished");
+    }
+}
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+#[test]
+fn a_working_session_shows_what_the_agent_does_and_the_question_it_asks() {
+    let r = rich();
+    r.runner.hold.store(true, Ordering::SeqCst);
+    let made = r.send("POST", "/api/sessions", json!({ "agent": "claude", "account": "Personal", "folder": r.root, "prompt": "Run the tests.", "model": "opus" }));
+    assert_eq!(made.status, 200, "{}", made.body);
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let request = loop {
+        if let Some(request) = r.runner.last.lock().unwrap().clone() {
+            break request;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(request.model.as_deref(), Some("opus"));
+    let asks = request.approval_dir.clone().unwrap();
+    assert!(asks.starts_with(&r.files.dir));
+    let shown = json_of(&r.send("GET", &format!("/api/sessions/{id}"), json!(null)));
+    assert_eq!(
+        shown["live"],
+        json!([{ "kind": "tool", "text": "Bash cargo test" }, { "kind": "text", "text": "Running." }])
+    );
+    assert_eq!(shown["approval"], Value::Null);
+    // The approver leaves a question; the device sees it and answers.
+    std::fs::write(
+        asks.join("q1.request.json"),
+        json!({ "tool": "Bash", "detail": "cargo test" }).to_string(),
+    )
+    .unwrap();
+    let shown = json_of(&r.send("GET", &format!("/api/sessions/{id}"), json!(null)));
+    assert_eq!(
+        shown["approval"],
+        json!({ "tool": "Bash", "detail": "cargo test", "id": "q1" })
+    );
+    assert_eq!(
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/approve"),
+            json!({ "id": "../x", "allow": true })
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/approve"),
+            json!({ "id": "q2", "allow": true })
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/approve"),
+            json!({ "id": "q1", "allow": true })
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        std::fs::read_to_string(asks.join("q1.decision")).unwrap(),
+        "allow"
+    );
+    let shown = json_of(&r.send("GET", &format!("/api/sessions/{id}"), json!(null)));
+    assert_eq!(shown["approval"], Value::Null);
+    r.runner.hold.store(false, Ordering::SeqCst);
+    let done = r.idle(&id);
+    assert!(done.get("live").is_none());
+    assert!(!asks.exists());
+    assert_eq!(
+        r.send(
+            "POST",
+            "/api/sessions",
+            json!({ "agent": "codex", "folder": r.root, "prompt": "x", "model": "--oss" })
+        )
+        .status,
+        400
+    );
+}
+
+#[test]
+fn attached_images_are_checked_saved_privately_and_handed_to_the_agent() {
+    let r = rich();
+    let start = |agent: &str, images: Value| {
+        r.send(
+            "POST",
+            "/api/sessions",
+            json!({ "agent": agent, "folder": r.root, "prompt": "Look.", "images": images }),
+        )
+    };
+    assert_eq!(
+        start(
+            "codex",
+            json!([{ "name": "x.png", "data": "bm90IGFuIGltYWdl" }])
+        )
+        .status,
+        400
+    );
+    assert_eq!(start("codex", json!([{ "data": PNG }, { "data": PNG }, { "data": PNG }, { "data": PNG }, { "data": PNG }])).status, 400);
+    assert!(r.runner.last.lock().unwrap().is_none());
+    let made = start("codex", json!([{ "name": "../../evil.sh", "data": PNG }]));
+    assert_eq!(made.status, 200, "{}", made.body);
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let request = r.runner.last.lock().unwrap().clone().unwrap();
+    assert_eq!(request.task, "Look.");
+    let image = PathBuf::from(&request.images[0]);
+    assert!(
+        image.starts_with(r.files.dir.join("uploads").join(&id)),
+        "{image:?}"
+    );
+    assert_eq!(image.extension().unwrap(), "png");
+    assert!(std::fs::metadata(&image).unwrap().len() > 0);
+    // The others are told where the image is and may read that folder.
+    let made = start("antigravity", json!([{ "data": PNG }]));
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let request = r.runner.last.lock().unwrap().clone().unwrap();
+    assert!(request.images.is_empty());
+    assert!(
+        request.task.starts_with("Look.\n\nAttached images:\n"),
+        "{}",
+        request.task
+    );
+    assert_eq!(
+        request.extra_dirs,
+        vec![r.files.dir.join("uploads").join(&id)]
+    );
+}
+
+#[test]
+fn the_computer_s_own_sessions_in_an_open_folder_can_be_read_and_continued() {
+    let r = rich();
+    let state = json_of(&r.send("GET", "/api/state", json!(null)));
+    assert_eq!(state["models"], json!({ "claude": ["opus"] }));
+    let listed = json_of(&r.send("GET", "/api/desktop", json!(null)));
+    let app = r.root.join("app").to_string_lossy().into_owned();
+    assert_eq!(
+        listed["sessions"],
+        json!([{ "id": "11111111-1111-4111-8111-111111111111", "folder": app, "title": "Fix login", "updatedAt": "2026-12-07T10:00:00Z", "account": "Personal" }])
+    );
+    let read = |id: &str, account: &str| {
+        r.send(
+            "POST",
+            "/api/desktop/transcript",
+            json!({ "id": id, "account": account }),
+        )
+    };
+    assert_eq!(
+        json_of(&read("11111111-1111-4111-8111-111111111111", "Personal"))["messages"][0]["text"],
+        "history of 11111111-1111-4111-8111-111111111111"
+    );
+    assert_eq!(
+        read("22222222-2222-4222-8222-222222222222", "Personal").status,
+        404
+    );
+    assert_eq!(
+        read("11111111-1111-4111-8111-111111111111", "Work").status,
+        404
+    );
+    let go = |resume: &str| {
+        r.send("POST", "/api/sessions", json!({ "agent": "claude", "account": "Personal", "resume": resume, "prompt": "Carry on." }))
+    };
+    assert_eq!(go("22222222-2222-4222-8222-222222222222").status, 404);
+    let made = go("11111111-1111-4111-8111-111111111111");
+    assert_eq!(made.status, 200, "{}", made.body);
+    let made = json_of(&made);
+    assert_eq!(made["title"], "Fix login");
+    assert_eq!(made["folder"], app);
+    r.idle(made["id"].as_str().unwrap());
+    let request = r.runner.last.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        request.resume.as_deref(),
+        Some("11111111-1111-4111-8111-111111111111")
+    );
+    assert_eq!(request.cwd, r.root.join("app"));
 }

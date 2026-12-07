@@ -105,7 +105,7 @@ pub fn command_flags(command: &str) -> Option<&'static [&'static str]> {
         "tokens" => &["json", "days", "account"],
         "proxy" => &["json", "port", "host"],
         "statusline" => &["color"],
-        "mcp" => &[],
+        "mcp" | "__approver" => &[],
         "remote" => &["port", "host", "accounts", "root", "notify"],
         _ => return None,
     })

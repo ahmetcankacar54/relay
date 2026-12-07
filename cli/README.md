@@ -199,9 +199,20 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   can be started remotely. Leave out an account whose organisation has not allowed remote use.
 - **Which folders:** the folder given with `--root` (default: the current one) and the folders
   directly inside it.
-- **Permissions:** a remote turn cannot answer a permission prompt. Turns run in each CLI's sandbox
-  (`claude --permission-mode acceptEdits`, `codex -s workspace-write`, `agy --sandbox`), or read-only
-  when the session was started that way; a step that needed more is skipped and the answer says so.
+- **While a turn runs** the page shows what the agent is doing: the commands and files it touches and
+  its words as they come.
+- **Permissions:** turns run in each CLI's sandbox (`claude --permission-mode acceptEdits`,
+  `codex -s workspace-write`, `agy --sandbox`), or read-only when the session was started that way.
+  What Claude Code would ask at a terminal it asks on the device instead: the page shows the tool and
+  the command, and you allow or deny it. An unanswered question is a no after ten minutes. Codex and
+  Antigravity have no such question when run this way: a step their sandbox refuses is skipped and
+  the answer says so.
+- **This computer's own sessions:** the Claude Code sessions of the allowed accounts in the open
+  folders are listed too. You can read the last messages of one and continue it from the device. A
+  session still open in a terminal is not locked: continue it from one place at a time.
+- **Model and images:** a session may name a model (any name its CLI takes), and a message may carry
+  up to four images. They are kept in Relay's data folder under `remote/uploads`, and the agent is
+  given their paths.
 - **A notification when a turn ends:** `--notify https://ntfy.sh/<your-topic>` posts one line to an
   [ntfy](https://ntfy.sh) topic when a turn finishes by itself or stops with a problem. It says
   which agent, never anything from the conversation. The address must be `https://`.

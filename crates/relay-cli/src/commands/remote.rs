@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use relay_core::profile_lock::{ProfileLockKind, acquire_profile_lock};
 use relay_core::remote_notify::{FetchRequest, RemoteRequest, default_fetch};
+use relay_core::sessions::{read_transcript, scan_sessions};
 use relay_core::shared::proxy_url::{gateway_host_allowed, is_loopback_host};
 use relay_core::shared::types::AccountProvider;
 use relay_core::store::Store;
@@ -54,9 +55,12 @@ impl CliRunner {
             .map_err(|_| "This account's Claude Code profile is busy.")?;
         let profile = self.store.profile(&account.id).map_err(|e| e.to_string())?;
         let env = cli_environment(&profile.to_string_lossy(), &self.io.env);
-        let result = self
-            .delegates
-            .claude(&PathBuf::from(exe), env, &turn.request);
+        let result = self.delegates.claude(
+            &PathBuf::from(exe),
+            env,
+            &turn.request,
+            Some(&self.deps.self_exe),
+        );
         guard.release();
         Ok(result)
     }
@@ -73,6 +77,43 @@ impl TurnRunner for CliRunner {
             }
             _ => self.delegates.run(&turn.request),
         }
+    }
+
+    fn models(&self) -> Value {
+        json!({
+            "claude": ["fable", "opus", "sonnet", "haiku"],
+            "codex": [],
+            "antigravity": self.delegates.antigravity_models(),
+        })
+    }
+
+    fn desktop_sessions(&self, account: &AccountChoice) -> Vec<Value> {
+        let Ok(profile) = self.store.profile(&account.id) else {
+            return Vec::new();
+        };
+        scan_sessions(&profile, &account.id, &[], &Default::default())
+            .sessions
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id, "folder": s.project_dir, "title": s.title,
+                    "updatedAt": s.updated_at,
+                })
+            })
+            .collect()
+    }
+
+    fn desktop_transcript(&self, account: &AccountChoice, id: &str) -> Option<Value> {
+        let profile = self.store.profile(&account.id).ok()?;
+        let scan = scan_sessions(&profile, &account.id, &[], &Default::default());
+        let session = scan.sessions.iter().find(|s| s.id == id)?;
+        let messages = read_transcript(session).ok()?;
+        Some(json!(
+            messages
+                .iter()
+                .map(|m| json!({ "role": m.role.as_str(), "text": m.text }))
+                .collect::<Vec<_>>()
+        ))
     }
 
     fn limits(&self) -> Result<Value, String> {

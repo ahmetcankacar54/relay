@@ -15,6 +15,10 @@ use serde_json::{Map, Value, json};
 use crate::io::{Env, env_get};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
+/// The MCP server and tool a Claude Code turn asks for permission through.
+pub const APPROVAL_SERVER: &str = "relay_approval";
+pub const APPROVAL_TOOL: &str = "approve";
+pub const APPROVAL_DIR_ENV: &str = "RELAY_APPROVAL_DIR";
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How much of a CLI's error output goes back to the caller.
 const ERROR_TAIL: usize = 800;
@@ -52,7 +56,30 @@ impl Agent {
 }
 
 /// One task for one delegate.
-#[derive(Clone, Debug)]
+/// Told what the agent is doing while a task runs: a kind ("text", "delta" for more of the
+/// last text, "tool") and its words.
+pub type Progress = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// A model name as the CLIs take it: never a flag.
+pub fn is_model(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || "-_.:[]".contains(c))
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("to", &self.to)
+            .field("cwd", &self.cwd)
+            .field("resume", &self.resume)
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct Request {
     pub to: Agent,
     pub task: String,
@@ -68,6 +95,13 @@ pub struct Request {
     pub images: Vec<String>,
     /// Set to stop this one task.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The model to ask for; the CLI's own default when not given.
+    pub model: Option<String>,
+    pub progress: Option<Progress>,
+    /// More folders the agent may read, such as the one attached images are in.
+    pub extra_dirs: Vec<PathBuf>,
+    /// Where a Claude Code turn leaves its permission questions and finds the answers.
+    pub approval_dir: Option<PathBuf>,
 }
 
 impl Request {
@@ -114,6 +148,11 @@ impl Request {
         if images.iter().any(|image| !Path::new(image).is_absolute()) {
             return Err("`images` must be absolute paths.".into());
         }
+        let model = match text("model") {
+            Some(name) if is_model(name) => Some(name.to_string()),
+            Some(_) => return Err("`model` is not a model name.".into()),
+            None => None,
+        };
         let resume = match text("resume") {
             Some(id) if is_session_id(id) => Some(id.to_string()),
             Some(_) => return Err("`resume` is not a session id.".into()),
@@ -129,6 +168,10 @@ impl Request {
             timeout,
             images,
             cancel: None,
+            model,
+            progress: None,
+            extra_dirs: Vec::new(),
+            approval_dir: None,
         })
     }
 }
@@ -148,6 +191,111 @@ struct Finished {
     timed_out: bool,
     /// Ended because the task was cancelled or the server is going away.
     stopped: bool,
+}
+
+type OnLine = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// How a running CLI is watched.
+struct Watch<'a> {
+    timeout: Duration,
+    cancel: Option<&'a AtomicBool>,
+    /// Given each line of its output as it is printed.
+    on_line: Option<OnLine>,
+}
+
+/// The first telling value of a tool's input, cut short: the command, the file, the pattern.
+fn brief(input: &Value) -> String {
+    const KEYS: &[&str] = &[
+        "command",
+        "file_path",
+        "path",
+        "Path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+    ];
+    let text = KEYS
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .unwrap_or_default();
+    text.chars().take(160).collect()
+}
+
+fn tool_line(name: &str, input: &Value) -> String {
+    format!("{name} {}", brief(input)).trim().to_string()
+}
+
+/// Reads one line of each CLI's event stream into progress.
+fn claude_progress(line: &str, progress: &Progress) {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if event.get("type").and_then(Value::as_str) != Some("assistant") {
+        return;
+    }
+    let blocks = event.pointer("/message/content").and_then(Value::as_array);
+    for block in blocks.into_iter().flatten() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => progress("text", block["text"].as_str().unwrap_or_default()),
+            Some("tool_use") => progress(
+                "tool",
+                &tool_line(block["name"].as_str().unwrap_or_default(), &block["input"]),
+            ),
+            _ => {}
+        }
+    }
+}
+
+fn codex_progress(line: &str, progress: &Progress) {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let item = &event["item"];
+    match (kind, item["type"].as_str().unwrap_or_default()) {
+        ("item.started", "command_execution") => {
+            progress("tool", &tool_line("", item));
+        }
+        ("item.completed", "agent_message") => {
+            progress("text", item["text"].as_str().unwrap_or_default());
+        }
+        _ => {}
+    }
+}
+
+fn antigravity_progress(line: &str, progress: &Progress) {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let step = &event["step_update"];
+    match step["step_type"].as_str().unwrap_or_default() {
+        "tool" if step["state"] == "ACTIVE" => progress(
+            "tool",
+            &tool_line(
+                step["tool_name"].as_str().unwrap_or_default(),
+                &step["tool_info"]["parameters"],
+            ),
+        ),
+        "agent_response" => {
+            if let Some(delta) = step["text_delta"].as_str().filter(|d| !d.is_empty()) {
+                progress("delta", delta);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The last line of an event stream that is the event named `kind` under `key`.
+fn last_event(stdout: &str, key: &str, kind: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event.get(key).and_then(Value::as_str) == Some(kind))
 }
 
 /// Ends the CLI and everything it started. The vendor CLIs are often a wrapper around the real
@@ -373,10 +521,14 @@ impl Delegates {
         exe: &Path,
         args: &[String],
         cwd: &Path,
-        timeout: Duration,
         env: Env,
-        cancel: Option<&AtomicBool>,
+        watch: Watch<'_>,
     ) -> Finished {
+        let Watch {
+            timeout,
+            cancel,
+            on_line,
+        } = watch;
         let mut command = Command::new(exe);
         command
             .args(args)
@@ -413,7 +565,24 @@ impl Delegates {
                 String::from_utf8_lossy(&text).into_owned()
             })
         };
-        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+        let out_pipe = child.stdout.take();
+        let stdout = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut text = String::new();
+            for line in out_pipe
+                .into_iter()
+                .flat_map(|pipe| std::io::BufReader::new(pipe).split(b'\n'))
+                .flatten()
+            {
+                let line = String::from_utf8_lossy(&line).into_owned();
+                if let Some(on_line) = &on_line {
+                    on_line(&line);
+                }
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        });
         let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
         let deadline = Instant::now() + timeout;
         let (mut timed_out, mut stopped) = (false, false);
@@ -483,7 +652,7 @@ impl Delegates {
             "-p".into(),
             request.task.clone(),
             "--output-format".into(),
-            "json".into(),
+            "stream-json".into(),
             "--sandbox".into(),
             "--print-timeout".into(),
             format!("{}s", request.timeout.as_secs()),
@@ -494,6 +663,9 @@ impl Delegates {
         if let Some(id) = &request.resume {
             args.extend(["--conversation".into(), id.clone()]);
         }
+        if let Some(model) = &request.model {
+            args.extend(["--model".into(), model.clone()]);
+        }
         if request.out != request.cwd {
             let _ = std::fs::create_dir_all(&request.out);
             args.extend([
@@ -501,15 +673,27 @@ impl Delegates {
                 request.out.to_string_lossy().into_owned(),
             ]);
         }
+        for dir in &request.extra_dirs {
+            args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+        }
+        let progress = request.progress.clone();
         let done = self.execute(
             &exe,
             &args,
             &request.cwd,
-            request.timeout + Duration::from_secs(30),
             self.child_env(),
-            request.cancel.as_deref(),
+            Watch {
+                timeout: request.timeout + Duration::from_secs(30),
+                cancel: request.cancel.as_deref(),
+                on_line: progress
+                    .map(|p| Arc::new(move |l: &str| antigravity_progress(l, &p)) as _),
+            },
         );
-        let Ok(answer) = serde_json::from_str::<Value>(done.stdout.trim()) else {
+        // The stream ends with a "result" event; a plain JSON answer is taken as it is.
+        let answer = last_event(&done.stdout, "event", "result")
+            .map(|event| event["result"].clone())
+            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok());
+        let Some(answer) = answer else {
             return Self::failed(Agent::Antigravity, &done, request.timeout);
         };
         let session = answer
@@ -561,14 +745,20 @@ impl Delegates {
         } else {
             "workspace-write"
         };
-        match &request.resume {
+        if let Some(id) = &request.resume {
             // `exec resume` has no -s: the sandbox goes in as a config value.
-            Some(id) => args.extend([
+            args.extend([
                 "resume".into(),
                 id.clone(),
                 "-c".into(),
                 format!("sandbox_mode=\"{sandbox}\""),
-            ]),
+            ]);
+        }
+        if let Some(model) = &request.model {
+            args.extend(["-c".into(), format!("model=\"{model}\"")]);
+        }
+        match &request.resume {
+            Some(_) => {}
             None => {
                 args.extend([
                     "-s".into(),
@@ -595,13 +785,17 @@ impl Delegates {
             args.extend(["-i".into(), image.clone()]);
         }
         args.extend(["--".into(), request.task.clone()]);
+        let progress = request.progress.clone();
         let done = self.execute(
             &exe,
             &args,
             &request.cwd,
-            request.timeout,
             self.child_env(),
-            request.cancel.as_deref(),
+            Watch {
+                timeout: request.timeout,
+                cancel: request.cancel.as_deref(),
+                on_line: progress.map(|p| Arc::new(move |l: &str| codex_progress(l, &p)) as _),
+            },
         );
         let response = std::fs::read_to_string(&last).unwrap_or_default();
         let _ = std::fs::remove_file(&last);
@@ -647,7 +841,16 @@ impl Delegates {
 
     /// One Claude Code turn as an account: the official CLI in print mode with the environment
     /// `relay run` gives it (`env`), so it works on that account's own profile.
-    pub fn claude(&self, exe: &Path, env: Env, request: &Request) -> Value {
+    ///
+    /// With `approver` (this program) and the request's approval folder, what Claude Code would
+    /// ask at a terminal goes to that folder for the owner's device to answer.
+    pub fn claude(
+        &self,
+        exe: &Path,
+        env: Env,
+        request: &Request,
+        approver: Option<&Path>,
+    ) -> Value {
         let since = SystemTime::now() - Duration::from_secs(1);
         let mode = if request.read_only {
             "plan"
@@ -657,26 +860,54 @@ impl Delegates {
         let mut args: Vec<String> = vec![
             "-p".into(),
             "--output-format".into(),
-            "json".into(),
-            "--permission-mode".into(),
-            mode.into(),
+            "stream-json".into(),
+            "--verbose".into(),
         ];
+        if let Some(model) = &request.model {
+            args.extend(["--model".into(), model.clone()]);
+        }
         if let Some(id) = &request.resume {
             args.extend(["--resume".into(), id.clone()]);
         }
+        for dir in &request.extra_dirs {
+            args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+        }
+        if let (Some(approver), Some(dir), false) =
+            (approver, &request.approval_dir, request.read_only)
+        {
+            let server = json!({ "mcpServers": { APPROVAL_SERVER: {
+                "command": approver.to_string_lossy(),
+                "args": ["__approver"],
+                "env": { APPROVAL_DIR_ENV: dir.to_string_lossy() },
+            } } });
+            args.extend([
+                "--mcp-config".into(),
+                server.to_string(),
+                "--permission-prompt-tool".into(),
+                format!("mcp__{APPROVAL_SERVER}__{APPROVAL_TOOL}"),
+            ]);
+        }
+        // The mode comes last of the options: the ones before it take several values.
+        args.extend(["--permission-mode".into(), mode.into()]);
         // A message that starts with a dash must not be read as an option.
         args.extend(["--".into(), request.task.clone()]);
         self.running.fetch_add(1, Ordering::SeqCst);
+        let progress = request.progress.clone();
         let done = self.execute(
             exe,
             &args,
             &request.cwd,
-            request.timeout,
             env,
-            request.cancel.as_deref(),
+            Watch {
+                timeout: request.timeout,
+                cancel: request.cancel.as_deref(),
+                on_line: progress.map(|p| Arc::new(move |l: &str| claude_progress(l, &p)) as _),
+            },
         );
         self.running.fetch_sub(1, Ordering::SeqCst);
-        let Ok(answer) = serde_json::from_str::<Value>(done.stdout.trim()) else {
+        let answer = last_event(&done.stdout, "type", "result")
+            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok());
+        let Some(answer) = answer else {
             return Self::failed(Agent::Claude, &done, request.timeout);
         };
         let response = answer
@@ -764,9 +995,12 @@ impl Delegates {
             &exe,
             &["usage".into()],
             &self.home,
-            Duration::from_secs(30),
             self.child_env(),
-            None,
+            Watch {
+                timeout: Duration::from_secs(30),
+                cancel: None,
+                on_line: None,
+            },
         );
         let rows: Vec<Value> = done
             .stdout
@@ -785,6 +1019,31 @@ impl Delegates {
             })
             .collect();
         (!rows.is_empty()).then(|| Value::Array(rows))
+    }
+
+    /// The model names `agy models` lists.
+    pub fn antigravity_models(&self) -> Vec<String> {
+        let Some(exe) = self.executable(Agent::Antigravity.binary()) else {
+            return Vec::new();
+        };
+        let done = self.execute(
+            &exe,
+            &["models".into()],
+            &self.home,
+            self.child_env(),
+            Watch {
+                timeout: Duration::from_secs(30),
+                cancel: None,
+                on_line: None,
+            },
+        );
+        done.stdout
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .map(str::trim)
+            .filter(|name| is_model(name))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Stops every delegate still running and waits a little for them to end.

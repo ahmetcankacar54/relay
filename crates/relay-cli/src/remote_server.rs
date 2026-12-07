@@ -13,10 +13,11 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 
 use crate::remote::{Incoming, MARKER_HEADER, Remote, Reply};
 
-/// The largest request body read: a prompt and its few fields.
-const MAX_BODY: usize = 128 * 1024;
-/// How long a client may take to send its headers, and then its body.
+/// The largest request body read: a prompt and a few attached images.
+const MAX_BODY: usize = 20 * 1024 * 1024;
+/// How long a client may take to send its headers, and then its body (images from a phone).
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(90);
 /// Connections served at once; more are closed at once.
 const MAX_CONNECTIONS: usize = 64;
 
@@ -35,7 +36,7 @@ async fn answer(
     let marker = head.headers.contains_key(MARKER_HEADER);
     let method = head.method.as_str().to_string();
     let path = head.uri.path().to_string();
-    let read = tokio::time::timeout(READ_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
+    let read = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
     let Ok(Ok(collected)) = read else {
         return Ok(respond(Reply {
             status: 413,
