@@ -2108,6 +2108,8 @@
   "remotePage.pairTitle": "Bu cihazı eşleştir",
   "remotePage.percent": "%{n}",
   "remotePage.readOnly": "Salt okunur (dosya değiştirmesin)",
+  "remotePage.remove": "Kaldır",
+  "remotePage.removeAsk": "Bu oturum listeden kaldırılsın mı? Ajanın kendi konuşması bilgisayarda kalır.",
   "remotePage.send": "Gönder",
   "remotePage.sessions": "Oturumlar",
   "remotePage.start": "Başlat",

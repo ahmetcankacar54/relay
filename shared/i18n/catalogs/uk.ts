@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Спарити цей пристрій",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Лише читання (без змін у файлах)",
+  "remotePage.remove": "Прибрати",
+  "remotePage.removeAsk": "Прибрати цей сеанс зі списку? Власна розмова агента залишиться на комп’ютері.",
   "remotePage.send": "Надіслати",
   "remotePage.sessions": "Сеанси",
   "remotePage.start": "Почати",

@@ -2115,6 +2115,8 @@ export default {
   "remotePage.pairTitle": "このデバイスをペアリング",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "読み取り専用 (ファイルを変更しない)",
+  "remotePage.remove": "削除",
+  "remotePage.removeAsk": "このセッションを一覧から削除しますか？エージェント自身の会話はコンピュータに残ります。",
   "remotePage.send": "送信",
   "remotePage.sessions": "セッション",
   "remotePage.start": "開始",

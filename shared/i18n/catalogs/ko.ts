@@ -2114,6 +2114,8 @@ export default {
   "remotePage.pairTitle": "이 기기 페어링",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "읽기 전용 (파일 변경 없음)",
+  "remotePage.remove": "제거",
+  "remotePage.removeAsk": "이 세션을 목록에서 제거할까요? 에이전트의 대화는 컴퓨터에 남습니다.",
   "remotePage.send": "보내기",
   "remotePage.sessions": "세션",
   "remotePage.start": "시작",

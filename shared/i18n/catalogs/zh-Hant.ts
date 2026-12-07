@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "配對此裝置",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "唯讀（不變更檔案）",
+  "remotePage.remove": "移除",
+  "remotePage.removeAsk": "要從清單中移除此工作階段嗎？代理自己的對話仍保留在電腦上。",
   "remotePage.send": "傳送",
   "remotePage.sessions": "工作階段",
   "remotePage.start": "開始",

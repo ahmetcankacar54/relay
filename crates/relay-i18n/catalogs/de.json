@@ -2108,6 +2108,8 @@
   "remotePage.pairTitle": "Dieses Gerät koppeln",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Nur lesen (keine Dateiänderungen)",
+  "remotePage.remove": "Entfernen",
+  "remotePage.removeAsk": "Diese Sitzung aus der Liste entfernen? Die eigene Unterhaltung des Agenten bleibt auf dem Computer.",
   "remotePage.send": "Senden",
   "remotePage.sessions": "Sitzungen",
   "remotePage.start": "Starten",

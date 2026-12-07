@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Сопрячь это устройство",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Только чтение (без изменения файлов)",
+  "remotePage.remove": "Убрать",
+  "remotePage.removeAsk": "Убрать этот сеанс из списка? Собственный разговор агента останется на компьютере.",
   "remotePage.send": "Отправить",
   "remotePage.sessions": "Сеансы",
   "remotePage.start": "Начать",

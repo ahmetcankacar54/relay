@@ -2112,6 +2112,8 @@ export const en = {
   "remotePage.pairTitle": "Pair this device",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Read only (no file changes)",
+  "remotePage.remove": "Remove",
+  "remotePage.removeAsk": "Remove this session from the list? The agent’s own conversation stays on the computer.",
   "remotePage.send": "Send",
   "remotePage.sessions": "Sessions",
   "remotePage.start": "Start",

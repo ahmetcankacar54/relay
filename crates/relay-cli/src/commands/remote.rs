@@ -66,12 +66,28 @@ impl CliRunner {
     }
 }
 
+/// What a turn answers when Claude Code is no longer signed in as the account.
+fn signed_out(account: &str) -> String {
+    format!(
+        "Claude Code is no longer signed in as \"{account}\" on the computer. \
+         Sign in again there: relay connect \"{account}\""
+    )
+}
+
 impl TurnRunner for CliRunner {
     fn run(&self, turn: &Turn) -> Value {
         match (turn.agent, &turn.account) {
-            (Agent::Claude, Some(account)) => self
-                .claude(turn, account)
-                .unwrap_or_else(|error| json!({ "agent": "claude", "ok": false, "error": error })),
+            (Agent::Claude, Some(account)) => {
+                let mut result = self.claude(turn, account).unwrap_or_else(
+                    |error| json!({ "agent": "claude", "ok": false, "error": error }),
+                );
+                // Claude Code's own words name commands that sign in the wrong profile.
+                let said = result["error"].as_str().unwrap_or_default();
+                if said.contains("Failed to authenticate") || said.contains("claude auth login") {
+                    result["error"] = json!(signed_out(&account.name));
+                }
+                result
+            }
             (Agent::Claude, None) => {
                 json!({ "agent": "claude", "ok": false, "error": "No account was chosen." })
             }

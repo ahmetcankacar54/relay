@@ -2116,6 +2116,8 @@ export default {
   "remotePage.pairTitle": "Dit apparaat koppelen",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Alleen lezen (geen bestandswijzigingen)",
+  "remotePage.remove": "Verwijderen",
+  "remotePage.removeAsk": "Deze sessie uit de lijst verwijderen? Het eigen gesprek van de agent blijft op de computer.",
   "remotePage.send": "Verzenden",
   "remotePage.sessions": "Sessies",
   "remotePage.start": "Starten",

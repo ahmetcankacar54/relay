@@ -2116,6 +2116,8 @@ export default {
   "remotePage.pairTitle": "配对此设备",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "只读（不更改文件）",
+  "remotePage.remove": "移除",
+  "remotePage.removeAsk": "要从列表中移除此会话吗？代理自己的对话仍保留在电脑上。",
   "remotePage.send": "发送",
   "remotePage.sessions": "会话",
   "remotePage.start": "开始",

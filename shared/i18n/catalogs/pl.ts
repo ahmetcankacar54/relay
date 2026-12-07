@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Sparuj to urządzenie",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Tylko odczyt (bez zmian w plikach)",
+  "remotePage.remove": "Usuń",
+  "remotePage.removeAsk": "Usunąć tę sesję z listy? Własna rozmowa agenta zostaje na komputerze.",
   "remotePage.send": "Wyślij",
   "remotePage.sessions": "Sesje",
   "remotePage.start": "Start",

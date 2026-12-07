@@ -12,71 +12,148 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Relay</title>
 <style>
-:root { --bg:#f6f5f2; --card:#fff; --ink:#1c1b19; --mute:#6f6b63; --line:#e3e0d8; --accent:#b4532a; --bad:#a3271f; --ok:#2f6f4f; }
-@media (prefers-color-scheme: dark) { :root { --bg:#161513; --card:#201f1c; --ink:#eeeae2; --mute:#9d978b; --line:#34322d; --accent:#e08a5b; --bad:#ef8279; --ok:#7fc9a0; } }
+:root { --bg:#f6f5f2; --side:#efede8; --card:#fff; --ink:#1c1b19; --mute:#6f6b63; --line:#e3e0d8; --accent:#b4532a; --bad:#a3271f; --ok:#2f6f4f; --user:#e9e5dc; --sel:#e4e0d6; --code:#efece5; }
+@media (prefers-color-scheme: dark) { :root { --bg:#161513; --side:#1b1a17; --card:#201f1c; --ink:#eeeae2; --mute:#9d978b; --line:#34322d; --accent:#e08a5b; --bad:#ef8279; --ok:#7fc9a0; --user:#2b2925; --sel:#2a2824; --code:#262521; } }
 * { box-sizing: border-box; }
 html, body { margin:0; height:100%; }
-body { background:var(--bg); color:var(--ink); font:16px/1.45 -apple-system, system-ui, sans-serif; -webkit-text-size-adjust:100%; }
-header { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 14px 10px; background:var(--bg); border-bottom:1px solid var(--line); }
-header h1 { flex:1; margin:0; font-size:17px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-main { padding:12px 14px calc(96px + env(safe-area-inset-bottom)); max-width:720px; margin:0 auto; }
+body { background:var(--bg); color:var(--ink); font:16px/1.5 -apple-system, system-ui, sans-serif; -webkit-text-size-adjust:100%; overflow:hidden; }
+#app { display:flex; height:100vh; height:100dvh; }
 button, select, textarea, input { font:inherit; color:inherit; }
-button { min-height:44px; padding:0 14px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+button { min-height:44px; padding:0 14px; border:1px solid var(--line); border-radius:10px; background:var(--card); cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
-button.plain { border:0; background:none; color:var(--accent); padding:0 6px; }
-button:disabled { opacity:.5; }
-.card { display:block; width:100%; text-align:left; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:0 0 10px; height:auto; }
+button.plain { border:0; background:none; color:var(--accent); padding:0 8px; }
+button:disabled { opacity:.5; cursor:default; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+[hidden] { display:none !important; }
+
+#side { width:300px; flex:none; display:flex; flex-direction:column; background:var(--side); border-right:1px solid var(--line); }
+#side .top { display:flex; align-items:center; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 12px 10px 16px; }
+#side .brand { flex:1; font-weight:650; font-size:17px; }
+#list { flex:1; overflow-y:auto; padding:4px 8px 12px; }
+#side .bottom { padding:8px 12px calc(8px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
+.item { display:block; width:100%; height:auto; text-align:left; border:0; background:none; border-radius:10px; padding:9px 10px; margin:0 0 2px; }
+.item:hover { background:var(--sel); }
+.item.sel { background:var(--sel); }
 .row { display:flex; align-items:center; gap:8px; }
-.title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
 .meta { color:var(--mute); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.item .title { font-weight:500; font-size:15px; }
+.item .meta { padding-left:16px; }
 .dot { width:8px; height:8px; border-radius:50%; background:var(--line); flex:none; }
 .dot.on { background:var(--accent); animation:pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity:.35; } }
 @media (prefers-reduced-motion: reduce) { .dot.on { animation:none; } }
-label { display:block; margin:14px 0 6px; font-size:13px; color:var(--mute); }
-select, textarea, input[type=text] { width:100%; min-height:44px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
-textarea { min-height:110px; resize:vertical; }
-.check { display:flex; align-items:center; gap:10px; margin-top:14px; min-height:44px; }
-.check input { width:22px; height:22px; }
-.msg { margin:0 0 12px; padding:10px 12px; border-radius:12px; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid var(--line); background:var(--card); }
-.msg.user { margin-left:36px; background:transparent; }
-.msg.error { border-color:var(--bad); color:var(--bad); }
+.section { margin:16px 10px 6px; font-size:12px; font-weight:600; color:var(--mute); }
+.note { color:var(--mute); font-size:14px; margin:14px 10px; }
+
+#pane { flex:1; min-width:0; display:flex; flex-direction:column; }
+#pane > header { display:flex; align-items:center; gap:6px; min-height:56px; padding:calc(6px + env(safe-area-inset-top)) 12px 6px 16px; border-bottom:1px solid var(--line); }
+#pane .heads { flex:1; min-width:0; }
+#pane h1 { margin:0; font-size:16px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#back { display:none; font-size:24px; padding:0 10px 0 0; }
+body[data-view=changes] #back { display:inline-block; }
+main { flex:1; overflow-y:auto; }
+.col { max-width:780px; margin:0 auto; padding:18px 16px; }
+footer .col { padding-top:0; padding-bottom:calc(12px + env(safe-area-inset-bottom)); }
+body[data-view=new] main { display:none; }
+body[data-view=new] footer { flex:1; display:flex; align-items:center; }
+body[data-view=new] footer .col { width:100%; }
+body[data-view=pair] #side { display:none; }
+
+.msg { margin:0 0 16px; overflow-wrap:anywhere; }
+.msg.user { margin-left:auto; width:fit-content; max-width:85%; padding:9px 13px; border-radius:16px 16px 4px 16px; background:var(--user); white-space:pre-wrap; }
+.msg.error { padding:10px 13px; border:1px solid var(--bad); border-radius:12px; color:var(--bad); white-space:pre-wrap; }
+.rich div { white-space:pre-wrap; }
+.rich .h { font-weight:650; margin-top:.5em; }
+.rich .gap { height:.7em; }
+.rich .li { padding-left:.4em; }
+.rich code, .rich pre { font:13px/1.45 ui-monospace, Menlo, monospace; background:var(--code); border-radius:6px; }
+.rich code { padding:1px 5px; }
+.rich pre { margin:8px 0; padding:10px 12px; overflow-x:auto; white-space:pre; }
 .files { margin-top:8px; font-size:13px; color:var(--mute); }
-footer { position:fixed; left:0; right:0; bottom:0; padding:10px 14px calc(10px + env(safe-area-inset-bottom)); background:var(--bg); border-top:1px solid var(--line); }
-footer .row { max-width:720px; margin:0 auto; align-items:flex-end; }
-footer textarea { min-height:44px; height:44px; max-height:160px; flex:1; }
-.note { color:var(--mute); font-size:14px; margin:16px 0; }
-.bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden; margin-top:6px; }
-.bar i { display:block; height:100%; background:var(--accent); }
-.err { color:var(--bad); margin:12px 0; min-height:1.4em; }
-.live { margin:0 0 8px; color:var(--mute); font-size:14px; overflow-wrap:anywhere; white-space:pre-wrap; }
-.live.tool { font-family:ui-monospace, Menlo, monospace; font-size:12.5px; }
-.live.tool::before { content:"› "; }
-.ask { border:1px solid var(--accent); border-radius:12px; padding:12px; margin:0 0 12px; background:var(--card); }
+.work { margin:0 0 14px; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--card); }
+.live { margin:0 0 6px; color:var(--mute); font-size:14px; overflow-wrap:anywhere; white-space:pre-wrap; }
+.live:last-child { margin-bottom:0; }
+.live.tool { font:12.5px/1.45 ui-monospace, Menlo, monospace; }
+.live.tool::before { content:"› "; color:var(--accent); }
+.ask { border:1px solid var(--accent); border-radius:12px; padding:12px; margin:0 0 14px; background:var(--card); }
 .ask pre { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.4 ui-monospace, Menlo, monospace; }
 .diff { font:12px/1.45 ui-monospace, Menlo, monospace; white-space:pre; overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:0 0 12px; }
 .diff .add { color:var(--ok); } .diff .del { color:var(--bad); } .diff .hunk { color:var(--mute); }
-.section { margin:18px 0 8px; font-size:13px; color:var(--mute); text-transform:none; }
-.pick { display:inline-flex; align-items:center; gap:8px; margin-top:14px; min-height:44px; color:var(--accent); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:0 0 10px; }
+.bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden; margin:6px 0 4px; }
+.bar i { display:block; height:100%; background:var(--accent); }
+.err { color:var(--bad); font-size:14px; min-height:1.4em; margin-top:6px; }
+
+#options { margin-bottom:10px; }
+.seg { display:inline-flex; padding:3px; gap:2px; border:1px solid var(--line); border-radius:12px; background:var(--card); max-width:100%; }
+.seg button { border:0; background:none; min-height:36px; border-radius:9px; padding:0 14px; color:var(--mute); }
+.seg button[aria-pressed=true] { background:var(--accent); color:#fff; font-weight:600; }
+.fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:8px; margin-top:10px; }
+.field { display:block; font-size:12px; color:var(--mute); }
+.field select, .field input[type=text] { display:block; width:100%; min-height:40px; margin-top:3px; padding:6px 10px; border:1px solid var(--line); border-radius:10px; background:var(--card); font-size:15px; color:var(--ink); }
+.check { display:flex; align-items:center; gap:8px; min-height:40px; margin-top:8px; font-size:14px; color:var(--mute); }
+.check input { width:18px; height:18px; accent-color:var(--accent); }
+.box { border:1px solid var(--line); border-radius:16px; background:var(--card); padding:6px 8px 8px; }
+.box:focus-within { border-color:var(--accent); }
+.box textarea { display:block; width:100%; min-height:44px; max-height:220px; padding:8px; border:0; outline:0; background:none; resize:none; }
+.box .row { gap:6px; }
+.pick { display:inline-flex; align-items:center; justify-content:center; width:40px; height:40px; border-radius:10px; color:var(--accent); font-size:22px; cursor:pointer; }
+.pick:hover { background:var(--sel); }
 .pick input { position:absolute; opacity:0; width:1px; height:1px; }
-[hidden] { display:none !important; }
+.chip { font-size:13px; min-height:32px; padding:0 10px; border-radius:16px; }
+.grow { flex:1; }
+.box button.primary, .box #stop { min-height:40px; border-radius:12px; }
+h2 { margin:6px 0 10px; font-size:20px; }
+label.plainlabel { display:block; margin:14px 0 6px; font-size:13px; color:var(--mute); }
+input.wide { width:100%; min-height:44px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+
+@media (max-width: 859px) {
+  #side { display:none; width:100%; border-right:0; }
+  body[data-show=side] #side { display:flex; }
+  body[data-show=side] #pane { display:none; }
+  #back { display:inline-block; }
+  body[data-view=pair] #back { display:none; }
+  body[data-view=new] footer { align-items:flex-start; padding-top:8px; }
+  .item { padding:11px 10px; }
+}
+@media (pointer: fine) {
+  button { min-height:36px; }
+  .item { min-height:0; }
+}
 </style>
 </head>
-<body>
-<header>
-  <button class="plain" id="back" hidden>‹</button>
-  <h1 id="heading">Relay</h1>
-  <button class="plain" id="changesBtn" hidden></button>
-  <button class="plain" id="limitsBtn" hidden></button>
-  <button class="plain" id="newBtn" hidden></button>
-</header>
-<main id="main"></main>
-<footer id="composer" hidden><div class="row">
-  <label class="pick" style="margin:0"><input id="attach" type="file" accept="image/*" multiple><span id="attachLabel">+</span></label>
-  <textarea id="prompt" rows="1"></textarea>
-  <button class="primary" id="send"></button>
-  <button id="stop" hidden></button>
-</div></footer>
+<body data-show="pane">
+<div id="app">
+<aside id="side">
+  <div class="top"><span class="brand">Relay</span><button class="primary" id="newBtn"></button></div>
+  <nav id="list"></nav>
+  <div class="bottom"><button class="plain" id="limitsBtn"></button></div>
+</aside>
+<section id="pane">
+  <header>
+    <button class="plain" id="back">‹</button>
+    <div class="heads"><h1 id="heading">Relay</h1><div class="meta" id="sub"></div></div>
+    <button class="plain" id="removeBtn" hidden></button>
+    <button class="plain" id="changesBtn" hidden></button>
+  </header>
+  <main id="main"><div class="col" id="thread"></div></main>
+  <footer id="composer" hidden><div class="col">
+    <div id="options" hidden></div>
+    <div class="box">
+      <textarea id="prompt" rows="1"></textarea>
+      <div class="row">
+        <label class="pick"><input id="attach" type="file" accept="image/*" multiple><span aria-hidden="true">+</span></label>
+        <button class="chip" id="attached" hidden></button>
+        <span class="grow"></span>
+        <button id="stop" hidden></button>
+        <button class="primary" id="send"></button>
+      </div>
+    </div>
+    <div class="err" id="composerErr"></div>
+  </div></footer>
+</section>
+</div>
 <script>
 "use strict";
 // The page's words: /strings/<language> answers them from Relay's catalogs before anything is drawn.
@@ -84,8 +161,15 @@ let L = {};
 const fill = (text, values) => text.replace(/\{(\w+)\}/g, (all, name) => name in values ? values[name] : all);
 const pct = (n) => fill(L.percent, { n });
 const $ = (id) => document.getElementById(id);
-const main = $("main");
-let state = null, current = null, timer = null, view = "list", drawn = "";
+const main = $("main"), thread = $("thread");
+const NAMES = { claude:"Claude", codex:"Codex", antigravity:"Antigravity" };
+const narrow = () => matchMedia("(max-width: 859px)").matches;
+let state = { agents:[], accounts:[], folders:[], sessions:[], models:{} }, ownSessions = [];
+// view: what the pane shows. mode: what Send does there ("new", "session", "desktop" or nothing).
+let view = "", mode = "", current = null, resume = null, wasRunning = false, sending = false;
+let listTimer = null, paneTimer = null, drawnList = "", drawnPane = "";
+let choice = {};
+try { choice = JSON.parse(localStorage.getItem("relay.choice")) || {}; } catch (e) { choice = {}; }
 
 function el(tag, props, ...kids) {
   const node = document.createElement(tag);
@@ -114,153 +198,217 @@ async function readImages(input) {
   }
   return out;
 }
-function chrome(heading, back, list) {
-  $("heading").textContent = heading;
-  $("back").hidden = !back;
-  $("newBtn").hidden = $("limitsBtn").hidden = !list;
-  $("composer").hidden = view !== "session";
-  $("changesBtn").hidden = view !== "session";
-  if (view !== "list" && view !== "session") drawn = "";
-  clearTimeout(timer);
-}
 function short(path) { return path.split("/").filter(Boolean).slice(-2).join("/"); }
 function when(ms) { return new Date(ms).toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" }); }
 
+// An agent's answer is drawn from its own marks: code, lists, headings and bold. Nothing in
+// it is ever read as HTML.
+function inline(text) {
+  const out = document.createDocumentFragment();
+  // A link is shown as its words: an agent's answer is not a place to follow links from.
+  const link = /^\[([^\]\n]+)\]\([^)\n]+\)$/;
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\))/)) {
+    if (link.test(part)) out.append(el("code", { textContent:link.exec(part)[1] }));
+    else if (part.length > 2 && part[0] === "`" && part.endsWith("`")) out.append(el("code", { textContent:part.slice(1, -1) }));
+    else if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) out.append(el("strong", { textContent:part.slice(2, -2) }));
+    else if (part) out.append(part);
+  }
+  return out;
+}
+function rich(text) {
+  const box = el("div", { className:"rich" });
+  text.split(/^\s*```.*$/m).forEach((chunk, at) => {
+    if (at % 2) { box.append(el("pre", { textContent:chunk.replace(/^\n|\n$/g, "") })); return; }
+    if (!chunk.trim()) return;
+    for (const line of chunk.replace(/^\n+|\n+$/g, "").split("\n")) {
+      const head = /^#{1,4}\s+(.*)$/.exec(line);
+      if (!line.trim()) box.append(el("div", { className:"gap" }));
+      else if (head) box.append(el("div", { className:"h" }, inline(head[1])));
+      else if (/^\s*([-*]|\d+[.)])\s/.test(line)) box.append(el("div", { className:"li" }, inline(line.replace(/^(\s*)[-*]\s/, "$1• "))));
+      else box.append(el("div", {}, inline(line)));
+    }
+  });
+  return box;
+}
+function message(m) {
+  const node = el("div", { className:"msg " + m.role });
+  node.append(m.role === "agent" ? rich(m.text) : m.text);
+  if (m.files && m.files.length) node.append(el("div", { className:"files", textContent:fill(L.files, { list:m.files.map(short).join(", ") }) }));
+  return node;
+}
+
+// Opens the pane on one view and sets what the header and the composer offer there.
+function open(name, heading, sub) {
+  view = name; clearTimeout(paneTimer); drawnPane = "";
+  document.body.dataset.view = name; document.body.dataset.show = "pane";
+  $("heading").textContent = heading; $("sub").textContent = sub || "";
+  document.title = heading && heading !== "Relay" ? heading + " · Relay" : "Relay";
+  mode = name === "new" || name === "session" || name === "desktop" ? name : "";
+  $("composer").hidden = !mode; $("options").hidden = mode !== "new";
+  $("changesBtn").hidden = name !== "session"; $("removeBtn").hidden = true;
+  $("send").textContent = mode === "desktop" ? L.continueHere : mode === "new" ? L.start : L.send;
+  $("send").hidden = false; $("send").disabled = false; $("stop").hidden = true;
+  $("prompt").placeholder = mode === "new" ? L.task : L.message; $("prompt").ariaLabel = $("prompt").placeholder;
+  $("composerErr").textContent = "";
+  main.scrollTop = 0;
+  drawList();
+  if (mode && !narrow()) $("prompt").focus();
+}
 function showPair() {
-  view = "pair"; chrome("Relay", false, false);
-  const typed = el("input", { type:"text", ariaLabel:L.code, placeholder:L.code, value:location.hash.slice(1), autocapitalize:"off", autocomplete:"off", spellcheck:false });
-  const name = el("input", { type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || L.browser });
+  clearTimeout(listTimer);
+  open("pair", "Relay");
+  const typed = el("input", { className:"wide", type:"text", ariaLabel:L.code, placeholder:L.code, value:location.hash.slice(1), autocapitalize:"off", autocomplete:"off", spellcheck:false });
+  const name = el("input", { className:"wide", type:"text", ariaLabel:L.deviceName, value: /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || L.browser });
   const error = el("div", { className:"err" });
   const go = el("button", { className:"primary", textContent:L.pair });
   go.onclick = async () => {
     go.disabled = true;
-    try { await api("pair", { code: typed.value.trim().replace(/^.*#/, ""), name: name.value }); history.replaceState(null, "", "/"); await showList(); }
+    try { await api("pair", { code: typed.value.trim().replace(/^.*#/, ""), name: name.value }); history.replaceState(null, "", "/"); await start(); }
     catch (e) { error.textContent = e.message; go.disabled = false; }
   };
-  main.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", textContent: typed.value ? "" : L.pairText }),
-    el("label", { textContent:L.code }), typed, el("label", { textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
+  thread.replaceChildren(el("h2", { textContent:L.pairTitle }), el("p", { className:"note", style:"margin-left:0", textContent: typed.value ? "" : L.pairText }),
+    el("label", { className:"plainlabel", textContent:L.code }), typed, el("label", { className:"plainlabel", textContent:L.deviceName }), name, el("div", { style:"height:14px" }), go, error);
 }
-// The computer's own sessions take a moment to read (two CLIs are asked): the device's
-// sessions are drawn at once and the others join the list when they arrive.
-let ownSessions = [];
+
+// The list stays beside the pane on a wide screen and is its own screen on a phone. The
+// computer's own sessions take a moment to read (two CLIs are asked), so they join later.
 function drawList() {
-  const shown = "list" + JSON.stringify([state.sessions, ownSessions]);
-  if (shown === drawn) return;
-  drawn = shown;
-  const kids = state.sessions.map((s) => {
-    const card = el("button", { className:"card" },
-      el("div", { className:"row" }, el("span", { className:"dot" + (s.running ? " on" : "") }), el("span", { className:"title", textContent:s.title || s.agent })),
-      el("div", { className:"meta", textContent:[s.agent, s.account, short(s.folder), s.running ? L.working : when(s.updatedAt)].filter(Boolean).join(" · ") }));
-    card.onclick = () => showSession(s.id);
-    return card;
-  });
-  const desk = ownSessions.map((d) => {
-    const card = el("button", { className:"card" },
-      el("div", { className:"title", textContent:d.title || d.id }),
-      el("div", { className:"meta", textContent:[d.agent, d.account, short(d.folder), d.updatedAt ? when(Date.parse(d.updatedAt)) : ""].filter(Boolean).join(" · ") }));
-    card.onclick = () => showDesktop(d).catch(() => {});
-    return card;
-  });
-  main.replaceChildren(...(kids.length ? kids : [el("p", { className:"note", textContent:L.none })]),
+  const shown = JSON.stringify([state.sessions, ownSessions, view, current, resume && resume.id]);
+  if (shown === drawnList) return;
+  drawnList = shown;
+  const item = (title, meta, running, selected, go) => {
+    const node = el("button", { className:"item" + (selected ? " sel" : "") },
+      el("div", { className:"row" }, el("span", { className:"dot" + (running ? " on" : "") }), el("span", { className:"title", textContent:title })),
+      el("div", { className:"meta", textContent:meta }));
+    node.onclick = go;
+    return node;
+  };
+  const mine = [...state.sessions].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => item(s.title || NAMES[s.agent],
+    [NAMES[s.agent], short(s.folder), s.running ? L.working : when(s.updatedAt)].filter(Boolean).join(" · "),
+    s.running, view === "session" && current === s.id, () => showSession(s.id).catch(() => {})));
+  const desk = ownSessions.map((d) => item(d.title || d.id,
+    [NAMES[d.agent] || d.agent, short(d.folder), d.updatedAt ? when(Date.parse(d.updatedAt)) : ""].filter(Boolean).join(" · "),
+    false, view === "desktop" && resume && resume.id === d.id, () => showDesktop(d).catch(() => {})));
+  $("list").replaceChildren(...(mine.length ? mine : [el("p", { className:"note", textContent:L.none })]),
     ...(desk.length ? [el("div", { className:"section", textContent:L.onComputer }), ...desk] : []));
 }
-async function showList() {
-  view = "list"; chrome(L.sessions, false, true);
-  const next = await api("state");
-  if (view !== "list") return;
-  state = next;
+async function refreshList() {
+  clearTimeout(listTimer);
+  if (view === "pair") return;
+  try {
+    state = await api("state");
+    drawList();
+    api("desktop").then((d) => { ownSessions = d.sessions; drawList(); }).catch(() => {});
+  } finally {
+    if (view !== "pair") listTimer = setTimeout(() => refreshList().catch(() => {}), 5000);
+  }
+}
+function showList() {
+  view = "list"; clearTimeout(paneTimer);
+  document.body.dataset.view = "list"; document.body.dataset.show = "side";
+  document.title = "Relay";
   drawList();
-  api("desktop").then((d) => { ownSessions = d.sessions; if (view === "list") drawList(); }).catch(() => {});
-  timer = setTimeout(() => view === "list" && showList().catch(() => {}), 5000);
 }
-async function showDesktop(d) {
-  view = "desktop"; chrome(d.title || d.agent, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
-  const data = await api("desktop/transcript", { agent:d.agent, account:d.account || "", id:d.id });
-  if (view !== "desktop") return;
-  const task = el("textarea", { ariaLabel:L.message, placeholder:L.message });
-  const error = el("div", { className:"err" });
-  const go = el("button", { className:"primary", textContent:L.continueHere });
-  go.onclick = async () => {
-    go.disabled = true;
-    try {
-      const s = await api("sessions", { agent:d.agent, account:d.account || "", resume:d.id, prompt:task.value });
-      await showSession(s.id);
-    } catch (e) { error.textContent = e.message; go.disabled = false; }
-  };
-  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[d.agent, d.account, short(d.folder)].filter(Boolean).join(" · ") }),
-    ...data.messages.map((m) => el("div", { className:"msg " + (m.role === "user" ? "user" : "agent") }, m.text)),
-    task, el("div", { style:"height:14px" }), go, error);
-  window.scrollTo(0, document.body.scrollHeight);
-}
+function home() { showNew(); if (narrow()) showList(); }
+async function start() { view = ""; await refreshList(); home(); }
+
+// A new session is the composer with its choices above it: who works, where, and how.
 function showNew() {
-  view = "new"; chrome(L.newSession, true, false);
-  const pick = (items, label) => el("select", { ariaLabel:label }, ...items.map((v) => el("option", { value:v, textContent:v })));
-  const agent = pick(state.agents, L.agent), account = pick(state.accounts, L.account), folder = el("select", { ariaLabel:L.folder }, ...state.folders.map((f) => el("option", { value:f, textContent:short(f) })));
-  const accountLabel = el("label", { textContent:L.account });
-  const readOnly = el("input", { type:"checkbox", ariaLabel:L.readOnly }), task = el("textarea", { ariaLabel:L.task });
+  current = null; resume = null;
+  open("new", L.newSession);
+  thread.replaceChildren();
+  const keep = () => { try { localStorage.setItem("relay.choice", JSON.stringify(choice)); } catch (e) {} };
+  if (!state.agents.includes(choice.agent)) choice.agent = state.agents.includes("codex") ? "codex" : state.agents[0];
+  if (!state.accounts.includes(choice.account)) choice.account = state.accounts[0] || "";
+  if (!state.folders.includes(choice.folder)) choice.folder = state.folders[0] || "";
+  const field = (label, control) => el("label", { className:"field" }, label, control);
+  const agents = el("div", { className:"seg", role:"group", ariaLabel:L.agent });
+  const account = el("select", {}, ...state.accounts.map((a) => el("option", { value:a, textContent:a })));
+  const folder = el("select", {}, ...state.folders.map((f) => el("option", { value:f, textContent:short(f) })));
   const names = el("datalist", { id:"models" });
-  const model = el("input", { type:"text", ariaLabel:L.model, autocapitalize:"off", autocomplete:"off", spellcheck:false });
+  const model = el("input", { type:"text", value:"", autocapitalize:"off", autocomplete:"off", spellcheck:false });
   model.setAttribute("list", "models");
-  const photos = el("input", { type:"file", accept:"image/*", multiple:true });
-  const photosLabel = el("span", { textContent:L.addImage });
-  photos.onchange = () => { photosLabel.textContent = photos.files.length ? fill(L.images, { n:photos.files.length }) : L.addImage; };
-  const error = el("div", { className:"err" });
-  const go = el("button", { className:"primary", textContent:L.start });
+  const readOnly = el("input", { type:"checkbox", checked:!!choice.readOnly });
+  const accountField = field(L.account, account);
+  account.value = choice.account; folder.value = choice.folder; choice.model = "";
   const sync = () => {
-    const claude = agent.value === "claude";
-    account.hidden = accountLabel.hidden = !claude;
-    error.textContent = claude && !state.accounts.length ? L.noAccounts : "";
-    go.disabled = claude && !state.accounts.length;
-    names.replaceChildren(...((state.models || {})[agent.value] || []).map((m) => el("option", { value:m })));
+    for (const b of agents.children) b.setAttribute("aria-pressed", String(b.dataset.agent === choice.agent));
+    const claude = choice.agent === "claude";
+    accountField.hidden = !claude;
+    $("composerErr").textContent = claude && !state.accounts.length ? L.noAccounts : "";
+    $("send").disabled = claude && !state.accounts.length;
+    names.replaceChildren(...((state.models || {})[choice.agent] || []).map((m) => el("option", { value:m })));
+    keep();
   };
-  agent.value = "codex"; agent.onchange = sync; sync();
-  go.onclick = async () => {
-    go.disabled = true;
-    try {
-      const s = await api("sessions", { agent:agent.value, account:account.value, folder:folder.value, readOnly:readOnly.checked, prompt:task.value, model:model.value.trim(), images:await readImages(photos) });
-      await showSession(s.id);
-    } catch (e) { error.textContent = e.message; go.disabled = false; }
-  };
-  main.replaceChildren(el("label", { textContent:L.agent }), agent, accountLabel, account, el("label", { textContent:L.folder }), folder,
-    el("label", { textContent:L.model }), model, names,
-    el("label", { className:"check" }, readOnly, el("span", { textContent:L.readOnly })), el("label", { textContent:L.task }), task,
-    el("label", { className:"pick" }, photos, photosLabel),
-    el("div", { style:"height:14px" }), go, error);
+  for (const a of state.agents) {
+    const b = el("button", { type:"button", textContent:NAMES[a] || a });
+    b.dataset.agent = a;
+    b.onclick = () => { choice.agent = a; choice.model = model.value = ""; sync(); };
+    agents.append(b);
+  }
+  account.onchange = () => { choice.account = account.value; keep(); };
+  folder.onchange = () => { choice.folder = folder.value; keep(); };
+  model.oninput = () => { choice.model = model.value; };
+  readOnly.onchange = () => { choice.readOnly = readOnly.checked; keep(); };
+  $("options").replaceChildren(agents,
+    el("div", { className:"fields" }, accountField, field(L.folder, folder), field(L.model, model)), names,
+    el("label", { className:"check" }, readOnly, el("span", { textContent:L.readOnly })));
+  sync();
 }
 async function showSession(id) {
-  view = "session"; current = id;
-  const s = await api("sessions/" + id);
+  if (view !== "session" || current !== id) {
+    current = id; resume = null; wasRunning = false;
+    const known = state.sessions.find((s) => s.id === id);
+    open("session", known ? known.title : "");
+    thread.replaceChildren();
+  }
+  clearTimeout(paneTimer);
+  const again = (ms) => { paneTimer = setTimeout(() => view === "session" && current === id && showSession(id).catch(() => {}), ms); };
+  let s;
+  try { s = await api("sessions/" + id); }
+  catch (e) { if (view === "session" && current === id) again(4000); throw e; }
   if (view !== "session" || current !== id) return;
-  chrome(s.title || s.agent, true, false);
-  $("send").hidden = s.running; $("stop").hidden = !s.running; $("prompt").disabled = s.running;
-  timer = setTimeout(() => view === "session" && showSession(id).catch(() => {}), s.running ? 1200 : 8000);
-  const shown = "session" + JSON.stringify(s);
-  if (shown === drawn) return;
-  drawn = shown;
-  const atEnd = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
-  main.replaceChildren(el("div", { className:"meta", style:"margin-bottom:12px", textContent:[s.agent, s.account, short(s.folder)].filter(Boolean).join(" · ") }),
-    ...s.messages.map((m) => el("div", { className:"msg " + m.role }, m.text,
-      ...(m.files && m.files.length ? [el("div", { className:"files", textContent:fill(L.files, { list:m.files.map(short).join(", ") }) })] : []))),
-    ...(s.running ? (s.live || []).map((e) => el("div", { className:"live " + e.kind, textContent:e.text })) : []),
+  $("heading").textContent = s.title || NAMES[s.agent];
+  $("sub").textContent = [NAMES[s.agent], s.account, short(s.folder), s.model].filter(Boolean).join(" · ");
+  $("send").hidden = s.running; $("stop").hidden = !s.running; $("removeBtn").hidden = s.running;
+  if (wasRunning && !s.running) refreshList().catch(() => {});
+  wasRunning = s.running;
+  again(s.running ? 1200 : 8000);
+  const shown = JSON.stringify(s);
+  if (shown === drawnPane) return;
+  const atEnd = !drawnPane || main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+  drawnPane = shown;
+  const live = s.running ? (s.live || []) : [];
+  thread.replaceChildren(...s.messages.map(message),
+    ...(live.length ? [el("div", { className:"work" }, ...live.map((e) => el("div", { className:"live " + e.kind, textContent:e.text })))] : []),
     ...(s.running && s.approval ? [approvalCard(id, s.approval)] : []),
     ...(s.running ? [el("div", { className:"row meta" }, el("span", { className:"dot on" }), L.workingNow)] : []));
-  if (atEnd) window.scrollTo(0, document.body.scrollHeight);
+  if (atEnd) main.scrollTop = main.scrollHeight;
+}
+async function showDesktop(d) {
+  current = null; resume = d;
+  open("desktop", d.title || NAMES[d.agent] || d.agent, [NAMES[d.agent] || d.agent, d.account, short(d.folder)].filter(Boolean).join(" · "));
+  thread.replaceChildren(el("p", { className:"note", textContent:L.loading }));
+  const data = await api("desktop/transcript", { agent:d.agent, account:d.account || "", id:d.id });
+  if (view !== "desktop" || resume !== d) return;
+  thread.replaceChildren(...data.messages.map((m) => message({ role: m.role === "user" ? "user" : "agent", text:m.text })));
+  main.scrollTop = main.scrollHeight;
 }
 async function showChanges() {
   const id = current;
-  view = "changes"; chrome(L.changes, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
+  open("changes", L.changes, $("heading").textContent);
+  thread.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const c = await api("sessions/" + id + "/changes");
   if (view !== "changes") return;
-  if (c.hidden) { main.replaceChildren(el("p", { className:"note", textContent:L.changesHidden })); return; }
-  if (!c.repository) { main.replaceChildren(el("p", { className:"note", textContent:L.noRepo })); return; }
-  if (!c.status.trim()) { main.replaceChildren(el("p", { className:"note", textContent:L.noChanges })); return; }
+  const say = (text) => thread.replaceChildren(el("p", { className:"note", textContent:text }));
+  if (c.hidden) return say(L.changesHidden);
+  if (!c.repository) return say(L.noRepo);
+  if (!c.status.trim()) return say(L.noChanges);
   const lines = c.diff.split("\n").map((line) => el("div", {
     className: line.startsWith("@@") ? "hunk" : line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "del" : "",
     textContent: line || " ",
   }));
-  main.replaceChildren(el("div", { className:"diff", textContent:c.status }), ...(c.diff ? [el("div", { className:"diff" }, ...lines)] : []),
+  thread.replaceChildren(el("div", { className:"diff", textContent:c.status }), ...(c.diff ? [el("div", { className:"diff" }, ...lines)] : []),
     ...(c.truncated ? [el("p", { className:"note", textContent:L.cut })] : []));
 }
 let askCard = null;
@@ -276,7 +424,7 @@ function buildCard(id, ask) {
   let answered = false;
   const answer = (allow) => {
     answered = true; yes.disabled = no.disabled = true;
-    api("sessions/" + id + "/approve", { id:ask.id, allow }).then(() => showSession(id)).catch((e) => { alert(e.message); answered = false; yes.disabled = no.disabled = false; });
+    api("sessions/" + id + "/approve", { id:ask.id, allow }).then(() => showSession(id)).catch((e) => { $("composerErr").textContent = e.message; answered = false; yes.disabled = no.disabled = false; });
   };
   const yes = el("button", { className:"primary", textContent:L.allow }), no = el("button", { textContent:L.deny });
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
@@ -286,11 +434,12 @@ function buildCard(id, ask) {
     el("pre", { textContent:ask.detail }), el("div", { className:"row" }, yes, no));
 }
 async function showLimits() {
-  view = "limits"; chrome(L.limits, true, false);
-  main.replaceChildren(el("p", { className:"note", textContent:L.loading }));
+  current = null; resume = null;
+  open("limits", L.limits);
+  thread.replaceChildren(el("p", { className:"note", textContent:L.loading }));
   const data = await api("limits");
   if (view !== "limits") return;
-  const bar = (label, pct) => el("div", {}, el("div", { className:"meta", textContent:label }), el("div", { className:"bar" }, el("i", { style:"width:" + Math.max(0, Math.min(100, pct)) + "%" })));
+  const bar = (label, used) => el("div", {}, el("div", { className:"meta", textContent:label }), el("div", { className:"bar" }, el("i", { style:"width:" + Math.max(0, Math.min(100, used)) + "%" })));
   const cards = (data.accounts || []).filter((a) => a.issue !== "unsupported").map((a) => {
     const card = el("div", { className:"card" }, el("div", { className:"title", textContent:a.name }));
     if (a.status !== "ready") card.append(el("div", { className:"meta", textContent:L.unread }));
@@ -303,33 +452,57 @@ async function showLimits() {
     for (const r of data.antigravityCli) card.append(el("div", { className:"meta", textContent:r.group + " · " + r.window.replace(" Remaining", "") + ": " + fill(L.left, { amount:r.remaining }) }));
     cards.push(card);
   }
-  main.replaceChildren(...cards);
+  thread.replaceChildren(...cards);
 }
-$("back").onclick = () => (view === "changes" ? showSession(current) : showList()).catch(() => {});
-$("changesBtn").onclick = () => showChanges().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
-$("newBtn").onclick = showNew;
-$("limitsBtn").onclick = () => showLimits().catch((e) => { main.replaceChildren(el("div", { className:"err", textContent:e.message })); });
-$("send").onclick = async () => {
+const failed = (e) => thread.replaceChildren(el("div", { className:"err", textContent:e.message }));
+
+// The composer: one box for a new session, a message and continuing one of the computer's.
+function grow() { const box = $("prompt"); box.style.height = "auto"; box.style.height = Math.min(220, box.scrollHeight) + "px"; }
+function shownImages() {
+  const n = $("attach").files.length;
+  $("attached").hidden = !n; $("attached").textContent = n ? fill(L.images, { n }) + "  ×" : "";
+}
+async function send() {
   const text = $("prompt").value.trim();
-  if (!text) return;
-  $("send").disabled = true;
+  if (!text || sending || !$("stop").hidden || $("send").disabled) return;
+  sending = true; $("send").disabled = true; $("composerErr").textContent = "";
   try {
-    await api("sessions/" + current + "/messages", { prompt:text, images:await readImages($("attach")) });
-    $("prompt").value = ""; $("attach").value = ""; $("attachLabel").textContent = "+";
-    await showSession(current);
-  }
-  catch (e) { alert(e.message); }
-  $("send").disabled = false;
+    const images = await readImages($("attach"));
+    let id = current;
+    if (mode === "new") id = (await api("sessions", { agent:choice.agent, account:choice.account || "", folder:choice.folder, readOnly:!!choice.readOnly, prompt:text, model:(choice.model || "").trim(), images })).id;
+    else if (mode === "desktop") id = (await api("sessions", { agent:resume.agent, account:resume.account || "", resume:resume.id, prompt:text })).id;
+    else await api("sessions/" + id + "/messages", { prompt:text, images });
+    $("prompt").value = ""; $("attach").value = ""; shownImages(); grow();
+    $("send").disabled = false;
+    await showSession(id);
+    refreshList().catch(() => {});
+  } catch (e) { $("composerErr").textContent = e.message; $("send").disabled = false; }
+  sending = false;
+}
+$("prompt").oninput = grow;
+// With a keyboard Enter sends and Shift+Enter starts a line; on a touch screen Enter is a line.
+$("prompt").onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) { e.preventDefault(); send(); }
 };
-$("attach").onchange = () => { $("attachLabel").textContent = $("attach").files.length ? "+" + $("attach").files.length : "+"; };
-$("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch(() => {});
+$("send").onclick = send;
+$("attach").onchange = shownImages;
+$("attached").onclick = () => { $("attach").value = ""; shownImages(); };
+$("stop").onclick = () => api("sessions/" + current + "/stop", {}).catch((e) => { $("composerErr").textContent = e.message; });
+$("back").onclick = () => { if (view === "changes") showSession(current).catch(failed); else showList(); };
+$("changesBtn").onclick = () => showChanges().catch(failed);
+$("removeBtn").onclick = async () => {
+  if (!confirm(L.removeAsk)) return;
+  try { await api("sessions/" + current + "/remove", {}); await refreshList(); home(); }
+  catch (e) { $("composerErr").textContent = e.message; }
+};
+$("newBtn").onclick = showNew;
+$("limitsBtn").onclick = () => showLimits().catch(failed);
 fetch("/strings/" + (navigator.language || "en")).then((res) => res.ok ? res.json() : Promise.reject()).then((strings) => {
   L = strings; document.documentElement.lang = L.lang;
-  $("changesBtn").textContent = L.changes; $("newBtn").textContent = L.newSession; $("limitsBtn").textContent = L.limits;
-  $("send").textContent = L.send; $("stop").textContent = L.stop; $("prompt").placeholder = L.message; $("prompt").ariaLabel = L.message; $("back").ariaLabel = L.back;
-  $("attach").setAttribute("aria-label", L.addImage);
-  (location.hash.length > 1 ? Promise.reject() : showList()).catch(() => showPair());
-}, () => { main.replaceChildren(el("div", { className:"err", textContent:"Relay could not load this page. Reload to try again." })); });
+  $("changesBtn").textContent = L.changes; $("removeBtn").textContent = L.remove; $("newBtn").textContent = L.newSession; $("limitsBtn").textContent = L.limits;
+  $("stop").textContent = L.stop; $("back").ariaLabel = L.back; $("list").ariaLabel = L.sessions; $("attach").setAttribute("aria-label", L.addImage);
+  (location.hash.length > 1 ? Promise.reject() : start()).catch(() => showPair());
+}, () => { thread.replaceChildren(el("div", { className:"err", textContent:"Relay could not load this page. Reload to try again." })); });
 </script>
 </body>
 </html>

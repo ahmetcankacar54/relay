@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Associer cet appareil",
   "remotePage.percent": "{n}\u00a0%",
   "remotePage.readOnly": "Lecture seule (aucune modification de fichier)",
+  "remotePage.remove": "Retirer",
+  "remotePage.removeAsk": "Retirer cette session de la liste ? La conversation de l’agent reste sur l’ordinateur.",
   "remotePage.send": "Envoyer",
   "remotePage.sessions": "Sessions",
   "remotePage.start": "Démarrer",

@@ -1080,6 +1080,20 @@ impl Remote {
                 }
                 None => refuse(409, "This session is not working."),
             },
+            // Only Relay's own record of the session goes: the agent's conversation stays
+            // where its CLI keeps it.
+            ("POST", "remove") => {
+                let mut sessions = lock(&self.sessions);
+                match sessions.iter().find(|s| s.id == id).map(|s| s.running) {
+                    None => refuse(404, "No such session."),
+                    Some(true) => refuse(409, "This session is still working."),
+                    Some(false) => {
+                        sessions.retain(|s| s.id != id);
+                        self.save(&sessions);
+                        reply(200, json!({ "ok": true }))
+                    }
+                }
+            }
             _ => refuse(404, "Not found."),
         }
     }

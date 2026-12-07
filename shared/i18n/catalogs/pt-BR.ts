@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Parear este dispositivo",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Somente leitura (sem alterações em arquivos)",
+  "remotePage.remove": "Remover",
+  "remotePage.removeAsk": "Remover esta sessão da lista? A conversa do agente continua no computador.",
   "remotePage.send": "Enviar",
   "remotePage.sessions": "Sessões",
   "remotePage.start": "Iniciar",

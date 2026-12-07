@@ -215,6 +215,9 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   last messages of one and continue it from the device. A session still open in a terminal is not
   locked: continue it from one place at a time. Codex's and Antigravity's lists are read by starting
   their CLI, so they are read again at most every five minutes.
+- **The page:** on a wide screen the sessions stay in a list beside the open one; on a phone the
+  list is its own screen. With a keyboard, Enter sends and Shift+Enter starts a new line. Remove
+  takes a session off Relay's list; the agent's own conversation stays on the computer.
 - **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
 - **Changes:** a session's page shows what git says changed in its folder: the status and the diff
   against the last commit. Only a folder that is itself a repository is read, and a repository

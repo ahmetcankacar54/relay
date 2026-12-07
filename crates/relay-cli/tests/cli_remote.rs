@@ -1401,3 +1401,34 @@ fn hidden_folders_are_not_opened_and_the_oldest_question_is_the_one_shown() {
     // An image is gone once its turn is over.
     assert!(!r.files.dir.join("uploads").join(&id).exists());
 }
+
+#[test]
+fn a_session_at_rest_can_be_removed_from_the_list_and_a_working_one_cannot() {
+    let r = rig(Vec::new());
+    let cookie = r.paired();
+    r.runner.hold.store(true, Ordering::SeqCst);
+    let made = r.send(
+        "POST",
+        "/api/sessions",
+        Some(&cookie),
+        json!({ "agent": "codex", "folder": r.root, "prompt": "long job" }),
+    );
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    let remove = |cookie: Option<&str>| {
+        r.send(
+            "POST",
+            &format!("/api/sessions/{id}/remove"),
+            cookie,
+            json!({}),
+        )
+    };
+    assert_eq!(remove(Some(&cookie)).status, 409);
+    // Without a pairing nothing is removed.
+    assert_eq!(remove(None).status, 401);
+    r.runner.hold.store(false, Ordering::SeqCst);
+    r.wait_idle(&cookie, &id);
+    assert_eq!(remove(Some(&cookie)).status, 200);
+    let state = json_of(&r.send("GET", "/api/state", Some(&cookie), Value::Null));
+    assert_eq!(state["sessions"], json!([]));
+    assert_eq!(remove(Some(&cookie)).status, 404);
+}

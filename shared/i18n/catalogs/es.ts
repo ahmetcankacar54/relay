@@ -2116,6 +2116,8 @@ export default {
   "remotePage.pairTitle": "Vincular este dispositivo",
   "remotePage.percent": "{n}\u00a0%",
   "remotePage.readOnly": "Solo lectura (sin cambios en archivos)",
+  "remotePage.remove": "Quitar",
+  "remotePage.removeAsk": "¿Quitar esta sesión de la lista? La conversación del agente se queda en el ordenador.",
   "remotePage.send": "Enviar",
   "remotePage.sessions": "Sesiones",
   "remotePage.start": "Iniciar",

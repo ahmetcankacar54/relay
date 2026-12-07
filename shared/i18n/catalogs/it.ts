@@ -2117,6 +2117,8 @@ export default {
   "remotePage.pairTitle": "Abbina questo dispositivo",
   "remotePage.percent": "{n}%",
   "remotePage.readOnly": "Sola lettura (nessuna modifica ai file)",
+  "remotePage.remove": "Rimuovi",
+  "remotePage.removeAsk": "Rimuovere questa sessione dall’elenco? La conversazione dell’agente resta sul computer.",
   "remotePage.send": "Invia",
   "remotePage.sessions": "Sessioni",
   "remotePage.start": "Avvia",
