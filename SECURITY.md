@@ -60,8 +60,10 @@ network. It does not protect them from programs running as your own user:
   and run commands in the folder you opened, in each CLI's sandbox. It can also
   give a session full access, which runs the agent outside any sandbox and
   without asking: it can then change any file and run any command as you. The
-  page asks before each session it is given to. Treat a pairing link as a
-  password. The page is plain HTTP: on a Tailscale address the
+  page asks before each session it is given to. A paired device can also start
+  Claude Code's sign-in for an account open to it; the sign-in happens on
+  claude.ai, and `relay connect` keeps it only when it is that account's own.
+  Treat a pairing link as a password. The page is plain HTTP: on a Tailscale address the
   tailnet encrypts it, and Relay does not offer it on any other network. The
   text of a remote session leaves this computer for the paired device; nothing
   else Relay sends off the device carries conversation text. The optional
