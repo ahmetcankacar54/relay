@@ -28,7 +28,7 @@ use crate::io::{CliError, CliIo, exit};
 use crate::mcp::Tools;
 use crate::output::table;
 use crate::remote::{
-    AccountChoice, Config, Notify, Remote, RemoteFiles, SignIn, Turn, TurnRunner, real_root,
+    AccountChoice, Config, Notify, Remote, RemoteFiles, Turn, TurnRunner, real_root,
 };
 use crate::remote_server::serve;
 
@@ -40,8 +40,6 @@ const SERVING: &str = "serving";
 struct CliRunner {
     /// The Claude accounts open to remote sessions.
     accounts: Vec<AccountChoice>,
-    /// Relay's data folder.
-    data: PathBuf,
     io: CliIo,
     deps: CliDeps,
     store: Arc<Store>,
@@ -76,33 +74,11 @@ impl CliRunner {
 fn signed_out(account: &str) -> String {
     format!(
         "Claude Code is no longer signed in as \"{account}\" on the computer. \
-         Sign in again from here, or run relay connect \"{account}\" on the computer."
+         Sign in again there: relay connect \"{account}\""
     )
 }
 
 impl CliRunner {
-    /// Claude Code's own sign-in for the account, run by `relay connect`, which also checks
-    /// that the sign-in is the account's own and records it. The sign-in page opens on the
-    /// device, not on this computer: Claude Code finds an `open` command that does nothing.
-    fn start_sign_in(&self, account: &AccountChoice, lang: &str) -> Result<CliSignIn, String> {
-        let mut env = self.io.env.clone();
-        if let Some(folder) = no_browser(&self.data.join("remote")) {
-            let path = env.get("PATH").cloned().unwrap_or_default();
-            env.insert(
-                "PATH".into(),
-                format!("{}:{path}", folder.to_string_lossy()),
-            );
-        }
-        let args = [
-            "connect".to_string(),
-            account.name.clone(),
-            "--lang".into(),
-            lang.into(),
-            "--no-color".into(),
-        ];
-        CliSignIn::start(&self.deps.self_exe, &args, &self.data, env)
-    }
-
     /// The models Claude Code offers the open accounts, as its `/model` menu does: the newest
     /// of each kind by its short name, then the ones Claude Code was told of for the account
     /// (kept in the profile's `.claude.json`), in the vendor's own words.
@@ -205,170 +181,7 @@ fn claude_models(configs: &[Value]) -> Vec<Value> {
     models
 }
 
-/// A folder holding an `open` command that opens nothing, made once in `dir`.
-fn no_browser(dir: &std::path::Path) -> Option<PathBuf> {
-    let folder = dir.join("no-browser");
-    let open = folder.join("open");
-    if !open.is_file() {
-        std::fs::create_dir_all(&folder).ok()?;
-        std::fs::write(&open, "#!/bin/sh\nexit 0\n").ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).ok()?;
-        }
-    }
-    Some(folder)
-}
-
-/// The sign-in page among what a sign-in printed: the vendor's own https page, nothing else.
-fn sign_in_page(lines: &[String]) -> Option<String> {
-    lines.iter().map(|l| l.trim()).find_map(|line| {
-        let url = reqwest::Url::parse(line).ok()?;
-        let host = url.host_str()?;
-        let vendor = ["claude.ai", "claude.com", "anthropic.com"]
-            .iter()
-            .any(|own| host == *own || host.ends_with(&format!(".{own}")));
-        (url.scheme() == "https" && vendor).then(|| line.to_string())
-    })
-}
-
-/// The last thing a sign-in said, without the page, the prompts and the program's name.
-fn last_words(lines: &[String]) -> String {
-    lines
-        .iter()
-        .map(|l| l.trim())
-        .map(|l| l.strip_prefix("relay: ").unwrap_or(l))
-        .rfind(|l| !l.is_empty() && !l.starts_with("https://") && !l.ends_with('>'))
-        .unwrap_or("The sign-in did not finish.")
-        .chars()
-        .take(400)
-        .collect()
-}
-
-/// A running `relay connect` waiting for the code from the sign-in page.
-struct CliSignIn {
-    child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
-    said: Arc<std::sync::Mutex<Vec<String>>>,
-    url: String,
-}
-
-impl CliSignIn {
-    /// How long the sign-in may take to show its page, and to finish once it has the code.
-    const SHOWS_PAGE: std::time::Duration = std::time::Duration::from_secs(45);
-    const FINISHES: std::time::Duration = std::time::Duration::from_secs(120);
-
-    fn start(
-        exe: &std::path::Path,
-        args: &[String],
-        cwd: &std::path::Path,
-        env: crate::io::Env,
-    ) -> Result<CliSignIn, String> {
-        use std::io::BufRead;
-        let mut child = crate::delegate::spawn_piped(exe, args, cwd, env)
-            .map_err(|e| format!("The sign-in could not be started: {e}"))?;
-        let said = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let readers: [Option<Box<dyn std::io::Read + Send>>; 2] = [
-            stdout.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-            stderr.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-        ];
-        for reader in readers.into_iter().flatten() {
-            let said = Arc::clone(&said);
-            std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(reader);
-                let mut line = Vec::new();
-                while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
-                    if let Ok(mut said) = said.lock() {
-                        said.push(text.chars().take(2000).collect());
-                    }
-                    line.clear();
-                }
-            });
-        }
-        let mut started = CliSignIn {
-            stdin: child.stdin.take(),
-            child,
-            said,
-            url: String::new(),
-        };
-        let deadline = std::time::Instant::now() + Self::SHOWS_PAGE;
-        loop {
-            let lines = started.lines();
-            if let Some(url) = sign_in_page(&lines) {
-                started.url = url;
-                return Ok(started);
-            }
-            // It ended, or never showed a page: what it said is why.
-            let ended = matches!(started.child.try_wait(), Ok(Some(_)));
-            if ended || std::time::Instant::now() >= deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                return Err(last_words(&started.lines()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.said.lock().map(|s| s.clone()).unwrap_or_default()
-    }
-}
-
-impl SignIn for CliSignIn {
-    fn url(&self) -> &str {
-        &self.url
-    }
-
-    fn finish(mut self: Box<Self>, code: &str) -> Result<String, String> {
-        use std::io::Write;
-        let before = self.lines().len();
-        let sent = self.stdin.as_mut().map(|stdin| {
-            stdin
-                .write_all(format!("{code}\n").as_bytes())
-                .and_then(|_| stdin.flush())
-        });
-        if !matches!(sent, Some(Ok(()))) {
-            return Err(last_words(&self.lines()));
-        }
-        let deadline = std::time::Instant::now() + Self::FINISHES;
-        let status = loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                break Some(status);
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
-        // The readers finish what the CLI printed last.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let lines = self.lines();
-        let after = &lines[before.min(lines.len())..];
-        match status {
-            Some(status) if status.success() => Ok(last_words(after)),
-            Some(_) => Err(last_words(after)),
-            None => Err("The sign-in did not finish in time. Start it again.".into()),
-        }
-    }
-}
-
-impl Drop for CliSignIn {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            crate::delegate::end(&mut self.child);
-        }
-    }
-}
-
 impl TurnRunner for CliRunner {
-    fn sign_in(&self, account: &AccountChoice, lang: &str) -> Result<Box<dyn SignIn>, String> {
-        self.start_sign_in(account, lang)
-            .map(|started| Box::new(started) as Box<dyn SignIn>)
-    }
-
     fn run(&self, turn: &Turn) -> Value {
         match (turn.agent, &turn.account) {
             (Agent::Claude, Some(account)) => {
@@ -385,7 +198,6 @@ impl TurnRunner for CliRunner {
                 ];
                 if signed_out_words.iter().any(|w| said.contains(w)) {
                     result["error"] = json!(signed_out(&account.name));
-                    result["signedOut"] = json!(true);
                 }
                 result
             }
@@ -599,7 +411,6 @@ fn start(run: &CommandRun<'_>) -> CliResult<i32> {
     let delegates = Delegates::new(io.env.clone());
     let runner = Arc::new(CliRunner {
         accounts: accounts.clone(),
-        data: ctx.paths.data.clone(),
         io: io.clone(),
         deps: run.deps.clone(),
         store: ctx.store.clone(),
@@ -848,84 +659,6 @@ pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
             Ok(exit::OK)
         }
         _ => Err(usage(t).into()),
-    }
-}
-
-#[cfg(test)]
-mod sign_in_tests {
-    use super::{CliSignIn, last_words, sign_in_page};
-    use crate::remote::SignIn;
-
-    fn lines(text: &[&str]) -> Vec<String> {
-        text.iter().map(|l| l.to_string()).collect()
-    }
-
-    #[test]
-    fn only_the_vendor_s_own_https_page_is_shown() {
-        let said = lines(&[
-            "Opening the usage sign-in for Personal…",
-            "Opening browser to sign in…",
-            "If the browser didn't open, visit:",
-            "https://claude.ai/oauth/authorize?abc",
-        ]);
-        assert_eq!(
-            sign_in_page(&said).as_deref(),
-            Some("https://claude.ai/oauth/authorize?abc")
-        );
-        assert_eq!(sign_in_page(&lines(&["http://claude.ai/x"])), None);
-        assert_eq!(
-            sign_in_page(&lines(&["https://claude.ai.evil.example/x"])),
-            None
-        );
-        assert_eq!(
-            sign_in_page(&lines(&["https://platform.claude.com/oauth/x"])).as_deref(),
-            Some("https://platform.claude.com/oauth/x")
-        );
-        assert_eq!(
-            last_words(&lines(&[
-                "https://claude.ai/x",
-                "relay: Signed in as someone else.",
-                "Paste code here >"
-            ])),
-            "Signed in as someone else."
-        );
-    }
-
-    /// A stand-in for `relay connect`: prints a page, reads a code, and says how it went.
-    fn stand_in(dir: &std::path::Path) -> std::path::PathBuf {
-        let script = dir.join("connect.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\necho 'Opening the usage sign-in…'\necho 'https://claude.ai/oauth/authorize?x'\nprintf 'Paste code here if prompted > '\nread code\nif [ \"$code\" = \"good#1\" ]; then echo 'Login successful.'; echo 'Signed in to read usage for Personal.'; exit 0; fi\necho 'relay: The sign-in did not finish.' >&2\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        script
-    }
-
-    #[test]
-    fn a_sign_in_shows_its_page_takes_the_code_and_says_how_it_went() {
-        let dir = std::env::temp_dir().join(format!("relay-sign-in-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = stand_in(&dir);
-        let env: crate::io::Env = std::env::vars().collect();
-
-        let started = CliSignIn::start(&exe, &[], &dir, env.clone()).unwrap();
-        assert_eq!(started.url(), "https://claude.ai/oauth/authorize?x");
-        let done = Box::new(started).finish("good#1");
-        assert_eq!(
-            done,
-            Ok("Signed in to read usage for Personal.".to_string())
-        );
-
-        let started = CliSignIn::start(&exe, &[], &dir, env).unwrap();
-        let done = Box::new(started).finish("wrong");
-        assert_eq!(done, Err("The sign-in did not finish.".to_string()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

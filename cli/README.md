@@ -220,12 +220,6 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   `codex app-server`, Antigravity through `agy acp`. A read-only session asks nothing and changes
   nothing. Full access asks nothing either: the agent may change any file and run any command as
   you. The page asks before a session is given it and never keeps it as the choice for the next.
-- **Signing in again:** Claude Code's sign-in for an account ends after a while, and a turn then
-  fails. The page offers to sign in again, under the failed turn, in the account list and on the
-  limits screen. The computer runs `relay connect` for the account, which starts Claude Code's own
-  sign-in; its page opens on the device instead of on the computer, and the code that page shows
-  is pasted back. `relay connect` then checks that the sign-in is the account's own, as it does at
-  a terminal. A sign-in left waiting ends after ten minutes.
 - **This computer's own sessions:** the Claude Code sessions of the allowed accounts, and the Codex
   and Antigravity CLI conversations, that work in the open folders are listed too. You can read the
   last messages of one and continue it from the device. A session still open in a terminal is not

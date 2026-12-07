@@ -328,27 +328,7 @@ pub trait TurnRunner: Send + Sync {
     fn agent_transcript(&self, _agent: Agent, _id: &str) -> Option<Value> {
         None
     }
-    /// Starts signing the account in to Claude Code again, for the owner to finish on the
-    /// device. `lang` is the device's language, for the words that come back.
-    fn sign_in(&self, _account: &AccountChoice, _lang: &str) -> Result<Box<dyn SignIn>, String> {
-        Err("Signing in again is not offered here.".into())
-    }
 }
-
-/// A Claude Code sign-in the owner finishes on the device: the page they open there, and
-/// the code that page shows them, handed back. Dropping one ends it.
-pub trait SignIn: Send {
-    /// The vendor's sign-in page.
-    fn url(&self) -> &str;
-    /// Hands over the code and waits for the sign-in to end: what it said, either way.
-    fn finish(self: Box<Self>, code: &str) -> Result<String, String>;
-}
-
-/// A sign-in waiting for its code, with when it started.
-type Started = (i64, Box<dyn SignIn>);
-
-/// How long a sign-in waits for its code, in milliseconds.
-const SIGN_IN_FOR: i64 = 10 * 60 * 1000;
 
 /// An attached image: at most this many, each at most this large.
 const MAX_IMAGES: usize = 4;
@@ -400,9 +380,6 @@ struct Message {
     /// What the agent did on the way to this answer: `kind` ("tool" or "text") and `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Value>,
-    /// The turn failed because Claude Code is no longer signed in as the account.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    sign_in: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -563,8 +540,6 @@ pub struct Remote {
     agent_list: Mutex<Option<(i64, Vec<Value>)>>,
     reading: Mutex<()>,
     models: std::sync::OnceLock<Value>,
-    /// Sign-ins started from a device, by account id, with when each started.
-    sign_ins: Mutex<HashMap<String, Started>>,
 }
 
 impl Remote {
@@ -592,86 +567,7 @@ impl Remote {
             agent_list: Mutex::new(None),
             reading: Mutex::new(()),
             models: std::sync::OnceLock::new(),
-            sign_ins: Mutex::new(HashMap::new()),
         })
-    }
-
-    /// The account a sign-in request names, if it is one open to remote sessions.
-    fn signing_in(&self, body: &Value) -> Result<AccountChoice, Reply> {
-        let name = body
-            .get("account")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        self.config
-            .accounts
-            .iter()
-            .find(|a| a.name == name)
-            .cloned()
-            .ok_or_else(|| refuse(403, "This account is not open to remote sessions."))
-    }
-
-    /// Starts Claude Code's sign-in for an account, or gives the page of the one already
-    /// waiting for its code.
-    fn sign_in_start(&self, body: &Value) -> Reply {
-        let account = match self.signing_in(body) {
-            Ok(account) => account,
-            Err(refused) => return refused,
-        };
-        let lang = body
-            .get("lang")
-            .and_then(Value::as_str)
-            .filter(|l| (1..=16).contains(&l.len()))
-            .filter(|l| l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or("en");
-        let now = (self.now)();
-        {
-            let mut open = lock(&self.sign_ins);
-            // One nobody finished in time is ended: dropping it ends the CLI.
-            open.retain(|_, (at, _)| now - *at < SIGN_IN_FOR);
-            if let Some((_, started)) = open.get(&account.id) {
-                return reply(200, json!({ "url": started.url() }));
-            }
-        }
-        match self.runner.sign_in(&account, lang) {
-            Ok(started) => {
-                let url = started.url().to_string();
-                lock(&self.sign_ins).insert(account.id.clone(), (now, started));
-                reply(200, json!({ "url": url }))
-            }
-            Err(error) => refuse(502, &error),
-        }
-    }
-
-    /// Hands the code the sign-in page showed to the sign-in waiting for it.
-    fn sign_in_finish(&self, body: &Value) -> Reply {
-        let account = match self.signing_in(body) {
-            Ok(account) => account,
-            Err(refused) => return refused,
-        };
-        let code = body
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        // A code is one word of printable characters: nothing else reaches the CLI.
-        if code.is_empty() || code.len() > 2000 || !code.chars().all(|c| c.is_ascii_graphic()) {
-            return refuse(400, "That is not a sign-in code.");
-        }
-        let started = lock(&self.sign_ins).remove(&account.id);
-        let Some((at, started)) = started else {
-            return refuse(409, "This sign-in has ended. Start it again.");
-        };
-        if (self.now)() - at >= SIGN_IN_FOR {
-            return refuse(409, "This sign-in has ended. Start it again.");
-        }
-        match started.finish(code) {
-            Ok(said) => {
-                // The account's limits can be read again.
-                *lock(&self.limits) = None;
-                reply(200, json!({ "ok": true, "message": said }))
-            }
-            Err(error) => refuse(400, &error),
-        }
     }
 
     fn save(&self, sessions: &[Session]) {
@@ -973,7 +869,6 @@ impl Remote {
                 at: now,
                 files: image_paths.clone(),
                 steps: Vec::new(),
-                sign_in: false,
             });
             // Codex and Antigravity are handed an image as an image; Claude Code has no such
             // way in, so it is told where the image is.
@@ -1117,7 +1012,6 @@ impl Remote {
                 text: body.trim().to_string(),
                 at: session.updated_at,
                 steps,
-                sign_in: !ok && result.get("signedOut") == Some(&Value::Bool(true)),
                 files,
             });
             let extra = session.messages.len().saturating_sub(MAX_MESSAGES);
@@ -1417,14 +1311,6 @@ impl Remote {
         }
         match (request.method, api) {
             ("GET", "state") => reply(200, self.state()),
-            ("POST", "sign-in") => {
-                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
-                self.sign_in_start(&body)
-            }
-            ("POST", "sign-in/code") => {
-                let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
-                self.sign_in_finish(&body)
-            }
             // Asked for apart from the state: two CLIs are started to answer it once.
             ("GET", "models") => reply(
                 200,

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use relay_cli::remote::{
-    AccountChoice, Config, Incoming, PAIR_TTL_MS, Remote, RemoteFiles, Reply, SignIn, Turn,
-    TurnRunner, host_allowed,
+    AccountChoice, Config, Incoming, PAIR_TTL_MS, Remote, RemoteFiles, Reply, Turn, TurnRunner,
+    host_allowed,
 };
 use relay_cli::remote_server::serve;
 use serde_json::{Value, json};
@@ -20,8 +20,6 @@ type Seen = (String, String, Option<String>, Option<String>, bool);
 #[derive(Default)]
 struct Recorder {
     turns: Mutex<Vec<Seen>>,
-    /// The sign-ins started: account name and language.
-    sign_ins: Mutex<Vec<(String, String)>>,
     /// While set, a turn waits until its cancel flag or this is cleared.
     hold: AtomicBool,
 }
@@ -42,41 +40,10 @@ impl TurnRunner for Recorder {
         if cancel.load(Ordering::SeqCst) {
             return json!({ "ok": false, "error": "Stopped before it finished." });
         }
-        if turn.request.task == "Sign me out." {
-            return json!({ "ok": false, "error": "Claude Code is no longer signed in.", "signedOut": true });
-        }
         json!({ "ok": true, "session": "native-1", "response": format!("did: {}", turn.request.task), "files": ["/x/a.png"] })
     }
     fn limits(&self) -> Result<Value, String> {
         Ok(json!({ "accounts": [] }))
-    }
-    fn sign_in(&self, account: &AccountChoice, lang: &str) -> Result<Box<dyn SignIn>, String> {
-        let mut started = self.sign_ins.lock().unwrap();
-        started.push((account.name.clone(), lang.to_string()));
-        Ok(Box::new(FakeSignIn {
-            url: format!(
-                "https://claude.ai/oauth/authorize?{}-{}",
-                account.id,
-                started.len()
-            ),
-        }))
-    }
-}
-
-/// A sign-in that takes the code "good#1" and no other.
-struct FakeSignIn {
-    url: String,
-}
-
-impl SignIn for FakeSignIn {
-    fn url(&self) -> &str {
-        &self.url
-    }
-    fn finish(self: Box<Self>, code: &str) -> Result<String, String> {
-        match code {
-            "good#1" => Ok("Signed in.".into()),
-            _ => Err("Wrong code.".into()),
-        }
     }
 }
 
@@ -1569,94 +1536,4 @@ fn a_session_runs_with_the_access_chosen_and_only_one_its_agent_offers() {
         more(json!({ "prompt": "No.", "access": "refuse" })).status,
         400
     );
-}
-
-#[test]
-fn a_signed_out_account_is_signed_in_again_from_the_device_with_the_code_its_page_shows() {
-    let r = rig(vec![AccountChoice {
-        id: "acc-1".into(),
-        name: "Personal".into(),
-    }]);
-    let cookie = r.paired();
-    let post = |path: &str, cookie: Option<&str>, body: Value| r.send("POST", path, cookie, body);
-    assert_eq!(
-        post("/api/sign-in", None, json!({ "account": "Personal" })).status,
-        401
-    );
-    assert_eq!(
-        post("/api/sign-in", Some(&cookie), json!({ "account": "Work" })).status,
-        403
-    );
-
-    // A turn that found the account signed out says so on its message.
-    let made = post(
-        "/api/sessions",
-        Some(&cookie),
-        json!({ "agent": "claude", "account": "Personal", "folder": r.root, "prompt": "Sign me out." }),
-    );
-    let id = json_of(&made)["id"].as_str().unwrap().to_string();
-    let done = r.wait_idle(&cookie, &id);
-    assert_eq!(done["messages"][1]["role"], "error");
-    assert_eq!(done["messages"][1]["sign_in"], true);
-
-    // The page to open; asked again while it waits, the same page.
-    let started = json_of(&post(
-        "/api/sign-in",
-        Some(&cookie),
-        json!({ "account": "Personal", "lang": "tr" }),
-    ));
-    assert_eq!(started["url"], "https://claude.ai/oauth/authorize?acc-1-1");
-    let again = json_of(&post(
-        "/api/sign-in",
-        Some(&cookie),
-        json!({ "account": "Personal", "lang": "tr" }),
-    ));
-    assert_eq!(again["url"], started["url"]);
-    assert_eq!(
-        *r.runner.sign_ins.lock().unwrap(),
-        [("Personal".to_string(), "tr".to_string())]
-    );
-
-    let code = |code: &str| {
-        post(
-            "/api/sign-in/code",
-            Some(&cookie),
-            json!({ "account": "Personal", "code": code }),
-        )
-    };
-    // What is not one printable word never reaches the CLI, and the sign-in still waits.
-    assert_eq!(code("good#1\nmore").status, 400);
-    assert_eq!(code("").status, 400);
-    // A wrong code ends it: the CLI said no.
-    let wrong = code("wrong");
-    assert_eq!(wrong.status, 400);
-    assert_eq!(json_of(&wrong)["error"], "Wrong code.");
-    assert_eq!(code("good#1").status, 409);
-
-    // A new sign-in, finished with the right code.
-    let started = json_of(&post(
-        "/api/sign-in",
-        Some(&cookie),
-        json!({ "account": "Personal" }),
-    ));
-    assert_eq!(started["url"], "https://claude.ai/oauth/authorize?acc-1-2");
-    assert_eq!(r.runner.sign_ins.lock().unwrap()[1].1, "en");
-    let finished = code("good#1");
-    assert_eq!(finished.status, 200);
-    assert_eq!(json_of(&finished)["message"], "Signed in.");
-
-    // One left waiting too long has ended.
-    post(
-        "/api/sign-in",
-        Some(&cookie),
-        json!({ "account": "Personal" }),
-    );
-    r.now.fetch_add(10 * 60 * 1000, Ordering::SeqCst);
-    assert_eq!(code("good#1").status, 409);
-    let fresh = json_of(&post(
-        "/api/sign-in",
-        Some(&cookie),
-        json!({ "account": "Personal" }),
-    ));
-    assert_eq!(fresh["url"], "https://claude.ai/oauth/authorize?acc-1-4");
 }

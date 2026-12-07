@@ -153,13 +153,6 @@ details.worked[open] summary svg { transform:rotate(90deg); }
 .opt svg { color:var(--accent); }
 .opt .lead { color:var(--mute); }
 .opt.danger .n, .chip.danger { color:var(--bad); }
-.signin { padding:12px 14px 14px; }
-.signin p { margin:6px 0 12px; font-size:14px; color:var(--mute); }
-.signin .solid { width:100%; text-decoration:none; }
-.signin input[type=text] { margin:12px 0 8px; }
-.signin .row { display:flex; gap:8px; }
-.signin .row input { flex:1; margin:0; }
-.fix { margin-top:8px; }
 .sect { margin:8px 10px 2px; font-size:11.5px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--faint); }
 
 /* What git says changed. */
@@ -396,7 +389,7 @@ function rich(text) {
 }
 const step = (e) => el("div", { className:"step " + e.kind }, e.kind === "tool" ? icon("term", 13) : null, el("span", { textContent:e.text }));
 // One message of the session: what was asked, or what the agent did and answered.
-function message(m, before, account) {
+function message(m, before) {
   const node = el("div", { className:"msg " + m.role });
   if (m.role === "user") {
     node.append(el("div", { className:"bubble", textContent:m.text }));
@@ -411,11 +404,6 @@ function message(m, before, account) {
       el("div", { className:"steps" }, ...steps.map(step))));
   } else if (took) node.append(el("div", { className:"worked", textContent:took }));
   node.append(m.role === "agent" ? rich(m.text) : el("div", { className:"body", textContent:m.text }));
-  if (m.role === "error" && m.sign_in && account && state.accounts.includes(account)) {
-    const fix = el("button", { className:"quiet fix", textContent:L.signIn });
-    fix.onclick = () => signIn(account, fix);
-    node.append(fix);
-  }
   if (m.files && m.files.length) {
     const chips = el("div", { className:"filechips", ariaLabel:fill(L.files, { list:"" }) });
     for (const f of m.files) { const b = el("button", { className:"filechip", textContent:base(f), title:f }); b.onclick = () => openDiff(); chips.append(b); }
@@ -619,11 +607,6 @@ function modelMenu() {
           const known = limits && (limits.accounts || []).find((a) => a.name === name);
           const out = known && known.issue === "credentials-missing";
           rows.append(option(name, out ? L.signInNeeded : "", name === draft.account, () => { draft.account = name; chips(); redraw(); }, out));
-          if (out) {
-            const fix = el("button", { className:"opt" }, el("span", { className:"lead" }, icon("lock", 16)), el("span", { className:"n", textContent:L.signIn }));
-            fix.onclick = () => signIn(name, $("modelChip"));
-            rows.append(fix);
-          }
         }
         rows.append(el("div", { className:"sect", textContent:L.model }));
       }
@@ -668,39 +651,6 @@ function accessMenu() {
         return row;
       }))];
   });
-}
-// Signing an account in to Claude Code again from here: the computer starts Claude Code's
-// own sign-in, its page opens on this device, and the code that page shows is handed back.
-function signIn(account, anchor) {
-  let url = "", error = "", done = "", busy = false;
-  const code = el("input", { type:"text", placeholder:L.signInCode, ariaLabel:L.signInCode, autocapitalize:"off", autocomplete:"off", spellcheck:false });
-  const go = el("button", { className:"solid", textContent:L.signInFinish });
-  let redraw = () => {};
-  go.onclick = async () => {
-    if (busy || !code.value.trim()) return;
-    busy = true; error = ""; go.disabled = true; redraw();
-    try {
-      const r = await api("sign-in/code", { account, code:code.value.trim() });
-      done = r.message || L.signInDone; limits = null;
-      api("limits").then((l) => { limits = l; }).catch(() => {});
-    } catch (e) { error = e.message; }
-    busy = false; go.disabled = false; redraw();
-  };
-  code.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); go.onclick(); } };
-  openMenu(anchor, (again) => {
-    redraw = again;
-    const box = el("div", { className:"signin" }, el("div", { className:"sect", style:"margin:0 0 4px", textContent:fill(L.signInTitle, { account }) }));
-    if (done) {
-      box.append(el("p", { textContent:done }), el("p", { textContent:L.signInDone }));
-      return [box];
-    }
-    box.append(el("p", { textContent:L.signInHow }));
-    if (url) box.append(el("a", { className:"solid", href:url, target:"_blank", rel:"noopener noreferrer", textContent:L.signInOpen }), code, go);
-    else if (!error) box.append(el("p", { textContent:L.loading }));
-    if (error) box.append(el("div", { className:"err", textContent:error }));
-    return [box];
-  });
-  api("sign-in", { account, lang:L.lang }).then((r) => { url = r.url; redraw(); }).catch((e) => { error = e.message; redraw(); });
 }
 function folderMenu() {
   openMenu($("folderChip"), () => [el("div", { className:"scroll" }, el("div", { className:"sect", textContent:L.folder }),
@@ -751,7 +701,7 @@ async function showSession(id) {
   // A message that has not changed keeps its node, so what is open or selected in it stays.
   const fresh = new Map();
   const drawnMessages = s.messages.map((m, at) => {
-    const key = at + JSON.stringify(m), node = nodes.get(key) || message(m, s.messages[at - 1], s.account);
+    const key = at + JSON.stringify(m), node = nodes.get(key) || message(m, s.messages[at - 1]);
     fresh.set(key, node);
     return node;
   });
@@ -860,11 +810,6 @@ async function showLimits() {
     const cards = (data.accounts || []).filter((a) => a.issue !== "unsupported").map((a) => {
       const card = el("div", { className:"card" }, el("div", { className:"name", textContent:a.name }));
       if (a.status !== "ready") card.append(el("div", { className:"tiny", textContent:a.issue === "credentials-missing" ? L.signInNeeded : L.unread }));
-      if (a.issue === "credentials-missing" && state.accounts.includes(a.name)) {
-        const fix = el("button", { className:"quiet fix", textContent:L.signIn });
-        fix.onclick = () => signIn(a.name, fix);
-        card.append(fix);
-      }
       if (a.fiveHour && a.fiveHour.usedPercent != null) card.append(meter(L.fiveHour, a.fiveHour));
       if (a.sevenDay && a.sevenDay.usedPercent != null) card.append(meter(L.week, a.sevenDay));
       for (const m of a.models || []) if (m.usedPercent != null) card.append(meter(m.label, m));
