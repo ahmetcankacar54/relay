@@ -141,6 +141,11 @@ while True:
             send({"id": mid, "result": {"sessionId": session}})
         else:
             send({"id": mid, "error": {"code": -32002, "message": "Session not found: " + session}})
+    elif method == "session/set_mode":
+        if mode == "no-modes":
+            send({"id": mid, "error": {"code": -32601, "message": "Method not found"}})
+        else:
+            send({"id": mid, "result": {}})
     elif method == "session/set_model":
         if params.get("modelId") == "no-such-model":
             send({"id": mid, "error": {"code": -32602, "message": "Unknown model ID: no-such-model"}})
@@ -916,9 +921,9 @@ fn live() {
         cwd: cwd.clone(),
         out: cwd,
         resume: var("AGY_LIVE_RESUME"),
-        read_only: false,
+        read_only: var("AGY_LIVE_READ_ONLY").is_some(),
         timeout: Duration::from_secs(180),
-        images: Vec::new(),
+        images: var("AGY_LIVE_IMAGE").into_iter().collect(),
         cancel: None,
         model: var("AGY_LIVE_MODEL"),
         progress: Some(Arc::new(|kind: &str, text: &str| {
@@ -943,4 +948,52 @@ fn live() {
     println!("OUTCOME {outcome:#?}");
     done.store(true, Ordering::SeqCst);
     owner.join().unwrap();
+}
+
+#[test]
+fn an_image_goes_beside_the_words_and_a_read_only_turn_is_put_in_plan_mode() {
+    let machine = Machine::new();
+    let image = machine.work.join("shot.png");
+    std::fs::write(&image, b"\x89PNG-bytes").unwrap();
+    let mut request = machine.request("What is this?");
+    request.images = vec![image.to_string_lossy().into_owned()];
+    request.read_only = true;
+    request.approval_dir = None;
+    let outcome = machine.run("plain", &request).unwrap();
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        machine.methods(),
+        [
+            "initialize",
+            "session/new",
+            "session/set_mode",
+            "session/prompt"
+        ]
+    );
+    let sent = machine.sent();
+    assert_eq!(sent[2]["params"]["modeId"], "plan");
+    let prompt = &sent[3]["params"]["prompt"];
+    assert_eq!(
+        prompt[0],
+        json!({ "type": "text", "text": "What is this?" })
+    );
+    assert_eq!(prompt[1]["type"], "image");
+    assert_eq!(prompt[1]["mimeType"], "image/png");
+    assert_eq!(prompt[1]["data"], "iVBORy1ieXRlcw==");
+    assert_eq!(prompt.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_image_that_cannot_be_read_or_an_agent_without_modes_leaves_the_turn_to_the_other_way() {
+    let machine = Machine::new();
+    let mut request = machine.request("x");
+    request.images = vec![machine.work.join("gone.png").to_string_lossy().into_owned()];
+    assert_eq!(machine.run("plain", &request), None);
+    assert!(machine.methods().is_empty());
+
+    let mut request = machine.request("x");
+    request.read_only = true;
+    assert_eq!(machine.run("no-modes", &request), None);
+    assert!(!machine.methods().contains(&"session/prompt".to_string()));
+    assert!(machine.all_gone());
 }

@@ -740,3 +740,23 @@ fn a_question_that_cannot_be_shown_whole_is_never_asked() {
         "ls\\u{202E}gnp.exe\\u{0007}\n ok"
     );
 }
+
+#[test]
+fn headless_antigravity_is_told_where_an_image_is_because_it_cannot_be_handed_one() {
+    let m = Machine::new();
+    m.script(
+        "agy",
+        "echo '{\"conversation_id\":\"c9\",\"status\":\"SUCCESS\",\"response\":\"a kite\"}'",
+    );
+    let mut request = m.request(Agent::Antigravity, "What is this?");
+    request.images = vec!["/pictures/kite.png".into()];
+    let result = m.delegates().run(&request);
+    assert_eq!(result["ok"], true, "{result}");
+    // The protocol way was tried first; the stand-in does not speak it, so headless ran.
+    let log = m.log("agy").join("\n");
+    assert!(
+        log.contains("-p\nWhat is this?\n\nAttached images:\n/pictures/kite.png\n--output-format"),
+        "{log}"
+    );
+    assert!(log.contains("--add-dir\n/pictures\n"), "{log}");
+}

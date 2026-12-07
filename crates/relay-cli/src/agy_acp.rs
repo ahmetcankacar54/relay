@@ -24,6 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::approval::{ANSWER_TIMEOUT, ask};
@@ -412,7 +413,28 @@ fn during_prompt(
 
 /// Runs one turn and waits for it. `None` means this way of running the agent is not
 /// available here, and the caller falls back to the CLI's plain headless mode.
+/// The images of a request as prompt blocks. `None` when one cannot be read or is not a
+/// kind the protocol names, so that the caller's other way of running the turn is used.
+fn image_blocks(paths: &[String]) -> Option<Vec<Value>> {
+    paths
+        .iter()
+        .map(|path| {
+            let kind = match Path::new(path).extension()?.to_str()? {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                _ => return None,
+            };
+            let bytes = std::fs::read(path).ok()?;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Some(json!({ "type": "image", "mimeType": kind, "data": data }))
+        })
+        .collect()
+}
+
 pub fn turn(live: &Live<'_>) -> Option<Outcome> {
+    let images = image_blocks(&live.request.images)?;
     let request = live.request;
     let mut agent = Agent::start(live)?;
     // Before the prompt nothing the agent sends matters, except that a request of its own
@@ -483,11 +505,24 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
         }
     }
 
+    // A session that may change nothing runs in the agent's own plan mode; here there is
+    // nobody to ask either, so any permission it still asks for is refused.
+    if request.read_only {
+        let params = json!({ "sessionId": session, "modeId": "plan" });
+        if agent
+            .call("session/set_mode", params, limit, live.stopped, &mut early)
+            .is_err()
+        {
+            agent.kill();
+            return None;
+        }
+    }
+
     let mut heard = Heard::default();
-    let prompt = json!({
-        "sessionId": session,
-        "prompt": [{ "type": "text", "text": request.task }],
-    });
+    // The task is the owner's words and nothing else; an image goes beside it as an image.
+    let mut blocks = vec![json!({ "type": "text", "text": request.task })];
+    blocks.extend(images);
+    let prompt = json!({ "sessionId": session, "prompt": blocks });
     let answered = agent.call(
         "session/prompt",
         prompt,

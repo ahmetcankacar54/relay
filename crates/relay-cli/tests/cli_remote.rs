@@ -996,8 +996,16 @@ fn attached_images_are_checked_saved_privately_and_handed_to_the_agent() {
     assert_eq!(image.extension().unwrap(), "png");
     // The image was there for the turn and is removed once it is over.
     assert!(!image.exists());
-    // The others are told where the image is and may read that folder.
+    // Antigravity is handed the image too, and its words are left as they are.
     let made = start("antigravity", json!([{ "data": PNG }]));
+    let id = json_of(&made)["id"].as_str().unwrap().to_string();
+    r.idle(&id);
+    let request = r.runner.last.lock().unwrap().clone().unwrap();
+    assert_eq!(request.task, "Look.");
+    assert_eq!(request.images.len(), 1);
+    assert!(request.extra_dirs.is_empty());
+    // Claude Code has no way to take an image: it is told where it is and may read there.
+    let made = r.send("POST", "/api/sessions", json!({ "agent": "claude", "account": "Personal", "folder": r.root, "prompt": "Look.", "images": [{ "data": PNG }] }));
     let id = json_of(&made)["id"].as_str().unwrap().to_string();
     r.idle(&id);
     let request = r.runner.last.lock().unwrap().clone().unwrap();

@@ -778,9 +778,10 @@ impl Remote {
                 at: now,
                 files: image_paths.clone(),
             });
-            // Codex takes images as its own flag; the others read them from the paths.
+            // Codex and Antigravity are handed an image as an image; Claude Code has no such
+            // way in, so it is told where the image is.
             let mut task = prompt;
-            if agent != Agent::Codex && !image_paths.is_empty() {
+            if agent == Agent::Claude && !image_paths.is_empty() {
                 task.push_str("\n\nAttached images:");
                 for path in &image_paths {
                     task.push_str(&format!("\n{path}"));
@@ -826,10 +827,10 @@ impl Remote {
                     resume: session.native.clone(),
                     read_only: session.read_only,
                     timeout: TURN_TIMEOUT,
-                    images: if agent == Agent::Codex {
-                        image_paths
-                    } else {
+                    images: if agent == Agent::Claude {
                         Vec::new()
+                    } else {
+                        image_paths
                     },
                     cancel: Some(cancel.clone()),
                     model: session.model.clone(),
@@ -837,6 +838,7 @@ impl Remote {
                     extra_dirs: images
                         .first()
                         .and_then(|p| p.parent())
+                        .filter(|_| agent == Agent::Claude)
                         .map(|dir| vec![dir.to_path_buf()])
                         .unwrap_or_default(),
                     approval_dir,

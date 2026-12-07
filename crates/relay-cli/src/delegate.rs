@@ -705,7 +705,10 @@ impl Delegates {
 
     /// A turn over the agent's own protocol, when the turn has someone to ask for permission.
     fn live_turn(&self, agent: Agent, exe: &Path, request: &Request) -> Option<Outcome> {
-        if request.read_only || request.approval_dir.is_none() {
+        // Antigravity takes an image only over its protocol, so a turn with one goes there
+        // even when it may change nothing and has nobody to ask.
+        let pictured = agent == Agent::Antigravity && !request.images.is_empty();
+        if !pictured && (request.read_only || request.approval_dir.is_none()) {
             return None;
         }
         let deadline = Instant::now() + request.timeout;
@@ -764,11 +767,17 @@ impl Delegates {
         if let Some(outcome) = self.live_turn(Agent::Antigravity, &exe, request) {
             return self.outcome(Agent::Antigravity, outcome, request, since);
         }
+        // Headless mode has no way to hand over an image: the agent is told where it is.
+        let mut task = request.task.clone();
+        for (at, image) in request.images.iter().enumerate() {
+            task.push_str(if at == 0 { "\n\nAttached images:" } else { "" });
+            task.push_str(&format!("\n{image}"));
+        }
         // With --sandbox the default mode lets a headless run use the shell and write files;
         // without it, or in accept-edits mode, those are refused and the turn ends early.
         let mut args: Vec<String> = vec![
             "-p".into(),
-            request.task.clone(),
+            task,
             "--output-format".into(),
             "stream-json".into(),
             "--sandbox".into(),
@@ -793,6 +802,9 @@ impl Delegates {
         }
         for dir in &request.extra_dirs {
             args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+        }
+        if let Some(folder) = request.images.first().and_then(|i| Path::new(i).parent()) {
+            args.extend(["--add-dir".into(), folder.to_string_lossy().into_owned()]);
         }
         let progress = request.progress.clone();
         let done = self.execute(

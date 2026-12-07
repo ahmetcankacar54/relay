@@ -229,8 +229,9 @@ relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
   server start when you log in and start again if it stops; `relay remote uninstall` ends that. Its
   output goes to `remote/server.log` in Relay's data folder.
 - **Model and images:** a session may name a model (any name its CLI takes), and a message may carry
-  up to four images. They are kept in Relay's data folder under `remote/uploads`, and the agent is
-  given their paths.
+  up to four images. They are kept in Relay's data folder under `remote/uploads` until the turn is
+  over. Codex and Antigravity are handed an image as an image, beside your words, which stay as you
+  wrote them. Claude Code has no such way in: your message ends with where the images are.
 - **A notification when a turn ends:** `--notify https://ntfy.sh/<your-topic>` posts one line to an
   [ntfy](https://ntfy.sh) topic when a turn finishes by itself or stops with a problem. It says
   which agent, never anything from the conversation. The address must be `https://`.
