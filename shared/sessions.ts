@@ -135,6 +135,9 @@ export type ItemKind =
       type: "approval";
       tool: string;
       detail: string;
+      /** The file changes the action makes, as exact diffs. Optional until the engine's side of
+       * B1c lands; from then on the engine always sends it (empty when no file text changes). */
+      diffs?: FileDiff[];
       options: ApprovalOption[];
       decision?: ApprovalChoice;
     }
@@ -171,12 +174,7 @@ export interface ItemBase {
 export type Item = ItemBase & ItemKind;
 
 export type MessageState =
-  | "queued"
-  | "started"
-  | "completed"
-  | "failed"
-  | "interrupted"
-  | "removed";
+  "queued" | "started" | "completed" | "failed" | "interrupted" | "removed";
 
 export interface TurnOptions {
   model?: string;
@@ -387,7 +385,8 @@ export interface SessionsMethods {
     result: Record<string, never>;
   };
   "thread.resume": {
-    params: { id: string };
+    /** `full`: the owner confirmed full access again for a waiting message that asks for it. */
+    params: { id: string; full?: boolean };
     result: Record<string, never>;
   };
   "thread.remove": {

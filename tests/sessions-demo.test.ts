@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { Envelope, ThreadState } from "../shared/sessions";
+import type { Envelope, Item, ThreadState } from "../shared/sessions";
 import { createDemoClient } from "../src/sessions/client/demo";
 import { SessionsError, type Batch } from "../src/sessions/client/types";
 
@@ -810,5 +810,231 @@ test("demo client tracks prev per subscriber independently and works without cry
       configurable: true,
       value: original,
     });
+  }
+});
+
+const FULL_REFUSAL =
+  "The next message asks for full access. Confirm full access again to run it.";
+const refusedForFull = (error: unknown) =>
+  error instanceof SessionsError &&
+  error.code === "invalid" &&
+  error.message === FULL_REFUSAL;
+
+test("a waiting message that asks for full access: resume needs full, a send behind it is refused and not queued, and it starts by itself after a completed turn", async () => {
+  const client = createDemoClient({ stepMs: 1, seed: false });
+  const sub = collectEnvelopes(client);
+  try {
+    const { project } = await client.call("project.add", {
+      path: "/tmp/full",
+    });
+    const { thread } = await client.call("thread.create", {
+      projectId: project.id,
+      agent: "claude",
+      access: "edit",
+      title: "Full",
+    });
+
+    // A full-access message waits behind a running turn; the turn is stopped.
+    await client.call("thread.send", {
+      id: thread.id,
+      clientMsgId: "m-wait",
+      text: "wait",
+    });
+    await sub.waitFor(
+      (e) =>
+        e.op === "thread-upsert" &&
+        e.thread.id === thread.id &&
+        e.thread.state === "running",
+    );
+    const queuedFull = await client.call("thread.send", {
+      id: thread.id,
+      clientMsgId: "m-full",
+      text: "say full ran",
+      options: { access: "full" },
+    });
+    assert.equal(queuedFull.queued, true);
+    const stopMark = sub.mark();
+    await client.call("thread.stop", { id: thread.id });
+    await sub.waitFor(
+      (e) =>
+        e.op === "thread-upsert" &&
+        e.thread.id === thread.id &&
+        e.thread.state === "idle",
+      2000,
+      stopMark,
+    );
+
+    // A new message would start the waiting one: refused, and nothing is queued.
+    await assert.rejects(
+      client.call("thread.send", {
+        id: thread.id,
+        clientMsgId: "m-after",
+        text: "say after",
+      }),
+      refusedForFull,
+    );
+    let opened = await client.call("thread.open", { id: thread.id });
+    assert.deepEqual(
+      opened.queued.map((m) => m.id),
+      ["m-full"],
+    );
+
+    // Resume without the confirmation is refused; with it the message runs.
+    await assert.rejects(
+      client.call("thread.resume", { id: thread.id }),
+      refusedForFull,
+    );
+    const resumeMark = sub.mark();
+    await client.call("thread.resume", { id: thread.id, full: true });
+    await sub.waitFor(
+      (e) =>
+        e.op === "item-upsert" &&
+        e.item.threadId === thread.id &&
+        e.item.type === "assistant-message" &&
+        e.item.status === "completed" &&
+        e.item.text === "full ran",
+      2000,
+      resumeMark,
+    );
+    opened = await client.call("thread.open", { id: thread.id });
+    assert.equal(opened.queued.length, 0);
+
+    // Without a stop in between, a waiting full-access message starts by itself.
+    const autoMark = sub.mark();
+    await client.call("thread.send", {
+      id: thread.id,
+      clientMsgId: "m-first",
+      text: "say one two three four",
+    });
+    const auto = await client.call("thread.send", {
+      id: thread.id,
+      clientMsgId: "m-auto-full",
+      text: "say auto full ran",
+      options: { access: "full" },
+    });
+    assert.equal(auto.queued, true);
+    await sub.waitFor(
+      (e) =>
+        e.op === "item-upsert" &&
+        e.item.threadId === thread.id &&
+        e.item.type === "assistant-message" &&
+        e.item.status === "completed" &&
+        e.item.text === "auto full ran",
+      2000,
+      autoMark,
+    );
+  } finally {
+    sub.stop();
+    client.shutdown();
+  }
+});
+
+test("the seeded stopped thread waits with a full-access message: resume and a new send are refused until it is confirmed", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  try {
+    const opened = await client.call("thread.open", {
+      id: "demo-thread-full-waiting",
+    });
+    assert.equal(opened.thread.state, "interrupted");
+    assert.equal(opened.queued[0]?.options.access, "full");
+    await assert.rejects(
+      client.call("thread.resume", { id: "demo-thread-full-waiting" }),
+      refusedForFull,
+    );
+    await assert.rejects(
+      client.call("thread.send", {
+        id: "demo-thread-full-waiting",
+        clientMsgId: "m-new",
+        text: "say new",
+      }),
+      refusedForFull,
+    );
+    await client.call("thread.resume", {
+      id: "demo-thread-full-waiting",
+      full: true,
+    });
+    const after = await client.call("thread.open", {
+      id: "demo-thread-full-waiting",
+    });
+    assert.equal(after.queued.length, 0);
+    assert.equal(after.thread.state, "running");
+  } finally {
+    client.shutdown();
+  }
+});
+
+test("ask edit and ask edits wait with approvals that carry diffs, plain ask carries none, and a seeded thread waits with an edit", async () => {
+  const client = createDemoClient({ stepMs: 1 });
+  const sub = collectEnvelopes(client);
+  try {
+    const seeded = await client.call("thread.open", {
+      id: "demo-thread-approval",
+    });
+    assert.ok(
+      seeded.items.some(
+        (i) =>
+          i.type === "approval" &&
+          i.status === "in-progress" &&
+          (i.diffs?.length ?? 0) > 0,
+      ),
+      "a seeded approval waits with a file change",
+    );
+
+    const { project } = await client.call("project.add", { path: "/tmp/ask" });
+    const approvals: Item[] = [];
+    for (const word of ["ask edit", "ask edits", "ask bash"]) {
+      const { thread } = await client.call("thread.create", {
+        projectId: project.id,
+        agent: "claude",
+        access: "ask",
+        title: word,
+      });
+      const mark = sub.mark();
+      await client.call("thread.send", {
+        id: thread.id,
+        clientMsgId: `m-${word}`,
+        text: word,
+      });
+      const envs = await sub.waitFor(
+        (e) =>
+          e.op === "thread-upsert" &&
+          e.thread.id === thread.id &&
+          e.thread.state === "waiting-approval",
+        2000,
+        mark,
+      );
+      const env = envs.find(
+        (e) => e.op === "item-upsert" && e.item.type === "approval",
+      );
+      assert.ok(env && env.op === "item-upsert");
+      approvals.push(env.item);
+      await client.call("thread.stop", { id: thread.id });
+    }
+
+    const [edit, edits, bash] = approvals.map((item) => {
+      assert.ok(item.type === "approval");
+      return item;
+    });
+    assert.equal(edit.tool, "Edit");
+    assert.equal(edit.diffs?.length, 1);
+    assert.match(
+      edit.detail,
+      /"file_path": "\/tmp\/ask\/src\/sessions\/lib\/retry\.ts"/,
+    );
+    assert.match(edit.detail, /"replace_all": false/);
+    const diff = edit.diffs![0];
+    const lines = diff.patch.split("\n");
+    assert.ok(lines.length > 40, "long enough to scroll in the card");
+    assert.ok(lines.includes("\\ No newline at end of file"));
+    assert.equal(
+      diff.added,
+      lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length,
+    );
+    assert.equal(edits.diffs?.length, 3);
+    assert.equal(bash.diffs, undefined, "a missing field means no diffs");
+    assert.equal(bash.detail, "Allow bash?");
+  } finally {
+    sub.stop();
+    client.shutdown();
   }
 });

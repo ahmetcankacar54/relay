@@ -21,7 +21,7 @@ import {
   useSessionsStore,
   type PendingMessage,
 } from "../store";
-import { AccessPicker } from "./AccessPicker";
+import { AccessPicker, FullAccessDialog } from "./AccessPicker";
 import { AccountReadOnlyChip } from "./AccountPicker";
 import { Composer } from "./Composer";
 import { ComposerDock } from "./ComposerDock";
@@ -40,6 +40,7 @@ import { useThreadDraft } from "./useThreadDraft";
 import { useThreadResponses } from "./useThreadResponses";
 import { useThreadScroll } from "./useThreadScroll";
 import { useThreadStatus } from "./useThreadStatus";
+import { useResumeConfirm, useWaitingFullAccess } from "./useWaitingFullAccess";
 
 const EMPTY_PENDING: PendingMessage[] = [];
 
@@ -197,6 +198,15 @@ export function ThreadView({
     queued,
   });
 
+  const waitingFull = useWaitingFullAccess({
+    store,
+    thread,
+    queued,
+    t,
+    composerError: draftState.composerError,
+    setComposerError: draftState.setComposerError,
+  });
+
   const actions = useThreadActions({
     store,
     threadId,
@@ -209,6 +219,14 @@ export function ThreadView({
     stopActionRef,
     draftState,
     composerOptions,
+    sendBlockedReason: waitingFull.sendBlockedReason,
+    describeError: waitingFull.describeError,
+  });
+
+  const resumeConfirm = useResumeConfirm({
+    threadId,
+    waiting: waitingFull.waiting,
+    resume: actions.handleResume,
   });
 
   const canOpenLinks = Boolean(store.client.openExternal);
@@ -396,7 +414,7 @@ export function ThreadView({
         onRemoveQueued={(messageId) =>
           void actions.handleRemoveQueued(messageId)
         }
-        onResume={() => void actions.handleResume()}
+        onResume={resumeConfirm.onContinue}
         onOpenAccounts={
           store.client.openPage
             ? () => store.client.openPage?.("hesaplar")
@@ -407,6 +425,8 @@ export function ThreadView({
             ? () => void actions.handleTryAgainFailure()
             : undefined
         }
+        projectPath={project?.path}
+        homeDir={store.client.homeDir}
       />
 
       <div className="shrink-0 bg-background px-4 pt-2 pb-4 min-[720px]:px-6">
@@ -487,6 +507,14 @@ export function ThreadView({
         removeError={actions.removeError}
         onConfirmRemove={() => void actions.handleConfirmRemove()}
         dialogBusy={actions.dialogBusy}
+      />
+
+      <FullAccessDialog
+        open={resumeConfirm.open}
+        returnMode={composerOptions.threadReturnMode}
+        quote={resumeConfirm.quote}
+        onCancel={resumeConfirm.onCancel}
+        onConfirm={resumeConfirm.onConfirm}
       />
     </section>
   );

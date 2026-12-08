@@ -23,7 +23,13 @@ import type {
 } from "../../../shared/sessions";
 import { SessionsError, type Batch, type SessionsClient } from "./types";
 import { randomUuid } from "../id";
+import {
+  demoEditApproval,
+  demoEditsApproval,
+  demoMigrationApproval,
+} from "./demo-approvals";
 import { demoChanges } from "./demo-changes";
+import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
 
 const MAX_RUNNING = 4;
 const MAX_OUTPUT = 64 * 1024;
@@ -724,14 +730,26 @@ export function createDemoClient(
           ],
         }));
       } else if (line.startsWith("ask ")) {
-        const tool = line.slice(4).trim();
+        const arg = line.slice(4).trim();
+        // `ask edit` and `ask edits` ask for a file change, with its diffs.
+        const root =
+          projects.get(threads.get(active.threadId)?.projectId ?? "")?.path ??
+          "/tmp/demo";
+        const change =
+          arg === "edit"
+            ? demoEditApproval(root)
+            : arg === "edits"
+              ? demoEditsApproval(root)
+              : undefined;
+        const tool = change?.tool ?? arg;
         const item = appendItem(
           active.threadId,
           active.turn,
           {
             type: "approval",
             tool,
-            detail: `Allow ${tool}?`,
+            detail: change?.detail ?? `Allow ${tool}?`,
+            ...(change ? { diffs: change.diffs } : {}),
             options: [
               { id: "allow-once", choice: "allow-once" },
               { id: "allow-session", choice: "allow-session" },
@@ -1137,6 +1155,25 @@ export function createDemoClient(
       "completed",
       false,
     );
+    // The agent asks to rewrite the migration, then to run it: two approvals wait at once.
+    const migration = demoMigrationApproval(pRelay.path);
+    const seedEditApproval = appendItem(
+      "demo-thread-approval",
+      1,
+      {
+        type: "approval",
+        tool: migration.tool,
+        detail: migration.detail,
+        diffs: migration.diffs,
+        options: [
+          { id: "allow-once", choice: "allow-once" },
+          { id: "allow-session", choice: "allow-session" },
+          { id: "deny", choice: "deny" },
+        ],
+      },
+      "in-progress",
+      false,
+    );
     const seedApproval = appendItem(
       "demo-thread-approval",
       1,
@@ -1163,32 +1200,42 @@ export function createDemoClient(
       stopped: false,
       timers: new Set(),
       stopWaiters: new Set(),
-      itemIds: [seedApproval.id],
+      itemIds: [seedEditApproval.id, seedApproval.id],
       pendingApprovals: new Map(),
       pendingQuestions: new Map(),
     };
-    approvalActive.pendingApprovals.set(seedApproval.id, (choice) => {
-      void waitStep(approvalActive).then((interrupted) => {
-        if (choice === null || interrupted) {
-          finishTurn("demo-thread-approval", approvalActive.token, {
-            kind: "interrupted",
-          });
-        } else if (choice === "deny") {
-          finishTurn("demo-thread-approval", approvalActive.token, {
-            kind: "failed",
-            failure: {
-              class: "permission",
-              text: "Permission denied for bash",
-            },
-          });
-        } else {
-          streamText(approvalActive, "Migration applied cleanly.", false);
-          finishTurn("demo-thread-approval", approvalActive.token, {
-            kind: "completed",
-          });
-        }
-      });
-    });
+    // A deny or a stop ends the turn; the turn completes once both are allowed.
+    const settleSeedApproval =
+      (tool: string) => (choice: ApprovalChoice | null) => {
+        void waitStep(approvalActive).then((interrupted) => {
+          if (choice === null || interrupted) {
+            finishTurn("demo-thread-approval", approvalActive.token, {
+              kind: "interrupted",
+            });
+          } else if (choice === "deny") {
+            finishTurn("demo-thread-approval", approvalActive.token, {
+              kind: "failed",
+              failure: {
+                class: "permission",
+                text: `Permission denied for ${tool}`,
+              },
+            });
+          } else if (approvalActive.pendingApprovals.size === 0) {
+            streamText(approvalActive, "Migration applied cleanly.", false);
+            finishTurn("demo-thread-approval", approvalActive.token, {
+              kind: "completed",
+            });
+          }
+        });
+      };
+    approvalActive.pendingApprovals.set(
+      seedEditApproval.id,
+      settleSeedApproval(migration.tool),
+    );
+    approvalActive.pendingApprovals.set(
+      seedApproval.id,
+      settleSeedApproval("bash"),
+    );
     running.set("demo-thread-approval", approvalActive);
 
     // 3. Waiting-input thread (interactive in preview).
@@ -1535,6 +1582,61 @@ export function createDemoClient(
     messagesById.set(interruptedQueuedMsg.id, interruptedQueuedMsg);
     queuedByThread.get("demo-thread-interrupted")!.push(interruptedQueuedMsg);
 
+    // 7b. Stopped thread whose next waiting message asks for full access: Continue asks to
+    // confirm full access again, and a new message is held until it runs or is removed.
+    addThread({
+      id: "demo-thread-full-waiting",
+      projectId: pRelay.id,
+      agent: "claude",
+      accountId: "demo-account-personal",
+      accountName: "Personal",
+      title: "Clean build caches",
+      model: "fake-pro",
+      access: "ask",
+      state: "interrupted",
+      unread: false,
+      pinned: false,
+      archived: false,
+      turn: 1,
+      createdAt: now - 4_600_000,
+      updatedAt: now - 1_000_000,
+    });
+    appendItem(
+      "demo-thread-full-waiting",
+      1,
+      {
+        type: "user-message",
+        text: "List the cache folders under target/ and node_modules/.",
+        attachments: [],
+        clientMsgId: "seed-msg-7b",
+      },
+      "completed",
+      false,
+    );
+    appendItem(
+      "demo-thread-full-waiting",
+      1,
+      {
+        type: "notice",
+        level: "info",
+        code: "stopped",
+        text: "Turn stopped.",
+      },
+      "completed",
+      false,
+    );
+    const fullWaitingMsg: Message = {
+      id: "seed-msg-7b-queued",
+      threadId: "demo-thread-full-waiting",
+      text: "run cargo clean\nsay Cleaned the build caches; the next build starts fresh.",
+      attachments: [],
+      options: { model: "fake-pro", access: "full" },
+      state: "queued",
+      createdAt: now - 990_000,
+    };
+    messagesById.set(fullWaitingMsg.id, fullWaitingMsg);
+    queuedByThread.get("demo-thread-full-waiting")!.push(fullWaitingMsg);
+
     // 8. Queued thread.
     addThread({
       id: "demo-thread-queued",
@@ -1794,6 +1896,16 @@ export function createDemoClient(
           );
         }
 
+        // As the engine: on a thread that is not running, the oldest waiting message would start
+        // now; when it asks for full access it must be confirmed again (thread.resume with full).
+        if (
+          !running.has(p.id) &&
+          !waitQueue.includes(p.id) &&
+          queuedByThread.get(p.id)?.[0]?.options.access === "full"
+        ) {
+          throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
+        }
+
         const turnOptions: TurnOptions = p.options ?? {
           ...(thread.model !== undefined ? { model: thread.model } : {}),
           ...(thread.effort !== undefined ? { effort: thread.effort } : {}),
@@ -1894,6 +2006,9 @@ export function createDemoClient(
         const queue = queuedByThread.get(p.id);
         if (!queue || queue.length === 0) {
           return {} as SessionsMethods[M]["result"];
+        }
+        if (queue[0].options.access === "full" && p.full !== true) {
+          throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
         }
         if (running.size >= MAX_RUNNING) {
           const waiting: Thread = {

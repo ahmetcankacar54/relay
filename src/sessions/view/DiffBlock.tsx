@@ -1,7 +1,14 @@
 // The one diff block of the Sessions page: a step's diff in the timeline and each file in the
 // Changes panel. Every line is untrusted text and reaches the screen as a text node only.
 
+import { useState } from "react";
+import { ChevronRight } from "lucide-react";
 import type { FileDiff } from "../../../shared/sessions";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import {
   classifyPatchLines,
@@ -55,25 +62,29 @@ export function parsedRows(file: ParsedFile): DiffRow[] {
   });
 }
 
+const LINES_CLASS = {
+  step: "max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground",
+  whole:
+    "overflow-x-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground",
+  panel:
+    "overflow-x-auto p-2 font-mono text-xs leading-relaxed whitespace-pre text-foreground",
+} as const;
+
 /**
  * The lines of a diff in monospace. `step` is the timeline's size (small text, at most 320 px
- * tall); `panel` is the Changes panel's (the panel scrolls, the block only sideways).
+ * tall); `whole` is the same text with no height of its own, so every line is in the block and
+ * the scroller around it scrolls; `panel` is the Changes panel's (the panel scrolls, the block
+ * only sideways).
  */
 export function DiffLines({
   rows,
   size = "step",
 }: {
   rows: readonly DiffRow[];
-  size?: "step" | "panel";
+  size?: keyof typeof LINES_CLASS;
 }) {
   return (
-    <pre
-      className={
-        size === "step"
-          ? "max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground"
-          : "overflow-x-auto p-2 font-mono text-xs leading-relaxed whitespace-pre text-foreground"
-      }
-    >
+    <pre className={LINES_CLASS[size]}>
       {rows.map((row, index) => (
         <span key={index} className={cn("block px-1", ROW_TONE[row.kind])}>
           {row.text}
@@ -112,33 +123,106 @@ export function DiffCounts({
   );
 }
 
-/** A step's diff in the timeline: the file's path and counts, then its lines. */
+export interface DiffBlockProps {
+  diff: FileDiff;
+  projectPath?: string;
+  homeDir?: string;
+  /**
+   * `capped` (the timeline's step): the lines scroll inside the block, at most 320 px tall.
+   * `all`: every line is in the block with no height of its own; the scroller around it scrolls.
+   */
+  lines?: "capped" | "all";
+  /** The block folds to its header line, which opens and closes it; it starts folded. */
+  foldable?: boolean;
+  /** Read by screen readers instead of the figures; the minus is then a true minus sign. */
+  countsLabel?: string;
+  slot?: string;
+}
+
+/** A diff in the timeline: the file's path and counts, then its lines. */
 export function DiffBlock({
   diff,
   projectPath,
   homeDir,
-}: {
-  diff: FileDiff;
-  projectPath?: string;
-  homeDir?: string;
-}) {
+  lines = "capped",
+  foldable = false,
+  countsLabel,
+  slot = "step-diff",
+}: DiffBlockProps) {
+  const [open, setOpen] = useState(false);
   const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
-  return (
-    <div
-      data-slot="step-diff"
-      className="overflow-hidden rounded-sm border border-border bg-card"
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
-        <span
-          data-slot="diff-path"
-          title={formatted.tooltip}
-          className="min-w-0 truncate font-mono text-foreground"
-        >
-          {formatted.display}
-        </span>
-        <DiffCounts added={diff.added} removed={diff.removed} />
+  const header = (
+    <>
+      {foldable && (
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "size-3 shrink-0 text-muted-foreground motion-safe:transition-transform",
+            open && "rotate-90",
+          )}
+        />
+      )}
+      <span
+        data-slot="diff-path"
+        title={formatted.tooltip}
+        className={cn(
+          "min-w-0 truncate font-mono text-foreground",
+          foldable && "flex-1",
+        )}
+      >
+        {formatted.display}
+      </span>
+      <DiffCounts
+        added={diff.added}
+        removed={diff.removed}
+        {...(countsLabel ? { minus: "−", label: countsLabel } : {})}
+      />
+    </>
+  );
+  const body = (
+    <DiffLines
+      rows={patchRows(diff.patch)}
+      size={lines === "all" ? "whole" : "step"}
+    />
+  );
+
+  if (!foldable) {
+    return (
+      <div
+        data-slot={slot}
+        className={cn(
+          "overflow-hidden rounded-sm border border-border bg-card",
+          // Inside a scroller every line keeps its room: the block never shrinks to clip them.
+          lines === "all" && "shrink-0",
+        )}
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
+          {header}
+        </div>
+        {body}
       </div>
-      <DiffLines rows={patchRows(diff.patch)} />
-    </div>
+    );
+  }
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      data-slot={slot}
+      data-open={open ? "true" : "false"}
+      className="shrink-0 overflow-hidden rounded-sm border border-border bg-card"
+    >
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          data-slot="diff-toggle"
+          className="flex w-full min-w-0 items-center gap-2 bg-muted/60 px-2.5 py-1 text-left text-2xs outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          {header}
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="border-t border-border">
+        {body}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

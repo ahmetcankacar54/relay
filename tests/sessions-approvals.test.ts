@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type {
   AgentInfo,
   Failure,
+  FileDiff,
   Item,
   Message,
   Op,
@@ -24,7 +25,10 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
-import { APPROVAL_CLICK_GUARD_MS } from "../src/sessions/view/ApprovalCard";
+import {
+  APPROVAL_CLICK_GUARD_MS,
+  ApprovalCard,
+} from "../src/sessions/view/ApprovalCard";
 import { ThreadView } from "../src/sessions/view/ThreadView";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
@@ -1534,4 +1538,269 @@ test("A9 review fixes: honest agent sign-in copy, account picker footer note, de
   } finally {
     seeded.shutdown();
   }
+});
+
+// B1c: an approval for a file change carries diffs; the card shows all of them.
+
+function makeDiff(path: string, body: string[]): FileDiff {
+  const added = body.filter((l) => l.startsWith("+")).length;
+  const removed = body.filter((l) => l.startsWith("-")).length;
+  const oldLines = body.filter((l) => l[0] === " " || l[0] === "-").length;
+  const newLines = body.filter((l) => l[0] === " " || l[0] === "+").length;
+  const patch = [
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    `@@ -1,${oldLines} +1,${newLines} @@`,
+    ...body,
+  ].join("\n");
+  return { path, patch: `${patch}\n`, added, removed };
+}
+
+const slotOf = (name: string) => (n: Fake) => attr(n, "data-slot") === name;
+const allSlots = (root: Fake, name: string) =>
+  collect(root).filter(slotOf(name));
+const contains = (outer: Fake, inner: Fake) =>
+  collect(outer).some((n) => n === inner);
+
+test("B1c: the timeline card shows the detail and every diff in one scroller, the buttons outside it, paths relative to the project", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const p = makeProject("p1", "relay");
+  const one = makeApproval("ap1", "t1", 1, {
+    tool: "Edit",
+    detail:
+      '{\n  "file_path": "/tmp/relay/src/a.ts",\n  "replace_all": true\n}',
+    diffs: [makeDiff("/tmp/relay/src/a.ts", [" keep", "-old", "+new"])],
+  });
+  const three = makeApproval("ap2", "t1", 2, {
+    tool: "fileChange",
+    detail: "reason: Split the helper",
+    diffs: [
+      makeDiff("/tmp/relay/src/a.ts", ["+a1", "+a2"]),
+      makeDiff("/tmp/relay/src/b.ts", ["-b1"]),
+      makeDiff("/Users/someone/elsewhere/c.ts", [" c", "+c2"]),
+    ],
+  });
+  const script = makeScriptedClient({
+    projects: [p],
+    threads: [makeThread("t1", p.id, { state: "waiting-approval" })],
+    itemsByThread: { t1: [one, three] },
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  const view = await mountThreadView(store);
+  try {
+    const cards = allSlots(view.container, "approval-card");
+    assert.equal(cards.length, 2);
+    for (const [card, count] of [
+      [cards[0], 1],
+      [cards[1], 3],
+    ] as const) {
+      const scroller = find(card, slotOf("approval-scroller"))!;
+      assert.ok(scroller, "one scroller per card");
+      assert.match(attr(scroller, "class") ?? "", /max-h-80/);
+      assert.match(attr(scroller, "class") ?? "", /overflow-auto/);
+      const detail = find(scroller, slotOf("approval-detail"));
+      assert.ok(detail, "the detail is inside the scroller");
+      assert.doesNotMatch(attr(detail, "class") ?? "", /max-h-/);
+      const diffs = allSlots(scroller, "approval-diff");
+      assert.equal(diffs.length, count, "every diff is inside the scroller");
+      for (const diff of diffs) {
+        const pre = find(diff, (n) => n.tagName === "pre")!;
+        assert.doesNotMatch(attr(pre, "class") ?? "", /max-h-/);
+      }
+      const actions = find(card, slotOf("approval-actions"))!;
+      assert.ok(actions);
+      assert.ok(!contains(scroller, actions), "buttons sit under the scroller");
+      assert.ok(find(card, slotOf("approval-open-larger")));
+      for (const diff of diffs) {
+        assert.match(attr(diff, "class") ?? "", /shrink-0/, "never squeezed");
+      }
+    }
+    // Two waiting approvals are told apart by their regions' names.
+    assert.deepEqual(
+      cards.map((card) =>
+        attr(find(card, slotOf("approval-scroller")), "aria-label"),
+      ),
+      ["Approval Edit", "Approval fileChange"],
+    );
+
+    assert.equal(textOf(find(cards[0], slotOf("approval-detail"))), one.detail);
+    const paths = allSlots(cards[1], "diff-path").map((n) => textOf(n));
+    assert.deepEqual(paths, [
+      "src/a.ts",
+      "src/b.ts",
+      "/Users/someone/elsewhere/c.ts",
+    ]);
+    const firstDiff = allSlots(cards[0], "approval-diff")[0];
+    assert.match(textOf(firstDiff), /\+1−1/);
+    assert.match(textOf(firstDiff), /Lines: 1 added, 1 removed/);
+  } finally {
+    await view.unmount();
+    store.dispose();
+  }
+});
+
+test("B1c: every line of a 600-line diff is in the document, hidden characters and the no-newline line as sent, and markup stays text", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const p = makeProject("p1", "relay");
+  const body = Array.from({ length: 600 }, (_, i) => `+line ${i + 1}`);
+  body.push("\\ No newline at end of file");
+  const big = makeDiff("/tmp/relay/src/big.ts", body);
+  const hostile = makeDiff("/tmp/relay/src/<b>x</b>.html", [
+    '+<img src=x onerror="alert(1)">',
+    "+tab⇥here \\u{200B} and **bold** [link](https://example.com)",
+  ]);
+  const approval = makeApproval("ap1", "t1", 1, {
+    tool: "Write <script>",
+    detail: "<em>not markup</em>",
+    diffs: [big, hostile],
+  });
+  const script = makeScriptedClient({
+    projects: [p],
+    threads: [makeThread("t1", p.id, { state: "waiting-approval" })],
+    itemsByThread: { t1: [approval] },
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  const view = await mountThreadView(store);
+  try {
+    const card = find(view.container, slotOf("approval-card"))!;
+    const lines = collect(card)
+      .filter((n) => n.tagName === "span" && /^\+line \d+$/.test(textOf(n)))
+      .map((n) => textOf(n));
+    assert.equal(lines.length, 600, "nothing is shortened");
+    assert.equal(lines[599], "+line 600");
+    assert.ok(
+      collect(card).some(
+        (n) =>
+          n.tagName === "span" && textOf(n) === "\\ No newline at end of file",
+      ),
+    );
+    assert.equal(
+      collect(card).filter(
+        (n) => /show all lines/i.test(textOf(n)) && n.tagName === "button",
+      ).length,
+      0,
+    );
+    // Untrusted text reaches the screen as text nodes only.
+    for (const tag of ["img", "script", "em", "b", "a", "strong"]) {
+      assert.equal(
+        collect(card).filter((n) => n.tagName === tag).length,
+        0,
+        `no <${tag}> element`,
+      );
+    }
+    assert.match(textOf(card), /\+<img src=x onerror="alert\(1\)">/);
+    assert.match(textOf(card), /\+tab⇥here \\u\{200B\} and \*\*bold\*\*/);
+    assert.match(textOf(card), /<em>not markup<\/em>/);
+    assert.match(textOf(card), /Write <script>/);
+    assert.match(textOf(card), /src\/<b>x<\/b>\.html/);
+  } finally {
+    await view.unmount();
+    store.dispose();
+  }
+});
+
+test("B1c: the bar above the composer names the files and their summed counts with Review; one without diffs stays as it was", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const p = makeProject("p1", "relay");
+  const withDiffs = makeApproval("ap1", "t1", 1, {
+    tool: "fileChange",
+    detail: "reason: Use the helper",
+    diffs: [
+      makeDiff("/tmp/relay/src/a.ts", ["+a1", "+a2", "-a0"]),
+      makeDiff("/tmp/relay/src/b.ts", ["+b1", "-b0", "-b00"]),
+    ],
+  });
+  const script = makeScriptedClient({
+    projects: [p],
+    threads: [makeThread("t1", p.id, { state: "waiting-approval" })],
+    itemsByThread: { t1: [withDiffs] },
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  const view = await mountThreadView(store);
+  try {
+    const bar = find(view.container, slotOf("approval-bar"))!;
+    assert.ok(bar);
+    assert.equal(textOf(find(bar, slotOf("approval-tool"))), "fileChange");
+    const summary = find(bar, slotOf("approval-diff-summary"))!;
+    assert.deepEqual(
+      allSlots(summary, "approval-summary-path").map((n) => textOf(n)),
+      ["src/a.ts", "src/b.ts"],
+    );
+    assert.match(
+      textOf(find(summary, slotOf("approval-summary-counts"))),
+      /\+3−3Lines: 3 added, 3 removed/,
+    );
+    const review = find(bar, slotOf("approval-review"));
+    assert.ok(review, "Review opens the dialog");
+    assert.equal(
+      attr(review, "data-variant"),
+      "default",
+      "Review is the bar's primary button",
+    );
+    assert.equal(find(bar, slotOf("approval-detail")), undefined);
+    assert.equal(find(bar, slotOf("approval-diff")), undefined);
+    assert.deepEqual(
+      allSlots(bar, "approval-option").map((n) => attr(n, "data-choice")),
+      ["deny"],
+      "the bar allows nothing it does not show; deny stays",
+    );
+
+    // An approval without diffs (the field missing) keeps the bar's text block.
+    await act(async () => {
+      script.pushItem({
+        ...withDiffs,
+        status: "completed",
+        decision: "allow-once",
+      });
+      script.pushItem(
+        makeApproval("ap2", "t1", 2, { tool: "bash", detail: "ls -la" }),
+      );
+    });
+    const plainBar = find(view.container, slotOf("approval-bar"))!;
+    assert.equal(find(plainBar, slotOf("approval-diff-summary")), undefined);
+    assert.equal(find(plainBar, slotOf("approval-review")), undefined);
+    const detail = find(plainBar, slotOf("approval-detail"))!;
+    assert.equal(textOf(detail), "ls -la");
+    assert.match(attr(detail, "class") ?? "", /max-h-\[240px\]/);
+  } finally {
+    await view.unmount();
+    store.dispose();
+  }
+});
+
+test("B1c: an answered card keeps what was chosen and folds its diffs to their header lines", () => {
+  const html = renderToStaticMarkup(
+    createElement(
+      I18nContext.Provider,
+      { value: i18nValue("en") },
+      createElement(ApprovalCard, {
+        item: makeApproval("ap1", "t1", 1, {
+          status: "completed",
+          decision: "allow-once",
+          tool: "Edit",
+          detail: "{}",
+          diffs: [
+            makeDiff("/tmp/relay/src/a.ts", ["+folded-away-line"]),
+            makeDiff("/tmp/relay/src/b.ts", ["-also-folded"]),
+          ],
+        }),
+        projectPath: "/tmp/relay",
+        onDecide: () => {},
+      }),
+    ),
+  );
+  assert.match(html, /data-slot="approval-result" data-decision="allow-once"/);
+  assert.equal(html.match(/data-slot="approval-diff"/g)?.length, 2);
+  assert.equal(html.match(/data-slot="diff-toggle"/g)?.length, 2);
+  assert.match(html, /aria-expanded="false"/);
+  assert.match(html, /src\/a\.ts/);
+  assert.doesNotMatch(html, /folded-away-line/);
+  assert.doesNotMatch(html, /also-folded/);
+  assert.doesNotMatch(html, /data-slot="approval-option"/);
 });

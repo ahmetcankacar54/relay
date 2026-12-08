@@ -126,7 +126,8 @@ export interface SessionsStore {
   retrySend(threadId: string, clientMsgId: string): Promise<SendResult>;
   dismissPending(threadId: string, clientMsgId: string): void;
   stop(threadId: string): Promise<void>;
-  resume(threadId: string): Promise<void>;
+  /** `full`: the owner confirmed full access again for the waiting message that runs next. */
+  resume(threadId: string, options?: { full?: boolean }): Promise<void>;
   answerApproval(
     threadId: string,
     itemId: string,
@@ -977,8 +978,14 @@ export function createSessionsStore(
     await client.call("thread.stop", { id: threadId });
   }
 
-  async function resume(threadId: string): Promise<void> {
-    await client.call("thread.resume", { id: threadId });
+  async function resume(
+    threadId: string,
+    options: { full?: boolean } = {},
+  ): Promise<void> {
+    await client.call("thread.resume", {
+      id: threadId,
+      ...(options.full ? { full: true } : {}),
+    });
   }
 
   async function answerApproval(

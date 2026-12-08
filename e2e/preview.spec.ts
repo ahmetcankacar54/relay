@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 // One fixed moment: the sample data (src/preview.ts) is laid out around Date.now, and every page
 // prints relative times ("updated 1 min ago", "resets in 2 h").
@@ -108,3 +108,131 @@ test.describe("sessions narrow", () => {
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
   });
 });
+
+/**
+ * Whether every diff block in a scroller keeps its full height, whether the scroller scrolls, and
+ * whether the last line of the last diff is inside the scroller's box once scrolled to the end.
+ */
+async function reachLines(scroller: Locator) {
+  return scroller.evaluate(async (el) => {
+    const blocks = [...el.querySelectorAll('[data-slot="approval-diff"]')];
+    const clipped = blocks.map(
+      (block) => block.scrollHeight - block.clientHeight,
+    );
+    const scrolls = el.scrollHeight > el.clientHeight;
+    el.scrollTop = el.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+    const lines = blocks.at(-1)?.querySelectorAll("pre > span") ?? [];
+    const last = lines[lines.length - 1]?.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const lastInside =
+      last !== undefined &&
+      last.top >= box.top - 1 &&
+      last.bottom <= box.bottom + 1;
+    return { blocks: blocks.length, clipped, scrolls, lastInside };
+  });
+}
+
+/** Whether the answer buttons are on screen and not inside the scroller. */
+async function buttonsInView(page: Page, actions: Locator, scroller: Locator) {
+  await actions.scrollIntoViewIfNeeded();
+  const box = await actions.boundingBox();
+  const viewport = page.viewportSize();
+  const inside = await scroller.evaluate(
+    (el, target) => el.contains(target),
+    await actions.elementHandle(),
+  );
+  return {
+    inViewport:
+      box !== null &&
+      viewport !== null &&
+      box.y >= 0 &&
+      box.x >= 0 &&
+      box.y + box.height <= viewport.height &&
+      box.x + box.width <= viewport.width,
+    inScroller: inside,
+  };
+}
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+]) {
+  test(`sessions approval: every line of a waiting edit can be reached at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    if (viewport.width < 720) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    await page.getByRole("link", { name: /Run database migration/ }).click();
+
+    const card = page
+      .locator('[data-slot="approval-card"][data-status="in-progress"]')
+      .filter({ has: page.locator('[data-slot="approval-diff"]') })
+      .first();
+    await expect(card).toBeVisible();
+    const scroller = card.locator('[data-slot="approval-scroller"]');
+    const inCard = await reachLines(scroller);
+    expect(inCard.blocks).toBeGreaterThan(0);
+    expect(
+      inCard.clipped.every((gap) => gap <= 1),
+      JSON.stringify(inCard),
+    ).toBe(true);
+    expect(inCard.scrolls).toBe(true);
+    expect(inCard.lastInside).toBe(true);
+    expect(
+      await buttonsInView(
+        page,
+        card.locator('[data-slot="approval-actions"]'),
+        scroller,
+      ),
+    ).toEqual({ inViewport: true, inScroller: false });
+
+    await card.locator('[data-slot="approval-open-larger"]').click();
+    const dialog = page.locator('[data-slot="approval-dialog"]');
+    await expect(dialog).toBeVisible();
+    const dialogScroller = dialog.locator(
+      '[data-slot="approval-dialog-scroller"]',
+    );
+    const inDialog = await reachLines(dialogScroller);
+    expect(inDialog.blocks).toBeGreaterThan(0);
+    expect(
+      inDialog.clipped.every((gap) => gap <= 1),
+      JSON.stringify(inDialog),
+    ).toBe(true);
+    expect(inDialog.scrolls).toBe(true);
+    expect(inDialog.lastInside).toBe(true);
+    expect(
+      await buttonsInView(
+        page,
+        dialog.locator('[data-slot="approval-actions"]'),
+        dialogScroller,
+      ),
+    ).toEqual({ inViewport: true, inScroller: false });
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+
+    // Answered, the diff folds; opened again it keeps its full height.
+    const id = await card.getAttribute("data-item-id");
+    const answered = page.locator(
+      `[data-slot="approval-card"][data-item-id="${id}"]`,
+    );
+    // The page clock is fixed, so let the click guard of the card run out.
+    await page.clock.runFor(1000);
+    await answered
+      .locator('[data-slot="approval-option"][data-choice="allow-once"]')
+      .click();
+    await expect(answered).toHaveAttribute("data-status", "completed");
+    await answered.locator('[data-slot="diff-toggle"]').first().click();
+    const reopened = await reachLines(
+      answered.locator('[data-slot="approval-scroller"]'),
+    );
+    expect(
+      reopened.clipped.every((gap) => gap <= 1),
+      JSON.stringify(reopened),
+    ).toBe(true);
+    expect(reopened.lastInside).toBe(true);
+  });
+}

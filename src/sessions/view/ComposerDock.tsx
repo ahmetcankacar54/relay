@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertCircle, Info, X } from "lucide-react";
+import { AlertCircle, Info, ShieldAlert, X } from "lucide-react";
 import type {
   ApprovalChoice,
   Failure,
@@ -14,9 +14,9 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { useI18n } from "@/data/i18n";
+import { useI18n, type T } from "@/data/i18n";
 import { ApprovalCard } from "./ApprovalCard";
-import { failureBannerText } from "./labels";
+import { accessModeLabel, failureBannerText } from "./labels";
 import { QuestionCard } from "./QuestionCard";
 
 const MAX_VISIBLE_QUEUED_CHIPS = 3;
@@ -28,6 +28,19 @@ export function firstLineOf(text: string): string {
     .map((part) => part.trim())
     .find((part) => part.length > 0);
   return line ?? text.trim();
+}
+
+/** Marks a queued message that asks for full access (text beside the tone, never tone alone). */
+function FullAccessTag({ t }: { t: T }) {
+  return (
+    <span
+      data-slot="queued-full-access"
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-warn/40 bg-warn/10 px-1 text-2xs font-medium text-warn-foreground"
+    >
+      <ShieldAlert aria-hidden="true" className="size-3 shrink-0" />
+      {accessModeLabel("full", t)}
+    </span>
+  );
 }
 
 export interface ComposerDockProps {
@@ -54,6 +67,9 @@ export interface ComposerDockProps {
   onResume: () => void;
   onOpenAccounts?: () => void;
   onTryAgain?: () => void;
+  /** For the paths of an approval's diffs. */
+  projectPath?: string;
+  homeDir?: string;
 }
 
 /**
@@ -84,6 +100,8 @@ export function ComposerDock({
   onResume,
   onOpenAccounts,
   onTryAgain,
+  projectPath,
+  homeDir,
 }: ComposerDockProps) {
   const { t, language } = useI18n();
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
@@ -244,6 +262,8 @@ export function ComposerDock({
               locked={approvalLockedFor(oldestApproval.id)}
               error={approvalErrorFor(oldestApproval.id)}
               onDecide={onDecideApproval}
+              projectPath={projectPath}
+              homeDir={homeDir}
             />
           </div>
         )}
@@ -272,6 +292,7 @@ export function ComposerDock({
                   >
                     {summary}
                   </span>
+                  {msg.options.access === "full" && <FullAccessTag t={t} />}
                   <Button
                     type="button"
                     variant="ghost"
@@ -334,6 +355,9 @@ export function ComposerDock({
                           >
                             {summary}
                           </span>
+                          {msg.options.access === "full" && (
+                            <FullAccessTag t={t} />
+                          )}
                           <Button
                             type="button"
                             variant="ghost"

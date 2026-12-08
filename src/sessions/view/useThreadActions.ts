@@ -47,7 +47,15 @@ export interface UseThreadActionsParams {
   stopActionRef?: RefObject<(() => void) | null>;
   draftState: ThreadDraftState;
   composerOptions: ComposerOptionsState;
+  /** Why a message must not be sent now (shown under the composer, the engine is not called). */
+  sendBlockedReason?: () => string | undefined;
+  /** An engine error in the page's own words where it has them; the text as it came otherwise. */
+  describeError?: (message: string) => string;
 }
+
+const asIs = (message: string) => message;
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
 
 export function useThreadActions({
   store,
@@ -61,6 +69,8 @@ export function useThreadActions({
   stopActionRef,
   draftState,
   composerOptions,
+  sendBlockedReason,
+  describeError = asIs,
 }: UseThreadActionsParams) {
   const {
     draft,
@@ -118,10 +128,10 @@ export function useThreadActions({
       ) {
         return;
       }
-      const message = error instanceof Error ? error.message : String(error);
+      const message = describeError(errorText(error));
       setActionError({ id: ++errorSeqRef.current, action, message });
     },
-    [store],
+    [store, describeError],
   );
 
   const clearActionErrorFor = useCallback((action: ThreadActionKind) => {
@@ -190,6 +200,12 @@ export function useThreadActions({
         return false;
       }
 
+      const blocked = sendBlockedReason?.();
+      if (blocked) {
+        setComposerError(blocked);
+        return false;
+      }
+
       const sendThreadId = threadId;
       const sendKey = threadDraftKey(sendThreadId);
       const currentAccess = draftOptions.access;
@@ -213,7 +229,11 @@ export function useThreadActions({
         if (!result.ok) {
           store.dismissPending(sendThreadId, result.clientMsgId);
           if (store.getSnapshot().openThreadId === sendThreadId) {
-            setComposerError(result.error);
+            setComposerError(
+              result.error === undefined
+                ? undefined
+                : describeError(result.error),
+            );
           }
           return false;
         }
@@ -260,6 +280,8 @@ export function useThreadActions({
       setDraft,
       setComposerError,
       setThreadDraft,
+      sendBlockedReason,
+      describeError,
       store,
     ],
   );
@@ -454,15 +476,18 @@ export function useThreadActions({
     };
   }, [stopActionRef, handleStop]);
 
-  async function handleResume() {
-    if (!threadId || resuming) return;
+  /** `full`: the owner confirmed full access again. Gives the engine's error text when it refused. */
+  async function handleResume(full = false): Promise<string | undefined> {
+    if (!threadId || resuming) return undefined;
     const targetThreadId = threadId;
     setResuming(true);
     try {
-      await store.resume(targetThreadId);
+      await store.resume(targetThreadId, full ? { full: true } : {});
       clearActionErrorFor("resume");
+      return undefined;
     } catch (error) {
       reportActionError("resume", error, targetThreadId);
+      return errorText(error);
     } finally {
       setResuming(false);
     }

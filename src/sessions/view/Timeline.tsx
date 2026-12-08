@@ -154,6 +154,8 @@ export function Timeline({
                     onDecide={(itemId, choice) =>
                       void responses.handleDecideApproval(itemId, choice)
                     }
+                    projectPath={projectPath}
+                    homeDir={homeDir}
                   />
                 );
               }
