@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/data/i18n";
+import { ChangesButton } from "./ChangesButton";
 import { agentLabel } from "./labels";
 
 export interface ThreadHeaderProps {
@@ -63,6 +64,7 @@ export function ThreadHeader({
         data-tauri-drag-region="false"
         className="flex shrink-0 items-center gap-1"
       >
+        <ChangesButton threadId={thread.id} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button

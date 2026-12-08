@@ -110,6 +110,8 @@ export function AccessPickerContent({
 export interface FullAccessDialogProps {
   open: boolean;
   returnMode: AccessMode;
+  /** The start of a waiting message that will run once confirmed (shown as text). */
+  quote?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -117,6 +119,7 @@ export interface FullAccessDialogProps {
 export function FullAccessDialog({
   open,
   returnMode,
+  quote,
   onCancel,
   onConfirm,
 }: FullAccessDialogProps) {
@@ -145,6 +148,16 @@ export function FullAccessDialog({
             })}
           </DialogDescription>
         </DialogHeader>
+        {quote !== undefined && (
+          <div data-slot="full-access-quote" className="flex flex-col gap-1">
+            <span className="text-2xs font-medium text-muted-foreground">
+              {t("sessions.fullAccessWaitingMessage")}
+            </span>
+            <p className="rounded-sm border border-border bg-muted px-3 py-2 text-xs whitespace-pre-wrap break-words text-foreground">
+              {quote}
+            </p>
+          </div>
+        )}
         <DialogFooter>
           <Button
             ref={cancelRef}

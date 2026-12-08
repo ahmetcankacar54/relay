@@ -3,6 +3,7 @@ import type {
   Agent,
   AgentInfo,
   ApprovalChoice,
+  Changes,
   Cursor,
   Envelope,
   Item,
@@ -22,6 +23,13 @@ import { randomUuid } from "../id";
 import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import { isActiveThreadState } from "../lib/threads";
+import {
+  createChangesController,
+  systemClock,
+  withoutThreadChanges,
+  type ChangesEntry,
+  type StoreClock,
+} from "./changes";
 
 export interface PendingMessage {
   clientMsgId: string;
@@ -71,6 +79,15 @@ export interface SessionsState {
   agents: AgentInfo[];
   models: Record<string, ModelsCacheEntry>;
   accounts: Partial<Record<Agent, AccountsCacheEntry>>;
+  /** What `changes.get` last answered, per thread. */
+  changes: Record<string, ChangesEntry>;
+  /** Threads whose Changes panel is open; kept while the page lives, never stored. */
+  changesOpen: Record<string, boolean>;
+}
+
+export interface SessionsStoreOptions {
+  /** Time and timers; the system's by default. */
+  clock?: StoreClock;
 }
 
 export interface SendResult {
@@ -109,7 +126,8 @@ export interface SessionsStore {
   retrySend(threadId: string, clientMsgId: string): Promise<SendResult>;
   dismissPending(threadId: string, clientMsgId: string): void;
   stop(threadId: string): Promise<void>;
-  resume(threadId: string): Promise<void>;
+  /** `full`: the owner confirmed full access again for the waiting message that runs next. */
+  resume(threadId: string, options?: { full?: boolean }): Promise<void>;
   answerApproval(
     threadId: string,
     itemId: string,
@@ -123,6 +141,10 @@ export interface SessionsStore {
   removeQueued(threadId: string, messageId: string): Promise<void>;
   loadModels(agent: Agent, accountId?: string): Promise<Model[]>;
   loadAccounts(agent: Agent): Promise<AccountInfo[]>;
+  /** Asks for a thread's changes; a call while one runs joins it. */
+  loadChanges(threadId: string): Promise<Changes>;
+  /** Opens or closes a thread's Changes panel; opening it while the thread is open fetches. */
+  setChangesOpen(threadId: string, open: boolean): void;
 }
 
 export function modelsCacheKey(agent: Agent, accountId?: string): string {
@@ -236,7 +258,10 @@ function reconcilePendingWithItems(
   return copy;
 }
 
-export function createSessionsStore(client: SessionsClient): SessionsStore {
+export function createSessionsStore(
+  client: SessionsClient,
+  options: SessionsStoreOptions = {},
+): SessionsStore {
   let state: SessionsState = {
     ready: false,
     loading: false,
@@ -247,6 +272,8 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     agents: [],
     models: {},
     accounts: {},
+    changes: {},
+    changesOpen: {},
   };
 
   const listeners = new Set<() => void>();
@@ -270,6 +297,14 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
       listener();
     }
   }
+
+  const changes = createChangesController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => started,
+  });
 
   function applyOpenOp(open: OpenThreadState, env: Envelope): OpenThreadState {
     const nextCursor: Cursor = { epoch: env.epoch, seq: env.seq };
@@ -329,6 +364,8 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
   ): SessionsState {
     deleteDraft(threadDraftKey(id));
     if (loadLastThreadId() === id) clearLastThreadId();
+    changes.forget(id);
+    current = withoutThreadChanges(current, id);
     const threads = current.threads.filter((t) => t.id !== id);
     const removingOpen =
       current.openThreadId === id || current.openThread?.id === id;
@@ -395,6 +432,11 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
   }
 
   function handleBatch(batch: Batch): void {
+    applyBatch(batch);
+    changes.flush();
+  }
+
+  function applyBatch(batch: Batch): void {
     if (!started) return;
     if (syncing) {
       if (!Array.isArray(batch)) {
@@ -423,6 +465,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
         return;
       }
       if (globalAction === "apply") {
+        changes.observe(env, next);
         next = applyGlobalOp(next, env);
         changed = true;
       }
@@ -579,6 +622,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
 
   function dispose(): void {
     started = false;
+    changes.dispose();
     syncGen += 1;
     openGen += 1;
     syncing = false;
@@ -623,6 +667,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
         ? { ...existing, loading: true, error: undefined }
         : undefined,
     });
+    changes.threadOpened(id);
 
     try {
       const res = await client.call("thread.open", { id });
@@ -933,8 +978,14 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     await client.call("thread.stop", { id: threadId });
   }
 
-  async function resume(threadId: string): Promise<void> {
-    await client.call("thread.resume", { id: threadId });
+  async function resume(
+    threadId: string,
+    options: { full?: boolean } = {},
+  ): Promise<void> {
+    await client.call("thread.resume", {
+      id: threadId,
+      ...(options.full ? { full: true } : {}),
+    });
   }
 
   async function answerApproval(
@@ -1093,5 +1144,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     removeQueued,
     loadModels,
     loadAccounts,
+    loadChanges: (threadId) => changes.load(threadId),
+    setChangesOpen: (threadId, open) => changes.setOpen(threadId, open),
   };
 }

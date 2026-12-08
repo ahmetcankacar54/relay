@@ -11,6 +11,9 @@ import type {
   ApprovalOption,
   Attachment,
   Capabilities,
+  ChangedFile,
+  Changes,
+  ChangeStatus,
   Cursor,
   Enforcer,
   Envelope,
@@ -188,6 +191,7 @@ const itemKindSchema = z.discriminatedUnion("type", [
     type: z.literal("approval"),
     tool: z.string(),
     detail: z.string(),
+    diffs: z.array(fileDiffSchema).optional(),
     options: z.array(approvalOptionSchema),
     decision: approvalChoiceSchema.optional(),
   }),
@@ -263,6 +267,7 @@ const itemSchema = z.discriminatedUnion("type", [
     type: z.literal("approval"),
     tool: z.string(),
     detail: z.string(),
+    diffs: z.array(fileDiffSchema).optional(),
     options: z.array(approvalOptionSchema),
     decision: approvalChoiceSchema.optional(),
   }),
@@ -442,6 +447,30 @@ const envelopeSchema = z.discriminatedUnion("op", [
   }),
 ]);
 
+const changeStatusSchema = z.enum([
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+  "untracked",
+]);
+
+const changedFileSchema = z.strictObject({
+  path: z.string(),
+  oldPath: z.string().optional(),
+  status: changeStatusSchema,
+  added: z.number().int().nonnegative().optional(),
+  removed: z.number().int().nonnegative().optional(),
+});
+
+const changesSchema = z.strictObject({
+  repository: z.boolean(),
+  hidden: z.boolean(),
+  files: z.array(changedFileSchema),
+  diff: z.string(),
+  truncated: z.boolean(),
+});
+
 const wireSamplesSchema = z.strictObject({
   agents: z.array(agentSchema),
   accessModes: z.array(accessModeSchema),
@@ -480,6 +509,7 @@ const wireSamplesSchema = z.strictObject({
   cursor: cursorSchema,
   ops: z.array(opSchema),
   envelopes: z.array(envelopeSchema),
+  changes: changesSchema,
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
@@ -524,7 +554,13 @@ const typeParityChecks: [
   MutuallyAssignable<z.infer<typeof opSchema>, Op>,
   MutuallyAssignable<z.infer<typeof envelopeBaseSchema>, EnvelopeBase>,
   MutuallyAssignable<z.infer<typeof envelopeSchema>, Envelope>,
+  MutuallyAssignable<z.infer<typeof changeStatusSchema>, ChangeStatus>,
+  MutuallyAssignable<z.infer<typeof changedFileSchema>, ChangedFile>,
+  MutuallyAssignable<z.infer<typeof changesSchema>, Changes>,
 ] = [
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -593,4 +629,20 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   assert.equal("error" in parsed.threadMinimal, false);
   assert.equal("resetsAt" in parsed.failureMinimal, false);
   assert.deepEqual(parsed.turnUsageMinimal, {});
+
+  // changes.get: every status appears; `oldPath` only on a renamed file; no counts on an
+  // untracked file (never opened) or a binary one.
+  const { changes } = parsed;
+  assert.equal(new Set(changes.files.map((f) => f.status)).size, 5);
+  for (const file of changes.files) {
+    assert.equal("oldPath" in file, file.status === "renamed", file.path);
+    if (file.status === "untracked") {
+      assert.equal("added" in file, false);
+      assert.equal("removed" in file, false);
+    }
+    assert.equal("added" in file, "removed" in file, file.path);
+  }
+  assert.ok(
+    changes.files.some((f) => f.status !== "untracked" && !("added" in f)),
+  );
 });

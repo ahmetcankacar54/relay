@@ -1,17 +1,26 @@
-import { useEffect, useState } from "react";
-import { Check, ShieldAlert, ShieldOff, X } from "lucide-react";
-import type { ApprovalChoice, Item } from "../../../shared/sessions";
+import { useState, type ReactNode } from "react";
+import { Check, Maximize2, ShieldAlert, ShieldOff, X } from "lucide-react";
+import type { ApprovalChoice } from "../../../shared/sessions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
-import { approvalChoiceLabel, approvalDecisionLabel } from "./labels";
+import { ApprovalDialog } from "./ApprovalDialog";
+import {
+  ApprovalActions,
+  ApprovalContent,
+  ApprovalDiffSummary,
+  ApprovalResult,
+  approvalDiffs,
+  hasApprovalContent,
+  type ApprovalItem,
+} from "./ApprovalParts";
+import { useClickGuard } from "./useClickGuard";
 
-/** Minimum time an approval card must be visible before its buttons accept clicks. */
-export const APPROVAL_CLICK_GUARD_MS = 400;
+export { APPROVAL_CLICK_GUARD_MS } from "./useClickGuard";
 
 export interface ApprovalCardProps {
-  item: Extract<Item, { type: "approval" }>;
+  item: ApprovalItem;
   placement?: "timeline" | "bar";
   /** Whether "Allow once" renders as the page's primary button while waiting. */
   primaryAction?: boolean;
@@ -22,6 +31,9 @@ export interface ApprovalCardProps {
   /** Quiet error line shown under the card when answering failed. */
   error?: string;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
+  /** For the paths of the approval's diffs. */
+  projectPath?: string;
+  homeDir?: string;
 }
 
 export function ApprovalCard({
@@ -32,56 +44,65 @@ export function ApprovalCard({
   locked = false,
   error,
   onDecide,
+  projectPath,
+  homeDir,
 }: ApprovalCardProps) {
   const { t } = useI18n();
   const isWaiting = item.status === "in-progress";
-
-  const [guard, setGuard] = useState<{
-    itemId: string;
-    shownAt: number;
-    armed: boolean;
-  }>(() => ({
-    itemId: item.id,
-    shownAt: Date.now(),
-    armed: false,
-  }));
-
-  const currentShownAt = guard.itemId === item.id ? guard.shownAt : Date.now();
-  const isArmedByTimer = guard.itemId === item.id && guard.armed;
-
-  useEffect(() => {
-    if (!isWaiting) return;
-    const shownAt = Date.now();
-    setGuard({ itemId: item.id, shownAt, armed: false });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = (ms: number) => {
-      timer = setTimeout(() => {
-        const elapsed = Date.now() - shownAt;
-        if (elapsed > 0 && elapsed < APPROVAL_CLICK_GUARD_MS) {
-          schedule(APPROVAL_CLICK_GUARD_MS - elapsed);
-          return;
-        }
-        setGuard((prev) =>
-          prev.itemId === item.id ? { ...prev, armed: true } : prev,
-        );
-      }, ms);
-    };
-    schedule(APPROVAL_CLICK_GUARD_MS);
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [item.id, isWaiting]);
+  const guard = useClickGuard(item.id, isWaiting);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const diffs = approvalDiffs(item);
+  const shortBar = placement === "bar" && diffs.length > 0;
 
   function handleOptionClick(choice: ApprovalChoice) {
-    if (!isWaiting || locked) return;
-    const armedNow =
-      isArmedByTimer || Date.now() - currentShownAt >= APPROVAL_CLICK_GUARD_MS;
-    if (!armedNow) return;
+    if (!isWaiting || locked || !guard.canClick()) return;
     onDecide(item.id, choice);
   }
 
   const showCounter =
     isWaiting && pendingPosition !== undefined && pendingPosition.total > 1;
+
+  let body: ReactNode;
+  if (shortBar) {
+    // The bar repeats a waiting approval: for a file change it names the files and opens the
+    // whole change in the dialog; the card in the timeline shows it in full too.
+    // It allows nothing itself: allowing happens where the whole change is on screen.
+    body = (
+      <ApprovalDiffSummary
+        diffs={diffs}
+        projectPath={projectPath}
+        homeDir={homeDir}
+      />
+    );
+  } else if (placement === "bar") {
+    body = (
+      <pre
+        data-slot="approval-detail"
+        className={cn(
+          "max-h-[240px] overflow-auto rounded-sm border border-border p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground",
+          isWaiting ? "bg-card" : "bg-muted",
+        )}
+      >
+        {item.detail}
+      </pre>
+    );
+  } else if (hasApprovalContent(item)) {
+    body = (
+      <div
+        data-slot="approval-scroller"
+        role="region"
+        aria-label={`${t("sessions.roleApproval")} ${item.tool}`}
+        tabIndex={0}
+        className="max-h-80 space-y-2 overflow-auto rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      >
+        <ApprovalContent
+          item={item}
+          projectPath={projectPath}
+          homeDir={homeDir}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -132,89 +153,67 @@ export function ApprovalCard({
               {item.tool}
             </span>
           </div>
-          {showCounter && (
-            <Badge
-              variant="secondary"
-              data-slot="approval-counter"
-              className="shrink-0 tabular-nums"
-            >
-              {t("sessions.pendingOf", {
-                current: pendingPosition.current,
-                total: pendingPosition.total,
-              })}
-            </Badge>
-          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {showCounter && (
+              <Badge
+                variant="secondary"
+                data-slot="approval-counter"
+                className="shrink-0 tabular-nums"
+              >
+                {t("sessions.pendingOf", {
+                  current: pendingPosition.current,
+                  total: pendingPosition.total,
+                })}
+              </Badge>
+            )}
+            {placement === "timeline" && hasApprovalContent(item) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                data-slot="approval-open-larger"
+                aria-label={t("sessions.approvalOpenLarger")}
+                title={t("sessions.approvalOpenLarger")}
+                onClick={() => setDialogOpen(true)}
+              >
+                <Maximize2 aria-hidden="true" className="size-3.5" />
+              </Button>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-col gap-2">
-          <pre
-            data-slot="approval-detail"
-            className={cn(
-              "max-h-[240px] overflow-auto rounded-sm border border-border p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground",
-              isWaiting ? "bg-card" : "bg-muted",
-            )}
-          >
-            {item.detail}
-          </pre>
-
-          {isWaiting ? (
-            <div
-              data-slot="approval-actions"
-              className="flex flex-wrap items-center gap-1.5"
+          {body}
+          {isWaiting && shortBar ? (
+            <ApprovalActions
+              item={item}
+              primaryAction={false}
+              locked={locked}
+              armed={guard.armed}
+              onChoose={handleOptionClick}
+              only={["deny"]}
             >
-              {item.options.map((option) => (
-                <Button
-                  key={option.id}
-                  type="button"
-                  variant={
-                    option.choice === "allow-once" && primaryAction
-                      ? "default"
-                      : "outline"
-                  }
-                  size="sm"
-                  disabled={locked}
-                  data-slot="approval-option"
-                  data-choice={option.choice}
-                  data-armed={isArmedByTimer ? "true" : "false"}
-                  onClick={() => handleOptionClick(option.choice)}
-                >
-                  {approvalChoiceLabel(option.choice, t)}
-                </Button>
-              ))}
-            </div>
-          ) : item.decision ? (
-            <p
-              data-slot="approval-result"
-              data-decision={item.decision}
-              className="flex items-center gap-1.5 text-xs text-muted-foreground"
-            >
-              {item.decision === "deny" ? (
-                <X aria-hidden="true" className="size-3.5 shrink-0 text-crit" />
-              ) : (
-                <Check
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-ok-foreground"
-                />
-              )}
-              <span>{approvalDecisionLabel(item.decision, t)}</span>
-            </p>
-          ) : item.status === "cancelled" ? (
-            <p
-              data-slot="approval-result"
-              data-decision="cancelled"
-              className="text-xs text-muted-foreground"
-            >
-              {t("sessions.noLongerNeeded")}
-            </p>
-          ) : item.status === "failed" ? (
-            <p
-              data-slot="approval-result"
-              data-decision="failed"
-              className="text-xs text-crit"
-            >
-              {t("sessions.itemStatusFailed")}
-            </p>
-          ) : null}
+              <Button
+                type="button"
+                variant={primaryAction ? "default" : "outline"}
+                size="sm"
+                data-slot="approval-review"
+                onClick={() => setDialogOpen(true)}
+              >
+                {t("sessions.approvalReview")}
+              </Button>
+            </ApprovalActions>
+          ) : isWaiting ? (
+            <ApprovalActions
+              item={item}
+              primaryAction={primaryAction}
+              locked={locked}
+              armed={guard.armed}
+              onChoose={handleOptionClick}
+            />
+          ) : (
+            <ApprovalResult item={item} />
+          )}
         </div>
       </div>
 
@@ -226,6 +225,19 @@ export function ApprovalCard({
         >
           {error}
         </p>
+      )}
+
+      {(placement === "timeline" || shortBar) && (
+        <ApprovalDialog
+          item={item}
+          open={dialogOpen}
+          onOpenChange={setDialogOpen}
+          locked={locked}
+          error={error}
+          onDecide={onDecide}
+          projectPath={projectPath}
+          homeDir={homeDir}
+        />
       )}
     </div>
   );

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
     Capabilities, Cursor, Enforcer, Envelope, Failure, FailureClass, FileDiff, Item, ItemKind,
@@ -50,6 +51,7 @@ struct WireSamples {
     cursor: Cursor,
     ops: Vec<Op>,
     envelopes: Vec<Envelope>,
+    changes: Changes,
 }
 
 fn samples() -> WireSamples {
@@ -480,6 +482,34 @@ fn samples() -> WireSamples {
         cursor,
         ops,
         envelopes,
+        changes: changes_sample(),
+    }
+}
+
+/// A `changes.get` answer with a renamed, an added, a deleted, an untracked and a binary file.
+fn changes_sample() -> Changes {
+    let file = |path: &str, status, counts: Option<(u32, u32)>| ChangedFile {
+        path: path.to_string(),
+        old_path: None,
+        status,
+        added: counts.map(|(added, _)| added),
+        removed: counts.map(|(_, removed)| removed),
+    };
+    Changes {
+        repository: true,
+        hidden: false,
+        files: vec![
+            ChangedFile {
+                old_path: Some("src/old name.rs".to_string()),
+                ..file("src/new name.rs", ChangeStatus::Renamed, Some((2, 1)))
+            },
+            file("src/added.rs", ChangeStatus::Added, Some((3, 0))),
+            file("docs/gone.md", ChangeStatus::Deleted, Some((0, 4))),
+            file("notes.txt", ChangeStatus::Untracked, None),
+            file("assets/logo.png", ChangeStatus::Modified, None),
+        ],
+        diff: "diff --git a/src/added.rs b/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1,3 @@\n+fn main() {\n+    println!(\"hi\");\n+}\n".to_string(),
+        truncated: false,
     }
 }
 

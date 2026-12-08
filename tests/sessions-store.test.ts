@@ -1475,3 +1475,271 @@ test("a late loadEarlier answer after thread-remove does not restore the thread,
     store.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Changes panel
+
+/** A clock whose time moves only when the test says so; timers run as it passes them. */
+function fakeClock(start = 1_000_000) {
+  let now = start;
+  let nextId = 1;
+  const timers: { id: number; at: number; run: () => void }[] = [];
+  return {
+    clock: {
+      now: () => now,
+      setTimeout(run: () => void, ms: number) {
+        const id = nextId++;
+        timers.push({ id, at: now + ms, run });
+        return id;
+      },
+      clearTimeout(handle: unknown) {
+        const at = timers.findIndex((timer) => timer.id === handle);
+        if (at >= 0) timers.splice(at, 1);
+      },
+    },
+    advance(ms: number) {
+      now += ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const due = timers[0];
+        if (!due || due.at > now) break;
+        timers.shift();
+        due.run();
+      }
+    },
+    pending: () => timers.length,
+  };
+}
+
+function sampleChanges(path: string): SessionsMethods["changes.get"]["result"] {
+  return {
+    repository: true,
+    hidden: false,
+    files: [{ path, status: "modified", added: 1, removed: 1 }],
+    diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`,
+    truncated: false,
+  };
+}
+
+function editStep(id: string, threadId: string, seq: number): Item {
+  return {
+    id,
+    threadId,
+    seq,
+    turn: 1,
+    status: "completed",
+    type: "tool-call",
+    tool: "edit",
+    title: "edit src/a.ts",
+    input: "src/a.ts",
+    truncated: false,
+    diffs: [
+      {
+        path: "src/a.ts",
+        patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        added: 1,
+        removed: 1,
+      },
+    ],
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function changesScript(initialState: Thread["state"]) {
+  const script = scriptedClient();
+  const p1 = makeProject("p1");
+  const threads = [
+    makeThread("t1", "p1", { state: initialState, turn: 1 }),
+    makeThread("t2", "p1"),
+  ];
+  script.on("state.get", () => ({
+    projects: [p1],
+    threads,
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.open", ({ id }) => ({
+    thread: threads.find((t) => t.id === id)!,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  let answer = 0;
+  let fail = false;
+  script.on("changes.get", () => {
+    answer += 1;
+    if (fail) throw new SessionsError("internal", "git did not answer");
+    return sampleChanges(`answer-${answer}.ts`);
+  });
+  let seq = 5;
+  return {
+    script,
+    changeCalls: () =>
+      script.calls.filter((call) => call.method === "changes.get").length,
+    failNext(on: boolean) {
+      fail = on;
+    },
+    turn(state: Thread["state"]) {
+      seq += 1;
+      script.push([
+        {
+          epoch: "e1",
+          seq,
+          op: "thread-upsert",
+          thread: makeThread("t1", "p1", { state, turn: 1 }),
+        },
+      ]);
+    },
+    edit(id: string) {
+      seq += 1;
+      script.push([
+        {
+          epoch: "e1",
+          seq,
+          op: "item-upsert",
+          item: editStep(id, "t1", seq),
+        },
+      ]);
+    },
+  };
+}
+
+test("changes: nothing is fetched while the panel is closed, opening fetches, a turn end refetches once, and a failure keeps the last answer", async () => {
+  const run = changesScript("running");
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  await store.start();
+  try {
+    await store.openThread("t1");
+    run.edit("e1");
+    run.turn("idle");
+    await flush();
+    assert.equal(run.changeCalls(), 0, "closed panel: no fetch");
+    assert.equal(store.getSnapshot().changes.t1, undefined);
+
+    store.setChangesOpen("t1", true);
+    assert.equal(run.changeCalls(), 1, "opening fetches");
+    assert.equal(store.getSnapshot().changes.t1?.status, "loading");
+    await flush();
+    const ready = store.getSnapshot().changes.t1;
+    assert.equal(ready?.status, "ready");
+    assert.equal(ready?.result?.files[0].path, "answer-1.ts");
+    assert.equal(typeof ready?.fetchedAt, "number");
+
+    // A turn starting is not a turn ending; the end asks once.
+    run.turn("running");
+    assert.equal(run.changeCalls(), 1);
+    run.turn("idle");
+    assert.equal(run.changeCalls(), 2, "one refetch after the turn ends");
+    await flush();
+    run.turn("idle");
+    assert.equal(
+      run.changeCalls(),
+      2,
+      "an idle thread sent again is no turn end",
+    );
+    assert.equal(
+      store.getSnapshot().changes.t1?.result?.files[0].path,
+      "answer-2.ts",
+    );
+
+    // A failed fetch keeps the last good answer and says it failed.
+    run.failNext(true);
+    run.turn("running");
+    run.turn("idle");
+    await flush();
+    const failed = store.getSnapshot().changes.t1;
+    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.result?.files[0].path, "answer-2.ts");
+    assert.match(failed?.error ?? "", /git did not answer/);
+    run.failNext(false);
+
+    // Two calls while one runs share it.
+    const first = store.loadChanges("t1");
+    const second = store.loadChanges("t1");
+    assert.equal(first, second);
+    await first;
+    assert.equal(run.changeCalls(), 4);
+
+    // Another thread in view: t1's panel is out of view, so its turn end asks nothing.
+    await store.openThread("t2");
+    run.turn("running");
+    run.turn("idle");
+    await flush();
+    assert.equal(run.changeCalls(), 4);
+
+    // Back on t1: its panel was left open, so it asks again.
+    await store.openThread("t1");
+    assert.equal(store.getSnapshot().changesOpen.t1, true);
+    assert.equal(run.changeCalls(), 5);
+    await flush();
+
+    // Closed: nothing more.
+    store.setChangesOpen("t1", false);
+    run.turn("running");
+    run.turn("idle");
+    run.edit("e2");
+    await flush();
+    assert.equal(run.changeCalls(), 5);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("changes: while a turn runs, completed edit steps refetch at most once every 2 s", async () => {
+  const run = changesScript("running");
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  try {
+    await store.openThread("t1");
+    store.setChangesOpen("t1", true);
+    await flush();
+    assert.equal(run.changeCalls(), 1);
+
+    // Edits right after a fetch wait until 2 s have passed, and many edits make one fetch.
+    time.advance(100);
+    run.edit("e1");
+    run.edit("e2");
+    time.advance(400);
+    run.edit("e3");
+    await flush();
+    assert.equal(run.changeCalls(), 1);
+    assert.equal(time.pending(), 1);
+    time.advance(1_499);
+    assert.equal(run.changeCalls(), 1);
+    time.advance(1);
+    assert.equal(run.changeCalls(), 2, "one fetch 2 s after the last");
+    await flush();
+
+    // An edit long after the last fetch asks at once.
+    time.advance(5_000);
+    run.edit("e4");
+    assert.equal(run.changeCalls(), 3);
+    await flush();
+
+    // A burst of edits over 1.5 s, then the rest of the 2 s: one fetch in all.
+    for (let i = 0; i < 10; i++) {
+      time.advance(150);
+      run.edit(`burst-${i}`);
+      await flush();
+    }
+    assert.equal(run.changeCalls(), 3);
+    time.advance(500);
+    await flush();
+    assert.equal(run.changeCalls(), 4);
+
+    // A turn end does not wait for the pace, and drops the waiting fetch.
+    time.advance(100);
+    run.edit("e5");
+    assert.equal(time.pending(), 1);
+    run.turn("idle");
+    assert.equal(run.changeCalls(), 5);
+    assert.equal(time.pending(), 0);
+    await flush();
+  } finally {
+    store.dispose();
+  }
+});
