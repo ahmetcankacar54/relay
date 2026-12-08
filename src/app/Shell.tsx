@@ -9,7 +9,9 @@ import { Usage } from "@/pages/Usage";
 import { PlanningPage, Settings, SwitchingPage } from "@/pages/Settings";
 import { Accounts } from "@/pages/Accounts";
 import { ProxyPage } from "@/pages/Proxy";
+import { cn } from "@/lib/utils";
 import { Overview } from "@/pages/Overview";
+import { Sessions } from "@/pages/Sessions";
 import { MainWindowPranks } from "@/pranks/useMainWindowPranks";
 import { RelayPrankStage } from "@/pranks/RelayPrankStage";
 import { cardState, cardYields, desktopWorking } from "@/mascot/card-panda";
@@ -27,17 +29,19 @@ export function Shell() {
   const relay = useRelay();
   const { t, language } = useI18n();
   const [page, go] = useHashRoute();
-  // A narrow window always shows the icon rail; a wider one shows what the user chose.
+  // A narrow window or the Sessions page always shows the icon rail; elsewhere, what the user chose.
   const narrow = useMediaQuery("(max-width: 899px)");
+  const sessions = page === "oturumlar";
+  const forcedRail = narrow || sessions;
   const [sidebar, setSidebar] = useSidebarSize();
-  const compact = narrow || sidebar.collapsed;
-  const sidebarRef = useRef({ sidebar, narrow });
+  const compact = forcedRail || sidebar.collapsed;
+  const sidebarRef = useRef({ sidebar, forced: forcedRail });
   useEffect(() => {
-    sidebarRef.current = { sidebar, narrow };
+    sidebarRef.current = { sidebar, forced: forcedRail };
   });
-  // A narrow window always shows the rail, so the toggle would only flip a hidden, saved state.
+  // When the rail is forced, the toggle would only flip a hidden, saved state.
   const toggleSidebar = () => {
-    const { sidebar: current, narrow: forced } = sidebarRef.current;
+    const { sidebar: current, forced } = sidebarRef.current;
     if (!forced) setSidebar({ ...current, collapsed: !current.collapsed });
   };
   // The page toolbar shows its bottom edge once content scrolls under it.
@@ -127,8 +131,8 @@ export function Shell() {
             compact={compact}
             width={sidebar.width}
             collapsed={compact}
-            onResize={narrow ? undefined : setSidebar}
-            onToggle={narrow ? undefined : toggleSidebar}
+            onResize={forcedRail ? undefined : setSidebar}
+            onToggle={forcedRail ? undefined : toggleSidebar}
             panda={<CardPanda view={panda.view} />}
             onPoke={panda.poke}
             status={sidebarStatus(relay.data, relay.desktop)}
@@ -141,18 +145,25 @@ export function Shell() {
             }
           />
           <main
-            className="group/main relative flex min-w-0 flex-1 flex-col overflow-y-auto border-l bg-background"
+            className={cn(
+              "group/main relative flex min-w-0 flex-1 flex-col border-l bg-background",
+              sessions ? "overflow-hidden" : "overflow-y-auto",
+            )}
             ref={mainRef}
             data-scrolled={scrolled || undefined}
             onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}
           >
             <div
               key={page}
-              className="flex flex-1 flex-col animate-in fade-in-0 duration-150 motion-reduce:animate-none"
+              className={cn(
+                "flex flex-1 flex-col animate-in fade-in-0 duration-150 motion-reduce:animate-none",
+                sessions && "min-h-0 overflow-hidden",
+              )}
             >
               {/* Keyed by the page: a page that fails to render clears when another opens. */}
               <ErrorBoundary key={page}>
                 {page === "genel" && <Overview go={go} />}
+                {page === "oturumlar" && <Sessions go={go} />}
                 {page === "hesaplar" && <Accounts />}
                 {page === "proxy" && <ProxyPage />}
                 {page === "gecis" && <SwitchingPage />}

@@ -71,6 +71,16 @@ fn only_the_main_window_and_the_panel_may_invoke() {
         dispatch("relay:sessions-call", &panel),
         Err("Invalid IPC source.".to_owned())
     );
+    let panel_link = Call::new(Sender::Panel, vec![json!("https://example.com")]);
+    assert_eq!(
+        dispatch("relay:sessions-open-link", &panel_link),
+        Err("Invalid IPC source.".to_owned())
+    );
+    let switch_link = Call::new(Sender::Switch, vec![json!("https://example.com")]);
+    assert_eq!(
+        dispatch("relay:sessions-open-link", &switch_link),
+        Err("Invalid IPC source.".to_owned())
+    );
 }
 
 #[test]

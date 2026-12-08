@@ -1,0 +1,1082 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nContext } from "../src/data/i18n";
+import { i18nValue } from "./i18n";
+import { createDemoClient } from "../src/sessions/client/demo";
+import { randomUuid } from "../src/sessions/id";
+import { SessionsPage } from "../src/sessions/view/SessionsPage";
+import type {
+  AgentInfo,
+  Cursor,
+  Item,
+  Message,
+  Model,
+  Project,
+  SessionsMethods,
+  Thread,
+} from "../shared/sessions";
+import {
+  SessionsError,
+  type Batch,
+  type SessionsClient,
+} from "../src/sessions/client/types";
+import {
+  SessionsProvider,
+  createSessionsStore,
+  useSessions,
+} from "../src/sessions/store";
+
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function makeProject(id: string, name = id): Project {
+  return {
+    id,
+    path: `/tmp/${name}`,
+    name,
+    phone: false,
+    createdAt: 1000,
+  };
+}
+
+function makeThread(
+  id: string,
+  projectId: string,
+  overrides: Partial<Thread> = {},
+): Thread {
+  return {
+    id,
+    projectId,
+    agent: "claude",
+    title: id,
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+function makeAgent(agent: AgentInfo["agent"]): AgentInfo {
+  return {
+    agent,
+    available: true,
+    capabilities: {
+      agent,
+      access: [
+        { mode: "read", by: "none" },
+        { mode: "edit", by: "none" },
+      ],
+      images: false,
+      questions: true,
+      interrupt: true,
+      steer: false,
+      resume: true,
+      import: false,
+      accounts: false,
+    },
+  };
+}
+
+interface RecordedCall {
+  method: keyof SessionsMethods;
+  params: unknown;
+}
+
+type Handler<M extends keyof SessionsMethods> = (
+  params: SessionsMethods[M]["params"],
+) => Promise<SessionsMethods[M]["result"]> | SessionsMethods[M]["result"];
+
+function scriptedClient() {
+  const listeners = new Set<(batch: Batch) => void>();
+  const calls: RecordedCall[] = [];
+  const handlers: { [M in keyof SessionsMethods]?: Handler<M> } = {
+    "agents.get": () => ({
+      agents: [makeAgent("claude"), makeAgent("codex")],
+    }),
+  };
+
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      calls.push({ method, params });
+      const handler = handlers[method] as Handler<M> | undefined;
+      if (!handler) {
+        throw new SessionsError("invalid", `No scripted handler for ${method}`);
+      }
+      return await handler(params);
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    client,
+    calls,
+    on<M extends keyof SessionsMethods>(method: M, handler: Handler<M>) {
+      (handlers as Record<string, unknown>)[method] = handler;
+    },
+    push(batch: Batch) {
+      for (const listener of [...listeners]) listener(batch);
+    },
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("applies live operations in order and ignores envelopes at or below the cursor", async () => {
+  const script = scriptedClient();
+  const p1 = makeProject("p1", "alpha");
+  const t1 = makeThread("t1", "p1", { title: "Initial" });
+  const initialItem: Item = {
+    id: "i1",
+    threadId: "t1",
+    seq: 1,
+    turn: 1,
+    status: "in-progress",
+    type: "assistant-message",
+    text: "Hel",
+    truncated: false,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+
+  script.on("state.get", () => ({
+    projects: [p1],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [initialItem],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 7 },
+  }));
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  assert.equal(store.getSnapshot().projects.length, 1);
+  assert.equal(store.getSnapshot().threads[0].title, "Initial");
+
+  // Envelopes at or below cursor (seq 4 and 5) are ignored.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 4,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "Stale 4" }),
+    },
+    {
+      epoch: "e1",
+      seq: 5,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "Stale 5" }),
+    },
+  ]);
+  assert.equal(store.getSnapshot().threads[0].title, "Initial");
+  assert.equal(store.getSnapshot().cursor?.seq, 5);
+
+  // seq 6 and 7 apply in order.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 6,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "Updated 6" }),
+    },
+    {
+      epoch: "e1",
+      seq: 7,
+      op: "project-upsert",
+      project: makeProject("p2", "beta"),
+    },
+  ]);
+  assert.equal(store.getSnapshot().threads[0].title, "Updated 6");
+  assert.equal(store.getSnapshot().projects.length, 2);
+  assert.equal(store.getSnapshot().cursor?.seq, 7);
+
+  // Open thread at cursor seq 7: envelopes <= 7 are ignored for open thread, seq 8 applies.
+  await store.openThread("t1");
+  script.push([
+    {
+      epoch: "e1",
+      seq: 7,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: "DUPLICATE",
+    },
+    {
+      epoch: "e1",
+      seq: 8,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: "lo",
+    },
+  ]);
+
+  const open = store.getSnapshot().openThread;
+  assert.ok(open);
+  assert.equal(open.items[0].type, "assistant-message");
+  assert.equal(open.items[0].text, "Hello");
+  assert.equal(open.cursor.seq, 8);
+  store.dispose();
+});
+
+test("a jump in seq without prev is applied and does not resync", async () => {
+  const script = scriptedClient();
+  let stateGets = 0;
+  let threadOpens = 0;
+  const t1 = makeThread("t1", "p1", { title: "v0" });
+
+  script.on("state.get", () => {
+    stateGets += 1;
+    return {
+      projects: [makeProject("p1")],
+      threads: [t1],
+      cursor: { epoch: "e1", seq: 10 },
+    };
+  });
+  script.on("thread.open", () => {
+    threadOpens += 1;
+    return {
+      thread: t1,
+      items: [
+        {
+          id: "i1",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "in-progress",
+          type: "assistant-message",
+          text: "Hi",
+          truncated: false,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 10 },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+
+  script.push([
+    {
+      epoch: "e1",
+      seq: 25,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "jumped-25" }),
+    },
+    {
+      epoch: "e1",
+      seq: 40,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: " there",
+    },
+  ]);
+  await flush();
+
+  assert.equal(stateGets, 1);
+  assert.equal(threadOpens, 1);
+  assert.equal(store.getSnapshot().threads[0].title, "jumped-25");
+  assert.equal(store.getSnapshot().cursor?.seq, 40);
+  const item = store.getSnapshot().openThread?.items[0];
+  assert.ok(item && item.type === "assistant-message");
+  assert.equal(item.text, "Hi there");
+  assert.equal(store.getSnapshot().openThread?.cursor.seq, 40);
+  store.dispose();
+});
+
+test("a jump with a prev at or below the cursor is applied, and a skipping stream with consistent prev never resyncs", async () => {
+  const script = scriptedClient();
+  let stateGets = 0;
+  let threadOpens = 0;
+  const t1 = makeThread("t1", "p1", { title: "start" });
+
+  script.on("state.get", () => {
+    stateGets += 1;
+    return {
+      projects: [makeProject("p1")],
+      threads: [t1],
+      cursor: { epoch: "e1", seq: 10 },
+    };
+  });
+  script.on("thread.open", () => {
+    threadOpens += 1;
+    return {
+      thread: t1,
+      items: [
+        {
+          id: "i1",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "in-progress",
+          type: "assistant-message",
+          text: "",
+          truncated: false,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 10 },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+
+  // Jump with prev below cursor (prev 6 <= 10), then consistent skipping chain: 15 -> 22 -> 31 -> 50.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 15,
+      prev: 6,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: "a",
+    },
+    {
+      epoch: "e1",
+      seq: 22,
+      prev: 15,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: "b",
+    },
+    {
+      epoch: "e1",
+      seq: 31,
+      prev: 22,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "at-31" }),
+    },
+    {
+      epoch: "e1",
+      seq: 50,
+      prev: 31,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "i1",
+      field: "text",
+      chunk: "c",
+    },
+  ]);
+  await flush();
+
+  assert.equal(stateGets, 1);
+  assert.equal(threadOpens, 1);
+  assert.equal(store.getSnapshot().cursor?.seq, 50);
+  assert.equal(store.getSnapshot().openThread?.cursor.seq, 50);
+  assert.equal(store.getSnapshot().threads[0].title, "at-31");
+  const item = store.getSnapshot().openThread?.items[0];
+  assert.ok(item && item.type === "assistant-message");
+  assert.equal(item.text, "abc");
+  store.dispose();
+});
+
+test("resyncs on prev above global cursor, prev above open thread cursor, epoch change, or explicit resync", async () => {
+  const script = scriptedClient();
+  let stateVersion = 0;
+  let openVersion = 0;
+  const snapshots: Array<{
+    projects: Project[];
+    threads: Thread[];
+    cursor: Cursor;
+    openSeq?: number;
+  }> = [
+    {
+      projects: [makeProject("p1")],
+      threads: [makeThread("t1", "p1", { title: "v0" })],
+      cursor: { epoch: "e1", seq: 10 },
+    },
+    {
+      projects: [makeProject("p1")],
+      threads: [makeThread("t1", "p1", { title: "v1-after-global-loss" })],
+      cursor: { epoch: "e1", seq: 20 },
+      // Open thread snapshot lags behind global cursor so we can test open-thread-only loss next.
+      openSeq: 15,
+    },
+    {
+      projects: [makeProject("p1")],
+      threads: [makeThread("t1", "p1", { title: "v2-after-open-loss" })],
+      cursor: { epoch: "e1", seq: 30 },
+    },
+    {
+      projects: [makeProject("p1"), makeProject("p2")],
+      threads: [makeThread("t1", "p1", { title: "v3-after-epoch" })],
+      cursor: { epoch: "e2", seq: 3 },
+    },
+    {
+      projects: [makeProject("p2")],
+      threads: [makeThread("t1", "p2", { title: "v4-after-resync" })],
+      cursor: { epoch: "e2", seq: 9 },
+    },
+  ];
+
+  script.on("state.get", () => {
+    const snap = snapshots[stateVersion++];
+    return {
+      projects: snap.projects,
+      threads: snap.threads,
+      cursor: snap.cursor,
+    };
+  });
+  script.on("thread.open", () => {
+    const v = openVersion++;
+    const snap = snapshots[Math.min(v, snapshots.length - 1)];
+    return {
+      thread: snap.threads[0],
+      items: [
+        {
+          id: `item-${v}`,
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "completed",
+          type: "assistant-message",
+          text: `snap-${v}`,
+          truncated: false,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      queued: [],
+      more: false,
+      cursor: {
+        epoch: snap.cursor.epoch,
+        seq: snap.openSeq ?? snap.cursor.seq,
+      },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  assert.equal(store.getSnapshot().threads[0].title, "v0");
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "item-0");
+
+  // 1. prev above global cursor (cursor 10, prev 11 > 10) -> resync.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 12,
+      prev: 11,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "lost-global" }),
+    },
+  ]);
+  await flush();
+  assert.equal(store.getSnapshot().threads[0].title, "v1-after-global-loss");
+  assert.equal(store.getSnapshot().cursor?.seq, 20);
+  assert.equal(store.getSnapshot().openThread?.cursor.seq, 15);
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "item-1");
+
+  // 2. prev at or below global cursor (18 <= 20), but above open thread cursor (18 > 15) -> resync.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 21,
+      prev: 18,
+      op: "item-upsert",
+      item: {
+        id: "lost-open",
+        threadId: "t1",
+        seq: 2,
+        turn: 1,
+        status: "completed",
+        type: "assistant-message",
+        text: "lost",
+        truncated: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  ]);
+  await flush();
+  assert.equal(store.getSnapshot().threads[0].title, "v2-after-open-loss");
+  assert.equal(store.getSnapshot().cursor?.seq, 30);
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "item-2");
+
+  // 3. Different epoch (e1 -> e2) -> resync.
+  script.push([
+    {
+      epoch: "e2",
+      seq: 1,
+      prev: 0,
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "new-epoch" }),
+    },
+  ]);
+  await flush();
+  assert.equal(store.getSnapshot().threads[0].title, "v3-after-epoch");
+  assert.deepEqual(store.getSnapshot().cursor, { epoch: "e2", seq: 3 });
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "item-3");
+
+  // 4. Explicit { resync: true }.
+  script.push({ resync: true });
+  await flush();
+  assert.equal(store.getSnapshot().threads[0].title, "v4-after-resync");
+  assert.deepEqual(
+    store.getSnapshot().projects.map((p) => p.id),
+    ["p2"],
+  );
+  assert.deepEqual(store.getSnapshot().cursor, { epoch: "e2", seq: 9 });
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "item-4");
+  store.dispose();
+});
+
+test("envelopes buffered while thread.open is in flight apply jumps and resync when prev exceeds open cursor", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1");
+  let stateGets = 0;
+  let openCalls = 0;
+  let resolveOpen!: (res: SessionsMethods["thread.open"]["result"]) => void;
+
+  script.on("state.get", () => {
+    stateGets += 1;
+    return {
+      projects: [makeProject("p1")],
+      threads: [t1],
+      cursor: { epoch: "e1", seq: stateGets === 1 ? 10 : 30 },
+    };
+  });
+  script.on("thread.open", () => {
+    openCalls += 1;
+    if (openCalls === 1 || openCalls === 2) {
+      return new Promise((resolve) => {
+        resolveOpen = resolve;
+      });
+    }
+    return {
+      thread: t1,
+      items: [
+        {
+          id: "resynced-item",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "completed",
+          type: "assistant-message",
+          text: "fresh",
+          truncated: false,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 30 },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+
+  // First open: buffered envelope jumps seq (10 -> 15) with prev <= open cursor -> applied without resync.
+  const opening1 = store.openThread("t1");
+  script.push([
+    {
+      epoch: "e1",
+      seq: 15,
+      prev: 10,
+      op: "item-upsert",
+      item: {
+        id: "buffered-ok",
+        threadId: "t1",
+        seq: 1,
+        turn: 1,
+        status: "completed",
+        type: "assistant-message",
+        text: "buffered-ok",
+        truncated: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  ]);
+  resolveOpen({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 10 },
+  });
+  await opening1;
+  await flush();
+  assert.equal(stateGets, 1);
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "buffered-ok");
+  assert.equal(store.getSnapshot().openThread?.cursor.seq, 15);
+
+  // Second open: buffered envelope has prev 15 (valid for global cursor 15) > open cursor 12 -> resyncs.
+  const opening2 = store.openThread("t1");
+  script.push([
+    {
+      epoch: "e1",
+      seq: 20,
+      prev: 15,
+      op: "item-upsert",
+      item: {
+        id: "buffered-lost",
+        threadId: "t1",
+        seq: 2,
+        turn: 1,
+        status: "completed",
+        type: "assistant-message",
+        text: "lost",
+        truncated: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  ]);
+  resolveOpen({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 12 },
+  });
+  await opening2;
+  await flush();
+
+  assert.equal(stateGets, 2);
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "resynced-item");
+  store.dispose();
+});
+
+test("randomUuid returns a valid version 4 UUID even when crypto.randomUUID is missing", () => {
+  const original = crypto.randomUUID;
+  Object.defineProperty(crypto, "randomUUID", {
+    configurable: true,
+    value: undefined,
+  });
+  try {
+    const ids = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const id = randomUuid();
+      assert.match(id, UUID_V4_RE);
+      ids.add(id);
+    }
+    assert.equal(ids.size, 20);
+  } finally {
+    Object.defineProperty(crypto, "randomUUID", {
+      configurable: true,
+      value: original,
+    });
+  }
+});
+
+test("ignores item.append for an unknown item without crashing or resyncing", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1");
+  let stateGets = 0;
+  script.on("state.get", () => {
+    stateGets += 1;
+    return {
+      projects: [makeProject("p1")],
+      threads: [t1],
+      cursor: { epoch: "e1", seq: 1 },
+    };
+  });
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+
+  script.push([
+    {
+      epoch: "e1",
+      seq: 2,
+      op: "item-append",
+      threadId: "t1",
+      itemId: "does-not-exist",
+      field: "text",
+      chunk: "orphan chunk",
+    },
+  ]);
+  await flush();
+
+  assert.equal(stateGets, 1);
+  assert.equal(store.getSnapshot().openThread?.items.length, 0);
+  assert.equal(store.getSnapshot().cursor?.seq, 2);
+
+  // A subsequent upsert for that item adds it cleanly.
+  script.push([
+    {
+      epoch: "e1",
+      seq: 3,
+      op: "item-upsert",
+      item: {
+        id: "does-not-exist",
+        threadId: "t1",
+        seq: 1,
+        turn: 1,
+        status: "completed",
+        type: "assistant-message",
+        text: "whole item",
+        truncated: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  ]);
+  assert.equal(store.getSnapshot().openThread?.items.length, 1);
+  const whole = store.getSnapshot().openThread?.items[0];
+  assert.ok(whole && whole.type === "assistant-message");
+  assert.equal(whole.text, "whole item");
+  store.dispose();
+});
+
+test("send shows a pending message with a UUID and replaces it when the stored user message arrives", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1");
+  let resolveSend!: (res: { message: Message; queued: boolean }) => void;
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on(
+    "thread.send",
+    () =>
+      new Promise((resolve) => {
+        resolveSend = resolve;
+      }),
+  );
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+
+  const sendPromise = store.send("t1", "Hello engine");
+
+  // Pending message appears immediately with a UUID before thread.send settles.
+  const pending = store.getSnapshot().pending.t1 ?? [];
+  assert.equal(pending.length, 1);
+  assert.match(pending[0].clientMsgId, UUID_V4_RE);
+  assert.equal(pending[0].text, "Hello engine");
+  assert.equal(pending[0].status, "sending");
+  const sentId = pending[0].clientMsgId;
+
+  const sendCall = script.calls.find((c) => c.method === "thread.send");
+  assert.ok(sendCall);
+  assert.equal(
+    (sendCall.params as SessionsMethods["thread.send"]["params"]).clientMsgId,
+    sentId,
+  );
+
+  resolveSend({
+    queued: false,
+    message: {
+      id: sentId,
+      threadId: "t1",
+      text: "Hello engine",
+      attachments: [],
+      options: { access: "edit" },
+      state: "started",
+      createdAt: 1000,
+    },
+  });
+  await sendPromise;
+
+  // Still pending until the stored user-message item with that clientMsgId arrives.
+  assert.equal(store.getSnapshot().pending.t1?.length, 1);
+
+  script.push([
+    {
+      epoch: "e1",
+      seq: 2,
+      op: "item-upsert",
+      item: {
+        id: "user-item-1",
+        threadId: "t1",
+        seq: 1,
+        turn: 1,
+        status: "completed",
+        type: "user-message",
+        text: "Hello engine",
+        attachments: [],
+        clientMsgId: sentId,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  ]);
+
+  assert.equal((store.getSnapshot().pending.t1 ?? []).length, 0);
+  assert.equal(store.getSnapshot().openThread?.items.length, 1);
+  assert.equal(store.getSnapshot().openThread?.items[0].id, "user-item-1");
+  store.dispose();
+});
+
+test("failed send records the error on the pending entry and retry reuses the exact same clientMsgId", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1");
+  const sentIds: string[] = [];
+  let failOnce = true;
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.send", (params) => {
+    sentIds.push(params.clientMsgId);
+    if (failOnce) {
+      failOnce = false;
+      throw new SessionsError("busy", "Engine is busy.");
+    }
+    script.push([
+      {
+        epoch: "e1",
+        seq: 2,
+        op: "item-upsert",
+        item: {
+          id: "u1",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "completed",
+          type: "user-message",
+          text: params.text,
+          attachments: [],
+          clientMsgId: params.clientMsgId,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      },
+    ]);
+    return {
+      queued: false,
+      message: {
+        id: params.clientMsgId,
+        threadId: "t1",
+        text: params.text,
+        attachments: [],
+        options: { access: "edit" },
+        state: "started",
+        itemId: "u1",
+        createdAt: 1000,
+      },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+
+  const first = await store.send("t1", "Retry me");
+  assert.equal(first.ok, false);
+  const failedEntry = store.getSnapshot().pending.t1?.[0];
+  assert.ok(failedEntry);
+  assert.equal(failedEntry.status, "failed");
+  assert.equal(failedEntry.error, "Engine is busy.");
+
+  const retried = await store.retrySend("t1", failedEntry.clientMsgId);
+  assert.equal(retried.ok, true);
+  assert.equal(sentIds.length, 2);
+  assert.equal(sentIds[0], sentIds[1]);
+  assert.equal((store.getSnapshot().pending.t1 ?? []).length, 0);
+  assert.equal(store.getSnapshot().openThread?.items.length, 1);
+  store.dispose();
+});
+
+test("models cache loads once per agent and accountId and useSessions reads store via useSyncExternalStore", async () => {
+  const script = scriptedClient();
+  let modelCalls = 0;
+  const models: Model[] = [
+    {
+      id: "m1",
+      name: "Model One",
+      efforts: [],
+      isDefault: true,
+      variants: [],
+    },
+  ];
+  script.on("state.get", () => ({
+    projects: [makeProject("p1", "relay")],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+  }));
+  script.on("models.get", () => {
+    modelCalls += 1;
+    return { models };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const r1 = await store.loadModels("claude");
+  const r2 = await store.loadModels("claude");
+  assert.equal(modelCalls, 1);
+  assert.deepEqual(r1, models);
+  assert.deepEqual(r2, models);
+
+  function Probe() {
+    const names = useSessions((s) => s.projects.map((p) => p.name).join(","));
+    return createElement("span", null, names);
+  }
+  const html = renderToStaticMarkup(
+    createElement(SessionsProvider, { store }, createElement(Probe)),
+  );
+  assert.equal(html, "<span>relay</span>");
+  store.dispose();
+});
+
+test("nothing under src/sessions imports forbidden app modules or uses dangerouslySetInnerHTML", () => {
+  const root = path.resolve(import.meta.dirname, "../src/sessions");
+  const walk = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory()
+        ? walk(full)
+        : /\.(ts|tsx)$/.test(entry.name)
+          ? [full]
+          : [];
+    });
+  const forbiddenImport =
+    /from\s+["'](?:@\/|\.\.?\/)+(?:app|pages|panel|data\/relay-context|data\/useRelay)(?:\/|["'])/;
+  const violations: string[] = [];
+  for (const file of walk(root)) {
+    const text = fs.readFileSync(file, "utf8");
+    const rel = path.relative(path.resolve(import.meta.dirname, ".."), file);
+    if (forbiddenImport.test(text)) violations.push(`forbidden import: ${rel}`);
+    if (text.includes("dangerouslySetInnerHTML"))
+      violations.push(`dangerouslySetInnerHTML: ${rel}`);
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("store and bare view render projects, respect pickFolder presence, and escape agent HTML as plain text", async () => {
+  const withPicker = createDemoClient({
+    stepMs: 0,
+    pickFolder: async () => "/tmp/picked",
+  });
+  const withoutPicker = createDemoClient({ stepMs: 0 });
+  const storeWith = createSessionsStore(withPicker);
+  const storeWithout = createSessionsStore(withoutPicker);
+  try {
+    await storeWith.start();
+    await storeWithout.start();
+    await storeWith.openThread("demo-thread-idle");
+
+    const { ThreadList } = await import("../src/sessions/view/ThreadList");
+    const { ThreadView } = await import("../src/sessions/view/ThreadView");
+    const render = (store: typeof storeWith, locale: "en" | "tr") =>
+      renderToStaticMarkup(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue(locale) },
+          createElement(
+            SessionsProvider,
+            { store },
+            createElement(ThreadList),
+            createElement(ThreadView),
+          ),
+        ),
+      );
+
+    const htmlWith = render(storeWith, "en");
+    assert.match(htmlWith, /<h1[^>]*>Sessions<\/h1>/);
+    assert.match(htmlWith, /Add project/);
+    assert.match(htmlWith, /New session/);
+    assert.match(htmlWith, /relay/);
+    assert.match(htmlWith, /storefront/);
+    assert.match(htmlWith, /Add sessions client and store/);
+
+    const htmlWithout = render(storeWithout, "en");
+    assert.doesNotMatch(htmlWithout, /Add project/);
+
+    const htmlTr = render(storeWith, "tr");
+    assert.match(htmlTr, /<h1[^>]*>Oturumlar<\/h1>/);
+    assert.match(htmlTr, /Proje ekle/);
+    assert.match(htmlTr, /Yeni oturum/);
+
+    // Verify SessionsPage mounts cleanly with a client.
+    const pageHtml = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsPage, { client: withoutPicker }),
+      ),
+    );
+    assert.match(pageHtml, /<h1[^>]*>Sessions<\/h1>/);
+
+    // Agent HTML text is rendered as escaped plain text, never raw markup.
+    const { project } = await withoutPicker.call("project.add", {
+      path: "/tmp/xss",
+    });
+    const { thread } = await withoutPicker.call("thread.create", {
+      projectId: project.id,
+      agent: "claude",
+      access: "read",
+      title: "Safety",
+    });
+    await storeWithout.openThread(thread.id);
+    await storeWithout.send(thread.id, "say <img src=x onerror=alert(1)>");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const xssHtml = render(storeWithout, "en");
+    assert.doesNotMatch(xssHtml, /<img\s+src=x/);
+    assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  } finally {
+    storeWith.dispose();
+    storeWithout.dispose();
+    withPicker.shutdown();
+    withoutPicker.shutdown();
+  }
+});

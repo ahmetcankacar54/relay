@@ -1,0 +1,267 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Check, ChevronDown, ShieldAlert } from "lucide-react";
+import type { AccessMode, AccessOffer } from "../../../shared/sessions";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { useI18n } from "@/data/i18n";
+import { cn } from "@/lib/utils";
+import { accessModeLabel, accessOfferNote } from "./labels";
+import { PickerSurface, pickerChipClass } from "./PickerSurface";
+
+export interface AccessPickerContentProps {
+  offers: readonly AccessOffer[];
+  value: AccessMode;
+  onChoose: (mode: AccessMode) => void;
+}
+
+export function AccessPickerContent({
+  offers,
+  value,
+  onChoose,
+}: AccessPickerContentProps) {
+  const { t } = useI18n();
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    const selectedIdx = offers.findIndex((offer) => offer.mode === value);
+    rowRefs.current[selectedIdx >= 0 ? selectedIdx : 0]?.focus();
+  }, [offers, value]);
+
+  function handleKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    if (offers.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      rowRefs.current[Math.min(offers.length - 1, index + 1)]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      rowRefs.current[Math.max(0, index - 1)]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      rowRefs.current[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      rowRefs.current[offers.length - 1]?.focus();
+    }
+  }
+
+  return (
+    <div
+      role="listbox"
+      aria-label={t("sessions.access")}
+      data-slot="access-picker-content"
+      className="flex flex-col gap-0.5 p-1.5"
+    >
+      {offers.map((offer, index) => {
+        const selected = offer.mode === value;
+        return (
+          <button
+            key={offer.mode}
+            ref={(el) => {
+              rowRefs.current[index] = el;
+            }}
+            type="button"
+            role="option"
+            aria-selected={selected}
+            data-slot="access-option"
+            data-access-mode={offer.mode}
+            data-enforcer={offer.by}
+            onClick={() => onChoose(offer.mode)}
+            onKeyDown={(event) => handleKeyDown(event, index)}
+            className={cn(
+              "flex w-full items-start justify-between gap-2 rounded-sm px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
+              selected && "bg-accent/70",
+            )}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-foreground">
+                {accessModeLabel(offer.mode, t)}
+              </div>
+              <p className="mt-0.5 text-2xs text-muted-foreground">
+                {accessOfferNote(offer, t)}
+              </p>
+            </div>
+            <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
+              {selected && (
+                <Check
+                  aria-hidden="true"
+                  className="size-3.5 text-foreground"
+                />
+              )}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface FullAccessDialogProps {
+  open: boolean;
+  returnMode: AccessMode;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function FullAccessDialog({
+  open,
+  returnMode,
+  onCancel,
+  onConfirm,
+}: FullAccessDialogProps) {
+  const { t } = useI18n();
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onCancel();
+      }}
+    >
+      <DialogContent
+        data-slot="full-access-dialog"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          cancelRef.current?.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{t("sessions.fullAccessConfirmTitle")}</DialogTitle>
+          <DialogDescription>
+            {t("sessions.fullAccessConfirmBody", {
+              mode: accessModeLabel(returnMode, t),
+            })}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            ref={cancelRef}
+            type="button"
+            variant="outline"
+            autoFocus
+            data-slot="full-access-cancel"
+            onClick={onCancel}
+          >
+            {t("sessions.cancel")}
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            data-slot="full-access-confirm"
+            onClick={onConfirm}
+          >
+            {t("sessions.useFullAccess")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export interface AccessPickerProps {
+  offers: readonly AccessOffer[];
+  value: AccessMode;
+  returnMode: AccessMode;
+  isNarrow: boolean;
+  disabled?: boolean;
+  onSelect: (mode: AccessMode) => void;
+}
+
+export function AccessPicker({
+  offers,
+  value,
+  returnMode,
+  isNarrow,
+  disabled = false,
+  onSelect,
+}: AccessPickerProps) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const openingConfirmRef = useRef(false);
+
+  if (offers.length === 0) return null;
+
+  const isFull = value === "full";
+  const label = accessModeLabel(value, t);
+
+  const trigger = (
+    <button
+      type="button"
+      disabled={disabled}
+      data-slot="access-chip"
+      data-access-mode={value}
+      aria-label={`${t("sessions.access")}: ${label}`}
+      className={cn(
+        pickerChipClass,
+        isFull &&
+          "border-warn/40 bg-warn/10 text-warn-foreground hover:bg-warn/15",
+      )}
+    >
+      {isFull && (
+        <ShieldAlert aria-hidden="true" className="size-3.5 shrink-0" />
+      )}
+      <span className="truncate">{label}</span>
+      <ChevronDown
+        aria-hidden="true"
+        className="size-3 shrink-0 text-muted-foreground"
+      />
+    </button>
+  );
+
+  return (
+    <>
+      <PickerSurface
+        open={open}
+        onOpenChange={setOpen}
+        onCloseAutoFocus={(event) => {
+          if (openingConfirmRef.current) {
+            event.preventDefault();
+            openingConfirmRef.current = false;
+          }
+        }}
+        isNarrow={isNarrow}
+        title={t("sessions.access")}
+        appliesNote={t("sessions.appliesNextMessage")}
+        slot="access-picker"
+        trigger={trigger}
+        popoverClassName="w-80 max-w-[calc(100vw-2rem)]"
+      >
+        <AccessPickerContent
+          offers={offers}
+          value={value}
+          onChoose={(mode) => {
+            if (mode === "full") {
+              openingConfirmRef.current = true;
+              setOpen(false);
+              setConfirmOpen(true);
+            } else {
+              setOpen(false);
+              onSelect(mode);
+            }
+          }}
+        />
+      </PickerSurface>
+
+      <FullAccessDialog
+        open={confirmOpen}
+        returnMode={returnMode}
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={() => {
+          setConfirmOpen(false);
+          onSelect("full");
+        }}
+      />
+    </>
+  );
+}

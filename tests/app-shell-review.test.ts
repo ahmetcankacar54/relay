@@ -233,7 +233,7 @@ test("the theme declares color-scheme and a success text colour", () => {
 // 9. Page shortcuts stay inside an open dialog.
 test("page shortcuts are ignored while a dialog is open", () => {
   const key = { key: "2", metaKey: true, ctrlKey: false };
-  assert.equal(shortcutPage(key), "hesaplar");
+  assert.equal(shortcutPage(key), "oturumlar");
   assert.equal(shortcutPage(key, true), undefined);
   assert.equal(shortcutPage({ ...key, key: "," }, true), undefined);
 });

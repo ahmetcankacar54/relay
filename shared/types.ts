@@ -844,6 +844,8 @@ export interface RelayAPI {
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown>;
+  /** Opens a validated http or https link from a session in the default browser. */
+  sessionsOpenLink(url: string): Promise<void>;
   /** Subscribes to live batches of operations pushed from the sessions engine. */
   onSessions(listener: (batch: unknown) => void): () => void;
 }

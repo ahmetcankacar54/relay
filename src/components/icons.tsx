@@ -36,6 +36,16 @@ export function OverviewIcon(props: IconProps) {
   );
 }
 
+/** Sessions: a conversation bubble with two lines. */
+export function SessionsIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6.75 16.75H5.75a2 2 0 0 1-2-2v-8a3 3 0 0 1 3-3h10.5a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-6.5l-4 3.25Z" />
+      <path d="M8.5 8.75h7M8.5 12h4.5" />
+    </Icon>
+  );
+}
+
 /** Accounts: a person, and a second one behind. */
 export function AccountsIcon(props: IconProps) {
   return (
