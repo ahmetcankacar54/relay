@@ -350,6 +350,9 @@ pub enum MessageState {
     Completed,
     Failed,
     Interrupted,
+    /// Taken out of the queue by the owner before it ran. Kept so a late resend with the same id
+    /// is answered with it instead of being queued again.
+    Removed,
 }
 
 impl MessageState {
@@ -360,6 +363,7 @@ impl MessageState {
             MessageState::Completed => "completed",
             MessageState::Failed => "failed",
             MessageState::Interrupted => "interrupted",
+            MessageState::Removed => "removed",
         }
     }
 
@@ -370,6 +374,7 @@ impl MessageState {
             "completed" => Some(MessageState::Completed),
             "failed" => Some(MessageState::Failed),
             "interrupted" => Some(MessageState::Interrupted),
+            "removed" => Some(MessageState::Removed),
             _ => None,
         }
     }

@@ -80,6 +80,9 @@ impl Engine {
                 "Access mode is not offered by this agent.".to_owned(),
             ));
         }
+        // Full access is confirmed for one message at a time; the thread keeps the agent's
+        // ask mode instead.
+        new.access = stored_access(&caps, new.access);
 
         if caps.accounts {
             let Some(account_id) = new.account_id.as_deref() else {
@@ -430,6 +433,26 @@ pub(super) fn load_visible_thread(
         }
     }
     Ok(thread)
+}
+
+/// The access a thread may keep: never `full`. Full becomes the agent's `ask` mode, or the first
+/// mode it offers that is not `full` when it offers no `ask`.
+pub(super) fn stored_access(caps: &Capabilities, access: AccessMode) -> AccessMode {
+    if access != AccessMode::Full {
+        return access;
+    }
+    if caps
+        .access
+        .iter()
+        .any(|offer| offer.mode == AccessMode::Ask)
+    {
+        return AccessMode::Ask;
+    }
+    caps.access
+        .iter()
+        .map(|offer| offer.mode)
+        .find(|mode| *mode != AccessMode::Full)
+        .unwrap_or(AccessMode::Ask)
 }
 
 fn empty_capabilities(agent: Agent) -> Capabilities {

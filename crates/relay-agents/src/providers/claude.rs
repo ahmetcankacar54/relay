@@ -18,14 +18,14 @@ use serde_json::{Value, json};
 
 use crate::approval;
 use crate::delegate::{
-    APPROVAL_DIR_ENV, APPROVAL_SERVER, APPROVAL_TOOL, APPROVAL_WAIT_ENV, Agent, end, is_model,
-    is_session_id,
+    APPROVAL_DIR_ENV, APPROVAL_HOST_PID_ENV, APPROVAL_SERVER, APPROVAL_TOOL, APPROVAL_WAIT_ENV,
+    Agent, end, is_model, is_session_id,
 };
 use crate::env::Env;
 use crate::model::{
     AccessMode, AccessOffer, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Enforcer,
-    Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, PlanEntry, PlanStatus, ToolKind,
-    TurnUsage,
+    Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, NoticeLevel, PlanEntry,
+    PlanStatus, ToolKind, TurnUsage,
 };
 use crate::provider::{
     Accounts, ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd,
@@ -68,6 +68,8 @@ const MISSING_APPROVER_TEXT: &str =
 const MISSING_ACCOUNT_TEXT: &str = "Claude Code requires a Relay account.";
 const FILES_UNSUPPORTED_TEXT: &str = "Claude Code does not support file attachments yet.";
 const TRANSPORT_ENDED_TEXT: &str = "Claude Code stopped unexpectedly before the turn finished.";
+const APPROVAL_NOT_DELIVERED_TEXT: &str =
+    "Relay could not pass your answer to Claude Code. It will keep trying while this turn runs.";
 
 /// Private temporary folder holding `<id>.request.json` and `<id>.decision` files for one turn.
 /// Removed automatically when the turn finishes or unwinds.
@@ -282,6 +284,7 @@ impl Provider for ClaudeProvider {
         let mut state = TurnState::new(account.name.clone());
         let mut seen_approvals: HashSet<String> = HashSet::new();
         let mut pending_approvals: Vec<PendingApproval> = Vec::new();
+        let mut undelivered = Undelivered::default();
         let mut last_approval_scan: Option<Instant> = None;
         let mut last_plain_line: Option<String> = None;
 
@@ -297,16 +300,18 @@ impl Provider for ClaudeProvider {
             }
 
             if let Some(dir) = approval_dir.as_ref() {
-                poll_pending_approvals(dir.path(), &mut pending_approvals, false);
+                poll_pending_approvals(dir.path(), &mut pending_approvals, &mut undelivered, sink);
                 let should_scan =
                     last_approval_scan.is_none_or(|prev| prev.elapsed() >= APPROVAL_SCAN_EVERY);
                 if should_scan {
                     last_approval_scan = Some(Instant::now());
+                    undelivered.retry(dir.path());
                     withdraw_missing_approvals(dir.path(), &mut pending_approvals, sink);
                     scan_approval_dir(
                         dir.path(),
                         &mut seen_approvals,
                         &mut pending_approvals,
+                        &mut undelivered,
                         sink,
                     );
                 }
@@ -349,7 +354,7 @@ impl Provider for ClaudeProvider {
 
         if let Some(dir) = approval_dir.as_ref() {
             if !stop.is_set() {
-                poll_pending_approvals(dir.path(), &mut pending_approvals, false);
+                poll_pending_approvals(dir.path(), &mut pending_approvals, &mut undelivered, sink);
                 withdraw_missing_approvals(dir.path(), &mut pending_approvals, sink);
             }
             deny_all_approvals(dir.path(), &mut pending_approvals);
@@ -466,6 +471,8 @@ fn build_args(
                     "env": {
                         APPROVAL_DIR_ENV: dir.to_string_lossy(),
                         APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
+                        // The approver stops waiting once this process is gone.
+                        APPROVAL_HOST_PID_ENV: std::process::id().to_string(),
                     },
                 }
             }
@@ -655,7 +662,8 @@ fn decision_for_reply(
     }
 }
 
-fn write_approval_decision(dir: &Path, ask_id: &str, decision: ApprovalDecision) {
+/// Writes the answer for `ask_id`. Returns `false` when it could not be written.
+fn write_approval_decision(dir: &Path, ask_id: &str, decision: ApprovalDecision) -> bool {
     let word = match decision {
         ApprovalDecision::Allow => "allow",
         ApprovalDecision::Deny => "deny",
@@ -663,23 +671,65 @@ fn write_approval_decision(dir: &Path, ask_id: &str, decision: ApprovalDecision)
     };
     let temp = dir.join(format!(".{ask_id}.answer"));
     let dest = dir.join(format!("{ask_id}.decision"));
-    let _ = std::fs::write(&temp, word).and_then(|()| std::fs::rename(&temp, dest));
+    let written = std::fs::write(&temp, word).and_then(|()| std::fs::rename(&temp, dest));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.is_ok()
 }
 
-fn poll_pending_approvals(dir: &Path, pending: &mut Vec<PendingApproval>, force_deny: bool) {
+/// Answers that could not be written for the approver yet. Each is tried again on every scan
+/// while the turn runs, as long as its question is still there.
+#[derive(Default)]
+struct Undelivered {
+    decisions: Vec<(String, ApprovalDecision)>,
+    noticed: bool,
+}
+
+impl Undelivered {
+    fn deliver(&mut self, dir: &Path, ask_id: &str, decision: ApprovalDecision, sink: &dyn Sink) {
+        if write_approval_decision(dir, ask_id, decision) {
+            return;
+        }
+        self.decisions.push((ask_id.to_owned(), decision));
+        if !self.noticed {
+            self.noticed = true;
+            let kind = ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                code: "approval-not-delivered".to_owned(),
+                text: APPROVAL_NOT_DELIVERED_TEXT.to_owned(),
+            };
+            let key = "notice:approval-not-delivered".to_owned();
+            sink.event(ProviderEvent::Started {
+                key: key.clone(),
+                kind: kind.clone(),
+            });
+            sink.event(ProviderEvent::Updated {
+                key,
+                kind,
+                status: ItemStatus::Completed,
+            });
+        }
+    }
+
+    fn retry(&mut self, dir: &Path) {
+        self.decisions.retain(|(ask_id, decision)| {
+            dir.join(format!("{ask_id}.request.json")).is_file()
+                && !write_approval_decision(dir, ask_id, *decision)
+        });
+    }
+}
+
+fn poll_pending_approvals(
+    dir: &Path,
+    pending: &mut Vec<PendingApproval>,
+    undelivered: &mut Undelivered,
+    sink: &dyn Sink,
+) {
     let mut still_pending = Vec::with_capacity(pending.len());
     for entry in pending.drain(..) {
-        if force_deny {
-            let decision = if entry.showable {
-                ApprovalDecision::Deny
-            } else {
-                ApprovalDecision::Unshown
-            };
-            write_approval_decision(dir, &entry.ask_id, decision);
-            continue;
-        }
         match decision_for_reply(entry.rx.recv_timeout(Duration::ZERO), entry.showable) {
-            Some(decision) => write_approval_decision(dir, &entry.ask_id, decision),
+            Some(decision) => undelivered.deliver(dir, &entry.ask_id, decision, sink),
             None => still_pending.push(entry),
         }
     }
@@ -699,7 +749,14 @@ fn withdraw_missing_approvals(dir: &Path, pending: &mut Vec<PendingApproval>, si
 }
 
 fn deny_all_approvals(dir: &Path, pending: &mut Vec<PendingApproval>) {
-    poll_pending_approvals(dir, pending, true);
+    for entry in pending.drain(..) {
+        let decision = if entry.showable {
+            ApprovalDecision::Deny
+        } else {
+            ApprovalDecision::Unshown
+        };
+        write_approval_decision(dir, &entry.ask_id, decision);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -721,6 +778,7 @@ fn scan_approval_dir(
     dir: &Path,
     seen: &mut HashSet<String>,
     pending: &mut Vec<PendingApproval>,
+    undelivered: &mut Undelivered,
     sink: &dyn Sink,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -789,7 +847,7 @@ fn scan_approval_dir(
         // If the engine answered synchronously (e.g. refused an empty/oversized action), write
         // the decision immediately without waiting for the next poll tick.
         match decision_for_reply(rx.recv_timeout(Duration::ZERO), showable) {
-            Some(decision) => write_approval_decision(dir, ask_id, decision),
+            Some(decision) => undelivered.deliver(dir, ask_id, decision, sink),
             None => pending.push(PendingApproval {
                 ask_id: ask_id.to_owned(),
                 key,

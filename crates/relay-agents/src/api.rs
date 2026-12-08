@@ -162,6 +162,15 @@ struct IdParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadResumeParams {
+    id: String,
+    /// The owner confirmed full access again for the next waiting message.
+    #[serde(default)]
+    full: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectPhoneParams {
     id: String,
     on: bool,
@@ -432,8 +441,9 @@ impl Engine {
                 Ok(json!({}))
             }
             "thread.resume" => {
-                let p: IdParams = parse_params(method, params)?;
-                self.resume_for(caller, &p.id).map_err(map_engine_err)?;
+                let p: ThreadResumeParams = parse_params(method, params)?;
+                self.resume_for(caller, &p.id, p.full)
+                    .map_err(map_engine_err)?;
                 Ok(json!({}))
             }
             "thread.remove" => {

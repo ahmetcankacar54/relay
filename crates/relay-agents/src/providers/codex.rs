@@ -45,6 +45,8 @@ const DISPATCH_POLL: Duration = Duration::from_millis(100);
 
 const TRANSPORT_ENDED_TEXT: &str = "Codex stopped unexpectedly before the turn finished.";
 const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.";
+const NO_ALLOW_DECISION_TEXT: &str =
+    "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
 
 /// Server messages routed to one active turn by `threadId`.
 enum ServerMsg {
@@ -635,7 +637,7 @@ impl Provider for CodexProvider {
             }
 
             // Poll owner replies without blocking the protocol reader or turn loop.
-            state.poll_prompts(&server.inner.rpc, stop.is_set());
+            state.poll_prompts(&server.inner.rpc, sink, stop.is_set());
 
             let wait = match interrupt_deadline {
                 Some(deadline) => deadline
@@ -906,13 +908,18 @@ fn build_turn_input(request: &TurnRequest) -> Value {
     Value::Array(input)
 }
 
+/// One question of a `requestUserInput` request.
+struct UserQuestion {
+    id: String,
+    prompt: String,
+    choices: Vec<String>,
+}
+
 enum PendingPrompt {
-    CommandApproval {
+    /// A command or file change approval; `options` are the choices offered for it.
+    DecisionApproval {
         rpc_id: Value,
-        rx: ReplyReceiver<ApprovalAnswer>,
-    },
-    FileChangeApproval {
-        rpc_id: Value,
+        options: Vec<ApprovalOption>,
         rx: ReplyReceiver<ApprovalAnswer>,
     },
     PermissionsApproval {
@@ -920,9 +927,12 @@ enum PendingPrompt {
         requested_permissions: Value,
         rx: ReplyReceiver<ApprovalAnswer>,
     },
+    /// Asks the request's questions one after another; the reply carries every answer.
     UserInput {
         rpc_id: Value,
-        question_id: String,
+        questions: Vec<UserQuestion>,
+        current: usize,
+        answers: Map<String, Value>,
         rx: ReplyReceiver<String>,
     },
 }
@@ -930,17 +940,34 @@ enum PendingPrompt {
 impl PendingPrompt {
     fn rpc_id(&self) -> &Value {
         match self {
-            PendingPrompt::CommandApproval { rpc_id, .. }
-            | PendingPrompt::FileChangeApproval { rpc_id, .. }
+            PendingPrompt::DecisionApproval { rpc_id, .. }
             | PendingPrompt::PermissionsApproval { rpc_id, .. }
             | PendingPrompt::UserInput { rpc_id, .. } => rpc_id,
         }
     }
 
+    /// Tells the engine the CLI no longer waits for this prompt's answer.
+    fn withdraw(&self, sink: &dyn Sink) {
+        match self {
+            PendingPrompt::DecisionApproval { rpc_id, .. }
+            | PendingPrompt::PermissionsApproval { rpc_id, .. } => {
+                sink.event(ProviderEvent::ApprovalWithdrawn {
+                    key: approval_key(rpc_id),
+                });
+            }
+            PendingPrompt::UserInput {
+                rpc_id, current, ..
+            } => {
+                sink.event(ProviderEvent::QuestionWithdrawn {
+                    key: question_key(rpc_id, *current),
+                });
+            }
+        }
+    }
+
     fn send_cancel(self, rpc: &RpcClient) {
         match self {
-            PendingPrompt::CommandApproval { rpc_id, .. }
-            | PendingPrompt::FileChangeApproval { rpc_id, .. } => {
+            PendingPrompt::DecisionApproval { rpc_id, .. } => {
                 let _ = rpc.respond(rpc_id, json!({ "decision": "cancel" }));
             }
             PendingPrompt::PermissionsApproval { rpc_id, .. } => {
@@ -1002,7 +1029,7 @@ impl TurnState {
         }
     }
 
-    fn poll_prompts(&mut self, rpc: &RpcClient, stopped: bool) {
+    fn poll_prompts(&mut self, rpc: &RpcClient, sink: &dyn Sink, stopped: bool) {
         if stopped {
             self.cancel_all_prompts(rpc);
             return;
@@ -1013,34 +1040,29 @@ impl TurnState {
 
         for prompt in prompts {
             match prompt {
-                PendingPrompt::CommandApproval { rpc_id, rx } => {
-                    match rx.recv_timeout(Duration::ZERO) {
-                        Ok(answer) => {
-                            let decision = approval_decision(answer.choice);
-                            let _ = rpc.respond(rpc_id, json!({ "decision": decision }));
-                        }
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let _ = rpc.respond(rpc_id, json!({ "decision": "cancel" }));
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            still_pending.push(PendingPrompt::CommandApproval { rpc_id, rx });
-                        }
+                PendingPrompt::DecisionApproval {
+                    rpc_id,
+                    options,
+                    rx,
+                } => match rx.recv_timeout(Duration::ZERO) {
+                    Ok(answer) => {
+                        let decision = options
+                            .iter()
+                            .find(|opt| opt.choice == answer.choice)
+                            .map_or_else(|| approval_decision(answer.choice), |opt| &opt.id);
+                        let _ = rpc.respond(rpc_id, json!({ "decision": decision }));
                     }
-                }
-                PendingPrompt::FileChangeApproval { rpc_id, rx } => {
-                    match rx.recv_timeout(Duration::ZERO) {
-                        Ok(answer) => {
-                            let decision = approval_decision(answer.choice);
-                            let _ = rpc.respond(rpc_id, json!({ "decision": decision }));
-                        }
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let _ = rpc.respond(rpc_id, json!({ "decision": "cancel" }));
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            still_pending.push(PendingPrompt::FileChangeApproval { rpc_id, rx });
-                        }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        let _ = rpc.respond(rpc_id, json!({ "decision": "cancel" }));
                     }
-                }
+                    Err(RecvTimeoutError::Timeout) => {
+                        still_pending.push(PendingPrompt::DecisionApproval {
+                            rpc_id,
+                            options,
+                            rx,
+                        });
+                    }
+                },
                 PendingPrompt::PermissionsApproval {
                     rpc_id,
                     requested_permissions,
@@ -1063,22 +1085,40 @@ impl TurnState {
                 },
                 PendingPrompt::UserInput {
                     rpc_id,
-                    question_id,
+                    questions,
+                    current,
+                    mut answers,
                     rx,
                 } => match rx.recv_timeout(Duration::ZERO) {
                     Ok(answer) => {
-                        let _ = rpc.respond(
-                            rpc_id,
-                            json!({ "answers": { question_id: { "answers": [answer] } } }),
+                        answers.insert(
+                            questions[current].id.clone(),
+                            json!({ "answers": [answer] }),
                         );
+                        let next = current + 1;
+                        if next < questions.len() {
+                            let rx = ask_user_question(&rpc_id, &questions, next, sink);
+                            still_pending.push(PendingPrompt::UserInput {
+                                rpc_id,
+                                questions,
+                                current: next,
+                                answers,
+                                rx,
+                            });
+                        } else {
+                            let _ = rpc.respond(rpc_id, json!({ "answers": answers }));
+                        }
                     }
+                    // A question left unanswered declines the whole request.
                     Err(RecvTimeoutError::Disconnected) => {
                         let _ = rpc.respond(rpc_id, json!({ "answers": {} }));
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         still_pending.push(PendingPrompt::UserInput {
                             rpc_id,
-                            question_id,
+                            questions,
+                            current,
+                            answers,
                             rx,
                         });
                     }
@@ -1141,10 +1181,18 @@ impl TurnState {
                 }
             }
             "serverRequest/resolved" => {
+                // The server no longer waits for this request: its card must not stay open.
                 if self.matches_thread(params)
                     && let Some(req_id) = params.get("requestId")
                 {
-                    self.pending_prompts.retain(|p| p.rpc_id() != req_id);
+                    let prompts = std::mem::take(&mut self.pending_prompts);
+                    for prompt in prompts {
+                        if prompt.rpc_id() == req_id {
+                            prompt.withdraw(sink);
+                        } else {
+                            self.pending_prompts.push(prompt);
+                        }
+                    }
                 }
             }
             "error" => {
@@ -1687,16 +1735,7 @@ impl TurnState {
                     (a, None) => a.to_owned(),
                 };
                 let detail = join_detail(&action_with_cwd, reason);
-                let (reply, rx) = Reply::pair();
-                sink.event(ProviderEvent::Approval {
-                    key: format!("approval:{id}"),
-                    tool,
-                    detail,
-                    options: standard_approval_options(),
-                    reply,
-                });
-                self.pending_prompts
-                    .push(PendingPrompt::CommandApproval { rpc_id: id, rx });
+                self.ask_decision(id, tool, detail, params, rpc, sink);
             }
             "item/fileChange/requestApproval" => {
                 let mut action = self.file_changes.get(item_id).cloned().unwrap_or_default();
@@ -1708,16 +1747,7 @@ impl TurnState {
                     }
                 }
                 let detail = join_detail(&action, reason);
-                let (reply, rx) = Reply::pair();
-                sink.event(ProviderEvent::Approval {
-                    key: format!("approval:{id}"),
-                    tool: "Edit files".to_owned(),
-                    detail,
-                    options: standard_approval_options(),
-                    reply,
-                });
-                self.pending_prompts
-                    .push(PendingPrompt::FileChangeApproval { rpc_id: id, rx });
+                self.ask_decision(id, "Edit files".to_owned(), detail, params, rpc, sink);
             }
             "item/permissions/requestApproval" => {
                 let requested_permissions = params["permissions"].clone();
@@ -1726,7 +1756,7 @@ impl TurnState {
                 let detail = join_detail(&action, reason);
                 let (reply, rx) = Reply::pair();
                 sink.event(ProviderEvent::Approval {
-                    key: format!("approval:{id}"),
+                    key: approval_key(&id),
                     tool: "Permissions".to_owned(),
                     detail,
                     options: standard_approval_options(),
@@ -1740,33 +1770,36 @@ impl TurnState {
                     });
             }
             "item/tool/requestUserInput" => {
-                let Some(first) = params["questions"].as_array().and_then(|q| q.first()) else {
-                    let _ = rpc.respond(id, json!({ "answers": {} }));
-                    return;
-                };
-                let question_id = first["id"].as_str().unwrap_or_default().to_owned();
-                let prompt = first["question"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| first["header"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let choices: Vec<String> = first["options"]
+                let questions: Vec<UserQuestion> = params["questions"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|opt| opt["label"].as_str().map(str::to_owned))
+                    .map(|question| UserQuestion {
+                        id: question["id"].as_str().unwrap_or_default().to_owned(),
+                        prompt: question["question"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| question["header"].as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        choices: question["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|opt| opt["label"].as_str().map(str::to_owned))
+                            .collect(),
+                    })
                     .collect();
-                let (reply, rx) = Reply::pair();
-                sink.event(ProviderEvent::Question {
-                    key: format!("question:{id}"),
-                    prompt,
-                    choices,
-                    reply,
-                });
+                if questions.is_empty() {
+                    let _ = rpc.respond(id, json!({ "answers": {} }));
+                    return;
+                }
+                let rx = ask_user_question(&id, &questions, 0, sink);
                 self.pending_prompts.push(PendingPrompt::UserInput {
                     rpc_id: id,
-                    question_id,
+                    questions,
+                    current: 0,
+                    answers: Map::new(),
                     rx,
                 });
             }
@@ -1779,6 +1812,119 @@ impl TurnState {
             }
         }
     }
+}
+
+impl TurnState {
+    /// Shows a command or file change approval with exactly the decisions the server offers.
+    /// When none of them allows anything, the request is declined at once with a notice.
+    fn ask_decision(
+        &mut self,
+        id: Value,
+        tool: String,
+        detail: String,
+        params: &Value,
+        rpc: &RpcClient,
+        sink: &dyn Sink,
+    ) {
+        let options = offered_approval_options(params);
+        if !options.iter().any(|opt| opt.choice != ApprovalChoice::Deny) {
+            let decline = options
+                .iter()
+                .find(|opt| opt.choice == ApprovalChoice::Deny)
+                .map_or("decline", |opt| opt.id.as_str());
+            let _ = rpc.respond(id.clone(), json!({ "decision": decline }));
+            let key = format!("notice:{id}");
+            let notice = ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                code: "approval-not-shown".to_owned(),
+                text: NO_ALLOW_DECISION_TEXT.to_owned(),
+            };
+            sink.event(ProviderEvent::Started {
+                key: key.clone(),
+                kind: notice.clone(),
+            });
+            sink.event(ProviderEvent::Updated {
+                key,
+                kind: notice,
+                status: ItemStatus::Completed,
+            });
+            return;
+        }
+        let (reply, rx) = Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: approval_key(&id),
+            tool,
+            detail,
+            options: options.clone(),
+            reply,
+        });
+        self.pending_prompts.push(PendingPrompt::DecisionApproval {
+            rpc_id: id,
+            options,
+            rx,
+        });
+    }
+}
+
+fn approval_key(rpc_id: &Value) -> String {
+    format!("approval:{rpc_id}")
+}
+
+/// The first question keeps the request's own key; later ones get their place added.
+fn question_key(rpc_id: &Value, index: usize) -> String {
+    if index == 0 {
+        format!("question:{rpc_id}")
+    } else {
+        format!("question:{rpc_id}:{index}")
+    }
+}
+
+/// Shows question `index` of a `requestUserInput` request and returns where its answer arrives.
+fn ask_user_question(
+    rpc_id: &Value,
+    questions: &[UserQuestion],
+    index: usize,
+    sink: &dyn Sink,
+) -> ReplyReceiver<String> {
+    let question = &questions[index];
+    let (reply, rx) = Reply::pair();
+    sink.event(ProviderEvent::Question {
+        key: question_key(rpc_id, index),
+        prompt: question.prompt.clone(),
+        choices: question.choices.clone(),
+        reply,
+    });
+    rx
+}
+
+/// The choices an approval offers: the server's `availableDecisions` mapped to ours, leaving
+/// out any decision we have no word for (`cancel` stands for no only when `decline` is not
+/// offered). A request without the list gets the usual three.
+fn offered_approval_options(params: &Value) -> Vec<ApprovalOption> {
+    let Some(decisions) = params.get("availableDecisions").and_then(Value::as_array) else {
+        return standard_approval_options();
+    };
+    let offered: Vec<&str> = decisions.iter().filter_map(Value::as_str).collect();
+    let mut options = Vec::new();
+    for (word, choice) in [
+        ("accept", ApprovalChoice::AllowOnce),
+        ("acceptForSession", ApprovalChoice::AllowSession),
+        ("decline", ApprovalChoice::Deny),
+    ] {
+        if offered.contains(&word) {
+            options.push(ApprovalOption {
+                id: word.to_owned(),
+                choice,
+            });
+        }
+    }
+    if !offered.contains(&"decline") && offered.contains(&"cancel") {
+        options.push(ApprovalOption {
+            id: "cancel".to_owned(),
+            choice: ApprovalChoice::Deny,
+        });
+    }
+    options
 }
 
 fn standard_approval_options() -> Vec<ApprovalOption> {

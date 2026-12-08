@@ -171,7 +171,12 @@ export interface ItemBase {
 export type Item = ItemBase & ItemKind;
 
 export type MessageState =
-  "queued" | "started" | "completed" | "failed" | "interrupted";
+  | "queued"
+  | "started"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "removed";
 
 export interface TurnOptions {
   model?: string;

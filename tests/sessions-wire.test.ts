@@ -299,6 +299,7 @@ const messageStateSchema = z.enum([
   "completed",
   "failed",
   "interrupted",
+  "removed",
 ]);
 
 const turnOptionsSchema = z.strictObject({
@@ -612,7 +613,7 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   assert.equal(new Set(parsed.planStatuses).size, 3);
   assert.equal(new Set(parsed.approvalChoices).size, 3);
   assert.equal(new Set(parsed.noticeLevels).size, 3);
-  assert.equal(new Set(parsed.messageStates).size, 5);
+  assert.equal(new Set(parsed.messageStates).size, 6);
   assert.equal(new Set(parsed.enforcers).size, 5);
   assert.equal(new Set(parsed.appendFields).size, 2);
 

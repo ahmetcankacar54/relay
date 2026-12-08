@@ -73,6 +73,9 @@ pub struct TurnRequest {
     pub files: Vec<TurnFile>,
     /// The account opened for this turn, when the thread names an account.
     pub account: Option<Arc<OpenAccount>>,
+    /// What the provider asked to keep with the thread's native session
+    /// ([`ProviderEvent::NativeRecord`]), as it was when the turn started.
+    pub native_record: Option<String>,
 }
 
 /// The owner's answer to an approval.
@@ -85,6 +88,8 @@ pub struct ApprovalAnswer {
 struct ReplySlot<T> {
     value: Option<T>,
     closed: bool,
+    /// Whether the [`ReplyReceiver`] still exists.
+    receiver: bool,
 }
 
 struct ReplyInner<T> {
@@ -122,6 +127,7 @@ impl<T> Reply<T> {
             slot: Mutex::new(ReplySlot {
                 value: None,
                 closed: false,
+                receiver: true,
             }),
             cv: Condvar::new(),
         });
@@ -133,12 +139,17 @@ impl<T> Reply<T> {
         )
     }
 
-    /// Delivers the answer to the waiting receiver.
-    pub fn send(self, value: T) {
+    /// Delivers the answer to the waiting receiver. Returns `false` when the receiver was already
+    /// gone, so nobody will ever read the answer.
+    pub fn send(self, value: T) -> bool {
         let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
-        slot.value = Some(value);
         slot.closed = true;
+        let delivered = slot.receiver;
+        if delivered {
+            slot.value = Some(value);
+        }
         self.inner.cv.notify_all();
+        delivered
     }
 }
 
@@ -149,6 +160,14 @@ impl<T> Drop for Reply<T> {
             slot.closed = true;
             self.inner.cv.notify_all();
         }
+    }
+}
+
+impl<T> Drop for ReplyReceiver<T> {
+    fn drop(&mut self) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.receiver = false;
+        slot.value = None;
     }
 }
 
@@ -255,6 +274,10 @@ impl Stop {
 #[derive(Debug)]
 pub enum ProviderEvent {
     NativeId(String),
+    /// The provider's own record about the thread's native session (for example the mode that
+    /// stands for `ask`). The engine keeps it with the thread's native id and hands it back on
+    /// every later turn in [`TurnRequest::native_record`].
+    NativeRecord(String),
     Title(String),
     Started {
         key: String,
@@ -285,6 +308,10 @@ pub enum ProviderEvent {
         prompt: String,
         choices: Vec<String>,
         reply: Reply<String>,
+    },
+    /// The CLI no longer waits for the answer to this question.
+    QuestionWithdrawn {
+        key: String,
     },
     Usage(TurnUsage),
 }
@@ -332,6 +359,17 @@ mod tests {
             rx2.recv_timeout(Duration::from_millis(20)),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn reply_send_reports_whether_a_receiver_was_still_there() {
+        let (tx, rx) = Reply::pair();
+        assert!(tx.send(1u32));
+        assert_eq!(rx.recv(), Some(1));
+
+        let (tx2, rx2) = Reply::<u32>::pair();
+        drop(rx2);
+        assert!(!tx2.send(2));
     }
 
     #[test]
