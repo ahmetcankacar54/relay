@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::delegate::{Agent, child_env, fallback_dirs, find_executable};
 use crate::env::{Env, cli_environment, env_get};
@@ -17,6 +18,37 @@ pub mod diff;
 pub mod fake;
 pub mod rpc;
 
+/// How long the threads reading a child's pipes are waited for once the child's process group
+/// has ended. A reader still blocked after that is left behind: a process outside the group holds
+/// its pipe, and the reader ends when that pipe closes.
+pub(crate) const READER_WAIT: Duration = Duration::from_secs(5);
+
+/// Joins `handles` until `deadline`; the ones still running then are left behind.
+pub(crate) fn join_until(handles: impl IntoIterator<Item = JoinHandle<()>>, deadline: Instant) {
+    for handle in handles {
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Appends `chunk` to a provider's own copy of streamed text, kept only up to `max` bytes (what
+/// the engine keeps of an item): `cut` is set once something was left out.
+pub(crate) fn push_kept(buf: &mut String, cut: &mut bool, chunk: &str, max: usize) {
+    if *cut {
+        return;
+    }
+    let room = max.saturating_sub(buf.len());
+    if chunk.len() <= room {
+        buf.push_str(chunk);
+    } else {
+        buf.push_str(&crate::model::capped(chunk, room).0);
+        *cut = true;
+    }
+}
 fn apply_cli_path(out: &mut Env, base_env: &Env, exe: &Path) {
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();

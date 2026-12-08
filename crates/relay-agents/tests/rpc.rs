@@ -459,3 +459,68 @@ sleep 60
         "grandchild must be gone after Drop"
     );
 }
+
+/// Kills a process when dropped, so a failed assertion leaves nothing running.
+struct KillOnDrop(String);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", self.0.trim()])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn close_ends_a_child_that_stopped_reading_while_a_write_to_it_blocks() {
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("deaf.pid");
+    let script = write_script(
+        temp.path(),
+        "deaf.sh",
+        &format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+    let client =
+        Arc::new(RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap());
+    let deadline = Instant::now() + WAIT;
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_owned();
+        }
+        assert!(Instant::now() < deadline, "the child did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _kill = KillOnDrop(pid.clone());
+
+    // A message larger than the pipe holds: the write blocks, as the child never reads.
+    let writer = Arc::clone(&client);
+    let writing = thread::spawn(move || writer.notify("big", json!({ "x": "y".repeat(4 << 20) })));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!writing.is_finished(), "the write did not block");
+
+    let closer = Arc::clone(&client);
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    thread::spawn(move || {
+        closer.close();
+        let _ = closed_tx.send(());
+    });
+    closed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close() was held up by the blocked write");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!process_alive(&pid), "the child is still running");
+
+    // The blocked write fails because the pipe is gone.
+    assert!(writing.join().unwrap().is_err());
+}

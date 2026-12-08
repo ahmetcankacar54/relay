@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use relay_agents::model::{
-    AccessMode, Agent, Failure, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Message,
-    MessageState, ThreadState, TurnOptions, capped,
+    AccessMode, Agent, Failure, FailureClass, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
+    Message, MessageState, NoticeLevel, Thread, ThreadState, TurnOptions, capped,
 };
-use relay_agents::store::{NewThread, Store, StoreError};
+use relay_agents::store::{NewThread, Store, StoreError, TurnEnding};
 use relay_core::process_lock::LockBy;
 use tempfile::tempdir;
 
@@ -872,4 +872,149 @@ fn attachment_lookup_and_now_clock_work() {
 
     advance_clock(5_000);
     assert_eq!(store.now(), 1_750_000_005_000);
+}
+
+/// What a turn's start and end touch: the thread, its items and the message.
+fn turn_snapshot(store: &Store, thread_id: &str, message_id: &str) -> (Thread, Vec<Item>, Message) {
+    (
+        store.thread(thread_id).unwrap().unwrap(),
+        store.items(thread_id, None, 100).unwrap(),
+        store.message(message_id).unwrap().unwrap(),
+    )
+}
+
+#[test]
+fn a_turn_s_start_and_end_are_each_saved_whole_or_not_at_all() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_750_000_000_000);
+    let mut running = {
+        let store = open_test_store(tmp.path());
+        let proj = store.add_project("/tmp/turn-proj").unwrap();
+        let thread = store
+            .create_thread(new_thread(&proj.id, Agent::Claude, "Turns"))
+            .unwrap();
+        store
+            .enqueue(sample_message("m1", &thread.id, "first", 1))
+            .unwrap();
+        thread
+    };
+    let thread_id = running.id.clone();
+    running.state = ThreadState::Running;
+    running.turn = 1;
+    let user_message = ItemKind::UserMessage {
+        text: "first".to_owned(),
+        attachments: vec![],
+        client_msg_id: Some("m1".to_owned()),
+    };
+
+    // A start that fails at any of its steps (thread, item, message, commit) leaves the store
+    // as it was.
+    let before = turn_snapshot(&open_test_store(tmp.path()), &thread_id, "m1");
+    for step in 0..3 {
+        let store = open_test_store(tmp.path());
+        store.fail_steps_after(step, 1);
+        assert!(
+            store
+                .start_turn(&running, "m1", user_message.clone())
+                .is_err(),
+            "step {step}"
+        );
+        drop(store);
+        let store = open_test_store(tmp.path());
+        assert_eq!(
+            turn_snapshot(&store, &thread_id, "m1"),
+            before,
+            "step {step}"
+        );
+        assert_eq!(store.queued(&thread_id).unwrap().len(), 1);
+    }
+
+    // A start that succeeds saves all of it.
+    let started = open_test_store(tmp.path())
+        .start_turn(&running, "m1", user_message)
+        .unwrap();
+    let (thread, items, message) = turn_snapshot(&open_test_store(tmp.path()), &thread_id, "m1");
+    assert_eq!(thread, started.thread);
+    assert_eq!(thread.state, ThreadState::Running);
+    assert_eq!(items, vec![started.item.clone()]);
+    assert_eq!(message, started.message);
+    assert_eq!(message.state, MessageState::Started);
+    assert_eq!(message.item_id.as_deref(), Some(started.item.id.as_str()));
+    assert!(
+        open_test_store(tmp.path())
+            .queued(&thread_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // One item streams during the turn.
+    let mut streamed = open_test_store(tmp.path())
+        .append_item(
+            &thread_id,
+            1,
+            ItemKind::AssistantMessage {
+                text: "hello".to_owned(),
+                truncated: false,
+            },
+            ItemStatus::InProgress,
+        )
+        .unwrap();
+    streamed.status = ItemStatus::Completed;
+    let mut failed = started.thread.clone();
+    failed.state = ThreadState::Failed;
+    failed.error = Some(Failure {
+        class: FailureClass::Provider,
+        text: "boom".to_owned(),
+        resets_at: None,
+    });
+    let ending = || TurnEnding {
+        thread: &failed,
+        turn: 1,
+        message_id: "m1",
+        message_state: MessageState::Failed,
+        items: std::slice::from_ref(&streamed),
+        appended: vec![
+            ItemKind::TurnSummary {
+                duration_ms: 5,
+                steps: 0,
+                files: vec![],
+                usage: None,
+            },
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                code: "stopped".to_owned(),
+                text: "Turn stopped.".to_owned(),
+            },
+        ],
+    };
+
+    // An end that fails at any of its steps (one item, two new items, the message, the thread)
+    // leaves the store as it was.
+    let before = turn_snapshot(&open_test_store(tmp.path()), &thread_id, "m1");
+    for step in 0..5 {
+        let store = open_test_store(tmp.path());
+        store.fail_steps_after(step, 1);
+        assert!(store.end_turn(ending()).is_err(), "step {step}");
+        drop(store);
+        assert_eq!(
+            turn_snapshot(&open_test_store(tmp.path()), &thread_id, "m1"),
+            before,
+            "step {step}"
+        );
+    }
+
+    // An end that succeeds saves all of it.
+    let ended = open_test_store(tmp.path()).end_turn(ending()).unwrap();
+    let (thread, items, message) = turn_snapshot(&open_test_store(tmp.path()), &thread_id, "m1");
+    assert_eq!(thread, ended.thread);
+    assert_eq!(thread.state, ThreadState::Failed);
+    assert_eq!(thread.error.as_ref().map(|e| e.text.as_str()), Some("boom"));
+    assert_eq!(message, ended.message);
+    assert_eq!(message.state, MessageState::Failed);
+    assert_eq!(items.len(), 4);
+    assert_eq!(ended.items, vec![items[1].clone()]);
+    assert_eq!(items[1].status, ItemStatus::Completed);
+    assert_eq!(ended.appended, items[2..].to_vec());
+    assert!(matches!(items[2].kind, ItemKind::TurnSummary { .. }));
+    assert!(matches!(items[3].kind, ItemKind::Notice { .. }));
 }

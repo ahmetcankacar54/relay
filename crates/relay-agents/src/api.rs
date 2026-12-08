@@ -501,17 +501,13 @@ impl Engine {
     /// threads in projects open to phones, as `thread.open`. Holds the engine's lock only while
     /// it reads the store.
     fn project_folder_for(&self, caller: &Caller, thread_id: &str) -> Result<PathBuf, ApiError> {
-        self.with_store(|store| {
-            let Some(thread) = store.thread(thread_id)? else {
-                return Ok(None);
-            };
-            Ok(store
-                .project(&thread.project_id)?
-                .filter(|project| matches!(caller, Caller::Desktop) || project.phone)
-                .map(|project| PathBuf::from(project.path)))
-        })
-        .map_err(map_engine_err)?
-        .ok_or_else(|| ApiError::not_found("Not found."))
+        let thread = self
+            .visible_thread(caller, thread_id)
+            .map_err(map_engine_err)?;
+        self.with_store(|store| store.project(&thread.project_id))
+            .map_err(map_engine_err)?
+            .map(|project| PathBuf::from(project.path))
+            .ok_or_else(|| ApiError::not_found("Not found."))
     }
 }
 

@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use relay_agents::delegate::find_executable;
-use relay_agents::engine::{Engine, NewMessage, NewThread};
+use relay_agents::engine::{Engine, NewMessage, NewThread, STOP_GRACE};
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, FailureClass,
@@ -41,9 +41,19 @@ fn process_alive(pid: &str) -> bool {
 /// Python stand-in for `codex app-server`. Logs every received JSON-RPC line to `LOG_PATH`
 /// and appends its PID to `PID_LOG` on startup so tests can inspect server reuse and restarts.
 /// The scenario executed per `turn/start` is chosen from the first word of the user's text.
+///
+/// Commands a turn starts (`run-cmd`, `leave-cmd`) are real `sleep` processes in a session of
+/// their own, kept as the thread's background terminals, as the real server does: a
+/// `turn/interrupt` does not end them, `thread/backgroundTerminals/clean` does, and so does a
+/// SIGTERM to the server (a SIGKILL would leave them behind). Each one's PID is appended to
+/// `bg.pids` in the log's folder. A `clean-mode` file there makes the clean `refuse` or `hang`;
+/// a `release` file there completes the turns that `hold` keeps open.
 const STANDIN_SERVER: &str = r#"#!/usr/bin/env python3
 import json
 import os
+import select
+import signal
+import subprocess
 import sys
 import time
 
@@ -53,8 +63,31 @@ if len(sys.argv) < 2 or sys.argv[1] != "app-server":
 
 log_path = os.environ["CODEX_TEST_LOG"]
 pid_log = os.environ["CODEX_TEST_PIDS"]
+root = os.path.dirname(log_path)
 with open(pid_log, "a") as f:
     f.write(f"{os.getpid()}\n")
+
+# Background terminals per thread: [(process, item id)].
+terminals = {}
+# Turns left open on purpose, per thread: turn id. `hold` turns wait for the release file;
+# `run-cmd` turns wait for turn/interrupt.
+held = {}
+open_turns = {}
+
+def end_terminals(tid):
+    for proc, _ in terminals.pop(tid, []):
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+def on_sigterm(signum, frame):
+    for tid in list(terminals):
+        end_terminals(tid)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_sigterm)
 
 def log_msg(raw):
     with open(log_path, "a") as f:
@@ -64,12 +97,56 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+in_buf = b""
+
+def read_line(timeout=None):
+    global in_buf
+    while b"\n" not in in_buf:
+        if timeout is not None:
+            ready, _, _ = select.select([0], [], [], timeout)
+            if not ready:
+                return None
+        chunk = os.read(0, 65536)
+        if not chunk:
+            sys.exit(0)
+        in_buf += chunk
+    line, in_buf = in_buf.split(b"\n", 1)
+    return line.decode()
+
 def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
+    line = read_line()
     log_msg(line)
     return json.loads(line)
+
+def release_held():
+    if not held or not os.path.exists(os.path.join(root, "release")):
+        return
+    for tid, turn_id in list(held.items()):
+        send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": f"m-held-{turn_id}", "text": "released"}}})
+        send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+        del held[tid]
+
+def recv_main():
+    while True:
+        line = read_line(0.05)
+        if line is not None:
+            log_msg(line)
+            return json.loads(line)
+        release_held()
+
+def start_terminal(tid, turn_id, item_id):
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    terminals.setdefault(tid, []).append((proc, item_id))
+    with open(os.path.join(root, "bg.pids"), "a") as f:
+        f.write(f"{proc.pid}\n")
+    send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "commandExecution", "id": item_id, "command": "sleep 60", "cwd": "/tmp", "status": "inProgress", "commandActions": [], "aggregatedOutput": None, "exitCode": None}}})
+
+def clean_mode():
+    try:
+        with open(os.path.join(root, "clean-mode")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 thread_counter = 0
 turn_counter = 0
@@ -83,10 +160,33 @@ def next_req_id(prefix=None):
     return server_req_counter
 
 while True:
-    msg = recv()
+    msg = recv_main()
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
+
+    if method == "turn/interrupt" and params.get("threadId") in open_turns:
+        tid = params["threadId"]
+        turn_id = open_turns.pop(tid)
+        send({"id": req_id, "result": {}})
+        # The turn ends; its command goes on running.
+        send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+        continue
+
+    if method == "thread/backgroundTerminals/clean":
+        mode = clean_mode()
+        if mode == "refuse":
+            send({"id": req_id, "error": {"code": -32600, "message": "thread/backgroundTerminals/clean requires experimentalApi capability"}})
+            continue
+        if mode == "hang":
+            continue
+        tid = params.get("threadId", "")
+        ended = list(terminals.get(tid, []))
+        end_terminals(tid)
+        send({"id": req_id, "result": {}})
+        for _, item_id in ended:
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": "gone", "completedAtMs": 9, "item": {"type": "commandExecution", "id": item_id, "command": "sleep 60", "cwd": "/tmp", "status": "failed", "commandActions": [], "aggregatedOutput": None, "exitCode": -1}}})
+        continue
 
     if method == "initialize":
         send({
@@ -188,6 +288,11 @@ while True:
                 "error": {"code": -32602, "message": "approvalsReviewer auto_review is disabled by policy"},
             })
             continue
+
+        if scenario == "never-starts":
+            # Never answers turn/start, and reads nothing more.
+            time.sleep(60)
+            sys.exit(0)
 
         send({
             "id": req_id,
@@ -451,6 +556,41 @@ while True:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "webSearch", "id": "ws-1", "query": "codex protocol", "action": None, "results": None}}})
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 4, "item": {"type": "collabAgentToolCall", "id": "ca-1", "tool": "spawnAgent", "status": "completed", "senderThreadId": tid, "receiverThreadIds": ["sub-1"], "prompt": "check tests", "agentsStates": {}}}})
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 5, "item": {"type": "subAgentActivity", "id": "sa-1", "kind": "completed", "agentThreadId": "sub-1", "agentPath": "reviewer"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "run-cmd":
+            # Starts a command and keeps the turn open until turn/interrupt (handled above).
+            start_terminal(tid, turn_id, f"cmd-bg-{turn_id}")
+            open_turns[tid] = turn_id
+
+        elif scenario == "leave-cmd":
+            # Leaves a command running on purpose (a development server) and completes.
+            start_terminal(tid, turn_id, f"cmd-bg-{turn_id}")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": f"m-left-{turn_id}", "text": "server started"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "hold":
+            # Keeps the turn open until the release file appears.
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "agentMessage", "id": f"m-held-{turn_id}", "text": ""}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": f"m-held-{turn_id}", "delta": "holding"}})
+            held[tid] = turn_id
+
+        elif scenario == "unknown-things":
+            # Methods and an item type this client does not know, and the experimental API's
+            # request for the client's time.
+            send({"method": "thread/futureEvent", "params": {"threadId": tid, "turnId": turn_id, "whatever": 1}})
+            send({"method": "item/futureKind/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fk-1", "delta": "x"}})
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "futureItem", "id": "fi-1", "payload": {"a": 1}}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "futureItem", "id": "fi-1", "payload": {"a": 2}}}})
+            send({"id": next_req_id("time"), "method": "currentTime/read", "params": {"threadId": tid}})
+            recv()
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "agentMessage", "id": "m-after-unknown", "text": "still fine"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "cmd-extra-perms":
+            aid = next_req_id("xp")
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-xp", "startedAtMs": 1, "command": "curl example.com", "cwd": "/tmp", "additionalPermissions": {"network": {"enabled": True}, "fileSystem": None}}})
+            recv()
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
         else:
@@ -1465,6 +1605,58 @@ fn stop_ignored_by_server_ends_server_after_deadline_and_next_turn_restarts_and_
     provider.shutdown();
 }
 
+/// Kills the listed processes when dropped, so a failed assertion leaves nothing running.
+struct KillOnDrop(Vec<String>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[test]
+fn a_turn_stopped_while_turn_start_is_unanswered_ends_as_interrupted_within_the_grace() {
+    let h = Harness::new();
+    let provider = Arc::new(h.provider());
+    let stop = Stop::new();
+    let stopper = stop.clone();
+    let req = h.request("never-starts", None, AccessMode::Read);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(&provider);
+    thread::spawn(move || {
+        let end = prov.run_turn(&req, &RecordingSink::new(), &stop);
+        let _ = done_tx.send(end);
+    });
+
+    let deadline = Instant::now() + WAIT;
+    while !h.sent().iter().any(|m| m["method"] == "turn/start") {
+        assert!(Instant::now() < deadline, "turn/start was never sent");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _kill = KillOnDrop(h.pids());
+    let started = Instant::now();
+    stopper.set();
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the turn kept waiting for turn/start after Stop");
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(started.elapsed() < STOP_GRACE, "{:?}", started.elapsed());
+
+    // The server that never answered was ended.
+    let pids = h.pids();
+    let reap = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap && pids.iter().any(|p| process_alive(p)) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pids.iter().all(|p| !process_alive(p)), "{pids:?}");
+    provider.shutdown();
+}
+
 #[test]
 fn server_dying_mid_turn_returns_transport_failure_and_next_turn_recovers_with_resume() {
     let h = Harness::new();
@@ -1936,4 +2128,477 @@ fn live_codex_models_and_read_turn() {
         has_assistant_msg,
         "expected completed assistant message in live turn events: {events:?}"
     );
+}
+
+// ---- Stop ends the commands a turn started; a removed thread leaves nothing running ----
+
+impl Harness {
+    fn root(&self) -> PathBuf {
+        self.log.parent().unwrap().to_path_buf()
+    }
+
+    /// `refuse` or `hang` makes the stand-in's `thread/backgroundTerminals/clean` fail.
+    fn set_clean_mode(&self, mode: &str) {
+        std::fs::write(self.root().join("clean-mode"), mode).unwrap();
+    }
+
+    /// Completes the turns the `hold` scenario keeps open.
+    fn release_held(&self) {
+        std::fs::write(self.root().join("release"), "").unwrap();
+    }
+
+    /// The PIDs of the commands the stand-in started for turns.
+    fn bg_pids(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root().join("bg.pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn cleans(&self) -> Vec<Value> {
+        self.sent()
+            .into_iter()
+            .filter(|m| m["method"] == "thread/backgroundTerminals/clean")
+            .collect()
+    }
+}
+
+/// Kills every server and every command the stand-in started when dropped, so a failed
+/// assertion leaves nothing running.
+struct Reaper<'a>(&'a Harness);
+
+impl Drop for Reaper<'_> {
+    fn drop(&mut self) {
+        for pid in self.0.pids().into_iter().chain(self.0.bg_pids()) {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn native_of(sink: &RecordingSink) -> String {
+    sink.recorded()
+        .into_iter()
+        .find_map(|e| match e {
+            Recorded::NativeId(id) => Some(id),
+            _ => None,
+        })
+        .expect("the turn must report its native id")
+}
+
+/// A sink that sets `stop` once a command item starts, and remembers when.
+fn stop_at_command(stop: &Stop, stopped_at: Arc<Mutex<Option<Instant>>>) -> RecordingSink {
+    let stopper = stop.clone();
+    let mut sink = RecordingSink::new();
+    sink.on_event = Some(Box::new(move |rec| {
+        if matches!(
+            rec,
+            Recorded::Started(
+                _,
+                ItemKind::ToolCall {
+                    tool: ToolKind::Command,
+                    ..
+                }
+            )
+        ) {
+            stopped_at.lock().unwrap().get_or_insert_with(Instant::now);
+            stopper.set();
+        }
+    }));
+    sink
+}
+
+fn stop_left_running_notices(sink: &RecordingSink) -> Vec<(NoticeLevel, String)> {
+    sink.recorded()
+        .into_iter()
+        .filter_map(|e| match e {
+            Recorded::Started(_, ItemKind::Notice { level, code, text })
+                if code == "stop-left-running" =>
+            {
+                Some((level, text))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn initialize_declares_the_experimental_api_capability() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("hello", None, AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let sent = h.sent();
+    assert_eq!(sent[0]["method"], "initialize");
+    assert_eq!(sent[0]["params"]["capabilities"]["experimentalApi"], true);
+    assert_eq!(sent[0]["params"]["clientInfo"]["name"], "relay");
+    provider.shutdown();
+}
+
+#[test]
+fn stop_while_a_command_runs_ends_it_with_one_clean_after_the_interrupt() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let stop = Stop::new();
+    let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
+
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    assert_eq!(end, TurnEnd::Interrupted);
+    let native = native_of(&sink);
+
+    let sent = h.sent();
+    let interrupt_at = sent
+        .iter()
+        .position(|m| m["method"] == "turn/interrupt")
+        .expect("turn/interrupt was sent");
+    let cleans: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["method"] == "thread/backgroundTerminals/clean")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(cleans.len(), 1, "{sent:?}");
+    assert!(cleans[0] > interrupt_at);
+    assert_eq!(sent[cleans[0]]["params"]["threadId"], native.as_str());
+
+    // The command is gone; the server is kept and serves the next turn.
+    let bg = h.bg_pids();
+    assert_eq!(bg.len(), 1);
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg[0])
+    });
+    assert!(stop_left_running_notices(&sink).is_empty());
+    assert_eq!(
+        provider.run_turn(
+            &h.request("hello", Some(&native), AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    assert_eq!(h.pids().len(), 1);
+    assert!(process_alive(&h.pids()[0]));
+    provider.shutdown();
+}
+
+#[test]
+fn a_turn_that_ends_by_itself_cleans_nothing_and_forget_thread_ends_what_it_left() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    assert_eq!(
+        provider.run_turn(
+            &h.request("hello", None, AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    assert!(matches!(
+        provider.run_turn(
+            &h.request("usage-limit", Some("codex-thread-1"), AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Failed(_)
+    ));
+    // A command left running on purpose (a development server) stays.
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("leave-cmd", None, AccessMode::Read),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let native = native_of(&sink);
+    assert!(h.cleans().is_empty(), "{:?}", h.cleans());
+    let bg = h.bg_pids();
+    assert_eq!(bg.len(), 1);
+    thread::sleep(Duration::from_millis(200));
+    assert!(process_alive(&bg[0]));
+
+    // A thread this server never held is not asked about.
+    provider.forget_thread("codex-thread-unknown");
+    assert!(h.cleans().is_empty());
+
+    // Forgetting the thread ends its command and keeps the server.
+    provider.forget_thread(&native);
+    let cleans = h.cleans();
+    assert_eq!(cleans.len(), 1);
+    assert_eq!(cleans[0]["params"]["threadId"], native.as_str());
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg[0])
+    });
+    assert!(process_alive(&h.pids()[0]));
+
+    // When the clean is refused and no turn runs, the server is closed, which ends the command.
+    h.set_clean_mode("refuse");
+    let sink2 = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("leave-cmd", None, AccessMode::Read),
+            &sink2,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let bg2 = h.bg_pids()[1].clone();
+    provider.forget_thread(&native_of(&sink2));
+    let server = h.pids()[0].clone();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg2)
+    });
+    provider.shutdown();
+}
+
+#[test]
+fn a_refused_clean_with_no_other_turn_closes_the_server_and_the_next_turn_resumes() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.set_clean_mode("refuse");
+    let provider = h.provider();
+    let stop = Stop::new();
+    let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
+
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    assert_eq!(end, TurnEnd::Interrupted);
+    let native = native_of(&sink);
+    assert_eq!(h.cleans().len(), 1);
+    assert!(stop_left_running_notices(&sink).is_empty());
+
+    let server = h.pids()[0].clone();
+    let bg = h.bg_pids()[0].clone();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg)
+    });
+
+    assert_eq!(
+        provider.run_turn(
+            &h.request("after", Some(&native), AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    assert_eq!(h.pids().len(), 2);
+    assert!(
+        h.sent()
+            .iter()
+            .any(|m| m["method"] == "thread/resume" && m["params"]["threadId"] == native.as_str())
+    );
+    provider.shutdown();
+}
+
+#[test]
+fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server_after_it() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.set_clean_mode("refuse");
+    let provider = Arc::new(h.provider());
+
+    // Another thread's turn is running on the same server.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let held_tx = Mutex::new(held_tx);
+    let mut other_sink = RecordingSink::new();
+    other_sink.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Append(_, AppendField::Text, c) if c == "holding") {
+            let _ = held_tx.lock().unwrap().send(());
+        }
+    }));
+    let other_req = h.request("hold", None, AccessMode::Read);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(&provider);
+    let other = thread::spawn(move || {
+        let end = prov.run_turn(&other_req, &other_sink, &Stop::new());
+        let _ = done_tx.send(end);
+    });
+    held_rx
+        .recv_timeout(WAIT)
+        .expect("the other turn never ran");
+
+    let stop = Stop::new();
+    let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    assert_eq!(end, TurnEnd::Interrupted);
+    let native = native_of(&sink);
+    assert_eq!(
+        stop_left_running_notices(&sink),
+        vec![(
+            NoticeLevel::Warning,
+            "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns."
+                .to_owned()
+        )]
+    );
+
+    // The other turn goes on undisturbed, on a server that is still there, with the command.
+    let server = h.pids()[0].clone();
+    let bg = h.bg_pids()[0].clone();
+    thread::sleep(Duration::from_millis(300));
+    assert!(done_rx.try_recv().is_err(), "the other turn was ended");
+    assert!(process_alive(&server));
+    assert!(process_alive(&bg));
+    assert!(
+        !h.sent()
+            .iter()
+            .any(|m| m["method"] == "turn/interrupt" && m["params"]["threadId"] != native.as_str())
+    );
+
+    // When it completes, the server is closed, and the command with it.
+    h.release_held();
+    assert_eq!(
+        done_rx
+            .recv_timeout(WAIT)
+            .expect("the other turn never ended"),
+        TurnEnd::Completed
+    );
+    other.join().unwrap();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg)
+    });
+
+    // The stopped thread's next message starts a new server and resumes it.
+    h.set_clean_mode("");
+    assert_eq!(
+        provider.run_turn(
+            &h.request("after", Some(&native), AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    assert_eq!(h.pids().len(), 2);
+    provider.shutdown();
+}
+
+#[test]
+fn a_clean_that_never_answers_ends_the_turn_within_the_grace() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.set_clean_mode("hang");
+    let provider = h.provider();
+    let stop = Stop::new();
+    let stopped_at = Arc::new(Mutex::new(None));
+    let sink = stop_at_command(&stop, Arc::clone(&stopped_at));
+
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    let took = stopped_at.lock().unwrap().expect("stop was set").elapsed();
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(took < STOP_GRACE, "{took:?}");
+    // The interrupt limit is 300 ms in these tests; closing the server adds its own wait.
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(h.cleans().len(), 1);
+
+    // No other turn ran, so the server was closed, and the command with it.
+    let server = h.pids()[0].clone();
+    let bg = h.bg_pids()[0].clone();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg)
+    });
+    provider.shutdown();
+}
+
+#[test]
+fn unknown_notifications_and_item_types_do_not_break_a_turn() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("unknown-things", None, AccessMode::Read),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.recorded();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Recorded::Started(k, _) | Recorded::Updated(k, _, _) | Recorded::Append(k, _, _)
+                if k == "fi-1" || k == "fk-1"
+        )),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+            if k == "m-after-unknown" && text == "still fine"
+    )));
+
+    // The experimental API's request for the client's time is answered with it.
+    let answer = h
+        .sent()
+        .into_iter()
+        .find(|m| m["id"].as_str().is_some_and(|s| s.starts_with("time-")))
+        .expect("currentTime/read was answered");
+    assert!(answer["result"]["currentTimeAt"].as_i64().unwrap() > 1_700_000_000);
+    provider.shutdown();
+}
+
+#[test]
+fn a_command_approval_shows_the_extra_permissions_it_asks_for() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(move |_tool, detail, _options, reply| {
+        *seen_cb.lock().unwrap() = detail.to_owned();
+        drop(reply);
+    }));
+    let end = provider.run_turn(
+        &h.request("cmd-extra-perms", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let detail = seen.lock().unwrap().clone();
+    assert!(
+        detail.starts_with("curl example.com\nFolder: /tmp"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("Also asks for these permissions:"),
+        "{detail}"
+    );
+    assert!(detail.contains("\"network\""), "{detail}");
+    assert!(!detail.contains("fileSystem"), "{detail}");
+    provider.shutdown();
 }

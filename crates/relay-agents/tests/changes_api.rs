@@ -60,15 +60,16 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        Self::with_provider(Arc::new(FakeProvider::new(Duration::from_millis(2))))
+    }
+
+    fn with_provider(provider: Arc<dyn Provider>) -> Self {
         fake_git();
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.gitconfig");
         std::fs::write(&empty, "").unwrap();
         let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
-        providers.insert(
-            Agent::Claude,
-            Arc::new(FakeProvider::new(Duration::from_millis(2))),
-        );
+        providers.insert(Agent::Claude, provider);
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
         let store = Store::open(&store_dir, LockBy::Cli).unwrap();
@@ -206,6 +207,78 @@ fn an_unknown_thread_is_not_found_and_odd_parameters_are_refused() {
         ),
         Err(ApiCode::Invalid)
     );
+}
+
+/// A turn that ends only a while after it is stopped, so a thread's removal waits for it.
+struct SlowToStop;
+
+impl Provider for SlowToStop {
+    fn capabilities(&self) -> relay_agents::model::Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<relay_agents::model::Model> {
+        Vec::new()
+    }
+
+    fn run_turn(
+        &self,
+        _request: &relay_agents::provider::TurnRequest,
+        _sink: &dyn relay_agents::provider::Sink,
+        stop: &relay_agents::provider::Stop,
+    ) -> relay_agents::provider::TurnEnd {
+        while !stop.wait(Duration::from_secs(60)) {}
+        std::thread::sleep(Duration::from_millis(1_500));
+        relay_agents::provider::TurnEnd::Interrupted
+    }
+}
+
+#[test]
+fn a_thread_being_removed_is_not_found() {
+    let s = Setup::with_provider(Arc::new(SlowToStop));
+    let (_, thread_id, _) = s.thread("going");
+    let sub = s.engine.subscribe(Caller::Desktop);
+    s.call(
+        &Caller::Desktop,
+        "thread.send",
+        json!({ "id": thread_id, "clientMsgId": "m-1", "text": "run" }),
+    )
+    .unwrap();
+    loop {
+        let envelope = sub.recv_timeout(Duration::from_secs(5)).unwrap();
+        if matches!(&envelope.op, Op::ThreadUpsert { thread }
+            if thread.id == thread_id && thread.state == ThreadState::Running)
+        {
+            break;
+        }
+    }
+
+    // The removal waits for the turn to end; meanwhile the thread is gone for every caller.
+    let engine = Arc::clone(&s.engine);
+    let removed = thread_id.clone();
+    let removing = std::thread::spawn(move || {
+        engine.call(&Caller::Desktop, "thread.remove", json!({ "id": removed }))
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!removing.is_finished(), "the removal did not wait");
+    assert_eq!(
+        s.call(
+            &Caller::Desktop,
+            "changes.get",
+            json!({ "threadId": thread_id })
+        ),
+        Err(ApiCode::NotFound)
+    );
+    removing.join().unwrap().unwrap();
+    assert_eq!(
+        s.call(
+            &Caller::Desktop,
+            "changes.get",
+            json!({ "threadId": thread_id })
+        ),
+        Err(ApiCode::NotFound)
+    );
+    s.engine.shutdown();
 }
 
 fn wait_idle(sub: &Subscription, thread_id: &str, deadline: Instant) {

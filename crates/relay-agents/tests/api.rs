@@ -2081,12 +2081,11 @@ fn partway_turn_start_failure_marks_thread_and_message_failed() {
 
     // During `thread.send`:
     //   write 0 = enqueue(message)
-    //   write 1 = save_thread(Running)
-    //   write 2 = append_item(UserMessage)  <-- inject failure here!
-    //   writes 3.. = recovery mark_ended(Failed) and save_thread(Failed) succeed.
+    //   write 1 = start_turn(thread Running, UserMessage item, message started)  <-- fails here
+    //   write 2 = the failed start (message and thread Failed) succeeds.
     engine
         .with_store(|s| {
-            s.fail_writes_after(2, 1);
+            s.fail_writes_after(1, 1);
             Ok(())
         })
         .unwrap();
@@ -2103,7 +2102,14 @@ fn partway_turn_start_failure_marks_thread_and_message_failed() {
     let stored_thread = engine.with_store(|s| s.thread(&tid)).unwrap().unwrap();
     assert_eq!(stored_thread.state, ThreadState::Failed);
     let reason = stored_thread.error.expect("failure reason on thread");
-    assert!(!reason.text.is_empty());
+    assert_eq!(reason.text, "Relay could not save this session.");
+    assert_eq!(stored_thread.turn, 0);
+    assert!(
+        engine
+            .with_store(|s| s.items(&tid, None, 10))
+            .unwrap()
+            .is_empty()
+    );
 
     let stored_msg = engine
         .with_store(|s| s.message("m-partway"))
@@ -2111,16 +2117,16 @@ fn partway_turn_start_failure_marks_thread_and_message_failed() {
         .unwrap();
     assert_eq!(stored_msg.state, MessageState::Failed);
 
-    // Stream observed Running then Failed (never left Running without a turn).
+    // The stream shows the failure, and never a start that was not saved.
     let envs = recv_until(
         &sub,
         WAIT,
         |e| matches!(&e.op, Op::ThreadUpsert { thread: t } if t.id == tid && t.state == ThreadState::Failed),
     );
-    assert!(envs.iter().any(|e| matches!(
+    assert!(!envs.iter().any(|e| matches!(
         &e.op,
         Op::ThreadUpsert { thread: t } if t.id == tid && t.state == ThreadState::Running
-    )));
+    ) || matches!(&e.op, Op::ItemUpsert { .. })));
 
     engine.shutdown();
 }

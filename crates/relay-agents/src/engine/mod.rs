@@ -38,6 +38,9 @@ use turns::ActiveTurn;
 pub const MAX_RUNNING: usize = 4;
 /// How long the engine waits for a stopped provider turn to return before ending it itself.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long removing a thread waits for its provider to end what it still runs for it
+/// ([`Provider::forget_thread`]); the provider goes on in the background after that.
+pub const FORGET_WAIT: Duration = Duration::from_secs(3);
 /// Latest interval after which a streaming item is flushed to the store.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// Number of recent envelopes kept in memory for cursor replay via [`Engine::since`].
@@ -411,6 +414,51 @@ impl Engine {
         let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
         *generation = generation.wrapping_add(1);
         cv.notify_all();
+    }
+}
+
+/// A removed thread's provider and native id, for [`forget_threads`].
+type Forget = (Arc<dyn Provider>, String);
+
+/// What a removed thread's provider must forget: when it has a native id and a provider.
+fn forget_of(core: &Core, thread_id: &str) -> Option<Forget> {
+    // Read again: the native id may have been set during the turn that just ended.
+    let thread = core.store().ok()?.thread(thread_id).ok()??;
+    let native_id = thread.native_id.filter(|id| !id.is_empty())?;
+    let provider = core.providers.get(&thread.agent).cloned()?;
+    Some((provider, native_id))
+}
+
+/// Asks each provider to forget its removed thread, all at once, each on a thread of its own,
+/// and waits for them at most [`FORGET_WAIT`]. A provider that panics or blocks never fails or
+/// holds the removal beyond that. Called outside the engine's lock.
+fn forget_threads(list: Vec<Forget>) {
+    if list.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + FORGET_WAIT;
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let mut started = 0usize;
+    for (provider, native_id) in list {
+        let done = done_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("relay-forget-thread".to_owned())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.forget_thread(&native_id);
+                }));
+                let _ = done.send(());
+            });
+        if spawned.is_ok() {
+            started += 1;
+        }
+    }
+    drop(done_tx);
+    for _ in 0..started {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if done_rx.recv_timeout(left).is_err() {
+            return;
+        }
     }
 }
 

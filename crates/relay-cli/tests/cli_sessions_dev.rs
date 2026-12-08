@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use relay_agents::http::MARKER_HEADER;
@@ -61,6 +61,18 @@ fn post_call(port: u16, token: &str, method: &str, params: Value) -> (u16, Value
     (status, parsed)
 }
 
+/// Holds a started server and ends it when dropped, also when an assertion fails first.
+struct EndOnDrop(Child);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[test]
 fn sessions_dev_is_hidden_from_help_and_refuses_relay_data_folder() {
     let tmp = tempdir().unwrap();
@@ -109,15 +121,18 @@ fn sessions_dev_starts_on_free_port_answers_state_get_and_stops_on_sigterm() {
     let dev_data = tmp.path().join("sessions-dev-data");
     std::fs::create_dir_all(&relay_home).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_relay"))
-        .args(["__sessions-dev", "--fake", "--data"])
-        .arg(&dev_data)
-        .env("RELAY_HOME", &relay_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut server = EndOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_relay"))
+            .args(["__sessions-dev", "--fake", "--data"])
+            .arg(&dev_data)
+            .env("RELAY_HOME", &relay_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let child = &mut server.0;
 
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut first_line = String::new();

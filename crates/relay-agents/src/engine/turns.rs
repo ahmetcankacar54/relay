@@ -5,12 +5,13 @@ use std::thread;
 use std::time::Instant;
 
 use crate::model::{
-    AccessMode, Caller, Failure, FailureClass, ItemKind, ItemStatus, Message, MessageState,
+    AccessMode, Caller, Failure, FailureClass, Item, ItemKind, ItemStatus, Message, MessageState,
     NoticeLevel, Op, Thread, ThreadState, TurnUsage,
 };
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
 };
+use crate::store::{EndedTurn, StartedTurn, Store, StoreError, TurnEnding};
 
 use super::events::LiveItem;
 use super::messages::take_next_allowed_queued_message;
@@ -154,123 +155,44 @@ impl Engine {
         }
 
         let project_id = active.project_id.clone();
-        let completed_turn = matches!(end, TurnEnd::Completed);
-        let default_end_status = if completed_turn {
-            ItemStatus::Completed
-        } else {
-            ItemStatus::Cancelled
-        };
 
-        // Finalize every item still InProgress; waiting approvals/questions are always cancelled.
-        for item_id in &active.item_order {
-            if let Some(live) = active.items.get_mut(item_id)
-                && live.item.status == ItemStatus::InProgress
-            {
-                live.item.status = match live.item.kind {
-                    ItemKind::Approval { .. } | ItemKind::Question { .. } => ItemStatus::Cancelled,
-                    _ => default_end_status,
-                };
-                live.dirty_since = None;
-                if let Ok(saved) = core.store.as_ref().unwrap().save_item(&live.item) {
-                    live.item = saved.clone();
-                    core.emit_for_project(&project_id, Op::ItemUpsert { item: saved });
-                }
-            }
-        }
-
-        // Build and store TurnSummary.
-        let duration_ms =
-            i64::try_from(active.started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let mut steps: u32 = 0;
-        let mut files: Vec<String> = Vec::new();
-        let mut seen_files: HashSet<String> = HashSet::new();
-        for item_id in &active.item_order {
-            if let Some(live) = active.items.get(item_id)
-                && let ItemKind::ToolCall { diffs, .. } = &live.item.kind
-            {
-                steps = steps.saturating_add(1);
-                for diff in diffs {
-                    if seen_files.insert(diff.path.clone()) {
-                        files.push(diff.path.clone());
-                    }
-                }
-            }
-        }
-        if let Ok(summary) = core.store.as_ref().unwrap().append_item(
-            thread_id,
-            active.turn,
-            ItemKind::TurnSummary {
-                duration_ms,
-                steps,
-                files,
-                usage: active.usage.take(),
-            },
-            ItemStatus::Completed,
-        ) {
-            core.emit_for_project(&project_id, Op::ItemUpsert { item: summary });
-        }
-
-        // Mark message ended.
-        let msg_state = match &end {
-            TurnEnd::Completed => MessageState::Completed,
-            TurnEnd::Failed(_) => MessageState::Failed,
-            TurnEnd::Interrupted => MessageState::Interrupted,
-        };
-        let _ = core
-            .store
-            .as_ref()
-            .unwrap()
-            .mark_ended(&active.message_id, msg_state);
-
-        // Add Notice(info, "stopped") on Interrupted.
-        if matches!(end, TurnEnd::Interrupted)
-            && let Ok(notice) = core.store.as_ref().unwrap().append_item(
-                thread_id,
-                active.turn,
-                ItemKind::Notice {
-                    level: NoticeLevel::Info,
-                    code: "stopped".to_owned(),
-                    text: "Turn stopped.".to_owned(),
-                },
-                ItemStatus::Completed,
-            )
-        {
-            core.emit_for_project(&project_id, Op::ItemUpsert { item: notice });
-        }
-
-        // Update thread state and activity time. Fall back to in-memory thread snapshot if the
-        // store is failing so subscribers still observe the Failed state.
-        let thread_opt = match core.store.as_ref().unwrap().thread(thread_id) {
+        // The items still in progress, the turn summary, the message's end and the thread are
+        // saved in one step, and published only once saved. When that fails, the turn fails with
+        // the store sentence instead.
+        let mut end = end;
+        let base_thread = match core.store.as_ref().unwrap().thread(thread_id) {
             Ok(Some(t)) => Some(t),
             Ok(None) => None,
             Err(_) => Some(active.thread.clone()),
         };
-        if let Some(mut thread) = thread_opt {
-            match &end {
-                TurnEnd::Completed => {
-                    thread.state = ThreadState::Idle;
-                    thread.unread = true;
-                    thread.error = None;
-                }
-                TurnEnd::Failed(failure) => {
-                    thread.state = ThreadState::Failed;
-                    thread.error = Some(failure.clone());
-                }
-                TurnEnd::Interrupted => {
-                    thread.state = ThreadState::Idle;
-                    thread.error = None;
-                }
+        if let Some(base_thread) = base_thread {
+            let store = core.store.as_ref().unwrap();
+            let mut saved = save_turn_end(store, &active, &base_thread, &end);
+            if matches!(saved, Err(ref err) if !matches!(err, StoreError::NotFound(_))) {
+                end = TurnEnd::Failed(Failure {
+                    class: FailureClass::Unknown,
+                    text: STORAGE_ERROR_TEXT.to_owned(),
+                    resets_at: None,
+                });
+                saved = save_turn_end(store, &active, &base_thread, &end);
             }
-            thread.updated_at = core.store.as_ref().unwrap().now();
-            match core.store.as_ref().unwrap().save_thread(&thread) {
-                Ok(saved) => {
-                    core.emit_thread_upsert(saved);
+            match saved {
+                Ok(ended) => {
+                    for item in ended.items.into_iter().chain(ended.appended) {
+                        core.emit_for_project(&project_id, Op::ItemUpsert { item });
+                    }
+                    core.emit_thread_upsert(ended.thread);
                 }
+                Err(StoreError::NotFound(_)) => {}
                 Err(_) => {
+                    // Nothing of the end could be saved: the page still learns that the turn is
+                    // over; the store ends it as interrupted when Relay starts again.
+                    let thread = ended_thread(&base_thread, &end, store.now());
                     core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
                 }
             }
         }
+        let completed_turn = matches!(end, TurnEnd::Completed);
 
         self.turn_done.notify_all();
 
@@ -431,29 +353,145 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
     }
 }
 
+/// Saves the end of `active`'s turn as `end` in one step: every item still in progress (waiting
+/// approvals and questions are always cancelled), the turn summary, a notice when it was stopped,
+/// the message's end and the thread.
+fn save_turn_end(
+    store: &Store,
+    active: &ActiveTurn,
+    base_thread: &Thread,
+    end: &TurnEnd,
+) -> Result<EndedTurn, StoreError> {
+    let default_end_status = if matches!(end, TurnEnd::Completed) {
+        ItemStatus::Completed
+    } else {
+        ItemStatus::Cancelled
+    };
+    let items: Vec<Item> = active
+        .item_order
+        .iter()
+        .filter_map(|item_id| active.items.get(item_id))
+        .filter(|live| live.item.status == ItemStatus::InProgress)
+        .map(|live| {
+            let mut item = live.item.clone();
+            item.status = match item.kind {
+                ItemKind::Approval { .. } | ItemKind::Question { .. } => ItemStatus::Cancelled,
+                _ => default_end_status,
+            };
+            item
+        })
+        .collect();
+
+    let duration_ms = i64::try_from(active.started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let mut steps: u32 = 0;
+    let mut files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    for item_id in &active.item_order {
+        if let Some(live) = active.items.get(item_id)
+            && let ItemKind::ToolCall { diffs, .. } = &live.item.kind
+        {
+            steps = steps.saturating_add(1);
+            for diff in diffs {
+                if seen_files.insert(diff.path.clone()) {
+                    files.push(diff.path.clone());
+                }
+            }
+        }
+    }
+    let mut appended = vec![ItemKind::TurnSummary {
+        duration_ms,
+        steps,
+        files,
+        usage: active.usage.clone(),
+    }];
+    if matches!(end, TurnEnd::Interrupted) {
+        appended.push(ItemKind::Notice {
+            level: NoticeLevel::Info,
+            code: "stopped".to_owned(),
+            text: "Turn stopped.".to_owned(),
+        });
+    }
+
+    let message_state = match end {
+        TurnEnd::Completed => MessageState::Completed,
+        TurnEnd::Failed(_) => MessageState::Failed,
+        TurnEnd::Interrupted => MessageState::Interrupted,
+    };
+    let thread = ended_thread(base_thread, end, store.now());
+    store.end_turn(TurnEnding {
+        thread: &thread,
+        turn: active.turn,
+        message_id: &active.message_id,
+        message_state,
+        items: &items,
+        appended,
+    })
+}
+
+/// `thread` as a turn that ended as `end` leaves it.
+fn ended_thread(thread: &Thread, end: &TurnEnd, now: i64) -> Thread {
+    let mut thread = thread.clone();
+    match end {
+        TurnEnd::Completed => {
+            thread.state = ThreadState::Idle;
+            thread.unread = true;
+            thread.error = None;
+        }
+        TurnEnd::Failed(failure) => {
+            thread.state = ThreadState::Failed;
+            thread.error = Some(failure.clone());
+        }
+        TurnEnd::Interrupted => {
+            thread.state = ThreadState::Idle;
+            thread.error = None;
+        }
+    }
+    thread.updated_at = now;
+    thread
+}
+
+/// Ends a turn that never reached its provider: the message and the thread are saved as failed in
+/// one step, and published once saved. `shown`: the page was told the turn started, so it learns
+/// that it failed even when the store cannot save that.
 fn fail_turn_start_locked(
     core: &mut Core,
     mut thread: Thread,
     message_id: &str,
     failure: Failure,
+    shown: bool,
 ) -> Option<Message> {
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
     let project_id = thread.project_id.clone();
-    let mut ended_msg = None;
-    if let Ok(store) = core.store() {
-        thread.updated_at = store.now();
-        ended_msg = store.mark_ended(message_id, MessageState::Failed).ok();
-        match store.save_thread(&thread) {
-            Ok(saved) => {
-                core.emit_for_project(&project_id, Op::ThreadUpsert { thread: saved });
-            }
-            Err(_) => {
+    let Ok(store) = core.store() else {
+        return None;
+    };
+    thread.updated_at = store.now();
+    let turn = thread.turn;
+    match store.end_turn(TurnEnding {
+        thread: &thread,
+        turn,
+        message_id,
+        message_state: MessageState::Failed,
+        items: &[],
+        appended: Vec::new(),
+    }) {
+        Ok(ended) => {
+            core.emit_for_project(
+                &project_id,
+                Op::ThreadUpsert {
+                    thread: ended.thread,
+                },
+            );
+            Some(ended.message)
+        }
+        Err(_) => {
+            if shown {
                 core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
             }
+            None
         }
     }
-    ended_msg
 }
 
 pub(super) fn start_turn_locked(
@@ -493,13 +531,15 @@ pub(super) fn start_turn_locked(
     };
 
     let now = core.store()?.now();
+    let before = thread.clone();
     let is_first_turn = thread.turn == 0;
     thread.turn += 1;
+    let mut fallback_titled = false;
     if is_first_turn && thread.title.is_empty() {
         let title = fallback_title(&message.text);
         if !title.is_empty() {
             thread.title = title;
-            core.fallback_titles.insert(thread.id.clone());
+            fallback_titled = true;
         }
     }
     thread.error = None;
@@ -513,59 +553,46 @@ pub(super) fn start_turn_locked(
     }
     thread.updated_at = now;
 
-    let saved_thread = core.store()?.save_thread(&thread).map_err(map_store_err)?;
+    // The thread, the owner's item and the message's start are saved in one step and published
+    // only once saved. When that fails nothing of the start was saved, and the turn fails with
+    // the store sentence (a crash at that point leaves the message waiting, with no item).
+    let user_message = ItemKind::UserMessage {
+        text: message.text.clone(),
+        attachments: message.attachments.clone(),
+        client_msg_id: Some(message.id.clone()),
+    };
+    let started = match core.store()?.start_turn(&thread, &message.id, user_message) {
+        Ok(started) => started,
+        Err(err) => {
+            fail_turn_start_locked(
+                core,
+                before,
+                &message.id,
+                Failure {
+                    class: FailureClass::Unknown,
+                    text: STORAGE_ERROR_TEXT.to_owned(),
+                    resets_at: None,
+                },
+                false,
+            );
+            return Err(map_store_err(err));
+        }
+    };
+    let StartedTurn {
+        thread: saved_thread,
+        item: user_item,
+        message: started_msg,
+    } = started;
+    if fallback_titled {
+        core.fallback_titles.insert(saved_thread.id.clone());
+    }
     core.emit_for_project(
         &saved_thread.project_id,
         Op::ThreadUpsert {
             thread: saved_thread.clone(),
         },
     );
-
-    let start_result: Result<Message, EngineError> = (|| {
-        let user_item = core
-            .store()?
-            .append_item(
-                &saved_thread.id,
-                saved_thread.turn,
-                ItemKind::UserMessage {
-                    text: message.text.clone(),
-                    attachments: message.attachments.clone(),
-                    client_msg_id: Some(message.id.clone()),
-                },
-                ItemStatus::Completed,
-            )
-            .map_err(map_store_err)?;
-        core.emit_for_project(
-            &saved_thread.project_id,
-            Op::ItemUpsert {
-                item: user_item.clone(),
-            },
-        );
-
-        let started_msg = core
-            .store()?
-            .mark_started(&message.id, &user_item.id)
-            .map_err(map_store_err)?;
-        Ok(started_msg)
-    })();
-
-    let started_msg = match start_result {
-        Ok(msg) => msg,
-        Err(err) => {
-            // The thread was already saved as Running: do not leave it Running without a turn.
-            fail_turn_start_locked(
-                core,
-                saved_thread,
-                &message.id,
-                Failure {
-                    class: FailureClass::Unknown,
-                    text: err.to_string(),
-                    resets_at: None,
-                },
-            );
-            return Err(err);
-        }
-    };
+    core.emit_for_project(&saved_thread.project_id, Op::ItemUpsert { item: user_item });
 
     let open_account = match saved_thread.account_id.as_deref() {
         Some(account_id) => match core.accounts.open(saved_thread.agent, account_id) {
@@ -585,7 +612,7 @@ pub(super) fn start_turn_locked(
                     text: reason,
                     resets_at: None,
                 };
-                let ended = fail_turn_start_locked(core, saved_thread, &message.id, failure);
+                let ended = fail_turn_start_locked(core, saved_thread, &message.id, failure, true);
                 return Ok((ended.unwrap_or(started_msg), None));
             }
         },

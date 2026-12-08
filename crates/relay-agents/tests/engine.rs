@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use relay_agents::approval;
 use relay_agents::engine::{
-    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage, NewThread, Replay,
-    STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded, ThreadPatch,
+    Engine, EngineError, FLUSH_EVERY, FORGET_WAIT, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage,
+    NewThread, Replay, STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
+    ThreadPatch,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
@@ -3273,6 +3274,83 @@ fn an_accepted_stop_wins_over_a_late_completion_and_the_queue_waits() {
 }
 
 #[test]
+fn a_new_message_never_starts_an_older_waiting_message_that_asks_for_full_access() {
+    let tmp = tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let engine = record_requests_engine(tmp.path(), &requests);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Full queue"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let turn_ended = |turn: i64| move |env: &Envelope| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == turn);
+
+    // A full message waits behind a running turn that is then stopped.
+    engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    let full = NewMessage {
+        options: full_options(),
+        ..msg("m-full", "full")
+    };
+    assert!(engine.send(&thread.id, full).unwrap().queued);
+    engine.stop(&thread.id).unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(1));
+
+    // Any new message is refused, through either door, and nothing is queued.
+    assert!(matches!(
+        engine.send(&thread.id, msg("m-new", "new")),
+        Err(EngineError::Invalid(_))
+    ));
+    let refused = engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            serde_json::json!({ "id": thread.id, "clientMsgId": "m-new-2", "text": "new" }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, relay_agents::api::ApiCode::Invalid);
+    assert!(refused.message.contains("full access"), "{refused:?}");
+    for id in ["m-new", "m-new-2"] {
+        assert_eq!(engine.with_store(|s| s.message(id)).unwrap(), None);
+    }
+    let waiting: Vec<String> = engine
+        .with_store(|s| s.queued(&thread.id))
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(waiting, vec!["m-full"]);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // Confirming it again runs it.
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.resume",
+            serde_json::json!({ "id": thread.id, "full": true }),
+        )
+        .unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(2));
+    assert_eq!(requests.lock().unwrap()[1].text, "full");
+    assert_eq!(requests.lock().unwrap()[1].options.access, AccessMode::Full);
+
+    // A full message sent to an idle thread starts at once, as the owner just confirmed it.
+    let now = NewMessage {
+        options: full_options(),
+        ..msg("m-full-now", "now")
+    };
+    assert!(!engine.send(&thread.id, now).unwrap().queued);
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(3));
+    assert_eq!(requests.lock().unwrap()[2].options.access, AccessMode::Full);
+
+    engine.shutdown();
+}
+
+#[test]
 fn a_removed_message_stays_removed_when_it_is_sent_again() {
     let tmp = tempdir().unwrap();
     let engine = new_engine(tmp.path());
@@ -3553,4 +3631,604 @@ fn a_withdrawn_question_is_cancelled_and_refuses_a_late_answer() {
         |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
     );
     engine.shutdown();
+}
+
+const STORAGE_ERROR: &str = "Relay could not save this session.";
+
+type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+/// A turn whose text is `hold` shows one streaming item, then waits until the gate opens (or the
+/// turn is stopped) and completes; any other turn completes at once.
+struct HoldProvider {
+    gate: Gate,
+}
+
+impl Provider for HoldProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        if request.text == "hold" {
+            sink.event(ProviderEvent::Started {
+                key: "a".to_owned(),
+                kind: ItemKind::AssistantMessage {
+                    text: "partial".to_owned(),
+                    truncated: false,
+                },
+            });
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open && !stop.is_set() {
+                open = cv.wait_timeout(open, Duration::from_millis(20)).unwrap().0;
+            }
+        }
+        TurnEnd::Completed
+    }
+}
+
+fn hold_engine(dir: &Path, gate: &Gate) -> Arc<Engine> {
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(HoldProvider {
+            gate: Arc::clone(gate),
+        }),
+    );
+    Engine::new(store, providers).unwrap()
+}
+
+fn open_gate(gate: &Gate) {
+    let (lock, cv) = &**gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+/// The ids of the owner's messages shown in a thread's timeline, in order.
+fn shown_messages(engine: &Engine, thread_id: &str) -> Vec<String> {
+    engine
+        .with_store(|s| s.items(thread_id, None, 100))
+        .unwrap()
+        .into_iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::UserMessage {
+                client_msg_id: Some(id),
+                ..
+            } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every envelope that arrives until the stream is quiet for a moment.
+fn drain(sub: &Subscription) -> Vec<Envelope> {
+    let mut seen = Vec::new();
+    while let Ok(env) = sub.recv_timeout(Duration::from_millis(150)) {
+        seen.push(env);
+    }
+    seen
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_turn_s_start_leaves_the_message_waiting_once_with_no_item() {
+    for step in 0..3 {
+        let tmp = tempdir().unwrap();
+        let gate: Gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let engine = hold_engine(tmp.path(), &gate);
+        let project = engine.add_project(tmp.path()).unwrap();
+        let thread = engine
+            .create_thread(new_thread(&project.id, "Start"))
+            .unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+
+        // The message is queued (write 0); its start (write 1) fails at `step`, and nothing is
+        // saved after it, as when Relay ends right there.
+        engine
+            .with_store(|s| {
+                s.fail_steps_after(step, 1);
+                s.fail_writes_after(2, usize::MAX);
+                Ok(())
+            })
+            .unwrap();
+        assert!(engine.send(&thread.id, msg("m1", "first")).is_err());
+        for env in drain(&sub) {
+            assert!(
+                !matches!(&env.op, Op::ItemUpsert { .. })
+                    && !matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+                "step {step}: half a start was published: {env:?}"
+            );
+        }
+        drop(sub);
+        drop(engine);
+
+        let engine = hold_engine(tmp.path(), &gate);
+        let queued: Vec<String> = engine
+            .with_store(|s| s.queued(&thread.id))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(queued, vec!["m1"], "step {step}");
+        assert!(
+            engine
+                .with_store(|s| s.items(&thread.id, None, 100))
+                .unwrap()
+                .is_empty(),
+            "step {step}"
+        );
+        let stored = engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.state, stored.turn),
+            (ThreadState::Idle, 0),
+            "step {step}"
+        );
+
+        // Continuing runs it once.
+        let sub = engine.subscribe(Caller::Desktop);
+        engine.resume(&thread.id).unwrap();
+        recv_until(
+            &sub,
+            WAIT_TIMEOUT,
+            |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+        );
+        assert_eq!(
+            shown_messages(&engine, &thread.id),
+            vec!["m1"],
+            "step {step}"
+        );
+        engine.shutdown();
+    }
+}
+
+#[test]
+fn a_failed_turn_end_is_saved_whole_or_not_at_all_and_never_published_half_done() {
+    // The end of a completed turn has four steps: its streaming item, the turn summary, the
+    // message and the thread.
+    for step in 0..4 {
+        for crash in [true, false] {
+            let tmp = tempdir().unwrap();
+            let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let engine = hold_engine(tmp.path(), &gate);
+            let project = engine.add_project(tmp.path()).unwrap();
+            let thread = engine
+                .create_thread(new_thread(&project.id, "End"))
+                .unwrap();
+            let sub = engine.subscribe(Caller::Desktop);
+
+            engine.send(&thread.id, msg("m1", "hold")).unwrap();
+            recv_until(
+                &sub,
+                WAIT_TIMEOUT,
+                |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(item.kind, ItemKind::AssistantMessage { .. })),
+            );
+            assert!(engine.send(&thread.id, msg("m2", "next")).unwrap().queued);
+            drain(&sub);
+
+            // The end fails at `step`. Without a crash the turn then fails with the store
+            // sentence; with one, nothing more is saved.
+            engine
+                .with_store(|s| {
+                    s.fail_steps_after(step, 1);
+                    if crash {
+                        s.fail_writes_after(1, usize::MAX);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            open_gate(&gate);
+            let envs = recv_until(
+                &sub,
+                WAIT_TIMEOUT,
+                |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Failed),
+            );
+            let failed = envs
+                .iter()
+                .find_map(|env| match &env.op {
+                    Op::ThreadUpsert { thread } => Some(thread.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                failed.error.as_ref().map(|e| e.text.as_str()),
+                Some(STORAGE_ERROR),
+                "step {step}"
+            );
+            let published: Vec<ItemStatus> = envs
+                .iter()
+                .filter_map(|env| match &env.op {
+                    Op::ItemUpsert { item } => Some(item.status),
+                    _ => None,
+                })
+                .collect();
+            if crash {
+                assert!(published.is_empty(), "step {step}: {envs:?}");
+            } else {
+                // The failed end: the streaming item cancelled, then the summary.
+                assert_eq!(
+                    published,
+                    vec![ItemStatus::Cancelled, ItemStatus::Completed],
+                    "step {step}: {envs:?}"
+                );
+                let stored = engine
+                    .with_store(|s| s.thread(&thread.id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.state, ThreadState::Failed);
+                assert_eq!(
+                    stored.error.as_ref().map(|e| e.text.as_str()),
+                    Some(STORAGE_ERROR)
+                );
+                assert_eq!(
+                    engine
+                        .with_store(|s| s.message("m1"))
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    MessageState::Failed
+                );
+            }
+            // Nothing else follows: no completed end, and a failed turn never starts the next
+            // message by itself.
+            assert!(drain(&sub).is_empty(), "step {step}");
+            drop(sub);
+
+            let engine = if crash {
+                drop(engine);
+                let engine = hold_engine(tmp.path(), &gate);
+                let stored = engine
+                    .with_store(|s| s.thread(&thread.id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.state, ThreadState::Interrupted, "step {step}");
+                assert_eq!(
+                    engine
+                        .with_store(|s| s.message("m1"))
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    MessageState::Interrupted,
+                    "step {step}"
+                );
+                let kinds: Vec<&'static str> = engine
+                    .with_store(|s| s.items(&thread.id, None, 100))
+                    .unwrap()
+                    .iter()
+                    .map(|item| item.kind.tag())
+                    .collect();
+                assert_eq!(
+                    kinds,
+                    vec!["user-message", "assistant-message"],
+                    "step {step}"
+                );
+                engine
+            } else {
+                engine
+            };
+
+            // Continuing runs the next message once; the first one is never shown again.
+            let queued: Vec<String> = engine
+                .with_store(|s| s.queued(&thread.id))
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(queued, vec!["m2"], "step {step}");
+            let sub = engine.subscribe(Caller::Desktop);
+            engine.resume(&thread.id).unwrap();
+            recv_until(
+                &sub,
+                WAIT_TIMEOUT,
+                |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+            );
+            assert_eq!(
+                shown_messages(&engine, &thread.id),
+                vec!["m1", "m2"],
+                "step {step}"
+            );
+            engine.shutdown();
+        }
+    }
+}
+
+/// One tool call with a long input and three long diffs.
+struct LongToolProvider;
+
+impl Provider for LongToolProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let patch = "+".repeat(99) + "\n";
+        let diff = |path: &str| relay_agents::model::FileDiff {
+            path: path.to_owned(),
+            patch: patch.repeat(2_000),
+            added: 2_000,
+            removed: 0,
+        };
+        let kind = ItemKind::ToolCall {
+            tool: ToolKind::Edit,
+            title: "Edit".to_owned(),
+            input: Some("i".repeat(MAX_OUTPUT * 2)),
+            output: None,
+            truncated: false,
+            exit_code: None,
+            diffs: vec![diff("a.txt"), diff("b.txt"), diff("c.txt")],
+        };
+        sink.event(ProviderEvent::Started {
+            key: "t".to_owned(),
+            kind: kind.clone(),
+        });
+        sink.event(ProviderEvent::Updated {
+            key: "t".to_owned(),
+            kind,
+            status: ItemStatus::Completed,
+        });
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn a_tool_call_s_input_and_diffs_are_capped_and_its_file_list_kept() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(LongToolProvider));
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Long tool"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    engine.send(&thread.id, msg("m-long", "go")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    let ItemKind::ToolCall {
+        input,
+        truncated,
+        diffs,
+        ..
+    } = &items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::ToolCall { .. }))
+        .unwrap()
+        .kind
+    else {
+        unreachable!()
+    };
+    assert!(*truncated);
+    assert_eq!(input.as_ref().unwrap().len(), MAX_OUTPUT);
+    let paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt"]);
+    assert!(diffs.iter().all(|d| d.added == 2_000));
+    let total: usize = diffs.iter().map(|d| d.patch.len()).sum();
+    assert!(total <= 256 * 1024, "{total}");
+    assert_eq!(diffs[0].patch.len(), 200_000);
+    assert!(diffs[1].patch.len() < 200_000 && diffs[1].patch.ends_with('\n'));
+    assert_eq!(diffs[2].patch, "");
+    let summary_files = items.iter().find_map(|i| match &i.kind {
+        ItemKind::TurnSummary { files, .. } => Some(files.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        summary_files.unwrap(),
+        vec!["a.txt".to_owned(), "b.txt".to_owned(), "c.txt".to_owned()]
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn a_waiting_full_message_starts_by_itself_after_a_turn_that_completes() {
+    let tmp = tempdir().unwrap();
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let engine = hold_engine(tmp.path(), &gate);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Full after"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-hold", "hold")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    let full = NewMessage {
+        options: full_options(),
+        ..msg("m-full", "full")
+    };
+    assert!(engine.send(&thread.id, full).unwrap().queued);
+    open_gate(&gate);
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    let ran = engine.with_store(|s| s.message("m-full")).unwrap().unwrap();
+    assert_eq!(ran.state, MessageState::Completed);
+    assert_eq!(ran.options.access, AccessMode::Full);
+    assert_eq!(
+        shown_messages(&engine, &thread.id),
+        vec!["m-hold", "m-full"]
+    );
+    engine.shutdown();
+}
+
+/// What a [`ForgetSpy`] does when asked to forget a thread, after recording the call.
+#[derive(Clone, Copy)]
+enum ForgetThen {
+    Return,
+    Panic,
+    Block(Duration),
+}
+
+/// Each `forget_thread` call: the native id, and whether a turn was running then.
+type Forgotten = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// A fake provider that records `forget_thread` calls and whether a turn was running then.
+struct ForgetSpy {
+    inner: FakeProvider,
+    in_turn: AtomicBool,
+    forgotten: Forgotten,
+    then: ForgetThen,
+}
+
+impl Provider for ForgetSpy {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.in_turn.store(true, Ordering::SeqCst);
+        let end = self.inner.run_turn(request, sink, stop);
+        self.in_turn.store(false, Ordering::SeqCst);
+        end
+    }
+
+    fn forget_thread(&self, native_id: &str) {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .push((native_id.to_owned(), self.in_turn.load(Ordering::SeqCst)));
+        match self.then {
+            ForgetThen::Return => {}
+            ForgetThen::Panic => panic!("forget_thread failed on purpose"),
+            ForgetThen::Block(how_long) => std::thread::sleep(how_long),
+        }
+    }
+}
+
+fn forget_spy_engine(dir: &Path, then: ForgetThen) -> (Arc<Engine>, Forgotten) {
+    let forgotten: Forgotten = Arc::new(Mutex::new(Vec::new()));
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(ForgetSpy {
+            inner: FakeProvider::new(Duration::from_millis(5)),
+            in_turn: AtomicBool::new(false),
+            forgotten: Arc::clone(&forgotten),
+            then,
+        }),
+    );
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    (Engine::new(store, providers).unwrap(), forgotten)
+}
+
+/// Starts a turn that runs until it is stopped, and returns the thread's native id.
+fn start_waiting_turn(engine: &Engine, sub: &Subscription, thread_id: &str) -> String {
+    engine.send(thread_id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread_id && t.state == ThreadState::Running),
+    );
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let native = engine
+            .with_store(|s| s.thread(thread_id))
+            .unwrap()
+            .and_then(|t| t.native_id);
+        if let Some(native) = native {
+            return native;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn never reported its native id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn removing_a_thread_asks_its_provider_to_forget_it_once_after_its_turn_ended() {
+    let tmp = tempdir().unwrap();
+    let (engine, forgotten) = forget_spy_engine(tmp.path(), ForgetThen::Return);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Forget"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let native = start_waiting_turn(&engine, &sub, &thread.id);
+
+    engine.remove_thread(&thread.id).unwrap();
+    assert_eq!(*forgotten.lock().unwrap(), vec![(native, false)]);
+
+    // A thread that never ran a turn has no native id: there is nothing to forget.
+    let fresh = engine
+        .create_thread(new_thread(&project.id, "Fresh"))
+        .unwrap();
+    engine.remove_thread(&fresh.id).unwrap();
+    assert_eq!(forgotten.lock().unwrap().len(), 1);
+
+    // Removing a project forgets each of its threads.
+    let other = engine
+        .create_thread(new_thread(&project.id, "In project"))
+        .unwrap();
+    let other_native = start_waiting_turn(&engine, &sub, &other.id);
+    engine.remove_project(&project.id).unwrap();
+    assert_eq!(forgotten.lock().unwrap()[1], (other_native, false));
+    assert_eq!(forgotten.lock().unwrap().len(), 2);
+    engine.shutdown();
+}
+
+#[test]
+fn a_provider_that_panics_or_blocks_in_forget_thread_never_fails_or_holds_the_removal() {
+    for then in [
+        ForgetThen::Panic,
+        ForgetThen::Block(Duration::from_secs(20)),
+    ] {
+        let tmp = tempdir().unwrap();
+        let (engine, forgotten) = forget_spy_engine(tmp.path(), then);
+        let project = engine.add_project(tmp.path()).unwrap();
+        let thread = engine
+            .create_thread(new_thread(&project.id, "Forget"))
+            .unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+        start_waiting_turn(&engine, &sub, &thread.id);
+
+        let started = Instant::now();
+        engine.remove_thread(&thread.id).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < FORGET_WAIT + Duration::from_secs(2),
+            "the removal took {took:?}"
+        );
+        assert_eq!(forgotten.lock().unwrap().len(), 1);
+        assert!(
+            engine
+                .with_store(|s| s.thread(&thread.id))
+                .unwrap()
+                .is_none()
+        );
+        recv_until(
+            &sub,
+            WAIT_TIMEOUT,
+            |env| matches!(&env.op, Op::ThreadRemove { id } if id == &thread.id),
+        );
+        engine.shutdown();
+    }
 }

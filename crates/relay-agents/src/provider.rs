@@ -332,6 +332,10 @@ pub trait Provider: Send + Sync {
     fn models(&self, account_id: Option<&str>) -> Vec<Model>;
     /// Runs one turn to its end on the calling thread. It must come back soon after `stop` is set.
     fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd;
+    /// Ends whatever the provider still keeps running for a thread that was removed: its process,
+    /// or commands its turns left running. Called with the thread's native id once its turn has
+    /// ended, outside the engine's lock; the engine does not wait for it beyond a short limit.
+    fn forget_thread(&self, _native_id: &str) {}
     /// Ends everything it started. Called once when the engine shuts down.
     fn shutdown(&self) {}
 }

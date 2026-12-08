@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use crate::model::{
-    AppendField, ApprovalChoice, ApprovalOption, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
-    NoticeLevel, Op, ThreadState, TurnUsage, capped,
+    AppendField, ApprovalChoice, ApprovalOption, FileDiff, Item, ItemKind, ItemStatus, MAX_DIFFS,
+    MAX_OUTPUT, MAX_TEXT, NoticeLevel, Op, ThreadState, TurnUsage, capped,
 };
 use crate::provider::{ApprovalAnswer, ProviderEvent, Reply};
 
@@ -782,19 +782,46 @@ fn cap_item_kind(mut kind: ItemKind) -> ItemKind {
             }
         }
         ItemKind::ToolCall {
-            output, truncated, ..
+            input,
+            output,
+            truncated,
+            diffs,
+            ..
         } => {
-            if let Some(out) = output
-                && out.len() > MAX_OUTPUT
-            {
-                let (cut, was_cut) = capped(out, MAX_OUTPUT);
-                if was_cut {
-                    *out = cut;
-                    *truncated = true;
+            for text in [input, output].into_iter().flatten() {
+                if text.len() > MAX_OUTPUT {
+                    let (cut, was_cut) = capped(text, MAX_OUTPUT);
+                    if was_cut {
+                        *text = cut;
+                        *truncated = true;
+                    }
                 }
+            }
+            if cap_diffs(diffs) {
+                *truncated = true;
             }
         }
         _ => {}
     }
     kind
+}
+
+/// Cuts the patches of one item's diffs so that together they fit [`MAX_DIFFS`]: a patch that
+/// does not fit is cut after its last whole line that does, and the ones after it are left empty.
+/// Every diff stays, with its path and line counts. Whether anything was cut.
+fn cap_diffs(diffs: &mut [FileDiff]) -> bool {
+    let mut room = MAX_DIFFS;
+    let mut cut = false;
+    for diff in diffs {
+        if diff.patch.len() <= room {
+            room -= diff.patch.len();
+            continue;
+        }
+        let (head, _) = capped(&diff.patch, room);
+        let whole_lines = head.rfind('\n').map_or(0, |end| end + 1);
+        diff.patch.truncate(whole_lines);
+        room -= diff.patch.len();
+        cut = true;
+    }
+    cut
 }

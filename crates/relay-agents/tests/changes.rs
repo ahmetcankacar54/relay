@@ -294,11 +294,13 @@ fn one_time_limit_covers_the_whole_answer() {
     let repo = s.repo("repo", &[("a.txt", b"one\n")]);
     write(&repo.join("a.txt"), b"two\n");
     let real = real_git();
-    // Each call takes a while; together they take longer than the answer may.
-    let slow = fake_git(&s, "slow", &real, r#"*" diff "*) sleep 1;;"#);
+    // Each `diff` call takes a while; together they take longer than the answer may. The limit
+    // leaves seconds for the quick calls before them, so a busy machine still gets the list.
+    let slow = fake_git(&s, "slow", &real, r#"*" diff "*) sleep 3;;"#);
+    let limit = Duration::from_secs(5);
     let started = std::time::Instant::now();
-    let changes = changes::read_within(&repo, &slow, Duration::from_millis(1_500));
-    assert!(started.elapsed() < Duration::from_millis(2_500));
+    let changes = changes::read_within(&repo, &slow, limit);
+    assert!(started.elapsed() < limit + Duration::from_millis(2_500));
     assert!(changes.repository && !changes.hidden && changes.truncated);
     assert_eq!(file(&changes, "a.txt").status, ChangeStatus::Modified);
     assert_eq!(changes.diff, "");
