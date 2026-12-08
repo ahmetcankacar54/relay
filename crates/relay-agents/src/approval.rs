@@ -33,18 +33,25 @@ fn is_hidden(c: char) -> bool {
         )
 }
 
+/// How a tab inside an action is shown, so two actions that differ only in tabs never look the
+/// same. Tabs at either end are trimmed like other surrounding whitespace.
+const TAB_MARK: char = '⇥';
+
 /// The text as the owner must see it: every character that could hide or reorder what
-/// follows (control characters, direction marks) is written out as its code point.
+/// follows (control characters, direction marks) is written out as its code point, and a tab
+/// as [`TAB_MARK`].
 pub fn visible(text: &str) -> String {
+    let edge = |c: char| c == '\t' || (c.is_whitespace() && !is_hidden(c));
+    let text = text.trim_matches(edge);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '\t' => out.push(' '),
+            '\t' => out.push(TAB_MARK),
             c if is_hidden(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
             c => out.push(c),
         }
     }
-    out.trim().to_string()
+    out
 }
 
 /// Like [`visible`], but stops once `max_chars` visible characters have been accumulated so a huge
@@ -63,11 +70,13 @@ fn visible_capped(text: &str, max_chars: usize) -> String {
 
     for c in text.chars() {
         match c {
+            // Kept with the surrounding whitespace so a tab at either end is trimmed, but shown
+            // as `TAB_MARK` once something follows it.
             '\t' => {
                 if out_len > 0 {
                     pending_ws_total += 1;
                     if out_len + pending_ws_stored < max_chars {
-                        pending_ws.push(' ');
+                        pending_ws.push(TAB_MARK);
                         pending_ws_stored += 1;
                     }
                 }
@@ -257,6 +266,18 @@ pub fn ask_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_inside_an_action_is_shown_and_never_looks_like_a_space() {
+        assert_eq!(visible("rm\t-rf\tbuild"), "rm⇥-rf⇥build");
+        assert_ne!(visible("echo a\tb"), visible("echo a b"));
+        // Tabs at either end are trimmed with the other surrounding whitespace.
+        assert_eq!(visible("\t echo ok \t\n"), "echo ok");
+        assert_eq!(visible(" \t \n"), "");
+        for sample in ["rm\t-rf\tbuild", "\t echo ok \t\n", "a \t b", "\t\t"] {
+            assert_eq!(visible_capped(sample, MAX_DETAIL + 1), visible(sample));
+        }
+    }
 
     #[test]
     fn showable_and_visible_capped_match_visible_and_handle_whitespace_boundary() {

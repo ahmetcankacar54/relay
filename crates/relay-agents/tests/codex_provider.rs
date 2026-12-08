@@ -2,7 +2,7 @@
 //! an end-to-end `Engine` test, and an ignored live test gated on `CODEX_LIVE=1`.
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -280,6 +280,50 @@ while True:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-q", "text": f"Picked {picked}"}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
+        elif scenario == "three-questions":
+            qid = next_req_id("q3")
+            questions = []
+            for n, (key, label) in enumerate([("color", "Color"), ("size", "Size"), ("shape", "Shape")]):
+                questions.append({
+                    "id": key,
+                    "header": label,
+                    "question": f"Pick a {key}",
+                    "isOther": False,
+                    "isSecret": False,
+                    "options": [{"label": f"{key}-a", "description": ""}, {"label": f"{key}-b", "description": ""}],
+                })
+            send({"id": qid, "method": "item/tool/requestUserInput", "params": {"threadId": tid, "turnId": turn_id, "itemId": "q3-item", "questions": questions}})
+            reply = recv()
+            got = json.dumps(reply["result"]["answers"], sort_keys=True)
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-q3", "text": f"answers={got}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario in ("decisions-limited", "decisions-unknown", "decisions-no-allow"):
+            offered = {
+                "decisions-limited": ["accept", "decline"],
+                "decisions-unknown": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["ls"]}}, "somethingNew", "decline"],
+                "decisions-no-allow": [{"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["ls"]}}, "decline"],
+            }[scenario]
+            aid = next_req_id("dec")
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-dec", "startedAtMs": 1, "command": "ls", "cwd": "/tmp", "availableDecisions": offered}})
+            reply = recv()
+            decision = (reply.get("result") or {}).get("decision")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-dec", "text": f"decision={decision}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "resolved-elsewhere":
+            aid = next_req_id("gone-apr")
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-gone", "startedAtMs": 1, "command": "rm -rf build", "cwd": "/tmp"}})
+            qid = next_req_id("gone-q")
+            send({"id": qid, "method": "item/tool/requestUserInput", "params": {"threadId": tid, "turnId": turn_id, "itemId": "q-gone", "questions": [{"id": "pick", "header": "Pick", "question": "Pick one", "isOther": False, "isSecret": False, "options": []}]}})
+            send({"method": "serverRequest/resolved", "params": {"threadId": tid, "requestId": aid}})
+            send({"method": "serverRequest/resolved", "params": {"threadId": tid, "requestId": qid}})
+            # Wait for the client's go-ahead (a turn/interrupt it sends after seeing both withdrawals).
+            m = recv()
+            if m.get("method") == "turn/interrupt":
+                send({"id": m["id"], "result": {}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+
         elif scenario == "plan":
             send({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": turn_id, "explanation": "Step 1", "plan": [{"step": "Read code", "status": "inProgress"}, {"step": "Write fix", "status": "pending"}]}})
             send({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": turn_id, "explanation": "Step 2", "plan": [{"step": "Read code", "status": "completed"}, {"step": "Write fix", "status": "completed"}]}})
@@ -526,6 +570,7 @@ impl Harness {
             text: text.to_owned(),
             files: Vec::new(),
             account: None,
+            native_record: None,
         }
     }
 }
@@ -540,6 +585,8 @@ enum Recorded {
     Approval(String, String, String, usize),
     Question(String, String, Vec<String>),
     Usage(TurnUsage),
+    /// An approval or a question the CLI no longer waits for.
+    Withdrawn(String),
 }
 
 type ApprovalCallback = Box<
@@ -589,6 +636,7 @@ impl RecordingSink {
                 }
                 Recorded::Question(k, p, c) => Recorded::Question(k.clone(), p.clone(), c.clone()),
                 Recorded::Usage(u) => Recorded::Usage(u.clone()),
+                Recorded::Withdrawn(k) => Recorded::Withdrawn(k.clone()),
             })
             .collect()
     }
@@ -615,7 +663,10 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, count)
             }
-            ProviderEvent::ApprovalWithdrawn { .. } => return,
+            ProviderEvent::NativeRecord(_) => return,
+            ProviderEvent::ApprovalWithdrawn { key } | ProviderEvent::QuestionWithdrawn { key } => {
+                Recorded::Withdrawn(key)
+            }
             ProviderEvent::Question {
                 key,
                 prompt,
@@ -1045,6 +1096,229 @@ fn file_change_with_diff_question_plan_permissions_and_tools_variety() {
     assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Search, title, .. }, ItemStatus::Completed) if k == "ws-1" && title == "codex protocol")));
     assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Subagent, title, .. }, ItemStatus::Completed) if k == "ca-1" && title == "spawnAgent")));
     assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Subagent, title, .. }, ItemStatus::Completed) if k == "sa-1" && title == "reviewer (completed)")));
+
+    provider.shutdown();
+}
+
+#[test]
+fn every_question_of_a_request_is_asked_in_turn_and_answered_together() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    let asked = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let asked_cb = Arc::clone(&asked);
+    let mut sink = RecordingSink::new();
+    sink.on_question = Some(Box::new(move |prompt, choices, reply| {
+        asked_cb
+            .lock()
+            .unwrap()
+            .push((prompt.to_owned(), choices.clone()));
+        reply.send(choices[1].clone());
+    }));
+    let end = provider.run_turn(
+        &h.request("three-questions", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(
+        asked.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+        vec!["Pick a color", "Pick a size", "Pick a shape"]
+    );
+    let keys: Vec<String> = sink
+        .recorded()
+        .into_iter()
+        .filter_map(|e| match e {
+            Recorded::Question(k, _, _) => Some(k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 3);
+    let expected = r#"answers={"color": {"answers": ["color-b"]}, "shape": {"answers": ["shape-b"]}, "size": {"answers": ["size-b"]}}"#;
+    assert!(
+        sink.recorded().iter().any(|e| matches!(
+            e,
+            Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+            if k == "m-q3" && text == expected
+        )),
+        "{:?}",
+        sink.recorded()
+    );
+
+    // A question left without an answer in between declines the whole request.
+    let count = Arc::new(Mutex::new(0usize));
+    let count_cb = Arc::clone(&count);
+    let mut sink_drop = RecordingSink::new();
+    sink_drop.on_question = Some(Box::new(move |_prompt, choices, reply| {
+        let mut n = count_cb.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            reply.send(choices[0].clone());
+        } else {
+            drop(reply);
+        }
+    }));
+    let end = provider.run_turn(
+        &h.request("three-questions", Some("codex-thread-1"), AccessMode::Ask),
+        &sink_drop,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    assert_eq!(*count.lock().unwrap(), 2);
+    assert!(sink_drop.recorded().iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+        if k == "m-q3" && text == "answers={}"
+    )));
+
+    provider.shutdown();
+}
+
+#[test]
+fn an_approval_offers_only_the_decisions_the_server_lists() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    for (scenario, native) in [
+        ("decisions-limited", None),
+        ("decisions-unknown", Some("codex-thread-1")),
+    ] {
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let offered_cb = Arc::clone(&offered);
+        let mut sink = RecordingSink::new();
+        sink.on_approval = Some(Box::new(move |_tool, _detail, options, reply| {
+            *offered_cb.lock().unwrap() = options.clone();
+            reply.send(ApprovalAnswer {
+                option_id: "decline".to_owned(),
+                choice: ApprovalChoice::Deny,
+            });
+        }));
+        let end = provider.run_turn(
+            &h.request(scenario, native, AccessMode::Ask),
+            &sink,
+            &Stop::new(),
+        );
+        assert_eq!(end, TurnEnd::Completed, "{scenario}");
+        assert_eq!(
+            *offered.lock().unwrap(),
+            vec![
+                relay_agents::model::ApprovalOption {
+                    id: "accept".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "decline".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ],
+            "{scenario}"
+        );
+        assert!(sink.recorded().iter().any(|e| matches!(
+            e,
+            Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+            if k == "m-dec" && text == "decision=decline"
+        )));
+    }
+
+    // Nothing that allows is left: no card, the request is declined, and a notice says so.
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(|_, _, _, _| panic!("no card may be shown")));
+    let end = provider.run_turn(
+        &h.request(
+            "decisions-no-allow",
+            Some("codex-thread-1"),
+            AccessMode::Ask,
+        ),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let events = sink.recorded();
+    assert!(!events.iter().any(|e| matches!(e, Recorded::Approval(..))));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(_, ItemKind::Notice { level: NoticeLevel::Warning, code, .. }, ItemStatus::Completed)
+        if code == "approval-not-shown"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+        if k == "m-dec" && text == "decision=decline"
+    )));
+
+    provider.shutdown();
+}
+
+#[test]
+fn a_request_the_server_resolved_elsewhere_is_withdrawn_and_never_answered() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    let stop = Stop::new();
+    let stop_cb = stop.clone();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let held_apr = Arc::clone(&held);
+    let mut sink = RecordingSink::new();
+    // Keep both replies alive, as a card waiting for the owner does.
+    sink.on_approval = Some(Box::new(move |_, _, _, reply| {
+        held_apr.lock().unwrap().push(Some(reply));
+    }));
+    let held_q = Arc::new(Mutex::new(Vec::new()));
+    let held_q_cb = Arc::clone(&held_q);
+    sink.on_question = Some(Box::new(move |_, _, reply| {
+        held_q_cb.lock().unwrap().push(reply);
+    }));
+    let withdrawn = Arc::new(Mutex::new(Vec::<String>::new()));
+    let withdrawn_cb = Arc::clone(&withdrawn);
+    sink.on_event = Some(Box::new(move |rec| {
+        if let Recorded::Withdrawn(key) = rec {
+            let mut seen = withdrawn_cb.lock().unwrap();
+            seen.push(key.clone());
+            if seen.len() == 2 {
+                stop_cb.set();
+            }
+        }
+    }));
+
+    let end = provider.run_turn(
+        &h.request("resolved-elsewhere", None, AccessMode::Ask),
+        &sink,
+        &stop,
+    );
+    assert_eq!(end, TurnEnd::Interrupted);
+
+    let events = sink.recorded();
+    let approval_key = events
+        .iter()
+        .find_map(|e| match e {
+            Recorded::Approval(k, ..) => Some(k.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let question_key = events
+        .iter()
+        .find_map(|e| match e {
+            Recorded::Question(k, ..) => Some(k.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(*withdrawn.lock().unwrap(), vec![approval_key, question_key]);
+
+    // Neither request got an answer from Relay.
+    let answered: Vec<Value> = h
+        .sent()
+        .into_iter()
+        .filter(|m| m.get("method").is_none())
+        .filter_map(|m| m.get("id").cloned())
+        .collect();
+    assert!(
+        !answered
+            .iter()
+            .any(|id| id.as_str().is_some_and(|s| s.starts_with("gone-"))),
+        "{answered:?}"
+    );
 
     provider.shutdown();
 }
@@ -1642,6 +1916,7 @@ fn live_codex_models_and_read_turn() {
         text: "Reply with the single word ok.".to_owned(),
         files: Vec::new(),
         account: None,
+        native_record: None,
     };
 
     let sink = RecordingSink::new();

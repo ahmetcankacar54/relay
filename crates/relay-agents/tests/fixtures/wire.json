@@ -67,7 +67,8 @@
     "started",
     "completed",
     "failed",
-    "interrupted"
+    "interrupted",
+    "removed"
   ],
   "enforcers": [
     "plan-mode",

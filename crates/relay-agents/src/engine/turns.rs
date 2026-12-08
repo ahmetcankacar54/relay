@@ -5,8 +5,8 @@ use std::thread;
 use std::time::Instant;
 
 use crate::model::{
-    Caller, Failure, FailureClass, ItemKind, ItemStatus, Message, MessageState, NoticeLevel, Op,
-    Thread, ThreadState, TurnUsage,
+    AccessMode, Caller, Failure, FailureClass, ItemKind, ItemStatus, Message, MessageState,
+    NoticeLevel, Op, Thread, ThreadState, TurnUsage,
 };
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -27,6 +27,9 @@ pub(super) struct ActiveTurn {
     message_id: String,
     started_at: Instant,
     pub(super) stop: Stop,
+    /// The owner's Stop was accepted for this turn: it ends as stopped whatever the provider
+    /// reports afterwards.
+    pub(super) stop_requested: bool,
     pub(super) stop_deadline: Option<Instant>,
     pub(super) keys: HashMap<String, String>,
     pub(super) items: HashMap<String, LiveItem>,
@@ -59,6 +62,7 @@ impl Engine {
             let stop_grace = core.stop_grace;
             if let Some(active) = core.running.get_mut(thread_id) {
                 active.stop.set();
+                active.stop_requested = true;
                 active.pending_approvals.clear();
                 active.pending_questions.clear();
                 if active.stop_deadline.is_none() {
@@ -107,6 +111,13 @@ impl Engine {
     fn finish_turn(&self, thread_id: &str, token: u64, end: TurnEnd) {
         let launches = {
             let mut core = self.lock_core();
+            // A turn the owner stopped ends as stopped, even when the provider finished or
+            // failed at the same moment: the queue must wait as after any stopped turn.
+            let stopped = core
+                .running
+                .get(thread_id)
+                .is_some_and(|active| active.token == token && active.stop_requested);
+            let end = if stopped { TurnEnd::Interrupted } else { end };
             self.finish_turn_locked(&mut core, thread_id, token, end)
         };
         for launch in launches {
@@ -457,12 +468,13 @@ pub(super) fn start_turn_locked(
         .cloned()
         .ok_or(EngineError::NoProvider)?;
 
-    let (folder, files) = {
+    let (folder, files, native_record) = {
         let store = core.store()?;
         let project = store
             .project(&thread.project_id)
             .map_err(map_store_err)?
             .ok_or(EngineError::NotFound)?;
+        let native_record = store.native_record(&thread.id).map_err(map_store_err)?;
 
         let mut files = Vec::with_capacity(message.attachments.len());
         for att_id in &message.attachments {
@@ -477,7 +489,7 @@ pub(super) fn start_turn_locked(
                 mime: att.mime,
             });
         }
-        (PathBuf::from(project.path), files)
+        (PathBuf::from(project.path), files, native_record)
     };
 
     let now = core.store()?.now();
@@ -494,7 +506,11 @@ pub(super) fn start_turn_locked(
     thread.state = ThreadState::Running;
     thread.model = message.options.model.clone();
     thread.effort = message.options.effort.clone();
-    thread.access = message.options.access;
+    // Full access is confirmed per message and lasts for that turn only: it never becomes the
+    // thread's access.
+    if message.options.access != AccessMode::Full {
+        thread.access = message.options.access;
+    }
     thread.updated_at = now;
 
     let saved_thread = core.store()?.save_thread(&thread).map_err(map_store_err)?;
@@ -590,6 +606,7 @@ pub(super) fn start_turn_locked(
             message_id: started_msg.id.clone(),
             started_at: Instant::now(),
             stop: stop.clone(),
+            stop_requested: false,
             stop_deadline: None,
             keys: HashMap::new(),
             items: HashMap::new(),
@@ -608,6 +625,7 @@ pub(super) fn start_turn_locked(
         text: started_msg.text.clone(),
         files,
         account: open_account,
+        native_record,
     };
 
     let launch = TurnLaunch {

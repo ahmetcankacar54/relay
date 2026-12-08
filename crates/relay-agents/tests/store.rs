@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             }
         ),
         "unexpected error: {err:?}"
@@ -184,6 +184,110 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     // Owner lock must have been released after the failed open.
     assert!(!dir.join("owner.lock").exists());
+}
+
+/// The tables as schema version 1 made them.
+const SCHEMA_V1: &str = "
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE projects (
+        id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+        phone INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        agent TEXT NOT NULL, account_id TEXT, account_name TEXT, native_id TEXT,
+        title TEXT NOT NULL, model TEXT, effort TEXT, access TEXT NOT NULL, state TEXT NOT NULL,
+        unread INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0, error_json TEXT, turn INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_threads_project ON threads(project_id);
+    CREATE INDEX idx_threads_updated ON threads(updated_at DESC);
+    CREATE TABLE items (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, turn INTEGER NOT NULL,
+        status TEXT NOT NULL, kind_type TEXT NOT NULL, kind_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, seq)
+    );
+    CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        queue_pos INTEGER NOT NULL, text TEXT NOT NULL, attachments_json TEXT NOT NULL,
+        options_json TEXT NOT NULL, state TEXT NOT NULL, item_id TEXT, device TEXT,
+        created_at INTEGER NOT NULL, started_at INTEGER, ended_at INTEGER
+    );
+    CREATE INDEX idx_messages_thread_queue ON messages(thread_id, queue_pos);
+    CREATE TABLE attachments (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL
+    );
+    CREATE INDEX idx_attachments_thread ON attachments(thread_id);
+    INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+    INSERT INTO projects (id, path, name, phone, created_at) VALUES ('p1', '/tmp/old', 'old', 0, 1);
+    INSERT INTO threads (id, project_id, agent, native_id, title, access, state, created_at, updated_at)
+        VALUES ('t1', 'p1', 'antigravity', 'agy-session-1', 'Old thread', 'ask', 'idle', 1, 1);
+    INSERT INTO messages (id, thread_id, queue_pos, text, attachments_json, options_json, state, created_at)
+        VALUES ('m1', 't1', 1, 'later', '[]', '{\"access\":\"ask\"}', 'queued', 2);
+";
+
+#[test]
+fn a_store_written_by_schema_version_1_opens_and_is_moved_to_version_2() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("v1");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(SCHEMA_V1).unwrap();
+    drop(db);
+
+    {
+        let store = open_test_store(&dir);
+        let thread = store.thread("t1").unwrap().unwrap();
+        assert_eq!(thread.native_id.as_deref(), Some("agy-session-1"));
+        assert_eq!(thread.title, "Old thread");
+        // A thread made before version 2 has no provider record yet.
+        assert_eq!(store.native_record("t1").unwrap(), None);
+        store
+            .set_native_record("t1", r#"{"askMode":"default"}"#)
+            .unwrap();
+        assert_eq!(
+            store.native_record("t1").unwrap().as_deref(),
+            Some(r#"{"askMode":"default"}"#)
+        );
+        assert!(matches!(
+            store.native_record("missing"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // The new message state works on the old rows.
+        assert_eq!(store.queued("t1").unwrap().len(), 1);
+        store.remove_queued("t1", "m1").unwrap();
+        assert!(store.queued("t1").unwrap().is_empty());
+        assert_eq!(
+            store.message("m1").unwrap().unwrap().state,
+            MessageState::Removed
+        );
+    }
+
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    let version: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "2");
+    drop(db);
+
+    // Opening it again keeps everything (the migration does not run twice).
+    let store = open_test_store(&dir);
+    assert_eq!(
+        store.native_record("t1").unwrap().as_deref(),
+        Some(r#"{"askMode":"default"}"#)
+    );
 }
 
 #[test]
@@ -498,7 +602,7 @@ fn enqueue_deduplicates_id_and_preserves_queue_order() {
 }
 
 #[test]
-fn remove_queued_deletes_only_queued_message_in_matching_thread() {
+fn remove_queued_removes_only_queued_message_in_matching_thread() {
     let tmp = tempdir().unwrap();
     set_clock(35_000);
     let store = open_test_store(tmp.path());
@@ -553,9 +657,17 @@ fn remove_queued_deletes_only_queued_message_in_matching_thread() {
     assert!(store.message("started").unwrap().is_some());
     assert!(store.message("done").unwrap().is_some());
 
-    // Queued message in matching thread -> deleted.
+    // Queued message in matching thread -> kept as `removed`, out of the queue.
     store.remove_queued(&t1.id, "q1").unwrap();
-    assert_eq!(store.message("q1").unwrap(), None);
+    let removed = store.message("q1").unwrap().unwrap();
+    assert_eq!(removed.state, MessageState::Removed);
+    assert!(removed.ended_at.is_some());
+    // Its id is never queued again.
+    let (again, inserted) = store
+        .enqueue(sample_message("q1", &t1.id, "queued one", 35_006))
+        .unwrap();
+    assert!(!inserted);
+    assert_eq!(again.state, MessageState::Removed);
     assert_eq!(
         store
             .queued(&t1.id)

@@ -10,6 +10,13 @@ use super::coalesce::CoalesceState;
 use super::turns::{TurnLaunch, active_thread_state, spawn_turn};
 use super::{APPROVAL_NOT_SHOWN_TEXT, Core, Engine};
 
+/// Which kind of waiting item a provider withdrew.
+#[derive(Clone, Copy)]
+enum Withdrawn {
+    Approval,
+    Question,
+}
+
 pub(super) struct LiveItem {
     pub(super) item: Item,
     pub(super) dirty_since: Option<Instant>,
@@ -86,8 +93,28 @@ impl Engine {
                         &mut launches,
                     );
                 }
+                ProviderEvent::NativeRecord(record) => {
+                    self.handle_native_record(&mut core, thread_id, token, record, &mut launches);
+                }
                 ProviderEvent::ApprovalWithdrawn { key } => {
-                    self.handle_approval_withdrawn(&mut core, thread_id, token, key, &mut launches);
+                    self.handle_withdrawn(
+                        &mut core,
+                        thread_id,
+                        token,
+                        key,
+                        Withdrawn::Approval,
+                        &mut launches,
+                    );
+                }
+                ProviderEvent::QuestionWithdrawn { key } => {
+                    self.handle_withdrawn(
+                        &mut core,
+                        thread_id,
+                        token,
+                        key,
+                        Withdrawn::Question,
+                        &mut launches,
+                    );
                 }
                 ProviderEvent::Question {
                     key,
@@ -148,6 +175,25 @@ impl Engine {
                     launches.extend(self.fail_turn_for_store_error_locked(core, thread_id, token));
                 }
             }
+        }
+    }
+
+    fn handle_native_record(
+        &self,
+        core: &mut Core,
+        thread_id: &str,
+        token: u64,
+        record: String,
+        launches: &mut Vec<TurnLaunch>,
+    ) {
+        if core
+            .store
+            .as_ref()
+            .unwrap()
+            .set_native_record(thread_id, &record)
+            .is_err()
+        {
+            launches.extend(self.fail_turn_for_store_error_locked(core, thread_id, token));
         }
     }
 
@@ -535,20 +581,23 @@ impl Engine {
         }
     }
 
-    fn handle_approval_withdrawn(
+    fn handle_withdrawn(
         &self,
         core: &mut Core,
         thread_id: &str,
         token: u64,
         key: String,
+        what: Withdrawn,
         launches: &mut Vec<TurnLaunch>,
     ) {
         let withdrawn = {
             let active = core.running.get_mut(thread_id).unwrap();
             let project_id = active.project_id.clone();
             active.keys.get(&key).cloned().and_then(|item_id| {
-                let reply = active.pending_approvals.remove(&item_id)?;
-                drop(reply);
+                match what {
+                    Withdrawn::Approval => drop(active.pending_approvals.remove(&item_id)?),
+                    Withdrawn::Question => drop(active.pending_questions.remove(&item_id)?),
+                }
                 let updated_item = active.items.get_mut(&item_id).map(|live| {
                     live.item.status = ItemStatus::Cancelled;
                     live.dirty_since = None;

@@ -445,6 +445,7 @@ fn samples() -> WireSamples {
             MessageState::Completed,
             MessageState::Failed,
             MessageState::Interrupted,
+            MessageState::Removed,
         ],
         enforcers: vec![
             Enforcer::PlanMode,

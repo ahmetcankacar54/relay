@@ -57,6 +57,9 @@ const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const TRANSPORT_ENDED_TEXT: &str = "Antigravity stopped unexpectedly before the turn finished.";
 const SIGNED_OUT_TEXT: &str =
     "Antigravity is not signed in. Sign in with `agy` on this computer and try again.";
+const MODE_MISMATCH_TEXT: &str = "Antigravity did not switch to the access mode you chose.";
+const UNKNOWN_ASK_MODE_TEXT: &str =
+    "Relay could not tell which Antigravity mode asks before acting, so the turn did not start.";
 
 /// Capabilities advertised by the agent in `initialize`.
 #[derive(Clone, Debug, Default)]
@@ -71,8 +74,11 @@ struct HandshakeInfo {
 struct SessionState {
     handshake: HandshakeInfo,
     session_id: Option<String>,
-    /// The session's starting mode (e.g. `"default"`), remembered as `ask` and `full`'s mode.
-    starting_mode: Option<String>,
+    /// The mode that stands for `ask` (and `full`'s mode) in the held session: the mode the agent
+    /// named when the session was created, as kept with the thread. Never taken from a resume.
+    ask_mode: Option<String>,
+    /// The mode the agent marks as its default in the last session it opened, if it marks one.
+    default_mode: Option<String>,
     current_mode: Option<String>,
     current_model: Option<String>,
     available_modes: Vec<String>,
@@ -644,6 +650,8 @@ impl Provider for AntigravityProvider {
                     .to_owned();
                 let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.session_id = Some(id.clone());
+                // What a resumed session reports is its current mode, not its ask mode.
+                st.ask_mode = None;
                 update_modes_and_models(&mut st, &result, true);
                 if let Some(m) = mode_seen {
                     st.current_mode = Some(m);
@@ -695,6 +703,8 @@ impl Provider for AntigravityProvider {
                     let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.session_id = Some(id.clone());
                     update_modes_and_models(&mut st, &result, true);
+                    // The mode a new session starts in is the agent's default: that is `ask`.
+                    st.ask_mode = st.current_mode.clone().or_else(|| mode_seen.clone());
                     if let Some(m) = mode_seen {
                         st.current_mode = Some(m);
                     }
@@ -708,50 +718,71 @@ impl Provider for AntigravityProvider {
             return TurnEnd::Interrupted;
         }
 
-        // 2. Mode: switch with `session/set_mode` only when it differs from the session's current mode.
-        let mode_to_set = {
-            let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-            let target = target_mode_id(
-                request.options.access,
-                st.starting_mode.as_deref(),
-                st.current_mode.as_deref(),
-            );
-            match target {
-                Some(want) if st.current_mode.as_deref() != Some(want.as_str()) => Some(want),
-                _ => None,
-            }
+        // 2. Mode: the ask mode comes from the thread's record; a thread without one (made
+        // before the record existed) takes the mode the agent marks as default.
+        let recorded_ask = request.native_record.as_deref().and_then(parse_ask_mode);
+        let ask_mode = {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            let ask = recorded_ask
+                .clone()
+                .or_else(|| st.ask_mode.clone())
+                .or_else(|| st.default_mode.clone());
+            st.ask_mode.clone_from(&ask);
+            ask
         };
-        if let Some(mode_id) = mode_to_set {
-            let mut mode_seen: Option<String> = None;
-            let params = json!({
-                "sessionId": session_id,
-                "modeId": mode_id,
+        if recorded_ask.is_none()
+            && let Some(mode) = ask_mode.as_deref()
+        {
+            sink.event(ProviderEvent::NativeRecord(ask_mode_record(mode)));
+        }
+        let Some(mode_id) = target_mode_id(request.options.access, ask_mode.as_deref()) else {
+            return TurnEnd::Failed(Failure {
+                class: FailureClass::Provider,
+                text: UNKNOWN_ASK_MODE_TEXT.to_owned(),
+                resets_at: None,
             });
-            match call_while_draining(
-                &handle.rpc,
-                "session/set_mode",
-                params,
-                SESSION_TIMEOUT,
-                Some(stop),
-                Some(&mut mode_seen),
-            ) {
-                Ok(_) => {
-                    let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.current_mode = Some(mode_seen.unwrap_or(mode_id));
+        };
+
+        // Before every prompt the session is put in the turn's mode, and what the agent reports
+        // back must be that mode. Notifications left from before are read first so they are not
+        // taken for the answer.
+        let mut stale_mode: Option<String> = None;
+        drain_setup_queue(&handle.rpc, Some(&mut stale_mode));
+        let mut mode_seen: Option<String> = None;
+        let params = json!({
+            "sessionId": session_id,
+            "modeId": mode_id,
+        });
+        match call_while_draining(
+            &handle.rpc,
+            "session/set_mode",
+            params,
+            SESSION_TIMEOUT,
+            Some(stop),
+            Some(&mut mode_seen),
+        ) {
+            Ok(_) => {
+                let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(seen) = mode_seen.as_deref()
+                    && seen != mode_id
+                {
+                    st.current_mode = Some(seen.to_owned());
+                    return TurnEnd::Failed(mode_mismatch());
                 }
-                Err(CallAbort::Stopped) => {
-                    self.reset_process(&request.thread.id, &handle, &mut slot_guard);
-                    return TurnEnd::Interrupted;
-                }
-                Err(CallAbort::Rpc(err)) => {
-                    return self.fail_rpc(
-                        &request.thread.id,
-                        &handle,
-                        &mut slot_guard,
-                        err,
-                        "Antigravity refused the requested access mode.",
-                    );
-                }
+                st.current_mode = Some(mode_id.clone());
+            }
+            Err(CallAbort::Stopped) => {
+                self.reset_process(&request.thread.id, &handle, &mut slot_guard);
+                return TurnEnd::Interrupted;
+            }
+            Err(CallAbort::Rpc(err)) => {
+                return self.fail_rpc(
+                    &request.thread.id,
+                    &handle,
+                    &mut slot_guard,
+                    err,
+                    "Antigravity refused the requested access mode.",
+                );
             }
         }
 
@@ -833,11 +864,15 @@ impl Provider for AntigravityProvider {
         let mut pre_mode: Option<String> = None;
         drain_setup_queue(&handle.rpc, Some(&mut pre_mode));
         if let Some(m) = pre_mode {
+            let mismatch = m != mode_id;
             handle
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .current_mode = Some(m);
+            if mismatch {
+                return TurnEnd::Failed(mode_mismatch());
+            }
         }
 
         let prompt_params = json!({
@@ -1238,13 +1273,14 @@ fn update_modes_and_models(state: &mut SessionState, payload: &Value, is_session
                     .map(str::to_owned)
             })
             .collect();
+        state.default_mode = marked_default_mode(modes);
+    } else if is_session_open {
+        state.default_mode = None;
     }
 
     if is_session_open {
-        state.starting_mode = detected_mode.clone();
         state.current_mode = detected_mode;
     } else if let Some(m) = detected_mode {
-        state.starting_mode = Some(m.clone());
         state.current_mode = Some(m);
     }
 
@@ -1276,23 +1312,53 @@ fn update_modes_and_models(state: &mut SessionState, payload: &Value, is_session
     }
 }
 
-fn target_mode_id(
-    access: AccessMode,
-    starting_mode: Option<&str>,
-    current_mode: Option<&str>,
-) -> Option<String> {
+/// The mode a turn must run in; `None` when the turn asks for `ask` (or `full`) and the ask mode
+/// is not known.
+fn target_mode_id(access: AccessMode, ask_mode: Option<&str>) -> Option<String> {
     match access {
         AccessMode::Read => Some("plan".to_owned()),
         AccessMode::Edit => Some("accept-edits".to_owned()),
         AccessMode::Auto => Some("auto".to_owned()),
-        AccessMode::Ask | AccessMode::Full => match starting_mode {
-            Some(start) => Some(start.to_owned()),
-            // If the agent omitted `modes` on session open, we are still in its starting mode
-            // while `current_mode` is `None`; only ask for `"default"` if we previously switched away.
-            None if current_mode.is_some() => Some("default".to_owned()),
-            None => None,
-        },
+        AccessMode::Ask | AccessMode::Full => ask_mode.map(str::to_owned),
         AccessMode::Refuse => None,
+    }
+}
+
+/// The mode the agent marks as its default among `availableModes`: one flagged as default, or
+/// else the one whose id is `default`.
+fn marked_default_mode(modes: &[Value]) -> Option<String> {
+    let id = |m: &Value| {
+        m["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    modes
+        .iter()
+        .find(|m| m["isDefault"] == true || m["default"] == true)
+        .and_then(id)
+        .or_else(|| modes.iter().filter_map(id).find(|mode| mode == "default"))
+}
+
+/// The provider's record kept with the thread: the mode that stands for `ask`.
+fn ask_mode_record(mode: &str) -> String {
+    json!({ "askMode": mode }).to_string()
+}
+
+fn parse_ask_mode(record: &str) -> Option<String> {
+    serde_json::from_str::<Value>(record)
+        .ok()?
+        .get("askMode")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn mode_mismatch() -> Failure {
+    Failure {
+        class: FailureClass::Provider,
+        text: MODE_MISMATCH_TEXT.to_owned(),
+        resets_at: None,
     }
 }
 

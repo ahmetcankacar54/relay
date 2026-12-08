@@ -2320,7 +2320,8 @@ fn default_policy_blocks_accounts_and_allows_full_on_phone() {
         .unwrap();
 
     let phone = device("iphone-default");
-    // Default Policy::full_on_phone is true -> full access allowed from phone.
+    // Default Policy::full_on_phone is true -> full access allowed from phone; the thread keeps
+    // the agent's ask mode, since full lasts one message only.
     let full_thread = engine
         .call(
             &phone,
@@ -2328,7 +2329,7 @@ fn default_policy_blocks_accounts_and_allows_full_on_phone() {
             json!({ "projectId": proj_id, "agent": "claude", "access": "full" }),
         )
         .unwrap();
-    assert_eq!(full_thread["thread"]["access"], "full");
+    assert_eq!(full_thread["thread"]["access"], "ask");
 
     // Default Policy::account_on_phone is false -> account thread forbidden from phone.
     let err = engine

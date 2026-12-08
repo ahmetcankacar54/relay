@@ -17,11 +17,11 @@ use crate::model::{
     Project, Thread, ThreadState, TurnOptions, new_id,
 };
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 type Migration = (i64, fn(&Transaction<'_>) -> Result<(), StoreError>);
 
-const MIGRATIONS: &[Migration] = &[(1, migrate_v1)];
+const MIGRATIONS: &[Migration] = &[(1, migrate_v1), (2, migrate_v2)];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -647,15 +647,46 @@ impl Store {
         })
     }
 
+    /// Takes a queued message out of the queue. Its row stays, in state `removed`, so the same
+    /// id is never queued again.
     pub fn remove_queued(&self, thread_id: &str, message_id: &str) -> Result<(), StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
             let changed = tx.execute(
-                "DELETE FROM messages
+                "UPDATE messages
+                 SET state = 'removed', ended_at = ?3
                  WHERE id = ?1 AND thread_id = ?2 AND state = 'queued'",
-                params![message_id, thread_id],
+                params![message_id, thread_id, now],
             )?;
             if changed == 0 {
                 return Err(StoreError::NotFound("message"));
+            }
+            Ok(())
+        })
+    }
+
+    /// The provider's own record kept with a thread's native session, if it left one.
+    pub fn native_record(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT native_record FROM threads WHERE id = ?1",
+                [thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Keeps the provider's own record with a thread's native session.
+    pub fn set_native_record(&self, thread_id: &str, record: &str) -> Result<(), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET native_record = ?2 WHERE id = ?1",
+                params![thread_id, record],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
             }
             Ok(())
         })
@@ -920,6 +951,13 @@ fn migrate_v1(tx: &Transaction<'_>) -> Result<(), StoreError> {
          );
          CREATE INDEX idx_attachments_thread ON attachments(thread_id);",
     )?;
+    Ok(())
+}
+
+/// Version 2: messages may be `removed` (no change to the table: `state` is free text), and a
+/// thread keeps its provider's own record beside its native id.
+fn migrate_v2(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch("ALTER TABLE threads ADD COLUMN native_record TEXT;")?;
     Ok(())
 }
 

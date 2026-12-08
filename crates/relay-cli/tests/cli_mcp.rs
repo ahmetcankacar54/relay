@@ -673,6 +673,7 @@ fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
             dir: Some(dir.clone()),
             timeout: Duration::from_millis(timeout),
             host_mode: false,
+            host_pid: None,
         };
         let folder = dir.clone();
         let owner = std::thread::spawn(move || {
@@ -716,6 +717,7 @@ fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
         dir: None,
         timeout: Duration::from_millis(10),
         host_mode: false,
+        host_pid: None,
     };
     let refused = nobody.call("approve", &ask).unwrap();
     assert!(refused.as_str().unwrap().contains("\"deny\""));
@@ -725,7 +727,7 @@ fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
 fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_legacy_unchanged() {
     use relay_cli::approval::{MAX_DETAIL, showable};
     use relay_cli::commands::approver::Approver;
-    use relay_cli::delegate::{APPROVAL_DIR_ENV, APPROVAL_WAIT_ENV};
+    use relay_cli::delegate::{APPROVAL_DIR_ENV, APPROVAL_HOST_PID_ENV, APPROVAL_WAIT_ENV};
 
     let m = Machine::new();
     let dir = m.home.join("asks");
@@ -896,12 +898,69 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
         dir: Some(dir.clone()),
         timeout: Duration::from_millis(150),
         host_mode: true,
+        host_pid: Some(std::process::id()),
     };
     assert_eq!(
         call_approver(&short_host, &ask_ok),
         json!({ "behavior": "deny", "message": "The owner did not answer in time." })
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    // Host mode gives up at once when the process that shows the questions has ended.
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let ended_pid = ended.id();
+    ended.wait().unwrap();
+    let mut gone_env = host_env.clone();
+    gone_env.insert(APPROVAL_HOST_PID_ENV.to_owned(), ended_pid.to_string());
+    let orphan = Approver::from_env(&gone_env, Duration::from_millis(100));
+    assert_eq!(orphan.host_pid, Some(ended_pid));
+    assert_eq!(orphan.timeout, Duration::from_secs(2));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        call_approver(&orphan, &ask_ok),
+        json!({ "behavior": "deny", "message": "Relay is no longer running." })
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    // Host mode shows a Bash call that runs in the background with one more line.
+    let ask_background = json!({
+        "tool_name": "Bash",
+        "input": { "command": "npm run dev", "run_in_background": true },
+        "tool_use_id": "t4"
+    });
+    let folder = dir.clone();
+    let seen_background = Arc::new(Mutex::new(None::<String>));
+    let seen_background_thread = Arc::clone(&seen_background);
+    let owner = std::thread::spawn(move || {
+        for _ in 0..200 {
+            let asked = std::fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.to_string_lossy().ends_with(".request.json"));
+            if let Some(file) = asked {
+                let question: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                *seen_background_thread.lock().unwrap() =
+                    question["detail"].as_str().map(str::to_owned);
+                let name = file.to_string_lossy().replace(".request.json", ".decision");
+                std::fs::write(name, "deny").unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("background request file never appeared in host mode");
+    });
+    assert_eq!(
+        call_approver(&host_approver, &ask_background),
+        json!({ "behavior": "deny", "message": "The owner said no." })
+    );
+    owner.join().unwrap();
+    assert_eq!(
+        seen_background.lock().unwrap().as_deref(),
+        Some("npm run dev\nRuns in the background.")
+    );
 
     // 3. Without RELAY_APPROVAL_WAIT_SECS (or with non-positive / invalid values), legacy
     //    `relay remote` behaviour is unchanged: too long writes nothing and is denied.
@@ -973,10 +1032,10 @@ fn a_question_that_cannot_be_shown_whole_is_never_asked() {
         None
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    // Characters that hide or reorder text are written out.
+    // Characters that hide or reorder text are written out, and a tab never looks like a space.
     assert_eq!(
         visible("ls\u{202E}gnp.exe\u{0007}\n\tok"),
-        "ls\\u{202E}gnp.exe\\u{0007}\n ok"
+        "ls\\u{202E}gnp.exe\\u{0007}\n⇥ok"
     );
 }
 

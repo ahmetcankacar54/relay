@@ -126,6 +126,12 @@ available_modes = [
     {"id": "auto", "name": "Auto"},
     {"id": "plan", "name": "Plan"},
 ]
+# The mode a resumed session reports as its current one.
+resume_mode = os.environ.get("AGY_TEST_RESUME_MODE", "default")
+# When set, `session/set_mode` reports this mode instead of the one asked for.
+switch_to = os.environ.get("AGY_TEST_SWITCH_TO", "")
+if os.environ.get("AGY_TEST_NO_DEFAULT_MODE") == "1":
+    available_modes = [m for m in available_modes if m["id"] != "default"] + [{"id": "careful", "name": "Careful"}]
 
 while True:
     msg = recv()
@@ -191,7 +197,7 @@ while True:
                     "availableModels": available_models,
                 },
                 "modes": {
-                    "currentModeId": "default",
+                    "currentModeId": resume_mode,
                     "availableModes": available_modes,
                 },
             },
@@ -203,6 +209,9 @@ while True:
         mode_id = params.get("modeId", "")
         if refuse_mode and mode_id == refuse_mode:
             send({"id": req_id, "error": {"code": -32602, "message": f"Mode not allowed: {mode_id}"}})
+        elif switch_to:
+            update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": switch_to})
+            send({"id": req_id, "result": {}})
         else:
             send({"id": req_id, "result": {}})
             update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": mode_id})
@@ -711,6 +720,7 @@ impl Harness {
             text: text.to_owned(),
             files: Vec::new(),
             account: None,
+            native_record: None,
         }
     }
 }
@@ -718,6 +728,7 @@ impl Harness {
 #[derive(Debug, Clone)]
 enum Recorded {
     NativeId(String),
+    NativeRecord(String),
     Title(String),
     Started(String, ItemKind),
     Updated(String, ItemKind, ItemStatus),
@@ -771,6 +782,7 @@ impl Sink for RecordingSink {
     fn event(&self, event: ProviderEvent) {
         let rec = match event {
             ProviderEvent::NativeId(id) => Recorded::NativeId(id),
+            ProviderEvent::NativeRecord(record) => Recorded::NativeRecord(record),
             ProviderEvent::Title(title) => Recorded::Title(title),
             ProviderEvent::Started { key, kind } => Recorded::Started(key, kind),
             ProviderEvent::Updated { key, kind, status } => Recorded::Updated(key, kind, status),
@@ -788,7 +800,9 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, saved_opts)
             }
-            ProviderEvent::ApprovalWithdrawn { .. } => return,
+            ProviderEvent::ApprovalWithdrawn { .. } | ProviderEvent::QuestionWithdrawn { .. } => {
+                return;
+            }
             ProviderEvent::Question {
                 key,
                 prompt,
@@ -1701,7 +1715,8 @@ fn mode_transitions_session_reuse_model_switching_and_full_access_restart() {
         TurnEnd::Completed
     );
 
-    // Turn 3: `edit` again with a DIFFERENT model -> NO `session/set_mode`, calls `session/set_model` once.
+    // Turn 3: `edit` again with a DIFFERENT model -> `session/set_mode` again (every prompt makes
+    // sure of its mode), calls `session/set_model` once.
     let mut req3 = h.request("t-modes", "turn3", Some(&native_id), AccessMode::Edit);
     req3.options.model = Some("gemini-4-neon-low".to_owned());
     assert_eq!(
@@ -1737,15 +1752,15 @@ fn mode_transitions_session_reuse_model_switching_and_full_access_restart() {
     assert_eq!(resume_calls.len(), 0);
     assert_eq!(
         mode_calls,
-        vec!["plan", "accept-edits"],
-        "`read` then `edit` (then `edit`) must set mode twice and not more"
+        vec!["plan", "accept-edits", "accept-edits"],
+        "every turn must set its mode before the prompt"
     );
     assert_eq!(model_calls, vec!["gemini-4-neon-low"]);
     assert_eq!(h.launches().len(), 1);
     assert_eq!(h.launches()[0]["args"], json!(["acp", "--sandbox"]));
 
     // Now test `ask` -> `full` -> `ask` on a fresh thread:
-    // `ask` uses `--sandbox` with NO `session/set_mode`;
+    // `ask` uses `--sandbox` in the session's starting mode;
     // `full` ends the `--sandbox` process, starts `--dangerously-skip-permissions`, and resumes!
     let h_full = Harness::new();
     let p_full = h_full.provider();
@@ -1811,10 +1826,135 @@ fn mode_transitions_session_reuse_model_switching_and_full_access_restart() {
         .filter(|m| m["method"] == "session/resume" && m["params"]["sessionId"] == full_sid)
         .collect();
     assert_eq!(resumed.len(), 2);
-    // Starting mode is `default` on both `ask` and `full`, so `session/set_mode` is never needed.
-    assert!(!sent_full.iter().any(|m| m["method"] == "session/set_mode"));
+    // `ask` and `full` both run in the starting mode `default`, set before every prompt.
+    let full_modes: Vec<&str> = sent_full
+        .iter()
+        .filter(|m| m["method"] == "session/set_mode")
+        .map(|m| m["params"]["modeId"].as_str().unwrap())
+        .collect();
+    assert_eq!(full_modes, vec!["default", "default", "default"]);
+    // The new session's starting mode is kept with the thread as its ask mode.
+    assert!(
+        sink_ask
+            .recorded()
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeRecord(r) if r == r#"{"askMode":"default"}"#))
+    );
 
     p_full.shutdown();
+    provider.shutdown();
+}
+
+fn mode_calls_and_prompt(sent: &[Value]) -> (Vec<String>, Option<usize>, Option<usize>) {
+    let modes = sent
+        .iter()
+        .filter(|m| m["method"] == "session/set_mode")
+        .map(|m| m["params"]["modeId"].as_str().unwrap().to_owned())
+        .collect();
+    let last_mode = sent.iter().rposition(|m| m["method"] == "session/set_mode");
+    let prompt = sent.iter().position(|m| m["method"] == "session/prompt");
+    (modes, last_mode, prompt)
+}
+
+#[test]
+fn ask_runs_in_the_kept_ask_mode_and_a_mode_the_agent_did_not_switch_to_is_refused() {
+    // 1. A resumed session that reports `auto`, and a turn in `ask`: the kept ask mode is set
+    //    before the prompt.
+    let h = Harness::new();
+    let mut env = h.env();
+    env.insert("AGY_TEST_RESUME_MODE".to_owned(), "auto".to_owned());
+    let provider = h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120));
+    let mut req = h.request("t-kept", "hello", Some("agy-old-1"), AccessMode::Ask);
+    req.native_record = Some(r#"{"askMode":"default"}"#.to_owned());
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(&req, &sink, &Stop::new()),
+        TurnEnd::Completed
+    );
+    let (modes, last_mode, prompt) = mode_calls_and_prompt(&h.sent());
+    assert_eq!(modes, vec!["default"]);
+    assert!(last_mode.unwrap() < prompt.unwrap());
+    assert!(
+        !sink
+            .recorded()
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeRecord(_)))
+    );
+    provider.shutdown();
+
+    // 2. The same for a thread made before the record existed: the mode the agent marks as
+    //    default is taken and kept from now on.
+    let h = Harness::new();
+    let mut env = h.env();
+    env.insert("AGY_TEST_RESUME_MODE".to_owned(), "auto".to_owned());
+    let provider = h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120));
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-old", "hello", Some("agy-old-2"), AccessMode::Ask),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let (modes, last_mode, prompt) = mode_calls_and_prompt(&h.sent());
+    assert_eq!(modes, vec!["default"]);
+    assert!(last_mode.unwrap() < prompt.unwrap());
+    assert!(
+        sink.recorded()
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeRecord(r) if r == r#"{"askMode":"default"}"#))
+    );
+    provider.shutdown();
+
+    // 3. Without a record and without a mode the agent marks as default, an `ask` turn fails
+    //    and nothing is prompted.
+    let h = Harness::new();
+    let mut env = h.env();
+    env.insert("AGY_TEST_RESUME_MODE".to_owned(), "auto".to_owned());
+    env.insert("AGY_TEST_NO_DEFAULT_MODE".to_owned(), "1".to_owned());
+    let provider = h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120));
+    match provider.run_turn(
+        &h.request("t-unknown", "hello", Some("agy-old-3"), AccessMode::Ask),
+        &RecordingSink::new(),
+        &Stop::new(),
+    ) {
+        TurnEnd::Failed(failure) => {
+            assert_eq!(failure.class, FailureClass::Provider);
+            assert_eq!(
+                failure.text,
+                "Relay could not tell which Antigravity mode asks before acting, so the turn did not start."
+            );
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+    let (modes, _, prompt) = mode_calls_and_prompt(&h.sent());
+    assert!(modes.is_empty());
+    assert_eq!(prompt, None);
+    provider.shutdown();
+
+    // 4. `session/set_mode` answered with another mode: the turn fails and nothing is prompted.
+    let h = Harness::new();
+    let mut env = h.env();
+    env.insert("AGY_TEST_SWITCH_TO".to_owned(), "auto".to_owned());
+    let provider = h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120));
+    match provider.run_turn(
+        &h.request("t-switch", "hello", None, AccessMode::Ask),
+        &RecordingSink::new(),
+        &Stop::new(),
+    ) {
+        TurnEnd::Failed(failure) => {
+            assert_eq!(failure.class, FailureClass::Provider);
+            assert_eq!(
+                failure.text,
+                "Antigravity did not switch to the access mode you chose."
+            );
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+    let (modes, _, prompt) = mode_calls_and_prompt(&h.sent());
+    assert_eq!(modes, vec!["default"]);
+    assert_eq!(prompt, None);
     provider.shutdown();
 }
 
@@ -2097,6 +2237,7 @@ fn live_antigravity_models_and_read_turn() {
         text: "Reply with the single word ok.".to_owned(),
         files: Vec::new(),
         account: None,
+        native_record: None,
     };
 
     let sink = RecordingSink::new();

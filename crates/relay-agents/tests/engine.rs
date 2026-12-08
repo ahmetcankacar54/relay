@@ -2983,3 +2983,574 @@ fn thread_auto_title_fallback_provider_replacement_and_owner_rename() {
     assert_eq!(final_thread.title, "Owner Chosen Title");
     engine3.shutdown();
 }
+
+/// Records every turn request; a turn whose text is `wait` runs until it is stopped.
+struct RecordRequestsProvider {
+    requests: Arc<Mutex<Vec<TurnRequest>>>,
+}
+
+impl Provider for RecordRequestsProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, request: &TurnRequest, _sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.requests.lock().unwrap().push(request.clone());
+        if request.text == "wait" {
+            while !stop.wait(Duration::from_secs(60)) {}
+            return TurnEnd::Interrupted;
+        }
+        TurnEnd::Completed
+    }
+}
+
+fn record_requests_engine(dir: &Path, requests: &Arc<Mutex<Vec<TurnRequest>>>) -> Arc<Engine> {
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(RecordRequestsProvider {
+            requests: Arc::clone(requests),
+        }),
+    );
+    Engine::new(store, providers).unwrap()
+}
+
+fn full_options() -> Option<TurnOptions> {
+    Some(TurnOptions {
+        model: None,
+        effort: None,
+        access: AccessMode::Full,
+    })
+}
+
+#[test]
+fn full_access_lasts_one_message_also_after_a_restart_and_resume_asks_again() {
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+
+    let engine = record_requests_engine(&data, &requests);
+    let project = engine.add_project(tmp.path()).unwrap();
+
+    // A thread created with full keeps the agent's ask mode, through either door.
+    let mut direct = new_thread(&project.id, "Direct");
+    direct.access = AccessMode::Full;
+    assert_eq!(
+        engine.create_thread(direct).unwrap().access,
+        AccessMode::Ask
+    );
+    let created = engine
+        .call(
+            &Caller::Desktop,
+            "thread.create",
+            serde_json::json!({ "projectId": project.id, "agent": "claude", "access": "full" }),
+        )
+        .unwrap();
+    assert_eq!(created["thread"]["access"], "ask");
+    let thread_id = created["thread"]["id"].as_str().unwrap().to_owned();
+
+    // The first message runs with full access; the thread does not keep it.
+    let sub = engine.subscribe(Caller::Desktop);
+    engine
+        .send(
+            &thread_id,
+            NewMessage {
+                options: full_options(),
+                ..msg("m-full", "first")
+            },
+        )
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    assert_eq!(requests.lock().unwrap()[0].options.access, AccessMode::Full);
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread_id))
+            .unwrap()
+            .unwrap()
+            .access,
+        AccessMode::Ask
+    );
+    engine.shutdown();
+    drop(sub);
+    drop(engine);
+
+    // After a restart, a message without options runs in the stored ask mode.
+    let engine = record_requests_engine(&data, &requests);
+    let sub = engine.subscribe(Caller::Desktop);
+    engine.send(&thread_id, msg("m-plain", "second")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    assert_eq!(requests.lock().unwrap()[1].options.access, AccessMode::Ask);
+
+    // A thread an earlier version stored with full runs a message without options in ask.
+    let mut legacy = engine
+        .with_store(|s| s.thread(&thread_id))
+        .unwrap()
+        .unwrap();
+    legacy.access = AccessMode::Full;
+    engine.with_store(|s| s.save_thread(&legacy)).unwrap();
+
+    // A waiting message that asks for full runs on resume only when the call confirms it.
+    engine.send(&thread_id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.turn == 3),
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-wait"))
+            .unwrap()
+            .unwrap()
+            .options
+            .access,
+        AccessMode::Ask
+    );
+    let queued = engine
+        .send(
+            &thread_id,
+            NewMessage {
+                options: full_options(),
+                ..msg("m-full-queued", "third")
+            },
+        )
+        .unwrap();
+    assert!(queued.queued);
+    engine.stop(&thread_id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 3),
+    );
+
+    let refused = engine
+        .call(
+            &Caller::Desktop,
+            "thread.resume",
+            serde_json::json!({ "id": thread_id }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, relay_agents::api::ApiCode::Invalid);
+    assert!(refused.message.contains("full access"), "{refused:?}");
+    assert!(matches!(
+        engine.resume(&thread_id),
+        Err(EngineError::Invalid(_))
+    ));
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-full-queued"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Queued
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap()[2].options.access, AccessMode::Ask);
+
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.resume",
+            serde_json::json!({ "id": thread_id, "full": true }),
+        )
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 4),
+    );
+    assert_eq!(requests.lock().unwrap()[3].options.access, AccessMode::Full);
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread_id))
+            .unwrap()
+            .unwrap()
+            .access,
+        AccessMode::Ask
+    );
+
+    engine.shutdown();
+}
+
+/// Waits for Stop, then reports that the turn completed anyway.
+struct CompletesAfterStopProvider;
+
+impl Provider for CompletesAfterStopProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, request: &TurnRequest, _sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        if request.text == "race" {
+            while !stop.wait(Duration::from_secs(60)) {}
+        }
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn an_accepted_stop_wins_over_a_late_completion_and_the_queue_waits() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(CompletesAfterStopProvider));
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Race"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-race", "race")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.turn == 1),
+    );
+    assert!(
+        engine
+            .send(&thread.id, msg("m-next", "next"))
+            .unwrap()
+            .queued
+    );
+
+    engine.stop(&thread.id).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    assert!(envs.iter().any(|e| matches!(
+        &e.op,
+        Op::ItemUpsert { item }
+            if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "stopped")
+    )));
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-race"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Interrupted
+    );
+
+    // The next queued message has not started.
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(150)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    let stored = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.turn, 1);
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-next"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Queued
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn a_removed_message_stays_removed_when_it_is_sent_again() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Remove"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-busy", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    assert!(
+        engine
+            .send(&thread.id, msg("m-gone", "say never"))
+            .unwrap()
+            .queued
+    );
+    engine
+        .call(
+            &Caller::Desktop,
+            "queue.remove",
+            serde_json::json!({ "threadId": thread.id, "messageId": "m-gone" }),
+        )
+        .unwrap();
+
+    // A late retry with the same id answers the removed message and queues nothing.
+    let again = engine.send(&thread.id, msg("m-gone", "say never")).unwrap();
+    assert!(!again.queued);
+    assert_eq!(again.message.state, MessageState::Removed);
+    assert!(
+        engine
+            .with_store(|s| s.queued(&thread.id))
+            .unwrap()
+            .is_empty()
+    );
+    let opened = engine
+        .call(
+            &Caller::Desktop,
+            "thread.open",
+            serde_json::json!({ "id": thread.id }),
+        )
+        .unwrap();
+    assert_eq!(opened["queued"], serde_json::json!([]));
+
+    // Removing it again finds nothing waiting.
+    assert!(matches!(
+        engine.remove_queued(&thread.id, "m-gone"),
+        Err(EngineError::NotFound)
+    ));
+
+    engine.stop(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    engine.shutdown();
+}
+
+/// Shows one approval and one question, then lets their receivers go without telling the engine,
+/// as a CLI that stopped waiting does; the turn then runs until it is stopped.
+struct GoneReceiverProvider;
+
+impl Provider for GoneReceiverProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        let (approval_reply, approval_rx) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr".to_owned(),
+            tool: "Bash".to_owned(),
+            detail: "echo gone".to_owned(),
+            options: vec![
+                relay_agents::model::ApprovalOption {
+                    id: "allow".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "deny".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ],
+            reply: approval_reply,
+        });
+        let (question_reply, question_rx) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Question {
+            key: "q".to_owned(),
+            prompt: "Which one?".to_owned(),
+            choices: vec!["a".to_owned(), "b".to_owned()],
+            reply: question_reply,
+        });
+        drop(approval_rx);
+        drop(question_rx);
+        while !stop.wait(Duration::from_secs(60)) {}
+        TurnEnd::Interrupted
+    }
+}
+
+#[test]
+fn an_answer_nobody_waits_for_is_never_saved_as_the_decision() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(GoneReceiverProvider));
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Gone"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-gone", "go")).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingInput),
+    );
+    let item_id = |want_question: bool| {
+        envs.iter()
+            .find_map(|e| match &e.op {
+                Op::ItemUpsert { item } => match item.kind {
+                    ItemKind::Question { .. } if want_question => Some(item.id.clone()),
+                    ItemKind::Approval { .. } if !want_question => Some(item.id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap()
+    };
+    let approval_id = item_id(false);
+    let question_id = item_id(true);
+
+    let refused = engine
+        .call(
+            &Caller::Desktop,
+            "approval.answer",
+            serde_json::json!({ "threadId": thread.id, "itemId": approval_id, "choice": "allow-once" }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, relay_agents::api::ApiCode::Invalid);
+    assert_eq!(refused.message, "This question is no longer open.");
+    let stored = engine
+        .with_store(|s| s.item(&approval_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        stored.kind,
+        ItemKind::Approval { decision: None, .. }
+    ));
+    // Only the question is still shown as waiting.
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::WaitingInput
+    );
+
+    let refused = engine
+        .answer_question(&thread.id, &question_id, "a")
+        .unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Invalid(text) if text == "This question is no longer open."),
+        "{refused:?}"
+    );
+    let stored = engine
+        .with_store(|s| s.item(&question_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        stored.kind,
+        ItemKind::Question { answer: None, .. }
+    ));
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Running
+    );
+
+    engine.stop(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    engine.shutdown();
+}
+
+/// Withdraws its question before the owner answers it.
+struct WithdrawQuestionProvider;
+
+impl Provider for WithdrawQuestionProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        let (reply, rx) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Question {
+            key: "q-w".to_owned(),
+            prompt: "Still there?".to_owned(),
+            choices: vec![],
+            reply,
+        });
+        sink.event(ProviderEvent::QuestionWithdrawn {
+            key: "q-w".to_owned(),
+        });
+        drop(rx);
+        while !stop.wait(Duration::from_secs(60)) {}
+        TurnEnd::Interrupted
+    }
+}
+
+#[test]
+fn a_withdrawn_question_is_cancelled_and_refuses_a_late_answer() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(WithdrawQuestionProvider));
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Withdraw question"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-qw", "go")).unwrap();
+    let mut question_id = None;
+    recv_until(&sub, WAIT_TIMEOUT, |env| match &env.op {
+        Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Question { .. }) => {
+            question_id = Some(item.id.clone());
+            item.status == ItemStatus::Cancelled
+        }
+        _ => false,
+    });
+    let question_id = question_id.unwrap();
+    assert!(matches!(
+        engine.answer_question(&thread.id, &question_id, "yes"),
+        Err(EngineError::NotWaiting)
+    ));
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Running
+    );
+
+    engine.stop(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    engine.shutdown();
+}

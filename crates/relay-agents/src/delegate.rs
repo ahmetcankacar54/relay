@@ -21,6 +21,9 @@ pub const APPROVAL_SERVER: &str = "relay_approval";
 pub const APPROVAL_TOOL: &str = "approve";
 pub const APPROVAL_DIR_ENV: &str = "RELAY_APPROVAL_DIR";
 pub const APPROVAL_WAIT_ENV: &str = "RELAY_APPROVAL_WAIT_SECS";
+/// The id of the process that shows the approver's questions (host mode). The approver gives up
+/// once that process no longer exists.
+pub const APPROVAL_HOST_PID_ENV: &str = "RELAY_APPROVAL_HOST_PID";
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How much of a CLI's error output goes back to the caller.
 const ERROR_TAIL: usize = 800;

@@ -3,9 +3,12 @@ use crate::model::{
     ThreadState, TurnOptions,
 };
 
-use super::threads::load_visible_thread;
+use super::threads::{load_visible_thread, stored_access};
 use super::turns::{spawn_turn, start_turn_locked};
 use super::{Core, Engine, EngineError, MAX_RUNNING, NewMessage, Sent, map_store_err};
+
+const RESUME_FULL_TEXT: &str =
+    "The next message asks for full access. Confirm full access again to run it.";
 
 impl Engine {
     pub fn send(&self, thread_id: &str, message: NewMessage) -> Result<Sent, EngineError> {
@@ -114,10 +117,12 @@ impl Engine {
                 }
             }
 
+            // A message without options takes the thread's settings, which never include full
+            // access (a thread stored before that rule keeps its agent's ask mode instead).
             let options = message.options.unwrap_or_else(|| TurnOptions {
                 model: thread.model.clone(),
                 effort: thread.effort.clone(),
-                access: thread.access,
+                access: stored_access(&provider.capabilities(), thread.access),
             });
             let now = core.store()?.now();
             let to_store = Message {
@@ -207,11 +212,19 @@ impl Engine {
         Ok(sent)
     }
 
+    /// Runs the thread's next waiting message. A message that asks for full access is refused
+    /// here; `thread.resume` with `full: true` confirms it again.
     pub fn resume(&self, thread_id: &str) -> Result<(), EngineError> {
-        self.resume_for(&Caller::Desktop, thread_id)
+        self.resume_for(&Caller::Desktop, thread_id, false)
     }
 
-    pub(crate) fn resume_for(&self, caller: &Caller, thread_id: &str) -> Result<(), EngineError> {
+    /// `full`: the caller confirmed full access again for the next waiting message.
+    pub(crate) fn resume_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        full: bool,
+    ) -> Result<(), EngineError> {
         let launch = {
             let mut core = self.lock_core();
             let mut thread = load_visible_thread(&core, caller, thread_id)?;
@@ -225,6 +238,9 @@ impl Engine {
             let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? else {
                 return Ok(());
             };
+            if next_msg.options.access == AccessMode::Full && !full {
+                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+            }
 
             if !core.providers.contains_key(&thread.agent) {
                 return Err(EngineError::NoProvider);

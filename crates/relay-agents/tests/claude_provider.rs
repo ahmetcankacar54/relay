@@ -17,8 +17,8 @@ use relay_agents::engine::{
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, Envelope,
-    FailureClass, Item, ItemKind, ItemStatus, Op, PlanEntry, PlanStatus, Thread, ThreadState,
-    ToolKind, TurnOptions, TurnUsage,
+    FailureClass, Item, ItemKind, ItemStatus, NoticeLevel, Op, PlanEntry, PlanStatus, Thread,
+    ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -348,6 +348,37 @@ elif scenario == "withdraw-approval":
     # Wait long enough for several 100 ms approval-dir scans to prove ApprovalWithdrawn fires once.
     time.sleep(0.35)
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": "sess-wdr"})
+
+elif scenario == "readonly-approval":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-ro"})
+    d = approval_dir()
+    req_path = os.path.join(d, "askro.request.json")
+    dec_path = os.path.join(d, "askro.decision")
+    with open(req_path, "w") as f:
+        json.dump({"tool": "Bash", "detail": "echo readonly"}, f)
+    # The test has seen the question: make the folder read-only before the answer comes.
+    marker = os.environ["STANDIN_TEST_DECISION_OUT"]
+    deadline = time.time() + 10.0
+    while time.time() < deadline and not os.path.exists(marker):
+        time.sleep(0.02)
+    os.chmod(d, 0o500)
+    with open(os.environ["STANDIN_TEST_CHILD_PID"], "w") as f:
+        f.write("read-only\n")
+    time.sleep(0.6)
+    os.chmod(d, 0o700)
+    decision = "timeout"
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if os.path.exists(dec_path):
+            with open(dec_path, "r") as f:
+                decision = f.read().strip()
+            break
+        time.sleep(0.02)
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_ro", "role": "assistant", "content": [{"type": "text", "text": f"decision:{decision}"}]},
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": f"decision:{decision}", "session_id": "sess-ro"})
 
 elif scenario == "die-signed-out":
     sys.stderr.write("Error: Not logged in. Please run /login to continue.\n")
@@ -681,7 +712,9 @@ impl Sink for CollectingSink {
                 .lock()
                 .unwrap()
                 .push(Recorded::ApprovalWithdrawn(key)),
-            ProviderEvent::Question { .. } => {}
+            ProviderEvent::Question { .. }
+            | ProviderEvent::QuestionWithdrawn { .. }
+            | ProviderEvent::NativeRecord(_) => {}
             ProviderEvent::Usage(u) => self.events.lock().unwrap().push(Recorded::Usage(u)),
         }
     }
@@ -807,6 +840,7 @@ impl Harness {
             text: text.to_owned(),
             files: Vec::new(),
             account: Some(Arc::new(opened)),
+            native_record: None,
         }
     }
 
@@ -1351,7 +1385,7 @@ fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol(
     assert_eq!(approvals.len(), 5, "{events:#?}");
     assert_eq!(approvals[0].0, "approval:ask1");
     assert_eq!(approvals[0].1, "Bash");
-    assert_eq!(approvals[0].2, "echo ok\\u{202E}\\u{0007} now");
+    assert_eq!(approvals[0].2, "echo ok\\u{202E}\\u{0007}⇥now");
     assert_eq!(
         approvals[0].3,
         vec![ApprovalChoice::AllowOnce, ApprovalChoice::Deny]
@@ -1374,6 +1408,73 @@ fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol(
         })
         .unwrap();
     assert_eq!(text, "decisions:allow,deny,deny,unshown,unshown");
+}
+
+#[test]
+fn an_answer_that_cannot_be_written_is_tried_again_with_one_notice() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let marker = h.decision_out_file.clone();
+    let read_only = h.child_pid_file.clone();
+    let sink = CollectingSink::with_approvals(move |_tool, _detail, reply| {
+        std::fs::write(&marker, "seen").unwrap();
+        let read_only = read_only.clone();
+        // Answer only once the folder is read-only, so the first write fails.
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + WAIT;
+            while !read_only.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            reply.send(ApprovalAnswer {
+                option_id: "allow".to_owned(),
+                choice: ApprovalChoice::AllowOnce,
+            });
+        });
+    });
+
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request("readonly-approval", AccessMode::Ask, None),
+            &sink,
+            &Stop::new(),
+        ),
+        TurnEnd::Completed
+    );
+
+    let events = sink.take();
+    let notices: Vec<&ItemKind> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Updated {
+                kind: kind @ ItemKind::Notice { .. },
+                status: ItemStatus::Completed,
+                ..
+            } => Some(kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec![&ItemKind::Notice {
+            level: NoticeLevel::Warning,
+            code: "approval-not-delivered".to_owned(),
+            text: "Relay could not pass your answer to Claude Code. It will keep trying while this turn runs."
+                .to_owned(),
+        }],
+        "{events:#?}"
+    );
+    let text = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                kind: ItemKind::AssistantMessage { text, .. },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text, "decision:allow");
 }
 
 #[test]
@@ -1708,6 +1809,10 @@ fn resume_access_modes_leading_dash_text_and_refusals() {
             assert_eq!(srv["timeout"], json!(86_400_000));
             assert_eq!(srv["env"]["RELAY_APPROVAL_WAIT_SECS"], json!("86280"));
             assert!(srv["env"]["RELAY_APPROVAL_DIR"].is_string());
+            assert_eq!(
+                srv["env"]["RELAY_APPROVAL_HOST_PID"],
+                json!(std::process::id().to_string())
+            );
         }
     }
 
@@ -2098,6 +2203,7 @@ fn live_claude_read_turn() {
             profile,
             guard: Box::new(()),
         })),
+        native_record: None,
     };
 
     let end = provider.run_turn(&request, &sink, &Stop::new());
