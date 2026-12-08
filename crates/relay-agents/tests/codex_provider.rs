@@ -615,6 +615,7 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, count)
             }
+            ProviderEvent::ApprovalWithdrawn { .. } => return,
             ProviderEvent::Question {
                 key,
                 prompt,

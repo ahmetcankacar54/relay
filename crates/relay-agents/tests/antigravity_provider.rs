@@ -21,7 +21,7 @@ use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
 };
 use relay_agents::providers::antigravity::AntigravityProvider;
-use relay_agents::providers::{installed, provider_env};
+use relay_agents::providers::{InstalledOptions, installed, provider_env};
 use relay_agents::store::Store;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
@@ -788,6 +788,7 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, saved_opts)
             }
+            ProviderEvent::ApprovalWithdrawn { .. } => return,
             ProviderEvent::Question {
                 key,
                 prompt,
@@ -854,7 +855,7 @@ fn capabilities_installed_discovery_and_model_grouping() {
     // `providers::installed` discovers `agy` on PATH without starting any process.
     let mut discovery_env = Env::new();
     discovery_env.insert("PATH".to_owned(), h.root.to_string_lossy().into_owned());
-    let found = installed(&discovery_env);
+    let found = installed(&discovery_env, InstalledOptions::default());
     assert!(found.contains_key(&Agent::Antigravity));
     assert!(h.pids().is_empty());
 

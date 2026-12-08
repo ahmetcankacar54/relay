@@ -1170,6 +1170,7 @@ impl Engine {
 
     pub(crate) fn models_get(
         &self,
+        caller: &Caller,
         agent: Agent,
         account_id: Option<String>,
     ) -> Result<Vec<Model>, EngineError> {
@@ -1178,6 +1179,14 @@ impl Engine {
         let provider = {
             let core = self.lock_core();
             let _ = core.store()?;
+            if matches!(caller, Caller::Device { .. })
+                && let Some(id) = account_id.as_deref()
+                && !core.policy.account_on_phone(id)
+            {
+                return Err(EngineError::Forbidden(
+                    "This account is not allowed on a phone.".to_owned(),
+                ));
+            }
             if let Some(cached) = core.models_cache.get(&cache_key)
                 && now.saturating_duration_since(cached.fetched_at) < core.models_ttl
             {
@@ -2245,7 +2254,7 @@ impl Engine {
                     };
                     let tool = crate::approval::visible(&tool);
                     let detail = crate::approval::visible(&detail);
-                    if detail.is_empty() || detail.chars().count() > crate::approval::MAX_DETAIL {
+                    if !crate::approval::showable(&detail) {
                         if let Some(deny) = options
                             .iter()
                             .find(|opt| opt.choice == ApprovalChoice::Deny)
@@ -2349,6 +2358,76 @@ impl Engine {
                                         &mut core, thread_id, token,
                                     ));
                                 }
+                            }
+                        }
+                    }
+                }
+                ProviderEvent::ApprovalWithdrawn { key } => {
+                    let withdrawn = {
+                        let active = core.running.get_mut(thread_id).unwrap();
+                        let project_id = active.project_id.clone();
+                        active.keys.get(&key).cloned().and_then(|item_id| {
+                            let reply = active.pending_approvals.remove(&item_id)?;
+                            drop(reply);
+                            let updated_item = active.items.get_mut(&item_id).map(|live| {
+                                live.item.status = ItemStatus::Cancelled;
+                                live.dirty_since = None;
+                                live.item.clone()
+                            })?;
+                            let next_state = active_thread_state(active);
+                            Some((project_id, item_id, updated_item, next_state))
+                        })
+                    };
+                    if let Some((project_id, item_id, updated_item, next_state)) = withdrawn {
+                        match core.store.as_ref().unwrap().save_item(&updated_item) {
+                            Ok(saved_item) => {
+                                if let Some(live) = core
+                                    .running
+                                    .get_mut(thread_id)
+                                    .and_then(|a| a.items.get_mut(&item_id))
+                                {
+                                    live.item = saved_item.clone();
+                                }
+                                core.emit_for_project(
+                                    &project_id,
+                                    Op::ItemUpsert { item: saved_item },
+                                );
+                                match core.store.as_ref().unwrap().thread(thread_id) {
+                                    Ok(Some(mut thread)) => {
+                                        thread.state = next_state;
+                                        thread.updated_at = core.store.as_ref().unwrap().now();
+                                        match core.store.as_ref().unwrap().save_thread(&thread) {
+                                            Ok(saved) => {
+                                                if let Some(active) =
+                                                    core.running.get_mut(thread_id)
+                                                {
+                                                    active.thread = saved.clone();
+                                                }
+                                                core.emit_thread_upsert(saved);
+                                            }
+                                            Err(_) => {
+                                                launches.extend(
+                                                    self.fail_turn_for_store_error_locked(
+                                                        &mut core, thread_id, token,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        launches.extend(self.fail_turn_for_store_error_locked(
+                                            &mut core, thread_id, token,
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
                             }
                         }
                     }

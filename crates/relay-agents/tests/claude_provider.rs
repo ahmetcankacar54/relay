@@ -1,0 +1,2113 @@
+//! Tests for `relay_agents::providers::claude`: scripted stand-in `claude` scenarios,
+//! an end-to-end `Engine` test with `Accounts`, and an ignored live test gated on
+//! `CLAUDE_LIVE_ACCOUNT`.
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use relay_agents::engine::{
+    AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription,
+};
+use relay_agents::env::Env;
+use relay_agents::model::{
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, Envelope,
+    FailureClass, Item, ItemKind, ItemStatus, Op, PlanEntry, PlanStatus, Thread, ThreadState,
+    ToolKind, TurnOptions, TurnUsage,
+};
+use relay_agents::provider::{
+    ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+};
+use relay_agents::providers::claude::{ClaudeProvider, claude_models};
+use relay_agents::providers::{InstalledOptions, claude_env, installed};
+use relay_agents::store::Store;
+use relay_core::process_lock::LockBy;
+use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+fn process_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Python stand-in for `claude -p --output-format stream-json ...`.
+/// Logs argv, cwd, and selected environment variables as one JSON line to `CLAUDE_TEST_LOG`.
+/// Executes scenarios keyed by the first word of the prompt (the arg after `--`).
+const STANDIN_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+log_path = os.environ["STANDIN_TEST_LOG"]
+
+prompt = ""
+if "--" in args:
+    idx = args.index("--")
+    if idx + 1 < len(args):
+        prompt = args[idx + 1]
+
+mcp_config = None
+if "--mcp-config" in args:
+    i = args.index("--mcp-config")
+    if i + 1 < len(args):
+        try:
+            mcp_config = json.loads(args[i + 1])
+        except Exception:
+            mcp_config = None
+
+record = {
+    "pid": os.getpid(),
+    "args": args,
+    "cwd": os.getcwd(),
+    "prompt": prompt,
+    "env": {
+        "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR"),
+        "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY"),
+        "CLAUDECODE": os.environ.get("CLAUDECODE"),
+        "RELAY_SECRET": os.environ.get("RELAY_SECRET"),
+        "TERM": os.environ.get("TERM"),
+        "KEEP_ME": os.environ.get("KEEP_ME"),
+        "PATH": os.environ.get("PATH"),
+    },
+}
+with open(log_path, "a") as f:
+    f.write(json.dumps(record) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def approval_dir():
+    if not mcp_config:
+        return None
+    servers = mcp_config.get("mcpServers") or {}
+    srv = servers.get("relay_approval") or {}
+    return (srv.get("env") or {}).get("RELAY_APPROVAL_DIR")
+
+def ask_approver(ask_id, tool, detail):
+    d = approval_dir()
+    if not d:
+        return "no-dir"
+    req_path = os.path.join(d, f"{ask_id}.request.json")
+    dec_path = os.path.join(d, f"{ask_id}.decision")
+    with open(req_path, "w") as f:
+        json.dump({"tool": tool, "detail": detail}, f)
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        if os.path.exists(dec_path):
+            with open(dec_path, "r") as f:
+                decision = f.read().strip()
+            try:
+                os.remove(req_path)
+            except OSError:
+                pass
+            try:
+                os.remove(dec_path)
+            except OSError:
+                pass
+            return decision
+        if not os.path.isdir(d):
+            return "dir-gone"
+        time.sleep(0.02)
+    return "timeout"
+
+scenario = prompt.split()[0] if prompt.strip() else "ok"
+
+if scenario == "stream-partials":
+    sys.stdout.write("not json noise line\n")
+    sys.stdout.flush()
+    emit({"type": "unknown_future_event", "payload": 123})
+    emit({"type": "system", "subtype": "init", "session_id": "sess-stream-1"})
+    # Sub-agent messages carry a non-null parent_tool_use_id and must be skipped.
+    emit({
+        "type": "stream_event",
+        "parent_tool_use_id": "toolu_sub_1",
+        "event": {"type": "message_start", "message": {"id": "msg_sub", "role": "assistant", "content": []}},
+    })
+    emit({
+        "type": "assistant",
+        "parent_tool_use_id": "toolu_sub_1",
+        "message": {"id": "msg_sub", "role": "assistant", "content": [{"type": "text", "text": "SUBAGENT SECRET"}]},
+    })
+    # Top-level message with parent_tool_use_id: null MUST be processed.
+    emit({
+        "type": "stream_event",
+        "parent_tool_use_id": None,
+        "event": {"type": "message_start", "message": {"id": "msg_01", "role": "assistant", "content": []}},
+    })
+    emit({
+        "type": "stream_event",
+        "parent_tool_use_id": None,
+        "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Step 1. "}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Step 2."}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_stop", "index": 0},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hello "}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "world"}},
+    })
+    emit({
+        "type": "stream_event",
+        "event": {"type": "content_block_stop", "index": 1},
+    })
+    # Whole assistant message arrives after partials with final text ("Hello world!").
+    emit({
+        "type": "assistant",
+        "parent_tool_use_id": None,
+        "message": {
+            "id": "msg_01",
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Step 1. Step 2."},
+                {"type": "text", "text": "Hello world!"},
+            ],
+            "usage": {"input_tokens": 50, "cache_read_input_tokens": 1000, "output_tokens": 25},
+        },
+    })
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "Hello world!",
+        "session_id": "sess-stream-1",
+        "usage": {"input_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 200, "output_tokens": 25},
+        "modelUsage": {"claude-sonnet-4-6": {"contextWindow": 200000}},
+    })
+
+elif scenario == "bash-tools":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-bash"})
+    emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_b1", "role": "assistant", "content": []}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_bash_ok", "name": "Bash", "input": {}}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":"}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "\"ls -la\"}"}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    emit({
+        "type": "assistant",
+        "message": {
+            "id": "msg_b1",
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_bash_ok", "name": "Bash", "input": {"command": "ls -la"}}],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_ok", "content": "README.md\nsrc/", "is_error": False}],
+        },
+    })
+    # Second Bash tool call whose result is an error with array content blocks.
+    emit({
+        "type": "assistant",
+        "message": {
+            "id": "msg_b2",
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_bash_err", "name": "Bash", "input": {"command": "false"}}],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_bash_err",
+                "content": [{"type": "text", "text": "exit status 1"}],
+                "is_error": True,
+            }],
+        },
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "Done", "session_id": "sess-bash"})
+
+elif scenario == "all-tools":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-tools"})
+    emit({
+        "type": "assistant",
+        "message": {
+            "id": "msg_t1",
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t_edit", "name": "Edit", "input": {"file_path": "src/lib.rs", "old_string": "a\nb\nc\n", "new_string": "a\nB1\nB2\nc\n"}},
+                {"type": "tool_use", "id": "t_multi", "name": "MultiEdit", "input": {"file_path": "src/app.rs", "edits": [{"old_string": "one\n", "new_string": "ONE\n"}, {"old_string": "two\n", "new_string": "TWO\n"}]}},
+                {"type": "tool_use", "id": "t_write", "name": "Write", "input": {"file_path": "new.txt", "content": "line 1\nline 2\n"}},
+                {"type": "tool_use", "id": "t_nb", "name": "NotebookEdit", "input": {"notebook_path": "analysis.ipynb", "old_source": "x = 1\n", "new_source": "x = 2\n"}},
+                {"type": "tool_use", "id": "t_read", "name": "Read", "input": {"file_path": "Cargo.toml"}},
+                {"type": "tool_use", "id": "t_grep", "name": "Grep", "input": {"pattern": "fn main"}},
+                {"type": "tool_use", "id": "t_glob", "name": "Glob", "input": {"pattern": "**/*.rs"}},
+                {"type": "tool_use", "id": "t_fetch", "name": "WebFetch", "input": {"url": "https://example.com"}},
+                {"type": "tool_use", "id": "t_search", "name": "WebSearch", "input": {"query": "rust std"}},
+                {"type": "tool_use", "id": "t_task", "name": "Task", "input": {"description": "Run audit"}},
+                {"type": "tool_use", "id": "t_agent", "name": "Agent", "input": {"description": "Explore repo"}},
+                {"type": "tool_use", "id": "t_mcp", "name": "mcp__github__list_issues", "input": {"repo": "relay"}},
+                {"type": "tool_use", "id": "t_other", "name": "CustomMagic", "input": {"x": 1}},
+            ],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": "ok", "is_error": False}
+                for tid in [
+                    "t_edit", "t_multi", "t_write", "t_nb", "t_read", "t_grep",
+                    "t_glob", "t_fetch", "t_search", "t_task", "t_agent", "t_mcp", "t_other"
+                ]
+            ],
+        },
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "All done", "session_id": "sess-tools"})
+
+elif scenario == "todo-plan":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-plan"})
+    emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_p1", "role": "assistant", "content": []}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_todo_1", "name": "TodoWrite", "input": {}}}})
+    todo_1 = json.dumps({"todos": [{"id": "1", "content": "Read code", "status": "in_progress"}, {"id": "2", "content": "Write fix", "status": "pending"}]})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": todo_1[:20]}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": todo_1[20:]}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_p1", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_todo_1", "name": "TodoWrite", "input": json.loads(todo_1)}]},
+    })
+    emit({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_todo_1", "content": "Todos updated", "is_error": False}]},
+    })
+    # Second TodoWrite updates the same plan item.
+    emit({
+        "type": "assistant",
+        "message": {
+            "id": "msg_p2",
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_todo_2", "name": "TodoWrite", "input": {"todos": [{"id": "1", "content": "Read code", "status": "completed"}, {"id": "2", "content": "Write fix", "status": "in_progress"}]}}],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_todo_2", "content": "Todos updated", "is_error": False}]},
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "Planned", "session_id": "sess-plan"})
+
+elif scenario == "approvals":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-apr"})
+    d1 = ask_approver("ask1", "Bash", "echo ok\u202E\u0007\tnow")
+    d2 = ask_approver("ask2", "Bash", "rm -rf /tmp/nope")
+    d3 = ask_approver("ask3", "Bash", "unanswered command")
+    d4 = ask_approver("ask4", "Bash", "x" * 8001)
+    d5 = ask_approver("ask5", "Bash", "   \n ")
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_a1", "role": "assistant", "content": [{"type": "text", "text": f"decisions:{d1},{d2},{d3},{d4},{d5}"}]},
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": f"decisions:{d1},{d2},{d3},{d4},{d5}", "session_id": "sess-apr"})
+
+elif scenario == "withdraw-approval":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-wdr"})
+    d = approval_dir()
+    req_path = os.path.join(d, "askgone.request.json")
+    with open(req_path, "w") as f:
+        json.dump({"tool": "Bash", "detail": "echo vanished"}, f)
+    # Wait until the test sink confirms it received the approval event.
+    marker = os.environ["STANDIN_TEST_DECISION_OUT"]
+    deadline = time.time() + 10.0
+    while time.time() < deadline and not os.path.exists(marker):
+        time.sleep(0.02)
+    os.remove(req_path)
+    # Wait long enough for several 100 ms approval-dir scans to prove ApprovalWithdrawn fires once.
+    time.sleep(0.35)
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": "sess-wdr"})
+
+elif scenario == "die-signed-out":
+    sys.stderr.write("Error: Not logged in. Please run /login to continue.\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+elif scenario == "die-signed-out-stdout":
+    sys.stdout.write("Failed to authenticate: please run claude auth login\n")
+    sys.stdout.flush()
+    sys.exit(1)
+
+elif scenario == "die-usage-limit":
+    emit({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "resetsAt": 1765202400},
+    })
+    sys.stderr.write("You've hit your usage limit · resets 2pm\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+elif scenario == "signed-out":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-auth"})
+    emit({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "result": "Failed to authenticate: this login reached its time limit. Please run claude auth login.",
+        "session_id": "sess-auth",
+    })
+
+elif scenario == "signed-out-slash":
+    emit({
+        "type": "result",
+        "is_error": True,
+        "result": "Not logged in · Please run /login",
+        "session_id": "sess-auth2",
+    })
+
+elif scenario == "usage-limit":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-lim"})
+    emit({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "resetsAt": 1765202400},
+    })
+    emit({
+        "type": "result",
+        "is_error": True,
+        "result": "You've hit your usage limit · resets 2pm",
+        "session_id": "sess-lim",
+    })
+
+elif scenario == "usage-limit-iso":
+    emit({
+        "type": "result",
+        "is_error": True,
+        "result": "Rate limit reached",
+        "resets_at": "2026-12-08T14:00:00Z",
+        "session_id": "sess-lim2",
+    })
+
+elif scenario == "refuse-mode":
+    emit({
+        "type": "result",
+        "is_error": True,
+        "result": "Permission mode auto is disabled for this account",
+        "session_id": "sess-refuse",
+    })
+
+elif scenario == "die":
+    sys.stderr.write("fatal: unexpected crash detail on stderr\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+elif scenario == "hang":
+    pid_file = os.environ["STANDIN_TEST_CHILD_PID"]
+    sub = subprocess.Popen(["/bin/sleep", "30"])
+    with open(pid_file, "w") as f:
+        f.write(f"{os.getpid()}\n{sub.pid}\n")
+    emit({"type": "system", "subtype": "init", "session_id": "sess-hang"})
+    emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_h", "role": "assistant", "content": []}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "waiting..."}}})
+    time.sleep(30)
+
+elif scenario == "hang-approval":
+    pid_file = os.environ["STANDIN_TEST_CHILD_PID"]
+    with open(pid_file, "w") as f:
+        f.write(f"{os.getpid()}\n")
+    emit({"type": "system", "subtype": "init", "session_id": "sess-hang-apr"})
+    d = ask_approver("askhang", "Bash", "sleep 30")
+    with open(os.environ["STANDIN_TEST_DECISION_OUT"], "w") as f:
+        f.write(d)
+    time.sleep(30)
+
+elif scenario == "e2e":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-e2e-1"})
+    emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_e1", "role": "assistant", "content": []}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Checking files."}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu_todo", "name": "TodoWrite", "input": {}}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"todos": [{"id": "1", "content": "Inspect", "status": "completed"}]})}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 1}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "tu_bash", "name": "Bash", "input": {}}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": "echo hi"})}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 2}})
+    d_ok = ask_approver("e2eok", "Bash", "echo hi")
+    d_big = ask_approver("e2ebig", "Bash", "x" * 9000)
+    emit({
+        "type": "user",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_todo", "content": "ok", "is_error": False},
+            {"type": "tool_result", "tool_use_id": "tu_bash", "content": f"hi ({d_ok},{d_big})", "is_error": False},
+        ]},
+    })
+    emit({
+        "type": "assistant",
+        "message": {
+            "id": "msg_e2",
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu_edit", "name": "Edit", "input": {"file_path": "src/main.rs", "old_string": "old\n", "new_string": "new\n"}},
+            ],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_edit", "content": "edited", "is_error": False}]},
+    })
+    emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_e3", "role": "assistant", "content": []}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "All "}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done."}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_e3", "role": "assistant", "content": [{"type": "text", "text": "All done."}]},
+    })
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "All done.",
+        "session_id": "sess-e2e-1",
+        "usage": {"input_tokens": 120, "output_tokens": 30},
+    })
+
+else:
+    sid = "sess-first"
+    if "--resume" in args:
+        i = args.index("--resume")
+        if i + 1 < len(args):
+            sid = args[i + 1]
+    emit({"type": "system", "subtype": "init", "session_id": sid})
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_ok", "role": "assistant", "content": [{"type": "text", "text": f"echo:{prompt}"}]},
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": f"echo:{prompt}", "session_id": sid})
+"#;
+
+struct DropFlag(Arc<AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+struct TestAccounts {
+    list: Mutex<Vec<AccountInfo>>,
+    profiles_root: PathBuf,
+    guards: Mutex<Vec<Arc<AtomicBool>>>,
+}
+
+impl TestAccounts {
+    fn new(profiles_root: PathBuf, entries: Vec<(&str, &str)>) -> Self {
+        for (id, _) in &entries {
+            std::fs::create_dir_all(profiles_root.join(id)).unwrap();
+        }
+        Self {
+            list: Mutex::new(
+                entries
+                    .into_iter()
+                    .map(|(id, name)| AccountInfo {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                    })
+                    .collect(),
+            ),
+            profiles_root,
+            guards: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn profile(&self, id: &str) -> PathBuf {
+        self.profiles_root.join(id)
+    }
+
+    fn guards(&self) -> Vec<Arc<AtomicBool>> {
+        self.guards.lock().unwrap().clone()
+    }
+}
+
+impl Accounts for TestAccounts {
+    fn list(&self, agent: Agent) -> Vec<AccountInfo> {
+        if agent == Agent::Claude {
+            self.list.lock().unwrap().clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+        if agent != Agent::Claude {
+            return Err("Not Claude.".to_owned());
+        }
+        let info = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Account not found.".to_owned())?;
+        let dropped = Arc::new(AtomicBool::new(false));
+        self.guards.lock().unwrap().push(Arc::clone(&dropped));
+        Ok(OpenAccount {
+            name: info.name,
+            profile: self.profiles_root.join(&info.id),
+            guard: Box::new(DropFlag(dropped)),
+        })
+    }
+}
+
+#[derive(Debug)]
+enum Recorded {
+    NativeId(String),
+    Started {
+        key: String,
+        kind: ItemKind,
+    },
+    Updated {
+        key: String,
+        kind: ItemKind,
+        status: ItemStatus,
+    },
+    Append {
+        key: String,
+        field: AppendField,
+        chunk: String,
+    },
+    Approval {
+        key: String,
+        tool: String,
+        detail: String,
+        options: Vec<ApprovalChoice>,
+    },
+    ApprovalWithdrawn(String),
+    Usage(TurnUsage),
+}
+
+type ApprovalHandler = Box<dyn Fn(&str, &str, Reply<ApprovalAnswer>) + Send + Sync>;
+
+struct CollectingSink {
+    events: Mutex<Vec<Recorded>>,
+    on_approval: Option<ApprovalHandler>,
+}
+
+impl CollectingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            on_approval: None,
+        }
+    }
+
+    fn with_approvals(
+        handler: impl Fn(&str, &str, Reply<ApprovalAnswer>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            on_approval: Some(Box::new(handler)),
+        }
+    }
+
+    fn take(&self) -> Vec<Recorded> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl Sink for CollectingSink {
+    fn event(&self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::NativeId(id) => self.events.lock().unwrap().push(Recorded::NativeId(id)),
+            ProviderEvent::Title(_) => {}
+            ProviderEvent::Started { key, kind } => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::Started { key, kind }),
+            ProviderEvent::Updated { key, kind, status } => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::Updated { key, kind, status }),
+            ProviderEvent::Append { key, field, chunk } => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::Append { key, field, chunk }),
+            ProviderEvent::Approval {
+                key,
+                tool,
+                detail,
+                options,
+                reply,
+            } => {
+                let choices: Vec<ApprovalChoice> = options.iter().map(|o| o.choice).collect();
+                self.events.lock().unwrap().push(Recorded::Approval {
+                    key,
+                    tool: tool.clone(),
+                    detail: detail.clone(),
+                    options: choices,
+                });
+                if let Some(handler) = &self.on_approval {
+                    handler(&tool, &detail, reply);
+                }
+            }
+            ProviderEvent::ApprovalWithdrawn { key } => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::ApprovalWithdrawn(key)),
+            ProviderEvent::Question { .. } => {}
+            ProviderEvent::Usage(u) => self.events.lock().unwrap().push(Recorded::Usage(u)),
+        }
+    }
+}
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    bin_dir: PathBuf,
+    project: PathBuf,
+    exe: PathBuf,
+    approver: PathBuf,
+    log_path: PathBuf,
+    child_pid_file: PathBuf,
+    decision_out_file: PathBuf,
+    accounts: Arc<TestAccounts>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bin_dir = root.join("bin");
+        let project = root.join("project");
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&profiles).unwrap();
+
+        let exe = bin_dir.join("claude");
+        std::fs::write(&exe, STANDIN_CLAUDE).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let approver = bin_dir.join("relay");
+        std::fs::write(&approver, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&approver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let accounts = Arc::new(TestAccounts::new(
+            profiles,
+            vec![("acct-work", "Work"), ("acct-empty", "Fresh")],
+        ));
+
+        Self {
+            _tmp: tmp,
+            log_path: root.join("claude.log"),
+            child_pid_file: root.join("child.pids"),
+            decision_out_file: root.join("decision.out"),
+            root,
+            bin_dir,
+            project,
+            exe,
+            approver,
+            accounts,
+        }
+    }
+
+    fn env(&self) -> Env {
+        let mut env = Env::new();
+        env.insert("HOME".to_owned(), self.root.to_string_lossy().into_owned());
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}:/usr/bin:/bin", self.bin_dir.display()),
+        );
+        env.insert("ANTHROPIC_API_KEY".to_owned(), "leaked-key".to_owned());
+        env.insert("CLAUDECODE".to_owned(), "1".to_owned());
+        env.insert("RELAY_SECRET".to_owned(), "drop-me".to_owned());
+        env.insert("TERM".to_owned(), "xterm-custom".to_owned());
+        env.insert("KEEP_ME".to_owned(), "present".to_owned());
+        env.insert(
+            "STANDIN_TEST_LOG".to_owned(),
+            self.log_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "STANDIN_TEST_CHILD_PID".to_owned(),
+            self.child_pid_file.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "STANDIN_TEST_DECISION_OUT".to_owned(),
+            self.decision_out_file.to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    fn provider(&self) -> ClaudeProvider {
+        ClaudeProvider::new(
+            self.exe.clone(),
+            self.env(),
+            Some(self.approver.clone()),
+            Arc::clone(&self.accounts) as Arc<dyn Accounts>,
+        )
+    }
+
+    fn turn_request(&self, text: &str, access: AccessMode, native_id: Option<&str>) -> TurnRequest {
+        let opened = self.accounts.open(Agent::Claude, "acct-work").unwrap();
+        TurnRequest {
+            thread: Thread {
+                id: "thread-1".to_owned(),
+                project_id: "proj-1".to_owned(),
+                agent: Agent::Claude,
+                account_id: Some("acct-work".to_owned()),
+                account_name: Some("Work".to_owned()),
+                native_id: native_id.map(str::to_owned),
+                title: String::new(),
+                model: None,
+                effort: None,
+                access,
+                state: ThreadState::Running,
+                unread: false,
+                pinned: false,
+                archived: false,
+                error: None,
+                turn: 1,
+                created_at: 0,
+                updated_at: 0,
+            },
+            folder: self.project.clone(),
+            message_id: "msg-1".to_owned(),
+            options: TurnOptions {
+                model: None,
+                effort: None,
+                access,
+            },
+            text: text.to_owned(),
+            files: Vec::new(),
+            account: Some(Arc::new(opened)),
+        }
+    }
+
+    fn logs(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn clear_logs(&self) {
+        let _ = std::fs::remove_file(&self.log_path);
+    }
+}
+
+#[test]
+fn capabilities_models_and_installed_discovery_match_spec() {
+    let h = Harness::new();
+    let cfg = json!({
+        "additionalModelOptionsCache": [
+            { "value": "claude-fable-5-2[1m]", "label": "Fable", "description": "Fable 5.2 · Most capable" },
+            { "value": "--bad", "label": "Bad" },
+        ],
+        "additionalModelCostsCache": {
+            "claude-opus-4-8": {}, "claude-opus-5-5": {}, "claude-opus-5": {},
+            "claude-haiku-4-5-20251001": {}, "claude-haiku-5-5": {}, "claude-sonnet-5-5": {},
+        },
+    });
+    std::fs::write(
+        h.accounts.profile("acct-work").join(".claude.json"),
+        cfg.to_string(),
+    )
+    .unwrap();
+
+    let provider = h.provider();
+    let caps = provider.capabilities();
+    assert_eq!(caps.agent, Agent::Claude);
+    assert_eq!(
+        caps.access,
+        vec![
+            AccessOffer {
+                mode: AccessMode::Read,
+                by: Enforcer::PlanMode
+            },
+            AccessOffer {
+                mode: AccessMode::Ask,
+                by: Enforcer::Prompts
+            },
+            AccessOffer {
+                mode: AccessMode::Edit,
+                by: Enforcer::Prompts
+            },
+            AccessOffer {
+                mode: AccessMode::Auto,
+                by: Enforcer::Classifier
+            },
+            AccessOffer {
+                mode: AccessMode::Full,
+                by: Enforcer::None
+            },
+            AccessOffer {
+                mode: AccessMode::Refuse,
+                by: Enforcer::Prompts
+            },
+        ]
+    );
+    assert!(!caps.images);
+    assert!(!caps.questions);
+    assert!(caps.interrupt);
+    assert!(!caps.steer);
+    assert!(caps.resume);
+    assert!(!caps.import);
+    assert!(caps.accounts);
+
+    // No account id -> empty list.
+    assert!(provider.models(None).is_empty());
+    // Unknown account -> empty list.
+    assert!(provider.models(Some("missing")).is_empty());
+
+    // Configured account -> reads .claude.json and drops guard immediately.
+    let models = provider.models(Some("acct-work"));
+    let pairs: Vec<(&str, &str)> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("opus", "Opus 5.5"),
+            ("sonnet", "Sonnet 5.5"),
+            ("haiku", "Haiku 5.5"),
+            ("claude-fable-5-2[1m]", "Fable"),
+        ]
+    );
+    assert_eq!(models[3].note.as_deref(), Some("Fable 5.2 · Most capable"));
+    assert!(models[2].efforts.is_empty());
+    assert_eq!(
+        models[0].efforts,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    assert!(
+        h.accounts.guards().iter().all(|g| g.load(Ordering::SeqCst)),
+        "account guard must be dropped immediately after reading models"
+    );
+
+    // Account with no .claude.json -> short names still offered.
+    let bare = provider.models(Some("acct-empty"));
+    assert_eq!(bare.len(), 4);
+    assert_eq!(bare[3].name, "Fable");
+
+    // Direct claude_models helper deduplicates across configs.
+    let dedup = claude_models(&[cfg.clone(), cfg]);
+    assert_eq!(dedup.len(), 4);
+
+    // `providers::installed` discovers `claude` (chosen path first) without starting it.
+    let custom_dir = h.root.join("chosen-bin");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let custom_claude = custom_dir.join("claude");
+    std::fs::write(&custom_claude, STANDIN_CLAUDE).unwrap();
+    std::fs::set_permissions(&custom_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let found = installed(
+        &h.env(),
+        InstalledOptions {
+            accounts: Arc::clone(&h.accounts) as Arc<dyn Accounts>,
+            approver: Some(h.approver.clone()),
+            claude_executable: Some(custom_claude.to_string_lossy().into_owned()),
+        },
+    );
+    assert!(found.contains_key(&Agent::Claude));
+    assert!(
+        h.logs().is_empty(),
+        "installed() must not start claude during discovery"
+    );
+
+    // `claude_env` sets CLAUDE_CONFIG_DIR, strips inherited keys, keeps TERM, and applies PATH rule.
+    let built_env = claude_env(&h.accounts.profile("acct-work"), &h.env(), &custom_claude);
+    assert_eq!(
+        built_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(h.accounts.profile("acct-work").to_string_lossy().as_ref())
+    );
+    assert!(!built_env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!built_env.contains_key("CLAUDECODE"));
+    assert!(!built_env.contains_key("RELAY_SECRET"));
+    assert_eq!(
+        built_env.get("TERM").map(String::as_str),
+        Some("xterm-custom")
+    );
+    let path_parts: Vec<PathBuf> = std::env::split_paths(built_env.get("PATH").unwrap()).collect();
+    assert_eq!(path_parts[0], custom_dir);
+}
+
+#[test]
+fn streamed_partials_then_whole_message_produce_one_item_with_final_text_and_skip_subagents() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = CollectingSink::new();
+    let req = h.turn_request("stream-partials", AccessMode::Read, None);
+
+    let end = provider.run_turn(&req, &sink, &Stop::new());
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.take();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeId(id) if id == "sess-stream-1"))
+    );
+
+    // Exactly one reasoning item and one assistant message (no duplicate from final `assistant`,
+    // and nothing from the sub-agent with parent_tool_use_id).
+    let started_texts: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Started {
+                key,
+                kind: ItemKind::AssistantMessage { .. },
+            } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_texts.len(), 1, "events: {events:#?}");
+
+    let started_thinking: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Started {
+                key,
+                kind: ItemKind::Reasoning { .. },
+            } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_thinking.len(), 1, "events: {events:#?}");
+
+    // Streaming appends arrived for both thinking and text.
+    let text_appends: String = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Append {
+                key,
+                field: AppendField::Text,
+                chunk,
+            } if key == started_texts[0] => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_appends, "Hello world");
+
+    let thinking_appends: String = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Append {
+                key,
+                field: AppendField::Text,
+                chunk,
+            } if key == started_thinking[0] => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking_appends, "Step 1. Step 2.");
+
+    // Final `assistant` updated the text item to hold the final content ("Hello world!").
+    let final_text = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                key,
+                kind: ItemKind::AssistantMessage { text, .. },
+                status,
+            } if key == started_texts[0] => Some((text.as_str(), *status)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(final_text, ("Hello world!", ItemStatus::Completed));
+
+    // Sub-agent secret never leaked.
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("SUBAGENT SECRET"), "{debug}");
+
+    // Usage from `result` reported.
+    let usage = events.iter().find_map(|e| match e {
+        Recorded::Usage(u) => Some(u.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        usage,
+        Some(TurnUsage {
+            input_tokens: Some(1250),
+            output_tokens: Some(25),
+            context_used: Some(1050),
+            context_size: Some(200_000),
+        })
+    );
+}
+
+#[test]
+fn bash_tool_call_collects_input_json_silently_and_pairs_with_result_and_error() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = CollectingSink::new();
+    let req = h.turn_request("bash-tools", AccessMode::Edit, None);
+
+    let end = provider.run_turn(&req, &sink, &Stop::new());
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.take();
+    // input_json_delta must never be emitted as Append.
+    assert!(
+        !events.iter().any(|e| matches!(e, Recorded::Append { .. })),
+        "input_json_delta must not be streamed as Append: {events:#?}"
+    );
+
+    // Exactly two tool calls started (no duplicate from `assistant` after partials).
+    let started_tools: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Started {
+                key,
+                kind: ItemKind::ToolCall { .. },
+            } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_tools.len(), 2, "{events:#?}");
+
+    // First Bash call completed with title=input="ls -la" and output.
+    let first_final = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                key,
+                kind:
+                    ItemKind::ToolCall {
+                        tool,
+                        title,
+                        input,
+                        output,
+                        ..
+                    },
+                status,
+            } if key == &started_tools[0] => {
+                Some((*tool, title.clone(), input.clone(), output.clone(), *status))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        first_final,
+        (
+            ToolKind::Command,
+            "ls -la".to_owned(),
+            Some("ls -la".to_owned()),
+            Some("README.md\nsrc/".to_owned()),
+            ItemStatus::Completed,
+        )
+    );
+
+    // Second Bash call marked Failed when is_error=true.
+    let second_final = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                key,
+                kind:
+                    ItemKind::ToolCall {
+                        tool,
+                        title,
+                        output,
+                        ..
+                    },
+                status,
+            } if key == &started_tools[1] => Some((*tool, title.clone(), output.clone(), *status)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        second_final,
+        (
+            ToolKind::Command,
+            "false".to_owned(),
+            Some("exit status 1".to_owned()),
+            ItemStatus::Failed,
+        )
+    );
+}
+
+#[test]
+fn edit_diffs_and_all_tool_kinds_are_mapped() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = CollectingSink::new();
+    let req = h.turn_request("all-tools", AccessMode::Edit, None);
+
+    assert_eq!(
+        provider.run_turn(&req, &sink, &Stop::new()),
+        TurnEnd::Completed
+    );
+
+    let events = sink.take();
+    let final_tools: Vec<(ToolKind, String, usize, u32, u32, String)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Updated {
+                kind:
+                    ItemKind::ToolCall {
+                        tool, title, diffs, ..
+                    },
+                status: ItemStatus::Completed,
+                ..
+            } => {
+                let added: u32 = diffs.iter().map(|d| d.added).sum();
+                let removed: u32 = diffs.iter().map(|d| d.removed).sum();
+                let patch = diffs.first().map(|d| d.patch.clone()).unwrap_or_default();
+                Some((*tool, title.clone(), diffs.len(), added, removed, patch))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(final_tools.len(), 13, "{final_tools:#?}");
+    // Edit
+    assert_eq!(final_tools[0].0, ToolKind::Edit);
+    assert_eq!(final_tools[0].1, "src/lib.rs");
+    assert_eq!(final_tools[0].2, 1);
+    assert_eq!((final_tools[0].3, final_tools[0].4), (2, 1));
+    assert!(final_tools[0].5.contains("-b\n+B1\n+B2\n"));
+    // MultiEdit
+    assert_eq!(final_tools[1].0, ToolKind::Edit);
+    assert_eq!(final_tools[1].1, "src/app.rs");
+    assert_eq!(final_tools[1].2, 1);
+    assert_eq!((final_tools[1].3, final_tools[1].4), (2, 2));
+    // Write
+    assert_eq!(final_tools[2].0, ToolKind::Edit);
+    assert_eq!(final_tools[2].1, "new.txt");
+    assert_eq!((final_tools[2].3, final_tools[2].4), (2, 0));
+    assert!(final_tools[2].5.contains("--- /dev/null\n+++ b/new.txt\n"));
+    // NotebookEdit
+    assert_eq!(final_tools[3].0, ToolKind::Edit);
+    assert_eq!(final_tools[3].1, "analysis.ipynb");
+    assert_eq!((final_tools[3].3, final_tools[3].4), (1, 1));
+    // Read, Grep, Glob, WebFetch, WebSearch, Task, Agent, mcp__, other
+    assert_eq!(
+        (final_tools[4].0, final_tools[4].1.as_str()),
+        (ToolKind::Read, "Cargo.toml")
+    );
+    assert_eq!(final_tools[5].0, ToolKind::Search);
+    assert_eq!(final_tools[6].0, ToolKind::Search);
+    assert_eq!(final_tools[7].0, ToolKind::Fetch);
+    assert_eq!(final_tools[8].0, ToolKind::Search);
+    assert_eq!(final_tools[9].0, ToolKind::Subagent);
+    assert_eq!(final_tools[10].0, ToolKind::Subagent);
+    assert_eq!(
+        (final_tools[11].0, final_tools[11].1.as_str()),
+        (ToolKind::Mcp, "mcp__github__list_issues")
+    );
+    assert_eq!(
+        (final_tools[12].0, final_tools[12].1.as_str()),
+        (ToolKind::Other, "CustomMagic")
+    );
+}
+
+#[test]
+fn todo_write_becomes_plan_and_never_a_tool_call() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = CollectingSink::new();
+    let req = h.turn_request("todo-plan", AccessMode::Edit, None);
+
+    assert_eq!(
+        provider.run_turn(&req, &sink, &Stop::new()),
+        TurnEnd::Completed
+    );
+
+    let events = sink.take();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Recorded::Started {
+                kind: ItemKind::ToolCall { .. },
+                ..
+            }
+        )),
+        "TodoWrite must never produce a ToolCall: {events:#?}"
+    );
+    let plan_starts: Vec<Vec<PlanEntry>> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Started {
+                kind: ItemKind::Plan { entries },
+                ..
+            } => Some(entries.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plan_starts.len(), 1);
+    assert_eq!(
+        plan_starts[0],
+        vec![
+            PlanEntry {
+                text: "Read code".to_owned(),
+                status: PlanStatus::InProgress
+            },
+            PlanEntry {
+                text: "Write fix".to_owned(),
+                status: PlanStatus::Pending
+            },
+        ]
+    );
+
+    let plan_last = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                kind: ItemKind::Plan { entries },
+                ..
+            } => Some(entries.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        plan_last,
+        vec![
+            PlanEntry {
+                text: "Read code".to_owned(),
+                status: PlanStatus::Completed
+            },
+            PlanEntry {
+                text: "Write fix".to_owned(),
+                status: PlanStatus::InProgress
+            },
+        ]
+    );
+}
+
+#[test]
+fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = CollectingSink::with_approvals(|_tool, detail, reply| {
+        if detail.starts_with("echo ok") {
+            reply.send(ApprovalAnswer {
+                option_id: "allow".to_owned(),
+                choice: ApprovalChoice::AllowOnce,
+            });
+        } else if detail.contains("rm -rf") || !relay_agents::approval::showable(detail) {
+            reply.send(ApprovalAnswer {
+                option_id: "deny".to_owned(),
+                choice: ApprovalChoice::Deny,
+            });
+        } else {
+            // Dropping reply without answering (e.g. cancelled/stopped) must write `deny`.
+            drop(reply);
+        }
+    });
+    let req = h.turn_request("approvals", AccessMode::Ask, None);
+
+    assert_eq!(
+        provider.run_turn(&req, &sink, &Stop::new()),
+        TurnEnd::Completed
+    );
+
+    let events = sink.take();
+    let approvals: Vec<(String, String, String, Vec<ApprovalChoice>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Approval {
+                key,
+                tool,
+                detail,
+                options,
+            } => Some((key.clone(), tool.clone(), detail.clone(), options.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals.len(), 5, "{events:#?}");
+    assert_eq!(approvals[0].0, "approval:ask1");
+    assert_eq!(approvals[0].1, "Bash");
+    assert_eq!(approvals[0].2, "echo ok\\u{202E}\\u{0007} now");
+    assert_eq!(
+        approvals[0].3,
+        vec![ApprovalChoice::AllowOnce, ApprovalChoice::Deny]
+    );
+    assert_eq!(approvals[1].0, "approval:ask2");
+    assert_eq!(approvals[1].2, "rm -rf /tmp/nope");
+    assert_eq!(approvals[2].0, "approval:ask3");
+    assert_eq!(approvals[3].0, "approval:ask4");
+    assert_eq!(approvals[4].0, "approval:ask5");
+
+    let text = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                kind: ItemKind::AssistantMessage { text, .. },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text, "decisions:allow,deny,deny,unshown,unshown");
+}
+
+#[test]
+fn vanished_question_file_emits_approval_withdrawn_once() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let marker = h.decision_out_file.clone();
+    let held_reply: Arc<Mutex<Option<Reply<ApprovalAnswer>>>> = Arc::new(Mutex::new(None));
+    let held_reply_sink = Arc::clone(&held_reply);
+    let sink = CollectingSink::with_approvals(move |_tool, _detail, reply| {
+        *held_reply_sink.lock().unwrap() = Some(reply);
+        std::fs::write(&marker, "seen").unwrap();
+    });
+
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request("withdraw-approval", AccessMode::Ask, None),
+            &sink,
+            &Stop::new(),
+        ),
+        TurnEnd::Completed
+    );
+
+    let events = sink.take();
+    let withdrawn: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::ApprovalWithdrawn(key) => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn, vec!["approval:askgone".to_owned()]);
+}
+
+#[test]
+fn signed_out_usage_limit_and_refused_mode_results_classify_properly() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    // Signed out wording #1
+    let end = provider.run_turn(
+        &h.turn_request("signed-out", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::SignedOut);
+            assert!(f.text.contains("Work"), "{}", f.text);
+            assert!(f.text.contains("Accounts"), "{}", f.text);
+        }
+        other => panic!("expected signed-out failure, got {other:?}"),
+    }
+
+    // Signed out wording #2 (`/login` / `Not logged in`)
+    let end = provider.run_turn(
+        &h.turn_request("signed-out-slash", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    assert!(matches!(
+        end,
+        TurnEnd::Failed(ref f) if f.class == FailureClass::SignedOut && f.text.contains("Work")
+    ));
+
+    // Usage limit with Unix seconds reset time from rate_limit_event
+    let end = provider.run_turn(
+        &h.turn_request("usage-limit", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::UsageLimit);
+            assert_eq!(f.resets_at, Some(1_765_202_400_000));
+        }
+        other => panic!("expected usage-limit failure, got {other:?}"),
+    }
+
+    // Usage limit with ISO timestamp directly on `result`
+    let end = provider.run_turn(
+        &h.turn_request("usage-limit-iso", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::UsageLimit);
+            assert!(f.resets_at.is_some());
+        }
+        other => panic!("expected usage-limit failure, got {other:?}"),
+    }
+
+    // Refused permission mode fails with CLI's text and never retries with another mode.
+    h.clear_logs();
+    let end = provider.run_turn(
+        &h.turn_request("refuse-mode", AccessMode::Auto, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::Provider);
+            assert_eq!(f.text, "Permission mode auto is disabled for this account");
+        }
+        other => panic!("expected provider failure, got {other:?}"),
+    }
+    assert_eq!(h.logs().len(), 1, "must never retry with another mode");
+}
+
+#[test]
+fn stop_ends_process_group_leaving_nothing_running_and_denies_pending_approval() {
+    let h = Harness::new();
+    let provider = Arc::new(h.provider());
+    let stop = Stop::new();
+    let stop_trigger = stop.clone();
+    let pid_file = h.child_pid_file.clone();
+
+    let req = h.turn_request("hang", AccessMode::Edit, None);
+    let prov = Arc::clone(&provider);
+    let handle = thread::spawn(move || prov.run_turn(&req, &CollectingSink::new(), &stop));
+
+    let deadline = Instant::now() + WAIT;
+    let pids = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            let lines: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if lines.len() >= 2 {
+                break lines;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stand-in pids"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let started = Instant::now();
+    stop_trigger.set();
+    let end = handle.join().unwrap();
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Give the kernel a brief moment to reap the killed group.
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap_deadline && pids.iter().any(|p| process_alive(p)) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    for pid in &pids {
+        assert!(!process_alive(pid), "process {pid} still alive after stop");
+    }
+
+    // Stop while waiting on an approval leaves nothing running and treats unanswered as deny.
+    let _ = std::fs::remove_file(&h.child_pid_file);
+    let stop2 = Stop::new();
+    let stop2_trigger = stop2.clone();
+    let approval_seen = Arc::new(AtomicBool::new(false));
+    let approval_seen_sink = Arc::clone(&approval_seen);
+    let held_reply: Arc<Mutex<Option<Reply<ApprovalAnswer>>>> = Arc::new(Mutex::new(None));
+    let held_reply_sink = Arc::clone(&held_reply);
+    let sink2 = CollectingSink::with_approvals(move |_tool, _detail, reply| {
+        *held_reply_sink.lock().unwrap() = Some(reply);
+        approval_seen_sink.store(true, Ordering::SeqCst);
+    });
+    let req2 = h.turn_request("hang-approval", AccessMode::Ask, None);
+    let prov2 = Arc::clone(&provider);
+    let handle2 = thread::spawn(move || prov2.run_turn(&req2, &sink2, &stop2));
+
+    let deadline2 = Instant::now() + WAIT;
+    while !approval_seen.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline2, "timed out waiting for approval");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop2_trigger.set();
+    drop(held_reply.lock().unwrap().take());
+    assert_eq!(handle2.join().unwrap(), TurnEnd::Interrupted);
+
+    if let Ok(pid_text) = std::fs::read_to_string(&h.child_pid_file) {
+        for pid in pid_text.lines().filter(|s| !s.trim().is_empty()) {
+            let reap = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < reap && process_alive(pid) {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(!process_alive(pid), "process {pid} still alive after stop");
+        }
+    }
+}
+
+#[test]
+fn process_dying_without_result_returns_transport_failure_with_stderr_tail() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let end = provider.run_turn(
+        &h.turn_request("die", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::Transport);
+            assert!(
+                f.text.contains("unexpected crash detail on stderr"),
+                "{}",
+                f.text
+            );
+        }
+        other => panic!("expected transport failure, got {other:?}"),
+    }
+
+    // Dying without a `result` line when stderr says sign-in ended classifies as SignedOut.
+    let end_signed_out = provider.run_turn(
+        &h.turn_request("die-signed-out", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end_signed_out {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::SignedOut);
+            assert!(f.text.contains("Work"), "{}", f.text);
+            assert!(f.text.contains("Accounts"), "{}", f.text);
+        }
+        other => panic!("expected signed-out failure, got {other:?}"),
+    }
+
+    // Plain stdout sign-in failure without a `result` line also classifies as SignedOut.
+    let end_stdout_auth = provider.run_turn(
+        &h.turn_request("die-signed-out-stdout", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    assert!(matches!(
+        end_stdout_auth,
+        TurnEnd::Failed(ref f) if f.class == FailureClass::SignedOut && f.text.contains("Work")
+    ));
+
+    // Dying without a `result` line on a usage limit classifies as UsageLimit with resets_at.
+    let end_limit = provider.run_turn(
+        &h.turn_request("die-usage-limit", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match end_limit {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::UsageLimit);
+            assert_eq!(f.resets_at, Some(1_765_202_400_000));
+        }
+        other => panic!("expected usage-limit failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn resume_access_modes_leading_dash_text_and_refusals() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    // 1. First turn gets NativeId, second turn passes --resume with first turn's id.
+    let sink1 = CollectingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request("hello", AccessMode::Read, None),
+            &sink1,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let first_id = sink1
+        .take()
+        .into_iter()
+        .find_map(|e| match e {
+            Recorded::NativeId(id) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first_id, "sess-first");
+
+    h.clear_logs();
+    let mut req2 = h.turn_request("follow up", AccessMode::Edit, Some(&first_id));
+    req2.options.model = Some("opus".to_owned());
+    req2.options.effort = Some("high".to_owned());
+    assert_eq!(
+        provider.run_turn(&req2, &CollectingSink::new(), &Stop::new()),
+        TurnEnd::Completed
+    );
+    let args2: Vec<String> = serde_json::from_value(h.logs()[0]["args"].clone()).unwrap();
+    let pos = |flag: &str| args2.iter().position(|a| a == flag).unwrap();
+    assert_eq!(args2[pos("--resume") + 1], "sess-first");
+    assert_eq!(args2[pos("--model") + 1], "opus");
+    assert_eq!(args2[pos("--effort") + 1], "high");
+    assert!(args2.iter().any(|a| a == "--include-partial-messages"));
+    assert!(args2.iter().any(|a| a == "--verbose"));
+
+    // 2. Arguments for every access mode.
+    for (access, expected_mode, expect_approver) in [
+        (AccessMode::Read, "plan", false),
+        (AccessMode::Ask, "manual", true),
+        (AccessMode::Edit, "acceptEdits", true),
+        (AccessMode::Auto, "auto", true),
+        (AccessMode::Full, "bypassPermissions", true),
+        (AccessMode::Refuse, "dontAsk", true),
+    ] {
+        h.clear_logs();
+        let req = h.turn_request("check mode", access, None);
+        assert_eq!(
+            provider.run_turn(&req, &CollectingSink::new(), &Stop::new()),
+            TurnEnd::Completed
+        );
+        let args: Vec<String> = serde_json::from_value(h.logs()[0]["args"].clone()).unwrap();
+        let mode_at = args
+            .iter()
+            .rposition(|a| a == "--permission-mode")
+            .unwrap_or_else(|| panic!("missing --permission-mode in {args:?}"));
+        assert_eq!(args[mode_at + 1], expected_mode, "{access:?}");
+        assert_eq!(
+            args.iter().any(|a| a == "--permission-prompt-tool"),
+            expect_approver,
+            "{access:?}: {args:?}"
+        );
+        assert_eq!(
+            args.iter().any(|a| a == "--mcp-config"),
+            expect_approver,
+            "{access:?}: {args:?}"
+        );
+        if expect_approver {
+            let mcp_at = args.iter().position(|a| a == "--mcp-config").unwrap();
+            let cfg: Value = serde_json::from_str(&args[mcp_at + 1]).unwrap();
+            let srv = &cfg["mcpServers"]["relay_approval"];
+            assert_eq!(srv["timeout"], json!(86_400_000));
+            assert_eq!(srv["env"]["RELAY_APPROVAL_WAIT_SECS"], json!("86280"));
+            assert!(srv["env"]["RELAY_APPROVAL_DIR"].is_string());
+        }
+    }
+
+    // 3. Owner's text starting with a dash arrives unchanged after `--`.
+    h.clear_logs();
+    let dash_prompt = "--help me\n- keep leading dash";
+    let sink_dash = CollectingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request(dash_prompt, AccessMode::Read, None),
+            &sink_dash,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let args: Vec<String> = serde_json::from_value(h.logs()[0]["args"].clone()).unwrap();
+    assert_eq!(&args[args.len() - 2..], ["--", dash_prompt]);
+    assert_eq!(h.logs()[0]["prompt"], dash_prompt);
+
+    // 4. Files are not supported yet.
+    h.clear_logs();
+    let mut with_files = h.turn_request("look", AccessMode::Read, None);
+    with_files.files.push(TurnFile {
+        path: h.root.join("a.png"),
+        name: "a.png".to_owned(),
+        mime: "image/png".to_owned(),
+    });
+    assert!(matches!(
+        provider.run_turn(&with_files, &CollectingSink::new(), &Stop::new()),
+        TurnEnd::Failed(_)
+    ));
+    assert!(h.logs().is_empty());
+
+    // 5. Turn with no account fails with a plain sentence.
+    let mut no_acct = h.turn_request("hello", AccessMode::Read, None);
+    no_acct.account = None;
+    assert!(matches!(
+        provider.run_turn(&no_acct, &CollectingSink::new(), &Stop::new()),
+        TurnEnd::Failed(_)
+    ));
+    assert!(h.logs().is_empty());
+
+    // 6. Missing approver: `read` mode still runs without an approver, while other modes fail
+    //    with a sentence saying the approver is missing.
+    let no_approver_provider = ClaudeProvider::new(
+        h.exe.clone(),
+        h.env(),
+        None,
+        Arc::clone(&h.accounts) as Arc<dyn Accounts>,
+    );
+    h.clear_logs();
+    let read_end = no_approver_provider.run_turn(
+        &h.turn_request("hello read", AccessMode::Read, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(read_end, TurnEnd::Completed);
+    assert_eq!(h.logs().len(), 1);
+
+    h.clear_logs();
+    let missing_end = no_approver_provider.run_turn(
+        &h.turn_request("hello", AccessMode::Ask, None),
+        &CollectingSink::new(),
+        &Stop::new(),
+    );
+    match missing_end {
+        TurnEnd::Failed(f) => {
+            assert!(
+                f.text.to_ascii_lowercase().contains("approver"),
+                "expected approver mention, got: {}",
+                f.text
+            );
+        }
+        other => panic!("expected failure when approver missing, got {other:?}"),
+    }
+    assert!(h.logs().is_empty());
+}
+
+fn recv_until(
+    sub: &Subscription,
+    timeout: Duration,
+    mut pred: impl FnMut(&Envelope) -> bool,
+) -> Vec<Envelope> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("timed out; seen={seen:#?}"));
+        let env = sub.recv_timeout(remaining).unwrap();
+        let done = pred(&env);
+        seen.push(env);
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[test]
+fn end_to_end_through_engine_uses_account_profile_env_and_stores_items() {
+    let h = Harness::new();
+    let store_dir = h.root.join("sessions");
+    let store = Store::open(&store_dir, LockBy::Cli).unwrap();
+
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(h.provider()));
+    let engine = Engine::with_policy_and_accounts(
+        store,
+        providers,
+        Arc::new(DefaultPolicy),
+        Arc::clone(&h.accounts) as Arc<dyn Accounts>,
+    )
+    .unwrap();
+
+    let desktop = Caller::Desktop;
+    let sub = engine.subscribe(desktop.clone());
+
+    let project_id = engine
+        .call(
+            &desktop,
+            "project.add",
+            json!({ "path": h.project.to_string_lossy() }),
+        )
+        .unwrap()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let thread_id = engine
+        .call(
+            &desktop,
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "agent": "claude",
+                "accountId": "acct-work",
+                "access": "ask",
+            }),
+        )
+        .unwrap()["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    engine
+        .call(
+            &desktop,
+            "thread.send",
+            json!({
+                "id": thread_id,
+                "clientMsgId": "m-e2e",
+                "text": "e2e",
+            }),
+        )
+        .unwrap();
+
+    // Wait for the approval item to appear, then answer AllowOnce.
+    let wait_apr = recv_until(&sub, WAIT, |env| {
+        matches!(
+            &env.op,
+            Op::ItemUpsert { item }
+                if item.thread_id == thread_id
+                    && matches!(item.kind, ItemKind::Approval { decision: None, .. })
+        )
+    });
+    let apr_item_id = wait_apr
+        .iter()
+        .rev()
+        .find_map(|env| match &env.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    engine
+        .call(
+            &desktop,
+            "approval.answer",
+            json!({
+                "threadId": thread_id,
+                "itemId": apr_item_id,
+                "choice": "allow-once",
+            }),
+        )
+        .unwrap();
+
+    // Wait for turn completion (thread back to Idle).
+    recv_until(&sub, WAIT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread }
+                if thread.id == thread_id && thread.state == ThreadState::Idle && thread.turn == 1
+        )
+    });
+
+    // Verify account profile environment reached the stand-in CLI.
+    let logs = h.logs();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["cwd"], h.project.to_string_lossy().as_ref());
+    assert_eq!(
+        logs[0]["env"]["CLAUDE_CONFIG_DIR"],
+        h.accounts.profile("acct-work").to_string_lossy().as_ref()
+    );
+    assert!(logs[0]["env"]["ANTHROPIC_API_KEY"].is_null());
+    assert!(logs[0]["env"]["CLAUDECODE"].is_null());
+    assert!(logs[0]["env"]["RELAY_SECRET"].is_null());
+    assert_eq!(logs[0]["env"]["TERM"], "xterm-custom");
+    assert_eq!(logs[0]["env"]["KEEP_ME"], "present");
+
+    // Verify opened account guard was dropped when turn ended.
+    assert!(h.accounts.guards().iter().all(|g| g.load(Ordering::SeqCst)));
+
+    // Verify stored items via thread.open.
+    let opened = engine
+        .call(&desktop, "thread.open", json!({ "id": thread_id }))
+        .unwrap();
+    let thread: Thread = serde_json::from_value(opened["thread"].clone()).unwrap();
+    assert_eq!(thread.native_id.as_deref(), Some("sess-e2e-1"));
+    assert_eq!(thread.account_id.as_deref(), Some("acct-work"));
+    assert_eq!(thread.account_name.as_deref(), Some("Work"));
+
+    let items: Vec<Item> = serde_json::from_value(opened["items"].clone()).unwrap();
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Reasoning { text, .. } if text == "Checking files."
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Plan { entries } if entries.len() == 1 && entries[0].text == "Inspect"
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::ToolCall { tool: ToolKind::Command, title, output: Some(out), .. }
+            if title == "echo hi" && out == "hi (allow,unshown)"
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Approval { tool, detail, decision: Some(ApprovalChoice::AllowOnce), .. }
+            if tool == "Bash" && detail == "echo hi"
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Notice { code, .. } if code == "approval-not-shown"
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::ToolCall { tool: ToolKind::Edit, title, diffs, .. }
+            if title == "src/main.rs" && diffs.len() == 1 && diffs[0].added == 1 && diffs[0].removed == 1
+    )));
+    let assistant_msgs: Vec<&str> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_msgs, vec!["All done."]);
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::TurnSummary { files, usage: Some(u), .. }
+            if files == &vec!["src/main.rs".to_owned()]
+                && u.input_tokens == Some(120)
+                && u.output_tokens == Some(30)
+    )));
+
+    engine.shutdown();
+}
+
+/// Live test against the real `claude` CLI and a real Relay account.
+/// Ignored unless `CLAUDE_LIVE_ACCOUNT` names a saved Relay account.
+#[test]
+#[ignore = "requires CLAUDE_LIVE_ACCOUNT pointing to a signed-in Relay account"]
+fn live_claude_read_turn() {
+    let Ok(account_query) = std::env::var("CLAUDE_LIVE_ACCOUNT") else {
+        eprintln!("CLAUDE_LIVE_ACCOUNT is not set; skipping live test.");
+        return;
+    };
+    let account_query = account_query.trim().to_owned();
+    if account_query.is_empty() {
+        eprintln!("CLAUDE_LIVE_ACCOUNT is empty; skipping live test.");
+        return;
+    }
+
+    let env: Env = std::env::vars().collect();
+    let home = relay_core::relay_paths::home_dir();
+    let store = relay_core::store::Store::open(&home, relay_core::store::StoreOptions::default())
+        .expect("open Relay account store");
+    let state = store.state();
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.id == account_query || a.name.eq_ignore_ascii_case(&account_query))
+        .unwrap_or_else(|| panic!("no Relay account matching CLAUDE_LIVE_ACCOUNT={account_query}"));
+    let profile = store.profile(&account.id).expect("account profile folder");
+    let exe = relay_agents::providers::find_claude_executable(&env, state.executable.as_deref())
+        .expect("Claude Code CLI not found");
+
+    // Prefer a built `relay` binary next to the test target, else installed `relay`.
+    let approver = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            let dir = p.parent()?;
+            let bin = if dir.file_name().is_some_and(|n| n == "deps") {
+                dir.parent()?.join("relay")
+            } else {
+                dir.join("relay")
+            };
+            bin.is_file().then_some(bin)
+        })
+        .or_else(|| {
+            relay_core::relay_cli_path::find_relay_cli(
+                relay_core::relay_cli_path::FindRelayCliOptions::default(),
+            )
+        })
+        .unwrap_or_else(|| PathBuf::from("relay"));
+
+    struct LiveAccount {
+        id: String,
+        name: String,
+        profile: PathBuf,
+    }
+    impl Accounts for LiveAccount {
+        fn list(&self, agent: Agent) -> Vec<AccountInfo> {
+            if agent == Agent::Claude {
+                vec![AccountInfo {
+                    id: self.id.clone(),
+                    name: self.name.clone(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+            if agent == Agent::Claude && account_id == self.id {
+                Ok(OpenAccount {
+                    name: self.name.clone(),
+                    profile: self.profile.clone(),
+                    guard: Box::new(()),
+                })
+            } else {
+                Err("Account not found.".to_owned())
+            }
+        }
+    }
+
+    let accounts = Arc::new(LiveAccount {
+        id: account.id.clone(),
+        name: account.name.clone(),
+        profile: profile.clone(),
+    });
+    let provider = ClaudeProvider::new(exe, env, Some(approver), accounts);
+    let tmp = tempfile::tempdir().unwrap();
+    let sink = CollectingSink::new();
+    let request = TurnRequest {
+        thread: Thread {
+            id: "live-1".to_owned(),
+            project_id: "live-proj".to_owned(),
+            agent: Agent::Claude,
+            account_id: Some(account.id.clone()),
+            account_name: Some(account.name.clone()),
+            native_id: None,
+            title: String::new(),
+            model: None,
+            effort: None,
+            access: AccessMode::Read,
+            state: ThreadState::Running,
+            unread: false,
+            pinned: false,
+            archived: false,
+            error: None,
+            turn: 1,
+            created_at: 0,
+            updated_at: 0,
+        },
+        folder: tmp.path().to_path_buf(),
+        message_id: "live-msg-1".to_owned(),
+        options: TurnOptions {
+            model: None,
+            effort: None,
+            access: AccessMode::Read,
+        },
+        text: "Reply with the single word ok.".to_owned(),
+        files: Vec::new(),
+        account: Some(Arc::new(OpenAccount {
+            name: account.name.clone(),
+            profile,
+            guard: Box::new(()),
+        })),
+    };
+
+    let end = provider.run_turn(&request, &sink, &Stop::new());
+    let events = sink.take();
+    assert_eq!(end, TurnEnd::Completed, "events: {events:#?}");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Recorded::Updated { kind: ItemKind::AssistantMessage { text, .. }, .. } if !text.trim().is_empty()
+        )),
+        "expected an assistant message: {events:#?}"
+    );
+}

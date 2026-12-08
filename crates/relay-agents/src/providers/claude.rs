@@ -1,0 +1,2204 @@
+//! Claude Code provider backed by one `claude -p --output-format stream-json` process per turn.
+//!
+//! Runs the owner's installed `claude` CLI directly in the thread's Relay account profile folder
+//! (`CLAUDE_CONFIG_DIR`) with `cli_environment` plus the A5 `PATH` rule. Permission questions flow
+//! through `relay __approver` and the per-turn approval folder (`approval::ask_host` / `approval::visible`).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::approval;
+use crate::delegate::{
+    APPROVAL_DIR_ENV, APPROVAL_SERVER, APPROVAL_TOOL, APPROVAL_WAIT_ENV, Agent, end, is_model,
+    is_session_id,
+};
+use crate::env::Env;
+use crate::model::{
+    AccessMode, AccessOffer, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Enforcer,
+    Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, PlanEntry, PlanStatus, ToolKind,
+    TurnUsage,
+};
+use crate::provider::{
+    Accounts, ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd,
+    TurnRequest,
+};
+use crate::providers::claude_env;
+use crate::providers::diff::build_file_diff;
+
+/// Polling interval inside the turn loop for stdout lines, replies, and stop.
+const LOOP_POLL: Duration = Duration::from_millis(15);
+/// Minimum interval between scans of the per-turn approval folder on disk.
+const APPROVAL_SCAN_EVERY: Duration = Duration::from_millis(100);
+/// MCP tool-call timeout on the `relay_approval` server entry (24 hours, in ms).
+const APPROVAL_MCP_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long `relay __approver` waits for an answer in host mode (24 hours minus 2 minutes, in s),
+/// so the approver always gives up before Claude Code would abort the MCP call.
+const APPROVAL_WAIT_SECS: u64 = 24 * 60 * 60 - 2 * 60;
+/// How long to wait for `claude` to exit cleanly after printing its `result` line or closing stdout.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Maximum length (in characters) of a tool call's serialized input to show on `ToolCall::input`.
+const SHORT_INPUT_MAX_CHARS: usize = 1024;
+/// How much of `claude`'s stderr goes back to the caller on a transport failure.
+const ERROR_TAIL: usize = 800;
+/// Maximum stderr bytes retained in memory while draining the child's stderr pipe.
+const STDERR_KEEP_BYTES: usize = 64 * 1024;
+/// Safety cap on a single line read from stdout so malformed output cannot exhaust memory.
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+const SIGNED_OUT_PHRASES: [&str; 4] = [
+    "failed to authenticate",
+    "claude auth login",
+    "not logged in",
+    "/login",
+];
+
+const MISSING_APPROVER_TEXT: &str =
+    "The Relay permission approver is missing, so Claude Code cannot run.";
+const MISSING_ACCOUNT_TEXT: &str = "Claude Code requires a Relay account.";
+const FILES_UNSUPPORTED_TEXT: &str = "Claude Code does not support file attachments yet.";
+const TRANSPORT_ENDED_TEXT: &str = "Claude Code stopped unexpectedly before the turn finished.";
+
+/// Private temporary folder holding `<id>.request.json` and `<id>.decision` files for one turn.
+/// Removed automatically when the turn finishes or unwinds.
+struct ApprovalDir {
+    path: PathBuf,
+}
+
+impl ApprovalDir {
+    fn create() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!(
+                "relay-claude-approvals-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Could not create a private approval folder for this turn.",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ApprovalDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Provider running Claude Code threads via one `claude -p` process per turn in the thread's
+/// Relay account profile folder.
+pub struct ClaudeProvider {
+    exe: PathBuf,
+    env: Env,
+    approver: Option<PathBuf>,
+    accounts: Arc<dyn Accounts>,
+    shutting_down: AtomicBool,
+}
+
+impl ClaudeProvider {
+    pub fn new(
+        exe: PathBuf,
+        env: Env,
+        approver: Option<PathBuf>,
+        accounts: Arc<dyn Accounts>,
+    ) -> Self {
+        Self {
+            exe,
+            env,
+            approver,
+            accounts,
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Provider for ClaudeProvider {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            agent: Agent::Claude,
+            access: vec![
+                AccessOffer {
+                    mode: AccessMode::Read,
+                    by: Enforcer::PlanMode,
+                },
+                AccessOffer {
+                    mode: AccessMode::Ask,
+                    by: Enforcer::Prompts,
+                },
+                AccessOffer {
+                    mode: AccessMode::Edit,
+                    by: Enforcer::Prompts,
+                },
+                AccessOffer {
+                    mode: AccessMode::Auto,
+                    by: Enforcer::Classifier,
+                },
+                AccessOffer {
+                    mode: AccessMode::Full,
+                    by: Enforcer::None,
+                },
+                AccessOffer {
+                    mode: AccessMode::Refuse,
+                    by: Enforcer::Prompts,
+                },
+            ],
+            images: false,
+            questions: false,
+            interrupt: true,
+            steer: false,
+            resume: true,
+            import: false,
+            accounts: true,
+        }
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        let Some(account_id) = account_id.filter(|id| !id.is_empty()) else {
+            return Vec::new();
+        };
+        let Ok(opened) = self.accounts.open(Agent::Claude, account_id) else {
+            return Vec::new();
+        };
+        let config: Option<Value> = std::fs::read_to_string(opened.profile.join(".claude.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        // Release the opened account and its profile lock immediately.
+        drop(opened);
+        match config {
+            Some(cfg) => claude_models(&[cfg]),
+            None => claude_models(&[]),
+        }
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        if stop.is_set() {
+            return TurnEnd::Interrupted;
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return TurnEnd::Failed(Failure {
+                class: FailureClass::Transport,
+                text: "Claude Code provider is shut down.".to_owned(),
+                resets_at: None,
+            });
+        }
+        if !request.files.is_empty() {
+            return TurnEnd::Failed(Failure {
+                class: FailureClass::Validation,
+                text: FILES_UNSUPPORTED_TEXT.to_owned(),
+                resets_at: None,
+            });
+        }
+        let Some(account) = request.account.as_deref() else {
+            return TurnEnd::Failed(Failure {
+                class: FailureClass::Validation,
+                text: MISSING_ACCOUNT_TEXT.to_owned(),
+                resets_at: None,
+            });
+        };
+        let needs_approver = request.options.access != AccessMode::Read;
+        let approver = if needs_approver {
+            match self.approver.as_deref() {
+                Some(path) => Some(path),
+                None => {
+                    return TurnEnd::Failed(Failure {
+                        class: FailureClass::Provider,
+                        text: MISSING_APPROVER_TEXT.to_owned(),
+                        resets_at: None,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let approval_dir = if needs_approver {
+            match ApprovalDir::create() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    return TurnEnd::Failed(Failure {
+                        class: FailureClass::Transport,
+                        text: format!("Could not prepare permission folder: {err}"),
+                        resets_at: None,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let args = build_args(
+            request,
+            approver,
+            approval_dir.as_ref().map(ApprovalDir::path),
+        );
+        let env = claude_env(&account.profile, &self.env, &self.exe);
+
+        let mut child = match spawn_claude(&self.exe, &args, &request.folder, env) {
+            Ok(child) => child,
+            Err(err) => {
+                return TurnEnd::Failed(Failure {
+                    class: FailureClass::Transport,
+                    text: format!("Could not start Claude Code: {err}"),
+                    resets_at: None,
+                });
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (stdout_tx, stdout_rx) = mpsc::channel::<StdoutMsg>();
+        let stdout_handle = thread::spawn(move || read_stdout_lines(stdout, stdout_tx));
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_sink = Arc::clone(&stderr_tail);
+        let stderr_handle = thread::spawn(move || drain_stderr(stderr, stderr_sink));
+
+        let mut state = TurnState::new(account.name.clone());
+        let mut seen_approvals: HashSet<String> = HashSet::new();
+        let mut pending_approvals: Vec<PendingApproval> = Vec::new();
+        let mut last_approval_scan: Option<Instant> = None;
+        let mut last_plain_line: Option<String> = None;
+
+        let outcome: Option<TurnEnd> = loop {
+            if stop.is_set() {
+                if let Some(dir) = approval_dir.as_ref() {
+                    deny_all_approvals(dir.path(), &mut pending_approvals);
+                }
+                end(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return TurnEnd::Interrupted;
+            }
+
+            if let Some(dir) = approval_dir.as_ref() {
+                poll_pending_approvals(dir.path(), &mut pending_approvals, false);
+                let should_scan =
+                    last_approval_scan.is_none_or(|prev| prev.elapsed() >= APPROVAL_SCAN_EVERY);
+                if should_scan {
+                    last_approval_scan = Some(Instant::now());
+                    withdraw_missing_approvals(dir.path(), &mut pending_approvals, sink);
+                    scan_approval_dir(
+                        dir.path(),
+                        &mut seen_approvals,
+                        &mut pending_approvals,
+                        sink,
+                    );
+                }
+            }
+
+            match stdout_rx.recv_timeout(LOOP_POLL) {
+                Ok(StdoutMsg::Line(line)) => {
+                    if let Some(end) = process_line(&mut state, &line, &mut last_plain_line, sink) {
+                        break Some(end);
+                    }
+                    // Drain any immediately queued lines while remaining responsive to `stop`.
+                    let mut drained_end = None;
+                    while !stop.is_set() {
+                        match stdout_rx.try_recv() {
+                            Ok(StdoutMsg::Line(next_line)) => {
+                                if let Some(end) =
+                                    process_line(&mut state, &next_line, &mut last_plain_line, sink)
+                                {
+                                    drained_end = Some(end);
+                                    break;
+                                }
+                            }
+                            Ok(StdoutMsg::Eof) | Err(TryRecvError::Disconnected) => {
+                                drained_end = None;
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => break,
+                        }
+                    }
+                    if let Some(end) = drained_end {
+                        break Some(end);
+                    }
+                }
+                Ok(StdoutMsg::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                    break None;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+
+        if let Some(dir) = approval_dir.as_ref() {
+            if !stop.is_set() {
+                poll_pending_approvals(dir.path(), &mut pending_approvals, false);
+                withdraw_missing_approvals(dir.path(), &mut pending_approvals, sink);
+            }
+            deny_all_approvals(dir.path(), &mut pending_approvals);
+        }
+
+        if stop.is_set() && outcome.is_none() {
+            end(&mut child);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return TurnEnd::Interrupted;
+        }
+
+        wait_or_end(&mut child, stop, EXIT_GRACE);
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
+
+        if let Some(mut turn_end) = outcome {
+            if let TurnEnd::Failed(ref mut failure) = turn_end
+                && failure.text.is_empty()
+            {
+                let stderr_text = stderr_tail
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let fallback = tail(&stderr_text, ERROR_TAIL);
+                failure.text = if fallback.is_empty() {
+                    "Claude Code failed to finish the turn.".to_owned()
+                } else {
+                    fallback
+                };
+            }
+            return turn_end;
+        }
+
+        if stop.is_set() {
+            return TurnEnd::Interrupted;
+        }
+
+        let stderr_text = stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let err_tail = tail(&stderr_text, ERROR_TAIL);
+        let text = if !err_tail.is_empty() {
+            err_tail
+        } else if let Some(plain) = last_plain_line.as_deref() {
+            let t = tail(plain, ERROR_TAIL);
+            if t.is_empty() {
+                TRANSPORT_ENDED_TEXT.to_owned()
+            } else {
+                t
+            }
+        } else {
+            TRANSPORT_ENDED_TEXT.to_owned()
+        };
+        TurnEnd::Failed(classify_failure(
+            &Value::Null,
+            &text,
+            &state.account_name,
+            state.last_rate_limit_resets_at,
+            FailureClass::Transport,
+        ))
+    }
+
+    fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+}
+
+fn permission_mode_for(access: AccessMode) -> &'static str {
+    match access {
+        AccessMode::Read => "plan",
+        AccessMode::Ask => "manual",
+        AccessMode::Edit => "acceptEdits",
+        AccessMode::Auto => "auto",
+        AccessMode::Full => "bypassPermissions",
+        AccessMode::Refuse => "dontAsk",
+    }
+}
+
+fn build_args(
+    request: &TurnRequest,
+    approver: Option<&Path>,
+    approval_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--verbose".to_owned(),
+        "--include-partial-messages".to_owned(),
+    ];
+    if let Some(model) = request.options.model.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = request.options.effort.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--effort".to_owned(), effort.to_owned()]);
+    }
+    if let Some(native_id) = request
+        .thread
+        .native_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        args.extend(["--resume".to_owned(), native_id.to_owned()]);
+    }
+    if let (Some(approver), Some(dir)) = (approver, approval_dir) {
+        let server = json!({
+            "mcpServers": {
+                APPROVAL_SERVER: {
+                    "command": approver.to_string_lossy(),
+                    "args": ["__approver"],
+                    "timeout": APPROVAL_MCP_TIMEOUT_MS,
+                    "env": {
+                        APPROVAL_DIR_ENV: dir.to_string_lossy(),
+                        APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
+                    },
+                }
+            }
+        });
+        args.extend([
+            "--mcp-config".to_owned(),
+            server.to_string(),
+            "--permission-prompt-tool".to_owned(),
+            format!("mcp__{APPROVAL_SERVER}__{APPROVAL_TOOL}"),
+        ]);
+    }
+    // The permission mode comes after `--mcp-config` (which accepts multiple values), and the
+    // owner's text comes last after `--` so a leading dash is never parsed as an option.
+    args.extend([
+        "--permission-mode".to_owned(),
+        permission_mode_for(request.options.access).to_owned(),
+    ]);
+    args.extend(["--".to_owned(), request.text.clone()]);
+    args
+}
+
+fn spawn_claude(exe: &Path, args: &[String], cwd: &Path, env: Env) -> std::io::Result<Child> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
+fn wait_or_end(child: &mut Child, stop: &Stop, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if stop.is_set() || Instant::now() >= deadline {
+                    end(child);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                end(child);
+                return;
+            }
+        }
+    }
+}
+
+enum StdoutMsg {
+    Line(String),
+    Eof,
+}
+
+fn read_stdout_lines(stdout: Option<std::process::ChildStdout>, tx: mpsc::Sender<StdoutMsg>) {
+    let Some(stdout) = stdout else {
+        let _ = tx.send(StdoutMsg::Eof);
+        return;
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut hit_eof = false;
+        loop {
+            let available = match reader.fill_buf() {
+                Ok([]) => {
+                    hit_eof = true;
+                    break;
+                }
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    hit_eof = true;
+                    break;
+                }
+            };
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                if !oversized && buf.len().saturating_add(pos) <= MAX_LINE_BYTES {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = available.len();
+            if !oversized && buf.len().saturating_add(len) <= MAX_LINE_BYTES {
+                buf.extend_from_slice(available);
+            } else {
+                oversized = true;
+            }
+            reader.consume(len);
+        }
+        if hit_eof && buf.is_empty() && !oversized {
+            break;
+        }
+        if !oversized {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            if tx.send(StdoutMsg::Line(line)).is_err() {
+                return;
+            }
+        }
+        if hit_eof {
+            break;
+        }
+    }
+    let _ = tx.send(StdoutMsg::Eof);
+}
+
+fn drain_stderr(stderr: Option<std::process::ChildStderr>, out: Arc<Mutex<String>>) {
+    let Some(mut stderr) = stderr else {
+        return;
+    };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > STDERR_KEEP_BYTES {
+                    let drop_n = kept.len() - STDERR_KEEP_BYTES;
+                    kept.drain(..drop_n);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    *out.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let skip = text.chars().count().saturating_sub(max);
+    text.chars().skip(skip).collect()
+}
+
+struct PendingApproval {
+    ask_id: String,
+    key: String,
+    showable: bool,
+    rx: ReplyReceiver<ApprovalAnswer>,
+}
+
+#[derive(Clone, Copy)]
+enum ApprovalDecision {
+    Allow,
+    Deny,
+    Unshown,
+}
+
+fn decision_for_reply(
+    reply: Result<ApprovalAnswer, RecvTimeoutError>,
+    showable: bool,
+) -> Option<ApprovalDecision> {
+    match reply {
+        Ok(answer) => Some(if answer.choice != ApprovalChoice::Deny {
+            ApprovalDecision::Allow
+        } else if !showable {
+            ApprovalDecision::Unshown
+        } else {
+            ApprovalDecision::Deny
+        }),
+        Err(RecvTimeoutError::Disconnected) => Some(if !showable {
+            ApprovalDecision::Unshown
+        } else {
+            ApprovalDecision::Deny
+        }),
+        Err(RecvTimeoutError::Timeout) => None,
+    }
+}
+
+fn write_approval_decision(dir: &Path, ask_id: &str, decision: ApprovalDecision) {
+    let word = match decision {
+        ApprovalDecision::Allow => "allow",
+        ApprovalDecision::Deny => "deny",
+        ApprovalDecision::Unshown => "unshown",
+    };
+    let temp = dir.join(format!(".{ask_id}.answer"));
+    let dest = dir.join(format!("{ask_id}.decision"));
+    let _ = std::fs::write(&temp, word).and_then(|()| std::fs::rename(&temp, dest));
+}
+
+fn poll_pending_approvals(dir: &Path, pending: &mut Vec<PendingApproval>, force_deny: bool) {
+    let mut still_pending = Vec::with_capacity(pending.len());
+    for entry in pending.drain(..) {
+        if force_deny {
+            let decision = if entry.showable {
+                ApprovalDecision::Deny
+            } else {
+                ApprovalDecision::Unshown
+            };
+            write_approval_decision(dir, &entry.ask_id, decision);
+            continue;
+        }
+        match decision_for_reply(entry.rx.recv_timeout(Duration::ZERO), entry.showable) {
+            Some(decision) => write_approval_decision(dir, &entry.ask_id, decision),
+            None => still_pending.push(entry),
+        }
+    }
+    *pending = still_pending;
+}
+
+fn withdraw_missing_approvals(dir: &Path, pending: &mut Vec<PendingApproval>, sink: &dyn Sink) {
+    let mut still_pending = Vec::with_capacity(pending.len());
+    for entry in pending.drain(..) {
+        if !dir.join(format!("{}.request.json", entry.ask_id)).is_file() {
+            sink.event(ProviderEvent::ApprovalWithdrawn { key: entry.key });
+        } else {
+            still_pending.push(entry);
+        }
+    }
+    *pending = still_pending;
+}
+
+fn deny_all_approvals(dir: &Path, pending: &mut Vec<PendingApproval>) {
+    poll_pending_approvals(dir, pending, true);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(ask_id) = name.strip_suffix(".request.json") else {
+            continue;
+        };
+        if is_session_id(ask_id) && !dir.join(format!("{ask_id}.decision")).exists() {
+            write_approval_decision(dir, ask_id, ApprovalDecision::Deny);
+        }
+    }
+}
+
+fn scan_approval_dir(
+    dir: &Path,
+    seen: &mut HashSet<String>,
+    pending: &mut Vec<PendingApproval>,
+    sink: &dyn Sink,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".request.json"))
+        })
+        .collect();
+    files.sort_by_key(|file| {
+        let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        (modified, file.clone())
+    });
+
+    for file in files {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(ask_id) = name.strip_suffix(".request.json") else {
+            continue;
+        };
+        if !is_session_id(ask_id)
+            || seen.contains(ask_id)
+            || dir.join(format!("{ask_id}.decision")).exists()
+        {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(question) = serde_json::from_str::<Value>(&raw) else {
+            // Writer may still be flushing; retry on the next tick.
+            continue;
+        };
+        seen.insert(ask_id.to_owned());
+
+        let tool = approval::visible(question["tool"].as_str().unwrap_or_default());
+        // Pass the whole action through `approval::visible` without shortening: the engine itself
+        // refuses empty or oversized actions without asking.
+        let detail = approval::visible(question["detail"].as_str().unwrap_or_default());
+        let showable = approval::showable(&detail);
+        let key = format!("approval:{ask_id}");
+        let (reply, rx) = Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: key.clone(),
+            tool,
+            detail,
+            options: vec![
+                ApprovalOption {
+                    id: "allow".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                ApprovalOption {
+                    id: "deny".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ],
+            reply,
+        });
+
+        // If the engine answered synchronously (e.g. refused an empty/oversized action), write
+        // the decision immediately without waiting for the next poll tick.
+        match decision_for_reply(rx.recv_timeout(Duration::ZERO), showable) {
+            Some(decision) => write_approval_decision(dir, ask_id, decision),
+            None => pending.push(PendingApproval {
+                ask_id: ask_id.to_owned(),
+                key,
+                showable,
+                rx,
+            }),
+        }
+    }
+}
+
+fn process_line(
+    state: &mut TurnState,
+    line: &str,
+    last_plain_line: &mut Option<String>,
+    sink: &dyn Sink,
+) -> Option<TurnEnd> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+        *last_plain_line = Some(trimmed.to_owned());
+        return None;
+    };
+    if !event.is_object() {
+        return None;
+    }
+    state.handle_event(&event, sink)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ToolBlockState {
+    key: String,
+    tool_use_id: String,
+    name: String,
+    tool: ToolKind,
+    title: String,
+    input_json: String,
+    input_text: Option<String>,
+    output: Option<String>,
+    diffs: Vec<FileDiff>,
+    status: ItemStatus,
+}
+
+impl ToolBlockState {
+    fn to_item_kind(&self) -> ItemKind {
+        ItemKind::ToolCall {
+            tool: self.tool,
+            title: self.title.clone(),
+            input: self.input_text.clone(),
+            output: self.output.clone(),
+            truncated: false,
+            exit_code: None,
+            diffs: self.diffs.clone(),
+        }
+    }
+
+    fn apply_input(&mut self, value: &Value) {
+        let mapped = map_tool_input(&self.name, value);
+        self.tool = mapped.tool;
+        self.title = mapped.title;
+        self.input_text = mapped.input;
+        self.diffs = mapped.diffs;
+    }
+}
+
+enum BlockState {
+    Text {
+        key: String,
+        text: String,
+        completed: bool,
+    },
+    Thinking {
+        key: String,
+        text: String,
+        completed: bool,
+    },
+    ToolUse(ToolBlockState),
+    TodoWrite {
+        input_json: String,
+    },
+}
+
+struct TurnState {
+    account_name: String,
+    reported_native_id: Option<String>,
+    current_message_id: Option<String>,
+    next_synth_msg: u64,
+    blocks: HashMap<(String, usize), BlockState>,
+    tool_use_keys: HashMap<String, (String, usize)>,
+    todo_tool_ids: HashSet<String>,
+    plan_started: bool,
+    last_plan: Option<Vec<PlanEntry>>,
+    last_context_used: Option<i64>,
+    last_rate_limit_resets_at: Option<i64>,
+}
+
+impl TurnState {
+    fn new(account_name: String) -> Self {
+        Self {
+            account_name,
+            reported_native_id: None,
+            current_message_id: None,
+            next_synth_msg: 0,
+            blocks: HashMap::new(),
+            tool_use_keys: HashMap::new(),
+            todo_tool_ids: HashSet::new(),
+            plan_started: false,
+            last_plan: None,
+            last_context_used: None,
+            last_rate_limit_resets_at: None,
+        }
+    }
+
+    fn next_message_id(&mut self) -> String {
+        self.next_synth_msg += 1;
+        format!("anon-{}", self.next_synth_msg)
+    }
+
+    fn next_free_index(&self, msg_id: &str, start: usize) -> usize {
+        let mut idx = start;
+        while self.blocks.contains_key(&(msg_id.to_owned(), idx)) {
+            idx += 1;
+        }
+        idx
+    }
+
+    fn report_native_id(&mut self, sid: Option<&str>, sink: &dyn Sink) {
+        let Some(sid) = sid.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.reported_native_id.as_deref() != Some(sid) {
+            self.reported_native_id = Some(sid.to_owned());
+            sink.event(ProviderEvent::NativeId(sid.to_owned()));
+        }
+    }
+
+    fn handle_event(&mut self, event: &Value, sink: &dyn Sink) -> Option<TurnEnd> {
+        // Sub-agent messages carry a non-null `parent_tool_use_id` and are skipped.
+        if event
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            return None;
+        }
+
+        match event.get("type").and_then(Value::as_str)? {
+            "system" => {
+                if event.get("subtype").and_then(Value::as_str) == Some("init") {
+                    self.report_native_id(event.get("session_id").and_then(Value::as_str), sink);
+                }
+                None
+            }
+            "rate_limit_event" => {
+                if let Some(ts) = event
+                    .get("rate_limit_info")
+                    .or_else(|| event.get("rateLimitInfo"))
+                    .and_then(extract_resets_at)
+                    .or_else(|| extract_resets_at(event))
+                {
+                    self.last_rate_limit_resets_at = Some(ts);
+                }
+                None
+            }
+            "stream_event" => {
+                self.handle_stream_event(&event["event"], sink);
+                None
+            }
+            "assistant" => {
+                self.handle_assistant(event, sink);
+                None
+            }
+            "user" => {
+                self.handle_user(event, sink);
+                None
+            }
+            "result" => Some(self.handle_result(event, sink)),
+            _ => None,
+        }
+    }
+
+    fn handle_stream_event(&mut self, inner: &Value, sink: &dyn Sink) {
+        let Some(kind) = inner.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            "message_start" => {
+                let msg = &inner["message"];
+                let msg_id = msg
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.next_message_id());
+                self.current_message_id = Some(msg_id);
+                if let Some(ctx) = extract_context_used(&msg["usage"]) {
+                    self.last_context_used = Some(ctx);
+                }
+            }
+            "content_block_start" => {
+                let Some(index) = inner.get("index").and_then(Value::as_u64) else {
+                    return;
+                };
+                let index = index as usize;
+                let block = &inner["content_block"];
+                let msg_id = match self.current_message_id.clone() {
+                    Some(id) => id,
+                    None => {
+                        let id = self.next_message_id();
+                        self.current_message_id = Some(id.clone());
+                        id
+                    }
+                };
+                let slot = (msg_id.clone(), index);
+                let key = block_key(&msg_id, index);
+
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let initial = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        self.blocks.entry(slot).or_insert_with(|| {
+                            sink.event(ProviderEvent::Started {
+                                key: key.clone(),
+                                kind: ItemKind::AssistantMessage {
+                                    text: initial.clone(),
+                                    truncated: false,
+                                },
+                            });
+                            BlockState::Text {
+                                key,
+                                text: initial,
+                                completed: false,
+                            }
+                        });
+                    }
+                    Some("thinking") => {
+                        let initial = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        self.blocks.entry(slot).or_insert_with(|| {
+                            sink.event(ProviderEvent::Started {
+                                key: key.clone(),
+                                kind: ItemKind::Reasoning {
+                                    text: initial.clone(),
+                                    truncated: false,
+                                },
+                            });
+                            BlockState::Thinking {
+                                key,
+                                text: initial,
+                                completed: false,
+                            }
+                        });
+                    }
+                    Some("tool_use") => {
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let tool_use_id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+
+                        if name == "TodoWrite" {
+                            if !tool_use_id.is_empty() {
+                                self.todo_tool_ids.insert(tool_use_id);
+                            }
+                            self.blocks.insert(
+                                slot,
+                                BlockState::TodoWrite {
+                                    input_json: String::new(),
+                                },
+                            );
+                            return;
+                        }
+
+                        if !self.blocks.contains_key(&slot) {
+                            let initial_input = block.get("input").unwrap_or(&Value::Null);
+                            let mut tool_state = ToolBlockState {
+                                key: key.clone(),
+                                tool_use_id: tool_use_id.clone(),
+                                name: name.clone(),
+                                tool: map_tool_kind(&name),
+                                title: if name.is_empty() {
+                                    "tool".to_owned()
+                                } else {
+                                    name.clone()
+                                },
+                                input_json: String::new(),
+                                input_text: None,
+                                output: None,
+                                diffs: Vec::new(),
+                                status: ItemStatus::InProgress,
+                            };
+                            if !is_empty_object(initial_input) {
+                                tool_state.apply_input(initial_input);
+                            }
+                            let kind = tool_state.to_item_kind();
+                            if !tool_use_id.is_empty() {
+                                self.tool_use_keys.insert(tool_use_id, slot.clone());
+                            }
+                            self.blocks.insert(slot, BlockState::ToolUse(tool_state));
+                            sink.event(ProviderEvent::Started { key, kind });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_delta" => {
+                let Some(index) = inner.get("index").and_then(Value::as_u64) else {
+                    return;
+                };
+                let Some(msg_id) = self.current_message_id.clone() else {
+                    return;
+                };
+                let slot = (msg_id, index as usize);
+                let delta = &inner["delta"];
+                let Some(delta_type) = delta.get("type").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(block) = self.blocks.get_mut(&slot) else {
+                    return;
+                };
+                match (delta_type, block) {
+                    ("text_delta", BlockState::Text { key, text, .. }) => {
+                        if let Some(chunk) = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            text.push_str(chunk);
+                            sink.event(ProviderEvent::Append {
+                                key: key.clone(),
+                                field: AppendField::Text,
+                                chunk: chunk.to_owned(),
+                            });
+                        }
+                    }
+                    ("thinking_delta", BlockState::Thinking { key, text, .. }) => {
+                        if let Some(chunk) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            text.push_str(chunk);
+                            sink.event(ProviderEvent::Append {
+                                key: key.clone(),
+                                field: AppendField::Text,
+                                chunk: chunk.to_owned(),
+                            });
+                        }
+                    }
+                    ("input_json_delta", BlockState::ToolUse(tool_state)) => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            tool_state.input_json.push_str(partial);
+                        }
+                    }
+                    ("input_json_delta", BlockState::TodoWrite { input_json }) => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            input_json.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let Some(index) = inner.get("index").and_then(Value::as_u64) else {
+                    return;
+                };
+                let Some(msg_id) = self.current_message_id.clone() else {
+                    return;
+                };
+                let slot = (msg_id, index as usize);
+                let todo_payload = match self.blocks.get_mut(&slot) {
+                    Some(BlockState::Text {
+                        key,
+                        text,
+                        completed,
+                    }) => {
+                        *completed = true;
+                        sink.event(ProviderEvent::Updated {
+                            key: key.clone(),
+                            kind: ItemKind::AssistantMessage {
+                                text: text.clone(),
+                                truncated: false,
+                            },
+                            status: ItemStatus::Completed,
+                        });
+                        None
+                    }
+                    Some(BlockState::Thinking {
+                        key,
+                        text,
+                        completed,
+                    }) => {
+                        *completed = true;
+                        sink.event(ProviderEvent::Updated {
+                            key: key.clone(),
+                            kind: ItemKind::Reasoning {
+                                text: text.clone(),
+                                truncated: false,
+                            },
+                            status: ItemStatus::Completed,
+                        });
+                        None
+                    }
+                    Some(BlockState::ToolUse(tool_state)) => {
+                        if !tool_state.input_json.is_empty()
+                            && let Ok(parsed) =
+                                serde_json::from_str::<Value>(&tool_state.input_json)
+                        {
+                            tool_state.apply_input(&parsed);
+                        }
+                        sink.event(ProviderEvent::Updated {
+                            key: tool_state.key.clone(),
+                            kind: tool_state.to_item_kind(),
+                            status: tool_state.status,
+                        });
+                        None
+                    }
+                    Some(BlockState::TodoWrite { input_json }) => (!input_json.is_empty())
+                        .then(|| serde_json::from_str::<Value>(input_json).ok())
+                        .flatten(),
+                    None => None,
+                };
+                if let Some(payload) = todo_payload {
+                    self.apply_todo_write(&payload, sink);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_assistant(&mut self, event: &Value, sink: &dyn Sink) {
+        let message = &event["message"];
+        if let Some(ctx) = extract_context_used(&message["usage"]) {
+            self.last_context_used = Some(ctx);
+        }
+        let msg_id = message
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_message_id());
+
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            return;
+        };
+
+        for (index, block) in blocks.iter().enumerate() {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let final_text = block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let slot = self.resolve_text_slot(&msg_id, index, false);
+                    let key = block_key(&slot.0, slot.1);
+                    if let Some(BlockState::Text {
+                        key,
+                        text,
+                        completed,
+                    }) = self.blocks.get_mut(&slot)
+                    {
+                        if !*completed || *text != final_text {
+                            *text = final_text;
+                            *completed = true;
+                            sink.event(ProviderEvent::Updated {
+                                key: key.clone(),
+                                kind: ItemKind::AssistantMessage {
+                                    text: text.clone(),
+                                    truncated: false,
+                                },
+                                status: ItemStatus::Completed,
+                            });
+                        }
+                    } else {
+                        self.blocks.insert(
+                            slot,
+                            BlockState::Text {
+                                key: key.clone(),
+                                text: final_text.clone(),
+                                completed: true,
+                            },
+                        );
+                        sink.event(ProviderEvent::Started {
+                            key: key.clone(),
+                            kind: ItemKind::AssistantMessage {
+                                text: final_text.clone(),
+                                truncated: false,
+                            },
+                        });
+                        sink.event(ProviderEvent::Updated {
+                            key,
+                            kind: ItemKind::AssistantMessage {
+                                text: final_text,
+                                truncated: false,
+                            },
+                            status: ItemStatus::Completed,
+                        });
+                    }
+                }
+                Some("thinking") => {
+                    let final_text = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let slot = self.resolve_text_slot(&msg_id, index, true);
+                    let key = block_key(&slot.0, slot.1);
+                    if let Some(BlockState::Thinking {
+                        key,
+                        text,
+                        completed,
+                    }) = self.blocks.get_mut(&slot)
+                    {
+                        if !*completed || *text != final_text {
+                            *text = final_text;
+                            *completed = true;
+                            sink.event(ProviderEvent::Updated {
+                                key: key.clone(),
+                                kind: ItemKind::Reasoning {
+                                    text: text.clone(),
+                                    truncated: false,
+                                },
+                                status: ItemStatus::Completed,
+                            });
+                        }
+                    } else {
+                        self.blocks.insert(
+                            slot,
+                            BlockState::Thinking {
+                                key: key.clone(),
+                                text: final_text.clone(),
+                                completed: true,
+                            },
+                        );
+                        sink.event(ProviderEvent::Started {
+                            key: key.clone(),
+                            kind: ItemKind::Reasoning {
+                                text: final_text.clone(),
+                                truncated: false,
+                            },
+                        });
+                        sink.event(ProviderEvent::Updated {
+                            key,
+                            kind: ItemKind::Reasoning {
+                                text: final_text,
+                                truncated: false,
+                            },
+                            status: ItemStatus::Completed,
+                        });
+                    }
+                }
+                Some("tool_use") => {
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tool_use_id = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let input_val = block.get("input").unwrap_or(&Value::Null);
+
+                    if name == "TodoWrite" {
+                        if !tool_use_id.is_empty() {
+                            self.todo_tool_ids.insert(tool_use_id);
+                        }
+                        self.apply_todo_write(input_val, sink);
+                        continue;
+                    }
+
+                    let slot = if !tool_use_id.is_empty()
+                        && let Some(existing) = self.tool_use_keys.get(&tool_use_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let direct = (msg_id.clone(), index);
+                        match self.blocks.get(&direct) {
+                            None | Some(BlockState::ToolUse(_)) => direct,
+                            Some(_) => (msg_id.clone(), self.next_free_index(&msg_id, index)),
+                        }
+                    };
+
+                    let key = block_key(&slot.0, slot.1);
+                    if let Some(BlockState::ToolUse(existing)) = self.blocks.get_mut(&slot) {
+                        if existing.tool_use_id.is_empty() && !tool_use_id.is_empty() {
+                            existing.tool_use_id = tool_use_id.clone();
+                        }
+                        if !tool_use_id.is_empty() {
+                            self.tool_use_keys.insert(tool_use_id, slot.clone());
+                        }
+                        let before = existing.to_item_kind();
+                        existing.apply_input(input_val);
+                        let after = existing.to_item_kind();
+                        if before != after {
+                            sink.event(ProviderEvent::Updated {
+                                key: existing.key.clone(),
+                                kind: after,
+                                status: existing.status,
+                            });
+                        }
+                    } else {
+                        let mut tool_state = ToolBlockState {
+                            key: key.clone(),
+                            tool_use_id: tool_use_id.clone(),
+                            name: name.clone(),
+                            tool: map_tool_kind(&name),
+                            title: if name.is_empty() {
+                                "tool".to_owned()
+                            } else {
+                                name.clone()
+                            },
+                            input_json: String::new(),
+                            input_text: None,
+                            output: None,
+                            diffs: Vec::new(),
+                            status: ItemStatus::InProgress,
+                        };
+                        tool_state.apply_input(input_val);
+                        let kind = tool_state.to_item_kind();
+                        if !tool_use_id.is_empty() {
+                            self.tool_use_keys.insert(tool_use_id, slot.clone());
+                        }
+                        self.blocks.insert(slot, BlockState::ToolUse(tool_state));
+                        sink.event(ProviderEvent::Started { key, kind });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolves the `(msg_id, index)` slot for a `text` or `thinking` block inside an `assistant`
+    /// message. Uses `(msg_id, index)` directly when empty or matching the same block kind; if
+    /// Claude emitted separate single-block `assistant` lines sharing one `message.id`, matches an
+    /// existing block of the same kind in that message or allocates the next free index.
+    fn resolve_text_slot(&self, msg_id: &str, index: usize, is_thinking: bool) -> (String, usize) {
+        let direct = (msg_id.to_owned(), index);
+        let matches_kind = |state: &BlockState| match state {
+            BlockState::Thinking { .. } => is_thinking,
+            BlockState::Text { .. } => !is_thinking,
+            _ => false,
+        };
+        match self.blocks.get(&direct) {
+            None => direct,
+            Some(existing) if matches_kind(existing) => direct,
+            Some(_) => {
+                if let Some((slot, _)) = self
+                    .blocks
+                    .iter()
+                    .filter(|((mid, _), st)| mid == msg_id && matches_kind(st))
+                    .min_by_key(|((_, idx), _)| *idx)
+                {
+                    slot.clone()
+                } else {
+                    (msg_id.to_owned(), self.next_free_index(msg_id, index))
+                }
+            }
+        }
+    }
+
+    fn handle_user(&mut self, event: &Value, sink: &dyn Sink) {
+        let Some(blocks) = event.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(tool_use_id) = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if self.todo_tool_ids.contains(tool_use_id) {
+                continue;
+            }
+            let Some(slot) = self.tool_use_keys.get(tool_use_id).cloned() else {
+                continue;
+            };
+            let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            let output = extract_tool_result_output(block.get("content"));
+            if let Some(BlockState::ToolUse(tool_state)) = self.blocks.get_mut(&slot) {
+                if output.is_some() {
+                    tool_state.output = output;
+                }
+                tool_state.status = if is_error {
+                    ItemStatus::Failed
+                } else {
+                    ItemStatus::Completed
+                };
+                sink.event(ProviderEvent::Updated {
+                    key: tool_state.key.clone(),
+                    kind: tool_state.to_item_kind(),
+                    status: tool_state.status,
+                });
+            }
+        }
+    }
+
+    fn apply_todo_write(&mut self, input: &Value, sink: &dyn Sink) {
+        let Some(todos) = input.get("todos").and_then(Value::as_array) else {
+            return;
+        };
+        let entries: Vec<PlanEntry> = todos
+            .iter()
+            .map(|entry| PlanEntry {
+                text: entry["content"]
+                    .as_str()
+                    .or_else(|| entry["text"].as_str())
+                    .or_else(|| entry["step"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                status: match entry["status"].as_str().unwrap_or_default() {
+                    "in_progress" | "inProgress" => PlanStatus::InProgress,
+                    "completed" => PlanStatus::Completed,
+                    _ => PlanStatus::Pending,
+                },
+            })
+            .collect();
+        if self.last_plan.as_ref() == Some(&entries) {
+            return;
+        }
+        self.last_plan = Some(entries.clone());
+        let key = "plan".to_owned();
+        let kind = ItemKind::Plan { entries };
+        if !self.plan_started {
+            self.plan_started = true;
+            sink.event(ProviderEvent::Started { key, kind });
+        } else {
+            sink.event(ProviderEvent::Updated {
+                key,
+                kind,
+                status: ItemStatus::InProgress,
+            });
+        }
+    }
+
+    fn handle_result(&mut self, event: &Value, sink: &dyn Sink) -> TurnEnd {
+        self.report_native_id(event.get("session_id").and_then(Value::as_str), sink);
+        if let Some(usage) = extract_result_usage(event, self.last_context_used) {
+            sink.event(ProviderEvent::Usage(usage));
+        }
+
+        let is_error = event.get("is_error").and_then(Value::as_bool) == Some(true)
+            || event
+                .get("subtype")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("error"));
+
+        if !is_error {
+            return TurnEnd::Completed;
+        }
+
+        let text = extract_result_error_text(event);
+        TurnEnd::Failed(classify_failure(
+            event,
+            &text,
+            &self.account_name,
+            self.last_rate_limit_resets_at,
+            FailureClass::Provider,
+        ))
+    }
+}
+
+fn block_key(msg_id: &str, index: usize) -> String {
+    format!("msg:{msg_id}:{index}")
+}
+
+fn is_empty_object(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+fn map_tool_kind(name: &str) -> ToolKind {
+    match name {
+        "Bash" => ToolKind::Command,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => ToolKind::Edit,
+        "Read" => ToolKind::Read,
+        "Grep" | "Glob" | "WebSearch" => ToolKind::Search,
+        "WebFetch" => ToolKind::Fetch,
+        "Task" | "Agent" => ToolKind::Subagent,
+        other if other.starts_with("mcp__") => ToolKind::Mcp,
+        _ => ToolKind::Other,
+    }
+}
+
+struct MappedTool {
+    tool: ToolKind,
+    title: String,
+    input: Option<String>,
+    diffs: Vec<FileDiff>,
+}
+
+fn map_tool_input(name: &str, input: &Value) -> MappedTool {
+    let tool = map_tool_kind(name);
+    let fallback_title = || {
+        if name.is_empty() {
+            "tool".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+
+    match name {
+        "Bash" => {
+            let cmd = input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            MappedTool {
+                tool,
+                title: cmd.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: cmd.map(str::to_owned),
+                diffs: Vec::new(),
+            }
+        }
+        "Edit" => {
+            let path = pick_str(input, &["file_path", "path"]);
+            let old = input.get("old_string").and_then(Value::as_str);
+            let new = input.get("new_string").and_then(Value::as_str);
+            let diffs = match (path, old, new) {
+                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                _ => Vec::new(),
+            };
+            MappedTool {
+                tool,
+                title: path.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: if diffs.is_empty() {
+                    short_raw_input(input)
+                } else {
+                    None
+                },
+                diffs,
+            }
+        }
+        "MultiEdit" => {
+            let path = pick_str(input, &["file_path", "path"]);
+            let diffs = match (path, input.get("edits").and_then(Value::as_array)) {
+                (Some(p), Some(edits)) => combine_multi_edit_diffs(p, edits),
+                _ => Vec::new(),
+            };
+            MappedTool {
+                tool,
+                title: path.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: if diffs.is_empty() {
+                    short_raw_input(input)
+                } else {
+                    None
+                },
+                diffs,
+            }
+        }
+        "Write" => {
+            let path = pick_str(input, &["file_path", "path"]);
+            let content = input.get("content").and_then(Value::as_str);
+            let diffs = match (path, content) {
+                (Some(p), Some(c)) => vec![build_file_diff(p, None, c)],
+                _ => Vec::new(),
+            };
+            MappedTool {
+                tool,
+                title: path.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: if diffs.is_empty() {
+                    short_raw_input(input)
+                } else {
+                    None
+                },
+                diffs,
+            }
+        }
+        "NotebookEdit" => {
+            let path = pick_str(input, &["notebook_path", "file_path", "path"]);
+            let old = input.get("old_source").and_then(Value::as_str);
+            let new = input.get("new_source").and_then(Value::as_str);
+            let diffs = match (path, old, new) {
+                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                _ => Vec::new(),
+            };
+            MappedTool {
+                tool,
+                title: path.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: if diffs.is_empty() {
+                    short_raw_input(input)
+                } else {
+                    None
+                },
+                diffs,
+            }
+        }
+        "Read" => {
+            let path = pick_str(input, &["file_path", "path"]);
+            MappedTool {
+                tool,
+                title: path.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: short_raw_input(input),
+                diffs: Vec::new(),
+            }
+        }
+        "Grep" | "Glob" => {
+            let pattern = pick_str(input, &["pattern", "path"]);
+            MappedTool {
+                tool,
+                title: pattern.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: short_raw_input(input),
+                diffs: Vec::new(),
+            }
+        }
+        "WebFetch" => {
+            let url = pick_str(input, &["url"]);
+            MappedTool {
+                tool,
+                title: url.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: short_raw_input(input),
+                diffs: Vec::new(),
+            }
+        }
+        "WebSearch" => {
+            let query = pick_str(input, &["query"]);
+            MappedTool {
+                tool,
+                title: query.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: short_raw_input(input),
+                diffs: Vec::new(),
+            }
+        }
+        "Task" | "Agent" => {
+            let desc = pick_str(input, &["description", "prompt"]);
+            MappedTool {
+                tool,
+                title: desc.map(str::to_owned).unwrap_or_else(fallback_title),
+                input: short_raw_input(input),
+                diffs: Vec::new(),
+            }
+        }
+        _ => MappedTool {
+            tool,
+            title: fallback_title(),
+            input: short_raw_input(input),
+            diffs: Vec::new(),
+        },
+    }
+}
+
+fn combine_multi_edit_diffs(path: &str, edits: &[Value]) -> Vec<FileDiff> {
+    let mut parts: Vec<FileDiff> = edits
+        .iter()
+        .filter_map(|edit| {
+            let old = edit.get("old_string").and_then(Value::as_str);
+            let new = edit.get("new_string").and_then(Value::as_str);
+            match (old, new) {
+                (old, Some(new)) => Some(build_file_diff(path, old, new)),
+                (Some(old), None) => Some(build_file_diff(path, Some(old), "")),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        return parts;
+    }
+
+    let header = format!("--- a/{path}\n+++ b/{path}\n");
+    let mut combined_patch = String::new();
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    let mut wrote_header = false;
+
+    for diff in parts.drain(..) {
+        added = added.saturating_add(diff.added);
+        removed = removed.saturating_add(diff.removed);
+        if diff.patch.is_empty() {
+            continue;
+        }
+        if let Some(body) = diff.patch.strip_prefix(&header) {
+            if !wrote_header {
+                combined_patch.push_str(&header);
+                wrote_header = true;
+            }
+            combined_patch.push_str(body);
+        } else {
+            if !combined_patch.is_empty() && !combined_patch.ends_with('\n') {
+                combined_patch.push('\n');
+            }
+            combined_patch.push_str(&diff.patch);
+        }
+    }
+
+    vec![FileDiff {
+        path: path.to_owned(),
+        patch: combined_patch,
+        added,
+        removed,
+    }]
+}
+
+fn pick_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn short_raw_input(raw: &Value) -> Option<String> {
+    match raw {
+        Value::Null => None,
+        Value::String(text) => (!text.is_empty() && text.chars().count() <= SHORT_INPUT_MAX_CHARS)
+            .then(|| text.clone()),
+        Value::Object(map) if map.is_empty() => None,
+        Value::Array(arr) if arr.is_empty() => None,
+        other => {
+            let text = serde_json::to_string(other).ok()?;
+            (!text.is_empty() && text.chars().count() <= SHORT_INPUT_MAX_CHARS).then_some(text)
+        }
+    }
+}
+
+fn extract_tool_result_output(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let texts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    if item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "text")
+                    {
+                        item.get("text").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !texts.is_empty() {
+                Some(texts.join("\n"))
+            } else if !items.is_empty() {
+                Some(Value::Array(items.clone()).to_string())
+            } else {
+                None
+            }
+        }
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+fn sum_prompt_tokens(usage: &Value) -> Option<i64> {
+    if !usage.is_object() {
+        return None;
+    }
+    let input = usage.get("input_tokens").and_then(Value::as_i64);
+    let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_i64);
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_i64);
+    if input.is_none() && cache_read.is_none() && cache_create.is_none() {
+        return None;
+    }
+    Some(
+        input
+            .unwrap_or(0)
+            .saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_create.unwrap_or(0)),
+    )
+}
+
+fn extract_context_used(usage: &Value) -> Option<i64> {
+    sum_prompt_tokens(usage)
+}
+
+fn extract_result_usage(event: &Value, last_context_used: Option<i64>) -> Option<TurnUsage> {
+    let usage = &event["usage"];
+    let mut input_tokens = sum_prompt_tokens(usage);
+    let mut output_tokens = usage.get("output_tokens").and_then(Value::as_i64);
+    let mut context_size: Option<i64> = None;
+
+    if let Some(model_usage) = event.get("modelUsage").and_then(Value::as_object) {
+        let mut model_in: Option<i64> = None;
+        let mut model_out: Option<i64> = None;
+        for entry in model_usage.values() {
+            if let Some(window) = entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_i64)
+                .filter(|&w| w > 0)
+            {
+                context_size = Some(context_size.map_or(window, |cur| cur.max(window)));
+            }
+            let e_in = entry.get("inputTokens").and_then(Value::as_i64);
+            let e_read = entry.get("cacheReadInputTokens").and_then(Value::as_i64);
+            let e_create = entry
+                .get("cacheCreationInputTokens")
+                .and_then(Value::as_i64);
+            if e_in.is_some() || e_read.is_some() || e_create.is_some() {
+                let total = e_in
+                    .unwrap_or(0)
+                    .saturating_add(e_read.unwrap_or(0))
+                    .saturating_add(e_create.unwrap_or(0));
+                model_in = Some(model_in.unwrap_or(0).saturating_add(total));
+            }
+            if let Some(e_out) = entry.get("outputTokens").and_then(Value::as_i64) {
+                model_out = Some(model_out.unwrap_or(0).saturating_add(e_out));
+            }
+        }
+        if input_tokens.is_none() {
+            input_tokens = model_in;
+        }
+        if output_tokens.is_none() {
+            output_tokens = model_out;
+        }
+    }
+
+    let context_used = usage
+        .get("context_used")
+        .or_else(|| usage.get("contextUsed"))
+        .and_then(Value::as_i64)
+        .or(last_context_used);
+
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && context_used.is_none()
+        && context_size.is_none()
+    {
+        return None;
+    }
+    Some(TurnUsage {
+        input_tokens,
+        output_tokens,
+        context_used,
+        context_size,
+    })
+}
+
+fn extract_result_error_text(event: &Value) -> String {
+    if let Some(text) = event
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return text.to_owned();
+    }
+    if let Some(errors) = event.get("errors").and_then(Value::as_array) {
+        let joined: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+    }
+    if let Some(text) = event
+        .get("error")
+        .and_then(|e| {
+            e.as_str()
+                .or_else(|| e.get("message").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return text.to_owned();
+    }
+    String::new()
+}
+
+fn classify_failure(
+    event: &Value,
+    text: &str,
+    account_name: &str,
+    last_rate_limit_resets_at: Option<i64>,
+    fallback_class: FailureClass,
+) -> Failure {
+    let lower = text.to_ascii_lowercase();
+    if SIGNED_OUT_PHRASES.iter().any(|w| lower.contains(w)) {
+        return Failure {
+            class: FailureClass::SignedOut,
+            text: format!(
+                "Claude Code is no longer signed in as \"{account_name}\". Renew it on the Accounts page."
+            ),
+            resets_at: None,
+        };
+    }
+
+    let structured_limit = [
+        event.get("subtype").and_then(Value::as_str),
+        event.get("error").and_then(Value::as_str),
+        event.pointer("/error/type").and_then(Value::as_str),
+        event.get("errorType").and_then(Value::as_str),
+        event.pointer("/apiError/type").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|tag| {
+        matches!(
+            tag,
+            "rate_limit" | "rate_limit_error" | "rate-limit" | "usage_limit" | "error_rate_limit"
+        )
+    });
+
+    let text_limit = lower.contains("usage limit")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("rate_limit")
+        || lower.contains("hit your limit")
+        || lower.contains("limit reached")
+        || lower.contains("session limit")
+        || lower.contains("weekly limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("too many requests");
+
+    if structured_limit || text_limit {
+        let resets_at = extract_resets_at(event).or(last_rate_limit_resets_at);
+        return Failure {
+            class: FailureClass::UsageLimit,
+            text: text.to_owned(),
+            resets_at,
+        };
+    }
+
+    Failure {
+        class: fallback_class,
+        text: text.to_owned(),
+        resets_at: None,
+    }
+}
+
+fn extract_resets_at(value: &Value) -> Option<i64> {
+    for key in ["resets_at", "resetsAt", "reset_at", "resetAt"] {
+        if let Some(ts) = value.get(key).and_then(parse_timestamp_ms) {
+            return Some(ts);
+        }
+    }
+    for nested in ["rate_limit_info", "rateLimitInfo", "error", "usage"] {
+        if let Some(child) = value.get(nested) {
+            for key in ["resets_at", "resetsAt", "reset_at", "resetAt"] {
+                if let Some(ts) = child.get(key).and_then(parse_timestamp_ms) {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_timestamp_ms(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => {
+            let raw = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            normalize_unix_ms(raw)
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(raw) = trimmed.parse::<i64>() {
+                return normalize_unix_ms(raw);
+            }
+            let parsed = relay_core::shared::types::js::date_parse(trimmed);
+            if parsed.is_finite() && parsed > 0.0 {
+                Some(parsed as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_unix_ms(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        return None;
+    }
+    // Values below 100 billion are Unix seconds; convert to Unix milliseconds.
+    if raw < 100_000_000_000 {
+        raw.checked_mul(1000)
+    } else {
+        Some(raw)
+    }
+}
+
+/// The models Claude Code offers, as its `/model` menu does: the newest of each kind by its short
+/// name, then the ones Claude Code was told of for the account (kept in the profile's
+/// `.claude.json`), in the vendor's own words.
+pub fn claude_models(configs: &[Value]) -> Vec<Model> {
+    let efforts: Vec<String> = CLAUDE_EFFORTS.iter().map(|e| (*e).to_owned()).collect();
+    let words = |value: &Value, most: usize| -> String {
+        let text = value.as_str().unwrap_or_default();
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(most)
+            .collect()
+    };
+
+    let mut offered: Vec<Model> = Vec::new();
+    for config in configs {
+        for option in config["additionalModelOptionsCache"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = option["value"].as_str().filter(|id| is_model(id)) else {
+                continue;
+            };
+            if offered.iter().any(|m| m.id == id) {
+                continue;
+            }
+            let name = words(&option["label"], 60);
+            let note = words(&option["description"], 160);
+            offered.push(Model {
+                id: id.to_owned(),
+                name: if name.is_empty() { id.to_owned() } else { name },
+                note: (!note.is_empty()).then_some(note),
+                efforts: efforts.clone(),
+                default_effort: None,
+                is_default: false,
+                variants: Vec::new(),
+            });
+        }
+    }
+
+    // The newest version of each kind Claude Code knows, for the short names' labels.
+    let known: Vec<&str> = configs
+        .iter()
+        .filter_map(|c| c["additionalModelCostsCache"].as_object())
+        .flat_map(|costs| costs.keys().map(String::as_str))
+        .collect();
+    let newest = |kind: &str| -> Option<String> {
+        let prefix = format!("claude-{kind}-");
+        known
+            .iter()
+            .filter_map(|id| id.strip_prefix(prefix.as_str()))
+            .filter_map(|rest| {
+                // "5-5", "5", or "4-5-20251001" whose last part is a date.
+                let parts: Vec<u32> = rest
+                    .split('-')
+                    .filter(|p| p.len() < 8)
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<_>>()?;
+                (!parts.is_empty() && parts.len() <= 2).then_some(parts)
+            })
+            .max()
+            .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+    };
+
+    let mut models = Vec::new();
+    for (kind, label) in [
+        ("opus", "Opus"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+        ("fable", "Fable"),
+    ] {
+        // A kind the account is offered by its full name is listed so, once.
+        let prefix = format!("claude-{kind}");
+        if offered.iter().any(|m| m.id.starts_with(&prefix)) {
+            continue;
+        }
+        let name = match newest(kind) {
+            Some(version) => format!("{label} {version}"),
+            None => label.to_owned(),
+        };
+        models.push(Model {
+            id: kind.to_owned(),
+            name,
+            note: None,
+            // Haiku takes no effort.
+            efforts: if kind == "haiku" {
+                Vec::new()
+            } else {
+                efforts.clone()
+            },
+            default_effort: None,
+            is_default: false,
+            variants: Vec::new(),
+        });
+    }
+    models.extend(offered);
+    models
+}

@@ -19,7 +19,7 @@ use crate::accounts::resolve_account;
 use crate::args::parse_command;
 use crate::confirm::confirm;
 use crate::context::{Needs, open_context};
-use crate::delegate::{Agent, Delegates, is_model};
+use crate::delegate::{Agent, Delegates};
 use crate::deps::CliDeps;
 use crate::environment::cli_environment;
 use crate::errors::CliResult;
@@ -96,89 +96,21 @@ impl CliRunner {
 
 /// See [`CliRunner::claude_models`]. `configs` are the accounts' `.claude.json`.
 fn claude_models(configs: &[Value]) -> Vec<Value> {
-    let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
-    let words = |value: &Value, most: usize| -> String {
-        let text = value.as_str().unwrap_or_default();
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(most)
-            .collect()
-    };
-    let mut offered: Vec<Value> = Vec::new();
-    for config in configs {
-        for option in config["additionalModelOptionsCache"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(id) = option["value"].as_str().filter(|id| is_model(id)) else {
-                continue;
-            };
-            if offered.iter().any(|m| m["id"] == id) {
-                continue;
+    relay_agents::providers::claude::claude_models(configs)
+        .into_iter()
+        .map(|model| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(model.id));
+            obj.insert("name".into(), json!(model.name));
+            if let Some(note) = model.note {
+                obj.insert("note".into(), json!(note));
             }
-            let name = words(&option["label"], 60);
-            offered.push(json!({
-                "id": id,
-                "name": if name.is_empty() { id.to_string() } else { name },
-                "note": words(&option["description"], 160),
-                "efforts": efforts,
-            }));
-        }
-    }
-    // The newest version of each kind Claude Code knows, for the short names' labels.
-    let known: Vec<&str> = configs
-        .iter()
-        .filter_map(|c| c["additionalModelCostsCache"].as_object())
-        .flat_map(|costs| costs.keys().map(String::as_str))
-        .collect();
-    let newest = |kind: &str| -> Option<String> {
-        let prefix = format!("claude-{kind}-");
-        known
-            .iter()
-            .filter_map(|id| id.strip_prefix(prefix.as_str()))
-            .filter_map(|rest| {
-                // "5-5", "5", or "4-5-20251001" whose last part is a date.
-                let parts: Vec<u32> = rest
-                    .split('-')
-                    .filter(|p| p.len() < 8)
-                    .map(|p| p.parse().ok())
-                    .collect::<Option<_>>()?;
-                (!parts.is_empty() && parts.len() <= 2).then_some(parts)
-            })
-            .max()
-            .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
-    };
-    let mut models = Vec::new();
-    for (kind, name) in [
-        ("opus", "Opus"),
-        ("sonnet", "Sonnet"),
-        ("haiku", "Haiku"),
-        ("fable", "Fable"),
-    ] {
-        // A kind the account is offered by its full name is listed so, once.
-        if offered.iter().any(|m| {
-            m["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with(&format!("claude-{kind}")))
-        }) {
-            continue;
-        }
-        let name = match newest(kind) {
-            Some(version) => format!("{name} {version}"),
-            None => name.to_string(),
-        };
-        let mut model = json!({ "id": kind, "name": name });
-        // Haiku takes no effort.
-        if kind != "haiku" {
-            model["efforts"] = efforts.clone();
-        }
-        models.push(model);
-    }
-    models.extend(offered);
-    models
+            if !model.efforts.is_empty() {
+                obj.insert("efforts".into(), json!(model.efforts));
+            }
+            Value::Object(obj)
+        })
+        .collect()
 }
 
 impl TurnRunner for CliRunner {

@@ -321,7 +321,7 @@ impl Engine {
             "models.get" => {
                 let p: ModelsGetParams = parse_params(method, params)?;
                 let models = self
-                    .models_get(p.agent, p.account_id)
+                    .models_get(caller, p.agent, p.account_id)
                     .map_err(map_engine_err)?;
                 to_json(ModelsGetAnswer { models })
             }

@@ -20,6 +20,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
 pub const APPROVAL_SERVER: &str = "relay_approval";
 pub const APPROVAL_TOOL: &str = "approve";
 pub const APPROVAL_DIR_ENV: &str = "RELAY_APPROVAL_DIR";
+pub const APPROVAL_WAIT_ENV: &str = "RELAY_APPROVAL_WAIT_SECS";
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How much of a CLI's error output goes back to the caller.
 const ERROR_TAIL: usize = 800;

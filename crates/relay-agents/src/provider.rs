@@ -277,6 +277,9 @@ pub enum ProviderEvent {
         options: Vec<ApprovalOption>,
         reply: Reply<ApprovalAnswer>,
     },
+    ApprovalWithdrawn {
+        key: String,
+    },
     Question {
         key: String,
         prompt: String,
