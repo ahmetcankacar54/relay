@@ -1,0 +1,434 @@
+//! Core session engine: owns threads, runs turns through providers, serializes store writes and
+//! live operations in one order, handles approvals, queueing, stopping, recovery, caller policy,
+//! replay, coalescing and shutdown.
+
+mod answers;
+mod coalesce;
+mod events;
+mod messages;
+mod projects;
+mod subscriptions;
+mod threads;
+mod turns;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::model::{
+    Agent, Capabilities, Cursor, Envelope, Item, Message, Project, Thread, TurnOptions, new_id,
+};
+use crate::provider::{Provider, TurnEnd};
+use crate::store::{Store, StoreError};
+
+pub use crate::accounts::RelayAccounts;
+pub use crate::model::AccountInfo;
+pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
+pub use crate::store::NewThread;
+pub use subscriptions::Subscription;
+
+use coalesce::timer_loop;
+use subscriptions::{ReplayEntry, SubscriberEntry};
+use threads::CachedModels;
+use turns::ActiveTurn;
+
+/// Maximum number of turns that may run at the same time across all threads.
+pub const MAX_RUNNING: usize = 4;
+/// How long the engine waits for a stopped provider turn to return before ending it itself.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Latest interval after which a streaming item is flushed to the store.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
+/// Number of recent envelopes kept in memory for cursor replay via [`Engine::since`].
+pub const REPLAY: usize = 4096;
+/// Maximum unread envelopes buffered per [`Subscription`] before it is ended for lagging.
+pub const SUBSCRIPTION_QUEUE: usize = 2048;
+/// Window within which consecutive `ItemAppend` chunks for one item are merged.
+pub const COALESCE: Duration = Duration::from_millis(50);
+/// How long a non-empty model list is cached before asking the provider again.
+pub const MODELS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+const STORAGE_ERROR_TEXT: &str = "Relay could not save this session.";
+const APPROVAL_NOT_SHOWN_TEXT: &str =
+    "An action was refused because it could not be shown in full.";
+const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+const MAX_AUTO_TITLE_CHARS: usize = 80;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("Not found")]
+    NotFound,
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("No provider registered for agent")]
+    NoProvider,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("Item is not waiting for an answer")]
+    NotWaiting,
+    #[error("Sessions engine is shut down")]
+    ShutDown,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Host policy deciding what paired phones may do beyond project phone visibility.
+pub trait Policy: Send + Sync {
+    fn account_on_phone(&self, _account_id: &str) -> bool {
+        false
+    }
+    fn full_on_phone(&self, _device_id: &str) -> bool {
+        true
+    }
+}
+
+/// Default policy: accounts are not allowed on phones, full access is allowed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultPolicy;
+
+impl Policy for DefaultPolicy {}
+
+/// Answer to [`Engine::since`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Replay {
+    Events(Vec<Envelope>),
+    Resync,
+}
+
+/// Why a [`Subscription`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionEnded {
+    /// The subscriber fell more than [`SUBSCRIPTION_QUEUE`] envelopes behind.
+    Lagged,
+    /// The engine shut down or the device was dropped.
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewMessage {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<String>,
+    pub options: Option<TurnOptions>,
+    pub device: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub message: Message,
+    pub queued: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadPatch {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub unread: Option<bool>,
+}
+
+pub(crate) struct StateSnapshot {
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub cursor: Cursor,
+}
+
+pub(crate) struct ThreadSnapshot {
+    pub thread: Thread,
+    pub items: Vec<Item>,
+    pub queued: Vec<Message>,
+    pub more: bool,
+    pub cursor: Cursor,
+}
+
+pub(crate) struct AgentAvailability {
+    pub agent: Agent,
+    pub available: bool,
+    pub capabilities: Capabilities,
+}
+
+struct Core {
+    epoch: String,
+    seq: u64,
+    store: Option<Store>,
+    providers: HashMap<Agent, Arc<dyn Provider>>,
+    policy: Arc<dyn Policy>,
+    accounts: Arc<dyn Accounts>,
+    phone_projects: HashSet<String>,
+    models_cache: HashMap<(Agent, Option<String>), CachedModels>,
+    models_ttl: Duration,
+    replay: VecDeque<ReplayEntry>,
+    subscribers: Vec<SubscriberEntry>,
+    running: HashMap<String, ActiveTurn>,
+    wait_queue: VecDeque<String>,
+    removing: HashSet<String>,
+    removing_projects: HashSet<String>,
+    fallback_titles: HashSet<String>,
+    next_token: u64,
+    stop_grace: Duration,
+    flush_every: Duration,
+    coalesce: Duration,
+    shutting_down: bool,
+    timer_thread: Option<JoinHandle<()>>,
+}
+
+impl Core {
+    fn new(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+        policy: Arc<dyn Policy>,
+        accounts: Arc<dyn Accounts>,
+        phone_projects: HashSet<String>,
+    ) -> Self {
+        Self {
+            epoch: new_id(),
+            seq: 0,
+            store: Some(store),
+            providers,
+            policy,
+            accounts,
+            phone_projects,
+            models_cache: HashMap::new(),
+            models_ttl: MODELS_CACHE_TTL,
+            replay: VecDeque::new(),
+            subscribers: Vec::new(),
+            running: HashMap::new(),
+            wait_queue: VecDeque::new(),
+            removing: HashSet::new(),
+            removing_projects: HashSet::new(),
+            fallback_titles: HashSet::new(),
+            next_token: 1,
+            stop_grace: STOP_GRACE,
+            flush_every: FLUSH_EVERY,
+            coalesce: COALESCE,
+            shutting_down: false,
+            timer_thread: None,
+        }
+    }
+
+    fn store(&self) -> Result<&Store, EngineError> {
+        if self.shutting_down {
+            return Err(EngineError::ShutDown);
+        }
+        self.store.as_ref().ok_or(EngineError::ShutDown)
+    }
+}
+
+pub struct Engine {
+    self_weak: Weak<Engine>,
+    core: Mutex<Core>,
+    turn_done: Condvar,
+    timer_notify: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Dropping without calling `shutdown()` simulates an abrupt exit (for crash recovery):
+        // release the store immediately without mutating mid-turn rows, and signal background
+        // threads so they exit cleanly.
+        {
+            let mut core = self.lock_core();
+            core.shutting_down = true;
+            for sub in core.subscribers.drain(..) {
+                sub.close_stopped(false);
+            }
+            for active in core.running.values_mut() {
+                active.stop.set();
+                active.pending_approvals.clear();
+                active.pending_questions.clear();
+            }
+            let _ = core.store.take();
+        }
+        self.wake_timer();
+    }
+}
+
+impl Engine {
+    /// Creates a new engine with the default [`Policy`] and no [`Accounts`], calling
+    /// `store.recover()` once first.
+    pub fn new(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+    ) -> Result<Arc<Engine>, EngineError> {
+        Self::with_policy_and_accounts(
+            store,
+            providers,
+            Arc::new(DefaultPolicy),
+            Arc::new(NoAccounts),
+        )
+    }
+
+    /// Creates a new engine with a custom [`Policy`] and [`Accounts`], calling `store.recover()`
+    /// once first.
+    pub fn with_policy_and_accounts(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+        policy: Arc<dyn Policy>,
+        accounts: Arc<dyn Accounts>,
+    ) -> Result<Arc<Engine>, EngineError> {
+        store.recover().map_err(map_store_err)?;
+        let phone_projects: HashSet<String> = store
+            .projects()
+            .map_err(map_store_err)?
+            .into_iter()
+            .filter(|p| p.phone)
+            .map(|p| p.id)
+            .collect();
+        let timer_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let engine = Arc::new_cyclic(|me| Engine {
+            self_weak: me.clone(),
+            core: Mutex::new(Core::new(
+                store,
+                providers,
+                policy,
+                accounts,
+                phone_projects,
+            )),
+            turn_done: Condvar::new(),
+            timer_notify: Arc::clone(&timer_notify),
+        });
+        let timer_engine = Arc::downgrade(&engine);
+        let handle = thread::Builder::new()
+            .name("relay-engine-timer".to_owned())
+            .spawn(move || timer_loop(timer_engine, timer_notify))?;
+        engine.lock_core().timer_thread = Some(handle);
+        Ok(engine)
+    }
+
+    /// Overrides the stop grace timeout (defaults to [`STOP_GRACE`]). Intended for tests.
+    pub fn set_stop_grace(&self, grace: Duration) {
+        {
+            let mut core = self.lock_core();
+            core.stop_grace = grace;
+        }
+        self.wake_timer();
+    }
+
+    /// Overrides the streaming item flush interval (defaults to [`FLUSH_EVERY`]). Intended for tests.
+    pub fn set_flush_every(&self, every: Duration) {
+        {
+            let mut core = self.lock_core();
+            core.flush_every = every;
+        }
+        self.wake_timer();
+    }
+
+    /// Overrides how long cached model lists are kept (defaults to [`MODELS_CACHE_TTL`]). Intended
+    /// for tests.
+    pub fn set_models_ttl(&self, ttl: Duration) {
+        self.lock_core().models_ttl = ttl;
+    }
+
+    /// Runs a closure against the underlying store under the engine's order lock.
+    pub fn with_store<T>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, StoreError>,
+    ) -> Result<T, EngineError> {
+        let core = self.lock_core();
+        let store = core.store()?;
+        f(store).map_err(map_store_err)
+    }
+
+    pub fn shutdown(&self) {
+        let providers: Vec<Arc<dyn Provider>> = {
+            let mut core = self.lock_core();
+            if core.shutting_down {
+                return;
+            }
+            core.shutting_down = true;
+            core.wait_queue.clear();
+
+            let stop_grace = core.stop_grace;
+            let now = Instant::now();
+            for active in core.running.values_mut() {
+                active.stop.set();
+                active.pending_approvals.clear();
+                active.pending_questions.clear();
+                if active.stop_deadline.is_none() {
+                    active.stop_deadline = Some(now + stop_grace);
+                }
+            }
+            self.wake_timer();
+
+            while !core.running.is_empty() {
+                let now = Instant::now();
+                let expired: Vec<(String, u64)> = core
+                    .running
+                    .iter()
+                    .filter(|(_, a)| a.stop_deadline.is_some_and(|d| d <= now))
+                    .map(|(tid, a)| (tid.clone(), a.token))
+                    .collect();
+                for (tid, token) in expired {
+                    let _ = self.finish_turn_locked(&mut core, &tid, token, TurnEnd::Interrupted);
+                }
+                if core.running.is_empty() {
+                    break;
+                }
+                let earliest = core
+                    .running
+                    .values()
+                    .filter_map(|a| a.stop_deadline)
+                    .min()
+                    .unwrap_or_else(|| now + core.stop_grace);
+                let wait_for = earliest.saturating_duration_since(Instant::now());
+                let (guard, _) = self
+                    .turn_done
+                    .wait_timeout(core, wait_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                core = guard;
+            }
+
+            unique_providers(&core.providers)
+        };
+
+        for provider in providers {
+            provider.shutdown();
+        }
+
+        let (store, timer_thread) = {
+            let mut core = self.lock_core();
+            for sub in core.subscribers.drain(..) {
+                sub.close_stopped(false);
+            }
+            (core.store.take(), core.timer_thread.take())
+        };
+        self.wake_timer();
+        if let Some(handle) = timer_thread {
+            let _ = handle.join();
+        }
+        drop(store);
+    }
+
+    fn lock_core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake_timer(&self) {
+        let (lock, cv) = &*self.timer_notify;
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+fn unique_providers(map: &HashMap<Agent, Arc<dyn Provider>>) -> Vec<Arc<dyn Provider>> {
+    let mut seen: HashSet<*const ()> = HashSet::new();
+    let mut out = Vec::new();
+    for provider in map.values() {
+        let ptr = Arc::as_ptr(provider) as *const ();
+        if seen.insert(ptr) {
+            out.push(Arc::clone(provider));
+        }
+    }
+    out
+}
+
+fn map_store_err(err: StoreError) -> EngineError {
+    match err {
+        StoreError::NotFound(_) => EngineError::NotFound,
+        other => EngineError::Store(other),
+    }
+}
