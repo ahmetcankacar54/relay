@@ -1,0 +1,397 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::model::{Caller, Cursor, Envelope, Op, Thread};
+
+use super::{Core, Engine, REPLAY, Replay, SUBSCRIPTION_QUEUE, SubscriptionEnded};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubClose {
+    Stopped,
+    Lagged,
+}
+
+struct SubState {
+    queue: VecDeque<Envelope>,
+    closed: Option<SubClose>,
+    dropped: bool,
+    last_seq: u64,
+    waker: Option<std::task::Waker>,
+}
+
+struct SubInner {
+    state: Mutex<SubState>,
+    cv: Condvar,
+}
+
+pub(super) struct SubscriberEntry {
+    caller: Caller,
+    inner: Arc<SubInner>,
+}
+
+impl SubscriberEntry {
+    fn is_dead(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dropped || st.closed.is_some()
+    }
+
+    fn push(&self, mut env: Envelope) -> bool {
+        let (pushed, waker) = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.dropped || st.closed.is_some() {
+                return false;
+            }
+            if st.queue.len() >= SUBSCRIPTION_QUEUE {
+                st.queue.clear();
+                st.closed = Some(SubClose::Lagged);
+                self.inner.cv.notify_all();
+                (false, st.waker.take())
+            } else {
+                env.prev = st.last_seq;
+                st.last_seq = env.seq;
+                st.queue.push_back(env);
+                self.inner.cv.notify_one();
+                (true, st.waker.take())
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        pushed
+    }
+
+    pub(super) fn close_stopped(&self, clear_queue: bool) {
+        let waker = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if clear_queue {
+                st.queue.clear();
+            }
+            if st.closed.is_none() {
+                st.closed = Some(SubClose::Stopped);
+                self.inner.cv.notify_all();
+            }
+            st.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+pub struct Subscription {
+    inner: Arc<SubInner>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dropped = true;
+        st.queue.clear();
+        st.waker = None;
+    }
+}
+
+impl Subscription {
+    /// Blocks until the next envelope arrives or the subscription ends.
+    pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(env) = st.queue.pop_front() {
+                return Ok(env);
+            }
+            if let Some(reason) = st.closed {
+                return Err(match reason {
+                    SubClose::Lagged => SubscriptionEnded::Lagged,
+                    SubClose::Stopped => SubscriptionEnded::Closed,
+                });
+            }
+            st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(env) = st.queue.pop_front() {
+            return Ok(env);
+        }
+        if st.closed.is_some() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let (guard, wait_res) = self
+                .inner
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if let Some(env) = st.queue.pop_front() {
+                return Ok(env);
+            }
+            if st.closed.is_some() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if wait_res.timed_out() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+
+    pub fn try_recv(&self) -> Result<Envelope, TryRecvError> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(env) = st.queue.pop_front() {
+            return Ok(env);
+        }
+        if st.closed.is_some() {
+            return Err(TryRecvError::Disconnected);
+        }
+        Err(TryRecvError::Empty)
+    }
+
+    /// Returns `true` if this subscription was ended because it fell behind [`SUBSCRIPTION_QUEUE`].
+    pub fn lagged(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed == Some(SubClose::Lagged)
+    }
+
+    /// Polls for up to `max` ready envelopes without blocking an OS thread, waking `cx` when
+    /// more arrive or the subscription ends.
+    #[cfg(feature = "http")]
+    pub(crate) fn poll_batch(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        max: usize,
+    ) -> std::task::Poll<Result<Vec<Envelope>, SubscriptionEnded>> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.queue.is_empty() {
+            let count = st.queue.len().min(max.max(1));
+            let batch: Vec<Envelope> = st.queue.drain(..count).collect();
+            return std::task::Poll::Ready(Ok(batch));
+        }
+        if let Some(reason) = st.closed {
+            return std::task::Poll::Ready(Err(match reason {
+                SubClose::Lagged => SubscriptionEnded::Lagged,
+                SubClose::Stopped => SubscriptionEnded::Closed,
+            }));
+        }
+        st.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+
+    /// Returns `true` when the subscription was closed by shutdown or `drop_device` and has no
+    /// buffered envelopes remaining.
+    #[cfg(feature = "http")]
+    pub(crate) fn is_stopped_empty(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed == Some(SubClose::Stopped) && st.queue.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Audience {
+    /// Visible to desktop only.
+    DesktopOnly,
+    /// Visible to devices only (e.g. removals when a project's `phone` flag turns off).
+    DevicesOnly,
+    /// Visible to desktop and devices. When `project_id` is `Some`, replay for a device only
+    /// includes it while that project still has `phone` on.
+    All { project_id: Option<String> },
+}
+
+impl Audience {
+    fn matches_live(&self, caller: &Caller) -> bool {
+        match (self, caller) {
+            (Audience::DesktopOnly, Caller::Desktop) => true,
+            (Audience::DesktopOnly, Caller::Device { .. }) => false,
+            (Audience::DevicesOnly, Caller::Desktop) => false,
+            (Audience::DevicesOnly, Caller::Device { .. }) => true,
+            (Audience::All { .. }, _) => true,
+        }
+    }
+
+    fn matches_replay(&self, caller: &Caller, phone_projects: &HashSet<String>) -> bool {
+        match (self, caller) {
+            (Audience::DesktopOnly, Caller::Desktop) => true,
+            (Audience::DesktopOnly, Caller::Device { .. }) => false,
+            (Audience::DevicesOnly, Caller::Desktop) => false,
+            (Audience::DevicesOnly, Caller::Device { .. }) => true,
+            (Audience::All { .. }, Caller::Desktop) => true,
+            (Audience::All { project_id: None }, Caller::Device { .. }) => true,
+            (
+                Audience::All {
+                    project_id: Some(pid),
+                },
+                Caller::Device { .. },
+            ) => phone_projects.contains(pid),
+        }
+    }
+}
+
+pub(super) struct ReplayEntry {
+    envelope: Envelope,
+    audience: Audience,
+}
+
+impl Core {
+    pub(super) fn project_audience(&self, project_id: &str) -> Audience {
+        if self.phone_projects.contains(project_id) {
+            Audience::All {
+                project_id: Some(project_id.to_owned()),
+            }
+        } else {
+            Audience::DesktopOnly
+        }
+    }
+
+    pub(super) fn emit_for_project(&mut self, project_id: &str, op: Op) {
+        let audience = self.project_audience(project_id);
+        self.emit_op(op, audience);
+    }
+
+    pub(super) fn emit_thread_upsert(&mut self, thread: Thread) {
+        let audience = self.project_audience(&thread.project_id);
+        self.emit_op(Op::ThreadUpsert { thread }, audience);
+    }
+
+    pub(super) fn emit_op(&mut self, op: Op, audience: Audience) {
+        if audience != Audience::DevicesOnly
+            && let Some(tid) = op_thread_id(&op)
+            && !matches!(op, Op::ItemAppend { .. })
+        {
+            let tid = tid.to_owned();
+            self.flush_coalesced_for_thread(&tid);
+        }
+        self.emit_raw(op, audience);
+    }
+
+    pub(super) fn emit_raw(&mut self, op: Op, audience: Audience) {
+        self.seq += 1;
+        let env = Envelope {
+            epoch: self.epoch.clone(),
+            seq: self.seq,
+            prev: 0,
+            op,
+        };
+        self.replay.push_back(ReplayEntry {
+            envelope: env.clone(),
+            audience: audience.clone(),
+        });
+        while self.replay.len() > REPLAY {
+            self.replay.pop_front();
+        }
+        self.subscribers.retain(|sub| {
+            if !audience.matches_live(&sub.caller) {
+                return !sub.is_dead();
+            }
+            sub.push(env.clone())
+        });
+    }
+}
+
+impl Engine {
+    /// Subscribes to live operations visible to `caller`.
+    pub fn subscribe(&self, caller: Caller) -> Subscription {
+        let mut core = self.lock_core();
+        let inner = Arc::new(SubInner {
+            state: Mutex::new(SubState {
+                queue: VecDeque::new(),
+                closed: if core.shutting_down {
+                    Some(SubClose::Stopped)
+                } else {
+                    None
+                },
+                dropped: false,
+                last_seq: 0,
+                waker: None,
+            }),
+            cv: Condvar::new(),
+        });
+        if !core.shutting_down {
+            core.subscribers.push(SubscriberEntry {
+                caller,
+                inner: Arc::clone(&inner),
+            });
+        }
+        Subscription { inner }
+    }
+
+    /// Ends every active subscription belonging to device `id` at once.
+    pub fn drop_device(&self, id: &str) {
+        let mut core = self.lock_core();
+        core.subscribers.retain(|sub| {
+            if matches!(&sub.caller, Caller::Device { id: sub_id } if sub_id == id) {
+                sub.close_stopped(true);
+                false
+            } else {
+                !sub.is_dead()
+            }
+        });
+    }
+
+    /// Returns all buffered envelopes after `cursor` visible to `caller`, or [`Replay::Resync`]
+    /// if the epoch differs or any envelope after `cursor` has already left the replay buffer.
+    pub fn since(&self, caller: &Caller, cursor: &Cursor) -> Replay {
+        let core = self.lock_core();
+        if cursor.epoch != core.epoch || cursor.seq > core.seq {
+            return Replay::Resync;
+        }
+        if cursor.seq == core.seq {
+            return Replay::Events(Vec::new());
+        }
+        let Some(oldest) = core.replay.front() else {
+            return Replay::Resync;
+        };
+        if oldest.envelope.seq > cursor.seq.saturating_add(1) {
+            return Replay::Resync;
+        }
+        let mut prev = cursor.seq;
+        let events = core
+            .replay
+            .iter()
+            .filter(|entry| {
+                entry.envelope.seq > cursor.seq
+                    && entry.audience.matches_replay(caller, &core.phone_projects)
+            })
+            .map(|entry| {
+                let mut env = entry.envelope.clone();
+                env.prev = prev;
+                prev = env.seq;
+                env
+            })
+            .collect();
+        Replay::Events(events)
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        let core = self.lock_core();
+        Cursor {
+            epoch: core.epoch.clone(),
+            seq: core.seq,
+        }
+    }
+}
+
+fn op_thread_id(op: &Op) -> Option<&str> {
+    match op {
+        Op::ThreadUpsert { thread } => Some(thread.id.as_str()),
+        Op::ThreadRemove { id } => Some(id.as_str()),
+        Op::ItemUpsert { item } => Some(item.thread_id.as_str()),
+        Op::ItemAppend { thread_id, .. } | Op::ItemRemove { thread_id, .. } => {
+            Some(thread_id.as_str())
+        }
+        Op::ProjectUpsert { .. } | Op::ProjectRemove { .. } => None,
+    }
+}
+
+pub(super) fn removal_audience(was_phone: bool) -> Audience {
+    if was_phone {
+        Audience::All { project_id: None }
+    } else {
+        Audience::DesktopOnly
+    }
+}

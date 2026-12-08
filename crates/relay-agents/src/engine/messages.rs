@@ -1,0 +1,351 @@
+use crate::model::{
+    AccessMode, Caller, ItemKind, ItemStatus, Message, MessageState, NoticeLevel, Op, Thread,
+    ThreadState, TurnOptions,
+};
+
+use super::threads::load_visible_thread;
+use super::turns::{spawn_turn, start_turn_locked};
+use super::{Core, Engine, EngineError, MAX_RUNNING, NewMessage, Sent, map_store_err};
+
+impl Engine {
+    pub fn send(&self, thread_id: &str, message: NewMessage) -> Result<Sent, EngineError> {
+        self.send_inner(&Caller::Desktop, thread_id, message, false, false)
+    }
+
+    pub(crate) fn send_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        message: NewMessage,
+    ) -> Result<Sent, EngineError> {
+        self.send_inner(caller, thread_id, message, true, true)
+    }
+
+    fn send_inner(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        mut message: NewMessage,
+        validate_access: bool,
+        set_device_from_caller: bool,
+    ) -> Result<Sent, EngineError> {
+        if message.id.trim().is_empty() {
+            return Err(EngineError::Invalid(
+                "Message id must not be empty.".to_owned(),
+            ));
+        }
+
+        let (sent, launch) = {
+            let mut core = self.lock_core();
+            let mut thread = load_visible_thread(&core, caller, thread_id)?;
+
+            if let Caller::Device { id: device_id } = caller {
+                if let Some(account_id) = thread.account_id.as_deref()
+                    && !core.policy.account_on_phone(account_id)
+                {
+                    return Err(EngineError::Forbidden(
+                        "This account is not allowed on a phone.".to_owned(),
+                    ));
+                }
+                let effective_access = message
+                    .options
+                    .as_ref()
+                    .map_or(thread.access, |opts| opts.access);
+                if effective_access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
+                    return Err(EngineError::Forbidden(
+                        "Full access is not allowed from this device.".to_owned(),
+                    ));
+                }
+                if set_device_from_caller {
+                    message.device = Some(device_id.clone());
+                }
+            } else if set_device_from_caller {
+                message.device = None;
+            }
+
+            // Duplicate id check before mutating anything.
+            if let Some(existing) = core.store()?.message(&message.id).map_err(map_store_err)? {
+                if existing.thread_id != thread_id {
+                    return Err(EngineError::Invalid(
+                        "Message id already belongs to another thread.".to_owned(),
+                    ));
+                }
+                let queued = existing.state == MessageState::Queued;
+                return Ok(Sent {
+                    message: existing,
+                    queued,
+                });
+            }
+
+            let provider = core
+                .providers
+                .get(&thread.agent)
+                .cloned()
+                .ok_or(EngineError::NoProvider)?;
+
+            if validate_access
+                && let Some(opts) = message.options.as_ref()
+                && !provider
+                    .capabilities()
+                    .access
+                    .iter()
+                    .any(|offer| offer.mode == opts.access)
+            {
+                return Err(EngineError::Invalid(
+                    "Access mode is not offered by this agent.".to_owned(),
+                ));
+            }
+
+            // Validate attachment ids belong to this thread.
+            {
+                let store = core.store()?;
+                for att_id in &message.attachments {
+                    let att = store
+                        .attachment(att_id)
+                        .map_err(map_store_err)?
+                        .ok_or_else(|| {
+                            EngineError::Invalid(format!("Unknown attachment: {att_id}."))
+                        })?;
+                    if att.thread_id != thread_id {
+                        return Err(EngineError::Invalid(format!(
+                            "Attachment {att_id} does not belong to thread {thread_id}."
+                        )));
+                    }
+                }
+            }
+
+            let options = message.options.unwrap_or_else(|| TurnOptions {
+                model: thread.model.clone(),
+                effort: thread.effort.clone(),
+                access: thread.access,
+            });
+            let now = core.store()?.now();
+            let to_store = Message {
+                id: message.id,
+                thread_id: thread_id.to_owned(),
+                text: message.text,
+                attachments: message.attachments,
+                options,
+                state: MessageState::Queued,
+                item_id: None,
+                device: message.device,
+                created_at: now,
+                started_at: None,
+                ended_at: None,
+            };
+
+            let (stored_msg, inserted) = core.store()?.enqueue(to_store).map_err(map_store_err)?;
+            if !inserted {
+                let queued = stored_msg.state == MessageState::Queued;
+                return Ok(Sent {
+                    message: stored_msg,
+                    queued,
+                });
+            }
+
+            let already_running = core.running.contains_key(thread_id);
+            let already_waiting = core.wait_queue.iter().any(|id| id == thread_id);
+
+            if already_running || already_waiting {
+                thread.updated_at = now;
+                let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
+                core.emit_thread_upsert(saved);
+                (
+                    Sent {
+                        message: stored_msg,
+                        queued: true,
+                    },
+                    None,
+                )
+            } else if core.running.len() >= MAX_RUNNING {
+                thread.state = ThreadState::Queued;
+                thread.updated_at = now;
+                let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
+                core.emit_thread_upsert(saved);
+                core.wait_queue.push_back(thread_id.to_owned());
+                (
+                    Sent {
+                        message: stored_msg,
+                        queued: true,
+                    },
+                    None,
+                )
+            } else if let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? {
+                let (started_msg, launch) =
+                    start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
+                let sent = if started_msg.id == stored_msg.id {
+                    Sent {
+                        message: started_msg,
+                        queued: false,
+                    }
+                } else {
+                    Sent {
+                        message: stored_msg,
+                        queued: true,
+                    }
+                };
+                (sent, launch)
+            } else {
+                let current_msg = core
+                    .store()?
+                    .message(&stored_msg.id)
+                    .map_err(map_store_err)?
+                    .unwrap_or(stored_msg);
+                (
+                    Sent {
+                        message: current_msg,
+                        queued: false,
+                    },
+                    None,
+                )
+            }
+        };
+
+        if let Some(launch) = launch {
+            spawn_turn(launch);
+        }
+        Ok(sent)
+    }
+
+    pub fn resume(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.resume_for(&Caller::Desktop, thread_id)
+    }
+
+    pub(crate) fn resume_for(&self, caller: &Caller, thread_id: &str) -> Result<(), EngineError> {
+        let launch = {
+            let mut core = self.lock_core();
+            let mut thread = load_visible_thread(&core, caller, thread_id)?;
+
+            if core.running.contains_key(thread_id)
+                || core.wait_queue.iter().any(|id| id == thread_id)
+            {
+                return Ok(());
+            }
+
+            let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? else {
+                return Ok(());
+            };
+
+            if !core.providers.contains_key(&thread.agent) {
+                return Err(EngineError::NoProvider);
+            }
+
+            if core.running.len() >= MAX_RUNNING {
+                thread.state = ThreadState::Queued;
+                thread.updated_at = core.store()?.now();
+                let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
+                core.emit_thread_upsert(saved);
+                core.wait_queue.push_back(thread_id.to_owned());
+                None
+            } else {
+                let (_, launch) = start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
+                launch
+            }
+        };
+
+        if let Some(launch) = launch {
+            spawn_turn(launch);
+        }
+        Ok(())
+    }
+
+    pub fn remove_queued(&self, thread_id: &str, message_id: &str) -> Result<(), EngineError> {
+        self.remove_queued_for(&Caller::Desktop, thread_id, message_id)
+    }
+
+    pub(crate) fn remove_queued_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), EngineError> {
+        let mut core = self.lock_core();
+        let mut thread = load_visible_thread(&core, caller, thread_id)?;
+        core.store()?
+            .remove_queued(thread_id, message_id)
+            .map_err(map_store_err)?;
+
+        if thread.state == ThreadState::Queued
+            && core
+                .store()?
+                .queued(thread_id)
+                .map_err(map_store_err)?
+                .is_empty()
+        {
+            if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
+                core.wait_queue.remove(pos);
+            }
+            thread.state = ThreadState::Idle;
+            thread.updated_at = core.store()?.now();
+            let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
+            core.emit_thread_upsert(saved);
+        }
+        Ok(())
+    }
+}
+
+fn is_queued_message_allowed(
+    core: &Core,
+    thread: &Thread,
+    message: &Message,
+) -> Result<bool, EngineError> {
+    let Some(device_id) = message.device.as_deref() else {
+        return Ok(true);
+    };
+    let phone_on = core
+        .store()?
+        .project(&thread.project_id)
+        .map_err(map_store_err)?
+        .is_some_and(|p| p.phone);
+    if !phone_on {
+        return Ok(false);
+    }
+    if let Some(account_id) = thread.account_id.as_deref()
+        && !core.policy.account_on_phone(account_id)
+    {
+        return Ok(false);
+    }
+    if message.options.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn reject_queued_message(
+    core: &mut Core,
+    thread: &Thread,
+    message: &Message,
+) -> Result<(), EngineError> {
+    core.store()?
+        .mark_ended(&message.id, MessageState::Failed)
+        .map_err(map_store_err)?;
+    let notice = core
+        .store()?
+        .append_item(
+            &thread.id,
+            thread.turn,
+            ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                code: "not-allowed".to_owned(),
+                text: "Queued message was not allowed to run.".to_owned(),
+            },
+            ItemStatus::Completed,
+        )
+        .map_err(map_store_err)?;
+    core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: notice });
+    Ok(())
+}
+
+pub(super) fn take_next_allowed_queued_message(
+    core: &mut Core,
+    thread: &Thread,
+) -> Result<Option<Message>, EngineError> {
+    let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
+    for msg in queued {
+        if is_queued_message_allowed(core, thread, &msg)? {
+            return Ok(Some(msg));
+        }
+        reject_queued_message(core, thread, &msg)?;
+    }
+    Ok(None)
+}
