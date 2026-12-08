@@ -83,10 +83,9 @@ export function EffortPicker({
       type="button"
       disabled={disabled}
       data-slot="effort-chip"
-      aria-label={`${t("sessions.effort")}: ${display}`}
       className={pickerChipClass}
     >
-      <span className="text-muted-foreground">{t("sessions.effort")}</span>
+      <span className="text-muted-foreground">{t("sessions.effort")}</span>{" "}
       <span className="truncate">{display}</span>
       <ChevronDown
         aria-hidden="true"

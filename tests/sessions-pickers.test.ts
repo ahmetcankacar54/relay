@@ -35,6 +35,7 @@ import { i18nValue } from "./i18n";
 type Views = {
   AccessPickerContent: typeof import("../src/sessions/view/AccessPicker").AccessPickerContent;
   AccountPickerContent: typeof import("../src/sessions/view/AccountPicker").AccountPickerContent;
+  EffortPicker: typeof import("../src/sessions/view/EffortPicker").EffortPicker;
   EffortPickerContent: typeof import("../src/sessions/view/EffortPicker").EffortPickerContent;
   MarkdownContent: typeof import("../src/sessions/lib/markdown").MarkdownContent;
   ModelPickerContent: typeof import("../src/sessions/view/ModelPicker").ModelPickerContent;
@@ -68,6 +69,7 @@ function loadViews(): Promise<Views> {
       return {
         AccessPickerContent: access.AccessPickerContent,
         AccountPickerContent: account.AccountPickerContent,
+        EffortPicker: effort.EffortPicker,
         EffortPickerContent: effort.EffortPickerContent,
         MarkdownContent: markdown.MarkdownContent,
         ModelPickerContent: model.ModelPickerContent,
@@ -1840,5 +1842,100 @@ test("account picker renders colour dots and reserved metadata space, and demo c
     assert.match(mdHtml, />ts</);
   } finally {
     demo.shutdown();
+  }
+});
+
+test("effort chip accessible name contains its visible text in order", async () => {
+  const { EffortPicker } = await loadViews();
+  const cases = [
+    {
+      locale: "en" as const,
+      value: undefined,
+      isNarrow: false,
+      expected: "Effort Default",
+    },
+    {
+      locale: "en" as const,
+      value: "high",
+      isNarrow: true,
+      expected: "Effort High",
+    },
+    {
+      locale: "tr" as const,
+      value: undefined,
+      isNarrow: false,
+      expected: "Düşünme düzeyi Varsayılan",
+    },
+    {
+      locale: "tr" as const,
+      value: "high",
+      isNarrow: true,
+      expected: "Düşünme düzeyi Yüksek",
+    },
+  ];
+
+  const rawVisibleText = (node: Fake): string => {
+    if (attr(node, "aria-hidden") === "true") return "";
+    const n = node as { data?: string; textContent?: string };
+    const own =
+      (n.data ?? "") + (typeof n.textContent === "string" ? n.textContent : "");
+    return (own + node.childNodes.map(rawVisibleText).join("")).replace(
+      /\u00a0/g,
+      " ",
+    );
+  };
+
+  for (const { locale, value, isNarrow, expected } of cases) {
+    const env = mountDom({ narrow: isNarrow });
+    let root: { unmount(): void } | undefined;
+    try {
+      const { createRoot } = await import("react-dom/client");
+      const mounted = createRoot(env.rootEl as unknown as Element);
+      root = mounted;
+      await act(async () => {
+        mounted.render(
+          createElement(
+            I18nContext.Provider,
+            { value: i18nValue(locale) },
+            createElement(EffortPicker, {
+              efforts: ["low", "medium", "high"],
+              value,
+              isNarrow,
+              onSelect() {},
+            }),
+          ),
+        );
+      });
+
+      const chip = find(
+        env.body,
+        (n) => attr(n, "data-slot") === "effort-chip",
+      );
+      assert.ok(
+        chip,
+        `effort chip rendered (${locale}, value=${String(value)})`,
+      );
+
+      const visibleText = rawVisibleText(chip).replace(/\s+/g, " ").trim();
+      const ariaLabel = attr(chip, "aria-label")?.replace(/\s+/g, " ").trim();
+      const accessibleName = ariaLabel || visibleText;
+
+      assert.ok(
+        accessibleName
+          .toLocaleLowerCase(locale)
+          .includes(visibleText.toLocaleLowerCase(locale)),
+        `expected accessible name "${accessibleName}" to contain visible text "${visibleText}"`,
+      );
+      assert.equal(visibleText, expected);
+      assert.ok(
+        accessibleName
+          .toLocaleLowerCase(locale)
+          .includes(expected.toLocaleLowerCase(locale)),
+        `expected accessible name "${accessibleName}" to contain "${expected}"`,
+      );
+    } finally {
+      if (root) await act(async () => root!.unmount());
+      env.uninstall();
+    }
   }
 });
