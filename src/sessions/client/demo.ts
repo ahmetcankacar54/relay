@@ -2024,7 +2024,8 @@ export function createDemoClient(
 
       case "queue.remove": {
         const p = params as SessionsMethods["queue.remove"]["params"];
-        if (!threads.has(p.threadId)) {
+        const thread = threads.get(p.threadId);
+        if (!thread) {
           throw new SessionsError("not-found", "Not found.");
         }
         const queue = queuedByThread.get(p.threadId) ?? [];
@@ -2034,6 +2035,17 @@ export function createDemoClient(
         if (idx < 0) throw new SessionsError("not-found", "Not found.");
         queue.splice(idx, 1);
         messagesById.delete(p.messageId);
+        if (thread.state === "queued" && queue.length === 0) {
+          const waitIdx = waitQueue.indexOf(p.threadId);
+          if (waitIdx >= 0) waitQueue.splice(waitIdx, 1);
+          const idle: Thread = {
+            ...thread,
+            state: "idle",
+            updatedAt: Date.now(),
+          };
+          threads.set(p.threadId, idle);
+          emit({ op: "thread-upsert", thread: idle });
+        }
         return {} as SessionsMethods[M]["result"];
       }
 

@@ -52,6 +52,14 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n, type T } from "@/data/i18n";
+import {
+  createDraftWriter,
+  loadDraft,
+  newSessionDraftKey,
+  threadDraftKey,
+  type DraftWriter,
+} from "../lib/drafts";
+import { threadHistory } from "../lib/history";
 import { MarkdownContent } from "../lib/markdown";
 import {
   defaultAccessMode,
@@ -262,13 +270,135 @@ export function ThreadView({
     ? projects.find((candidate) => candidate.id === thread.projectId)
     : undefined;
 
-  const [draft, setDraft] = useState("");
-  const [actionError, setActionError] = useState<string>();
-
   // New-session picker state (with per-project remembered defaults, never restoring "full").
   const [selectedProjectId, setSelectedProjectId] = useState(
     initialProjectId ?? "",
   );
+  const effectiveProjectId =
+    projects.find((p) => p.id === selectedProjectId)?.id ??
+    projects[0]?.id ??
+    "";
+  const draftKey = openThreadId
+    ? threadDraftKey(openThreadId)
+    : effectiveProjectId
+      ? newSessionDraftKey(effectiveProjectId)
+      : undefined;
+
+  const internalComposerRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeComposerRef = composerRef ?? internalComposerRef;
+
+  const [draft, setDraft] = useState(() =>
+    draftKey ? (loadDraft(draftKey) ?? "") : "",
+  );
+  const [composerError, setComposerError] = useState<string>();
+  const [actionError, setActionError] = useState<string>();
+
+  const draftRef = useRef(draft);
+  const draftKeyRef = useRef<string | undefined>(draftKey);
+  const sendingRef = useRef(false);
+  const draftWriterRef = useRef<DraftWriter | null>(null);
+  const pendingCaretEndRef = useRef<{ key: string; pos: number } | null>(
+    draftKey && draft.length > 0 ? { key: draftKey, pos: draft.length } : null,
+  );
+
+  const getDraftWriter = useCallback((): DraftWriter => {
+    if (!draftWriterRef.current) {
+      draftWriterRef.current = createDraftWriter();
+    }
+    return draftWriterRef.current;
+  }, []);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  // Flush the previous draft immediately when leaving a thread/project, then restore the new one.
+  useEffect(() => {
+    if (draftKeyRef.current === draftKey) return;
+    draftWriterRef.current?.flush();
+    draftKeyRef.current = draftKey;
+    const restored = draftKey ? (loadDraft(draftKey) ?? "") : "";
+    draftRef.current = restored;
+    setDraft(restored);
+    setComposerError(undefined);
+    pendingCaretEndRef.current =
+      draftKey !== undefined ? { key: draftKey, pos: restored.length } : null;
+  }, [draftKey]);
+
+  // Put the caret at the end once a restored draft commits to the mounted textarea.
+  useLayoutEffect(() => {
+    const pendingCaret = pendingCaretEndRef.current;
+    if (!pendingCaret || pendingCaret.key !== draftKey) return;
+    const el = activeComposerRef.current;
+    if (!el) return;
+    if (draft.length !== pendingCaret.pos) return;
+    pendingCaretEndRef.current = null;
+    const pos = pendingCaret.pos;
+    try {
+      if (typeof el.setSelectionRange === "function") {
+        el.setSelectionRange(pos, pos);
+      } else {
+        el.selectionStart = pos;
+        el.selectionEnd = pos;
+      }
+    } catch {
+      // Non-selectable textarea or minimal test DOM.
+    }
+  }, [draftKey, draft, thread, activeComposerRef]);
+
+  // Flush any throttled draft write when the window hides/closes or the view unmounts.
+  useEffect(() => {
+    const flushDrafts = () => {
+      draftWriterRef.current?.flush();
+    };
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        flushDrafts();
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", flushDrafts);
+      window.addEventListener("beforeunload", flushDrafts);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", flushDrafts);
+        window.removeEventListener("beforeunload", flushDrafts);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      draftWriterRef.current?.dispose();
+      draftWriterRef.current = null;
+    };
+  }, []);
+
+  const handleComposerEdit = useCallback(
+    (next: string) => {
+      pendingCaretEndRef.current = null;
+      draftRef.current = next;
+      setDraft(next);
+      setComposerError(undefined);
+      if (draftKey) {
+        getDraftWriter().schedule(draftKey, next);
+      }
+    },
+    [draftKey, getDraftWriter],
+  );
+
+  const handleComposerHistoryChange = useCallback((next: string) => {
+    pendingCaretEndRef.current = null;
+    draftRef.current = next;
+    setDraft(next);
+    setComposerError(undefined);
+  }, []);
+
   const [newOptions, setNewOptions] = useState<NewSessionOptions>({});
   const [selectedAccountByAgent, setSelectedAccountByAgent] = useState<
     Partial<Record<Agent, string>>
@@ -386,10 +516,6 @@ export function ThreadView({
     () => agents.filter((a) => a.available),
     [agents],
   );
-  const effectiveProjectId =
-    projects.find((p) => p.id === selectedProjectId)?.id ??
-    projects[0]?.id ??
-    "";
 
   // Restore remembered per-project choices (agent, model, effort, access — never "full")
   // whenever entering a new session or switching the selected project.
@@ -649,6 +775,7 @@ export function ThreadView({
     () => (thread ? groupTimelineItems(items, thread) : []),
     [items, thread],
   );
+  const history = useMemo(() => threadHistory(items), [items]);
 
   const running = thread ? isActiveThreadState(thread.state) : false;
   const showWorkingRow =
@@ -990,10 +1117,15 @@ export function ThreadView({
   }
 
   const handleSendOpenThread = useCallback(async () => {
-    if (!threadId || !thread || running || !activeThreadDraft) return;
-    const text = draft.trim();
+    if (!threadId || !thread || !activeThreadDraft || sendingRef.current) {
+      return;
+    }
+    const rawDraft = draft;
+    const text = rawDraft.trim();
     if (!text) return;
 
+    const sendThreadId = threadId;
+    const sendKey = threadDraftKey(sendThreadId);
     const currentAccess = activeThreadDraft.access;
     const turnOptions = resolveTurnOptions({
       modelsEntry: threadModelsEntry,
@@ -1003,30 +1135,48 @@ export function ThreadView({
       access: currentAccess,
     });
 
-    if (currentAccess === "full") {
-      const revertTo =
-        activeThreadDraft.returnAccess &&
-        activeThreadDraft.returnAccess !== "full"
-          ? activeThreadDraft.returnAccess
-          : fallbackThreadNonFullAccess;
-      setThreadDraft({
-        ...activeThreadDraft,
-        access: revertTo,
-        returnAccess: undefined,
-      });
-    }
-
+    sendingRef.current = true;
     setActionError(undefined);
-    setDraft("");
-    await store.send(threadId, text, turnOptions);
+    setComposerError(undefined);
+    try {
+      const result = await store.send(sendThreadId, text, turnOptions);
+      if (!result.ok) {
+        store.dismissPending(sendThreadId, result.clientMsgId);
+        if (draftKeyRef.current === sendKey) {
+          setComposerError(result.error);
+        }
+        return;
+      }
+
+      if (currentAccess === "full" && draftKeyRef.current === sendKey) {
+        const revertTo =
+          activeThreadDraft.returnAccess &&
+          activeThreadDraft.returnAccess !== "full"
+            ? activeThreadDraft.returnAccess
+            : fallbackThreadNonFullAccess;
+        setThreadDraft({
+          ...activeThreadDraft,
+          access: revertTo,
+          returnAccess: undefined,
+        });
+      }
+
+      getDraftWriter().clear(sendKey);
+      if (draftKeyRef.current === sendKey && draftRef.current === rawDraft) {
+        draftRef.current = "";
+        setDraft("");
+      }
+    } finally {
+      sendingRef.current = false;
+    }
   }, [
     threadId,
     thread,
-    running,
     activeThreadDraft,
     draft,
     threadModelsEntry,
     fallbackThreadNonFullAccess,
+    getDraftWriter,
     store,
   ]);
 
@@ -1067,7 +1217,9 @@ export function ThreadView({
       previousAccess: newReturnAccess ?? fallbackNewNonFullAccess,
     });
 
+    const newKey = newSessionDraftKey(effectiveProjectId);
     setActionError(undefined);
+    setComposerError(undefined);
     setCreating(true);
     try {
       const created = await store.createThread({
@@ -1098,9 +1250,19 @@ export function ThreadView({
           returnAccess: undefined,
         }));
       }
+      getDraftWriter().clear(newKey);
+      draftRef.current = "";
       setDraft("");
       await store.openThread(created.id);
-      await store.send(created.id, text, turnOptions);
+      const result = await store.send(created.id, text, turnOptions);
+      if (!result.ok) {
+        store.dismissPending(created.id, result.clientMsgId);
+        if (draftKeyRef.current === threadDraftKey(created.id)) {
+          draftRef.current = text;
+          setDraft(text);
+          setComposerError(result.error);
+        }
+      }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1121,6 +1283,7 @@ export function ThreadView({
     fallbackNewNonFullAccess,
     newModelState.effectiveEffort,
     persistNewSessionDefaults,
+    getDraftWriter,
     store,
   ]);
 
@@ -1514,11 +1677,12 @@ export function ThreadView({
                 <Composer
                   id="sessions-new-composer"
                   value={draft}
-                  onChange={setDraft}
+                  onChange={handleComposerEdit}
                   onSend={() => void handleSendNewSession()}
                   placeholder={t("sessions.askAnything")}
                   disabled={!canSendNew}
-                  textareaRef={composerRef}
+                  textareaRef={activeComposerRef}
+                  error={composerError}
                   chips={
                     chosenAgentInfo ? (
                       <>
@@ -1984,13 +2148,17 @@ export function ThreadView({
           <Composer
             id="sessions-composer"
             value={draft}
-            onChange={setDraft}
+            onChange={handleComposerEdit}
+            onHistoryChange={handleComposerHistoryChange}
             onSend={() => void handleSendOpenThread()}
             onStop={() => void handleStop()}
             placeholder={t("sessions.messagePlaceholder")}
             running={running}
             sendVariant={hasWaitingApproval ? "outline" : "default"}
-            textareaRef={composerRef}
+            textareaRef={activeComposerRef}
+            history={history}
+            historyKey={activeThreadId}
+            error={composerError}
             chips={
               <>
                 <ModelPicker

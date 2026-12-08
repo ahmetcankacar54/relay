@@ -1080,3 +1080,212 @@ test("store and bare view render projects, respect pickFolder presence, and esca
     withoutPicker.shutdown();
   }
 });
+
+test("send while running lands in the queue, leaves it when its turn starts, and queue.remove drops an entry", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { state: "running", turn: 1 });
+  const removedCalls: Array<{ threadId: string; messageId: string }> = [];
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.send", (params) => ({
+    queued: true,
+    message: {
+      id: params.clientMsgId,
+      threadId: params.id,
+      text: params.text,
+      attachments: [],
+      options: params.options ?? { access: "edit" },
+      state: "queued",
+      createdAt: 2000,
+    },
+  }));
+  script.on("queue.remove", (params) => {
+    removedCalls.push(params);
+    return {};
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  try {
+    const first = await store.send("t1", "Queued one");
+    const second = await store.send("t1", "Queued two");
+    assert.equal(first.ok, true);
+    assert.equal(first.queued, true);
+    assert.equal(second.ok, true);
+    assert.equal(second.queued, true);
+
+    // Sending while running lands in openThread.queued without adding a timeline pending entry.
+    assert.equal((store.getSnapshot().pending.t1 ?? []).length, 0);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.text),
+      ["Queued one", "Queued two"],
+    );
+
+    // queue.remove removes the second queued message.
+    await store.removeQueued("t1", second.clientMsgId);
+    assert.deepEqual(removedCalls, [
+      { threadId: "t1", messageId: second.clientMsgId },
+    ]);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      [first.clientMsgId],
+    );
+
+    // When the first queued message's turn starts, its stored user-message item removes it from queued.
+    script.push([
+      {
+        epoch: "e1",
+        seq: 2,
+        prev: 1,
+        op: "item-upsert",
+        item: {
+          id: "u-queued-1",
+          threadId: "t1",
+          seq: 1,
+          turn: 2,
+          status: "completed",
+          type: "user-message",
+          text: "Queued one",
+          attachments: [],
+          clientMsgId: first.clientMsgId,
+          createdAt: 3000,
+          updatedAt: 3000,
+        },
+      },
+    ]);
+    assert.deepEqual(store.getSnapshot().openThread?.queued, []);
+    assert.equal(store.getSnapshot().openThread?.items.length, 1);
+    assert.equal(store.getSnapshot().openThread?.items[0].id, "u-queued-1");
+  } finally {
+    store.dispose();
+  }
+});
+
+test("a refused send while running keeps nothing in the queue or pending", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { state: "running", turn: 1 });
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.send", () => {
+    throw new SessionsError(
+      "invalid",
+      "Message text must be between 1 and 20000 characters.",
+    );
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  try {
+    const res = await store.send("t1", "x".repeat(20_001));
+    assert.equal(res.ok, false);
+    assert.equal(
+      res.error,
+      "Message text must be between 1 and 20000 characters.",
+    );
+    assert.deepEqual(store.getSnapshot().openThread?.queued, []);
+    assert.equal((store.getSnapshot().pending.t1 ?? []).length, 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("demo client queues while running, removes queued entries, and transitions a queued thread to idle when emptied", async () => {
+  const demo = createDemoClient({ stepMs: 0, seed: false });
+  const store = createSessionsStore(demo);
+  await store.start();
+  try {
+    const project = await store.addProject("/tmp/queue-demo");
+    const thread = await store.createThread({
+      projectId: project.id,
+      agent: "claude",
+      access: "ask",
+      title: "Queue flow",
+    });
+    await store.openThread(thread.id);
+
+    // Start a turn that pauses on an approval so the thread stays running.
+    await store.send(thread.id, "ask bash\nsay first done");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const approval = store
+      .getSnapshot()
+      .openThread?.items.find((i) => i.type === "approval");
+    assert.ok(approval, "approval item created");
+
+    // Queue two messages while the turn is active, then remove the first one.
+    const q1 = await store.send(thread.id, "say dropped");
+    const q2 = await store.send(thread.id, "say second done");
+    assert.equal(q1.ok, true);
+    assert.equal(q1.queued, true);
+    assert.equal(q2.ok, true);
+    assert.equal(q2.queued, true);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      [q1.clientMsgId, q2.clientMsgId],
+    );
+
+    await store.removeQueued(thread.id, q1.clientMsgId);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      [q2.clientMsgId],
+    );
+
+    // Approve turn 1 -> turn 1 finishes and queued message q2 auto-starts and leaves queued.
+    await store.answerApproval(thread.id, approval.id, "allow-once");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const open = store.getSnapshot().openThread;
+    assert.ok(open);
+    assert.deepEqual(open.queued, []);
+    assert.ok(
+      open.items.some(
+        (i) => i.type === "assistant-message" && i.text === "second done",
+      ),
+    );
+  } finally {
+    store.dispose();
+    demo.shutdown();
+  }
+
+  // Removing the last queued message from a seeded `queued` thread moves it back to `idle`.
+  const seeded = createDemoClient({ stepMs: 0 });
+  const seededStore = createSessionsStore(seeded);
+  await seededStore.start();
+  try {
+    await seededStore.openThread("demo-thread-queued");
+    const msg = seededStore.getSnapshot().openThread?.queued[0];
+    assert.ok(msg);
+    await seededStore.removeQueued("demo-thread-queued", msg.id);
+    assert.equal(
+      seededStore
+        .getSnapshot()
+        .threads.find((t) => t.id === "demo-thread-queued")?.state,
+      "idle",
+    );
+  } finally {
+    seededStore.dispose();
+    seeded.shutdown();
+  }
+});
