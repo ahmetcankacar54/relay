@@ -7,7 +7,7 @@ use crate::provider::TurnEnd;
 
 use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
-use super::{Engine, EngineError, map_store_err};
+use super::{Engine, EngineError, forget_of, forget_threads, map_store_err};
 
 impl Engine {
     pub fn add_project(&self, path: &Path) -> Result<Project, EngineError> {
@@ -40,6 +40,7 @@ impl Engine {
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), EngineError> {
         let mut launches = Vec::new();
+        let forget;
         {
             let mut core = self.lock_core();
             if core.removing_projects.contains(project_id) {
@@ -129,6 +130,10 @@ impl Engine {
                 core.removing.remove(tid);
             }
             core.removing_projects.remove(project_id);
+            forget = thread_ids
+                .iter()
+                .filter_map(|tid| forget_of(&core, tid))
+                .collect::<Vec<_>>();
 
             let remove_res = core
                 .store()?
@@ -159,6 +164,8 @@ impl Engine {
         for launch in launches {
             spawn_turn(launch);
         }
+        // Its threads' turns have ended: their providers end what they still run for them.
+        forget_threads(forget);
         Ok(())
     }
 

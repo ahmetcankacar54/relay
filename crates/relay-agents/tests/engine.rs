@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use relay_agents::approval;
 use relay_agents::engine::{
-    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage, NewThread, Replay,
-    STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded, ThreadPatch,
+    Engine, EngineError, FLUSH_EVERY, FORGET_WAIT, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage,
+    NewThread, Replay, STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
+    ThreadPatch,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
@@ -4071,4 +4072,163 @@ fn a_waiting_full_message_starts_by_itself_after_a_turn_that_completes() {
         vec!["m-hold", "m-full"]
     );
     engine.shutdown();
+}
+
+/// What a [`ForgetSpy`] does when asked to forget a thread, after recording the call.
+#[derive(Clone, Copy)]
+enum ForgetThen {
+    Return,
+    Panic,
+    Block(Duration),
+}
+
+/// Each `forget_thread` call: the native id, and whether a turn was running then.
+type Forgotten = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// A fake provider that records `forget_thread` calls and whether a turn was running then.
+struct ForgetSpy {
+    inner: FakeProvider,
+    in_turn: AtomicBool,
+    forgotten: Forgotten,
+    then: ForgetThen,
+}
+
+impl Provider for ForgetSpy {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.in_turn.store(true, Ordering::SeqCst);
+        let end = self.inner.run_turn(request, sink, stop);
+        self.in_turn.store(false, Ordering::SeqCst);
+        end
+    }
+
+    fn forget_thread(&self, native_id: &str) {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .push((native_id.to_owned(), self.in_turn.load(Ordering::SeqCst)));
+        match self.then {
+            ForgetThen::Return => {}
+            ForgetThen::Panic => panic!("forget_thread failed on purpose"),
+            ForgetThen::Block(how_long) => std::thread::sleep(how_long),
+        }
+    }
+}
+
+fn forget_spy_engine(dir: &Path, then: ForgetThen) -> (Arc<Engine>, Forgotten) {
+    let forgotten: Forgotten = Arc::new(Mutex::new(Vec::new()));
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(ForgetSpy {
+            inner: FakeProvider::new(Duration::from_millis(5)),
+            in_turn: AtomicBool::new(false),
+            forgotten: Arc::clone(&forgotten),
+            then,
+        }),
+    );
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    (Engine::new(store, providers).unwrap(), forgotten)
+}
+
+/// Starts a turn that runs until it is stopped, and returns the thread's native id.
+fn start_waiting_turn(engine: &Engine, sub: &Subscription, thread_id: &str) -> String {
+    engine.send(thread_id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread_id && t.state == ThreadState::Running),
+    );
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let native = engine
+            .with_store(|s| s.thread(thread_id))
+            .unwrap()
+            .and_then(|t| t.native_id);
+        if let Some(native) = native {
+            return native;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn never reported its native id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn removing_a_thread_asks_its_provider_to_forget_it_once_after_its_turn_ended() {
+    let tmp = tempdir().unwrap();
+    let (engine, forgotten) = forget_spy_engine(tmp.path(), ForgetThen::Return);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Forget"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let native = start_waiting_turn(&engine, &sub, &thread.id);
+
+    engine.remove_thread(&thread.id).unwrap();
+    assert_eq!(*forgotten.lock().unwrap(), vec![(native, false)]);
+
+    // A thread that never ran a turn has no native id: there is nothing to forget.
+    let fresh = engine
+        .create_thread(new_thread(&project.id, "Fresh"))
+        .unwrap();
+    engine.remove_thread(&fresh.id).unwrap();
+    assert_eq!(forgotten.lock().unwrap().len(), 1);
+
+    // Removing a project forgets each of its threads.
+    let other = engine
+        .create_thread(new_thread(&project.id, "In project"))
+        .unwrap();
+    let other_native = start_waiting_turn(&engine, &sub, &other.id);
+    engine.remove_project(&project.id).unwrap();
+    assert_eq!(forgotten.lock().unwrap()[1], (other_native, false));
+    assert_eq!(forgotten.lock().unwrap().len(), 2);
+    engine.shutdown();
+}
+
+#[test]
+fn a_provider_that_panics_or_blocks_in_forget_thread_never_fails_or_holds_the_removal() {
+    for then in [
+        ForgetThen::Panic,
+        ForgetThen::Block(Duration::from_secs(20)),
+    ] {
+        let tmp = tempdir().unwrap();
+        let (engine, forgotten) = forget_spy_engine(tmp.path(), then);
+        let project = engine.add_project(tmp.path()).unwrap();
+        let thread = engine
+            .create_thread(new_thread(&project.id, "Forget"))
+            .unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+        start_waiting_turn(&engine, &sub, &thread.id);
+
+        let started = Instant::now();
+        engine.remove_thread(&thread.id).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < FORGET_WAIT + Duration::from_secs(2),
+            "the removal took {took:?}"
+        );
+        assert_eq!(forgotten.lock().unwrap().len(), 1);
+        assert!(
+            engine
+                .with_store(|s| s.thread(&thread.id))
+                .unwrap()
+                .is_none()
+        );
+        recv_until(
+            &sub,
+            WAIT_TIMEOUT,
+            |env| matches!(&env.op, Op::ThreadRemove { id } if id == &thread.id),
+        );
+        engine.shutdown();
+    }
 }

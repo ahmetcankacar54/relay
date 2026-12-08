@@ -991,6 +991,31 @@ impl Provider for AntigravityProvider {
         end_result
     }
 
+    /// Ends the `agy acp` process holding a removed thread's session now, rather than at the idle
+    /// limit. Ending it signals its whole process group.
+    fn forget_thread(&self, native_id: &str) {
+        let held: Vec<(String, Arc<ProcessHandle>)> = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .threads
+                .iter()
+                .map(|(tid, slot)| (tid.clone(), Arc::clone(&slot.handle)))
+                .collect()
+        };
+        for (thread_id, handle) in held {
+            let holds = handle
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_id
+                .as_deref()
+                == Some(native_id);
+            if holds && let Some(removed) = self.shared.remove_if_same(&thread_id, &handle) {
+                removed.close();
+            }
+        }
+    }
+
     fn shutdown(&self) {
         let handles: Vec<Arc<ProcessHandle>> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());

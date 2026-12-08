@@ -12,7 +12,7 @@ use super::subscriptions::removal_audience;
 use super::turns::spawn_turn;
 use super::{
     ALL_AGENTS, AgentAvailability, Core, Engine, EngineError, StateSnapshot, ThreadPatch,
-    ThreadSnapshot, map_store_err,
+    ThreadSnapshot, forget_of, forget_threads, map_store_err,
 };
 
 pub(super) struct CachedModels {
@@ -345,6 +345,7 @@ impl Engine {
         thread_id: &str,
     ) -> Result<(), EngineError> {
         let mut launches = Vec::new();
+        let forget;
         {
             let mut core = self.lock_core();
             let thread = load_visible_thread(&core, caller, thread_id)?;
@@ -391,6 +392,7 @@ impl Engine {
             }
 
             core.removing.remove(thread_id);
+            forget = forget_of(&core, thread_id);
             let remove_res = core
                 .store()?
                 .remove_thread(thread_id)
@@ -415,6 +417,8 @@ impl Engine {
         for launch in launches {
             spawn_turn(launch);
         }
+        // Its turn has ended: the provider ends whatever it still runs for the thread.
+        forget_threads(forget.into_iter().collect());
         Ok(())
     }
 }

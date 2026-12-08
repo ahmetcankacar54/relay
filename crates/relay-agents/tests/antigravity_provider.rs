@@ -546,6 +546,15 @@ while True:
             recv()
             time.sleep(60)
 
+        elif scenario == "bg-child":
+            # Leaves a command running in the background (in this process's group) and ends
+            # the turn.
+            sub = subprocess.Popen(["sleep", "300"])
+            with open(child_pid_file, "w") as f:
+                f.write(str(sub.pid))
+            msg_chunk(sid, "Started a server.")
+            send({"id": req_id, "result": {"stopReason": "end_turn"}})
+
         elif scenario == "die":
             msg_chunk(sid, "Halfway...")
             sys.stderr.write("fatal agy crash\n")
@@ -2007,6 +2016,100 @@ fn idle_timeout_ends_per_thread_process_and_next_turn_resumes() {
             .any(|m| m["method"] == "session/resume" && m["params"]["sessionId"] == sid)
     );
 
+    provider.shutdown();
+}
+
+/// Kills every `agy` process and the background command the stand-in started when dropped, so
+/// a failed assertion leaves nothing running.
+struct AgyReaper<'a>(&'a Harness);
+
+impl Drop for AgyReaper<'_> {
+    fn drop(&mut self) {
+        let child = std::fs::read_to_string(&self.0.child_pid_file).unwrap_or_default();
+        for pid in self
+            .0
+            .pids()
+            .into_iter()
+            .chain(Some(child.trim().to_owned()).filter(|p| !p.is_empty()))
+        {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[test]
+fn forget_thread_ends_that_threads_process_and_its_background_command_and_no_other() {
+    let h = Harness::new();
+    let _reap = AgyReaper(&h);
+    let provider = h.provider();
+
+    let sink_a = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-a", "bg-child", None, AccessMode::Ask),
+            &sink_a,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let sink_b = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-b", "hello", None, AccessMode::Ask),
+            &sink_b,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let native = |sink: &RecordingSink| {
+        sink.recorded()
+            .into_iter()
+            .find_map(|e| match e {
+                Recorded::NativeId(id) => Some(id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (sid_a, sid_b) = (native(&sink_a), native(&sink_b));
+    assert_ne!(sid_a, sid_b);
+    let pids = h.pids();
+    assert_eq!(pids.len(), 2);
+    let child = std::fs::read_to_string(&h.child_pid_file).unwrap();
+    assert!(process_alive(&pids[0]) && process_alive(&pids[1]));
+    assert!(process_alive(&child));
+
+    // An id no process holds changes nothing.
+    provider.forget_thread("agy-sess-unknown");
+    thread::sleep(Duration::from_millis(100));
+    assert!(process_alive(&pids[0]) && process_alive(&pids[1]));
+
+    // Without waiting for the idle limit: thread a's process ends, and with its process group
+    // the command it left running; thread b's process stays.
+    provider.forget_thread(&sid_a);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (process_alive(&pids[0]) || process_alive(&child)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!process_alive(&pids[0]), "thread a's process must end");
+    assert!(
+        !process_alive(&child),
+        "a command in its process group must end with it"
+    );
+    assert!(process_alive(&pids[1]), "thread b's process must stay");
+
+    // Thread b still runs on its process.
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-b", "again", Some(&sid_b), AccessMode::Ask),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    assert_eq!(h.pids().len(), 2);
     provider.shutdown();
 }
 

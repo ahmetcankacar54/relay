@@ -1,13 +1,14 @@
 //! Codex provider backed by one long-lived `codex app-server` JSON-RPC process.
 //!
-//! Protocol verified against `codex-cli 0.167.0` (`codex app-server generate-ts`).
+//! Protocol verified against `codex-cli 0.167.0` (`codex app-server generate-ts`, and
+//! `generate-json-schema --experimental` for the experimental API this client opts into).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -35,8 +36,17 @@ const TURN_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum pages fetched from `model/list`.
 const MODEL_PAGES: usize = 20;
-/// How long to wait for `turn/completed` after sending `turn/interrupt` before ending the server.
+/// How long a stop may take on the server: the wait for `turn/completed` after `turn/interrupt`
+/// and the clean of the commands the turn left running, together.
 pub const DEFAULT_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(8);
+/// The part of the interrupt limit (one in this many) kept for the clean: the wait for the turn
+/// to end on the server stops that much earlier.
+const CLEAN_SHARE_DIVISOR: u32 = 4;
+/// Longest wait for the clean of a removed thread's commands.
+const FORGET_CLEAN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Ends the commands (Codex calls them background terminals) a thread started. Needs the
+/// experimental API.
+const CLEAN_METHOD: &str = "thread/backgroundTerminals/clean";
 /// How long the app-server may sit idle with no running turns before being ended.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Polling interval inside the turn loop for non-blocking prompt answers and stop checks.
@@ -51,6 +61,7 @@ const TRANSPORT_ENDED_TEXT: &str = "Codex stopped unexpectedly before the turn f
 const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.";
 const NO_ALLOW_DECISION_TEXT: &str =
     "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
+const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns.";
 
 /// Why a wait for an answer ended without one.
 enum Unanswered {
@@ -73,10 +84,29 @@ enum ServerMsg {
     Closed,
 }
 
+/// How did a clean of a thread's commands end.
+enum Cleaned {
+    Done,
+    /// The server is closed, which ends its commands.
+    ServerGone,
+    /// Refused, unanswered in time, or not sent.
+    Failed,
+}
+
+/// The turns running on one app-server.
+#[derive(Default)]
+struct RunningTurns {
+    count: usize,
+    /// Set when a clean could not be done while other turns ran: the server is closed (which
+    /// ends its commands) when the last of them ends.
+    close_when_done: bool,
+}
+
 struct SessionInner {
     rpc: RpcClient,
     loaded_threads: Mutex<HashSet<String>>,
     turns: Mutex<HashMap<String, mpsc::SyncSender<ServerMsg>>>,
+    running: Mutex<RunningTurns>,
 }
 
 impl SessionInner {
@@ -99,6 +129,10 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, RunningTurns> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn register_turn(
@@ -205,15 +239,50 @@ impl ProviderShared {
 
 struct ActiveOpGuard {
     shared: Arc<ProviderShared>,
+    /// For a turn: the server it is counted as running on.
+    turn_on: Option<Arc<ServerSession>>,
+}
+
+impl ActiveOpGuard {
+    /// Counts an operation on `server`, and a running turn when `turn`. Called with the state
+    /// lock held, so a decision to close the server sees every turn that may use it.
+    fn new(
+        shared: &Arc<ProviderShared>,
+        state: &mut ProviderState,
+        server: &Arc<ServerSession>,
+        turn: bool,
+    ) -> Self {
+        state.active_ops += 1;
+        state.idle_since = None;
+        if turn {
+            server.inner.running().count += 1;
+        }
+        Self {
+            shared: Arc::clone(shared),
+            turn_on: turn.then(|| Arc::clone(server)),
+        }
+    }
 }
 
 impl Drop for ActiveOpGuard {
     fn drop(&mut self) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_ops = state.active_ops.saturating_sub(1);
-        if state.active_ops == 0 && state.server.is_some() {
-            state.idle_since = Some(Instant::now());
-            self.shared.cv.notify_all();
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_ops = state.active_ops.saturating_sub(1);
+            if state.active_ops == 0 && state.server.is_some() {
+                state.idle_since = Some(Instant::now());
+                self.shared.cv.notify_all();
+            }
+        }
+        if let Some(server) = self.turn_on.take() {
+            let close = {
+                let mut running = server.inner.running();
+                running.count = running.count.saturating_sub(1);
+                running.count == 0 && running.close_when_done
+            };
+            if close {
+                server.close();
+            }
         }
     }
 }
@@ -273,9 +342,11 @@ impl CodexProvider {
         }
     }
 
+    /// The running server, or a new one. `turn` counts the caller as a turn running on it.
     fn acquire_server(
         &self,
         stop: Option<&Stop>,
+        turn: bool,
     ) -> Result<(Arc<ServerSession>, ActiveOpGuard), String> {
         // Fast path: reuse an already-running, healthy server.
         {
@@ -285,14 +356,8 @@ impl CodexProvider {
             }
             if let Some(server) = state.server.as_ref().filter(|s| !s.inner.rpc.is_closed()) {
                 let server = Arc::clone(server);
-                state.active_ops += 1;
-                state.idle_since = None;
-                return Ok((
-                    server,
-                    ActiveOpGuard {
-                        shared: Arc::clone(&self.shared),
-                    },
-                ));
+                let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, turn);
+                return Ok((server, guard));
             }
         }
 
@@ -305,14 +370,8 @@ impl CodexProvider {
             }
             if let Some(server) = state.server.as_ref().filter(|s| !s.inner.rpc.is_closed()) {
                 let server = Arc::clone(server);
-                state.active_ops += 1;
-                state.idle_since = None;
-                return Ok((
-                    server,
-                    ActiveOpGuard {
-                        shared: Arc::clone(&self.shared),
-                    },
-                ));
+                let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, turn);
+                return Ok((server, guard));
             }
             state.server.take()
         };
@@ -330,14 +389,8 @@ impl CodexProvider {
             return Err("Codex provider is shut down.".to_owned());
         }
         state.server = Some(Arc::clone(&session));
-        state.active_ops += 1;
-        state.idle_since = None;
-        Ok((
-            session,
-            ActiveOpGuard {
-                shared: Arc::clone(&self.shared),
-            },
-        ))
+        let guard = ActiveOpGuard::new(&self.shared, &mut state, &session, turn);
+        Ok((session, guard))
     }
 
     fn start_server(&self, stop: Option<&Stop>) -> Result<Arc<ServerSession>, String> {
@@ -346,12 +399,15 @@ impl CodexProvider {
         let rpc = RpcClient::spawn(&self.exe, &args, &cwd, self.env.clone(), Dialect::Bare)
             .map_err(|err| format!("Could not start Codex app-server: {err}"))?;
 
+        // The experimental API is what offers `thread/backgroundTerminals/clean`, so a stopped
+        // turn can end the commands it started.
         let init_params = json!({
             "clientInfo": {
                 "name": "relay",
                 "title": "Relay",
                 "version": env!("CARGO_PKG_VERSION"),
-            }
+            },
+            "capabilities": { "experimentalApi": true },
         });
         match self.call(&rpc, "initialize", init_params, HANDSHAKE_TIMEOUT, stop) {
             Ok(_) => {}
@@ -373,6 +429,7 @@ impl CodexProvider {
             rpc,
             loaded_threads: Mutex::new(HashSet::new()),
             turns: Mutex::new(HashMap::new()),
+            running: Mutex::new(RunningTurns::default()),
         });
 
         let dispatch_inner = Arc::clone(&inner);
@@ -394,6 +451,230 @@ impl CodexProvider {
     fn reset_server(&self, server: &Arc<ServerSession>) {
         self.shared.clear_server_if_same(&server.inner);
         server.close();
+    }
+
+    /// The part of the interrupt limit kept for the clean after a stopped turn.
+    fn clean_share(&self) -> Duration {
+        self.interrupt_timeout / CLEAN_SHARE_DIVISOR
+    }
+
+    /// Asks the server to end the commands `thread_id` left running and waits for its answer
+    /// until `deadline`, or until the provider shuts down (which closes the server).
+    fn clean_terminals(
+        &self,
+        server: &Arc<ServerSession>,
+        thread_id: &str,
+        deadline: Instant,
+    ) -> Cleaned {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let answer = request_in_background(
+            &server.inner,
+            CLEAN_METHOD,
+            json!({ "threadId": thread_id }),
+            left,
+        );
+        loop {
+            if self.shutting_down() {
+                return Cleaned::ServerGone;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Cleaned::Failed;
+            };
+            match answer.recv_timeout(left.min(LOOP_POLL)) {
+                Ok(Ok(_)) => return Cleaned::Done,
+                Ok(Err(RpcError::Closed(_) | RpcError::Io(_))) if server.inner.rpc.is_closed() => {
+                    return Cleaned::ServerGone;
+                }
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Cleaned::Failed,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// After a clean failed: closes `server` now (which ends its commands) when no other turn
+    /// runs on it, else takes it out of use and has it closed when its last running turn ends.
+    /// `own` is how many of the turns counted on it are the caller's. Never ends another turn.
+    /// Whether it was closed now.
+    fn close_or_defer(&self, server: &Arc<ServerSession>, own: usize) -> bool {
+        let close_now = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut running = server.inner.running();
+            let close_now = running.count <= own;
+            if !close_now {
+                running.close_when_done = true;
+            }
+            // Out of use either way: a later turn starts a new server and resumes its thread.
+            if state
+                .server
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.inner, &server.inner))
+            {
+                state.server = None;
+                state.idle_since = None;
+            }
+            close_now
+        };
+        if close_now {
+            server.close();
+        }
+        close_now
+    }
+
+    /// Ends the commands a turn that was stopped left running in its thread, with the fallback
+    /// when that cannot be done.
+    fn clean_after_stop(
+        &self,
+        server: &Arc<ServerSession>,
+        thread_id: &str,
+        deadline: Instant,
+        sink: &dyn Sink,
+    ) {
+        match self.clean_terminals(server, thread_id, deadline) {
+            Cleaned::Done => {}
+            Cleaned::ServerGone => self.reset_server(server),
+            Cleaned::Failed => {
+                if !self.close_or_defer(server, 1) {
+                    let key = "notice:stop-left-running".to_owned();
+                    let notice = ItemKind::Notice {
+                        level: NoticeLevel::Warning,
+                        code: "stop-left-running".to_owned(),
+                        text: STOP_LEFT_RUNNING_TEXT.to_owned(),
+                    };
+                    sink.event(ProviderEvent::Started {
+                        key: key.clone(),
+                        kind: notice.clone(),
+                    });
+                    sink.event(ProviderEvent::Updated {
+                        key,
+                        kind: notice,
+                        status: ItemStatus::Completed,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Sends `turn/interrupt` without blocking the turn loop on the write.
+    fn send_interrupt(
+        &self,
+        server: &Arc<ServerSession>,
+        state: &TurnState,
+    ) -> mpsc::Receiver<Result<Value, RpcError>> {
+        request_in_background(
+            &server.inner,
+            "turn/interrupt",
+            json!({ "threadId": state.thread_id, "turnId": state.turn_id }),
+            self.interrupt_timeout,
+        )
+    }
+
+    /// Follows a started turn to its end. `interrupt_deadline` is set when Stop came before the
+    /// turn's id did, with `interrupt` the `turn/interrupt` already sent.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_turn(
+        &self,
+        server: &Arc<ServerSession>,
+        rx: &mpsc::Receiver<ServerMsg>,
+        state: &mut TurnState,
+        sink: &dyn Sink,
+        stop: &Stop,
+        mut interrupt_deadline: Option<Instant>,
+        mut interrupt: Option<mpsc::Receiver<Result<Value, RpcError>>>,
+    ) -> TurnEnding {
+        // Whether the server answered `turn/interrupt` (even with an error: it is responsive).
+        let mut interrupt_answered = false;
+        loop {
+            if stop.is_set() && interrupt_deadline.is_none() {
+                interrupt_deadline = Some(Instant::now() + self.interrupt_timeout);
+                // Cancel any waiting prompts immediately so the server can unwind the turn.
+                state.cancel_all_prompts(&server.inner.rpc);
+                if !state.turn_id.is_empty() {
+                    interrupt = Some(self.send_interrupt(server, state));
+                }
+            }
+
+            if let Some(answer) = &interrupt {
+                match answer.try_recv() {
+                    Ok(result) => {
+                        interrupt_answered = matches!(result, Ok(_) | Err(RpcError::Server { .. }));
+                        interrupt = None;
+                    }
+                    Err(TryRecvError::Disconnected) => interrupt = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+
+            // The wait for the turn to end leaves the last part of the limit to the clean.
+            let wait_until = interrupt_deadline
+                .map(|deadline| deadline.checked_sub(self.clean_share()).unwrap_or(deadline));
+            if let (Some(deadline), Some(until)) = (interrupt_deadline, wait_until)
+                && Instant::now() >= until
+            {
+                if interrupt_answered {
+                    // The server took the interrupt but never said the turn ended: still end the
+                    // commands the turn started.
+                    return TurnEnding {
+                        end: TurnEnd::Interrupted,
+                        clean_by: Some(deadline),
+                    };
+                }
+                self.reset_server(server);
+                return TurnEnding {
+                    end: TurnEnd::Interrupted,
+                    clean_by: None,
+                };
+            }
+
+            // Poll owner replies without blocking the protocol reader or turn loop.
+            state.poll_prompts(&server.inner.rpc, sink, stop.is_set());
+
+            let wait = match wait_until {
+                Some(until) => until
+                    .saturating_duration_since(Instant::now())
+                    .min(LOOP_POLL),
+                None => LOOP_POLL,
+            };
+
+            match rx.recv_timeout(wait) {
+                Ok(ServerMsg::Notification { method, params }) => {
+                    if let Some(end) = state.handle_notification(&method, &params, sink) {
+                        // A turn that ends after Stop, however it ends, has its commands ended.
+                        return TurnEnding {
+                            end,
+                            clean_by: interrupt_deadline,
+                        };
+                    }
+                }
+                Ok(ServerMsg::Request { id, method, params }) => {
+                    state.handle_request(
+                        id,
+                        &method,
+                        &params,
+                        &server.inner.rpc,
+                        sink,
+                        stop.is_set(),
+                    );
+                }
+                Ok(ServerMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                    // A closed server has ended its commands.
+                    self.reset_server(server);
+                    let end = if interrupt_deadline.is_some() {
+                        TurnEnd::Interrupted
+                    } else {
+                        TurnEnd::Failed(Failure {
+                            class: FailureClass::Transport,
+                            text: TRANSPORT_ENDED_TEXT.to_owned(),
+                            resets_at: None,
+                        })
+                    };
+                    return TurnEnding {
+                        end,
+                        clean_by: None,
+                    };
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 
     fn shutting_down(&self) -> bool {
@@ -497,7 +778,7 @@ impl Provider for CodexProvider {
     }
 
     fn models(&self, _account_id: Option<&str>) -> Vec<Model> {
-        let Ok((server, _guard)) = self.acquire_server(None) else {
+        let Ok((server, _guard)) = self.acquire_server(None, false) else {
             return Vec::new();
         };
 
@@ -552,7 +833,7 @@ impl Provider for CodexProvider {
             });
         };
 
-        let (server, _op_guard) = match self.acquire_server(Some(stop)) {
+        let (server, _op_guard) = match self.acquire_server(Some(stop), true) {
             Ok(pair) => pair,
             Err(_) if stop.is_set() => return TurnEnd::Interrupted,
             Err(text) => {
@@ -643,7 +924,7 @@ impl Provider for CodexProvider {
         }
 
         // Register before `turn/start` so early notifications are buffered and never lost.
-        let (rx, _turn_reg) = server.register_turn(&native_id);
+        let (rx, turn_reg) = server.register_turn(&native_id);
 
         let mut turn_params = Map::new();
         turn_params.insert("threadId".to_owned(), json!(native_id));
@@ -715,76 +996,55 @@ impl Provider for CodexProvider {
         drop(turn_start);
 
         let mut state = TurnState::new(native_id, turn_id);
+        let mut interrupt = None;
         if interrupt_deadline.is_some() && !state.turn_id.is_empty() {
-            send_interrupt_async(
-                Arc::clone(&server.inner),
-                state.thread_id.clone(),
-                state.turn_id.clone(),
-                self.interrupt_timeout,
-            );
+            interrupt = Some(self.send_interrupt(&server, &state));
         }
 
-        loop {
-            if stop.is_set() && interrupt_deadline.is_none() {
-                interrupt_deadline = Some(Instant::now() + self.interrupt_timeout);
-                // Cancel any waiting prompts immediately so the server can unwind the turn.
-                state.cancel_all_prompts(&server.inner.rpc);
-                if !state.turn_id.is_empty() {
-                    send_interrupt_async(
-                        Arc::clone(&server.inner),
-                        state.thread_id.clone(),
-                        state.turn_id.clone(),
-                        self.interrupt_timeout,
-                    );
-                }
+        let ending = self.drive_turn(
+            &server,
+            &rx,
+            &mut state,
+            sink,
+            stop,
+            interrupt_deadline,
+            interrupt,
+        );
+        // The turn has returned: what the server still sends for its thread (the commands the
+        // clean ends complete as failed) is dropped quietly, and its requests are cancelled.
+        drop(rx);
+        drop(turn_reg);
+        if let Some(deadline) = ending.clean_by {
+            self.clean_after_stop(&server, &state.thread_id, deadline, sink);
+        }
+        ending.end
+    }
+
+    /// Ends the commands a removed thread left running, so nothing it started outlives it.
+    fn forget_thread(&self, native_id: &str) {
+        let (server, _op_guard) = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return;
             }
-
-            if let Some(deadline) = interrupt_deadline
-                && Instant::now() >= deadline
-            {
-                self.reset_server(&server);
-                return TurnEnd::Interrupted;
-            }
-
-            // Poll owner replies without blocking the protocol reader or turn loop.
-            state.poll_prompts(&server.inner.rpc, sink, stop.is_set());
-
-            let wait = match interrupt_deadline {
-                Some(deadline) => deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(LOOP_POLL),
-                None => LOOP_POLL,
+            // Without a running server, or on one that never held the thread, nothing of it runs.
+            let Some(server) = state
+                .server
+                .as_ref()
+                .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
+                .map(Arc::clone)
+            else {
+                return;
             };
-
-            match rx.recv_timeout(wait) {
-                Ok(ServerMsg::Notification { method, params }) => {
-                    if let Some(end) = state.handle_notification(&method, &params, sink) {
-                        return end;
-                    }
-                }
-                Ok(ServerMsg::Request { id, method, params }) => {
-                    state.handle_request(
-                        id,
-                        &method,
-                        &params,
-                        &server.inner.rpc,
-                        sink,
-                        stop.is_set(),
-                    );
-                }
-                Ok(ServerMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                    self.reset_server(&server);
-                    return if interrupt_deadline.is_some() {
-                        TurnEnd::Interrupted
-                    } else {
-                        TurnEnd::Failed(Failure {
-                            class: FailureClass::Transport,
-                            text: TRANSPORT_ENDED_TEXT.to_owned(),
-                            resets_at: None,
-                        })
-                    };
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+            let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
+            (server, guard)
+        };
+        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
+        match self.clean_terminals(&server, native_id, deadline) {
+            Cleaned::Done => {}
+            Cleaned::ServerGone => self.reset_server(&server),
+            Cleaned::Failed => {
+                self.close_or_defer(&server, 0);
             }
         }
     }
@@ -881,6 +1141,12 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                 "account/chatgptAuthTokens/refresh" | "attestation/generate" => {
                     let _ = inner.rpc.respond_error(id, -32601, SIGN_IN_REFUSED_MSG);
                 }
+                // Part of the experimental API: the server reads the time from the client.
+                "currentTime/read" => {
+                    let _ = inner
+                        .rpc
+                        .respond(id, json!({ "currentTimeAt": unix_seconds() }));
+                }
                 "mcpServer/elicitation/request" => {
                     let _ = inner.rpc.respond(
                         id,
@@ -955,21 +1221,37 @@ fn respond_cancelled(rpc: &RpcClient, id: Value, method: &str) {
     let _ = rpc.respond(id, payload);
 }
 
-fn send_interrupt_async(
-    inner: Arc<SessionInner>,
-    thread_id: String,
-    turn_id: String,
+/// How a turn ended, and until when the commands it started may be cleaned (set when it ended
+/// because Stop was set).
+struct TurnEnding {
+    end: TurnEnd,
+    clean_by: Option<Instant>,
+}
+
+/// Sends `method` from a thread of its own, so a write to a server that stopped reading never
+/// blocks the caller; the answer (or why there is none) arrives on the returned channel. A thread
+/// that could not be started gives a channel that is already disconnected.
+fn request_in_background(
+    inner: &Arc<SessionInner>,
+    method: &'static str,
+    params: Value,
     timeout: Duration,
-) {
+) -> mpsc::Receiver<Result<Value, RpcError>> {
+    let (tx, rx) = mpsc::channel();
+    let inner = Arc::clone(inner);
     let _ = thread::Builder::new()
-        .name("relay-codex-interrupt".to_owned())
+        .name("relay-codex-request".to_owned())
         .spawn(move || {
-            let _ = inner.rpc.request(
-                "turn/interrupt",
-                json!({ "threadId": thread_id, "turnId": turn_id }),
-                timeout,
-            );
+            let _ = tx.send(inner.rpc.request(method, params, timeout));
         });
+    rx
+}
+
+/// The current time for `currentTime/read`, in whole Unix seconds.
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 struct AccessOverrides {
@@ -1883,11 +2165,19 @@ impl TurnState {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let action_with_cwd = match (action.trim(), cwd) {
+                let mut action_with_cwd = match (action.trim(), cwd) {
                     (a, Some(folder)) if !a.is_empty() => format!("{a}\nFolder: {folder}"),
                     (_, Some(folder)) => format!("Folder: {folder}"),
                     (a, None) => a.to_owned(),
                 };
+                // With the experimental API a command may ask for more permissions at once;
+                // allowing it grants them, so they are shown.
+                if let Some(extra) = requested_permissions(&params["additionalPermissions"]) {
+                    action_with_cwd =
+                        format!("{action_with_cwd}\n\nAlso asks for these permissions:\n{extra}")
+                            .trim()
+                            .to_owned();
+                }
                 let detail = join_detail(&action_with_cwd, reason);
                 self.ask_decision(id, tool, detail, params, rpc, sink);
             }
@@ -2124,6 +2414,22 @@ fn permissions_response(choice: ApprovalChoice, requested: &Value) -> Value {
         ApprovalChoice::AllowSession => json!({ "permissions": granted, "scope": "session" }),
         ApprovalChoice::Deny => json!({ "permissions": {}, "scope": "turn" }),
     }
+}
+
+/// The permissions a request names (the fields that are set), as pretty JSON; `None` when it
+/// names none.
+fn requested_permissions(value: &Value) -> Option<String> {
+    let set: Map<String, Value> = value
+        .as_object()?
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if set.is_empty() {
+        return None;
+    }
+    let set = Value::Object(set);
+    Some(serde_json::to_string_pretty(&set).unwrap_or_else(|_| set.to_string()))
 }
 
 fn join_detail(action: &str, reason: &str) -> String {
