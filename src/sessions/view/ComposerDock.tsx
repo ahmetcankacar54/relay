@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { AlertCircle, Info, X } from "lucide-react";
 import type {
   ApprovalChoice,
@@ -9,12 +9,19 @@ import type {
 } from "../../../shared/sessions";
 import { Banner } from "@/components/Banner";
 import { Button } from "@/components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { useI18n } from "@/data/i18n";
 import { ApprovalCard } from "./ApprovalCard";
 import { failureBannerText } from "./labels";
 import { QuestionCard } from "./QuestionCard";
 
-/** First non-empty line of a queued message for the compact list above the composer. */
+const MAX_VISIBLE_QUEUED_CHIPS = 3;
+
+/** First non-empty line of a queued message for the compact row above the composer. */
 export function firstLineOf(text: string): string {
   const line = text
     .split(/\r?\n/)
@@ -75,6 +82,7 @@ export function ComposerDock({
   onTryAgain,
 }: ComposerDockProps) {
   const { t, language } = useI18n();
+  const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
 
   const oldestApproval = waitingApprovals[0];
   const oldestQuestion = waitingQuestions[0];
@@ -82,6 +90,12 @@ export function ComposerDock({
   const showInterrupted = threadState === "interrupted";
   const showQueued = queued.length > 0;
   const showQueuedContinue = showQueued && !running && !showInterrupted;
+  const visibleQueued = queued.slice(0, MAX_VISIBLE_QUEUED_CHIPS);
+  const overflowQueuedCount = Math.max(
+    0,
+    queued.length - MAX_VISIBLE_QUEUED_CHIPS,
+  );
+  const showQueuePopover = queuePopoverOpen && overflowQueuedCount > 0;
 
   if (
     !oldestApproval &&
@@ -129,61 +143,6 @@ export function ComposerDock({
       className="shrink-0 border-t border-border bg-background px-4 pt-2.5 pb-1 min-[720px]:px-6"
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
-        {showQueued && (
-          <div
-            data-slot="queued-messages"
-            className="overflow-hidden rounded-lg border border-border bg-card"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1.5">
-              <span className="text-2xs font-semibold text-muted-foreground">
-                {t("sessions.queued")}
-                {queued.length > 1 ? ` (${queued.length})` : ""}
-              </span>
-              {showQueuedContinue && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  data-slot="queued-continue"
-                  disabled={resuming}
-                  onClick={onResume}
-                >
-                  {t("sessions.continue")}
-                </Button>
-              )}
-            </div>
-            <ul className="divide-y divide-border">
-              {queued.map((msg) => (
-                <li
-                  key={msg.id}
-                  data-slot="queued-item"
-                  data-message-id={msg.id}
-                  className="flex items-center gap-2 px-3 py-1.5"
-                >
-                  <span
-                    data-slot="queued-text"
-                    className="min-w-0 flex-1 truncate text-xs text-foreground"
-                  >
-                    {firstLineOf(msg.text)}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    data-slot="queued-remove"
-                    aria-label={t("sessions.removeQueued")}
-                    title={t("sessions.removeQueued")}
-                    disabled={Boolean(removingQueuedIds[msg.id])}
-                    onClick={() => onRemoveQueued(msg.id)}
-                  >
-                    <X aria-hidden="true" className="size-3.5" />
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
         {showInterrupted && (
           <div
             role="status"
@@ -262,6 +221,128 @@ export function ComposerDock({
               error={approvalErrorFor(oldestApproval.id)}
               onDecide={onDecideApproval}
             />
+          </div>
+        )}
+
+        {showQueued && (
+          <div
+            data-slot="queued-messages"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <span className="shrink-0 text-2xs font-medium text-muted-foreground">
+              {t("sessions.queued")}
+            </span>
+            {visibleQueued.map((msg) => {
+              const summary = firstLineOf(msg.text);
+              return (
+                <div
+                  key={msg.id}
+                  data-slot="queued-item"
+                  data-message-id={msg.id}
+                  className="inline-flex h-7 max-w-[min(220px,100%)] min-w-0 items-center gap-1 rounded-sm border border-border bg-card pl-2.5 pr-1 text-xs text-foreground"
+                >
+                  <span
+                    data-slot="queued-text"
+                    title={summary}
+                    className="min-w-0 truncate"
+                  >
+                    {summary}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-slot="queued-remove"
+                    aria-label={t("sessions.removeQueued")}
+                    title={t("sessions.removeQueued")}
+                    disabled={Boolean(removingQueuedIds[msg.id])}
+                    onClick={() => onRemoveQueued(msg.id)}
+                  >
+                    <X aria-hidden="true" className="size-3" />
+                  </Button>
+                </div>
+              );
+            })}
+
+            {overflowQueuedCount > 0 && (
+              <Popover
+                open={showQueuePopover}
+                onOpenChange={setQueuePopoverOpen}
+              >
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-slot="queued-more"
+                    className="h-7 shrink-0 px-2 text-xs shadow-none"
+                  >
+                    {t("sessions.queuedMore", { count: overflowQueuedCount })}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  side="top"
+                  align="start"
+                  sideOffset={6}
+                  aria-label={t("sessions.queued")}
+                  data-slot="queued-popover"
+                  className="w-80 max-w-[calc(100vw-2rem)] overflow-hidden p-0"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2">
+                    <span className="text-xs font-semibold text-muted-foreground">
+                      {t("sessions.queued")} ({queued.length})
+                    </span>
+                  </div>
+                  <ul className="max-h-60 divide-y divide-border overflow-y-auto">
+                    {queued.map((msg) => {
+                      const summary = firstLineOf(msg.text);
+                      return (
+                        <li
+                          key={msg.id}
+                          data-slot="queued-popover-item"
+                          data-message-id={msg.id}
+                          className="flex items-center gap-2 px-3 py-1.5"
+                        >
+                          <span
+                            data-slot="queued-popover-text"
+                            title={summary}
+                            className="min-w-0 flex-1 truncate text-xs text-foreground"
+                          >
+                            {summary}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            data-slot="queued-popover-remove"
+                            aria-label={t("sessions.removeQueued")}
+                            title={t("sessions.removeQueued")}
+                            disabled={Boolean(removingQueuedIds[msg.id])}
+                            onClick={() => onRemoveQueued(msg.id)}
+                          >
+                            <X aria-hidden="true" className="size-3.5" />
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </PopoverContent>
+              </Popover>
+            )}
+
+            {showQueuedContinue && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-slot="queued-continue"
+                disabled={resuming}
+                onClick={onResume}
+                className="ml-auto shrink-0"
+              >
+                {t("sessions.continue")}
+              </Button>
+            )}
           </div>
         )}
       </div>

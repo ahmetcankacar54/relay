@@ -30,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
 import { ThreadStateMark } from "./StateMark";
@@ -76,6 +77,7 @@ export function ThreadList({
 
   const rowRefs = useRef(new Map<string, HTMLAnchorElement>());
   const canPickFolder = Boolean(store.client.pickFolder);
+  const draftKeys = useDraftKeys();
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), RELATIVE_TICK_MS);
@@ -207,7 +209,12 @@ export function ThreadList({
           >
             {thread.title || untitled}
           </span>
-          <ThreadStateMark thread={thread} nowMs={nowMs} t={t} />
+          <ThreadStateMark
+            thread={thread}
+            hasDraft={draftKeys.has(threadDraftKey(thread.id))}
+            nowMs={nowMs}
+            t={t}
+          />
         </a>
       </li>
     );

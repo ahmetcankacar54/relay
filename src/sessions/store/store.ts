@@ -19,6 +19,8 @@ import {
   type SessionsClient,
 } from "../client/types";
 import { randomUuid } from "../id";
+import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
+import { isActiveThreadState } from "../lib/threads";
 
 export interface PendingMessage {
   clientMsgId: string;
@@ -73,6 +75,7 @@ export interface SessionsState {
 export interface SendResult {
   clientMsgId: string;
   ok: boolean;
+  queued?: boolean;
   error?: string;
 }
 
@@ -328,6 +331,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           projects: upsertById(current.projects, env.project),
         };
       case "project-remove":
+        deleteDraft(newSessionDraftKey(env.id));
         return {
           ...current,
           cursor,
@@ -341,6 +345,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
         return { ...current, cursor, threads };
       }
       case "thread-remove": {
+        deleteDraft(threadDraftKey(env.id));
         const threads = current.threads.filter((t) => t.id !== env.id);
         const removingOpen = current.openThreadId === env.id;
         let pending = current.pending;
@@ -734,7 +739,10 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     }
   }
 
-  async function performSend(entry: PendingMessage): Promise<SendResult> {
+  async function performSend(
+    entry: PendingMessage,
+    trackedInPending: boolean,
+  ): Promise<SendResult> {
     try {
       const res = await client.call("thread.send", {
         id: entry.threadId,
@@ -747,11 +755,9 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
       });
 
       if (res.queued) {
-        const nextPending = removePendingEntry(
-          state.pending,
-          entry.threadId,
-          entry.clientMsgId,
-        );
+        const nextPending = trackedInPending
+          ? removePendingEntry(state.pending, entry.threadId, entry.clientMsgId)
+          : state.pending;
         let nextOpen = state.openThread;
         if (nextOpen && nextOpen.id === entry.threadId) {
           const alreadyStored = nextOpen.items.some(
@@ -768,21 +774,31 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
             };
           }
         }
-        setState({ ...state, pending: nextPending, openThread: nextOpen });
+        if (nextPending !== state.pending || nextOpen !== state.openThread) {
+          setState({ ...state, pending: nextPending, openThread: nextOpen });
+        }
       }
-      return { clientMsgId: entry.clientMsgId, ok: true };
+      return { clientMsgId: entry.clientMsgId, ok: true, queued: res.queued };
     } catch (error) {
       const message = errorText(error);
-      const list = state.pending[entry.threadId];
-      if (list) {
-        const idx = list.findIndex((p) => p.clientMsgId === entry.clientMsgId);
-        if (idx >= 0) {
-          const updated = [...list];
-          updated[idx] = { ...updated[idx], status: "failed", error: message };
-          setState({
-            ...state,
-            pending: { ...state.pending, [entry.threadId]: updated },
-          });
+      if (trackedInPending) {
+        const list = state.pending[entry.threadId];
+        if (list) {
+          const idx = list.findIndex(
+            (p) => p.clientMsgId === entry.clientMsgId,
+          );
+          if (idx >= 0) {
+            const updated = [...list];
+            updated[idx] = {
+              ...updated[idx],
+              status: "failed",
+              error: message,
+            };
+            setState({
+              ...state,
+              pending: { ...state.pending, [entry.threadId]: updated },
+            });
+          }
         }
       }
       return { clientMsgId: entry.clientMsgId, ok: false, error: message };
@@ -804,12 +820,21 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
       ...(options ? { options } : {}),
       status: "sending",
     };
-    const prev = state.pending[threadId] ?? [];
-    setState({
-      ...state,
-      pending: { ...state.pending, [threadId]: [...prev, entry] },
-    });
-    return performSend(entry);
+    const targetThread =
+      state.openThread?.id === threadId
+        ? (state.openThread.thread ??
+          state.threads.find((t) => t.id === threadId))
+        : state.threads.find((t) => t.id === threadId);
+    const trackPending =
+      !targetThread || !isActiveThreadState(targetThread.state);
+    if (trackPending) {
+      const prev = state.pending[threadId] ?? [];
+      setState({
+        ...state,
+        pending: { ...state.pending, [threadId]: [...prev, entry] },
+      });
+    }
+    return performSend(entry, trackPending);
   }
 
   async function retrySend(
@@ -832,7 +857,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
       ...state,
       pending: { ...state.pending, [threadId]: updated },
     });
-    return performSend(retrying);
+    return performSend(retrying, true);
   }
 
   function dismissPending(threadId: string, clientMsgId: string): void {
@@ -853,6 +878,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
 
   async function removeProject(id: string): Promise<void> {
     await client.call("project.remove", { id });
+    deleteDraft(newSessionDraftKey(id));
   }
 
   async function createThread(
@@ -871,6 +897,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
 
   async function removeThread(id: string): Promise<void> {
     await client.call("thread.remove", { id });
+    deleteDraft(threadDraftKey(id));
   }
 
   async function stop(threadId: string): Promise<void> {

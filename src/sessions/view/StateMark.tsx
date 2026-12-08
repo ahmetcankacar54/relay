@@ -1,3 +1,4 @@
+import { Pencil } from "lucide-react";
 import type { Thread } from "../../../shared/sessions";
 import type { T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
@@ -23,10 +24,12 @@ export function SessionSpinner({ className }: { className?: string }) {
 
 export function ThreadStateMark({
   thread,
+  hasDraft = false,
   nowMs,
   t,
 }: {
   thread: Pick<Thread, "state" | "unread" | "updatedAt">;
+  hasDraft?: boolean;
   nowMs: number;
   t: T;
 }) {
@@ -90,6 +93,20 @@ export function ThreadStateMark({
           aria-hidden="true"
           className="inline-block size-2 rounded-full bg-crit"
         />
+        <span className="sr-only">{label}</span>
+      </span>
+    );
+  }
+
+  if (hasDraft) {
+    const label = t("sessions.draft");
+    return (
+      <span
+        data-state-mark="draft"
+        title={label}
+        className="inline-flex shrink-0 items-center justify-center text-muted-foreground"
+      >
+        <Pencil aria-hidden="true" className="size-3" />
         <span className="sr-only">{label}</span>
       </span>
     );
