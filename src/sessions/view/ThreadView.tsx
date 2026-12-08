@@ -1723,6 +1723,7 @@ export function ThreadView({
 
                         {effectiveNewAccess && (
                           <AccessPicker
+                            agent={chosenAgentInfo.agent}
                             offers={newAccessOffers}
                             value={effectiveNewAccess}
                             returnMode={
@@ -2186,6 +2187,7 @@ export function ThreadView({
 
                 {threadAccessOffers.length > 0 && (
                   <AccessPicker
+                    agent={thread.agent}
                     offers={threadAccessOffers}
                     value={currentThreadDraft.access}
                     returnMode={threadReturnMode}

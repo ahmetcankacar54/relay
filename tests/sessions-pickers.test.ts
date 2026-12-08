@@ -665,72 +665,199 @@ function makeScriptedClient(config: {
   return { client, createdThreads, sentMessages, modelsCalls };
 }
 
-test("access picker lists only offered modes with action and enforcer notes in EN and TR", async () => {
+test("access picker shows each agent's own mode notes (never another's) and falls back to enforcer alone for unmapped pairs", async () => {
   const { AccessPickerContent } = await loadViews();
-  const codexOffers = CODEX_AGENT.capabilities.access;
-  const htmlEn = renderToStaticMarkup(
-    createElement(
-      I18nContext.Provider,
-      { value: i18nValue("en") },
-      createElement(AccessPickerContent, {
-        offers: codexOffers,
-        value: "edit",
-        onChoose() {},
-      }),
-    ),
+  const renderPicker = (
+    locale: "en" | "tr",
+    agent: Agent,
+    offers: AgentInfo["capabilities"]["access"],
+    value: AgentInfo["capabilities"]["access"][number]["mode"],
+  ) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue(locale) },
+        createElement(AccessPickerContent, {
+          agent,
+          offers,
+          value,
+          onChoose() {},
+        }),
+      ),
+    );
+
+  // Claude: all 6 offered modes, Claude's own notes, none of Codex's or Antigravity's.
+  const claudeEn = renderPicker(
+    "en",
+    "claude",
+    CLAUDE_AGENT.capabilities.access,
+    "read",
+  );
+  assert.equal((claudeEn.match(/data-slot="access-option"/g) ?? []).length, 6);
+  assert.match(
+    claudeEn,
+    /Plan mode: reads and plans, edits no file\. Commands its safety check approves can still run\. · Enforced by plan mode/,
+  );
+  assert.match(
+    claudeEn,
+    /Asks before edits, commands and network access\. · Enforced by approval prompts/,
+  );
+  assert.match(
+    claudeEn,
+    /Edits files and runs common file commands; asks before other commands\. · Enforced by approval prompts/,
+  );
+  assert.match(
+    claudeEn,
+    /Works without asking; its safety check reviews each action\. · Enforced by the agent’s classifier/,
+  );
+  assert.match(
+    claudeEn,
+    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+  );
+  assert.match(
+    claudeEn,
+    /Runs what your Claude Code settings already allow; refuses the rest without asking\. · Enforced by approval prompts/,
+  );
+  assert.doesNotMatch(
+    claudeEn,
+    /temporary folders|reading included|Codex itself|sandbox blocks every change|in its own folder|sandbox that cannot write|cannot write outside it/,
   );
 
-  // Only Codex's 5 offered modes appear; "refuse" is absent.
-  assert.equal((htmlEn.match(/data-slot="access-option"/g) ?? []).length, 5);
-  assert.doesNotMatch(htmlEn, /Refuse without asking/);
-  assert.doesNotMatch(htmlEn, /data-access-mode="refuse"/);
+  // Codex: only Codex's 5 offered modes ("refuse" absent), Codex's own notes, none of Claude's or Antigravity's.
+  const codexEn = renderPicker(
+    "en",
+    "codex",
+    CODEX_AGENT.capabilities.access,
+    "edit",
+  );
+  assert.equal((codexEn.match(/data-slot="access-option"/g) ?? []).length, 5);
+  assert.doesNotMatch(codexEn, /Refuse without asking/);
+  assert.doesNotMatch(codexEn, /data-access-mode="refuse"/);
+  assert.match(codexEn, /Read only/);
+  assert.match(
+    codexEn,
+    /Reads and answers; its sandbox blocks every change\. · Enforced by the sandbox/,
+  );
+  assert.match(codexEn, /Ask first/);
+  assert.match(
+    codexEn,
+    /Asks before every command and edit, reading included\. · Enforced by approval prompts/,
+  );
+  assert.match(codexEn, /Can edit/);
+  assert.match(
+    codexEn,
+    /Edits and runs commands inside the project and temporary folders; asks before reaching outside\. · Enforced by the sandbox/,
+  );
+  assert.match(codexEn, /Auto/);
+  assert.match(
+    codexEn,
+    /As Can edit, and Codex itself reviews requests to reach outside, without asking you\. · Enforced by the agent’s classifier/,
+  );
+  assert.match(codexEn, /Full access/);
+  assert.match(
+    codexEn,
+    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+  );
+  assert.doesNotMatch(
+    codexEn,
+    /safety check|Claude Code settings|common file commands|in its own folder|sandbox that cannot write|cannot write outside it/,
+  );
 
-  // Each mode shows what it lets the agent do AND what enforces it (from AccessOffer.by).
-  assert.match(htmlEn, /Read only/);
+  // Antigravity: all 5 offered modes, Antigravity's own notes, none of Claude's or Codex's.
+  const agyOffers: AgentInfo["capabilities"]["access"] = [
+    { mode: "read", by: "plan-mode" },
+    { mode: "ask", by: "prompts" },
+    { mode: "edit", by: "prompts" },
+    { mode: "auto", by: "sandbox" },
+    { mode: "full", by: "none" },
+  ];
+  const agyEn = renderPicker("en", "antigravity", agyOffers, "edit");
+  assert.equal((agyEn.match(/data-slot="access-option"/g) ?? []).length, 5);
   assert.match(
-    htmlEn,
-    /Reads and answers; changes nothing · Enforced by the sandbox/,
+    agyEn,
+    /Plan mode: reads and writes a plan in its own folder; changes nothing in the project\. · Enforced by plan mode/,
   );
-  assert.match(htmlEn, /Ask first/);
   assert.match(
-    htmlEn,
-    /Asks before every edit and command · Enforced by approval prompts/,
+    agyEn,
+    /Asks before edits and commands\. Commands start in a sandbox that cannot write; it asks again to run one outside it\. · Enforced by approval prompts/,
   );
-  assert.match(htmlEn, /Can edit/);
   assert.match(
-    htmlEn,
-    /Edits files in the folder; asks before anything else · Enforced by the sandbox/,
+    agyEn,
+    /Edits files without asking; asks before commands, which start in its sandbox\. · Enforced by approval prompts/,
   );
-  assert.match(htmlEn, /Auto/);
   assert.match(
-    htmlEn,
-    /Approves safe steps itself; asks before risky ones · Enforced by the agent’s classifier/,
+    agyEn,
+    /Edits and runs commands in the project without asking; cannot write outside it\. · Enforced by the sandbox/,
   );
-  assert.match(htmlEn, /Full access/);
   assert.match(
-    htmlEn,
-    /Runs any command and changes any file, without asking · No restrictions enforced/,
+    agyEn,
+    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+  );
+  assert.doesNotMatch(
+    agyEn,
+    /safety check|Claude Code settings|common file commands|temporary folders|reading included|Codex itself|sandbox blocks every change/,
   );
 
-  // Turkish mode names match UI.md section 6 table verbatim.
-  const htmlTr = renderToStaticMarkup(
-    createElement(
-      I18nContext.Provider,
-      { value: i18nValue("tr") },
-      createElement(AccessPickerContent, {
-        offers: CLAUDE_AGENT.capabilities.access,
-        value: "read",
-        onChoose() {},
-      }),
-    ),
+  // An unmapped (agent, mode) pair shows only the enforcer note and never borrows another agent's sentence.
+  const unmappedEn = renderPicker(
+    "en",
+    "codex",
+    [{ mode: "refuse", by: "prompts" }],
+    "refuse",
   );
-  assert.match(htmlTr, /Salt okunur/);
-  assert.match(htmlTr, /Plan modu uygular/);
-  assert.match(htmlTr, /Önce sor/);
-  assert.match(htmlTr, /Düzenleyebilir/);
-  assert.match(htmlTr, /Otomatik/);
-  assert.match(htmlTr, /Tam erişim/);
-  assert.match(htmlTr, /Sormadan reddet/);
+  assert.match(unmappedEn, />Enforced by approval prompts<\/p>/);
+  assert.doesNotMatch(unmappedEn, / · /);
+  assert.doesNotMatch(unmappedEn, /Claude Code settings/);
+
+  // Turkish mode names and per-agent notes.
+  const claudeTr = renderPicker(
+    "tr",
+    "claude",
+    CLAUDE_AGENT.capabilities.access,
+    "read",
+  );
+  assert.match(claudeTr, /Salt okunur/);
+  assert.match(
+    claudeTr,
+    /Plan kipi: okur ve planlar, dosya düzenlemez\. Güvenlik denetiminin onayladığı komutlar yine çalışabilir\. · Plan modu uygular/,
+  );
+  assert.match(claudeTr, /Önce sor/);
+  assert.match(claudeTr, /Düzenleyebilir/);
+  assert.match(claudeTr, /Otomatik/);
+  assert.match(claudeTr, /Tam erişim/);
+  assert.match(claudeTr, /Sormadan reddet/);
+  assert.match(
+    claudeTr,
+    /Claude Code ayarlarının zaten izin verdiğini çalıştırır; gerisini sormadan reddeder\./,
+  );
+  assert.doesNotMatch(claudeTr, /geçici klasörler|kendi klasörüne/);
+
+  const codexTr = renderPicker(
+    "tr",
+    "codex",
+    CODEX_AGENT.capabilities.access,
+    "edit",
+  );
+  assert.match(
+    codexTr,
+    /Okur ve yanıtlar; sandbox&#x27;ı her değişikliği engeller\. · Korumalı alan uygular/,
+  );
+  assert.match(
+    codexTr,
+    /Düzenleyebilir gibi; dışarı çıkma isteklerini sana sormadan Codex kendisi inceler\./,
+  );
+  assert.doesNotMatch(codexTr, /Güvenlik denetimi|kendi klasörüne/);
+
+  const agyTr = renderPicker("tr", "antigravity", agyOffers, "ask");
+  assert.match(
+    agyTr,
+    /Plan kipi: okur ve kendi klasörüne bir plan yazar; projede hiçbir şeyi değiştirmez\. · Plan modu uygular/,
+  );
+  assert.match(
+    agyTr,
+    /Komutlar yazamayan bir sandbox&#x27;ta başlar; dışında çalıştırmak için yeniden sorar\./,
+  );
+  assert.doesNotMatch(agyTr, /Güvenlik denetimi|geçici klasörler/);
 });
 
 test("Full access opens a confirm dialog with Cancel focused, applies to one message only, and returns to earlier mode", async () => {

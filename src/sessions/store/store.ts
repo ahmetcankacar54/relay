@@ -321,6 +321,36 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     }
   }
 
+  function clearThreadState(
+    current: SessionsState,
+    id: string,
+    cursor?: Cursor,
+  ): SessionsState {
+    deleteDraft(threadDraftKey(id));
+    const threads = current.threads.filter((t) => t.id !== id);
+    const removingOpen =
+      current.openThreadId === id || current.openThread?.id === id;
+    if (removingOpen) {
+      openGen += 1;
+      openInFlight = false;
+      openBuffer = [];
+    }
+    let pending = current.pending;
+    if (pending[id]) {
+      pending = { ...pending };
+      delete pending[id];
+    }
+    return {
+      ...current,
+      ...(cursor ? { cursor } : {}),
+      threads,
+      pending,
+      ...(removingOpen
+        ? { openThreadId: undefined, openThread: undefined }
+        : {}),
+    };
+  }
+
   function applyGlobalOp(current: SessionsState, env: Envelope): SessionsState {
     const cursor: Cursor = { epoch: env.epoch, seq: env.seq };
     switch (env.op) {
@@ -344,25 +374,8 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           : current.threads.filter((t) => t.id !== env.thread.id);
         return { ...current, cursor, threads };
       }
-      case "thread-remove": {
-        deleteDraft(threadDraftKey(env.id));
-        const threads = current.threads.filter((t) => t.id !== env.id);
-        const removingOpen = current.openThreadId === env.id;
-        let pending = current.pending;
-        if (pending[env.id]) {
-          pending = { ...pending };
-          delete pending[env.id];
-        }
-        return {
-          ...current,
-          cursor,
-          threads,
-          pending,
-          ...(removingOpen
-            ? { openThreadId: undefined, openThread: undefined }
-            : {}),
-        };
-      }
+      case "thread-remove":
+        return clearThreadState(current, env.id, cursor);
       case "item-upsert": {
         let pending = current.pending;
         if (env.item.type === "user-message" && env.item.clientMsgId) {
@@ -422,10 +435,14 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           return;
         }
         if (openAction === "apply") {
-          next = {
-            ...next,
-            openThread: applyOpenOp(next.openThread, env),
-          };
+          if (env.op === "thread-remove" && env.id === next.openThread.id) {
+            next = clearThreadState(next, env.id);
+          } else {
+            next = {
+              ...next,
+              openThread: applyOpenOp(next.openThread, env),
+            };
+          }
           changed = true;
         }
       }
@@ -636,6 +653,10 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           break;
         }
         if (action === "apply") {
+          if (env.op === "thread-remove" && env.id === id) {
+            setState(clearThreadState(state, id));
+            return;
+          }
           open = applyOpenOp(open, env);
         }
       }
