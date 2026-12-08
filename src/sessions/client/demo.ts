@@ -5,6 +5,7 @@ import type {
   AgentInfo,
   AppendField,
   ApprovalChoice,
+  Attachment,
   Capabilities,
   Cursor,
   Envelope,
@@ -29,7 +30,60 @@ import {
   demoMigrationApproval,
 } from "./demo-approvals";
 import { demoChanges } from "./demo-changes";
+import {
+  IMPORT_MESSAGES,
+  demoExternalMessages,
+  demoExternalSessions,
+  importedNoticeText,
+} from "./demo-external";
+import { demoTallPicture, demoWidePicture } from "./demo-images";
 import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
+import {
+  IMAGE_MAX_BYTES,
+  IMAGES_PER_MESSAGE,
+  agentImageLimit,
+  base64ToBytes,
+  bytesToBase64,
+  checkImage,
+  imageLabel,
+  type ImageRefusal,
+} from "../lib/images";
+
+/** At most this many unsent images per thread, as the engine. */
+const MAX_UNSENT_PER_THREAD = 40;
+
+/** The engine's sentence for an image it refuses. */
+function imageRefusalSentence(refusal: ImageRefusal): string {
+  const mb = (bytes: number) =>
+    `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`;
+  switch (refusal.kind) {
+    case "type":
+      return "Only PNG, JPEG, GIF and WebP images can be added.";
+    case "header":
+      return "The image could not be read.";
+    case "size":
+      return `An image can be at most ${mb(refusal.limit)}.`;
+    case "agent-size":
+      return `This agent takes images of at most ${mb(refusal.limit)}.`;
+    case "side":
+      return `An image can be at most ${refusal.limit} pixels on a side.`;
+    case "pixels":
+      return `An image can have at most ${refusal.limit} pixels.`;
+    case "animated":
+      return "Animated images cannot be added.";
+    case "count":
+      return `A message can carry at most ${refusal.limit} images.`;
+    case "no-images":
+      return "This agent does not take images.";
+  }
+}
+
+interface StoredAttachment {
+  attachment: Attachment;
+  bytes: Uint8Array;
+  /** The messages that carry it, once a send naming it was accepted (Try again adds one). */
+  owners: Set<string>;
+}
 
 const MAX_RUNNING = 4;
 const MAX_OUTPUT = 64 * 1024;
@@ -77,6 +131,9 @@ export interface DemoClientOptions {
   pickFolder?: () => Promise<string | undefined>;
   openExternal?: (url: string) => void;
   openPage?: (page: "hesaplar") => void;
+  /** Whether the engine sees this client as the computer's own app (default true); a device may
+   * not list or take over sessions started elsewhere. */
+  desktop?: boolean;
 }
 
 export interface DemoSessionsClient extends SessionsClient {
@@ -135,16 +192,24 @@ function accountsFor(agent: Agent): AccountInfo[] {
   return agent === "claude" ? clone([...DEMO_CLAUDE_ACCOUNTS]) : [];
 }
 
+/** As the engine's providers: Claude Code takes smaller images than Codex; Antigravity none here. */
+function imageMaxBytesFor(agent: Agent): number {
+  if (agent === "claude") return 5 * 1024 * 1024;
+  if (agent === "codex") return IMAGE_MAX_BYTES;
+  return 0;
+}
+
 function capabilitiesFor(agent: Agent): Capabilities {
   return {
     agent,
     access: accessOffersFor(agent),
-    images: false,
+    images: imageMaxBytesFor(agent) > 0,
+    imageMaxBytes: imageMaxBytesFor(agent),
     questions: true,
     interrupt: true,
     steer: false,
     resume: true,
-    import: false,
+    import: true,
     accounts: agent === "claude",
   };
 }
@@ -233,6 +298,7 @@ export function createDemoClient(
   options: DemoClientOptions = {},
 ): DemoSessionsClient {
   const stepMs = options.stepMs ?? 120;
+  const desktop = options.desktop !== false;
   const epoch = newId();
   let seq = 0;
   let nextNative = 0;
@@ -249,6 +315,7 @@ export function createDemoClient(
   const waitQueue: string[] = [];
   const autoTitled = new Set<string>();
   const modelsCache = new Map<string, Model[]>();
+  const attachments = new Map<string, StoredAttachment>();
   const subscribers = new Set<{
     listener: (batch: Batch) => void;
     lastSentSeq: number;
@@ -270,6 +337,85 @@ export function createDemoClient(
       };
       sub.lastSentSeq = seq;
       sub.listener([clone(envelope)]);
+    }
+  }
+
+  /** One way in for both `attachment.add` and `addAttachment`, with the engine's rules. */
+  function addImage(
+    threadId: string,
+    name: string,
+    bytes: Uint8Array,
+  ): Attachment {
+    const thread = threads.get(threadId);
+    if (!thread) throw new SessionsError("not-found", "Not found.");
+    const check = checkImage(
+      bytes,
+      agentImageLimit(capabilitiesFor(thread.agent)),
+    );
+    if (!check.ok) {
+      throw new SessionsError("invalid", imageRefusalSentence(check.refusal));
+    }
+    const unsent = [...attachments.values()].filter(
+      (stored) =>
+        stored.attachment.threadId === threadId && stored.owners.size === 0,
+    ).length;
+    if (unsent >= MAX_UNSENT_PER_THREAD) {
+      throw new SessionsError(
+        "invalid",
+        `A session can hold at most ${MAX_UNSENT_PER_THREAD} unsent images.`,
+      );
+    }
+    const attachment: Attachment = {
+      id: newId(),
+      threadId,
+      name: imageLabel(
+        name,
+        `image.${check.info.type === "jpeg" ? "jpg" : check.info.type}`,
+      ),
+      mime: check.info.mime,
+      bytes: bytes.length,
+    };
+    attachments.set(attachment.id, {
+      attachment,
+      bytes: bytes.slice(),
+      owners: new Set(),
+    });
+    return clone(attachment);
+  }
+
+  /** Gives a message its images, refusing as `thread.send` does in the engine. */
+  function checkSendAttachments(
+    threadId: string,
+    ids: readonly string[],
+  ): void {
+    if (ids.length > IMAGES_PER_MESSAGE) {
+      throw new SessionsError(
+        "invalid",
+        imageRefusalSentence({ kind: "count", limit: IMAGES_PER_MESSAGE }),
+      );
+    }
+    for (const id of ids) {
+      const stored = attachments.get(id);
+      if (!stored) throw new SessionsError("not-found", "Not found.");
+      if (stored.attachment.threadId !== threadId) {
+        throw new SessionsError(
+          "invalid",
+          "An image belongs to another session.",
+        );
+      }
+      // One that another message of this thread already carries may go again (Try again).
+    }
+  }
+
+  function dropThreadAttachments(threadId: string): void {
+    for (const [id, stored] of attachments) {
+      if (stored.attachment.threadId === threadId) attachments.delete(id);
+    }
+  }
+
+  function freeMessageAttachments(messageId: string): void {
+    for (const stored of attachments.values()) {
+      stored.owners.delete(messageId);
     }
   }
 
@@ -1664,6 +1810,65 @@ export function createDemoClient(
     };
     messagesById.set(queuedMsg.id, queuedMsg);
     queuedByThread.get("demo-thread-queued")!.push(queuedMsg);
+
+    // 12. A message with images: a wide one and a tall one, both larger than the window.
+    addThread({
+      id: "demo-thread-images",
+      projectId: pStorefront.id,
+      agent: "codex",
+      nativeId: "demo-native-12",
+      title: "Match the login page to the mock-ups",
+      model: "fake-pro",
+      access: "edit",
+      state: "idle",
+      unread: false,
+      pinned: false,
+      archived: false,
+      turn: 1,
+      createdAt: now - 5_400_000,
+      updatedAt: now - 1_800_000,
+    });
+    const seedImage = (name: string, bytes: Uint8Array): string => {
+      const id = `demo-image-${attachments.size + 1}`;
+      attachments.set(id, {
+        attachment: {
+          id,
+          threadId: "demo-thread-images",
+          name,
+          mime: "image/png",
+          bytes: bytes.length,
+        },
+        bytes,
+        owners: new Set(["seed-msg-12"]),
+      });
+      return id;
+    };
+    appendItem(
+      "demo-thread-images",
+      1,
+      {
+        type: "user-message",
+        text: "Make the login page match these two mock-ups.",
+        attachments: [
+          seedImage("login-desktop.png", demoWidePicture()),
+          seedImage("login-phone.png", demoTallPicture()),
+        ],
+        clientMsgId: "seed-msg-12",
+      },
+      "completed",
+      false,
+    );
+    appendItem(
+      "demo-thread-images",
+      1,
+      {
+        type: "assistant-message",
+        text: "The card now keeps the mock-ups’ widths: a centred column on wide windows and full width on a phone.",
+        truncated: false,
+      },
+      "completed",
+      false,
+    );
   }
 
   if (options.seed !== false) {
@@ -1764,6 +1969,7 @@ export function createDemoClient(
           itemsByThread.delete(t.id);
           queuedByThread.delete(t.id);
           autoTitled.delete(t.id);
+          dropThreadAttachments(t.id);
           emit({ op: "thread-remove", id: t.id });
         }
         projects.delete(p.id);
@@ -1906,12 +2112,17 @@ export function createDemoClient(
           throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
         }
 
+        checkSendAttachments(p.id, p.attachments ?? []);
+
         const turnOptions: TurnOptions = p.options ?? {
           ...(thread.model !== undefined ? { model: thread.model } : {}),
           ...(thread.effort !== undefined ? { effort: thread.effort } : {}),
           access: thread.access,
         };
         const now = Date.now();
+        for (const id of p.attachments ?? []) {
+          attachments.get(id)!.owners.add(p.clientMsgId);
+        }
         const message: Message = {
           id: p.clientMsgId,
           threadId: p.id,
@@ -2042,6 +2253,7 @@ export function createDemoClient(
         itemsByThread.delete(p.id);
         queuedByThread.delete(p.id);
         autoTitled.delete(p.id);
+        dropThreadAttachments(p.id);
         emit({ op: "thread-remove", id: p.id });
         return {} as SessionsMethods[M]["result"];
       }
@@ -2151,6 +2363,7 @@ export function createDemoClient(
         if (idx < 0) throw new SessionsError("not-found", "Not found.");
         queue.splice(idx, 1);
         messagesById.delete(p.messageId);
+        freeMessageAttachments(p.messageId);
         if (thread.state === "queued" && queue.length === 0) {
           const waitIdx = waitQueue.indexOf(p.threadId);
           if (waitIdx >= 0) waitQueue.splice(waitIdx, 1);
@@ -2184,12 +2397,179 @@ export function createDemoClient(
         ) as SessionsMethods[M]["result"];
       }
 
+      case "external.list": {
+        const p = params as SessionsMethods["external.list"]["params"];
+        requireDesktop();
+        if (!projects.has(p.projectId)) {
+          throw new SessionsError("not-found", "Not found.");
+        }
+        // Reading the agents' records takes a moment, so the dialog's loading state can be seen.
+        await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        const listed = demoExternalSessions(p.projectId, Date.now());
+        return {
+          sessions: listed.sessions.map((session) => {
+            const threadId = importedThreadId(
+              session.agent,
+              session.nativeId,
+              session.accountId,
+            );
+            return threadId ? { ...session, threadId } : session;
+          }),
+          failed: listed.failed,
+        } as SessionsMethods[M]["result"];
+      }
+
+      case "thread.import": {
+        const p = params as SessionsMethods["thread.import"]["params"];
+        requireDesktop();
+        if (!projects.has(p.projectId)) {
+          throw new SessionsError("not-found", "Not found.");
+        }
+        await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        // As the engine: the conversation is found again for that folder and account first.
+        const found = demoExternalSessions(
+          p.projectId,
+          Date.now(),
+        ).sessions.find(
+          (session) =>
+            session.agent === p.agent &&
+            session.nativeId === p.nativeId &&
+            (p.agent !== "claude" || session.accountId === p.accountId),
+        );
+        if (!found) throw new SessionsError("not-found", "Not found.");
+        const existing = importedThreadId(p.agent, p.nativeId, p.accountId);
+        if (existing) {
+          throw new SessionsError(
+            "invalid",
+            `This session is already a thread here (${existing}).`,
+          );
+        }
+        const now = Date.now();
+        const thread: Thread = {
+          id: newId(),
+          projectId: p.projectId,
+          agent: p.agent,
+          ...(found.accountId !== undefined
+            ? { accountId: found.accountId }
+            : {}),
+          ...(found.accountName !== undefined
+            ? { accountName: found.accountName }
+            : {}),
+          nativeId: found.nativeId,
+          title: deriveThreadTitle(found.title),
+          access: "ask",
+          state: "idle",
+          unread: false,
+          pinned: false,
+          archived: false,
+          turn: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        threads.set(thread.id, thread);
+        itemsByThread.set(thread.id, []);
+        queuedByThread.set(thread.id, []);
+        emit({ op: "thread-upsert", thread });
+        for (const message of demoExternalMessages(found).slice(
+          -IMPORT_MESSAGES,
+        )) {
+          const text = message.text.slice(0, MAX_TEXT);
+          appendItem(
+            thread.id,
+            0,
+            message.fromOwner
+              ? { type: "user-message", text, attachments: [] }
+              : {
+                  type: "assistant-message",
+                  text,
+                  truncated: text.length < message.text.length,
+                },
+            "completed",
+          );
+        }
+        appendItem(
+          thread.id,
+          0,
+          {
+            type: "notice",
+            level: "info",
+            code: "imported",
+            text: importedNoticeText(p.agent),
+          },
+          "completed",
+        );
+        return { thread: clone(thread) } as SessionsMethods[M]["result"];
+      }
+
+      case "attachment.add": {
+        const p = params as SessionsMethods["attachment.add"]["params"];
+        const bytes = base64ToBytes(p.data);
+        if (!bytes) {
+          throw new SessionsError("invalid", "The image data is not base64.");
+        }
+        return {
+          attachment: addImage(p.threadId, p.name, bytes),
+        } as SessionsMethods[M]["result"];
+      }
+
+      case "attachment.get": {
+        const p = params as SessionsMethods["attachment.get"]["params"];
+        const stored = attachments.get(p.id);
+        if (!stored) throw new SessionsError("not-found", "Not found.");
+        return {
+          attachment: clone(stored.attachment),
+          data: bytesToBase64(stored.bytes),
+        } as SessionsMethods[M]["result"];
+      }
+
+      case "attachment.remove": {
+        const p = params as SessionsMethods["attachment.remove"]["params"];
+        const stored = attachments.get(p.id);
+        if (!stored) throw new SessionsError("not-found", "Not found.");
+        if (stored.owners.size > 0) {
+          throw new SessionsError(
+            "invalid",
+            "This image was sent with a message.",
+          );
+        }
+        attachments.delete(p.id);
+        return {} as SessionsMethods[M]["result"];
+      }
+
       default:
         throw new SessionsError(
           "invalid",
           `Unknown method: ${String(method)}.`,
         );
     }
+  }
+
+  /** As the engine: a paired device may not list or take over sessions started elsewhere. */
+  function requireDesktop(): void {
+    if (!desktop) {
+      throw new SessionsError(
+        "forbidden",
+        "Sessions started elsewhere can be continued only on this computer.",
+      );
+    }
+  }
+
+  /** The thread that already carries a conversation; for Claude the account is part of the key. */
+  function importedThreadId(
+    agent: Agent,
+    nativeId: string,
+    accountId: string | undefined,
+  ): string | undefined {
+    for (const thread of threads.values()) {
+      if (
+        thread.agent === agent &&
+        thread.nativeId === nativeId &&
+        (agent !== "claude" || thread.accountId === accountId)
+      ) {
+        return thread.id;
+      }
+    }
+    return undefined;
   }
 
   function subscribe(listener: (batch: Batch) => void): () => void {
@@ -2211,8 +2591,15 @@ export function createDemoClient(
 
   const client: DemoSessionsClient = {
     call,
+    async addAttachment(threadId, file) {
+      if (shutDown) {
+        throw new SessionsError("busy", "The sessions engine is shut down.");
+      }
+      return addImage(threadId, file.name, file.bytes);
+    },
     subscribe,
     shutdown,
+    desktop,
   };
   if (options.pickFolder) client.pickFolder = options.pickFolder;
   if (options.openExternal) client.openExternal = options.openExternal;

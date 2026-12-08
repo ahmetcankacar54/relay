@@ -23,7 +23,8 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
       typeof location !== "undefined" &&
       new URLSearchParams(location.search).get("sessions") === "http"
     ) {
-      return createHttpClient({ base: "/api/v2" });
+      // The development proxy adds the engine's token, which the engine treats as this computer.
+      return createHttpClient({ base: "/api/v2", desktop: true });
     }
     return createTauriClient(api, go, { homeDir: () => homeDirRef.current });
   }, [go]);

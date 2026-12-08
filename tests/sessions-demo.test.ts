@@ -1038,3 +1038,169 @@ test("ask edit and ask edits wait with approvals that carry diffs, plain ask car
     client.shutdown();
   }
 });
+
+test("external.list answers the relay project's conversations, a long list with Codex failed for storefront, and nothing elsewhere", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  try {
+    const relay = await client.call("external.list", {
+      projectId: "demo-project-relay",
+    });
+    assert.deepEqual(relay.failed, []);
+    assert.equal(relay.sessions.length, 5);
+    assert.deepEqual(
+      new Set(relay.sessions.map((s) => s.agent)),
+      new Set(["claude", "codex", "antigravity"]),
+    );
+    const times = relay.sessions.map((s) => s.updatedAt);
+    assert.deepEqual(
+      times,
+      [...times].sort((a, b) => b - a),
+      "newest first",
+    );
+    const here = relay.sessions.filter((s) => s.threadId);
+    assert.equal(here.length, 1);
+    assert.equal(here[0].threadId, "demo-thread-idle");
+    assert.equal(here[0].nativeId, "demo-native-1");
+    assert.equal(relay.sessions.filter((s) => s.live).length, 1);
+    for (const session of relay.sessions) {
+      assert.equal(
+        session.accountId !== undefined,
+        session.agent === "claude",
+        "only Claude names an account",
+      );
+    }
+
+    const storefront = await client.call("external.list", {
+      projectId: "demo-project-storefront",
+    });
+    assert.deepEqual(storefront.failed, ["codex"]);
+    assert.ok(storefront.sessions.length > 40);
+    assert.ok(storefront.sessions.every((s) => s.agent !== "codex"));
+
+    const { project } = await client.call("project.add", {
+      path: "/tmp/elsewhere",
+    });
+    assert.deepEqual(
+      await client.call("external.list", { projectId: project.id }),
+      { sessions: [], failed: [] },
+    );
+    await assert.rejects(
+      client.call("external.list", { projectId: "nope" }),
+      (error: unknown) =>
+        error instanceof SessionsError && error.code === "not-found",
+    );
+  } finally {
+    client.shutdown();
+  }
+});
+
+test("thread.import creates the thread with its messages and the notice, refuses a second import, an unknown one and a device", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  const device = createDemoClient({ stepMs: 0, desktop: false });
+  const sub = collectEnvelopes(client);
+  try {
+    assert.equal(client.desktop, true);
+    assert.equal(device.desktop, false);
+    const { sessions } = await client.call("external.list", {
+      projectId: "demo-project-relay",
+    });
+    const notes = sessions.find((s) => s.nativeId === "ext-claude-notes")!;
+    const { thread } = await client.call("thread.import", {
+      projectId: "demo-project-relay",
+      agent: notes.agent,
+      nativeId: notes.nativeId,
+      accountId: notes.accountId,
+    });
+    assert.equal(thread.nativeId, "ext-claude-notes");
+    assert.equal(thread.title, notes.title);
+    assert.equal(thread.accountId, "demo-account-work");
+    assert.equal(thread.accountName, "Work");
+    assert.equal(thread.access, "ask");
+    assert.equal(thread.state, "idle");
+    assert.equal(thread.turn, 0);
+    await sub.waitFor(
+      (env) => env.op === "thread-upsert" && env.thread.id === thread.id,
+    );
+
+    const opened = await client.call("thread.open", { id: thread.id });
+    assert.deepEqual(
+      opened.items.map((item) => item.type),
+      [
+        "user-message",
+        "assistant-message",
+        "user-message",
+        "assistant-message",
+        "notice",
+      ],
+    );
+    assert.ok(opened.items.every((item) => item.turn === 0));
+    assert.ok(opened.items.every((item) => item.status === "completed"));
+    const notice = opened.items.at(-1)!;
+    assert.ok(notice.type === "notice");
+    assert.equal(notice.code, "imported");
+    assert.equal(
+      notice.text,
+      "Earlier steps of this session are in Claude Code. This thread shows messages only up to here.",
+    );
+
+    // Listed again, it carries the thread; a second import is refused and names it.
+    const again = await client.call("external.list", {
+      projectId: "demo-project-relay",
+    });
+    assert.equal(
+      again.sessions.find((s) => s.nativeId === "ext-claude-notes")?.threadId,
+      thread.id,
+    );
+    await assert.rejects(
+      client.call("thread.import", {
+        projectId: "demo-project-relay",
+        agent: "claude",
+        nativeId: "ext-claude-notes",
+        accountId: "demo-account-work",
+      }),
+      (error: unknown) =>
+        error instanceof SessionsError &&
+        error.code === "invalid" &&
+        error.message.includes(thread.id),
+    );
+    // The same id under another account is not the conversation listed: not found.
+    await assert.rejects(
+      client.call("thread.import", {
+        projectId: "demo-project-relay",
+        agent: "claude",
+        nativeId: "ext-claude-notes",
+        accountId: "demo-account-personal",
+      }),
+      (error: unknown) =>
+        error instanceof SessionsError && error.code === "not-found",
+    );
+    await assert.rejects(
+      client.call("thread.import", {
+        projectId: "demo-project-relay",
+        agent: "codex",
+        nativeId: "not-listed",
+      }),
+      (error: unknown) =>
+        error instanceof SessionsError && error.code === "not-found",
+    );
+    for (const call of [
+      () => device.call("external.list", { projectId: "demo-project-relay" }),
+      () =>
+        device.call("thread.import", {
+          projectId: "demo-project-relay",
+          agent: "codex",
+          nativeId: "ext-codex-flaky",
+        }),
+    ]) {
+      await assert.rejects(
+        call(),
+        (error: unknown) =>
+          error instanceof SessionsError && error.code === "forbidden",
+      );
+    }
+  } finally {
+    sub.stop();
+    client.shutdown();
+    device.shutdown();
+  }
+});

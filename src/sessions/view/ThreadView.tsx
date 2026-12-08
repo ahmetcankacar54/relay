@@ -23,8 +23,9 @@ import {
 } from "../store";
 import { AccessPicker, FullAccessDialog } from "./AccessPicker";
 import { AccountReadOnlyChip } from "./AccountPicker";
-import { Composer } from "./Composer";
+import { Composer, type ComposerAttach } from "./Composer";
 import { ComposerDock } from "./ComposerDock";
+import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
 import { EffortPicker } from "./EffortPicker";
 import { ModelPicker } from "./ModelPicker";
 import { NewSessionView } from "./NewSessionView";
@@ -35,6 +36,7 @@ import {
   useComposerOptions,
   type ThreadDraftOptions,
 } from "./useComposerOptions";
+import { useComposerImages } from "./useComposerImages";
 import { useThreadActions } from "./useThreadActions";
 import { useThreadDraft } from "./useThreadDraft";
 import { useThreadResponses } from "./useThreadResponses";
@@ -63,7 +65,7 @@ export function ThreadView({
   submitActionRef,
   stopActionRef,
 }: ThreadViewProps = {}) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
   const openThreadId = useSessions((s) => s.openThreadId);
@@ -207,6 +209,39 @@ export function ThreadView({
     setComposerError: draftState.setComposerError,
   });
 
+  const composerImages = useComposerImages({
+    store,
+    threadId: openThreadId,
+    capabilities: openThreadId
+      ? agents.find((info) => info.agent === thread?.agent)?.capabilities
+      : composerOptions.chosenAgentInfo?.capabilities,
+    t,
+    language,
+    describeError: waitingFull.describeError,
+  });
+  const attach: ComposerAttach = {
+    enabled: composerImages.enabled,
+    dragging: composerImages.dragging,
+    count: composerImages.count,
+    waitReason: composerImages.waitReason,
+    onFiles: composerImages.addFiles,
+    onPaste: composerImages.handlePaste,
+    above: (
+      <ComposerImageRow
+        images={composerImages.images}
+        onRemove={composerImages.remove}
+        t={t}
+      />
+    ),
+    below: (
+      <ComposerImageLines
+        images={composerImages.images}
+        notice={composerImages.notice}
+        t={t}
+      />
+    ),
+  };
+
   const actions = useThreadActions({
     store,
     threadId,
@@ -221,6 +256,7 @@ export function ThreadView({
     composerOptions,
     sendBlockedReason: waitingFull.sendBlockedReason,
     describeError: waitingFull.describeError,
+    images: composerImages.bridge,
   });
 
   const resumeConfirm = useResumeConfirm({
@@ -292,6 +328,7 @@ export function ThreadView({
         draftState={draftState}
         activeComposerRef={activeComposerRef}
         onSend={() => void actions.handleSendNewSession()}
+        attach={attach}
         composerOptions={composerOptions}
         onLoadAccounts={(agent) => {
           void store.loadAccounts(agent).catch(() => {});
@@ -445,6 +482,7 @@ export function ThreadView({
             history={history}
             historyKey={activeThreadId}
             error={draftState.composerError}
+            attach={attach}
             chips={
               <>
                 <ModelPicker

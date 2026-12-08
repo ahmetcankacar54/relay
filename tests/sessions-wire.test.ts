@@ -17,6 +17,7 @@ import type {
   Cursor,
   Enforcer,
   Envelope,
+  ExternalSession,
   EnvelopeBase,
   Failure,
   FailureClass,
@@ -34,6 +35,7 @@ import type {
   PlanEntry,
   PlanStatus,
   Project,
+  SessionsMethods,
   Thread,
   ThreadState,
   ToolKind,
@@ -349,6 +351,8 @@ const capabilitiesSchema = z.strictObject({
   agent: agentSchema,
   access: z.array(accessOfferSchema),
   images: z.boolean(),
+  // Optional until the engine's side of B2 writes it into wire.json.
+  imageMaxBytes: z.number().int().nonnegative().optional(),
   questions: z.boolean(),
   interrupt: z.boolean(),
   steer: z.boolean(),
@@ -471,6 +475,47 @@ const changesSchema = z.strictObject({
   truncated: z.boolean(),
 });
 
+// Images in a message (B2a): `data` is base64 both ways.
+const attachmentAddParamsSchema = z.strictObject({
+  threadId: z.string(),
+  name: z.string(),
+  data: z.string(),
+});
+const attachmentAddResultSchema = z.strictObject({
+  attachment: attachmentSchema,
+});
+const attachmentGetParamsSchema = z.strictObject({ id: z.string() });
+const attachmentGetResultSchema = z.strictObject({
+  attachment: attachmentSchema,
+  data: z.string(),
+});
+const attachmentRemoveParamsSchema = z.strictObject({ id: z.string() });
+const attachmentRemoveResultSchema = z.strictObject({});
+
+// Sessions started elsewhere (B4a).
+const externalSessionSchema = z.strictObject({
+  agent: agentSchema,
+  nativeId: z.string(),
+  title: z.string(),
+  updatedAt: z.number().int(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  live: z.boolean(),
+  threadId: z.string().optional(),
+});
+const externalListParamsSchema = z.strictObject({ projectId: z.string() });
+const externalListResultSchema = z.strictObject({
+  sessions: z.array(externalSessionSchema),
+  failed: z.array(agentSchema),
+});
+const threadImportParamsSchema = z.strictObject({
+  projectId: z.string(),
+  agent: agentSchema,
+  nativeId: z.string(),
+  accountId: z.string().optional(),
+});
+const threadImportResultSchema = z.strictObject({ thread: threadSchema });
+
 const wireSamplesSchema = z.strictObject({
   agents: z.array(agentSchema),
   accessModes: z.array(accessModeSchema),
@@ -557,7 +602,59 @@ const typeParityChecks: [
   MutuallyAssignable<z.infer<typeof changeStatusSchema>, ChangeStatus>,
   MutuallyAssignable<z.infer<typeof changedFileSchema>, ChangedFile>,
   MutuallyAssignable<z.infer<typeof changesSchema>, Changes>,
+  MutuallyAssignable<
+    z.infer<typeof attachmentAddParamsSchema>,
+    SessionsMethods["attachment.add"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentAddResultSchema>,
+    SessionsMethods["attachment.add"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentGetParamsSchema>,
+    SessionsMethods["attachment.get"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentGetResultSchema>,
+    SessionsMethods["attachment.get"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentRemoveParamsSchema>,
+    SessionsMethods["attachment.remove"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentRemoveResultSchema>,
+    SessionsMethods["attachment.remove"]["result"]
+  >,
+  MutuallyAssignable<z.infer<typeof externalSessionSchema>, ExternalSession>,
+  MutuallyAssignable<
+    z.infer<typeof externalListParamsSchema>,
+    SessionsMethods["external.list"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof externalListResultSchema>,
+    SessionsMethods["external.list"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadImportParamsSchema>,
+    SessionsMethods["thread.import"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadImportResultSchema>,
+    SessionsMethods["thread.import"]["result"]
+  >,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -645,4 +742,129 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   assert.ok(
     changes.files.some((f) => f.status !== "untracked" && !("added" in f)),
   );
+});
+
+// The fixture has no attachment answers until the engine's side of B2 lands; these follow B2a.md.
+test("attachment methods and the image limit match the shapes B2a gives", () => {
+  const attachment = {
+    id: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    threadId: "th-1",
+    name: "screen.png",
+    mime: "image/png",
+    bytes: 48_213,
+  };
+  attachmentAddParamsSchema.parse({
+    threadId: "th-1",
+    name: "screen.png",
+    data: "iVBORw0KGgo=",
+  });
+  attachmentAddResultSchema.parse({ attachment });
+  attachmentGetParamsSchema.parse({ id: attachment.id });
+  attachmentGetResultSchema.parse({ attachment, data: "iVBORw0KGgo=" });
+  attachmentRemoveParamsSchema.parse({ id: attachment.id });
+  attachmentRemoveResultSchema.parse({});
+  assert.throws(() => attachmentGetResultSchema.parse({ attachment }));
+  assert.throws(() =>
+    attachmentAddParamsSchema.parse({ threadId: "th-1", data: "" }),
+  );
+
+  const capabilities = {
+    agent: "claude",
+    access: [{ mode: "ask", by: "prompts" }],
+    images: true,
+    imageMaxBytes: 5 * 1024 * 1024,
+    questions: true,
+    interrupt: true,
+    steer: false,
+    resume: true,
+    import: false,
+    accounts: true,
+  };
+  capabilitiesSchema.parse(capabilities);
+  capabilitiesSchema.parse({
+    ...capabilities,
+    images: false,
+    imageMaxBytes: 0,
+  });
+  assert.throws(() =>
+    capabilitiesSchema.parse({ ...capabilities, imageMaxBytes: -1 }),
+  );
+});
+
+// The fixture has no answers for these until the engine's side of B4 lands; these follow B4a.md.
+// Once `wire.json` carries them, they are parsed here as well.
+test("external.list and thread.import match the shapes B4a gives", () => {
+  const claude = {
+    agent: "claude",
+    nativeId: "5b0c3a44-1f0e-4d1e-9a1f-1c2d3e4f5a6b",
+    title: "Tidy the release notes",
+    updatedAt: 1_765_200_000_000,
+    accountId: "acc-1",
+    accountName: "Personal 2",
+    live: false,
+    threadId: "th-1",
+  };
+  const codex = {
+    agent: "codex",
+    nativeId: "019a2b3c-4d5e",
+    title: "Fix the flaky test",
+    updatedAt: 1_765_100_000_000,
+    live: true,
+  };
+  externalListParamsSchema.parse({ projectId: "p-1" });
+  externalListResultSchema.parse({
+    sessions: [claude, codex],
+    failed: ["antigravity"],
+  });
+  externalListResultSchema.parse({ sessions: [], failed: [] });
+  assert.throws(() => externalListResultSchema.parse({ sessions: [claude] }));
+  assert.throws(() =>
+    externalSessionSchema.parse({ ...codex, live: undefined }),
+  );
+  assert.throws(() => externalSessionSchema.parse({ ...codex, agent: "x" }));
+
+  threadImportParamsSchema.parse({
+    projectId: "p-1",
+    agent: "claude",
+    nativeId: claude.nativeId,
+    accountId: "acc-1",
+  });
+  threadImportParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    nativeId: codex.nativeId,
+  });
+  threadImportResultSchema.parse({
+    thread: {
+      id: "th-2",
+      projectId: "p-1",
+      agent: "codex",
+      nativeId: codex.nativeId,
+      title: codex.title,
+      access: "ask",
+      state: "idle",
+      unread: false,
+      pinned: false,
+      archived: false,
+      turn: 0,
+      createdAt: 1_765_200_000_000,
+      updatedAt: 1_765_200_000_000,
+    },
+  });
+
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  for (const [key, schema] of [
+    ["externalList", externalListResultSchema],
+    ["threadImport", threadImportResultSchema],
+  ] as const) {
+    if (key in raw) schema.parse(raw[key]);
+  }
 });

@@ -139,6 +139,7 @@ function makeClient(items: Item[]) {
           return {} as SessionsMethods[M]["result"];
       }
     },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
     subscribe(listener) {
       listeners.add(listener);
       return () => {

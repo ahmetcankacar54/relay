@@ -12,6 +12,7 @@ import type { Item, Thread } from "../../../shared/sessions";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { resolveTurnOptions } from "../lib/pickers";
 import type { SessionsStore } from "../store";
+import type { ThreadImagesBridge } from "./useComposerImages";
 import type { ComposerOptionsState } from "./useComposerOptions";
 import type { ThreadDraftState } from "./useThreadDraft";
 
@@ -51,6 +52,8 @@ export interface UseThreadActionsParams {
   sendBlockedReason?: () => string | undefined;
   /** An engine error in the page's own words where it has them; the text as it came otherwise. */
   describeError?: (message: string) => string;
+  /** The composer's images, sent with the message. */
+  images?: ThreadImagesBridge;
 }
 
 const asIs = (message: string) => message;
@@ -71,6 +74,7 @@ export function useThreadActions({
   composerOptions,
   sendBlockedReason,
   describeError = asIs,
+  images,
 }: UseThreadActionsParams) {
   const {
     draft,
@@ -317,14 +321,27 @@ export function useThreadActions({
 
   const handleSendOpenThread = useCallback(async () => {
     const rawDraft = draft;
-    const text = rawDraft.trim();
+    const wait = images?.waitReason();
+    if (wait) {
+      setComposerError(wait);
+      return;
+    }
+    const attachments = images?.readyIds() ?? [];
+    const text =
+      rawDraft.trim() ||
+      (attachments.length > 0 && images ? images.imageOnlyText : "");
     if (!text) return;
-    await sendOpenThreadMessage({ text, rawDraft });
-  }, [draft, sendOpenThreadMessage]);
+    if (await sendOpenThreadMessage({ text, rawDraft, attachments })) {
+      images?.sent(attachments);
+    }
+  }, [draft, images, setComposerError, sendOpenThreadMessage]);
 
   const handleSendNewSession = useCallback(async () => {
     const rawDraft = draft;
-    const text = rawDraft.trim();
+    const text =
+      rawDraft.trim() ||
+      (images && images.count() > 0 ? images.imageOnlyText : "");
+    if (images?.waitReason()) return;
     if (
       !text ||
       creating ||
@@ -399,8 +416,19 @@ export function useThreadActions({
       getDraftWriter().clear(newKey);
       draftRef.current = "";
       setDraft("");
+      // The thread exists first, then its images, then the message.
+      const adding = images?.uploadInto(created.id);
       await store.openThread(created.id);
-      const result = await store.send(created.id, text, turnOptions);
+      const added = adding ? await adding : { ids: [], failed: false };
+      if (added.failed) {
+        // The thread stays, with the text and the images that went up; each refusal is shown.
+        if (store.getSnapshot().openThreadId === created.id) {
+          restoreDraft(threadDraftKey(created.id), rawDraft);
+        }
+        return;
+      }
+      const result = await store.send(created.id, text, turnOptions, added.ids);
+      if (result.ok) images?.sent(added.ids);
       if (!result.ok) {
         store.dismissPending(created.id, result.clientMsgId);
         if (store.getSnapshot().openThreadId === created.id) {
@@ -442,6 +470,7 @@ export function useThreadActions({
     clearActionErrorFor,
     reportActionError,
     store,
+    images,
   ]);
 
   const handleStop = useCallback(async () => {

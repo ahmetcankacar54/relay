@@ -24,6 +24,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -34,6 +35,7 @@ import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
+import { ContinueSessionDialog } from "./ContinueSessionDialog";
 import { ThreadStateMark } from "./StateMark";
 
 const RELATIVE_TICK_MS = 30_000;
@@ -66,6 +68,14 @@ export function ThreadList({
   const projects = useSessions((s) => s.projects);
   const threads = useSessions((s) => s.threads);
   const openThreadId = useSessions((s) => s.openThreadId);
+  // Continuing a session started elsewhere: only where an agent can and the engine allows it
+  // (a paired device is refused, so it is not offered there).
+  const canContinue = useSessions(
+    (s) =>
+      store.client.desktop === true &&
+      s.agents.some((a) => a.available && a.capabilities.import),
+  );
+  const [continuing, setContinuing] = useState<Project>();
 
   const [uncontrolledSearch, setUncontrolledSearch] = useState("");
   const query = controlledSearch ?? uncontrolledSearch;
@@ -384,6 +394,20 @@ export function ThreadList({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
+                    {canContinue && (
+                      <>
+                        <DropdownMenuItem
+                          data-slot="continue-session-item"
+                          onSelect={() => {
+                            setActionError(undefined);
+                            setContinuing(project);
+                          }}
+                        >
+                          {t("sessions.elsewhere.menu")}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
                     <DropdownMenuItem
                       variant="destructive"
                       onSelect={() => setRemovingProject(project)}
@@ -485,6 +509,16 @@ export function ThreadList({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ContinueSessionDialog
+        project={continuing}
+        homeDir={store.client.homeDir}
+        onClose={() => setContinuing(undefined)}
+        onOpened={(thread) => {
+          setContinuing(undefined);
+          if (thread) onSelectThread?.(thread);
+        }}
+      />
     </nav>
   );
 }
