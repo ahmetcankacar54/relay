@@ -8,6 +8,7 @@ import { MarkdownContent } from "../lib/markdown";
 import { groupTimelineItems } from "../lib/timeline";
 import type { OpenThreadState, PendingMessage } from "../store";
 import { ApprovalCard } from "./ApprovalCard";
+import { MessageImages } from "./MessageImages";
 import { QuestionCard } from "./QuestionCard";
 import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
 import type { ThreadResponsesState } from "./useThreadResponses";
@@ -111,11 +112,12 @@ export function Timeline({
                   <div
                     key={item.id}
                     data-slot="user-message"
-                    className="flex justify-end"
+                    className="flex flex-col items-end gap-2"
                   >
                     <div className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground">
                       {item.text}
                     </div>
+                    <MessageImages ids={item.attachments} />
                   </div>
                 );
 

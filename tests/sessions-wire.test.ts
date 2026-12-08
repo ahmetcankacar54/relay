@@ -34,6 +34,7 @@ import type {
   PlanEntry,
   PlanStatus,
   Project,
+  SessionsMethods,
   Thread,
   ThreadState,
   ToolKind,
@@ -349,6 +350,8 @@ const capabilitiesSchema = z.strictObject({
   agent: agentSchema,
   access: z.array(accessOfferSchema),
   images: z.boolean(),
+  // Optional until the engine's side of B2 writes it into wire.json.
+  imageMaxBytes: z.number().int().nonnegative().optional(),
   questions: z.boolean(),
   interrupt: z.boolean(),
   steer: z.boolean(),
@@ -471,6 +474,23 @@ const changesSchema = z.strictObject({
   truncated: z.boolean(),
 });
 
+// Images in a message (B2a): `data` is base64 both ways.
+const attachmentAddParamsSchema = z.strictObject({
+  threadId: z.string(),
+  name: z.string(),
+  data: z.string(),
+});
+const attachmentAddResultSchema = z.strictObject({
+  attachment: attachmentSchema,
+});
+const attachmentGetParamsSchema = z.strictObject({ id: z.string() });
+const attachmentGetResultSchema = z.strictObject({
+  attachment: attachmentSchema,
+  data: z.string(),
+});
+const attachmentRemoveParamsSchema = z.strictObject({ id: z.string() });
+const attachmentRemoveResultSchema = z.strictObject({});
+
 const wireSamplesSchema = z.strictObject({
   agents: z.array(agentSchema),
   accessModes: z.array(accessModeSchema),
@@ -557,7 +577,37 @@ const typeParityChecks: [
   MutuallyAssignable<z.infer<typeof changeStatusSchema>, ChangeStatus>,
   MutuallyAssignable<z.infer<typeof changedFileSchema>, ChangedFile>,
   MutuallyAssignable<z.infer<typeof changesSchema>, Changes>,
+  MutuallyAssignable<
+    z.infer<typeof attachmentAddParamsSchema>,
+    SessionsMethods["attachment.add"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentAddResultSchema>,
+    SessionsMethods["attachment.add"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentGetParamsSchema>,
+    SessionsMethods["attachment.get"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentGetResultSchema>,
+    SessionsMethods["attachment.get"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentRemoveParamsSchema>,
+    SessionsMethods["attachment.remove"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof attachmentRemoveResultSchema>,
+    SessionsMethods["attachment.remove"]["result"]
+  >,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -644,5 +694,52 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   }
   assert.ok(
     changes.files.some((f) => f.status !== "untracked" && !("added" in f)),
+  );
+});
+
+// The fixture has no attachment answers until the engine's side of B2 lands; these follow B2a.md.
+test("attachment methods and the image limit match the shapes B2a gives", () => {
+  const attachment = {
+    id: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    threadId: "th-1",
+    name: "screen.png",
+    mime: "image/png",
+    bytes: 48_213,
+  };
+  attachmentAddParamsSchema.parse({
+    threadId: "th-1",
+    name: "screen.png",
+    data: "iVBORw0KGgo=",
+  });
+  attachmentAddResultSchema.parse({ attachment });
+  attachmentGetParamsSchema.parse({ id: attachment.id });
+  attachmentGetResultSchema.parse({ attachment, data: "iVBORw0KGgo=" });
+  attachmentRemoveParamsSchema.parse({ id: attachment.id });
+  attachmentRemoveResultSchema.parse({});
+  assert.throws(() => attachmentGetResultSchema.parse({ attachment }));
+  assert.throws(() =>
+    attachmentAddParamsSchema.parse({ threadId: "th-1", data: "" }),
+  );
+
+  const capabilities = {
+    agent: "claude",
+    access: [{ mode: "ask", by: "prompts" }],
+    images: true,
+    imageMaxBytes: 5 * 1024 * 1024,
+    questions: true,
+    interrupt: true,
+    steer: false,
+    resume: true,
+    import: false,
+    accounts: true,
+  };
+  capabilitiesSchema.parse(capabilities);
+  capabilitiesSchema.parse({
+    ...capabilities,
+    images: false,
+    imageMaxBytes: 0,
+  });
+  assert.throws(() =>
+    capabilitiesSchema.parse({ ...capabilities, imageMaxBytes: -1 }),
   );
 });

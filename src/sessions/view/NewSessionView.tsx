@@ -20,7 +20,7 @@ import {
 } from "../store";
 import { AccessPicker } from "./AccessPicker";
 import { AccountPicker } from "./AccountPicker";
-import { Composer } from "./Composer";
+import { Composer, type ComposerAttach } from "./Composer";
 import { EffortPicker } from "./EffortPicker";
 import { ModelPicker } from "./ModelPicker";
 import type { ComposerOptionsState } from "./useComposerOptions";
@@ -47,6 +47,8 @@ export interface NewSessionViewProps {
   draftState: ThreadDraftState;
   activeComposerRef: RefObject<HTMLTextAreaElement | null>;
   onSend: () => void;
+  /** Images in the first message, held until the session exists. */
+  attach?: ComposerAttach;
   composerOptions: ComposerOptionsState;
   onLoadAccounts: (agent: Agent) => void;
   onOpenAccounts?: () => void;
@@ -71,6 +73,7 @@ export function NewSessionView({
   draftState,
   activeComposerRef,
   onSend,
+  attach,
   composerOptions,
   onLoadAccounts,
   onOpenAccounts,
@@ -222,6 +225,7 @@ export function NewSessionView({
                 disabled={!canSendNew}
                 textareaRef={activeComposerRef}
                 error={draftState.composerError}
+                attach={attach}
                 chips={
                   chosenAgentInfo ? (
                     <>

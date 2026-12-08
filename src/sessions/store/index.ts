@@ -16,4 +16,9 @@ export {
   type ChangesStatus,
   type StoreClock,
 } from "./changes";
+export {
+  IMAGE_CACHE_BYTES,
+  type ImageCache,
+  type MessageImage,
+} from "./images";
 export { SessionsProvider, useSessions, useSessionsStore } from "./react";

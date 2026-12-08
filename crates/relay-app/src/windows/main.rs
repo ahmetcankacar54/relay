@@ -196,6 +196,11 @@ pub fn create(app: &AppHandle, hash: Option<&str>) -> Option<WebviewWindow> {
         .title("Relay")
         .inner_size(width, height)
         .min_inner_size(frame::MIN_SIZE.0, frame::MIN_SIZE.1)
+        // Files dragged onto the window reach the page as `dragover` and `drop` (the Sessions
+        // composer takes images that way). Tauri's own handler would answer every file drag
+        // itself, so the page never saw them. A drop anywhere else is cancelled by the page
+        // (src/lib/file-drop-guard.ts), so a stray file never replaces it.
+        .disable_drag_drop_handler()
         // Only Relay's own pages load here.
         .on_navigation(move |url| relay_page(&pages, url))
         // A link opens in the browser only when it is one of the allow-listed pages; no window opens.

@@ -4,6 +4,7 @@ import type {
   SessionsMethods,
 } from "../../../shared/sessions";
 import type { RelayAPI } from "../../../shared/types";
+import { bytesToBase64 } from "../lib/images";
 import { SessionsError, type Batch, type SessionsClient } from "./types";
 
 const API_CODES: ReadonlySet<string> = new Set<ApiCode>([
@@ -145,6 +146,14 @@ export function createTauriClient(
       } catch (error) {
         throw parseSessionsError(error);
       }
+    },
+    async addAttachment(threadId, file) {
+      const { attachment } = await client.call("attachment.add", {
+        threadId,
+        name: file.name,
+        data: bytesToBase64(file.bytes),
+      });
+      return attachment;
     },
     subscribe(listener: (batch: Batch) => void): () => void {
       return api.onSessions((raw) => {

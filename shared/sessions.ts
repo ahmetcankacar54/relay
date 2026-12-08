@@ -216,6 +216,9 @@ export interface Capabilities {
   agent: Agent;
   access: AccessOffer[];
   images: boolean;
+  /** The largest single image this agent takes, in bytes (0 when `images` is false). Optional
+   * until the engine's side of B2 lands; from then on the engine always sends it. */
+  imageMaxBytes?: number;
   questions: boolean;
   interrupt: boolean;
   steer: boolean;
@@ -418,5 +421,21 @@ export interface SessionsMethods {
   "changes.get": {
     params: { threadId: string };
     result: Changes;
+  };
+  /** Adds an image to a thread, unsent until a `thread.send` names it. `data` is base64. Over
+   * HTTP an image goes to `POST /attachments` instead, with its bytes as the body. */
+  "attachment.add": {
+    params: { threadId: string; name: string; data: string };
+    result: { attachment: Attachment };
+  };
+  /** An image's bytes, base64, for the page to draw. */
+  "attachment.get": {
+    params: { id: string };
+    result: { attachment: Attachment; data: string };
+  };
+  /** Removes an image no message owns. */
+  "attachment.remove": {
+    params: { id: string };
+    result: Record<string, never>;
   };
 }

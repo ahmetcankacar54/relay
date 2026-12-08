@@ -8,6 +8,8 @@ import { SessionsError, type Batch, type SessionsClient } from "./types";
 
 const MARKER_HEADER = "x-relay-sessions";
 const MARKER_VALUE = "1";
+const THREAD_HEADER = "x-relay-thread";
+const NAME_HEADER = "x-relay-name";
 const MAX_LINK_LEN = 2048;
 const MAX_FALLBACK_MESSAGE_CHARS = 200;
 
@@ -217,75 +219,104 @@ export function createHttpClient({
   const idleTimeoutMs = timings?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   const visibleStaleMs = timings?.visibleStaleMs ?? VISIBLE_STALE_MS;
 
+  /** Posts to the engine and reads its `{ result }` or `{ error }` answer. */
+  async function post<R>(
+    url: string,
+    contentType: string,
+    body: BodyInit,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<R> {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          ...extraHeaders,
+          "content-type": contentType,
+          [MARKER_HEADER]: MARKER_VALUE,
+        },
+        credentials: "same-origin",
+        body,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : "Sessions server is unreachable.";
+      throw new SessionsError("busy", message);
+    }
+
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : "Connection interrupted while reading sessions response.";
+      throw new SessionsError("busy", message);
+    }
+
+    let parsed: unknown;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = undefined;
+      }
+    }
+
+    const apiError = extractError(parsed);
+    if (apiError) {
+      throw apiError;
+    }
+
+    if (!response.ok) {
+      throw new SessionsError(
+        statusToApiCode(response.status),
+        fallbackMessage(parsed, rawText, response.status, response.statusText),
+      );
+    }
+
+    if (typeof parsed === "object" && parsed !== null && "result" in parsed) {
+      return (parsed as { result: R }).result;
+    }
+
+    throw new SessionsError(
+      "internal",
+      "Invalid JSON response from sessions server.",
+    );
+  }
+
   return {
-    async call<M extends keyof SessionsMethods>(
+    call<M extends keyof SessionsMethods>(
       method: M,
       params: SessionsMethods[M]["params"],
     ): Promise<SessionsMethods[M]["result"]> {
-      let response: Response;
-      try {
-        response = await fetch(`${root}/call`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            [MARKER_HEADER]: MARKER_VALUE,
-          },
-          credentials: "same-origin",
-          body: JSON.stringify({ method, params }),
-        });
-      } catch (error) {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : "Sessions server is unreachable.";
-        throw new SessionsError("busy", message);
-      }
-
-      let rawText: string;
-      try {
-        rawText = await response.text();
-      } catch (error) {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : "Connection interrupted while reading sessions response.";
-        throw new SessionsError("busy", message);
-      }
-
-      let parsed: unknown;
-      if (rawText) {
-        try {
-          parsed = JSON.parse(rawText);
-        } catch {
-          parsed = undefined;
-        }
-      }
-
-      const apiError = extractError(parsed);
-      if (apiError) {
-        throw apiError;
-      }
-
-      if (!response.ok) {
-        throw new SessionsError(
-          statusToApiCode(response.status),
-          fallbackMessage(
-            parsed,
-            rawText,
-            response.status,
-            response.statusText,
-          ),
-        );
-      }
-
-      if (typeof parsed === "object" && parsed !== null && "result" in parsed) {
-        return (parsed as { result: SessionsMethods[M]["result"] }).result;
-      }
-
-      throw new SessionsError(
-        "internal",
-        "Invalid JSON response from sessions server.",
+      return post<SessionsMethods[M]["result"]>(
+        `${root}/call`,
+        "application/json",
+        JSON.stringify({ method, params }),
       );
+    },
+
+    /** The image itself is the body: `/call` keeps its small limit for every method. */
+    // The thread and the name go in headers, not the address: an address reaches logs more easily,
+    // and a file name can say more than its owner wants there.
+    async addAttachment(threadId, file) {
+      const { attachment } = await post<
+        SessionsMethods["attachment.add"]["result"]
+      >(
+        `${root}/attachments`,
+        "application/octet-stream",
+        file.bytes as Uint8Array<ArrayBuffer>,
+        {
+          [THREAD_HEADER]: threadId,
+          // Percent-encoded UTF-8, so any name fits in a header.
+          [NAME_HEADER]: encodeURIComponent(file.name),
+        },
+      );
+      return attachment;
     },
 
     subscribe(listener: (batch: Batch) => void): () => void {

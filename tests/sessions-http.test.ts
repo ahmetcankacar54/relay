@@ -1252,3 +1252,113 @@ test("fallbackMessage rejects HTML, multiline, and overlong bodies while keeping
     await server.close();
   }
 });
+
+test("addAttachment posts the image itself with the marker header and reads answers and refusals as call does", async () => {
+  const seen: Array<{
+    url: string;
+    marker: string | undefined;
+    type: string | undefined;
+    thread: string | undefined;
+    name: string | undefined;
+    body: Buffer;
+  }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      seen.push({
+        url: req.url ?? "",
+        marker: req.headers["x-relay-sessions"] as string | undefined,
+        type: req.headers["content-type"],
+        thread: req.headers["x-relay-thread"] as string | undefined,
+        name: req.headers["x-relay-name"] as string | undefined,
+        body: Buffer.concat(chunks),
+      });
+      if (seen.length === 1) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              attachment: {
+                id: "a1",
+                threadId: "t 1",
+                name: "shot.png",
+                mime: "image/png",
+                bytes: 6,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (seen.length === 2) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "invalid",
+              message: "Only PNG, JPEG, GIF and WebP images can be added.",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(413, "Payload Too Large");
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const client = createHttpClient({
+      base: `http://127.0.0.1:${port}/api/v2/`,
+    });
+    const bytes = new Uint8Array([0x89, 0x50, 0x00, 0xff, 0x0a, 0x1a]);
+    const attachment = await client.addAttachment("t 1", {
+      name: "Ekran görüntüsü & co?.png",
+      bytes,
+    });
+    assert.equal(attachment.id, "a1");
+    // No query string: the thread and the name travel in headers.
+    assert.equal(seen[0].url, "/api/v2/attachments");
+    assert.equal(seen[0].thread, "t 1");
+    assert.equal(
+      seen[0].name,
+      "Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%20%26%20co%3F.png",
+    );
+    assert.equal(
+      decodeURIComponent(seen[0].name ?? ""),
+      "Ekran görüntüsü & co?.png",
+    );
+    assert.equal(seen[0].marker, "1");
+    assert.equal(seen[0].type, "application/octet-stream");
+    // The bytes themselves, not base64 and not JSON.
+    assert.deepEqual([...seen[0].body], [...bytes]);
+
+    await assert.rejects(
+      () => client.addAttachment("t1", { name: "a.pdf", bytes }),
+      (err: unknown) => {
+        assert.ok(err instanceof SessionsError);
+        assert.equal(err.code, "invalid");
+        assert.equal(
+          err.message,
+          "Only PNG, JPEG, GIF and WebP images can be added.",
+        );
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => client.addAttachment("t1", { name: "big.png", bytes }),
+      (err: unknown) => {
+        assert.ok(err instanceof SessionsError);
+        assert.equal(err.code, "invalid");
+        assert.equal(err.message, "HTTP 413 Payload Too Large");
+        return true;
+      },
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

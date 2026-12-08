@@ -116,6 +116,7 @@ function scriptedClient() {
       }
       return await handler(params);
     },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -998,6 +999,9 @@ test("nothing under src/sessions imports forbidden app modules or uses dangerous
     if (forbiddenImport.test(text)) violations.push(`forbidden import: ${rel}`);
     if (text.includes("dangerouslySetInnerHTML"))
       violations.push(`dangerouslySetInnerHTML: ${rel}`);
+    // Images are drawn from `data:` addresses the page builds; the policy allows no `blob:`.
+    if (text.includes("createObjectURL"))
+      violations.push(`createObjectURL: ${rel}`);
   }
   assert.deepEqual(violations, []);
 });
@@ -1739,6 +1743,179 @@ test("changes: while a turn runs, completed edit steps refetch at most once ever
     assert.equal(run.changeCalls(), 5);
     assert.equal(time.pending(), 0);
     await flush();
+  } finally {
+    store.dispose();
+  }
+});
+
+test("images: their ids go out with thread.send", async () => {
+  const script = scriptedClient();
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [makeThread("t1", "p1")],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  let sentParams: SessionsMethods["thread.send"]["params"] | undefined;
+  script.on("thread.send", (params) => {
+    sentParams = params;
+    return {
+      queued: false,
+      message: {
+        id: params.clientMsgId,
+        threadId: params.id,
+        text: params.text,
+        attachments: params.attachments ?? [],
+        options: { access: "edit" },
+        state: "started",
+        createdAt: 1000,
+      },
+    };
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    const result = await store.send("t1", "(image)", undefined, ["a1", "a2"]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(sentParams?.attachments, ["a1", "a2"]);
+    assert.equal(sentParams?.text, "(image)");
+    await store.send("t1", "No images");
+    assert.equal("attachments" in (sentParams ?? {}), false);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("images: the open thread's cache never drops a held image, drops the ones let go of oldest first past its budget, loads two at a time, and empties when another thread opens", async () => {
+  const script = scriptedClient();
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [makeThread("t1", "p1"), makeThread("t2", "p1")],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", (params) => ({
+    thread: makeThread(params.id, "p1"),
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  // A 1×1 PNG header, padded so each answer has the same size.
+  const png = (fill: number) => {
+    const bytes = new Uint8Array(3_000).fill(fill);
+    bytes.set([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48,
+      0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1,
+    ]);
+    return Buffer.from(bytes).toString("base64");
+  };
+  let gets = 0;
+  let atOnce = 0;
+  let maxAtOnce = 0;
+  script.on("attachment.get", async ({ id }) => {
+    gets += 1;
+    atOnce += 1;
+    maxAtOnce = Math.max(maxAtOnce, atOnce);
+    await flush();
+    atOnce -= 1;
+    return {
+      attachment: {
+        id,
+        threadId: "t1",
+        name: `${id}.png`,
+        mime: "image/png",
+        bytes: 3_000,
+      },
+      data: png(id.charCodeAt(0)),
+    };
+  });
+  // Room for two images' data addresses, not three.
+  const one = `data:image/png;base64,${png(1)}`.length;
+  const store = createSessionsStore(script.client, {
+    imageCacheBytes: one * 2 + 10,
+  });
+  await store.start();
+  try {
+    await store.openThread("t1");
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await flush();
+    };
+    const letGoA = store.images.hold("a");
+    const letGoB = store.images.hold("b");
+    await settle();
+    assert.equal(store.images.get("a")?.status, "ready");
+    assert.equal(store.images.get("b")?.status, "ready");
+    assert.equal(store.images.heldBytes(), one * 2);
+
+    // Let go of "a", then "b": "a" is the one used longest ago, so it goes first.
+    letGoA();
+    letGoA(); // twice does nothing
+    letGoB();
+    assert.equal(store.images.get("a")?.status, "ready", "within the budget");
+    const letGoC = store.images.hold("c");
+    await settle();
+    assert.equal(store.images.get("a"), undefined);
+    assert.equal(store.images.get("b")?.status, "ready");
+    assert.equal(store.images.get("c")?.status, "ready");
+    const letGoD = store.images.hold("d");
+    await settle();
+    assert.equal(store.images.get("b"), undefined);
+
+    // Asked for again after it was dropped, it loads again.
+    assert.equal(gets, 4);
+    const letGoA2 = store.images.hold("a");
+    await settle();
+    assert.equal(store.images.get("a")?.status, "ready");
+    assert.equal(gets, 5);
+
+    // Held images survive any number of later arrivals, over the budget if they must,
+    // and no more than two answers are on their way at a time.
+    const later = Array.from({ length: 8 }, (_, i) => `x${i}`);
+    const letGoLater = later.map((id) => store.images.hold(id));
+    assert.ok(store.images.loading() <= 2);
+    await settle();
+    for (const id of ["a", "c", "d", ...later]) {
+      assert.equal(store.images.get(id)?.status, "ready", id);
+    }
+    assert.equal(store.images.heldBytes(), one * 11);
+    assert.equal(maxAtOnce, 2);
+
+    // Let go of, they are trimmed back to the budget; the size each was drawn at stays.
+    store.images.setDrawnSize("c", { width: 120, height: 80 });
+    for (const letGo of [letGoA2, letGoC, letGoD, ...letGoLater]) letGo();
+    assert.ok(store.images.heldBytes() <= one * 2 + 10);
+    assert.equal(store.images.get("c"), undefined);
+    assert.deepEqual(store.images.drawnSize("c"), { width: 120, height: 80 });
+
+    // Another thread: the cache is for the open thread only.
+    await store.openThread("t2");
+    assert.equal(store.images.get("x7"), undefined);
+    assert.equal(store.images.heldBytes(), 0);
+
+    // An answer for a thread left behind is dropped.
+    let release: () => void = () => {};
+    script.on(
+      "attachment.get",
+      ({ id }) =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              attachment: {
+                id,
+                threadId: "t2",
+                name: "late.png",
+                mime: "image/png",
+                bytes: 3_000,
+              },
+              data: png(9),
+            });
+        }),
+    );
+    store.images.hold("late");
+    assert.equal(store.images.get("late")?.status, "loading");
+    store.closeThread();
+    release();
+    await flush();
+    assert.equal(store.images.get("late"), undefined);
   } finally {
     store.dispose();
   }

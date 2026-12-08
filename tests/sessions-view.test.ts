@@ -20,8 +20,11 @@ import {
 import { threadHistory } from "../src/sessions/lib/history";
 import { sortThreads } from "../src/sessions/lib/threads";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
+import { demoSwatch } from "../src/sessions/client/demo-images";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
+import { makeStorage, mountRadixDom } from "./radix-dom";
+import { PROJECT_DEFAULTS_STORAGE_KEY } from "../src/sessions/lib/pickers";
 
 // `@radix-ui/react-use-layout-effect` checks `globalThis.document` once at module import time.
 // Load Radix-backed view components lazily after `globalThis.document` exists so portals mount.
@@ -270,6 +273,7 @@ function scriptedClient(
           return {} as SessionsMethods[M]["result"];
       }
     },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -2216,5 +2220,680 @@ test("demo client answers changes.get for every panel state", async () => {
     assert.deepEqual(fresh.files, []);
   } finally {
     client.shutdown();
+  }
+});
+
+// ---- B2b: images in a message ----
+
+/** A real small PNG of a few bytes, made here. */
+const pngFile = (name: string, index = 0) =>
+  new File([new Uint8Array(demoSwatch(index, 16))], name, {
+    type: "image/png",
+  });
+const bytesFile = (name: string, bytes: Uint8Array, type = "image/png") =>
+  new File([new Uint8Array(bytes)], name, { type });
+/** A PNG whose header says `width` × `height`, without the picture. */
+function pngHeader(width: number, height: number) {
+  const bytes = new Uint8Array(33);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  bytes.set([0x49, 0x48, 0x44, 0x52], 12);
+  new DataView(bytes.buffer).setUint32(16, width);
+  new DataView(bytes.buffer).setUint32(20, height);
+  return bytes;
+}
+const pngHeaderFile = (name: string, width: number, height: number) =>
+  bytesFile(name, pngHeader(width, height));
+const animatedGif = () => {
+  const frame = [
+    0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44,
+    0x01, 0,
+  ];
+  return new Uint8Array([
+    ...[..."GIF89a"].map((c) => c.charCodeAt(0)),
+    2,
+    0,
+    2,
+    0,
+    0x80,
+    0,
+    0,
+    0,
+    0,
+    0,
+    255,
+    255,
+    255,
+    ...frame,
+    ...frame,
+    0x3b,
+  ]);
+};
+
+async function imageHarness(
+  options: {
+    agent?: Thread["agent"];
+    newSession?: boolean;
+    seed?: (
+      demo: ReturnType<typeof createDemoClient>,
+      threadId: string,
+    ) => Promise<void>;
+  } = {},
+) {
+  const demo = createDemoClient({ stepMs: 1, seed: false });
+  const { project } = await demo.call("project.add", { path: "/tmp/shots" });
+  const threadId = options.newSession
+    ? undefined
+    : (
+        await demo.call("thread.create", {
+          projectId: project.id,
+          agent: options.agent ?? "codex",
+          access: "edit",
+        })
+      ).thread.id;
+  if (threadId && options.seed) await options.seed(demo, threadId);
+
+  const log: string[] = [];
+  const removed: string[] = [];
+  const sends: Array<SessionsMethods["thread.send"]["params"]> = [];
+  const control: {
+    failNextSend?: string;
+    refuseNextAdd?: string;
+    gate?: Promise<void>;
+    svgFor?: string;
+  } = {};
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      log.push(method);
+      if (method === "attachment.remove") {
+        removed.push((params as { id: string }).id);
+      }
+      if (method === "thread.send") {
+        sends.push(params as SessionsMethods["thread.send"]["params"]);
+        if (control.failNextSend) {
+          const message = control.failNextSend;
+          control.failNextSend = undefined;
+          throw new SessionsError("busy", message);
+        }
+      }
+      if (
+        method === "attachment.get" &&
+        (params as { id: string }).id === control.svgFor
+      ) {
+        // The engine says PNG; the bytes are an SVG.
+        const svg = new TextEncoder().encode(
+          '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        );
+        return {
+          attachment: {
+            id: control.svgFor,
+            threadId: threadId ?? "",
+            name: "logo.png",
+            mime: "image/png",
+            bytes: svg.length,
+          },
+          data: Buffer.from(svg).toString("base64"),
+        } as SessionsMethods[M]["result"];
+      }
+      return demo.call(method, params);
+    },
+    async addAttachment(id, file) {
+      log.push("attachment.add");
+      if (control.gate) await control.gate;
+      if (control.refuseNextAdd) {
+        const message = control.refuseNextAdd;
+        control.refuseNextAdd = undefined;
+        throw new SessionsError("invalid", message);
+      }
+      return demo.addAttachment(id, file);
+    },
+    subscribe: (listener) => demo.subscribe(listener),
+  };
+  const store = createSessionsStore(client);
+  await store.start();
+  if (threadId) await store.openThread(threadId);
+
+  const { ThreadView } = await loadViews();
+  // A new session starts with Codex here (Claude would first ask for an account).
+  const storage = makeStorage();
+  storage.setItem(
+    PROJECT_DEFAULTS_STORAGE_KEY,
+    JSON.stringify({ [project.id]: { agent: "codex" } }),
+  );
+  const env = mountRadixDom({ storage });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  await act(async () => {
+    root.render(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadView)),
+      ),
+    );
+  });
+
+  const all = (name: string, within: Fake = env.body) =>
+    collect(within).filter((n) => attr(n, "data-slot") === name);
+  const slot = (name: string, within: Fake = env.body) => all(name, within)[0];
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+  const textarea = () => find(env.rootEl, (n) => n.tagName === "textarea")!;
+  return {
+    demo,
+    store,
+    env,
+    threadId,
+    log,
+    removed,
+    sends,
+    control,
+    all,
+    slot,
+    settle,
+    textarea,
+    thumbnails: () => all("composer-image", env.rootEl),
+    errorLines: () =>
+      all("composer-image-error", env.rootEl).map((n) => textOf(n)),
+    notice: () => textOf(slot("composer-image-notice", env.rootEl)),
+    send: () => slot("composer-send", env.rootEl)!,
+    async pick(files: File[]) {
+      const input = slot("composer-file-input", env.rootEl)!;
+      assert.ok(input, "the composer has a file chooser");
+      Object.assign(input, { type: "file", files, value: "" });
+      await act(async () => {
+        env.dispatch(input, "change");
+      });
+      await this.settle();
+    },
+    async paste(files: File[], text = "") {
+      await act(async () => {
+        env.dispatch(textarea(), "paste", {
+          clipboardData: { files, getData: () => text },
+        });
+      });
+      await this.settle();
+    },
+    async drop(files: File[]) {
+      await act(async () => {
+        env.dispatch(slot("composer", env.rootEl)!, "drop", {
+          dataTransfer: { types: ["Files"], files },
+        });
+      });
+      await this.settle();
+    },
+    async type(value: string) {
+      await act(async () => {
+        Object.assign(textarea(), { value });
+        env.dispatch(textarea(), "input");
+      });
+    },
+    async enter() {
+      await act(async () => {
+        env.dispatch(textarea(), "keydown", { key: "Enter" });
+        await Promise.resolve();
+      });
+      await this.settle();
+    },
+    async unmount() {
+      await act(async () => root.unmount());
+      env.uninstall();
+      store.dispose();
+      demo.shutdown();
+    },
+  };
+}
+
+test("images: pick, paste and drop add thumbnails, Send waits for an upload, remove takes one back, a failed send keeps the row and a sent one clears it", async () => {
+  const h = await imageHarness({ agent: "codex" });
+  try {
+    let release: () => void = () => {};
+    h.control.gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    await h.pick([pngFile("one.png", 0), pngFile("two.png", 1)]);
+    assert.deepEqual(
+      h.thumbnails().map((n) => [attr(n, "title"), attr(n, "data-status")]),
+      [
+        ["one.png", "uploading"],
+        ["two.png", "uploading"],
+      ],
+    );
+    // Drawn from the chosen bytes as a data: address.
+    for (const n of h.thumbnails()) {
+      const img = find(n, (c) => c.tagName === "img");
+      assert.match(attr(img, "src") ?? "", /^data:image\/png;base64,/);
+    }
+    // Send waits, and says why.
+    assert.equal(attr(h.send(), "disabled"), "");
+    assert.equal(
+      attr(h.slot("composer-send-wrap", h.env.rootEl), "title"),
+      "Wait until the images are added.",
+    );
+    await h.enter();
+    assert.equal(h.sends.length, 0);
+
+    release();
+    h.control.gate = undefined;
+    await h.settle();
+    assert.deepEqual(
+      h.thumbnails().map((n) => attr(n, "data-status")),
+      ["ready", "ready"],
+    );
+    // Images alone can be sent.
+    assert.equal(attr(h.send(), "disabled"), undefined);
+    assert.equal(
+      attr(h.slot("composer-send-wrap", h.env.rootEl), "title"),
+      undefined,
+    );
+
+    // Paste and drop add the same way; text on the clipboard stays text.
+    await h.paste([pngFile("pasted.png", 2)]);
+    await h.drop([pngFile("dropped.png", 3)]);
+    await h.paste([pngFile("ignored.png", 4)], "some text");
+    assert.deepEqual(
+      h.thumbnails().map((n) => attr(n, "title")),
+      ["one.png", "two.png", "pasted.png", "dropped.png"],
+    );
+    assert.equal(h.log.filter((m) => m === "attachment.add").length, 4);
+
+    // Remove: gone from the row and from the thread.
+    const removeTwo = find(
+      h.thumbnails()[1],
+      (n) => attr(n, "data-slot") === "composer-image-remove",
+    );
+    assert.equal(attr(removeTwo, "aria-label"), "Remove two.png");
+    await act(async () => {
+      h.env.dispatch(removeTwo!, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.deepEqual(
+      h.thumbnails().map((n) => attr(n, "title")),
+      ["one.png", "pasted.png", "dropped.png"],
+    );
+    assert.equal(h.removed.length, 1);
+
+    // A send that fails keeps the row, as it keeps the text.
+    h.control.failNextSend = "The engine is busy.";
+    await h.type("Look at these");
+    await h.enter();
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.sends[0].attachments?.length, 3);
+    assert.equal(h.thumbnails().length, 3);
+    assert.equal(h.textarea().value, "Look at these");
+    assert.equal(
+      textOf(h.slot("composer-error", h.env.rootEl)),
+      "The engine is busy.",
+    );
+
+    // Images only: the text is "(image)", the ids go out, the row empties.
+    await h.type("");
+    await h.enter();
+    assert.equal(h.sends.length, 2);
+    assert.equal(h.sends[1].text, "(image)");
+    assert.equal(h.sends[1].attachments?.length, 3);
+    assert.equal(h.thumbnails().length, 0);
+
+    // The sent message shows its images in the timeline, drawn from attachment.get.
+    await h.settle();
+    const shown = h.all("message-image", h.env.rootEl);
+    assert.equal(shown.length, 3);
+    const opens = h.all("message-image-open", h.env.rootEl);
+    assert.deepEqual(
+      opens.map((n) => attr(n, "aria-label")),
+      ["Open one.png", "Open pasted.png", "Open dropped.png"],
+    );
+    for (const n of opens) {
+      const img = find(n, (c) => c.tagName === "img");
+      assert.match(attr(img, "src") ?? "", /^data:image\/png;base64,/);
+    }
+
+    // Leaving the thread with unsent images asks nothing and removes them.
+    await h.pick([pngFile("left.png", 1)]);
+    assert.equal(h.thumbnails().length, 1);
+    const before = h.removed.length;
+    await act(async () => {
+      h.store.closeThread();
+    });
+    await h.settle();
+    assert.equal(h.removed.length, before + 1);
+    assert.equal(h.thumbnails().length, 0);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: each refusal has its own line, the engine's included, and more than five are not added", async () => {
+  const h = await imageHarness({ agent: "claude" });
+  try {
+    await h.pick([
+      bytesFile("report.png", new TextEncoder().encode("%PDF-1.7\n")),
+      bytesFile(
+        "icon.png",
+        new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'),
+      ),
+      bytesFile("moving.gif", animatedGif(), "image/gif"),
+      pngHeaderFile("wide.png", 9_000, 10),
+    ]);
+    await h.pick([
+      pngHeaderFile("huge.png", 7_000, 7_000),
+      bytesFile("cut.png", pngHeader(1, 1).slice(0, 20)),
+    ]);
+    const sixMb = new Uint8Array(6 * 1024 * 1024);
+    sixMb.set(demoSwatch(0, 4));
+    const elevenMb = new Uint8Array(11 * 1024 * 1024);
+    elevenMb.set(demoSwatch(0, 4));
+    await h.pick([
+      bytesFile("big.png", sixMb),
+      bytesFile("bigger.png", elevenMb),
+    ]);
+    h.control.refuseNextAdd = "The engine refused this image.";
+    await h.pick([pngFile("engine.png")]);
+
+    assert.deepEqual(h.errorLines(), [
+      "report.png: Only PNG, JPEG, GIF and WebP images can be added.",
+      "icon.png: Only PNG, JPEG, GIF and WebP images can be added.",
+      "moving.gif: Animated images cannot be added.",
+      "wide.png: An image can be at most 8,192 pixels on a side.",
+      "huge.png: An image can have at most 40,000,000 pixels in all.",
+      "cut.png: The image could not be read.",
+      "big.png: This agent takes images of at most 5 MB.",
+      "bigger.png: An image can be at most 10 MB.",
+      "engine.png: The engine refused this image.",
+    ]);
+    // Not by colour alone: each failed thumbnail has an icon, a critical outline and the reason.
+    for (const n of h.thumbnails()) {
+      assert.equal(attr(n, "data-status"), "failed");
+      const mark = find(
+        n,
+        (c) => attr(c, "data-slot") === "composer-image-failed",
+      );
+      assert.ok(mark);
+      assert.ok(textOf(mark).length > 0);
+    }
+    // No image to draw from bytes that are not one of the four.
+    const pdfThumb = h.thumbnails()[0];
+    assert.equal(
+      find(pdfThumb, (c) => c.tagName === "img"),
+      undefined,
+    );
+    // A message of refused images only has nothing to send.
+    assert.equal(attr(h.send(), "disabled"), "");
+
+    // Five at most: the sixth is not added, and a line says why.
+    await h.pick(Array.from({ length: 6 }, (_, i) => pngFile(`s${i}.png`, i)));
+    assert.equal(
+      h.thumbnails().filter((n) => attr(n, "data-status") === "ready").length,
+      5,
+    );
+    assert.equal(h.notice(), "A message can carry at most 5 images.");
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: a refused file takes no place; the limit's note shows only when a valid image is left out", async () => {
+  const h = await imageHarness({ agent: "codex" });
+  try {
+    const notes = () =>
+      bytesFile("notes.png", new TextEncoder().encode("plain text"));
+    // Four images, a text file named .png, one more image: five places, no note.
+    await h.pick([
+      pngFile("1.png", 0),
+      pngFile("2.png", 1),
+      pngFile("3.png", 2),
+      pngFile("4.png", 3),
+      notes(),
+      pngFile("5.png", 4),
+    ]);
+    assert.deepEqual(
+      h.thumbnails().map((n) => [attr(n, "title"), attr(n, "data-status")]),
+      [
+        ["1.png", "ready"],
+        ["2.png", "ready"],
+        ["3.png", "ready"],
+        ["4.png", "ready"],
+        ["notes.png", "failed"],
+        ["5.png", "ready"],
+      ],
+    );
+    assert.equal(h.slot("composer-image-notice", h.env.rootEl), undefined);
+
+    // Seven at once in the order chosen: the refused one is shown, the sixth valid one is left out.
+    await act(async () => {
+      h.store.closeThread();
+    });
+    await act(async () => {
+      await h.store.openThread(h.threadId!);
+    });
+    await h.pick([
+      pngFile("a.png", 0),
+      pngFile("b.png", 1),
+      pngFile("c.png", 2),
+      pngFile("d.png", 3),
+      notes(),
+      pngFile("e.png", 4),
+      pngFile("f.png", 0),
+    ]);
+    assert.deepEqual(
+      h.thumbnails().map((n) => [attr(n, "title"), attr(n, "data-status")]),
+      [
+        ["a.png", "ready"],
+        ["b.png", "ready"],
+        ["c.png", "ready"],
+        ["d.png", "ready"],
+        ["notes.png", "failed"],
+        ["e.png", "ready"],
+      ],
+    );
+    assert.equal(h.notice(), "A message can carry at most 5 images.");
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: an agent that takes none turns the paperclip, paste and drop off with one line", async () => {
+  const h = await imageHarness({ agent: "antigravity" });
+  try {
+    const attach = h.slot("composer-attach", h.env.rootEl);
+    assert.ok(attach);
+    assert.equal(attr(attach, "disabled"), "");
+    assert.equal(attr(attach, "aria-label"), "Attach images");
+    await h.paste([pngFile("pasted.png")]);
+    assert.equal(h.thumbnails().length, 0);
+    assert.equal(h.notice(), "This agent does not take images.");
+    await h.drop([pngFile("dropped.png")]);
+    assert.equal(h.thumbnails().length, 0);
+    assert.equal(h.log.includes("attachment.add"), false);
+
+    // Dragging files over the page shows no drop target for it.
+    const win = globalThis.window as unknown as EventTarget;
+    await act(async () => {
+      win.dispatchEvent(
+        Object.assign(new Event("dragenter"), {
+          dataTransfer: { types: ["Files"] },
+        }),
+      );
+    });
+    assert.equal(h.slot("composer-drop-hint", h.env.rootEl), undefined);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: dragging files over the page shows where to drop them", async () => {
+  const h = await imageHarness({ agent: "codex" });
+  try {
+    const win = globalThis.window as unknown as EventTarget;
+    const drag = (type: string) =>
+      act(async () => {
+        win.dispatchEvent(
+          Object.assign(new Event(type, { cancelable: true }), {
+            dataTransfer: { types: ["Files"] },
+          }),
+        );
+      });
+    await drag("dragenter");
+    assert.equal(
+      textOf(h.slot("composer-drop-hint", h.env.rootEl)),
+      "Drop images here",
+    );
+    assert.equal(
+      attr(h.slot("composer", h.env.rootEl), "data-drop-target"),
+      "",
+    );
+    await drag("dragleave");
+    assert.equal(h.slot("composer-drop-hint", h.env.rootEl), undefined);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: a new session creates the thread, then adds its images, then sends; a refused image keeps the thread, the text and the rest", async () => {
+  const h = await imageHarness({ newSession: true });
+  try {
+    await h.settle();
+    await h.pick([pngFile("first.png", 0), pngFile("second.png", 1)]);
+    // Held until the thread exists: nothing went up yet.
+    assert.deepEqual(
+      h.thumbnails().map((n) => attr(n, "data-status")),
+      ["held", "held"],
+    );
+    assert.equal(h.log.includes("attachment.add"), false);
+    await h.enter();
+    await h.settle();
+    const order = h.log.filter((m) =>
+      ["thread.create", "attachment.add", "thread.send"].includes(m),
+    );
+    assert.deepEqual(order, [
+      "thread.create",
+      "attachment.add",
+      "attachment.add",
+      "thread.send",
+    ]);
+    assert.equal(h.sends[0].text, "(image)");
+    assert.equal(h.sends[0].attachments?.length, 2);
+    assert.equal(h.thumbnails().length, 0);
+    const firstThread = h.store.getSnapshot().openThreadId;
+    assert.ok(firstThread);
+
+    // Again, with one image the engine refuses.
+    await act(async () => {
+      h.store.closeThread();
+    });
+    await h.settle();
+    await h.pick([pngFile("refused.png", 2), pngFile("kept.png", 3)]);
+    await h.type("Compare these");
+    // The first image to go up is refused.
+    h.control.refuseNextAdd = "The engine refused this image.";
+    await h.enter();
+    await h.settle();
+    const second = h.store.getSnapshot().openThreadId;
+    assert.ok(second && second !== firstThread, "the new thread stays open");
+    assert.equal(h.sends.length, 1, "nothing was sent");
+    assert.equal(h.textarea().value, "Compare these");
+    assert.deepEqual(
+      h.thumbnails().map((n) => [attr(n, "title"), attr(n, "data-status")]),
+      [
+        ["refused.png", "failed"],
+        ["kept.png", "ready"],
+      ],
+    );
+    assert.deepEqual(h.errorLines(), [
+      "refused.png: The engine refused this image.",
+    ]);
+    // Sending again sends what went up.
+    await h.enter();
+    assert.equal(h.sends.length, 2);
+    assert.equal(h.sends[1].text, "Compare these");
+    assert.equal(h.sends[1].attachments?.length, 1);
+    assert.equal(h.sends[1].id, second);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("images: bytes that are not one of the four never reach an img; a click opens one in a dialog that Esc closes", async () => {
+  let goodId = "";
+  let badId = "";
+  const h = await imageHarness({
+    agent: "codex",
+    async seed(demo, threadId) {
+      const good = await demo.addAttachment(threadId, {
+        name: "mock-up.png",
+        bytes: demoSwatch(1, 32),
+      });
+      const bad = await demo.addAttachment(threadId, {
+        name: "logo.png",
+        bytes: demoSwatch(2, 8),
+      });
+      goodId = good.id;
+      badId = bad.id;
+      await demo.call("thread.send", {
+        id: threadId,
+        clientMsgId: "m-images",
+        text: "Two pictures",
+        attachments: [good.id, bad.id],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    },
+  });
+  try {
+    h.control.svgFor = badId;
+    // The thread was opened before the override: open it again so both load through it.
+    await act(async () => {
+      h.store.closeThread();
+    });
+    await act(async () => {
+      await h.store.openThread(h.threadId!);
+    });
+    await h.settle();
+    const tiles = h.all("message-image", h.env.rootEl);
+    assert.deepEqual(
+      tiles.map((n) => attr(n, "data-status")),
+      ["ready", "failed"],
+    );
+    const failed = h.slot("message-image-failed", h.env.rootEl)!;
+    assert.equal(textOf(failed), "logo.pngCould not load");
+    assert.equal(
+      find(tiles[1], (n) => n.tagName === "img"),
+      undefined,
+    );
+    const imgs = collect(h.env.rootEl).filter((n) => n.tagName === "img");
+    assert.equal(imgs.length, 1);
+    assert.match(attr(imgs[0], "src") ?? "", /^data:image\/png;base64,/);
+    assert.ok(goodId);
+
+    await act(async () => {
+      h.env.dispatch(h.slot("message-image-open", h.env.rootEl)!, "click", {
+        detail: 1,
+      });
+    });
+    const dialog = h.slot("image-dialog");
+    assert.ok(dialog, "the dialog opened");
+    assert.equal(textOf(h.slot("image-dialog-name", dialog)), "mock-up.png");
+    assert.match(
+      attr(h.slot("image-dialog-picture", dialog), "src") ?? "",
+      /^data:image\/png;base64,/,
+    );
+    assert.ok(
+      collect(dialog).some(
+        (n) => n.tagName === "button" && textOf(n) === "Close",
+      ),
+      "a Close button",
+    );
+    await act(async () => {
+      h.env.pressKey("Escape");
+    });
+    await h.settle();
+    assert.equal(h.slot("image-dialog"), undefined);
+  } finally {
+    await h.unmount();
   }
 });

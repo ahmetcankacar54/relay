@@ -311,6 +311,7 @@ function makeScriptedClient(config: {
           return {} as SessionsMethods[M]["result"];
       }
     },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -1184,6 +1185,57 @@ test("'Try again' sends the same text as a new message with a new clientMsgId an
     assert.equal(script.sendCalls[0].text, "Check migration status");
     assert.notEqual(script.sendCalls[0].clientMsgId, "msg-turn-2-old");
     assert.ok(script.sendCalls[0].clientMsgId.length > 0);
+  } finally {
+    await view.unmount();
+    store.dispose();
+  }
+});
+
+test("'Try again' on a failed message with images sends the same attachment ids again", async () => {
+  const p = makeProject("p1", "relay");
+  const thread = makeThread("t1", p.id, {
+    state: "failed",
+    turn: 1,
+    error: { class: "transport", text: "Connection lost" },
+  });
+  const items: Item[] = [
+    {
+      id: "u1",
+      threadId: "t1",
+      seq: 1,
+      turn: 1,
+      status: "completed",
+      type: "user-message",
+      text: "(image)",
+      attachments: ["img-1", "img-2"],
+      clientMsgId: "msg-images-old",
+      createdAt: NOW - 5_000,
+      updatedAt: NOW - 5_000,
+    },
+  ];
+  const script = makeScriptedClient({
+    projects: [p],
+    threads: [thread],
+    itemsByThread: { t1: items },
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  const view = await mountThreadView(store);
+  try {
+    const retryBtn = find(
+      view.container,
+      (n) => attr(n, "data-slot") === "failure-action-retry",
+    );
+    assert.ok(retryBtn, "Try again button rendered");
+    await act(async () => {
+      view.dom.dispatch(retryBtn, "click", { detail: 1 });
+      await Promise.resolve();
+    });
+    assert.equal(script.sendCalls.length, 1);
+    assert.equal(script.sendCalls[0].text, "(image)");
+    assert.deepEqual(script.sendCalls[0].attachments, ["img-1", "img-2"]);
+    assert.notEqual(script.sendCalls[0].clientMsgId, "msg-images-old");
   } finally {
     await view.unmount();
     store.dispose();

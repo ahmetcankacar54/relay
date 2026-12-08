@@ -1,16 +1,25 @@
 import type {
   ApiCode,
+  Attachment,
   Envelope,
   SessionsMethods,
 } from "../../../shared/sessions";
 
 export type Batch = Envelope[] | { resync: true };
 
+/** An image chosen on the page: its name is only a label, its bytes are what is checked. */
+export interface AttachmentFile {
+  name: string;
+  bytes: Uint8Array;
+}
+
 export interface SessionsClient {
   call<M extends keyof SessionsMethods>(
     method: M,
     params: SessionsMethods[M]["params"],
   ): Promise<SessionsMethods[M]["result"]>;
+  /** Adds an image to a thread, unsent until a message names it; each client sends it its own way. */
+  addAttachment(threadId: string, file: AttachmentFile): Promise<Attachment>;
   subscribe(listener: (batch: Batch) => void): () => void;
   pickFolder?(): Promise<string | undefined>; // absent where folders cannot be picked
   openExternal?(url: string): void; // absent where links cannot be opened

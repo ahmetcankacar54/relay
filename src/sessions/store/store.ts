@@ -30,6 +30,7 @@ import {
   type ChangesEntry,
   type StoreClock,
 } from "./changes";
+import { createImageCache, type ImageCache } from "./images";
 
 export interface PendingMessage {
   clientMsgId: string;
@@ -88,6 +89,8 @@ export interface SessionsState {
 export interface SessionsStoreOptions {
   /** Time and timers; the system's by default. */
   clock?: StoreClock;
+  /** What the open thread's images may hold in memory (30 MB by default). */
+  imageCacheBytes?: number;
 }
 
 export interface SendResult {
@@ -99,6 +102,8 @@ export interface SendResult {
 
 export interface SessionsStore {
   readonly client: SessionsClient;
+  /** The open thread's message images; emptied whenever another thread opens or it closes. */
+  readonly images: ImageCache;
   getSnapshot(): SessionsState;
   subscribe(listener: () => void): () => void;
   start(): Promise<void>;
@@ -306,6 +311,13 @@ export function createSessionsStore(
     live: () => started,
   });
 
+  const images = createImageCache({
+    client,
+    ...(options.imageCacheBytes !== undefined
+      ? { maxBytes: options.imageCacheBytes }
+      : {}),
+  });
+
   function applyOpenOp(open: OpenThreadState, env: Envelope): OpenThreadState {
     const nextCursor: Cursor = { epoch: env.epoch, seq: env.seq };
     switch (env.op) {
@@ -373,6 +385,7 @@ export function createSessionsStore(
       openGen += 1;
       openInFlight = false;
       openBuffer = [];
+      images.clear();
     }
     let pending = current.pending;
     if (pending[id]) {
@@ -623,6 +636,7 @@ export function createSessionsStore(
   function dispose(): void {
     started = false;
     changes.dispose();
+    images.clear();
     syncGen += 1;
     openGen += 1;
     syncing = false;
@@ -660,6 +674,7 @@ export function createSessionsStore(
     openBuffer = [];
 
     const existing = state.openThread?.id === id ? state.openThread : undefined;
+    if (state.openThreadId !== id) images.clear();
     setState({
       ...state,
       openThreadId: id,
@@ -766,6 +781,7 @@ export function createSessionsStore(
     if (state.openThreadId === undefined && state.openThread === undefined) {
       return;
     }
+    images.clear();
     setState({ ...state, openThreadId: undefined, openThread: undefined });
   }
 
@@ -1115,6 +1131,7 @@ export function createSessionsStore(
 
   return {
     client,
+    images,
     getSnapshot: () => state,
     subscribe(listener) {
       listeners.add(listener);
