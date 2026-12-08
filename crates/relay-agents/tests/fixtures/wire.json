@@ -810,5 +810,40 @@
       "threadId": "11111111222222223333333344444444",
       "itemId": "aaaa0000bbbb0000cccc0000dddd0002"
     }
-  ]
+  ],
+  "changes": {
+    "repository": true,
+    "hidden": false,
+    "files": [
+      {
+        "path": "src/new name.rs",
+        "oldPath": "src/old name.rs",
+        "status": "renamed",
+        "added": 2,
+        "removed": 1
+      },
+      {
+        "path": "src/added.rs",
+        "status": "added",
+        "added": 3,
+        "removed": 0
+      },
+      {
+        "path": "docs/gone.md",
+        "status": "deleted",
+        "added": 0,
+        "removed": 4
+      },
+      {
+        "path": "notes.txt",
+        "status": "untracked"
+      },
+      {
+        "path": "assets/logo.png",
+        "status": "modified"
+      }
+    ],
+    "diff": "diff --git a/src/added.rs b/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1,3 @@\n+fn main() {\n+    println!(\"hi\");\n+}\n",
+    "truncated": false
+  }
 }

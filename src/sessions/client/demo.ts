@@ -23,6 +23,7 @@ import type {
 } from "../../../shared/sessions";
 import { SessionsError, type Batch, type SessionsClient } from "./types";
 import { randomUuid } from "../id";
+import { demoChanges } from "./demo-changes";
 
 const MAX_RUNNING = 4;
 const MAX_OUTPUT = 64 * 1024;
@@ -2047,6 +2048,25 @@ export function createDemoClient(
           emit({ op: "thread-upsert", thread: idle });
         }
         return {} as SessionsMethods[M]["result"];
+      }
+
+      case "changes.get": {
+        const p = params as SessionsMethods["changes.get"]["params"];
+        const thread = threads.get(p.threadId);
+        if (!thread) throw new SessionsError("not-found", "Not found.");
+        const edits = (itemsByThread.get(p.threadId) ?? []).flatMap((item) =>
+          item.type === "tool-call" ? item.diffs : [],
+        );
+        // git takes a moment, so the panel's loading state can be seen.
+        await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        return clone(
+          demoChanges({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            seeded: thread.id.startsWith("demo-thread-"),
+            edits,
+          }),
+        ) as SessionsMethods[M]["result"];
       }
 
       default:

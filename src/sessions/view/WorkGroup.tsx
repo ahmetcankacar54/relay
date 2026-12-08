@@ -14,7 +14,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import type { FileDiff, Item, ToolKind } from "../../../shared/sessions";
+import type { Item, ToolKind } from "../../../shared/sessions";
 import {
   Collapsible,
   CollapsibleContent,
@@ -22,12 +22,13 @@ import {
 } from "@/components/ui/collapsible";
 import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
-import { formatDisplayPath, formatStepTitle } from "../lib/paths";
+import { formatStepTitle } from "../lib/paths";
 import {
   formatWorkSummary,
   type WorkGroupEntry,
   type WorkItem,
 } from "../lib/timeline";
+import { DiffBlock } from "./DiffBlock";
 import { itemStatusLabel, planStatusLabel } from "./labels";
 import { SessionSpinner } from "./StateMark";
 
@@ -86,59 +87,6 @@ function StepStateIcon({ status, t }: { status: Item["status"]; t: T }) {
       />
       <span className="sr-only">{label}</span>
     </span>
-  );
-}
-
-function DiffBlock({
-  diff,
-  projectPath,
-  homeDir,
-}: {
-  diff: FileDiff;
-  projectPath?: string;
-  homeDir?: string;
-}) {
-  const lines = diff.patch.split(/\r?\n/);
-  const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
-  return (
-    <div
-      data-slot="step-diff"
-      className="overflow-hidden rounded-sm border border-border bg-card"
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
-        <span
-          data-slot="diff-path"
-          title={formatted.tooltip}
-          className="min-w-0 truncate font-mono text-foreground"
-        >
-          {formatted.display}
-        </span>
-        <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-          <span className="text-ok-foreground">+{diff.added}</span>
-          <span className="text-crit">-{diff.removed}</span>
-        </span>
-      </div>
-      <pre className="max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground">
-        {lines.map((line, index) => {
-          const isAdd = line.startsWith("+") && !line.startsWith("+++");
-          const isDel = line.startsWith("-") && !line.startsWith("---");
-          const isHunk = line.startsWith("@@");
-          return (
-            <span
-              key={index}
-              className={cn(
-                "block px-1",
-                isAdd && "bg-ok/10 text-ok-foreground",
-                isDel && "bg-destructive/10 text-crit",
-                isHunk && "text-muted-foreground",
-              )}
-            >
-              {line}
-            </span>
-          );
-        })}
-      </pre>
-    </div>
   );
 }
 

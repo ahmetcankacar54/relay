@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Sheet,
   SheetContent,
@@ -15,6 +15,7 @@ import {
 import { groupThreads, isActiveThreadState } from "../lib/threads";
 import { useMediaQuery } from "../lib/use-media-query";
 import { SessionsProvider, useSessions, useSessionsStore } from "../store";
+import { ChangesPanel } from "./ChangesPanel";
 import { ThreadList } from "./ThreadList";
 import { ThreadView } from "./ThreadView";
 
@@ -25,13 +26,15 @@ function isDialogOpen(): boolean {
   );
 }
 
-function SessionsLayout({
-  sidePanel,
-  initialThreadId,
-}: {
-  sidePanel?: ReactNode;
-  initialThreadId?: string;
-}) {
+function focusChangesButton(): void {
+  if (typeof document === "undefined" || !document.querySelector) return;
+  const button = document.querySelector<HTMLElement>(
+    '[data-slot="changes-button"]',
+  );
+  button?.focus();
+}
+
+function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
   const { t, language } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
@@ -46,7 +49,10 @@ function SessionsLayout({
   const isSidePanelSheet = useMediaQuery("(max-width: 1179px)");
 
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [sidePanelOpen, setSidePanelOpen] = useState(false);
+  // The side column holds the open thread's Changes panel, open per thread (kept in the store).
+  const sidePanelOpen = useSessions((s) =>
+    s.openThreadId ? s.changesOpen[s.openThreadId] === true : false,
+  );
   const [search, setSearch] = useState("");
   const [newSessionProjectId, setNewSessionProjectId] = useState<string>();
   const [newSessionRequestKey, setNewSessionRequestKey] = useState(0);
@@ -194,7 +200,19 @@ function SessionsLayout({
     />
   );
 
-  const showSidePanel = sidePanelOpen && Boolean(sidePanel);
+  const closeSidePanel = () => {
+    if (openThreadId) store.setChangesOpen(openThreadId, false);
+    requestAnimationFrame(focusChangesButton);
+  };
+  const sidePanel =
+    sidePanelOpen && openThreadId ? (
+      <ChangesPanel
+        key={openThreadId}
+        threadId={openThreadId}
+        onClose={closeSidePanel}
+      />
+    ) : null;
+  const showSidePanel = sidePanel !== null;
 
   return (
     <div
@@ -231,11 +249,23 @@ function SessionsLayout({
 
       {showSidePanel &&
         (isSidePanelSheet ? (
-          <Sheet open={sidePanelOpen} onOpenChange={setSidePanelOpen}>
+          <Sheet
+            open={sidePanelOpen}
+            onOpenChange={(open) => {
+              if (!open) closeSidePanel();
+            }}
+          >
             <SheetContent
               side="right"
+              showCloseButton={false}
               className="w-[380px] max-w-[90vw] gap-0 p-0 shadow-none"
             >
+              <SheetTitle className="sr-only">
+                {t("sessions.changes.title")}
+              </SheetTitle>
+              <SheetDescription className="sr-only">
+                {t("sessions.changes.title")}
+              </SheetDescription>
               {sidePanel}
             </SheetContent>
           </Sheet>

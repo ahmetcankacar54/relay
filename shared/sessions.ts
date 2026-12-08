@@ -286,6 +286,35 @@ export interface AccountInfo {
   name: string;
 }
 
+/** Mirrored from `crates/relay-agents/src/changes.rs`. */
+export type ChangeStatus =
+  "added" | "modified" | "deleted" | "renamed" | "untracked";
+
+export interface ChangedFile {
+  /** Relative to the project folder, as git prints it, with `/` separators. */
+  path: string;
+  /** Where a renamed file was before; present only for a renamed file. */
+  oldPath?: string;
+  status: ChangeStatus;
+  /** Lines added; absent for a binary file and for an untracked one (never opened). */
+  added?: number;
+  /** Lines removed; absent for a binary file and for an untracked one (never opened). */
+  removed?: number;
+}
+
+/** What changed in a thread's project folder since its last commit. */
+export interface Changes {
+  /** The folder is itself a git repository. */
+  repository: boolean;
+  /** Its own configuration names something git would run, or could not be checked: nothing was read. */
+  hidden: boolean;
+  files: ChangedFile[];
+  /** Unified diff against `HEAD` (or of the work tree when there is no `HEAD`). */
+  diff: string;
+  /** A cap or the time limit cut something. */
+  truncated: boolean;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };
@@ -381,5 +410,9 @@ export interface SessionsMethods {
   "queue.remove": {
     params: { threadId: string; messageId: string };
     result: Record<string, never>;
+  };
+  "changes.get": {
+    params: { threadId: string };
+    result: Changes;
   };
 }

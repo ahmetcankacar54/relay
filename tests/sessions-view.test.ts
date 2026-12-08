@@ -28,6 +28,8 @@ import { i18nValue } from "./i18n";
 type Views = {
   ThreadList: typeof import("../src/sessions/view/ThreadList").ThreadList;
   ThreadView: typeof import("../src/sessions/view/ThreadView").ThreadView;
+  ChangesPanel: typeof import("../src/sessions/view/ChangesPanel").ChangesPanel;
+  StepRow: typeof import("../src/sessions/view/WorkGroup").StepRow;
 };
 let viewsPromise: Promise<Views> | undefined;
 function loadViews(): Promise<Views> {
@@ -40,10 +42,17 @@ function loadViews(): Promise<Views> {
     viewsPromise = Promise.all([
       import("../src/sessions/view/ThreadList"),
       import("../src/sessions/view/ThreadView"),
-    ]).then(([list, view]) => {
+      import("../src/sessions/view/ChangesPanel"),
+      import("../src/sessions/view/WorkGroup"),
+    ]).then(([list, view, changes, work]) => {
       if (!hadDoc) Reflect.deleteProperty(g, "document");
       if (!hadWin) Reflect.deleteProperty(g, "window");
-      return { ThreadList: list.ThreadList, ThreadView: view.ThreadView };
+      return {
+        ThreadList: list.ThreadList,
+        ThreadView: view.ThreadView,
+        ChangesPanel: changes.ChangesPanel,
+        StepRow: work.StepRow,
+      };
     });
   }
   return viewsPromise;
@@ -113,6 +122,11 @@ function scriptedClient(
     onSend?: (
       params: SessionsMethods["thread.send"]["params"],
     ) => SessionsMethods["thread.send"]["result"];
+    changes?: (
+      threadId: string,
+    ) =>
+      | SessionsMethods["changes.get"]["result"]
+      | Promise<SessionsMethods["changes.get"]["result"]>;
   },
   options: { openExternal?: (url: string) => void } = {},
 ) {
@@ -242,6 +256,15 @@ function scriptedClient(
             list.filter((m) => m.id !== p.messageId),
           );
           return {} as SessionsMethods[M]["result"];
+        }
+        case "changes.get": {
+          const p = params as SessionsMethods["changes.get"]["params"];
+          if (!initial.changes) {
+            throw new SessionsError("invalid", "No changes scripted.");
+          }
+          return (await initial.changes(
+            p.threadId,
+          )) as SessionsMethods[M]["result"];
         }
         default:
           return {} as SessionsMethods[M]["result"];
@@ -1715,5 +1738,483 @@ test("Up and Down step through thread message history and back to the draft, edi
     if (root) await act(async () => root!.unmount());
     dom.uninstall();
     store.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Diff block and Changes panel
+
+test("a step's diff in the timeline renders the same elements, classes and text as before the block moved", async () => {
+  const { StepRow } = await loadViews();
+  const html = renderToStaticMarkup(
+    createElement(
+      I18nContext.Provider,
+      { value: i18nValue("en") },
+      createElement(StepRow, {
+        defaultOpen: true,
+        projectPath: "/p",
+        item: {
+          id: "s1",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "completed",
+          type: "tool-call",
+          tool: "edit",
+          title: "edit src/a.ts",
+          truncated: false,
+          diffs: [
+            {
+              path: "/p/src/a.ts",
+              patch:
+                "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,3 @@\n keep\n-old <img src=x>\n+new\n",
+              added: 1,
+              removed: 1,
+            },
+          ],
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      }),
+    ),
+  );
+  const block = html.slice(html.indexOf('<div data-slot="step-diff"'));
+  // What the block drew before it moved to `DiffBlock.tsx` (its last, empty line aside).
+  const before =
+    '<div data-slot="step-diff" class="overflow-hidden rounded-sm border border-border bg-card">' +
+    '<div class="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">' +
+    '<span data-slot="diff-path" class="min-w-0 truncate font-mono text-foreground">src/a.ts</span>' +
+    '<span class="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">' +
+    '<span class="text-ok-foreground">+1</span><span class="text-crit">-1</span></span></div>' +
+    '<pre class="max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground">' +
+    '<span class="block px-1">--- a/src/a.ts</span>' +
+    '<span class="block px-1">+++ b/src/a.ts</span>' +
+    '<span class="block px-1 text-muted-foreground">@@ -1,3 +1,3 @@</span>' +
+    '<span class="block px-1"> keep</span>' +
+    '<span class="block px-1 bg-destructive/10 text-crit">-old &lt;img src=x&gt;</span>' +
+    '<span class="block px-1 bg-ok/10 text-ok-foreground">+new</span>' +
+    "</pre></div>";
+  assert.ok(block.startsWith(before), block);
+});
+
+const LONG_LINES = 450;
+
+/** Eight files: every status, a binary one, one over 400 lines, and a sixth block (closed). */
+function richChanges(): SessionsMethods["changes.get"]["result"] {
+  const long = Array.from(
+    { length: LONG_LINES },
+    (_, i) => `+long-line-${i + 1}`,
+  );
+  const file = (path: string, body: string[], header: string[] = []) =>
+    [
+      `diff --git a/${path} b/${path}`,
+      ...header,
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      ...body,
+    ].join("\n") + "\n";
+  return {
+    repository: true,
+    hidden: false,
+    files: [
+      { path: "data/long.txt", status: "added", added: LONG_LINES, removed: 0 },
+      {
+        path: "src/new name.ts",
+        oldPath: "src/old name.ts",
+        status: "renamed",
+        added: 1,
+        removed: 1,
+      },
+      { path: "docs/gone.md", status: "deleted", added: 0, removed: 2 },
+      { path: "docs/xss.md", status: "modified", added: 1, removed: 0 },
+      { path: "assets/logo.png", status: "modified" },
+      { path: "src/fifth.ts", status: "modified", added: 1, removed: 1 },
+      { path: "src/sixth.ts", status: "modified", added: 1, removed: 1 },
+      { path: "notes.txt", status: "untracked" },
+    ],
+    diff:
+      file("data/long.txt", [`@@ -0,0 +1,${LONG_LINES} @@`, ...long]) +
+      [
+        "diff --git a/src/old name.ts b/src/new name.ts",
+        "similarity index 90%",
+        "rename from src/old name.ts",
+        "rename to src/new name.ts",
+        "--- a/src/old name.ts",
+        "+++ b/src/new name.ts",
+        "@@ -1 +1 @@",
+        "-renamed-old",
+        "+renamed-new",
+        "",
+      ].join("\n") +
+      file("docs/gone.md", ["@@ -1,2 +0,0 @@", "-gone-1", "-gone-2"]) +
+      file("docs/xss.md", [
+        "@@ -1 +1,2 @@",
+        " intro",
+        "+<img src=x onerror=alert(1)>",
+      ]) +
+      "diff --git a/assets/logo.png b/assets/logo.png\nBinary files a/assets/logo.png and b/assets/logo.png differ\n" +
+      file("src/fifth.ts", ["@@ -1 +1 @@", "-fifth-old", "+fifth-new"]) +
+      file("src/sixth.ts", ["@@ -1 +1 @@", "-sixth-old", "+sixth-new"]),
+    truncated: false,
+  };
+}
+
+const EMPTY_CHANGES: SessionsMethods["changes.get"]["result"] = {
+  repository: true,
+  hidden: false,
+  files: [],
+  diff: "",
+  truncated: false,
+};
+
+function editItem(path: string, line: string): Item {
+  return {
+    id: `edit-${path}`,
+    threadId: "t1",
+    seq: 2,
+    turn: 1,
+    status: "completed",
+    type: "tool-call",
+    tool: "edit",
+    title: `edit ${path}`,
+    truncated: false,
+    diffs: [
+      {
+        path,
+        patch: `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-before\n+${line}\n`,
+        added: 1,
+        removed: 1,
+      },
+    ],
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+}
+
+/** The panel of thread t1, drawn once its first fetch has settled (or not). */
+async function changesPanelHtml(
+  changes: (
+    threadId: string,
+  ) =>
+    | SessionsMethods["changes.get"]["result"]
+    | Promise<SessionsMethods["changes.get"]["result"]>,
+  items: Item[] = [],
+): Promise<string> {
+  const { ChangesPanel } = await loadViews();
+  const p = makeProject("p1", "relay");
+  const script = scriptedClient({
+    projects: [p],
+    threads: [makeThread("t1", p.id)],
+    itemsByThread: { t1: items },
+    changes,
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    await store.openThread("t1");
+    store.setChangesOpen("t1", true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(
+          SessionsProvider,
+          { store },
+          createElement(ChangesPanel, { threadId: "t1", onClose() {} }),
+        ),
+      ),
+    );
+  } finally {
+    store.dispose();
+  }
+}
+
+test("Changes button in the thread header shows the number of changed files once known", async () => {
+  const { ThreadView } = await loadViews();
+  const p = makeProject("p1", "relay");
+  const script = scriptedClient({
+    projects: [p],
+    threads: [makeThread("t1", p.id)],
+    changes: () => richChanges(),
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const draw = () =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadView)),
+      ),
+    );
+  try {
+    await store.openThread("t1");
+    const closed = draw();
+    assert.match(closed, /data-slot="changes-button"[^>]*aria-pressed="false"/);
+    assert.match(closed, />Changes</);
+    assert.doesNotMatch(closed, /data-slot="changes-count"/);
+
+    store.setChangesOpen("t1", true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const open = draw();
+    assert.match(open, /data-slot="changes-button"[^>]*aria-pressed="true"/);
+    assert.match(open, /data-slot="changes-count"[^>]*>8<\/span>/);
+    assert.match(open, /<span class="sr-only">8 files<\/span>/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("Changes panel lists files with status letters, counts, binary and untracked notes, and cuts long diffs", async () => {
+  const html = await changesPanelHtml(() => richChanges());
+
+  // Each status is a letter with a tooltip and screen-reader text, never colour alone.
+  for (const [status, letter, label] of [
+    ["added", "A", "Added"],
+    ["modified", "M", "Modified"],
+    ["deleted", "D", "Deleted"],
+    ["renamed", "R", "Renamed"],
+    ["untracked", "U", "Not in git yet"],
+  ]) {
+    assert.match(
+      html,
+      new RegExp(
+        `data-change-status="${status}" title="${label}"[^>]*><span aria-hidden="true">${letter}</span><span class="sr-only">${label}</span>`,
+      ),
+      status,
+    );
+  }
+  // The folder is muted, the name is not; a renamed file says where it was.
+  assert.match(
+    html,
+    /<span class="min-w-0 truncate text-muted-foreground">src\/<\/span><span class="max-w-full shrink-0 truncate text-foreground">new name.ts<\/span>/,
+  );
+  assert.match(
+    html,
+    /title="src\/new name.ts · Renamed from src\/old name.ts"/,
+  );
+  // Counts, read aloud as words; a binary file says so; an untracked one has its note.
+  assert.match(html, /\+450/);
+  assert.match(html, /−2/);
+  assert.match(html, /Lines: 450 added, 0 removed/);
+  assert.match(html, />binary</);
+  assert.match(
+    html,
+    /notes.txt<\/span><span class="shrink-0">New file, not in git yet/,
+  );
+
+  // The first five blocks are open; the sixth is folded.
+  assert.match(html, /fifth-new/);
+  assert.doesNotMatch(html, /sixth-new/);
+  assert.match(html, /src\/<\/span><span[^>]*>sixth.ts</);
+
+  // A block over 400 lines (its hunk header is one) shows the first 400 and offers the rest.
+  assert.match(html, /long-line-399</);
+  assert.doesNotMatch(html, /long-line-400</);
+  assert.match(html, /Show all lines/);
+
+  // Diff text is text: the markup in a line is escaped, never an element.
+  assert.match(html, /\+&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotMatch(html, /The rest was cut/);
+});
+
+test("Changes panel shows loading, failure, no change, not a repository, hidden and cut states", async () => {
+  const loading = await changesPanelHtml(() => new Promise(() => {}));
+  assert.equal(loading.match(/data-slot="skeleton"/g)?.length, 3);
+  assert.match(loading, /aria-busy="true"/);
+  assert.match(loading, /aria-label="Refresh changes"/);
+  assert.match(loading, /aria-label="Close changes"/);
+  assert.match(loading, /motion-safe:animate-spin/);
+
+  const failed = await changesPanelHtml(() => {
+    throw new SessionsError("internal", "git did not answer");
+  });
+  assert.match(
+    failed,
+    /Could not read the changes\.<\/span><button[^>]*>Try again</,
+  );
+  assert.doesNotMatch(failed, /data-slot="skeleton"/);
+  assert.doesNotMatch(failed, /motion-safe:animate-spin/);
+
+  const none = await changesPanelHtml(() => EMPTY_CHANGES);
+  assert.match(none, /No changes since the last commit/);
+
+  const notRepo = await changesPanelHtml(
+    () => ({ ...EMPTY_CHANGES, repository: false }),
+    [
+      editItem("/tmp/relay/src/b.ts", "<b>bold?</b>"),
+      editItem("/elsewhere/c.ts", "outside"),
+    ],
+  );
+  assert.match(notRepo, /This folder is not a git repository\./);
+  assert.match(notRepo, /Edited in this session/);
+  assert.match(notRepo, /&lt;b&gt;bold\?&lt;\/b&gt;/);
+  assert.doesNotMatch(notRepo, /<b>/);
+  // Inside the project relative; outside it the real path.
+  assert.match(notRepo, /src\/<\/span><span[^>]*>b.ts</);
+  assert.match(notRepo, /\/elsewhere\/<\/span><span[^>]*>c.ts</);
+  assert.ok(notRepo.indexOf("b.ts") < notRepo.indexOf("c.ts"), "newest last");
+
+  const notRepoNoEdits = await changesPanelHtml(() => ({
+    ...EMPTY_CHANGES,
+    repository: false,
+  }));
+  assert.match(notRepoNoEdits, /Nothing edited in this session yet\./);
+
+  const hidden = await changesPanelHtml(() => ({
+    ...EMPTY_CHANGES,
+    hidden: true,
+  }));
+  assert.match(
+    hidden,
+    /Relay does not read this repository’s changes: its own settings could run a program, or could not be checked\./,
+  );
+
+  const cut = await changesPanelHtml(() => ({
+    ...richChanges(),
+    truncated: true,
+  }));
+  assert.match(cut, /The rest was cut/);
+});
+
+test("Changes panel in the demo: a row opens its folded diff, Show all lines shows the rest, Close closes", async () => {
+  const { ChangesPanel } = await loadViews();
+  const client = createDemoClient({ stepMs: 0 });
+  const store = createSessionsStore(client);
+  const dom = fakeDom();
+  dom.install();
+  readableText();
+  let root: { unmount(): void } | undefined;
+  try {
+    await store.start();
+    await store.openThread("demo-thread-idle");
+    store.setChangesOpen("demo-thread-idle", true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    let closed = 0;
+    const { createRoot } = await import("react-dom/client");
+    const mounted = createRoot(dom.container as unknown as Element);
+    root = mounted;
+    await act(async () => {
+      mounted.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(
+            SessionsProvider,
+            { store },
+            createElement(ChangesPanel, {
+              threadId: "demo-thread-idle",
+              onClose() {
+                closed += 1;
+              },
+            }),
+          ),
+        ),
+      );
+    });
+    const container = dom.container as unknown as Fake;
+    const text = () => textOf(container);
+    // The canned answer plus the file the thread's edit step changed (the sixth block, folded).
+    assert.match(text(), /format-time\.ts/);
+    assert.match(text(), /New file, not in git yet/);
+    assert.match(text(), /binary/);
+    const nodes = collect(container);
+    const editedRow = nodes.find(
+      (n) =>
+        n.tagName === "button" &&
+        attr(n.parentNode as Fake, "data-slot") === "changes-row" &&
+        textOf(n).includes("index.ts"),
+    );
+    assert.ok(editedRow, "the edited file has a row");
+    const linesBefore = collect(container).filter(
+      (n) => n.tagName === "pre",
+    ).length;
+    await act(async () => {
+      dom.dispatch(editedRow, "click", { detail: 1 });
+    });
+    assert.equal(
+      collect(container).filter((n) => n.tagName === "pre").length,
+      linesBefore + 1,
+      "clicking the row opens its block",
+    );
+
+    assert.doesNotMatch(text(), /"sku": "demo-0450"/);
+    const showAll = collect(container).find(
+      (n) => n.tagName === "button" && textOf(n) === "Show all lines",
+    );
+    assert.ok(showAll);
+    await act(async () => {
+      dom.dispatch(showAll, "click", { detail: 1 });
+    });
+    assert.match(text(), /"sku": "demo-0450"/);
+
+    const close = collect(container).find(
+      (n) => attr(n, "data-slot") === "changes-close",
+    );
+    assert.ok(close);
+    await act(async () => {
+      dom.dispatch(close, "click", { detail: 1 });
+    });
+    assert.equal(closed, 1);
+  } finally {
+    if (root) await act(async () => root!.unmount());
+    dom.uninstall();
+    store.dispose();
+    client.shutdown();
+  }
+});
+
+test("demo client answers changes.get for every panel state", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  try {
+    const idle = await client.call("changes.get", {
+      threadId: "demo-thread-idle",
+    });
+    assert.equal(idle.repository, true);
+    assert.deepEqual(
+      new Set(idle.files.map((f) => f.status)),
+      new Set(["added", "modified", "deleted", "renamed", "untracked"]),
+    );
+    assert.ok(
+      idle.files.some((f) => f.status !== "untracked" && f.added === undefined),
+      "a binary file",
+    );
+    assert.ok(
+      idle.files.some((f) => f.path === "src/sessions/store/index.ts"),
+      "the thread's edit",
+    );
+    assert.equal(idle.truncated, false);
+
+    const cut = await client.call("changes.get", {
+      threadId: "demo-thread-question",
+    });
+    assert.equal(cut.truncated, true);
+
+    const hidden = await client.call("changes.get", {
+      threadId: "demo-thread-transport",
+    });
+    assert.equal(hidden.hidden, true);
+
+    const outside = await client.call("changes.get", {
+      threadId: "demo-thread-unread",
+    });
+    assert.equal(outside.repository, false);
+
+    await assert.rejects(
+      client.call("changes.get", { threadId: "demo-thread-failed" }),
+      SessionsError,
+    );
+
+    const { thread } = await client.call("thread.create", {
+      projectId: "demo-project-relay",
+      agent: "claude",
+      access: "edit",
+    });
+    const fresh = await client.call("changes.get", { threadId: thread.id });
+    assert.deepEqual(fresh.files, []);
+  } finally {
+    client.shutdown();
   }
 });
