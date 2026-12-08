@@ -1,13 +1,14 @@
 //! Typed JSON request door shared by every host (desktop IPC and paired phones over HTTP).
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, EngineError, NewMessage, NewThread, ThreadPatch};
+use crate::env::Env;
 use crate::model::{
     AccessMode, AccountInfo, Agent, ApprovalChoice, Caller, Capabilities, Cursor, Item, Message,
     Model, Project, Thread, TurnOptions,
@@ -475,9 +476,39 @@ impl Engine {
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
             }
+            "changes.get" => {
+                let p: ChangesGetParams = parse_params(method, params)?;
+                let folder = self.project_folder_for(caller, &p.thread_id)?;
+                // git runs outside the engine's lock: a slow repository must not hold up a turn.
+                let env: Env = std::env::vars().collect();
+                to_json(crate::changes::read(&folder, &env))
+            }
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }
     }
+
+    /// The folder of the project a thread the caller may see belongs to; a device sees only
+    /// threads in projects open to phones, as `thread.open`. Holds the engine's lock only while
+    /// it reads the store.
+    fn project_folder_for(&self, caller: &Caller, thread_id: &str) -> Result<PathBuf, ApiError> {
+        self.with_store(|store| {
+            let Some(thread) = store.thread(thread_id)? else {
+                return Ok(None);
+            };
+            Ok(store
+                .project(&thread.project_id)?
+                .filter(|project| matches!(caller, Caller::Desktop) || project.phone)
+                .map(|project| PathBuf::from(project.path)))
+        })
+        .map_err(map_engine_err)?
+        .ok_or_else(|| ApiError::not_found("Not found."))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChangesGetParams {
+    thread_id: String,
 }
 
 fn require_desktop(caller: &Caller, message: &str) -> Result<(), ApiError> {
