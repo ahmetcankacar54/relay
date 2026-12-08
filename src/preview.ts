@@ -15,6 +15,8 @@ import { acknowledgeRisks } from "../shared/feature-risk";
 import { remoteNotifyUrl } from "../shared/remote-notify";
 import { enabledMeters, type MeterReading } from "../shared/meters";
 import { OVERFLOW_PRESETS, keyHint, overflowModel, type OverflowSettings, type OverflowStatus } from "../shared/overflow";
+import type { SessionsMethods } from "../shared/sessions";
+import { createDemoClient } from "./sessions/client/demo";
 import type {
   Account,
   AuthFlow,
@@ -1001,6 +1003,8 @@ const previewProxyStatus = (): ProxyStatus => ({
   })),
 });
 
+const previewSessions = createDemoClient();
+
 export const previewApi: RelayAPI = {
   proxyStatus: async () => previewProxyStatus(),
   proxyToggle: async (enabled) => {
@@ -1499,13 +1503,10 @@ export const previewApi: RelayAPI = {
   terminalResize: () => {},
   stop: desktopOnly,
   onTerminal: () => () => {},
-  sessionsCall: async () => {
-    throw new Error(
-      JSON.stringify({
-        code: "busy",
-        message: "Sessions are not available in the browser preview.",
-      }),
-    );
-  },
-  onSessions: () => () => {},
+  sessionsCall: (method, params) =>
+    previewSessions.call(
+      method as keyof SessionsMethods,
+      params as never,
+    ),
+  onSessions: (listener) => previewSessions.subscribe(listener),
 };

@@ -15,6 +15,7 @@ import {
   PinsIcon,
   PlanningIcon,
   ProxyIcon,
+  SessionsIcon,
   SettingsIcon,
   SidebarIcon,
   SwitchingIcon,
@@ -232,6 +233,7 @@ export function Sidebar({
   const origin = limitOriginText(limitOrigin(activeUsage?.fiveHour, activeUsage, Date.now()), Date.now(), t, language);
   const items: Item[] = [
     { id: "genel", icon: OverviewIcon, label: t("sidebar.overview") },
+    { id: "oturumlar", icon: SessionsIcon, label: t("sidebar.sessions") },
     {
       id: "hesaplar",
       icon: AccountsIcon,

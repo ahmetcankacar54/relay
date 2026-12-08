@@ -7,6 +7,7 @@ const NOW = new Date("2026-11-18T09:30:00Z");
 
 const PAGES = [
   { name: "overview", hash: "#/genel", title: "Overview" },
+  { name: "sessions", hash: "#/oturumlar", title: "Sessions" },
   { name: "accounts", hash: "#/hesaplar", title: "Accounts" },
   { name: "planning", hash: "#/planlama", title: "Planning" },
   { name: "usage", hash: "#/kullanim", title: "Limit history" },

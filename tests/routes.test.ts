@@ -4,9 +4,10 @@ import { NAV_PAGES, PAGES, SETTINGS_TABS, parseRoute, routeHash, settingsTab, sh
 
 test("hashes map to the sidebar's pages; former Settings tabs open their pages, unknown ones the overview", () => {
   // Another window may still name every page id.
-  assert.deepEqual(PAGES, ["genel", "hesaplar", "proxy", "kullanim", "tokenlar", "rozetler", "planlama", "gecis", "ayarlar"]);
-  assert.deepEqual(NAV_PAGES, ["genel", "hesaplar", "gecis", "planlama", "kullanim", "tokenlar", "rozetler", "proxy", "ayarlar"]);
+  assert.deepEqual(PAGES, ["genel", "oturumlar", "hesaplar", "proxy", "kullanim", "tokenlar", "rozetler", "planlama", "gecis", "ayarlar"]);
+  assert.deepEqual(NAV_PAGES, ["genel", "oturumlar", "hesaplar", "gecis", "planlama", "kullanim", "tokenlar", "rozetler", "proxy", "ayarlar"]);
   for (const page of NAV_PAGES) assert.equal(parseRoute(routeHash(page)), page);
+  assert.equal(parseRoute("#/oturumlar"), "oturumlar");
   assert.equal(parseRoute(""), "genel");
   assert.equal(parseRoute("#/yok"), "genel");
   assert.equal(parseRoute("#/planlama?x=1"), "planlama");
@@ -42,14 +43,17 @@ test("Settings' tab comes from the hash, a former tab's new tab, or the first", 
 test("command-number shortcuts open pages in sidebar order and command-comma opens settings", () => {
   const key = (k: string, metaKey = true) => ({ key: k, metaKey, ctrlKey: false });
   assert.equal(shortcutPage(key("1")), "genel");
+  assert.equal(shortcutPage(key("2")), "oturumlar");
+  assert.equal(shortcutPage(key("3")), "hesaplar");
   // Switching and Planning sit under Accounts; the gateway's page comes after the usage pages.
-  assert.equal(shortcutPage(key("3")), "gecis");
-  assert.equal(shortcutPage(key("7")), "rozetler");
-  assert.equal(shortcutPage(key("8")), "proxy");
+  assert.equal(shortcutPage(key("4")), "gecis");
+  assert.equal(shortcutPage(key("8")), "rozetler");
+  assert.equal(shortcutPage(key("9")), "proxy");
   assert.equal(shortcutPage(key(",")), "ayarlar");
-  assert.equal(shortcutPage(key("9")), undefined);
+  assert.equal(shortcutPage(key("0")), undefined);
   assert.equal(shortcutPage(key("1", false)), undefined);
-  assert.equal(shortcutPage({ key: "2", metaKey: false, ctrlKey: true }), "hesaplar");
+  assert.equal(shortcutPage({ key: "2", metaKey: false, ctrlKey: true }), "oturumlar");
+  assert.equal(shortcutPage({ key: "3", metaKey: false, ctrlKey: true }), "hesaplar");
 });
 
 test("the add intent can name a provider; anything else is ignored", async () => {

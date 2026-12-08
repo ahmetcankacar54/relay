@@ -261,6 +261,8 @@ export type Op =
 export interface EnvelopeBase {
   epoch: string;
   seq: number;
+  /** The `seq` of the envelope this subscriber was sent just before this one (`0` when there was none). */
+  prev?: number;
 }
 
 export type Envelope = EnvelopeBase & Op;

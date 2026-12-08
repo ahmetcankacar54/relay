@@ -1,6 +1,7 @@
 /** Every page id another window may name. */
 export const PAGES = [
   "genel",
+  "oturumlar",
   "hesaplar",
   "proxy",
   "kullanim",
@@ -14,6 +15,7 @@ export type PageId = (typeof PAGES)[number];
 /** The pages in the sidebar, in order. Usage is three pages: limits, tokens and cost, pins. */
 export const NAV_PAGES = [
   "genel",
+  "oturumlar",
   "hesaplar",
   "gecis",
   "planlama",
@@ -61,7 +63,7 @@ export function settingsTab(hash: string): SettingsTab {
 }
 export const routeHash = (page: Destination) => `#/${page}`;
 /**
- * ⌘1–⌘8 open the sidebar's pages in order; ⌘, opens settings. None while a dialog or sheet is
+ * ⌘1–⌘9 open the sidebar's pages in order; ⌘, opens settings. None while a dialog or sheet is
  * open, so a confirmation can’t be navigated away from.
  */
 export function shortcutPage(

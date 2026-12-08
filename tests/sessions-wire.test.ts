@@ -396,6 +396,7 @@ const opSchema = z.discriminatedUnion("op", [
 const envelopeBaseSchema = z.strictObject({
   epoch: z.string(),
   seq: z.number().int().nonnegative(),
+  prev: z.number().int().nonnegative().optional(),
 });
 
 const envelopeSchema = z.discriminatedUnion("op", [

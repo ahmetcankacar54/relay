@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { errorMessage } from "../src/data/error-message";
+import { createTauriClient } from "../src/sessions/client/tauri";
+import { SessionsError } from "../src/sessions/client/types";
 import {
   applyLegacyStorage,
   CHANNELS,
@@ -317,6 +319,72 @@ test("onSessions listens on relay:sessions and delivers batches and resync until
   fake.emit("relay:sessions", [[{ epoch: "e1", seq: 2 }]]);
   warn.mock.restore();
   assert.equal(received.length, 2);
+  clearMocks();
+});
+
+test("createTauriClient wraps sessionsCall, parses bridged ApiError JSON into SessionsError, forwards batches, pickFolder and openPage", async () => {
+  const fake = fakeTauri((_cmd, args) => {
+    if (args.channel === "relay:sessions-call") {
+      const [method] = args.args as [string, Record<string, unknown>];
+      if (method === "state.get")
+        return { projects: [], threads: [], cursor: { epoch: "e1", seq: 0 } };
+      if (method === "thread.open")
+        return Promise.reject(
+          JSON.stringify({ code: "not-found", message: "Not found." }),
+        );
+      if (method === "thread.stop")
+        return Promise.reject("Plain unexpected crash");
+    }
+    if (args.channel === "relay:pick-folder") return null;
+    return null;
+  });
+
+  const navigated: string[] = [];
+  const client = createTauriClient(tauriRelayApi(), (page) =>
+    navigated.push(page),
+  );
+
+  assert.equal(client.openExternal, undefined);
+  assert.equal(await client.pickFolder?.(), undefined);
+  client.openPage?.("hesaplar");
+  assert.deepEqual(navigated, ["hesaplar"]);
+
+  const state = await client.call("state.get", {});
+  assert.deepEqual(state, {
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+  });
+
+  await assert.rejects(
+    () => client.call("thread.open", { id: "missing" }),
+    (err: unknown) => {
+      assert.ok(err instanceof SessionsError);
+      assert.equal(err.code, "not-found");
+      assert.equal(err.message, "Not found.");
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => client.call("thread.stop", { id: "x" }),
+    (err: unknown) => {
+      assert.ok(err instanceof SessionsError);
+      assert.equal(err.code, "internal");
+      assert.match(err.message, /Plain unexpected crash/);
+      return true;
+    },
+  );
+
+  const batches: unknown[] = [];
+  const off = client.subscribe((batch) => batches.push(batch));
+  await flush();
+  const ops = [{ epoch: "e1", seq: 1, op: "project-remove", id: "p1" }];
+  fake.emit("relay:sessions", [ops]);
+  fake.emit("relay:sessions", [{ resync: true }]);
+  assert.deepEqual(batches, [ops, { resync: true }]);
+  off();
+  await flush();
   clearMocks();
 });
 

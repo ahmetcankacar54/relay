@@ -9,6 +9,7 @@ literal_enum!(
     /// Every page id another window may name (`PAGES`).
     PageId {
         Genel = "genel",
+        Oturumlar = "oturumlar",
         Hesaplar = "hesaplar",
         Proxy = "proxy",
         Kullanim = "kullanim",
@@ -31,8 +32,9 @@ literal_enum!(
 );
 
 /// `PAGES`, in their order.
-pub const PAGES: [PageId; 9] = [
+pub const PAGES: [PageId; 10] = [
     PageId::Genel,
+    PageId::Oturumlar,
     PageId::Hesaplar,
     PageId::Proxy,
     PageId::Kullanim,
@@ -101,5 +103,56 @@ pub fn intent_hash(page: Destination, intent: Option<PageIntent>) -> String {
     match intent {
         Some(intent) => format!("{}?{}", route_hash(page), intent.as_str()),
         None => route_hash(page),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_include_oturumlar_and_match_ts_order() {
+        let names: Vec<&str> = PAGES.iter().map(|page| page.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "genel",
+                "oturumlar",
+                "hesaplar",
+                "proxy",
+                "kullanim",
+                "tokenlar",
+                "rozetler",
+                "planlama",
+                "gecis",
+                "ayarlar",
+            ]
+        );
+    }
+
+    #[test]
+    fn destination_parses_round_trips_and_formats_hashes() {
+        assert_eq!(
+            Destination::parse("oturumlar"),
+            Some(Destination::Page(PageId::Oturumlar))
+        );
+        assert_eq!(
+            route_hash(Destination::Page(PageId::Oturumlar)),
+            "#/oturumlar"
+        );
+        assert_eq!(
+            intent_hash(Destination::Page(PageId::Hesaplar), Some(PageIntent::Ekle)),
+            "#/hesaplar?ekle"
+        );
+        assert_eq!(
+            Destination::parse("ayarlar/gelismis"),
+            Some(Destination::Settings(SettingsTab::Gelismis))
+        );
+        assert_eq!(Destination::parse("yok"), None);
+
+        let json = serde_json::to_string(&Destination::Page(PageId::Oturumlar)).unwrap();
+        assert_eq!(json, "\"oturumlar\"");
+        let parsed: Destination = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, Destination::Page(PageId::Oturumlar));
     }
 }
