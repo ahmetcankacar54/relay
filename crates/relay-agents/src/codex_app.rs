@@ -391,7 +391,7 @@ impl Turn {
 }
 
 /// The words of a JSON-RPC or turn error.
-fn error_text(error: &Value, otherwise: &str) -> String {
+pub(crate) fn error_text(error: &Value, otherwise: &str) -> String {
     let message = error["message"].as_str().unwrap_or_default().trim();
     let details = error["additionalDetails"]
         .as_str()
@@ -766,7 +766,7 @@ fn listed_thread(thread: &Value) -> Option<Listed> {
 }
 
 /// `text` on one line, every run of white space a single space.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

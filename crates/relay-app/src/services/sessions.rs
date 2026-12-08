@@ -11,6 +11,7 @@ use std::time::Duration;
 use relay_agents::engine::{
     AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription, SubscriptionEnded,
 };
+use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller};
 use relay_agents::provider::Provider;
 use relay_agents::providers::fake::FakeProvider;
@@ -40,14 +41,15 @@ fn fake_enabled() -> bool {
     std::env::var_os("RELAY_SESSIONS_FAKE").is_some_and(|v| !v.is_empty())
 }
 
-fn build_providers(fake: bool) -> HashMap<Agent, Arc<dyn Provider>> {
-    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+fn build_providers(fake: bool, env: &Env) -> HashMap<Agent, Arc<dyn Provider>> {
     if fake {
+        let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             providers.insert(agent, Arc::new(FakeProvider::for_agent(agent, FAKE_STEP)));
         }
+        return providers;
     }
-    providers
+    relay_agents::providers::installed(env)
 }
 
 /// Accounts exposed to the sessions engine from Relay's saved account store.
@@ -115,8 +117,18 @@ impl Accounts for AppAccounts {
 }
 
 fn open_engine(dir: &Path, fake: bool, accounts: Arc<dyn Accounts>) -> Result<Arc<Engine>, String> {
+    let env: Env = std::env::vars().collect();
+    open_engine_with_env(dir, fake, &env, accounts)
+}
+
+fn open_engine_with_env(
+    dir: &Path,
+    fake: bool,
+    env: &Env,
+    accounts: Arc<dyn Accounts>,
+) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
-    let providers = build_providers(fake);
+    let providers = build_providers(fake, env);
     Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
         .map_err(|error| error.to_string())
 }
@@ -247,14 +259,47 @@ mod tests {
     }
 
     #[test]
-    fn default_providers_register_none_yet() {
+    fn default_providers_register_installed_clis_without_starting_them() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), false, no_accounts()).unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let marker = dir.path().join("codex-started");
+        let fake_codex = bin_dir.join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+        std::fs::write(
+            &fake_codex,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let env = Env::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+        let engine = open_engine_with_env(dir.path(), false, &env, no_accounts()).unwrap();
         let answer = engine
             .call(&Caller::Desktop, "agents.get", json!({}))
             .unwrap();
         let agents = answer["agents"].as_array().unwrap();
-        assert!(agents.iter().all(|a| a["available"] == false));
+        let codex = agents.iter().find(|a| a["agent"] == "codex").unwrap();
+        assert_eq!(codex["available"], true);
+        assert_eq!(codex["capabilities"]["images"], true);
+        assert_eq!(codex["capabilities"]["questions"], true);
+        assert_eq!(codex["capabilities"]["interrupt"], true);
+        assert_eq!(codex["capabilities"]["steer"], false);
+        assert_eq!(codex["capabilities"]["resume"], true);
+        assert_eq!(codex["capabilities"]["import"], false);
+        assert_eq!(codex["capabilities"]["accounts"], false);
+
+        for other in ["claude", "antigravity"] {
+            let entry = agents.iter().find(|a| a["agent"] == other).unwrap();
+            assert_eq!(entry["available"], false);
+        }
+        assert!(
+            !marker.exists(),
+            "installed() must not start codex app-server at boot"
+        );
         engine.shutdown();
     }
 

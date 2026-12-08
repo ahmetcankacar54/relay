@@ -1,0 +1,1663 @@
+//! Tests for `relay_agents::providers::codex`: scripted stand-in `codex app-server` scenarios,
+//! an end-to-end `Engine` test, and an ignored live test gated on `CODEX_LIVE=1`.
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use relay_agents::delegate::find_executable;
+use relay_agents::engine::{Engine, NewMessage, NewThread};
+use relay_agents::env::Env;
+use relay_agents::model::{
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, FailureClass,
+    FileDiff, ItemKind, ItemStatus, NoticeLevel, PlanEntry, PlanStatus, Thread, ThreadState,
+    ToolKind, TurnOptions, TurnUsage,
+};
+use relay_agents::provider::{
+    ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+};
+use relay_agents::providers::codex::CodexProvider;
+use relay_agents::providers::provider_env;
+use relay_agents::store::Store;
+use relay_core::process_lock::LockBy;
+use serde_json::{Value, json};
+
+/// Generous wait for events that normally arrive at once so tests never flake under load.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn process_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Python stand-in for `codex app-server`. Logs every received JSON-RPC line to `LOG_PATH`
+/// and appends its PID to `PID_LOG` on startup so tests can inspect server reuse and restarts.
+/// The scenario executed per `turn/start` is chosen from the first word of the user's text.
+const STANDIN_SERVER: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+if len(sys.argv) < 2 or sys.argv[1] != "app-server":
+    sys.stderr.write("expected app-server subcommand\n")
+    sys.exit(1)
+
+log_path = os.environ["CODEX_TEST_LOG"]
+pid_log = os.environ["CODEX_TEST_PIDS"]
+with open(pid_log, "a") as f:
+    f.write(f"{os.getpid()}\n")
+
+def log_msg(raw):
+    with open(log_path, "a") as f:
+        f.write(raw.rstrip("\n") + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    log_msg(line)
+    return json.loads(line)
+
+thread_counter = 0
+turn_counter = 0
+server_req_counter = 0
+
+def next_req_id(prefix=None):
+    global server_req_counter
+    server_req_counter += 1
+    if prefix:
+        return f"{prefix}-{server_req_counter}"
+    return server_req_counter
+
+while True:
+    msg = recv()
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "id": req_id,
+            "result": {
+                "userAgent": "stand-in/0.167.0",
+                "codexHome": "/tmp/codex-home",
+                "platformFamily": "unix",
+                "platformOs": "macos",
+            },
+        })
+        continue
+
+    if method == "initialized":
+        continue
+
+    if method == "model/list":
+        send({
+            "id": req_id,
+            "result": {
+                "data": [
+                    {
+                        "id": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "displayName": "GPT 5.4",
+                        "description": "Flagship coding model",
+                        "hidden": False,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast"},
+                            {"reasoningEffort": "medium", "description": "Balanced"},
+                            {"reasoningEffort": "high", "description": "Deep"},
+                        ],
+                        "defaultReasoningEffort": "medium",
+                        "isDefault": True,
+                    },
+                    {
+                        "id": "gpt-secret",
+                        "model": "gpt-secret",
+                        "displayName": "Hidden Model",
+                        "description": "Should be filtered out",
+                        "hidden": True,
+                        "supportedReasoningEfforts": [],
+                        "defaultReasoningEffort": "low",
+                        "isDefault": False,
+                    },
+                    {
+                        "id": "gpt-mini",
+                        "model": "gpt-mini",
+                        "displayName": "GPT Mini",
+                        "description": "Fast helper",
+                        "hidden": False,
+                        "supportedReasoningEfforts": [],
+                        "defaultReasoningEffort": "low",
+                        "isDefault": False,
+                    },
+                ],
+                "nextCursor": None,
+            },
+        })
+        continue
+
+    if method == "thread/start":
+        thread_counter += 1
+        tid = f"codex-thread-{thread_counter}"
+        send({
+            "id": req_id,
+            "result": {
+                "thread": {"id": tid, "turns": []},
+                "model": "gpt-5.4",
+            },
+        })
+        continue
+
+    if method == "thread/resume":
+        tid = params.get("threadId", "codex-thread-resumed")
+        send({
+            "id": req_id,
+            "result": {
+                "thread": {"id": tid, "turns": []},
+                "model": "gpt-5.4",
+            },
+        })
+        continue
+
+    if method == "turn/start":
+        tid = params["threadId"]
+        turn_counter += 1
+        turn_id = f"turn-{turn_counter}"
+        text = ""
+        for item in params.get("input", []):
+            if item.get("type") == "text":
+                text = item.get("text", "")
+                break
+        scenario = text.split()[0] if text.strip() else "stream"
+
+        if scenario == "refuse-setting":
+            send({
+                "id": req_id,
+                "error": {"code": -32602, "message": "approvalsReviewer auto_review is disabled by policy"},
+            })
+            continue
+
+        send({
+            "id": req_id,
+            "result": {"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}},
+        })
+        send({
+            "method": "turn/started",
+            "params": {"threadId": tid, "turn": {"id": turn_id, "status": "inProgress", "items": []}},
+        })
+
+        if scenario == "stream":
+            # Include a userMessage (must be skipped), unknown item (must be skipped),
+            # another thread's delta (must be ignored), reasoning, title, usage, and streamed text.
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "userMessage", "id": "u-1", "clientId": None, "content": []}}})
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "unknownFutureThing", "id": "unk-1"}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": "other-thread", "turnId": "other-turn", "itemId": "m-other", "delta": "WRONG"}})
+            send({"method": "thread/name/updated", "params": {"threadId": tid, "threadName": "Streamed Greeting"}})
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 2, "item": {"type": "reasoning", "id": "r-1", "summary": [], "content": []}}})
+            send({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "r-1", "delta": "Thinking...", "summaryIndex": 0}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "reasoning", "id": "r-1", "summary": ["Thinking..."], "content": []}}})
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 4, "item": {"type": "agentMessage", "id": "m-1", "text": "", "phase": "final_answer"}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "m-1", "delta": "Hello "}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "m-1", "delta": "world!"}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 5, "item": {"type": "agentMessage", "id": "m-1", "text": "Hello world!", "phase": "final_answer"}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 6, "item": {"type": "contextCompaction", "id": "cmp-1"}}})
+            send({"method": "thread/tokenUsage/updated", "params": {"threadId": tid, "turnId": turn_id, "tokenUsage": {"total": {"totalTokens": 150, "inputTokens": 100, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": 50, "reasoningOutputTokens": 10}, "last": {"totalTokens": 120, "inputTokens": 80, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": 40, "reasoningOutputTokens": 5}, "modelContextWindow": 200000}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "cmd-approval":
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi", "cwd": "/tmp", "status": "inProgress", "commandActions": [], "aggregatedOutput": None, "exitCode": None}}})
+            aid = next_req_id("apr")
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-1", "startedAtMs": 1, "command": "echo hi", "cwd": "/tmp", "reason": "needs shell"}})
+            # Send a notification WHILE approval is waiting to prove the turn loop stays non-blocking!
+            send({"method": "thread/name/updated", "params": {"threadId": tid, "threadName": "During Approval"}})
+            reply = recv()
+            decision = (reply.get("result") or {}).get("decision")
+            if decision in ("accept", "acceptForSession"):
+                send({"method": "item/commandExecution/outputDelta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "cmd-1", "delta": "hi "}})
+                send({"method": "item/commandExecution/outputDelta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "cmd-1", "delta": "there\n"}})
+                send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi", "cwd": "/tmp", "status": "completed", "commandActions": [], "aggregatedOutput": "hi there\n", "exitCode": 0}}})
+                send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "agentMessage", "id": "m-ok", "text": f"Command {decision}"}}})
+            else:
+                send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi", "cwd": "/tmp", "status": "declined", "commandActions": [], "aggregatedOutput": None, "exitCode": None}}})
+                send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "agentMessage", "id": "m-no", "text": f"Command {decision}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "cmd-kinds":
+            aid1 = next_req_id("stdin")
+            send({"id": aid1, "method": "item/commandExecution/requestApproval", "params": {"kind": "writeStdin", "threadId": tid, "turnId": turn_id, "itemId": "cmd-stdin", "startedAtMs": 1, "command": "yes", "cwd": "/work/app", "reason": "confirm prompt"}})
+            recv()
+            aid2 = next_req_id("human")
+            send({"id": aid2, "method": "item/commandExecution/requestApproval", "params": {"kind": "humanCommand", "threadId": tid, "turnId": turn_id, "itemId": "cmd-human", "startedAtMs": 2, "command": "deploy prod", "cwd": None, "reason": None}})
+            recv()
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "file-diff":
+            patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n-old line\n+new line 1\n+new line 2\n"
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-1", "status": "inProgress", "changes": [{"path": "src/lib.rs", "kind": {"type": "update", "move_path": None}, "diff": patch}]}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "fileChange", "id": "fc-1", "status": "completed", "changes": [{"path": "src/lib.rs", "kind": {"type": "update", "move_path": None}, "diff": patch}]}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "question":
+            qid = next_req_id("q")
+            send({
+                "id": qid,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "itemId": "q-item",
+                    "isBlocking": True,
+                    "autoResolutionMs": None,
+                    "questions": [
+                        {
+                            "id": "color_q",
+                            "header": "Color",
+                            "question": "Pick a color",
+                            "isOther": False,
+                            "isSecret": False,
+                            "options": [
+                                {"label": "red", "description": "Warm"},
+                                {"label": "blue", "description": "Cool"},
+                            ],
+                        }
+                    ],
+                },
+            })
+            reply = recv()
+            picked = reply["result"]["answers"]["color_q"]["answers"][0]
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-q", "text": f"Picked {picked}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "plan":
+            send({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": turn_id, "explanation": "Step 1", "plan": [{"step": "Read code", "status": "inProgress"}, {"step": "Write fix", "status": "pending"}]}})
+            send({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": turn_id, "explanation": "Step 2", "plan": [{"step": "Read code", "status": "completed"}, {"step": "Write fix", "status": "completed"}]}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "usage-limit":
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": tid,
+                    "turn": {
+                        "id": turn_id,
+                        "status": "failed",
+                        "items": [],
+                        "error": {
+                            "message": "You have reached your usage limit.",
+                            "codexErrorInfo": "usageLimitExceeded",
+                            "additionalDetails": None,
+                            "resetsAt": 1800000000,
+                        },
+                    },
+                },
+            })
+
+        elif scenario == "signed-out":
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": tid,
+                    "turn": {
+                        "id": turn_id,
+                        "status": "failed",
+                        "items": [],
+                        "error": {
+                            "message": "Authentication required",
+                            "codexErrorInfo": "unauthorized",
+                            "additionalDetails": None,
+                        },
+                    },
+                },
+            })
+
+        elif scenario == "stop-at-approval":
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-stop", "status": "inProgress", "changes": [{"path": "a.txt", "kind": {"type": "add"}, "diff": "+hi"}]}}})
+            aid = next_req_id("fapr")
+            send({"id": aid, "method": "item/fileChange/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-stop", "startedAtMs": 1, "reason": "outside root", "grantRoot": "/etc"}})
+            # Receive both the cancel decision and turn/interrupt (in either order).
+            seen_cancel = False
+            seen_int = False
+            while not (seen_cancel and seen_int):
+                m = recv()
+                if m.get("id") == aid and (m.get("result") or {}).get("decision") == "cancel":
+                    seen_cancel = True
+                elif m.get("method") == "turn/interrupt":
+                    send({"id": m["id"], "result": {}})
+                    seen_int = True
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+
+        elif scenario == "stop-interrupt":
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "agentMessage", "id": "m-int", "text": ""}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "m-int", "delta": "starting..."}})
+            int_req = recv()
+            if int_req.get("method") == "turn/interrupt":
+                send({"id": int_req["id"], "result": {}})
+                send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+
+        elif scenario == "stop-ignores":
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "agentMessage", "id": "m-hang", "text": ""}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "m-hang", "delta": "hanging"}})
+            # Read turn/interrupt and deliberately ignore it forever.
+            recv()
+            time.sleep(60)
+
+        elif scenario == "dies-mid-turn":
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "agentMessage", "id": "m-die", "text": ""}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "m-die", "delta": "before crash"}})
+            sys.stderr.write("fatal server crash\n")
+            sys.stderr.flush()
+            sys.exit(7)
+
+        elif scenario == "token-refresh":
+            ref_id = next_req_id("auth")
+            send({"id": ref_id, "method": "account/chatgptAuthTokens/refresh", "params": {"reason": "unauthorized", "previousAccountId": None}})
+            reply = recv()
+            assert "error" in reply, f"expected error response, got {reply}"
+            att_id = next_req_id("att")
+            send({"id": att_id, "method": "attestation/generate", "params": {}})
+            reply2 = recv()
+            assert "error" in reply2, f"expected error response, got {reply2}"
+            elic_id = next_req_id("elic")
+            send({"id": elic_id, "method": "mcpServer/elicitation/request", "params": {"threadId": tid, "turnId": turn_id, "serverName": "srv", "mode": "url", "message": "login", "url": "https://example.com", "elicitationId": "e1", "_meta": None}})
+            reply3 = recv()
+            assert reply3["result"]["action"] == "decline", f"expected decline, got {reply3}"
+            unk_id = next_req_id("unk")
+            send({"id": unk_id, "method": "item/tool/call", "params": {"threadId": tid, "turnId": turn_id, "callId": "c1", "tool": "foo", "arguments": {}}})
+            reply4 = recv()
+            assert "error" in reply4, f"expected unsupported error, got {reply4}"
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "permissions-approval":
+            pid = next_req_id("perm")
+            send({
+                "id": pid,
+                "method": "item/permissions/requestApproval",
+                "params": {
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "itemId": "perm-1",
+                    "environmentId": None,
+                    "startedAtMs": 1,
+                    "cwd": "/tmp",
+                    "reason": "need network",
+                    "permissions": {"network": {"enabled": True}, "fileSystem": None},
+                },
+            })
+            reply = recv()
+            scope = reply["result"].get("scope")
+            granted = reply["result"].get("permissions")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-perm", "text": f"scope={scope} granted={json.dumps(granted, sort_keys=True)}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "tools-variety":
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 1, "item": {"type": "mcpToolCall", "id": "mcp-1", "server": "docs", "tool": "search", "status": "completed", "arguments": {"q": "rust"}, "result": {"content": [{"type": "text", "text": "found"}], "structuredContent": None, "_meta": None}, "error": None}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "dynamicToolCall", "id": "dyn-1", "namespace": "ext", "tool": "run", "status": "completed", "arguments": {"x": 1}, "contentItems": [{"type": "inputText", "text": "ok"}], "success": True}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 3, "item": {"type": "webSearch", "id": "ws-1", "query": "codex protocol", "action": None, "results": None}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 4, "item": {"type": "collabAgentToolCall", "id": "ca-1", "tool": "spawnAgent", "status": "completed", "senderThreadId": tid, "receiverThreadIds": ["sub-1"], "prompt": "check tests", "agentsStates": {}}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 5, "item": {"type": "subAgentActivity", "id": "sa-1", "kind": "completed", "agentThreadId": "sub-1", "agentPath": "reviewer"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        else:
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 1, "item": {"type": "agentMessage", "id": "m-echo", "text": f"Echo: {text}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+        continue
+
+    if req_id is not None:
+        send({"id": req_id, "result": {}})
+"#;
+
+struct Harness {
+    _temp: tempfile::TempDir,
+    work: PathBuf,
+    exe: PathBuf,
+    log: PathBuf,
+    pids: PathBuf,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let temp = tempfile::Builder::new()
+            .prefix("relay-codex-provider-")
+            .tempdir()
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let exe = root.join("codex");
+        let log = root.join("rpc.log");
+        let pids = root.join("pids.log");
+        std::fs::write(&exe, STANDIN_SERVER).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            _temp: temp,
+            work,
+            exe,
+            log,
+            pids,
+        }
+    }
+
+    fn env(&self) -> Env {
+        Env::from([
+            (
+                "PATH".to_owned(),
+                "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_owned(),
+            ),
+            (
+                "CODEX_TEST_LOG".to_owned(),
+                self.log.to_string_lossy().into_owned(),
+            ),
+            (
+                "CODEX_TEST_PIDS".to_owned(),
+                self.pids.to_string_lossy().into_owned(),
+            ),
+        ])
+    }
+
+    fn provider(&self) -> CodexProvider {
+        CodexProvider::with_timeouts(
+            self.exe.clone(),
+            self.env(),
+            Duration::from_millis(300),
+            Duration::from_secs(120),
+        )
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn pids(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.pids)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn request(&self, text: &str, native_id: Option<&str>, access: AccessMode) -> TurnRequest {
+        TurnRequest {
+            thread: Thread {
+                id: "relay-thread-1".to_owned(),
+                project_id: "proj-1".to_owned(),
+                agent: Agent::Codex,
+                account_id: None,
+                account_name: None,
+                native_id: native_id.map(str::to_owned),
+                title: String::new(),
+                model: None,
+                effort: None,
+                access,
+                state: ThreadState::Running,
+                unread: false,
+                pinned: false,
+                archived: false,
+                error: None,
+                turn: 1,
+                created_at: 1,
+                updated_at: 1,
+            },
+            folder: self.work.clone(),
+            message_id: "msg-client-1".to_owned(),
+            options: TurnOptions {
+                model: None,
+                effort: None,
+                access,
+            },
+            text: text.to_owned(),
+            files: Vec::new(),
+            account: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Recorded {
+    NativeId(String),
+    Title(String),
+    Started(String, ItemKind),
+    Updated(String, ItemKind, ItemStatus),
+    Append(String, AppendField, String),
+    Approval(String, String, String, usize),
+    Question(String, String, Vec<String>),
+    Usage(TurnUsage),
+}
+
+type ApprovalCallback = Box<
+    dyn Fn(
+            &str,
+            &str,
+            Vec<relay_agents::model::ApprovalOption>,
+            relay_agents::provider::Reply<ApprovalAnswer>,
+        ) + Send
+        + Sync,
+>;
+type QuestionCallback =
+    Box<dyn Fn(&str, Vec<String>, relay_agents::provider::Reply<String>) + Send + Sync>;
+type EventCallback = Box<dyn Fn(&Recorded) + Send + Sync>;
+
+struct RecordingSink {
+    events: Mutex<Vec<Recorded>>,
+    on_approval: Option<ApprovalCallback>,
+    on_question: Option<QuestionCallback>,
+    on_event: Option<EventCallback>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            on_approval: None,
+            on_question: None,
+            on_event: None,
+        }
+    }
+
+    fn recorded(&self) -> Vec<Recorded> {
+        let guard = self.events.lock().unwrap();
+        // Rebuild lightweight clones for inspection via Debug/fields by taking ownership?
+        // Instead return count/refs via helper; here clone manually:
+        guard
+            .iter()
+            .map(|e| match e {
+                Recorded::NativeId(s) => Recorded::NativeId(s.clone()),
+                Recorded::Title(s) => Recorded::Title(s.clone()),
+                Recorded::Started(k, kind) => Recorded::Started(k.clone(), kind.clone()),
+                Recorded::Updated(k, kind, st) => Recorded::Updated(k.clone(), kind.clone(), *st),
+                Recorded::Append(k, f, c) => Recorded::Append(k.clone(), *f, c.clone()),
+                Recorded::Approval(k, t, d, n) => {
+                    Recorded::Approval(k.clone(), t.clone(), d.clone(), *n)
+                }
+                Recorded::Question(k, p, c) => Recorded::Question(k.clone(), p.clone(), c.clone()),
+                Recorded::Usage(u) => Recorded::Usage(u.clone()),
+            })
+            .collect()
+    }
+}
+
+impl Sink for RecordingSink {
+    fn event(&self, event: ProviderEvent) {
+        let rec = match event {
+            ProviderEvent::NativeId(id) => Recorded::NativeId(id),
+            ProviderEvent::Title(title) => Recorded::Title(title),
+            ProviderEvent::Started { key, kind } => Recorded::Started(key, kind),
+            ProviderEvent::Updated { key, kind, status } => Recorded::Updated(key, kind, status),
+            ProviderEvent::Append { key, field, chunk } => Recorded::Append(key, field, chunk),
+            ProviderEvent::Approval {
+                key,
+                tool,
+                detail,
+                options,
+                reply,
+            } => {
+                let count = options.len();
+                if let Some(cb) = &self.on_approval {
+                    cb(&tool, &detail, options, reply);
+                }
+                Recorded::Approval(key, tool, detail, count)
+            }
+            ProviderEvent::Question {
+                key,
+                prompt,
+                choices,
+                reply,
+            } => {
+                if let Some(cb) = &self.on_question {
+                    cb(&prompt, choices.clone(), reply);
+                }
+                Recorded::Question(key, prompt, choices)
+            }
+            ProviderEvent::Usage(usage) => Recorded::Usage(usage),
+        };
+        if let Some(cb) = &self.on_event {
+            cb(&rec);
+        }
+        self.events.lock().unwrap().push(rec);
+    }
+}
+
+#[test]
+fn capabilities_and_models_match_spec() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    let caps = provider.capabilities();
+    assert_eq!(caps.agent, Agent::Codex);
+    assert_eq!(
+        caps.access,
+        vec![
+            AccessOffer {
+                mode: AccessMode::Read,
+                by: Enforcer::Sandbox
+            },
+            AccessOffer {
+                mode: AccessMode::Ask,
+                by: Enforcer::Prompts
+            },
+            AccessOffer {
+                mode: AccessMode::Edit,
+                by: Enforcer::Sandbox
+            },
+            AccessOffer {
+                mode: AccessMode::Auto,
+                by: Enforcer::Classifier
+            },
+            AccessOffer {
+                mode: AccessMode::Full,
+                by: Enforcer::None
+            },
+        ]
+    );
+    assert!(caps.images);
+    assert!(caps.questions);
+    assert!(caps.interrupt);
+    assert!(!caps.steer);
+    assert!(caps.resume);
+    assert!(!caps.import);
+    assert!(!caps.accounts);
+
+    // Constructing the provider must not have started the server yet.
+    assert!(h.pids().is_empty());
+
+    let models = provider.models(None);
+    assert_eq!(models.len(), 2, "hidden model must be filtered out");
+    assert_eq!(models[0].id, "gpt-5.4");
+    assert_eq!(models[0].name, "GPT 5.4");
+    assert_eq!(models[0].note.as_deref(), Some("Flagship coding model"));
+    assert_eq!(models[0].efforts, vec!["low", "medium", "high"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+    assert!(models[0].is_default);
+    assert_eq!(models[1].id, "gpt-mini");
+    assert!(!models[1].is_default);
+
+    let sent = h.sent();
+    assert_eq!(sent[0]["method"], "initialize");
+    assert_eq!(sent[0]["params"]["clientInfo"]["name"], "relay");
+    assert_eq!(sent[0]["params"]["clientInfo"]["title"], "Relay");
+    assert_eq!(
+        sent[0]["params"]["clientInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(sent[1]["method"], "initialized");
+    assert_eq!(sent[2]["method"], "model/list");
+
+    provider.shutdown();
+}
+
+#[test]
+fn streamed_text_reasoning_usage_title_and_compaction_and_images_and_access_overrides() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    let mut req = h.request("stream", None, AccessMode::Auto);
+    req.options.model = Some("gpt-5.4".to_owned());
+    req.options.effort = Some("high".to_owned());
+    req.files = vec![TurnFile {
+        path: h.work.join("shot.png"),
+        name: "shot.png".to_owned(),
+        mime: "image/png".to_owned(),
+    }];
+
+    let end = provider.run_turn(&req, &sink, &Stop::new());
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.recorded();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeId(id) if id == "codex-thread-1"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::Title(t) if t == "Streamed Greeting"))
+    );
+
+    let text_chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Append(k, AppendField::Text, c) if k == "m-1" => Some(c.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_chunks, vec!["Hello ", "world!"]);
+
+    // Side-agent / other-thread delta must have been ignored.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Recorded::Append(_, _, c) if c == "WRONG"))
+    );
+
+    // userMessage and unknownFutureThing skipped.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Recorded::Started(k, _) if k == "u-1" || k == "unk-1"))
+    );
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::Notice { level: NoticeLevel::Info, code, .. }, ItemStatus::Completed)
+        if k == "cmp-1" && code == "compacted"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Usage(TurnUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            context_used: Some(120),
+            context_size: Some(200000),
+        })
+    )));
+
+    // Verify turn/start payload carried clientUserMessageId, localImage, model, effort, and auto overrides.
+    let sent = h.sent();
+    let turn_start = sent.iter().find(|m| m["method"] == "turn/start").unwrap();
+    let p = &turn_start["params"];
+    assert_eq!(p["clientUserMessageId"], "msg-client-1");
+    assert_eq!(p["model"], "gpt-5.4");
+    assert_eq!(p["effort"], "high");
+    assert_eq!(p["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(p["approvalPolicy"], "on-request");
+    assert_eq!(p["approvalsReviewer"], "auto_review");
+    assert_eq!(p["input"][0]["type"], "text");
+    assert_eq!(p["input"][1]["type"], "localImage");
+    assert_eq!(
+        p["input"][1]["path"],
+        h.work.join("shot.png").to_string_lossy().as_ref()
+    );
+
+    // Verify server refusal fails cleanly without fallback.
+    let sink_refuse = RecordingSink::new();
+    let refuse_req = h.request("refuse-setting", Some("codex-thread-1"), AccessMode::Auto);
+    let refuse_end = provider.run_turn(&refuse_req, &sink_refuse, &Stop::new());
+    match refuse_end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::Provider);
+            assert!(f.text.contains("auto_review is disabled"));
+        }
+        other => panic!("expected Failed on server refusal, got {other:?}"),
+    }
+
+    provider.shutdown();
+}
+
+#[test]
+fn command_with_output_chunks_approval_allowed_and_denied_and_nonblocking_while_waiting() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    // 1. Allowed: verify notification arriving while waiting is delivered BEFORE reply is sent!
+    let saw_title_before_reply = Arc::new(Mutex::new(false));
+    let title_flag = Arc::clone(&saw_title_before_reply);
+    let pending_reply = Arc::new(Mutex::new(None));
+    let pending_reply_cb = Arc::clone(&pending_reply);
+    let pending_reply_evt = Arc::clone(&pending_reply);
+
+    let mut sink_allow = RecordingSink::new();
+    sink_allow.on_approval = Some(Box::new(move |tool, detail, options, reply| {
+        assert_eq!(tool, "Shell");
+        assert!(detail.contains("echo hi"));
+        assert!(detail.lines().any(|line| line == "Folder: /tmp"));
+        assert!(detail.contains("needs shell"));
+        assert_eq!(options[0].id, "accept");
+        assert_eq!(options[1].id, "acceptForSession");
+        assert_eq!(options[2].id, "decline");
+        // Hold the reply until the in-flight notification arrives.
+        *pending_reply_cb.lock().unwrap() = Some(reply);
+    }));
+    sink_allow.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Title(t) if t == "During Approval") {
+            *title_flag.lock().unwrap() = true;
+            if let Some(reply) = pending_reply_evt.lock().unwrap().take() {
+                reply.send(ApprovalAnswer {
+                    option_id: "accept".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                });
+            }
+        }
+    }));
+
+    let req = h.request("cmd-approval", None, AccessMode::Ask);
+    let end = provider.run_turn(&req, &sink_allow, &Stop::new());
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(
+        *saw_title_before_reply.lock().unwrap(),
+        "turn loop must keep reading notifications while waiting for approval"
+    );
+
+    let events = sink_allow.recorded();
+    let chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Append(k, AppendField::Output, c) if k == "cmd-1" => Some(c.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks, vec!["hi ", "there\n"]);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(
+            k,
+            ItemKind::ToolCall {
+                tool: ToolKind::Command,
+                exit_code: Some(0),
+                output: Some(out),
+                ..
+            },
+            ItemStatus::Completed
+        ) if k == "cmd-1" && out == "hi there\n"
+    )));
+
+    // 2. Denied:
+    let mut sink_deny = RecordingSink::new();
+    sink_deny.on_approval = Some(Box::new(|_tool, _detail, _options, reply| {
+        reply.send(ApprovalAnswer {
+            option_id: "decline".to_owned(),
+            choice: ApprovalChoice::Deny,
+        });
+    }));
+    let req2 = h.request("cmd-approval", Some("codex-thread-1"), AccessMode::Ask);
+    let end2 = provider.run_turn(&req2, &sink_deny, &Stop::new());
+    assert_eq!(end2, TurnEnd::Completed);
+    let events2 = sink_deny.recorded();
+    assert!(events2.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Command, .. }, ItemStatus::Cancelled)
+        if k == "cmd-1"
+    )));
+    assert!(events2.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+        if k == "m-no" && text == "Command decline"
+    )));
+
+    // 3. Non-plain command approval kinds (writeStdin, humanCommand) and optional cwd line:
+    let seen_approvals = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_cb = Arc::clone(&seen_approvals);
+    let mut sink_kinds = RecordingSink::new();
+    sink_kinds.on_approval = Some(Box::new(move |tool, detail, _options, reply| {
+        seen_cb
+            .lock()
+            .unwrap()
+            .push((tool.to_owned(), detail.to_owned()));
+        reply.send(ApprovalAnswer {
+            option_id: "accept".to_owned(),
+            choice: ApprovalChoice::AllowOnce,
+        });
+    }));
+    let req3 = h.request("cmd-kinds", Some("codex-thread-1"), AccessMode::Ask);
+    assert_eq!(
+        provider.run_turn(&req3, &sink_kinds, &Stop::new()),
+        TurnEnd::Completed
+    );
+    let recorded_kinds = seen_approvals.lock().unwrap();
+    assert_eq!(recorded_kinds.len(), 2);
+    assert_eq!(recorded_kinds[0].0, "Input to running command");
+    assert!(
+        recorded_kinds[0]
+            .1
+            .lines()
+            .any(|line| line == "Folder: /work/app"),
+        "expected working folder on its own line: {:?}",
+        recorded_kinds[0].1
+    );
+    assert!(recorded_kinds[0].1.contains("yes"));
+    assert!(recorded_kinds[0].1.contains("confirm prompt"));
+    assert_eq!(recorded_kinds[1].0, "Shell (human command)");
+    assert_eq!(recorded_kinds[1].1, "deploy prod");
+    assert!(!recorded_kinds[1].1.contains("Folder:"));
+
+    provider.shutdown();
+}
+
+#[test]
+fn file_change_with_diff_question_plan_permissions_and_tools_variety() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    // File change with diff
+    let sink_diff = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("file-diff", None, AccessMode::Edit),
+        &sink_diff,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let diff_events = sink_diff.recorded();
+    assert!(diff_events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(
+            k,
+            ItemKind::ToolCall { tool: ToolKind::Edit, diffs, .. },
+            ItemStatus::Completed
+        ) if k == "fc-1" && diffs == &vec![FileDiff {
+            path: "src/lib.rs".to_owned(),
+            patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n-old line\n+new line 1\n+new line 2\n".to_owned(),
+            added: 2,
+            removed: 1,
+        }]
+    )));
+
+    // Question and answer
+    let mut sink_q = RecordingSink::new();
+    sink_q.on_question = Some(Box::new(|prompt, choices, reply| {
+        assert_eq!(prompt, "Pick a color");
+        assert_eq!(choices, vec!["red", "blue"]);
+        reply.send("blue".to_owned());
+    }));
+    let end = provider.run_turn(
+        &h.request("question", Some("codex-thread-1"), AccessMode::Edit),
+        &sink_q,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(sink_q.recorded().iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+        if k == "m-q" && text == "Picked blue"
+    )));
+
+    // Plan update (replaced whole)
+    let sink_plan = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("plan", Some("codex-thread-1"), AccessMode::Edit),
+        &sink_plan,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let plan_events = sink_plan.recorded();
+    assert!(plan_events.iter().any(|e| matches!(
+        e,
+        Recorded::Started(_, ItemKind::Plan { entries })
+        if entries == &vec![
+            PlanEntry { text: "Read code".to_owned(), status: PlanStatus::InProgress },
+            PlanEntry { text: "Write fix".to_owned(), status: PlanStatus::Pending },
+        ]
+    )));
+    assert!(plan_events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(_, ItemKind::Plan { entries }, _)
+        if entries == &vec![
+            PlanEntry { text: "Read code".to_owned(), status: PlanStatus::Completed },
+            PlanEntry { text: "Write fix".to_owned(), status: PlanStatus::Completed },
+        ]
+    )));
+
+    // Permissions approval (protocol v2 uses { permissions, scope })
+    let mut sink_perm = RecordingSink::new();
+    sink_perm.on_approval = Some(Box::new(|tool, detail, _options, reply| {
+        assert_eq!(tool, "Permissions");
+        assert!(detail.contains("need network"));
+        reply.send(ApprovalAnswer {
+            option_id: "acceptForSession".to_owned(),
+            choice: ApprovalChoice::AllowSession,
+        });
+    }));
+    let end = provider.run_turn(
+        &h.request(
+            "permissions-approval",
+            Some("codex-thread-1"),
+            AccessMode::Ask,
+        ),
+        &sink_perm,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(sink_perm.recorded().iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+        if k == "m-perm" && text == r#"scope=session granted={"network": {"enabled": true}}"#
+    )));
+
+    // Variety of tool items: mcpToolCall, dynamicToolCall, webSearch, collabAgentToolCall, subAgentActivity
+    let sink_tools = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("tools-variety", Some("codex-thread-1"), AccessMode::Read),
+        &sink_tools,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let te = sink_tools.recorded();
+    assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Mcp, title, output: Some(o), .. }, ItemStatus::Completed) if k == "mcp-1" && title == "docs.search" && o == "found")));
+    assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Mcp, title, output: Some(o), .. }, ItemStatus::Completed) if k == "dyn-1" && title == "ext.run" && o == "ok")));
+    assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Search, title, .. }, ItemStatus::Completed) if k == "ws-1" && title == "codex protocol")));
+    assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Subagent, title, .. }, ItemStatus::Completed) if k == "ca-1" && title == "spawnAgent")));
+    assert!(te.iter().any(|e| matches!(e, Recorded::Updated(k, ItemKind::ToolCall { tool: ToolKind::Subagent, title, .. }, ItemStatus::Completed) if k == "sa-1" && title == "reviewer (completed)")));
+
+    provider.shutdown();
+}
+
+#[test]
+fn failed_turn_with_usage_limit_and_signed_out_and_stop_cancels_approval() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("usage-limit", None, AccessMode::Read),
+        &sink,
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::UsageLimit);
+            assert!(f.text.contains("usage limit"));
+            assert_eq!(f.resets_at, Some(1_800_000_000_000));
+        }
+        other => panic!("expected Failed(UsageLimit), got {other:?}"),
+    }
+
+    let end_auth = provider.run_turn(
+        &h.request("signed-out", Some("codex-thread-1"), AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    match end_auth {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::SignedOut);
+            assert!(f.text.contains("Authentication required"));
+            assert_eq!(f.resets_at, None);
+        }
+        other => panic!("expected Failed(SignedOut), got {other:?}"),
+    }
+
+    // Stop while a fileChange approval is waiting must reply with "cancel" and finish Interrupted.
+    let stop = Stop::new();
+    let stop_trigger = stop.clone();
+    let mut sink_stop = RecordingSink::new();
+    sink_stop.on_approval = Some(Box::new(move |tool, detail, _options, reply| {
+        assert_eq!(tool, "Edit files");
+        assert!(detail.contains("a.txt"));
+        assert!(detail.contains("/etc"));
+        drop(reply);
+        stop_trigger.set();
+    }));
+    let end_stop = provider.run_turn(
+        &h.request("stop-at-approval", Some("codex-thread-1"), AccessMode::Ask),
+        &sink_stop,
+        &stop,
+    );
+    assert_eq!(end_stop, TurnEnd::Interrupted);
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| {
+        m["id"].as_str().is_some_and(|s| s.starts_with("fapr-"))
+            && m["result"]["decision"] == "cancel"
+    }));
+
+    provider.shutdown();
+}
+
+#[test]
+fn stop_answered_with_interrupted_turn_keeps_server_alive() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let stop = Stop::new();
+    let stop_trigger = stop.clone();
+
+    let mut sink = RecordingSink::new();
+    sink.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Append(_, AppendField::Text, c) if c == "starting...") {
+            stop_trigger.set();
+        }
+    }));
+
+    let end = provider.run_turn(
+        &h.request("stop-interrupt", None, AccessMode::Read),
+        &sink,
+        &stop,
+    );
+    assert_eq!(end, TurnEnd::Interrupted);
+
+    // Same server process handles a subsequent turn cleanly.
+    let end2 = provider.run_turn(
+        &h.request("hello", Some("codex-thread-1"), AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(end2, TurnEnd::Completed);
+    assert_eq!(
+        h.pids().len(),
+        1,
+        "clean interrupt must reuse the same server"
+    );
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "turn/interrupt"));
+    provider.shutdown();
+}
+
+#[test]
+fn stop_ignored_by_server_ends_server_after_deadline_and_next_turn_restarts_and_resumes() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let stop = Stop::new();
+    let stop_trigger = stop.clone();
+
+    let mut sink = RecordingSink::new();
+    sink.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Append(_, AppendField::Text, c) if c == "hanging") {
+            stop_trigger.set();
+        }
+    }));
+
+    let start = Instant::now();
+    let end = provider.run_turn(
+        &h.request("stop-ignores", None, AccessMode::Read),
+        &sink,
+        &stop,
+    );
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(start.elapsed() < WAIT);
+
+    // Next turn on the same thread must start a fresh app-server and call `thread/resume`.
+    let sink2 = RecordingSink::new();
+    let end2 = provider.run_turn(
+        &h.request("after-hang", Some("codex-thread-1"), AccessMode::Read),
+        &sink2,
+        &Stop::new(),
+    );
+    assert_eq!(end2, TurnEnd::Completed);
+
+    let pids = h.pids();
+    assert_eq!(pids.len(), 2, "must have started a fresh app-server");
+    assert_ne!(pids[0], pids[1]);
+
+    let sent = h.sent();
+    assert!(
+        sent.iter()
+            .any(|m| m["method"] == "thread/resume" && m["params"]["threadId"] == "codex-thread-1"),
+        "new server must resume the existing thread: {sent:?}"
+    );
+    provider.shutdown();
+}
+
+#[test]
+fn server_dying_mid_turn_returns_transport_failure_and_next_turn_recovers_with_resume() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    let sink = RecordingSink::new();
+    let end = provider.run_turn(
+        &h.request("dies-mid-turn", None, AccessMode::Read),
+        &sink,
+        &Stop::new(),
+    );
+    match end {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.class, FailureClass::Transport);
+            assert!(!f.text.trim().is_empty());
+        }
+        other => panic!("expected Failed(Transport), got {other:?}"),
+    }
+
+    // Next turn on the same thread starts a fresh server and resumes the thread.
+    let sink2 = RecordingSink::new();
+    let end2 = provider.run_turn(
+        &h.request("recovered", Some("codex-thread-1"), AccessMode::Read),
+        &sink2,
+        &Stop::new(),
+    );
+    assert_eq!(end2, TurnEnd::Completed);
+
+    let pids = h.pids();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+    assert!(h.sent().iter().any(|m| m["method"] == "thread/resume"));
+    provider.shutdown();
+}
+
+#[test]
+fn token_refresh_attestation_elicitation_and_unknown_requests_handled_without_emitting_events() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+
+    let end = provider.run_turn(
+        &h.request("token-refresh", None, AccessMode::Read),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.recorded();
+    // Only NativeId should be emitted — no approval, question, or bogus items!
+    assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+    assert!(matches!(events[0], Recorded::NativeId(_)));
+
+    let sent = h.sent();
+    let auth_err = sent
+        .iter()
+        .find(|m| m["id"].as_str().is_some_and(|s| s.starts_with("auth-")))
+        .expect("must have answered token refresh");
+    assert!(
+        auth_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sign-in")
+    );
+
+    let att_err = sent
+        .iter()
+        .find(|m| m["id"].as_str().is_some_and(|s| s.starts_with("att-")))
+        .expect("must have answered attestation/generate");
+    assert!(
+        att_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sign-in")
+    );
+
+    let elic_res = sent
+        .iter()
+        .find(|m| m["id"].as_str().is_some_and(|s| s.starts_with("elic-")))
+        .expect("must have answered mcpServer/elicitation/request");
+    assert_eq!(elic_res["result"]["action"], "decline");
+
+    let unk_err = sent
+        .iter()
+        .find(|m| m["id"].as_str().is_some_and(|s| s.starts_with("unk-")))
+        .expect("must have answered unknown request");
+    assert!(
+        unk_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported")
+    );
+
+    provider.shutdown();
+}
+
+#[test]
+fn second_turn_on_same_thread_resumes_rather_than_starts() {
+    let h = Harness::new();
+
+    // Turn 1 on provider A starts the thread.
+    let provider_a = h.provider();
+    let sink1 = RecordingSink::new();
+    let end1 = provider_a.run_turn(
+        &h.request("hello-1", None, AccessMode::Read),
+        &sink1,
+        &Stop::new(),
+    );
+    assert_eq!(end1, TurnEnd::Completed);
+    let native_id = sink1
+        .recorded()
+        .into_iter()
+        .find_map(|e| match e {
+            Recorded::NativeId(id) => Some(id),
+            _ => None,
+        })
+        .expect("first turn must emit NativeId");
+
+    // Turn 2 on the SAME provider/server reuses the already-loaded thread without calling thread/start.
+    let end2 = provider_a.run_turn(
+        &h.request("hello-2", Some(&native_id), AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(end2, TurnEnd::Completed);
+    let starts_before: usize = h
+        .sent()
+        .iter()
+        .filter(|m| m["method"] == "thread/start")
+        .count();
+    assert_eq!(starts_before, 1);
+    provider_a.shutdown();
+
+    // Turn 3 on a fresh provider/server process with the saved native_id must call `thread/resume`, not `thread/start`.
+    let provider_b = h.provider();
+    let end3 = provider_b.run_turn(
+        &h.request("hello-3", Some(&native_id), AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(end3, TurnEnd::Completed);
+
+    let sent = h.sent();
+    let starts_after: usize = sent
+        .iter()
+        .filter(|m| m["method"] == "thread/start")
+        .count();
+    let resumes: Vec<&Value> = sent
+        .iter()
+        .filter(|m| m["method"] == "thread/resume")
+        .collect();
+    assert_eq!(
+        starts_after, 1,
+        "must never call thread/start when native_id is present"
+    );
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0]["params"]["threadId"], native_id);
+    assert_eq!(resumes[0]["params"]["excludeTurns"], true);
+    provider_b.shutdown();
+}
+
+#[test]
+fn idle_server_shuts_down_after_timeout_and_restarts_on_next_turn() {
+    let h = Harness::new();
+    let provider = CodexProvider::with_timeouts(
+        h.exe.clone(),
+        h.env(),
+        Duration::from_millis(300),
+        Duration::from_millis(150),
+    );
+
+    assert_eq!(
+        provider.run_turn(
+            &h.request("first", None, AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let initial_pids = h.pids();
+    assert_eq!(initial_pids.len(), 1);
+
+    // Wait generously until the idle reaper ends the first server process (returns as soon as gone).
+    let deadline = Instant::now() + WAIT;
+    while process_alive(&initial_pids[0]) {
+        assert!(
+            Instant::now() < deadline,
+            "idle server did not shut down within timeout"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        provider.run_turn(
+            &h.request("second", Some("codex-thread-1"), AccessMode::Read),
+            &RecordingSink::new(),
+            &Stop::new(),
+        ),
+        TurnEnd::Completed
+    );
+    let pids = h.pids();
+    assert_eq!(pids.len(), 2, "idle server should have ended and restarted");
+    assert_ne!(pids[0], pids[1]);
+    provider.shutdown();
+}
+
+#[test]
+fn engine_end_to_end_persists_codex_items_and_handles_approval() {
+    let h = Harness::new();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(store_dir.path(), LockBy::Cli).unwrap();
+
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, Arc::new(h.provider()));
+    let engine = Engine::new(store, providers).unwrap();
+
+    let project = engine.add_project(&h.work).unwrap();
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project.id,
+            agent: Agent::Codex,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: String::new(),
+            model: None,
+            effort: None,
+            access: AccessMode::Ask,
+        })
+        .unwrap();
+
+    engine
+        .send(
+            &thread.id,
+            NewMessage {
+                id: "e2e-msg-1".to_owned(),
+                text: "cmd-approval".to_owned(),
+                attachments: Vec::new(),
+                options: Some(TurnOptions {
+                    model: None,
+                    effort: None,
+                    access: AccessMode::Ask,
+                }),
+                device: None,
+            },
+        )
+        .unwrap();
+
+    // Wait for the approval item to appear and answer it with allow-once.
+    let deadline = Instant::now() + WAIT;
+    let approval_item_id = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for approval item"
+        );
+        let snapshot = engine
+            .call(&Caller::Desktop, "thread.open", json!({ "id": thread.id }))
+            .unwrap();
+        if let Some(item) = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "approval")
+        {
+            break item["id"].as_str().unwrap().to_owned();
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+
+    engine
+        .call(
+            &Caller::Desktop,
+            "approval.answer",
+            json!({
+                "threadId": thread.id,
+                "itemId": approval_item_id,
+                "choice": "allow-once",
+            }),
+        )
+        .unwrap();
+
+    // Wait for the turn to complete.
+    let deadline = Instant::now() + WAIT;
+    let snapshot = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for turn completion"
+        );
+        let snap = engine
+            .call(&Caller::Desktop, "thread.open", json!({ "id": thread.id }))
+            .unwrap();
+        if snap["thread"]["state"] == "idle" {
+            break snap;
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+
+    assert_eq!(snapshot["thread"]["nativeId"], "codex-thread-1");
+    assert_eq!(snapshot["thread"]["title"], "During Approval");
+
+    let items = snapshot["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["type"] == "user-message" && i["clientMsgId"] == "e2e-msg-1")
+    );
+    assert!(items.iter().any(|i| {
+        i["type"] == "tool-call"
+            && i["tool"] == "command"
+            && i["status"] == "completed"
+            && i["exitCode"] == 0
+            && i["output"] == "hi there\n"
+    }));
+    assert!(items.iter().any(|i| {
+        i["type"] == "approval"
+            && i["tool"] == "Shell"
+            && i["decision"] == "allow-once"
+            && i["status"] == "completed"
+    }));
+    assert!(items.iter().any(|i| {
+        i["type"] == "assistant-message"
+            && i["text"] == "Command accept"
+            && i["status"] == "completed"
+    }));
+    assert!(items.iter().any(|i| i["type"] == "turn-summary"));
+
+    // Verify clientUserMessageId matched the engine's message id.
+    let sent = h.sent();
+    let turn_start = sent.iter().find(|m| m["method"] == "turn/start").unwrap();
+    assert_eq!(turn_start["params"]["clientUserMessageId"], "e2e-msg-1");
+
+    engine.shutdown();
+}
+
+#[test]
+fn all_access_modes_send_exact_protocol_overrides_and_refuse_is_rejected() {
+    let h = Harness::new();
+    let provider = h.provider();
+
+    let cases = [
+        (AccessMode::Read, "readOnly", "never", "user"),
+        (AccessMode::Ask, "workspaceWrite", "untrusted", "user"),
+        (AccessMode::Edit, "workspaceWrite", "on-request", "user"),
+        (
+            AccessMode::Auto,
+            "workspaceWrite",
+            "on-request",
+            "auto_review",
+        ),
+        (AccessMode::Full, "dangerFullAccess", "never", "user"),
+    ];
+
+    let mut native_id: Option<String> = None;
+    for (mode, expected_sandbox, expected_approval, expected_reviewer) in cases {
+        let sink = RecordingSink::new();
+        let req = h.request("echo-mode", native_id.as_deref(), mode);
+        assert_eq!(
+            provider.run_turn(&req, &sink, &Stop::new()),
+            TurnEnd::Completed
+        );
+        if native_id.is_none() {
+            native_id = sink.recorded().into_iter().find_map(|e| match e {
+                Recorded::NativeId(id) => Some(id),
+                _ => None,
+            });
+        }
+        let sent = h.sent();
+        let last_turn = sent
+            .iter()
+            .rev()
+            .find(|m| m["method"] == "turn/start")
+            .unwrap();
+        let p = &last_turn["params"];
+        assert_eq!(
+            p["sandboxPolicy"]["type"], expected_sandbox,
+            "mode={mode:?}"
+        );
+        if expected_sandbox == "readOnly" {
+            assert_eq!(p["sandboxPolicy"]["networkAccess"], false);
+        }
+        assert_eq!(p["approvalPolicy"], expected_approval, "mode={mode:?}");
+        assert_eq!(p["approvalsReviewer"], expected_reviewer, "mode={mode:?}");
+    }
+
+    // Refuse is not offered and must fail immediately without talking to the server.
+    let sent_before = h.sent().len();
+    let end = provider.run_turn(
+        &h.request("echo-mode", native_id.as_deref(), AccessMode::Refuse),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert!(matches!(
+        end,
+        TurnEnd::Failed(f) if f.class == FailureClass::Validation
+    ));
+    assert_eq!(h.sent().len(), sent_before);
+
+    provider.shutdown();
+}
+
+/// Runs against the real installed `codex` CLI on the signed-in account.
+/// Only runs when explicitly invoked with `CODEX_LIVE=1 ... -- --ignored`.
+#[test]
+#[ignore = "runs the real Codex CLI; set CODEX_LIVE=1 to execute"]
+fn live_codex_models_and_read_turn() {
+    if std::env::var("CODEX_LIVE").as_deref() != Ok("1") {
+        return;
+    }
+    let env: Env = std::env::vars().collect();
+    let exe = find_executable(&env, Agent::Codex.binary())
+        .expect("codex CLI must be installed to run CODEX_LIVE=1 test");
+    let provider = CodexProvider::new(exe.clone(), provider_env(&env, &exe));
+
+    let models = provider.models(None);
+    assert!(
+        !models.is_empty(),
+        "expected non-empty models list from real Codex"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let req = TurnRequest {
+        thread: Thread {
+            id: "live-thread".to_owned(),
+            project_id: "live-project".to_owned(),
+            agent: Agent::Codex,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: String::new(),
+            model: None,
+            effort: None,
+            access: AccessMode::Read,
+            state: ThreadState::Running,
+            unread: false,
+            pinned: false,
+            archived: false,
+            error: None,
+            turn: 1,
+            created_at: 1,
+            updated_at: 1,
+        },
+        folder: folder.path().canonicalize().unwrap(),
+        message_id: "live-msg-1".to_owned(),
+        options: TurnOptions {
+            model: None,
+            effort: None,
+            access: AccessMode::Read,
+        },
+        text: "Reply with the single word ok.".to_owned(),
+        files: Vec::new(),
+        account: None,
+    };
+
+    let sink = RecordingSink::new();
+    let end = provider.run_turn(&req, &sink, &Stop::new());
+    provider.shutdown();
+
+    assert_eq!(end, TurnEnd::Completed, "live read turn must complete");
+    let events = sink.recorded();
+    let has_assistant_msg = events.iter().any(|e| {
+        matches!(
+            e,
+            Recorded::Updated(_, ItemKind::AssistantMessage { text, .. }, ItemStatus::Completed)
+            if !text.trim().is_empty()
+        )
+    });
+    assert!(
+        has_assistant_msg,
+        "expected completed assistant message in live turn events: {events:?}"
+    );
+}
