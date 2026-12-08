@@ -13,6 +13,7 @@ import type {
   AgentInfo,
   Cursor,
   Item,
+  Limits,
   Message,
   Model,
   Project,
@@ -25,6 +26,7 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import {
+  LIMITS_REFRESH_MS,
   SessionsProvider,
   createSessionsStore,
   useSessions,
@@ -2019,6 +2021,208 @@ test("continue elsewhere: the imported thread joins the list even before (or wit
       ["t-imported"],
     );
     assert.equal(state.openThreadId, "t-imported");
+  } finally {
+    store.dispose();
+  }
+});
+
+// Limits (B5b)
+
+function limitsEntry(
+  accountId: string,
+  usedPercent: number,
+  overrides: Partial<Limits> = {},
+): Limits {
+  return {
+    agent: "claude",
+    source: "account",
+    accountId,
+    name: accountId,
+    signedIn: true,
+    windows: [{ id: "five-hour", label: "5-hour", usedPercent }],
+    asOf: 1000,
+    stale: false,
+    ...overrides,
+  };
+}
+
+function limitsScript() {
+  const script = scriptedClient();
+  script.on("state.get", () => ({
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("limits.get", () => ({
+    limits: [limitsEntry("a1", 10), limitsEntry("a2", 20)],
+  }));
+  return {
+    script,
+    limitCalls: () =>
+      script.calls
+        .filter((call) => call.method === "limits.get")
+        .map((call) => call.params),
+  };
+}
+
+test("limits: the page loads what is known without a refresh, a limits-changed operation updates its entry, and a malformed answer reads as none", async () => {
+  const run = limitsScript();
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    await store.start();
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.accountId),
+      ["a1", "a2"],
+    );
+
+    // The operation replaces its own entry and keeps the order; a new entry joins at the end.
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 91, { stale: true }),
+      },
+      {
+        epoch: "e1",
+        seq: 7,
+        op: "limits-changed",
+        limits: { agent: "codex", source: "cli", windows: [], stale: false },
+      },
+    ]);
+    const after = store.getSnapshot();
+    assert.deepEqual(
+      after.limits.map((e) => [
+        e.agent,
+        e.accountId,
+        e.windows[0]?.usedPercent,
+      ]),
+      [
+        ["claude", "a1", 10],
+        ["claude", "a2", 91],
+        ["codex", undefined, undefined],
+      ],
+    );
+    assert.equal(after.limits[1].stale, true);
+    assert.deepEqual(after.cursor, { epoch: "e1", seq: 7 });
+    // An operation already seen is not applied twice.
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 7,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 5),
+      },
+    ]);
+    assert.equal(store.getSnapshot().limits[1].windows[0].usedPercent, 91);
+
+    // An answer without a list (an engine before B5a, or a scripted `{}`) reads as no entries.
+    run.script.on(
+      "limits.get",
+      () => ({}) as SessionsMethods["limits.get"]["result"],
+    );
+    assert.deepEqual(await store.loadLimits(), []);
+    assert.deepEqual(store.getSnapshot().limits, []);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits: an operation that arrives while a request is on its way is not undone by the older answer", async () => {
+  const run = limitsScript();
+  let release: () => void = () => {};
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    await store.start();
+    await flush();
+    run.script.on(
+      "limits.get",
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              limits: [limitsEntry("a1", 10), limitsEntry("a2", 20)],
+            });
+        }),
+    );
+    const loading = store.loadLimits();
+    await flush();
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 77),
+      },
+    ]);
+    release();
+    await loading;
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.windows[0].usedPercent),
+      [10, 77],
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits: a refresh is asked for only while the popover is open, at most every 5 minutes, and never after it closes", async () => {
+  const run = limitsScript();
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  try {
+    await store.start();
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    // Nothing runs while the popover is closed, however long the page stays open.
+    time.advance(60 * 60_000);
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    assert.equal(time.pending(), 0);
+
+    // Opening asks at once, then every 5 minutes while it stays open.
+    store.setLimitsOpen(true);
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}, { refresh: true }]);
+    time.advance(LIMITS_REFRESH_MS - 1);
+    await flush();
+    assert.equal(run.limitCalls().length, 2);
+    time.advance(1);
+    await flush();
+    assert.deepEqual(run.limitCalls().slice(2), [{ refresh: true }]);
+
+    // Closed, the timer goes; opened again within 5 minutes of the last refresh, it waits.
+    store.setLimitsOpen(false);
+    assert.equal(time.pending(), 0);
+    time.advance(2 * 60_000);
+    store.setLimitsOpen(true);
+    await flush();
+    assert.equal(run.limitCalls().length, 3);
+    time.advance(3 * 60_000);
+    await flush();
+    assert.deepEqual(run.limitCalls().slice(3), [{ refresh: true }]);
+
+    // A failed refresh keeps what is known and is not tried again before its time.
+    run.script.on("limits.get", () => {
+      throw new SessionsError("internal", "agy usage did not answer");
+    });
+    time.advance(LIMITS_REFRESH_MS);
+    await flush();
+    assert.equal(run.limitCalls().length, 5);
+    assert.equal(store.getSnapshot().limits.length, 2);
+    time.advance(LIMITS_REFRESH_MS - 1);
+    await flush();
+    assert.equal(run.limitCalls().length, 5);
+
+    // A stopped store keeps no timer.
+    store.dispose();
+    assert.equal(time.pending(), 0);
   } finally {
     store.dispose();
   }

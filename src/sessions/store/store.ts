@@ -7,6 +7,7 @@ import type {
   Cursor,
   Envelope,
   Item,
+  Limits,
   Message,
   Model,
   Project,
@@ -32,6 +33,7 @@ import {
 } from "./changes";
 import { createExternalController, type ExternalController } from "./external";
 import { createImageCache, type ImageCache } from "./images";
+import { createLimitsController, upsertLimits } from "./limits";
 
 export interface PendingMessage {
   clientMsgId: string;
@@ -85,6 +87,8 @@ export interface SessionsState {
   changes: Record<string, ChangesEntry>;
   /** Threads whose Changes panel is open; kept while the page lives, never stored. */
   changesOpen: Record<string, boolean>;
+  /** What `limits.get` and `limits-changed` say, one entry per agent and account. */
+  limits: Limits[];
 }
 
 export interface SessionsStoreOptions {
@@ -153,6 +157,10 @@ export interface SessionsStore {
   loadChanges(threadId: string): Promise<Changes>;
   /** Opens or closes a thread's Changes panel; opening it while the thread is open fetches. */
   setChangesOpen(threadId: string, open: boolean): void;
+  /** Asks for what the engine knows about limits, without making it read again. */
+  loadLimits(): Promise<Limits[]>;
+  /** The Limits popover opened or closed: only while it is open are fresh numbers asked for. */
+  setLimitsOpen(open: boolean): void;
 }
 
 export function modelsCacheKey(agent: Agent, accountId?: string): string {
@@ -282,6 +290,7 @@ export function createSessionsStore(
     accounts: {},
     changes: {},
     changesOpen: {},
+    limits: [],
   };
 
   const listeners = new Set<() => void>();
@@ -307,6 +316,14 @@ export function createSessionsStore(
   }
 
   const changes = createChangesController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => started,
+  });
+
+  const limits = createLimitsController({
     client,
     clock: options.clock ?? systemClock,
     getState: () => state,
@@ -431,6 +448,12 @@ export function createSessionsStore(
       }
       case "thread-remove":
         return clearThreadState(current, env.id, cursor);
+      case "limits-changed":
+        return {
+          ...current,
+          cursor,
+          limits: upsertLimits(current.limits, env.limits),
+        };
       case "item-upsert": {
         let pending = current.pending;
         if (env.item.type === "user-message" && env.item.clientMsgId) {
@@ -482,6 +505,7 @@ export function createSessionsStore(
       }
       if (globalAction === "apply") {
         changes.observe(env, next);
+        limits.observe(env);
         next = applyGlobalOp(next, env);
         changed = true;
       }
@@ -523,6 +547,9 @@ export function createSessionsStore(
 
     const targetThreadId = state.openThreadId;
     const archived = state.includeArchived;
+    // What is known about limits, without making the engine read again (an operation may have
+    // been missed before a resync); a failure leaves what is there.
+    limits.load().catch(() => {});
 
     setState({
       ...state,
@@ -639,6 +666,7 @@ export function createSessionsStore(
   function dispose(): void {
     started = false;
     changes.dispose();
+    limits.dispose();
     images.clear();
     syncGen += 1;
     openGen += 1;
@@ -1174,5 +1202,7 @@ export function createSessionsStore(
     loadAccounts,
     loadChanges: (threadId) => changes.load(threadId),
     setChangesOpen: (threadId, open) => changes.setOpen(threadId, open),
+    loadLimits: () => limits.load(),
+    setLimitsOpen: (open) => limits.setOpen(open),
   };
 }

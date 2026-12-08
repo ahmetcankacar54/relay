@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type {
   AgentInfo,
   Item,
+  Limits,
   Message,
   Project,
   SessionsMethods,
@@ -3385,5 +3386,760 @@ test("images: bytes that are not one of the four never reach an img; a click ope
     assert.equal(h.slot("image-dialog"), undefined);
   } finally {
     await h.unmount();
+  }
+});
+
+// Limits (B5b)
+
+function limitsFor(
+  overrides: Partial<Limits> & Pick<Limits, "agent" | "source">,
+): Limits {
+  return { windows: [], stale: false, ...overrides };
+}
+
+/** A scripted client that also answers `limits.get` with the given entries. */
+function withLimits(client: SessionsClient, limits: Limits[]): SessionsClient {
+  return {
+    ...client,
+    async call(method, params) {
+      if (method === "limits.get") {
+        return { limits } as never;
+      }
+      return client.call(method, params);
+    },
+  };
+}
+
+const PERSONAL: Limits = limitsFor({
+  agent: "claude",
+  source: "account",
+  accountId: "acc-personal",
+  name: "Kişisel 2",
+  signedIn: true,
+  windows: [
+    {
+      id: "five-hour",
+      label: "5-hour",
+      usedPercent: 62,
+      resetsAt: NOW + 3_600_000,
+    },
+    {
+      id: "weekly",
+      label: "Weekly",
+      usedPercent: 30,
+      resetsAt: NOW + 4 * 86_400_000,
+    },
+  ],
+  asOf: NOW - 60_000,
+});
+const WORK_OUT: Limits = limitsFor({
+  agent: "claude",
+  source: "account",
+  accountId: "acc-work",
+  name: "Work",
+  signedIn: false,
+});
+const CODEX_CLI: Limits = limitsFor({
+  agent: "codex",
+  source: "cli",
+  name: "Plus",
+  windows: [
+    { id: "five-hour", label: "5h", usedPercent: 12 },
+    { id: "weekly", label: "weekly", usedPercent: 140 },
+  ],
+  asOf: NOW - 60_000,
+});
+const AGY_STALE: Limits = limitsFor({
+  agent: "antigravity",
+  source: "cli",
+  windows: [{ id: "gemini-pro", label: "<b>Gemini</b> Pro", usedPercent: 40 }],
+  asOf: NOW - 20 * 60_000,
+  stale: true,
+});
+
+test("limits row: a ring per entry in use, in agent order, each with its reading as tooltip and screen-reader text; nothing known is a muted ring", async () => {
+  const p = makeProject("p1", "relay");
+  const threads: Thread[] = [
+    makeThread("t-codex", p.id, { agent: "codex" }),
+    makeThread("t-personal", p.id, {
+      accountId: "acc-personal",
+      accountName: "Kişisel 2",
+    }),
+    makeThread("t-personal-2", p.id, {
+      accountId: "acc-personal",
+      accountName: "Kişisel 2",
+    }),
+    makeThread("t-work", p.id, { accountId: "acc-work", accountName: "Work" }),
+    makeThread("t-new", p.id, { accountId: "acc-new", accountName: "New" }),
+  ];
+  const { ThreadList } = await loadViews();
+  const script = scriptedClient({ projects: [p], threads });
+  // Antigravity has an entry but no thread: it is in the popover, not in the row. The row reads
+  // the real clock, so these windows name no renewal (one in the past would read as empty).
+  const personal: Limits = {
+    ...PERSONAL,
+    windows: [
+      { id: "five-hour", label: "5-hour", usedPercent: 62 },
+      { id: "weekly", label: "Weekly", usedPercent: 30 },
+    ],
+  };
+  const store = createSessionsStore(
+    withLimits(script.client, [personal, WORK_OUT, CODEX_CLI, AGY_STALE]),
+  );
+  await store.start();
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    const row = html.slice(html.indexOf('data-slot="limits-row"'));
+    assert.match(row, /^data-slot="limits-row"[^>]*>(?:<[^>]+>)*Limits</);
+    const rings = [
+      ...row.matchAll(
+        /data-slot="limits-ring" data-key="([^"]+)" data-state="([^"]+)" title="([^"]+)"[^>]*><div role="img" aria-label="([^"]+)"/g,
+      ),
+    ].map((m) => ({ key: m[1], state: m[2], title: m[3], label: m[4] }));
+    assert.deepEqual(rings, [
+      {
+        key: "claude:account:acc-personal",
+        state: "fresh",
+        title: "Claude · Kişisel 2: 5-hour period 62% used",
+        label: "Claude · Kişisel 2: 5-hour period 62% used",
+      },
+      {
+        key: "claude:account:acc-work",
+        state: "unknown",
+        title: "Claude · Work: Sign-in ended",
+        label: "Claude · Work: Sign-in ended",
+      },
+      {
+        key: "claude:account:acc-new",
+        state: "unknown",
+        title: "Claude · New: Not known yet",
+        label: "Claude · New: Not known yet",
+      },
+      {
+        key: "codex:cli:",
+        state: "full",
+        title: "Codex · Plus: Weekly period Full",
+        label: "Codex · Plus: Weekly period Full",
+      },
+    ]);
+
+    // The same reading in Turkish: a period is a "dönem".
+    const tr = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    assert.match(tr, />Limitler</);
+    assert.match(
+      tr,
+      /title="Claude · Kişisel 2: 5 saatlik dönem %62 kullanıldı"/,
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits row: more entries than fit show six rings and how many more; no entry and no thread shows no row", async () => {
+  const { ThreadList } = await loadViews();
+  const { LimitsRings } = await import("../src/sessions/view/LimitsRow");
+  const { slotsInUse } = await import("../src/sessions/lib/limits");
+  const many = Array.from({ length: 9 }, (_, index) =>
+    limitsFor({
+      agent: "claude",
+      source: "account",
+      accountId: `a${index}`,
+      name: `Account ${index}`,
+      windows: [{ id: "five-hour", label: "5-hour", usedPercent: index * 10 }],
+    }),
+  );
+  const slots = slotsInUse(
+    many,
+    many.map((entry) => ({ agent: "claude", accountId: entry.accountId })),
+  );
+  const html = renderToStaticMarkup(
+    createElement(
+      I18nContext.Provider,
+      { value: i18nValue("en") },
+      createElement(LimitsRings, { slots, now: NOW }),
+    ),
+  );
+  assert.equal((html.match(/data-slot="limits-ring"/g) ?? []).length, 6);
+  assert.match(html, /data-slot="limits-more"[^>]*>\+3 more</);
+
+  const script = scriptedClient({ projects: [], threads: [] });
+  const store = createSessionsStore(withLimits(script.client, []));
+  await store.start();
+  try {
+    const empty = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    assert.doesNotMatch(empty, /data-slot="limits-row"/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits popover: an account's windows, a CLI entry, an old reading, an entry with nothing yet, and a signed-out account with and without Accounts", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { slotsFor } = await import("../src/sessions/lib/limits");
+  const empty = limitsFor({ agent: "codex", source: "cli" });
+  const render = (entries: Limits[], onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(LimitsPanel, {
+          slots: slotsFor(entries),
+          now: NOW,
+          onOpenAccounts,
+        }),
+      ),
+    );
+  const blocks = (html: string) =>
+    html
+      .split('data-slot="limits-block"')
+      .slice(1)
+      .map((block) => block);
+
+  const html = render([PERSONAL, WORK_OUT, CODEX_CLI, AGY_STALE], () => {});
+  const [personal, work, codex, agy] = blocks(html);
+  assert.equal(blocks(html).length, 4);
+
+  // An account: logo, name, then each window as the app's limit line with its countdown.
+  assert.match(personal, /data-provider="claude"/);
+  assert.match(personal, />Claude</);
+  assert.match(personal, /· Kişisel 2/);
+  assert.doesNotMatch(personal, /Signed in to the CLI/);
+  assert.equal((personal.match(/data-slot="limit-line"/g) ?? []).length, 2);
+  assert.match(personal, />5 hours</);
+  assert.match(personal, />Week</);
+  assert.match(personal, /aria-valuenow="62"/);
+  assert.match(personal, /1 h/);
+  assert.doesNotMatch(personal, /out of date/);
+
+  // Signed out: the words and the way to Accounts; its figures are hidden.
+  assert.match(work, /data-signed-out=""/);
+  assert.match(work, /Sign-in ended/);
+  assert.match(work, /data-slot="limits-renew"[^>]*>Renew in Accounts</);
+  assert.doesNotMatch(work, /data-slot="limit-line"/);
+  assert.doesNotMatch(work, /Not known yet/);
+
+  // The CLI's own sign-in, said as such; a figure over 100 reads as full.
+  assert.match(codex, /data-provider="codex"/);
+  assert.match(codex, /Signed in to the CLI/);
+  assert.match(codex, /aria-valuenow="100"/);
+  assert.match(codex, />Full</);
+
+  // An old reading says how old and fades; a vendor's label is text, not markup.
+  assert.match(agy, /data-stale=""/);
+  assert.match(agy, /Usage data is out of date · read 20 min ago/);
+  assert.match(agy, /opacity-60/);
+  assert.match(agy, /&lt;b&gt;Gemini&lt;\/b&gt; Pro/);
+  assert.doesNotMatch(agy, /<b>/);
+
+  // Nothing read yet.
+  const [nothing] = blocks(render([empty]));
+  assert.match(
+    nothing,
+    /Not known yet\. It fills in after the first message\./,
+  );
+
+  // Where pages cannot be opened, the words only.
+  const [outOnly] = blocks(render([WORK_OUT]));
+  assert.match(outOnly, /Sign-in ended/);
+  assert.doesNotMatch(outOnly, /Renew in Accounts/);
+});
+
+test("limits: the composer line shows from 80 %, amber then red from 90 % with an icon, says when it renews, and says a signed-out account is signed out", async () => {
+  await loadViews();
+  const { ComposerLimitLine } =
+    await import("../src/sessions/view/ComposerLimitLine");
+  const render = (entry: Limits, onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(ComposerLimitLine, { entry, now: NOW, onOpenAccounts }),
+      ),
+    );
+  const at = (usedPercent: number, resetsAt?: number) =>
+    limitsFor({
+      agent: "claude",
+      source: "account",
+      accountId: "a",
+      signedIn: true,
+      windows: [
+        { id: "weekly", label: "Weekly", usedPercent: 50 },
+        { id: "five-hour", label: "5-hour", usedPercent, resetsAt },
+      ],
+    });
+
+  assert.equal(render(at(79)), "");
+  const warn = render(at(80, NOW + 2 * 3_600_000));
+  assert.match(warn, /data-tone="warn"/);
+  assert.match(warn, /<svg[^>]*aria-hidden="true"/);
+  assert.match(warn, /text-warn-foreground/);
+  assert.match(warn, />5-hour period: 80% used · Renews at \d{2}:\d{2}</);
+  const crit = render(at(95, NOW + 2 * 3_600_000));
+  assert.match(crit, /data-tone="crit"/);
+  assert.match(crit, /text-crit/);
+  assert.match(crit, /5-hour period: 95% used/);
+  // A full window, renewing in days: the weekday.
+  const full = render(at(130, NOW + 3 * 86_400_000));
+  assert.match(full, /5-hour period: Full · Renews [A-Z][a-z]+day</);
+  // A renewal already past: the window is empty again, so no line.
+  assert.equal(render(at(97, NOW - 60_000)), "");
+  // A CLI entry speaks the same way.
+  assert.match(render({ ...CODEX_CLI }), /Weekly period: Full/);
+
+  // Signed out: the words and the button where pages can be opened, the words alone elsewhere.
+  const out = render(WORK_OUT, () => {});
+  assert.match(out, /data-tone="signed-out"/);
+  assert.match(out, /Sign-in ended/);
+  assert.match(out, /data-slot="composer-limit-renew"[^>]*>Renew in Accounts</);
+  assert.doesNotMatch(render(WORK_OUT), /Renew in Accounts/);
+});
+
+test("limits: the composer line follows the open thread's entry, and Send stays enabled when its account is signed out", async () => {
+  const p = makeProject("p1", "relay");
+  const thread = makeThread("t-work", p.id, {
+    accountId: "acc-work",
+    accountName: "Work",
+  });
+  const { ThreadView } = await loadViews();
+  const script = scriptedClient({ projects: [p], threads: [thread] });
+  const store = createSessionsStore(
+    withLimits(script.client, [PERSONAL, WORK_OUT]),
+  );
+  await store.start();
+  await store.openThread("t-work");
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadView)),
+      ),
+    );
+    const composer = html.slice(html.indexOf('data-slot="composer"'));
+    assert.match(
+      composer,
+      /data-slot="composer-limit-line" data-tone="signed-out"/,
+    );
+    // Above the chips row.
+    assert.ok(
+      composer.indexOf('data-slot="composer-limit-line"') <
+        composer.indexOf('data-slot="composer-chips"'),
+    );
+    // Send waits for text only, as always.
+    assert.match(composer, /data-slot="composer-send"/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("account picker: each row has its two meters from its entry; a signed-out account is disabled and points to Accounts", async () => {
+  await loadViews();
+  const { AccountPickerContent } =
+    await import("../src/sessions/view/AccountPicker");
+  const render = (onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(AccountPickerContent, {
+          entry: {
+            status: "ready",
+            accounts: [
+              { id: "acc-personal", name: "Kişisel 2" },
+              { id: "acc-work", name: "Work" },
+              { id: "acc-new", name: "New" },
+            ],
+          },
+          selectedAccountId: "acc-personal",
+          onSelect() {},
+          onRetry() {},
+          onOpenAccounts,
+          limits: [PERSONAL, WORK_OUT],
+          now: NOW,
+        }),
+      ),
+    );
+  const html = render(() => {});
+  const rows = html
+    .split("<button")
+    .filter((part) => part.includes('data-slot="account-row"'));
+  assert.equal(rows.length, 3);
+  const [personal, work, fresh] = rows;
+  assert.match(
+    personal,
+    /role="meter" aria-label="5 hours 62% used"[^>]*aria-valuenow="62"/,
+  );
+  assert.match(
+    personal,
+    /role="meter" aria-label="Week 30% used"[^>]*aria-valuenow="30"/,
+  );
+  assert.doesNotMatch(personal, / disabled=""/);
+  assert.doesNotMatch(personal, /aria-disabled/);
+  assert.match(work, /data-signed-out=""/);
+  assert.match(work, /disabled=""/);
+  assert.match(work, /aria-disabled="true"/);
+  assert.match(work, /Sign-in ended/);
+  assert.doesNotMatch(work, /role="meter"/);
+  // No entry yet: two empty meters.
+  assert.match(fresh, /role="meter" aria-label="5 hours —"/);
+  assert.match(
+    html,
+    /data-slot="account-picker-renew"[\s\S]*>Renew in Accounts</,
+  );
+  // Where pages cannot be opened, the words only.
+  assert.doesNotMatch(render(), /<button[^>]*>Renew in Accounts</);
+  assert.match(render(), />Renew in Accounts</);
+});
+
+test("limits: an archived thread's account is not in use; the line to Accounts shows only when there are other entries, its button only where pages open", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { hasOtherEntries, slotsInUse } =
+    await import("../src/sessions/lib/limits");
+  const archivedOnly: Limits = limitsFor({
+    agent: "claude",
+    source: "account",
+    accountId: "acc-archived",
+    name: "Old",
+  });
+  const entries = [PERSONAL, archivedOnly, CODEX_CLI];
+  const threads = [
+    { agent: "claude" as const, accountId: "acc-personal" },
+    { agent: "claude" as const, accountId: "acc-archived", archived: true },
+    { agent: "codex" as const, archived: true },
+  ];
+  const inUse = slotsInUse(entries, threads);
+  assert.deepEqual(
+    inUse.map((slot) => slot.key),
+    ["claude:account:acc-personal"],
+  );
+  assert.equal(hasOtherEntries(entries, inUse), true);
+  assert.equal(hasOtherEntries([PERSONAL], inUse), false);
+
+  const render = (others: boolean, onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(LimitsPanel, {
+          slots: inUse,
+          now: NOW,
+          others,
+          onOpenAccounts,
+        }),
+      ),
+    );
+  assert.equal(
+    (render(true).match(/data-slot="limits-block"/g) ?? []).length,
+    1,
+  );
+  assert.match(
+    render(true, () => {}),
+    /data-slot="limits-others"[^>]*><span[^>]*>The limits of your other accounts are on the Accounts page\.<\/span><button[^>]*data-slot="limits-others-open"[^>]*>Open Accounts</,
+  );
+  assert.match(render(true), /data-slot="limits-others"/);
+  assert.doesNotMatch(render(true), /Open Accounts/);
+  assert.doesNotMatch(
+    render(false, () => {}),
+    /limits-others/,
+  );
+});
+
+test("limits: the last message hit a limit — its block, its ring drawn full and the composer line say so, with when it renews", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { LimitsRing } = await import("../src/sessions/view/LimitsRow");
+  const { ComposerLimitLine } =
+    await import("../src/sessions/view/ComposerLimitLine");
+  const { slotsFor } = await import("../src/sessions/lib/limits");
+  const hitEntry: Limits = {
+    ...PERSONAL,
+    hit: { at: NOW - 60_000, resetsAt: NOW + 2 * 3_600_000 },
+  };
+  const el = (node: ReturnType<typeof createElement>) =>
+    renderToStaticMarkup(
+      createElement(I18nContext.Provider, { value: i18nValue("en") }, node),
+    );
+  const [slot] = slotsFor([hitEntry]);
+
+  const block = el(createElement(LimitsPanel, { slots: [slot], now: NOW }));
+  assert.match(block, /data-hit=""/);
+  assert.match(
+    block,
+    /data-slot="limits-block-hit" class="[^"]*text-crit[^"]*"><svg[^>]*aria-hidden="true"[\s\S]*?<span[^>]*>The last message hit a limit · Renews at \d{2}:\d{2}<\/span>/,
+  );
+  // Its figures stay.
+  assert.equal((block.match(/data-slot="limit-line"/g) ?? []).length, 2);
+
+  const ring = el(createElement(LimitsRing, { slot, now: NOW }));
+  assert.match(ring, /data-state="full"/);
+  assert.match(
+    ring,
+    /title="Claude · Kişisel 2: The last message hit a limit · Renews at \d{2}:\d{2}"/,
+  );
+  assert.match(ring, /stroke-crit/);
+
+  // The composer line takes the place of the percentage line.
+  const line = el(
+    createElement(ComposerLimitLine, { entry: hitEntry, now: NOW }),
+  );
+  assert.match(line, /data-tone="hit"/);
+  assert.match(line, /text-crit/);
+  assert.match(line, />The last message hit a limit · Renews at \d{2}:\d{2}</);
+  assert.doesNotMatch(line, /62% used/);
+  // Renewal not known: the sentence alone; in days: the weekday.
+  assert.match(
+    el(
+      createElement(ComposerLimitLine, {
+        entry: { ...PERSONAL, hit: { at: NOW } },
+        now: NOW,
+      }),
+    ),
+    />The last message hit a limit</,
+  );
+  assert.match(
+    el(
+      createElement(ComposerLimitLine, {
+        entry: {
+          ...PERSONAL,
+          hit: { at: NOW, resetsAt: NOW + 3 * 86_400_000 },
+        },
+        now: NOW,
+      }),
+    ),
+    /The last message hit a limit · Renews [A-Z][a-z]+day</,
+  );
+  // Once its renewal has passed it says nothing more.
+  const passed = {
+    ...PERSONAL,
+    hit: { at: NOW - 7_200_000, resetsAt: NOW - 1 },
+  };
+  assert.equal(
+    el(createElement(ComposerLimitLine, { entry: passed, now: NOW })),
+    "",
+  );
+  assert.doesNotMatch(
+    el(createElement(LimitsPanel, { slots: slotsFor([passed]), now: NOW })),
+    /limits-block-hit/,
+  );
+  // In Turkish.
+  assert.match(
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(ComposerLimitLine, { entry: hitEntry, now: NOW }),
+      ),
+    ),
+    />Son mesaj limite takıldı · \d{2}:\d{2}’(?:te|de|ta|da) yenilenir</,
+  );
+});
+
+test("demo: `limit hit` marks the thread's entry and `limit clear` takes the mark away", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const seen: Limits[] = [];
+  const unsubscribe = demo.subscribe((batch) => {
+    if (!Array.isArray(batch)) return;
+    for (const env of batch) {
+      if (env.op === "limits-changed") seen.push(env.limits);
+    }
+  });
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "hit-1",
+      text: "limit hit",
+    });
+    await settle();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].accountId, "demo-account-personal");
+    assert.ok(seen[0].hit && seen[0].hit.resetsAt! > seen[0].hit.at);
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "hit-2",
+      text: "limit clear",
+    });
+    await settle();
+    assert.equal(seen.length, 2);
+    assert.equal("hit" in seen[1], false);
+    const { limits } = await demo.call("limits.get", {});
+    assert.equal("hit" in limits[0], false);
+  } finally {
+    unsubscribe();
+    demo.shutdown();
+  }
+});
+
+test("limits popover: opening it asks for fresh numbers and lists the entries in use; closing stops asking", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const client: SessionsClient = {
+    async call(method, params) {
+      calls.push({ method, params });
+      return demo.call(method, params);
+    },
+    addAttachment: (id, file) => demo.addAttachment(id, file),
+    subscribe: (listener) => demo.subscribe(listener),
+    openPage: () => {},
+  };
+  const store = createSessionsStore(client);
+  await store.start();
+  const { ThreadList } = await loadViews();
+  const env = mountRadixDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const limitCalls = () =>
+    calls.filter((c) => c.method === "limits.get").map((c) => c.params);
+  const all = (name: string) =>
+    collect(env.body).filter((n) => attr(n, "data-slot") === name);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsProvider, { store }, createElement(ThreadList)),
+        ),
+      );
+    });
+    assert.deepEqual(limitCalls(), [{}]);
+    const row = all("limits-row")[0];
+    assert.ok(row);
+    // The demo's threads use Personal, Work, Codex and Antigravity.
+    assert.deepEqual(
+      all("limits-ring").map((n) => attr(n, "data-state")),
+      ["fresh", "unknown", "fresh", "stale"],
+    );
+
+    await act(async () => {
+      env.dispatch(row, "click", { detail: 1 });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(limitCalls(), [{}, { refresh: true }]);
+    assert.equal(all("limits-surface").length, 1);
+    assert.deepEqual(
+      all("limits-block").map((n) => attr(n, "data-agent")),
+      ["claude", "claude", "codex", "antigravity"],
+    );
+    assert.equal(all("limits-renew").length, 1);
+    // Every entry the engine reports is in use here: no line to Accounts.
+    assert.equal(all("limits-others").length, 0);
+
+    await act(async () => {
+      env.pressKey("Escape");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(all("limits-surface").length, 0);
+    assert.equal(limitCalls().length, 2);
+
+    // With the stress data (twelve more accounts no session runs on), the popover still lists only
+    // the four in use, then one line, with its button, pointing to Accounts for the others.
+    await store.send("demo-thread-idle", "limit stress");
+    await act(async () => {
+      for (let i = 0; i < 20; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+    assert.ok(store.getSnapshot().limits.length > 12);
+    assert.equal(all("limits-ring").length, 4);
+    await act(async () => {
+      env.dispatch(all("limits-row")[0], "click", { detail: 1 });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(
+      all("limits-block").map((n) => attr(n, "data-key")),
+      all("limits-ring").map((n) => attr(n, "data-key")),
+    );
+    assert.equal(all("limits-block").length, 4);
+    const others = all("limits-others");
+    assert.equal(others.length, 1);
+    assert.equal(
+      textOf(others[0]),
+      "The limits of your other accounts are on the Accounts page.Open Accounts",
+    );
+    assert.equal(all("limits-others-open").length, 1);
+  } finally {
+    await act(async () => root.unmount());
+    env.uninstall();
+    store.dispose();
+    demo.shutdown();
+  }
+});
+
+test("demo: limits.get answers the sample entries and a scripted `limit` line sends a limits-changed", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const batches: Batch[] = [];
+  const unsubscribe = demo.subscribe((batch) => batches.push(batch));
+  try {
+    const { limits } = await demo.call("limits.get", {});
+    assert.deepEqual(
+      limits.map((e) => [e.agent, e.source, e.name, e.signedIn, e.stale]),
+      [
+        ["claude", "account", "Personal", true, false],
+        ["claude", "account", "Work", false, true],
+        ["codex", "cli", "Plus", true, false],
+        ["antigravity", "cli", undefined, true, true],
+      ],
+    );
+    assert.equal(limits[0].windows[0].usedPercent, 86);
+    assert.equal(limits[2].windows.length, 2);
+
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "limit-1",
+      text: "limit 91",
+    });
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const changed = batches
+      .flatMap((batch) => (Array.isArray(batch) ? batch : []))
+      .filter((env) => env.op === "limits-changed");
+    assert.equal(changed.length, 1);
+    const entry =
+      changed[0].op === "limits-changed" ? changed[0].limits : undefined;
+    assert.equal(entry?.accountId, "demo-account-personal");
+    assert.equal(entry?.windows[0].usedPercent, 91);
+    const after = await demo.call("limits.get", { refresh: true });
+    assert.equal(after.limits[0].windows[0].usedPercent, 91);
+
+    // Without the sample data, nothing has been read yet.
+    const bare = createDemoClient({ stepMs: 0, seed: false });
+    const fresh = await bare.call("limits.get", {});
+    assert.ok(fresh.limits.every((e) => e.windows.length === 0));
+    bare.shutdown();
+  } finally {
+    unsubscribe();
+    demo.shutdown();
   }
 });

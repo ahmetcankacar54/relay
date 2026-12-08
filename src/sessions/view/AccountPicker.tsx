@@ -1,16 +1,59 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import type { AccountInfo } from "../../../shared/sessions";
+import type { AccountInfo, Limits } from "../../../shared/sessions";
 import { AccountDot } from "@/components/AccountDot";
+import { MiniMeter } from "@/components/LimitLine";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useI18n } from "@/data/i18n";
+import { useI18n, type Locale, type T } from "@/data/i18n";
+import { formatUsed } from "@/lib/meter";
 import { cn } from "@/lib/utils";
+import { entryForThread, windowOfKind, windowUsed } from "../lib/limits";
 import { accountDotColor } from "../lib/pickers";
-import type { AccountsCacheEntry } from "../store";
+import { useSessions, type AccountsCacheEntry } from "../store";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
 
 const EMPTY_ACCOUNTS: readonly AccountInfo[] = [];
+const EMPTY_LIMITS: readonly Limits[] = [];
+
+/** An account's two meters, its five hours and its week, from its limits entry. */
+function AccountMeters({
+  entry,
+  now,
+  t,
+  language,
+}: {
+  entry: Limits | undefined;
+  now: number;
+  t: T;
+  language: Locale;
+}) {
+  const meters = (
+    [
+      ["five-hour", t("sessions.limits.fiveHour")],
+      ["weekly", t("sessions.limits.week")],
+    ] as const
+  ).map(([kind, label]) => {
+    const window = windowOfKind(entry, kind);
+    const used = window ? windowUsed(window, now) : undefined;
+    const text = t("sessions.limits.periodUsed", {
+      period: label,
+      used: formatUsed(used, language),
+    });
+    return { kind, used, text };
+  });
+  return (
+    <span
+      data-slot="account-row-meters"
+      title={meters.map((m) => m.text).join("\n")}
+      className={cn("grid w-16 shrink-0 gap-1", entry?.stale && "opacity-60")}
+    >
+      {meters.map((m) => (
+        <MiniMeter key={m.kind} usedPercent={m.used} label={m.text} />
+      ))}
+    </span>
+  );
+}
 
 export interface AccountPickerContentProps {
   entry: AccountsCacheEntry | undefined;
@@ -18,6 +61,10 @@ export interface AccountPickerContentProps {
   onSelect: (account: AccountInfo) => void;
   onRetry: () => void;
   onOpenAccounts?: () => void;
+  /** The accounts' limits entries: each row's two meters; a signed-out account is disabled. */
+  limits?: readonly Limits[];
+  /** Unix ms, for a window whose renewal has passed; now by default. */
+  now?: number;
 }
 
 export function AccountPickerContent({
@@ -26,16 +73,29 @@ export function AccountPickerContent({
   onSelect,
   onRetry,
   onOpenAccounts,
+  limits = EMPTY_LIMITS,
+  now: givenNow,
 }: AccountPickerContentProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const accounts = entry?.accounts ?? EMPTY_ACCOUNTS;
+  const now = givenNow ?? Date.now();
+  const entryOf = (account: AccountInfo) =>
+    entryForThread(limits, { agent: "claude", accountId: account.id });
+  const signedOut = accounts.map(
+    (account) => entryOf(account)?.signedIn === false,
+  );
+  const signedOutKey = signedOut.join(",");
 
   useEffect(() => {
     if (entry?.status !== "ready" || accounts.length === 0) return;
-    const idx = accounts.findIndex((a) => a.id === selectedAccountId);
-    rowRefs.current[idx >= 0 ? idx : 0]?.focus();
-  }, [entry?.status, accounts, selectedAccountId]);
+    const out = signedOutKey.split(",");
+    const idx = accounts.findIndex(
+      (a, i) => a.id === selectedAccountId && out[i] !== "true",
+    );
+    const target = idx >= 0 ? idx : out.findIndex((value) => value !== "true");
+    if (target >= 0) rowRefs.current[target]?.focus();
+  }, [entry?.status, accounts, selectedAccountId, signedOutKey]);
 
   if (!entry || entry.status === "loading") {
     return (
@@ -93,73 +153,134 @@ export function AccountPickerContent({
     );
   }
 
+  // A signed-out account cannot be chosen: the keys pass over it.
+  const enabled = accounts
+    .map((_, index) => index)
+    .filter((index) => !signedOut[index]);
   function handleKeyDown(
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
+    const at = enabled.indexOf(index);
+    let next: number | undefined;
     if (event.key === "ArrowDown") {
-      event.preventDefault();
-      rowRefs.current[Math.min(accounts.length - 1, index + 1)]?.focus();
+      next = enabled[Math.min(enabled.length - 1, at + 1)];
     } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      rowRefs.current[Math.max(0, index - 1)]?.focus();
+      next = enabled[Math.max(0, at - 1)];
     } else if (event.key === "Home") {
-      event.preventDefault();
-      rowRefs.current[0]?.focus();
+      next = enabled[0];
     } else if (event.key === "End") {
-      event.preventDefault();
-      rowRefs.current[accounts.length - 1]?.focus();
+      next = enabled[enabled.length - 1];
+    } else {
+      return;
     }
+    event.preventDefault();
+    if (next !== undefined) rowRefs.current[next]?.focus();
   }
 
+  const anySignedOut = signedOut.some(Boolean);
   return (
-    <div
-      role="listbox"
-      aria-label={t("sessions.account")}
-      data-slot="account-picker-content"
-      className="flex flex-col gap-0.5 p-1.5"
-    >
-      {accounts.map((account, index) => {
-        const selected = account.id === selectedAccountId;
-        return (
-          <button
-            key={account.id}
-            ref={(el) => {
-              rowRefs.current[index] = el;
-            }}
-            type="button"
-            role="option"
-            aria-selected={selected}
-            data-slot="account-row"
-            data-account-id={account.id}
-            onClick={() => onSelect(account)}
-            onKeyDown={(event) => handleKeyDown(event, index)}
-            className={cn(
-              "flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
-              selected && "bg-accent/70",
-            )}
-          >
-            <AccountDot color={accountDotColor(account.id, index)} size="md" />
-            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-              {account.name}
-            </span>
-            {/* Reserved slot for 5-hour/weekly meters and sign-in state in a later package. */}
-            <span
-              data-slot="account-row-meta"
-              className="flex shrink-0 items-center gap-2"
-            />
-            <span className="flex size-4 shrink-0 items-center justify-center">
-              {selected && (
-                <Check
-                  aria-hidden="true"
-                  className="size-3.5 text-foreground"
-                />
+    <>
+      <div
+        role="listbox"
+        aria-label={t("sessions.account")}
+        data-slot="account-picker-content"
+        className="flex flex-col gap-0.5 p-1.5"
+      >
+        {accounts.map((account, index) => {
+          const selected = account.id === selectedAccountId;
+          const out = signedOut[index];
+          return (
+            <button
+              key={account.id}
+              ref={(el) => {
+                rowRefs.current[index] = el;
+              }}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              aria-disabled={out || undefined}
+              disabled={out}
+              data-slot="account-row"
+              data-account-id={account.id}
+              data-signed-out={out ? "" : undefined}
+              title={account.name}
+              onClick={() => {
+                if (!out) onSelect(account);
+              }}
+              onKeyDown={(event) => handleKeyDown(event, index)}
+              className={cn(
+                "flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:hover:bg-transparent",
+                selected && "bg-accent/70",
               )}
+            >
+              <AccountDot
+                color={accountDotColor(account.id, index)}
+                size="md"
+                className={cn(out && "opacity-60")}
+              />
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-xs font-medium text-foreground",
+                  out && "text-muted-foreground",
+                )}
+              >
+                {account.name}
+              </span>
+              <span
+                data-slot="account-row-meta"
+                className="flex shrink-0 items-center gap-2"
+              >
+                {out ? (
+                  <span
+                    data-slot="account-row-signed-out"
+                    className="text-2xs text-warn-foreground"
+                  >
+                    {t("sessions.limits.signInEnded")}
+                  </span>
+                ) : (
+                  <AccountMeters
+                    entry={entryOf(account)}
+                    now={now}
+                    t={t}
+                    language={language}
+                  />
+                )}
+              </span>
+              <span className="flex size-4 shrink-0 items-center justify-center">
+                {selected && (
+                  <Check
+                    aria-hidden="true"
+                    className="size-3.5 text-foreground"
+                  />
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {anySignedOut && (
+        <div
+          data-slot="account-picker-renew"
+          className="flex justify-end border-t border-border px-3 py-2"
+        >
+          {onOpenAccounts ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={onOpenAccounts}
+            >
+              {t("sessions.limits.renewInAccounts")}
+            </Button>
+          ) : (
+            <span className="text-2xs text-muted-foreground">
+              {t("sessions.limits.renewInAccounts")}
             </span>
-          </button>
-        );
-      })}
-    </div>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -186,6 +307,7 @@ export function AccountPicker({
 }: AccountPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const limits = useSessions((s) => s.limits);
   const accounts = entry?.accounts ?? [];
   const selectedIndex = accounts.findIndex((a) => a.id === selectedAccountId);
   const selectedAccount =
@@ -239,7 +361,15 @@ export function AccountPicker({
         entry={entry}
         selectedAccountId={selectedAccountId}
         onRetry={onRetry}
-        onOpenAccounts={onOpenAccounts}
+        onOpenAccounts={
+          onOpenAccounts
+            ? () => {
+                setOpen(false);
+                onOpenAccounts();
+              }
+            : undefined
+        }
+        limits={limits}
         onSelect={(account) => {
           onSelect(account);
           setOpen(false);

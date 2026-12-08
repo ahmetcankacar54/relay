@@ -26,6 +26,7 @@ import { AccountReadOnlyChip } from "./AccountPicker";
 import { Composer, type ComposerAttach } from "./Composer";
 import { ComposerDock } from "./ComposerDock";
 import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
+import { ThreadLimitLine } from "./ComposerLimitLine";
 import { EffortPicker } from "./EffortPicker";
 import { ModelPicker } from "./ModelPicker";
 import { NewSessionView } from "./NewSessionView";
@@ -483,6 +484,7 @@ export function ThreadView({
             historyKey={activeThreadId}
             error={draftState.composerError}
             attach={attach}
+            limitLine={<ThreadLimitLine thread={thread} />}
             chips={
               <>
                 <ModelPicker

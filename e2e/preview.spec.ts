@@ -624,3 +624,187 @@ test("sessions images: four images of about 8 MB each are sent, stay drawn and t
     ),
   ).toEqual(["0", "1", "2", "3"]);
 });
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+]) {
+  test(`sessions limits: the row at the foot of the list, the popover with four entries and the composer line at 86 % fit at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    const narrow = viewport.width < 720;
+    if (narrow) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+
+    // The row: "Limits" and a ring per entry in use, at the foot of the list, nothing cut off.
+    const list = page.locator('[data-slot="thread-list"]');
+    const row = list.locator('[data-slot="limits-row"]');
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("Limits");
+    const rings = row.locator('[data-slot="limits-ring"]');
+    await expect(rings).toHaveCount(4);
+    expect(
+      await rings.evaluateAll((els) =>
+        els.map((el) => el.getAttribute("title")),
+      ),
+    ).toEqual([
+      "Claude · Personal: 5-hour period 86% used",
+      "Claude · Work: Sign-in ended",
+      "Codex · Plus: Weekly period 58% used",
+      "Antigravity: Gemini Pro 72% used · Usage data is out of date",
+    ]);
+    const listBox = await list.boundingBox();
+    expect(listBox).not.toBeNull();
+    const rowBox = await row.boundingBox();
+    expect(inside(rowBox, listBox!)).toBe(true);
+    expect(inside(rowBox, window)).toBe(true);
+    for (const ring of await rings.all()) {
+      expect(inside(await ring.boundingBox(), rowBox!)).toBe(true);
+    }
+    // The list above it still scrolls: with more than fits, its last line can be reached and the
+    // row stays where it is.
+    const scrolled = await list.evaluate(async (nav) => {
+      const scroller = nav.querySelector<HTMLElement>(".overflow-y-auto")!;
+      const filler = document.createElement("div");
+      filler.style.height = "2000px";
+      const last = document.createElement("div");
+      last.textContent = "last";
+      last.style.height = "20px";
+      scroller.append(filler, last);
+      scroller.scrollTop = scroller.scrollHeight;
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => resolve(null)),
+      );
+      const box = scroller.getBoundingClientRect();
+      const end = last.getBoundingClientRect();
+      const foot = nav
+        .querySelector('[data-slot="limits-foot"]')!
+        .getBoundingClientRect();
+      const result = {
+        scrolls: scroller.scrollHeight > scroller.clientHeight,
+        lastInside: end.top >= box.top - 1 && end.bottom <= box.bottom + 1,
+        footBelow: foot.top >= box.bottom - 1,
+        footInList: foot.bottom <= nav.getBoundingClientRect().bottom + 1,
+      };
+      filler.remove();
+      last.remove();
+      return result;
+    });
+    expect(scrolled).toEqual({
+      scrolls: true,
+      lastInside: true,
+      footBelow: true,
+      footInList: true,
+    });
+
+    // A click opens every entry: a popover beside the list, a bottom sheet below 720 px.
+    await row.click();
+    const surface = page.locator('[data-slot="limits-surface"]');
+    await expect(surface).toBeVisible();
+    await expect(surface).toHaveAttribute(
+      "data-mode",
+      narrow ? "sheet" : "popover",
+    );
+    const blocks = surface.locator('[data-slot="limits-block"]');
+    await expect(blocks).toHaveCount(4);
+    const surfaceBox = await surface.boundingBox();
+    expect(inside(surfaceBox, window)).toBe(true);
+    const scroller = surface.locator('[data-slot="limits-scroller"]');
+    await scroller.evaluate(async (el) => {
+      el.scrollTop = el.scrollHeight;
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => resolve(null)),
+      );
+    });
+    expect(await insideScroller(blocks.last(), scroller)).toBe(true);
+    await expect(blocks.last()).toContainText("Antigravity");
+    await expect(blocks.last()).toContainText("Signed in to the CLI");
+    await expect(blocks.last()).toContainText("Usage data is out of date");
+    // Each block's lines stay in their box, a long one truncated rather than spilling sideways.
+    expect(
+      await scroller.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(surface).toHaveCount(0);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    // The thread on the account near its limit: one slim line above the chips, Send in view.
+    if (narrow) {
+      // The drawer stays open after the sheet closes.
+      await expect(row).toBeVisible();
+    }
+    await page
+      .getByRole("link", { name: /Add sessions client and store/ })
+      .click();
+    const line = page.locator('[data-slot="composer-limit-line"]');
+    await expect(line).toBeVisible();
+    await expect(line).toHaveAttribute("data-tone", "warn");
+    await expect(line).toContainText(
+      /^5-hour period: 86% used · Renews at \d{2}:\d{2}$/,
+    );
+    const composer = page.locator('[data-slot="composer"]');
+    const composerBox = await composer.boundingBox();
+    expect(inside(composerBox, window)).toBe(true);
+    const lineBox = await line.boundingBox();
+    expect(inside(lineBox, composerBox!)).toBe(true);
+    const chips = page.locator('[data-slot="composer-chips"]');
+    const chipsBox = await chips.boundingBox();
+    expect(inside(chipsBox, composerBox!)).toBe(true);
+    expect(lineBox!.y + lineBox!.height).toBeLessThanOrEqual(chipsBox!.y + 1);
+    const send = page.locator('[data-slot="composer-send"]');
+    expect(inside(await send.boundingBox(), window)).toBe(true);
+    expect(inside(await send.boundingBox(), composerBox!)).toBe(true);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    // The last message hit a limit: the line says so in place of the percentage; Send stays.
+    const textarea = composer.locator("textarea");
+    await textarea.fill("limit hit");
+    await textarea.press("Enter");
+    await expect(line).toHaveAttribute("data-tone", "hit");
+    await expect(line).toContainText(
+      /^The last message hit a limit · Renews at \d{2}:\d{2}$/,
+    );
+    expect(inside(await line.boundingBox(), composerBox!)).toBe(true);
+    expect(inside(await send.boundingBox(), window)).toBe(true);
+
+    // Twelve more accounts that no session runs on: the popover still lists the four in use, with
+    // one line (and its button) pointing to Accounts for the rest, all reachable.
+    await textarea.fill("limit stress");
+    await textarea.press("Enter");
+    await expect(
+      page
+        .locator('[data-slot="user-message"]')
+        .filter({ hasText: "limit stress" }),
+    ).toHaveCount(1);
+    if (narrow) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    await expect(rings).toHaveCount(4);
+    await expect(rings.first()).toHaveAttribute("data-state", "full");
+    await row.click();
+    await expect(surface).toBeVisible();
+    await expect(blocks).toHaveCount(4);
+    await expect(blocks.first()).toHaveAttribute("data-hit", "");
+    const others = surface.locator('[data-slot="limits-others"]');
+    await expect(others).toContainText(
+      "The limits of your other accounts are on the Accounts page.",
+    );
+    await scroller.evaluate(async (el) => {
+      el.scrollTop = el.scrollHeight;
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => resolve(null)),
+      );
+    });
+    expect(await insideScroller(others, scroller)).toBe(true);
+    expect(inside(await surface.boundingBox(), window)).toBe(true);
+    const seriousWithHit = await seriousViolations(page);
+    expect(seriousWithHit, JSON.stringify(seriousWithHit, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}

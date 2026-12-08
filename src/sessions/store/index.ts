@@ -17,6 +17,7 @@ export {
   type StoreClock,
 } from "./changes";
 export { type ExternalController, type ExternalList } from "./external";
+export { LIMITS_REFRESH_MS, limitsKey } from "./limits";
 export {
   IMAGE_CACHE_BYTES,
   type ImageCache,

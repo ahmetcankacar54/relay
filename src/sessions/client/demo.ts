@@ -13,6 +13,7 @@ import type {
   Item,
   ItemKind,
   ItemStatus,
+  Limits,
   Message,
   MessageState,
   Model,
@@ -37,6 +38,7 @@ import {
   importedNoticeText,
 } from "./demo-external";
 import { demoTallPicture, demoWidePicture } from "./demo-images";
+import { demoLimits, limitWord, stressLimits } from "./demo-limits";
 import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
 import {
   IMAGE_MAX_BYTES,
@@ -316,6 +318,11 @@ export function createDemoClient(
   const autoTitled = new Set<string>();
   const modelsCache = new Map<string, Model[]>();
   const attachments = new Map<string, StoredAttachment>();
+  const limitsList: Limits[] = demoLimits(
+    Date.now(),
+    options.seed !== false,
+    DEMO_CLAUDE_ACCOUNTS,
+  );
   const subscribers = new Set<{
     listener: (batch: Batch) => void;
     lastSentSeq: number;
@@ -990,6 +997,34 @@ export function createDemoClient(
           };
           threads.set(active.threadId, renamed);
           emit({ op: "thread-upsert", thread: renamed });
+        }
+      } else if (line === "limit" || line.startsWith("limit ")) {
+        // As the engine's `limits-changed`: the thread's entry changes and is sent to every
+        // subscriber. `limit stress` adds twelve accounts at the edges and puts Codex and
+        // Antigravity at theirs; the sample accounts stay.
+        const argument = line.slice(5).trim();
+        const current = threads.get(active.threadId);
+        const changed =
+          argument === "stress"
+            ? stressLimits(Date.now())
+            : current
+              ? [
+                  limitWord(
+                    limitsList,
+                    current.agent,
+                    current.accountId,
+                    argument,
+                    Date.now(),
+                  ),
+                ].filter((entry): entry is Limits => entry !== undefined)
+              : [];
+        for (const entry of changed) {
+          const key = (e: Limits) =>
+            `${e.agent}:${e.source}:${e.accountId ?? ""}`;
+          const index = limitsList.findIndex((e) => key(e) === key(entry));
+          if (index < 0) limitsList.push(entry);
+          else limitsList[index] = entry;
+          emit({ op: "limits-changed", limits: clone(entry) });
         }
       } else if (line.startsWith("fail ")) {
         finishTurn(active.threadId, active.token, {
@@ -2534,6 +2569,12 @@ export function createDemoClient(
         }
         attachments.delete(p.id);
         return {} as SessionsMethods[M]["result"];
+      }
+
+      case "limits.get": {
+        // A refresh answers at once with what is known; the demo reads nothing new, so its
+        // stale Antigravity entry stays stale (a `limit` line sends a change instead).
+        return { limits: clone(limitsList) } as SessionsMethods[M]["result"];
       }
 
       default:

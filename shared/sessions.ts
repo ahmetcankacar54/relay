@@ -249,6 +249,41 @@ export interface Cursor {
 
 export type AppendField = "text" | "output";
 
+/** Where a limits entry's account comes from (B5a): a Relay account the session runs as, or
+ * whoever the agent's own CLI is signed in as (Relay does not choose that account). */
+export type LimitSource = "account" | "cli";
+
+/** One limit window of an entry, worded neutrally: the page decides the words. */
+export interface LimitWindow {
+  /** "five-hour", "weekly", or the vendor's own key. */
+  id: string;
+  /** The vendor's own words, for a window with no known id. */
+  label: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** Unix ms. */
+  resetsAt?: number;
+}
+
+/** How much of each limit one account (or CLI sign-in) has used, and whether it is signed in. */
+export interface Limits {
+  agent: Agent;
+  source: LimitSource;
+  accountId?: string;
+  /** The account's name; for `cli` the CLI's own label when it gives one. */
+  name?: string;
+  /** Absent when unknown. */
+  signedIn?: boolean;
+  windows: LimitWindow[];
+  /** Unix ms the numbers were read. */
+  asOf?: number;
+  /** Older than 15 minutes, or the last read failed. */
+  stale: boolean;
+  /** The last turn on this entry failed because a limit was reached (Unix ms). The engine takes
+   * it away when it reads figures that are not full, or once `resetsAt` has passed. */
+  hit?: { at: number; resetsAt?: number };
+}
+
 export type Op =
   | { op: "thread-upsert"; thread: Thread }
   | { op: "thread-remove"; id: string }
@@ -262,7 +297,9 @@ export type Op =
       field: AppendField;
       chunk: string;
     }
-  | { op: "item-remove"; threadId: string; itemId: string };
+  | { op: "item-remove"; threadId: string; itemId: string }
+  /** An entry's numbers, sign-in state or `stale` flag changed (B5a). */
+  | { op: "limits-changed"; limits: Limits };
 
 export interface EnvelopeBase {
   epoch: string;
@@ -472,5 +509,12 @@ export interface SessionsMethods {
   "attachment.remove": {
     params: { id: string };
     result: Record<string, never>;
+  };
+  /** Every Claude account the caller may use, then Codex and Antigravity when installed. Without
+   * `refresh` it answers what is known and starts nothing; with it, a source whose last read is
+   * old may read again, and its new numbers arrive later as a `limits-changed` operation. */
+  "limits.get": {
+    params: { refresh?: boolean };
+    result: { limits: Limits[] };
   };
 }

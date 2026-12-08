@@ -36,6 +36,7 @@ import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
+import { LimitsRow } from "./LimitsRow";
 import { ThreadStateMark } from "./StateMark";
 
 const RELATIVE_TICK_MS = 30_000;
@@ -431,6 +432,8 @@ export function ThreadList({
           </section>
         ))}
       </div>
+
+      <LimitsRow />
 
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-border px-2">
         <div>

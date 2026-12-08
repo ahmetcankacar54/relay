@@ -26,6 +26,9 @@ import type {
   ItemBase,
   ItemKind,
   ItemStatus,
+  Limits,
+  LimitSource,
+  LimitWindow,
   Message,
   MessageState,
   Model,
@@ -383,6 +386,38 @@ const cursorSchema = z.strictObject({
 
 const appendFieldSchema = z.enum(["text", "output"]);
 
+// Limits and sign-in state (B5a). The fixture has no samples for these until the engine's side
+// lands; the schemas follow B5a.md (`Limits`, `LimitWindow`, `limits.get`, `Op::LimitsChanged`).
+const limitSourceSchema = z.enum(["account", "cli"]);
+const limitWindowSchema = z.strictObject({
+  id: z.string(),
+  label: z.string(),
+  usedPercent: z.number(),
+  resetsAt: z.number().int().optional(),
+});
+const limitsSchema = z.strictObject({
+  agent: agentSchema,
+  source: limitSourceSchema,
+  accountId: z.string().optional(),
+  name: z.string().optional(),
+  signedIn: z.boolean().optional(),
+  windows: z.array(limitWindowSchema),
+  asOf: z.number().int().optional(),
+  stale: z.boolean(),
+  hit: z
+    .strictObject({
+      at: z.number().int(),
+      resetsAt: z.number().int().optional(),
+    })
+    .optional(),
+});
+const limitsGetParamsSchema = z.strictObject({
+  refresh: z.boolean().optional(),
+});
+const limitsGetResultSchema = z.strictObject({
+  limits: z.array(limitsSchema),
+});
+
 const opSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("thread-upsert"), thread: threadSchema }),
   z.strictObject({ op: z.literal("thread-remove"), id: z.string() }),
@@ -401,6 +436,7 @@ const opSchema = z.discriminatedUnion("op", [
     threadId: z.string(),
     itemId: z.string(),
   }),
+  z.strictObject({ op: z.literal("limits-changed"), limits: limitsSchema }),
 ]);
 
 const envelopeBaseSchema = z.strictObject({
@@ -448,6 +484,11 @@ const envelopeSchema = z.discriminatedUnion("op", [
     op: z.literal("item-remove"),
     threadId: z.string(),
     itemId: z.string(),
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("limits-changed"),
+    limits: limitsSchema,
   }),
 ]);
 
@@ -602,6 +643,17 @@ const typeParityChecks: [
   MutuallyAssignable<z.infer<typeof changeStatusSchema>, ChangeStatus>,
   MutuallyAssignable<z.infer<typeof changedFileSchema>, ChangedFile>,
   MutuallyAssignable<z.infer<typeof changesSchema>, Changes>,
+  MutuallyAssignable<z.infer<typeof limitSourceSchema>, LimitSource>,
+  MutuallyAssignable<z.infer<typeof limitWindowSchema>, LimitWindow>,
+  MutuallyAssignable<z.infer<typeof limitsSchema>, Limits>,
+  MutuallyAssignable<
+    z.infer<typeof limitsGetParamsSchema>,
+    SessionsMethods["limits.get"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof limitsGetResultSchema>,
+    SessionsMethods["limits.get"]["result"]
+  >,
   MutuallyAssignable<
     z.infer<typeof attachmentAddParamsSchema>,
     SessionsMethods["attachment.add"]["params"]
@@ -644,6 +696,11 @@ const typeParityChecks: [
     SessionsMethods["thread.import"]["result"]
   >,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -864,6 +921,82 @@ test("external.list and thread.import match the shapes B4a gives", () => {
   for (const [key, schema] of [
     ["externalList", externalListResultSchema],
     ["threadImport", threadImportResultSchema],
+  ] as const) {
+    if (key in raw) schema.parse(raw[key]);
+  }
+});
+
+// The fixture has no samples for these until the engine's side of B5 lands; these follow B5a.md.
+// Once `wire.json` carries them, they are parsed here as well.
+test("limits.get and the limits-changed operation match the shapes B5a gives", () => {
+  const claude = {
+    agent: "claude",
+    source: "account",
+    accountId: "acc-1",
+    name: "Personal 2",
+    signedIn: true,
+    windows: [
+      {
+        id: "five-hour",
+        label: "5-hour",
+        usedPercent: 62.5,
+        resetsAt: 1_765_200_000_000,
+      },
+      { id: "weekly", label: "Weekly", usedPercent: 0 },
+    ],
+    asOf: 1_765_190_000_000,
+    stale: false,
+  };
+  // Before any turn ran: no windows and no time read.
+  const codex = { agent: "codex", source: "cli", windows: [], stale: false };
+  const antigravity = {
+    agent: "antigravity",
+    source: "cli",
+    name: "Google AI Pro",
+    windows: [{ id: "gemini-pro", label: "Gemini Pro", usedPercent: 100 }],
+    asOf: 1_765_100_000_000,
+    stale: true,
+  };
+  limitsGetParamsSchema.parse({});
+  limitsGetParamsSchema.parse({ refresh: true });
+  limitsGetResultSchema.parse({ limits: [claude, codex, antigravity] });
+  limitsGetResultSchema.parse({ limits: [] });
+  limitsSchema.parse({ ...claude, signedIn: false, windows: [] });
+  // The last turn hit a limit: when, and when it renews if the failure named it.
+  limitsSchema.parse({
+    ...claude,
+    hit: { at: 1_765_195_000_000, resetsAt: 1_765_200_000_000 },
+  });
+  limitsSchema.parse({ ...codex, hit: { at: 1_765_195_000_000 } });
+  assert.throws(() => limitsSchema.parse({ ...codex, hit: {} }));
+  assert.throws(() =>
+    limitsSchema.parse({ ...codex, hit: { at: 1, window: "five-hour" } }),
+  );
+  assert.throws(() => limitsGetResultSchema.parse({}));
+  assert.throws(() => limitsSchema.parse({ ...codex, stale: undefined }));
+  assert.throws(() => limitsSchema.parse({ ...codex, source: "relay" }));
+  assert.throws(() => limitsSchema.parse({ ...claude, signedIn: null }));
+  assert.throws(() =>
+    limitWindowSchema.parse({ id: "five-hour", usedPercent: 3 }),
+  );
+
+  const op = { op: "limits-changed", limits: antigravity };
+  opSchema.parse(op);
+  envelopeSchema.parse({ epoch: "e1", seq: 9, prev: 8, ...op });
+  assert.throws(() => opSchema.parse({ op: "limits-changed" }));
+
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  for (const [key, schema] of [
+    ["limits", limitsSchema],
+    ["limitsGet", limitsGetResultSchema],
   ] as const) {
     if (key in raw) schema.parse(raw[key]);
   }
