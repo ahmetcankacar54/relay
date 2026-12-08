@@ -1920,3 +1920,106 @@ test("images: the open thread's cache never drops a held image, drops the ones l
     store.dispose();
   }
 });
+
+test("continue elsewhere: after thread.import the thread is in the list and open, with its items", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  const store = createSessionsStore(client);
+  try {
+    await store.start();
+    await store.openThread("demo-thread-idle");
+    const { sessions, failed } =
+      await store.external.list("demo-project-relay");
+    assert.deepEqual(failed, []);
+    const phone = sessions.find((s) => s.nativeId === "ext-agy-phone")!;
+    assert.ok(phone);
+
+    const thread = await store.external.importSession(
+      "demo-project-relay",
+      phone,
+    );
+    const state = store.getSnapshot();
+    assert.equal(state.threads.filter((t) => t.id === thread.id).length, 1);
+    assert.equal(state.openThreadId, thread.id);
+    assert.equal(state.openThread?.id, thread.id);
+    assert.equal(state.openThread?.thread?.agent, "antigravity");
+    assert.equal(state.openThread?.thread?.nativeId, "ext-agy-phone");
+    assert.deepEqual(
+      state.openThread?.items.map((item) => item.type),
+      [
+        "user-message",
+        "assistant-message",
+        "user-message",
+        "assistant-message",
+        "notice",
+      ],
+    );
+  } finally {
+    store.dispose();
+    client.shutdown();
+  }
+});
+
+test("continue elsewhere: the imported thread joins the list even before (or without) its thread-upsert", async () => {
+  const project = makeProject("p1", "relay");
+  const imported = makeThread("t-imported", project.id, {
+    agent: "codex",
+    nativeId: "native-1",
+    title: "From the terminal",
+    turn: 0,
+  });
+  const imports: Array<SessionsMethods["thread.import"]["params"]> = [];
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      switch (method) {
+        case "state.get":
+          return {
+            projects: [project],
+            threads: [],
+            cursor: { epoch: "e1", seq: 1 },
+          } as SessionsMethods[M]["result"];
+        case "agents.get":
+          return { agents: [] } as SessionsMethods[M]["result"];
+        case "thread.import":
+          imports.push(params as SessionsMethods["thread.import"]["params"]);
+          return { thread: imported } as SessionsMethods[M]["result"];
+        case "thread.open":
+          return {
+            thread: imported,
+            items: [],
+            queued: [],
+            more: false,
+            cursor: { epoch: "e1", seq: 1 },
+          } as SessionsMethods[M]["result"];
+        default:
+          throw new SessionsError("invalid", `Unexpected ${method}`);
+      }
+    },
+    addAttachment: () => Promise.reject(new Error("No images here.")),
+    subscribe: () => () => {},
+  };
+  const store = createSessionsStore(client);
+  try {
+    await store.start();
+    await store.external.importSession(project.id, {
+      agent: "codex",
+      nativeId: "native-1",
+      title: "From the terminal",
+      updatedAt: 1000,
+      live: false,
+    });
+    assert.deepEqual(imports, [
+      { projectId: project.id, agent: "codex", nativeId: "native-1" },
+    ]);
+    const state = store.getSnapshot();
+    assert.deepEqual(
+      state.threads.map((t) => t.id),
+      ["t-imported"],
+    );
+    assert.equal(state.openThreadId, "t-imported");
+  } finally {
+    store.dispose();
+  }
+});

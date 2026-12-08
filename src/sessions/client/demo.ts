@@ -30,6 +30,12 @@ import {
   demoMigrationApproval,
 } from "./demo-approvals";
 import { demoChanges } from "./demo-changes";
+import {
+  IMPORT_MESSAGES,
+  demoExternalMessages,
+  demoExternalSessions,
+  importedNoticeText,
+} from "./demo-external";
 import { demoTallPicture, demoWidePicture } from "./demo-images";
 import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
 import {
@@ -125,6 +131,9 @@ export interface DemoClientOptions {
   pickFolder?: () => Promise<string | undefined>;
   openExternal?: (url: string) => void;
   openPage?: (page: "hesaplar") => void;
+  /** Whether the engine sees this client as the computer's own app (default true); a device may
+   * not list or take over sessions started elsewhere. */
+  desktop?: boolean;
 }
 
 export interface DemoSessionsClient extends SessionsClient {
@@ -200,7 +209,7 @@ function capabilitiesFor(agent: Agent): Capabilities {
     interrupt: true,
     steer: false,
     resume: true,
-    import: false,
+    import: true,
     accounts: agent === "claude",
   };
 }
@@ -289,6 +298,7 @@ export function createDemoClient(
   options: DemoClientOptions = {},
 ): DemoSessionsClient {
   const stepMs = options.stepMs ?? 120;
+  const desktop = options.desktop !== false;
   const epoch = newId();
   let seq = 0;
   let nextNative = 0;
@@ -2387,6 +2397,110 @@ export function createDemoClient(
         ) as SessionsMethods[M]["result"];
       }
 
+      case "external.list": {
+        const p = params as SessionsMethods["external.list"]["params"];
+        requireDesktop();
+        if (!projects.has(p.projectId)) {
+          throw new SessionsError("not-found", "Not found.");
+        }
+        // Reading the agents' records takes a moment, so the dialog's loading state can be seen.
+        await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        const listed = demoExternalSessions(p.projectId, Date.now());
+        return {
+          sessions: listed.sessions.map((session) => {
+            const threadId = importedThreadId(
+              session.agent,
+              session.nativeId,
+              session.accountId,
+            );
+            return threadId ? { ...session, threadId } : session;
+          }),
+          failed: listed.failed,
+        } as SessionsMethods[M]["result"];
+      }
+
+      case "thread.import": {
+        const p = params as SessionsMethods["thread.import"]["params"];
+        requireDesktop();
+        if (!projects.has(p.projectId)) {
+          throw new SessionsError("not-found", "Not found.");
+        }
+        await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        // As the engine: the conversation is found again for that folder and account first.
+        const found = demoExternalSessions(
+          p.projectId,
+          Date.now(),
+        ).sessions.find(
+          (session) =>
+            session.agent === p.agent &&
+            session.nativeId === p.nativeId &&
+            (p.agent !== "claude" || session.accountId === p.accountId),
+        );
+        if (!found) throw new SessionsError("not-found", "Not found.");
+        const existing = importedThreadId(p.agent, p.nativeId, p.accountId);
+        if (existing) {
+          throw new SessionsError(
+            "invalid",
+            `This session is already a thread here (${existing}).`,
+          );
+        }
+        const now = Date.now();
+        const thread: Thread = {
+          id: newId(),
+          projectId: p.projectId,
+          agent: p.agent,
+          ...(found.accountId !== undefined
+            ? { accountId: found.accountId }
+            : {}),
+          ...(found.accountName !== undefined
+            ? { accountName: found.accountName }
+            : {}),
+          nativeId: found.nativeId,
+          title: deriveThreadTitle(found.title),
+          access: "ask",
+          state: "idle",
+          unread: false,
+          pinned: false,
+          archived: false,
+          turn: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        threads.set(thread.id, thread);
+        itemsByThread.set(thread.id, []);
+        queuedByThread.set(thread.id, []);
+        emit({ op: "thread-upsert", thread });
+        for (const message of demoExternalMessages(found).slice(
+          -IMPORT_MESSAGES,
+        )) {
+          const text = message.text.slice(0, MAX_TEXT);
+          appendItem(
+            thread.id,
+            0,
+            message.fromOwner
+              ? { type: "user-message", text, attachments: [] }
+              : {
+                  type: "assistant-message",
+                  text,
+                  truncated: text.length < message.text.length,
+                },
+            "completed",
+          );
+        }
+        appendItem(
+          thread.id,
+          0,
+          {
+            type: "notice",
+            level: "info",
+            code: "imported",
+            text: importedNoticeText(p.agent),
+          },
+          "completed",
+        );
+        return { thread: clone(thread) } as SessionsMethods[M]["result"];
+      }
+
       case "attachment.add": {
         const p = params as SessionsMethods["attachment.add"]["params"];
         const bytes = base64ToBytes(p.data);
@@ -2430,6 +2544,34 @@ export function createDemoClient(
     }
   }
 
+  /** As the engine: a paired device may not list or take over sessions started elsewhere. */
+  function requireDesktop(): void {
+    if (!desktop) {
+      throw new SessionsError(
+        "forbidden",
+        "Sessions started elsewhere can be continued only on this computer.",
+      );
+    }
+  }
+
+  /** The thread that already carries a conversation; for Claude the account is part of the key. */
+  function importedThreadId(
+    agent: Agent,
+    nativeId: string,
+    accountId: string | undefined,
+  ): string | undefined {
+    for (const thread of threads.values()) {
+      if (
+        thread.agent === agent &&
+        thread.nativeId === nativeId &&
+        (agent !== "claude" || thread.accountId === accountId)
+      ) {
+        return thread.id;
+      }
+    }
+    return undefined;
+  }
+
   function subscribe(listener: (batch: Batch) => void): () => void {
     const entry = { listener, lastSentSeq: 0 };
     subscribers.add(entry);
@@ -2457,6 +2599,7 @@ export function createDemoClient(
     },
     subscribe,
     shutdown,
+    desktop,
   };
   if (options.pickFolder) client.pickFolder = options.pickFolder;
   if (options.openExternal) client.openExternal = options.openExternal;

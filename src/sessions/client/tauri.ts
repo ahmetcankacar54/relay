@@ -168,6 +168,7 @@ export function createTauriClient(
     openExternal(url: string): void {
       void api.sessionsOpenLink(url).catch(() => {});
     },
+    desktop: true,
   };
   if (go) {
     client.openPage = (page) => go(page);

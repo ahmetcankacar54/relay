@@ -25,6 +25,7 @@ import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
 import { makeStorage, mountRadixDom } from "./radix-dom";
 import { PROJECT_DEFAULTS_STORAGE_KEY } from "../src/sessions/lib/pickers";
+import type { ThreadListProps } from "../src/sessions/view/ThreadList";
 
 // `@radix-ui/react-use-layout-effect` checks `globalThis.document` once at module import time.
 // Load Radix-backed view components lazily after `globalThis.document` exists so portals mount.
@@ -2449,6 +2450,495 @@ async function imageHarness(
     },
   };
 }
+
+/**
+ * The thread list over the demo engine, for continuing a session started elsewhere: `desktop`
+ * says what the client is, `noImport` turns the agents' `import` off, and `intercept` answers a
+ * call in place of the engine (return `undefined` to let it through).
+ */
+async function continueHarness(
+  options: {
+    desktop?: boolean;
+    noImport?: boolean;
+    /** Waits on the promise it returns before the call goes on. */
+    before?: (method: keyof SessionsMethods) => Promise<void> | undefined;
+    intercept?: (
+      method: keyof SessionsMethods,
+      params: unknown,
+    ) => Promise<unknown> | undefined;
+  } = {},
+) {
+  const demo = createDemoClient({ stepMs: 0 });
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      calls.push({ method, params });
+      const wait = options.before?.(method);
+      if (wait) await wait;
+      const answer = options.intercept?.(method, params);
+      if (answer !== undefined) {
+        return (await answer) as SessionsMethods[M]["result"];
+      }
+      const result = await demo.call(method, params);
+      if (method === "agents.get" && options.noImport) {
+        const { agents } = result as SessionsMethods["agents.get"]["result"];
+        return {
+          agents: agents.map((info) => ({
+            ...info,
+            capabilities: { ...info.capabilities, import: false },
+          })),
+        } as SessionsMethods[M]["result"];
+      }
+      return result;
+    },
+    addAttachment: (id, file) => demo.addAttachment(id, file),
+    subscribe: (listener) => demo.subscribe(listener),
+    ...(options.desktop === false ? {} : { desktop: true }),
+  };
+  const store = createSessionsStore(client);
+  await store.start();
+
+  const { ThreadList } = await loadViews();
+  const env = mountRadixDom();
+  const selected: Thread[] = [];
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  await act(async () => {
+    root.render(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(
+          SessionsProvider,
+          { store },
+          createElement(
+            ThreadList as (
+              props: ThreadListProps,
+            ) => ReturnType<typeof ThreadList>,
+            {
+              onSelectThread: (thread: Thread) => {
+                selected.push(thread);
+              },
+            },
+          ),
+        ),
+      ),
+    );
+  });
+
+  const all = (name: string, within: Fake = env.body) =>
+    collect(within).filter((n) => attr(n, "data-slot") === name);
+  const slot = (name: string, within: Fake = env.body) => all(name, within)[0];
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+  const dialog = () => slot("continue-dialog");
+  const search = () => slot("continue-search")!;
+  const rows = () => all("continue-row");
+  const button = (label: string, within: Fake = env.body) =>
+    collect(within).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === label,
+    );
+  const click = async (node: Fake | undefined) => {
+    assert.ok(node, "something to click");
+    await act(async () => {
+      env.dispatch(node, "click", { detail: 1 });
+    });
+    await settle();
+  };
+  return {
+    store,
+    env,
+    calls,
+    selected,
+    all,
+    slot,
+    settle,
+    dialog,
+    search,
+    rows,
+    button,
+    click,
+    menuItems: () =>
+      collect(env.body)
+        .filter((n) => attr(n, "role") === "menuitem")
+        .map((n) => textOf(n).trim()),
+    async openMenu(project: string) {
+      const trigger = find(
+        env.rootEl,
+        (n) => attr(n, "aria-label") === `${project} actions`,
+      );
+      assert.ok(trigger, `${project} has a menu`);
+      await act(async () => {
+        env.dispatch(trigger, "pointerdown", {
+          button: 0,
+          ctrlKey: false,
+          pointerType: "mouse",
+        });
+      });
+    },
+    async openDialog(project: string) {
+      await this.openMenu(project);
+      const item = collect(env.body).find(
+        (n) =>
+          attr(n, "role") === "menuitem" &&
+          textOf(n).trim() === "Continue a session…",
+      );
+      await click(item);
+      assert.ok(dialog(), "the dialog opened");
+    },
+    async type(value: string) {
+      await act(async () => {
+        Object.assign(search(), { value });
+        env.dispatch(search(), "input");
+      });
+    },
+    async key(key: string) {
+      await act(async () => {
+        env.dispatch(search(), "keydown", { key });
+        await Promise.resolve();
+      });
+      await settle();
+    },
+    async escape() {
+      await act(async () => {
+        env.pressKey("Escape");
+      });
+      await settle();
+    },
+    async unmount() {
+      await act(async () => root.unmount());
+      env.uninstall();
+      store.dispose();
+      demo.shutdown();
+    },
+  };
+}
+
+test("continue a session: the project menu offers it only when an agent imports and the client is the desktop", async () => {
+  for (const [options, shown] of [
+    [{}, true],
+    [{ desktop: false }, false],
+    [{ noImport: true }, false],
+  ] as const) {
+    const h = await continueHarness(options);
+    try {
+      await h.openMenu("relay");
+      const items = h.menuItems();
+      assert.ok(items.includes("Remove project"), JSON.stringify(items));
+      assert.equal(
+        items.includes("Continue a session…"),
+        shown,
+        JSON.stringify(options),
+      );
+    } finally {
+      await h.unmount();
+    }
+  }
+});
+
+test("continue a session: skeleton rows, then one row per conversation with its time, account, Already here and the open-elsewhere mark; search filters by title", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const h = await continueHarness({
+    before: (method) => (method === "external.list" ? gate : undefined),
+  });
+  try {
+    await h.openDialog("relay");
+    const dialog = h.dialog()!;
+    assert.equal(
+      textOf(find(dialog, (n) => attr(n, "data-slot") === "dialog-title")!),
+      "Continue a session",
+    );
+    assert.equal(
+      textOf(h.slot("continue-project")!),
+      "relay/Users/demo/projects/relay",
+    );
+    assert.equal(h.all("continue-skeleton").length, 3);
+    assert.equal(h.rows().length, 0);
+    release();
+    await h.settle();
+
+    assert.equal(h.all("continue-skeleton").length, 0);
+    const rows = h.rows();
+    assert.equal(rows.length, 5);
+    const titles = rows.map((row) =>
+      textOf(find(row, (n) => attr(n, "data-slot") === "continue-title")!),
+    );
+    assert.deepEqual(titles, [
+      "Fix the flaky continuation-lab test on Windows",
+      "Tidy the release notes for 0.28",
+      "Add sessions client and store",
+      "Sketch the phone layout for the Sessions page",
+      titles[4],
+    ]);
+    assert.match(titles[4], /^Go through every place the gateway retries/);
+    const meta = rows.map((row) =>
+      textOf(find(row, (n) => attr(n, "data-slot") === "continue-meta")!),
+    );
+    assert.deepEqual(meta, [
+      "1m ago",
+      "5m ago · Work",
+      "2h ago · Personal",
+      "3h ago",
+      "2d ago · Personal",
+    ]);
+    assert.deepEqual(
+      rows.map((row) => attr(row, "data-agent")),
+      ["codex", "claude", "claude", "antigravity", "claude"],
+    );
+    // Already here, and the amber mark with its tooltip and the same words for screen readers.
+    assert.equal(h.all("continue-here").length, 1);
+    assert.equal(textOf(h.slot("continue-here", rows[2])!), "Already here");
+    const live = h.slot("continue-live", rows[0])!;
+    assert.equal(attr(live, "data-variant"), "warn");
+    assert.equal(
+      attr(live, "title"),
+      "It looks open in a terminal or another app right now.",
+    );
+    assert.match(textOf(live), /^Open in another program/);
+    assert.equal(h.all("continue-live").length, 1);
+    assert.equal(h.slot("continue-failed"), undefined);
+
+    // The search filters by title as you type; nothing matching says so.
+    await h.type("release NOTES");
+    assert.deepEqual(
+      h.rows().map((row) => attr(row, "data-native-id")),
+      ["ext-claude-notes"],
+    );
+    await h.type("zzz");
+    assert.equal(h.rows().length, 0);
+    assert.match(textOf(h.dialog()!), /No matching sessions\./);
+    await h.type("");
+    assert.equal(h.rows().length, 5);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("continue a session: an empty folder, a failed agent with Try again, a list that fails to load, and a title that is markup stays text", async () => {
+  let failList = true;
+  const h = await continueHarness({
+    intercept: (method, params) => {
+      if (method !== "external.list") return undefined;
+      const { projectId } = params as { projectId: string };
+      if (projectId === "demo-project-relay") {
+        if (failList) {
+          return Promise.reject(new SessionsError("busy", "Engine busy."));
+        }
+        return Promise.resolve({
+          sessions: [
+            {
+              agent: "claude",
+              nativeId: "x",
+              title: '<img src=x onerror="alert(1)"><b>bold</b>',
+              updatedAt: Date.now() - 10_000,
+              live: false,
+            },
+          ],
+          failed: [],
+        });
+      }
+      return undefined;
+    },
+  });
+  try {
+    // Storefront: many rows and the failed line with its own Try again.
+    await h.openDialog("storefront");
+    assert.ok(h.rows().length > 40);
+    const failed = h.slot("continue-failed")!;
+    assert.equal(
+      textOf(failed).replace("Try again", "").trim(),
+      "Could not read Codex sessions",
+    );
+    const listCalls = () =>
+      h.calls.filter((c) => c.method === "external.list").length;
+    const before = listCalls();
+    await h.click(h.button("Try again", failed));
+    assert.equal(listCalls(), before + 1);
+    assert.ok(h.slot("continue-failed"), "still failing after the retry");
+    await h.escape();
+    assert.equal(h.dialog(), undefined, "Esc closes the dialog");
+
+    // Relay: the whole list fails, then Try again reads it.
+    await h.openDialog("relay");
+    assert.match(
+      textOf(h.slot("continue-error")!),
+      /Could not read the sessions of this folder/,
+    );
+    failList = false;
+    await h.click(h.button("Try again", h.slot("continue-error")!));
+    assert.equal(h.rows().length, 1);
+    const title = h.slot("continue-title")!;
+    assert.equal(textOf(title), '<img src=x onerror="alert(1)"><b>bold</b>');
+    assert.equal(
+      collect(h.dialog()!).some(
+        (n) => n.tagName === "img" || n.tagName === "b",
+      ),
+      false,
+    );
+    assert.equal(textOf(h.slot("continue-meta")!), "now");
+    await h.escape();
+
+    // A project added later: nothing found for its folder.
+    let project: Project | undefined;
+    await act(async () => {
+      project = await h.store.addProject("/tmp/empty-folder");
+    });
+    await h.settle();
+    assert.ok(project);
+    await h.openDialog(project.name);
+    assert.equal(
+      textOf(h.slot("continue-empty")!),
+      "No sessions found for this folder",
+    );
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("continue a session: Up, Down and Enter choose; Already here opens that thread; a live one asks first; a chosen one is imported and opened; a refusal stays in the dialog", async () => {
+  let refuse: string | undefined;
+  let releaseImport: () => void = () => {};
+  let gateImport: Promise<void> | undefined;
+  const h = await continueHarness({
+    before: (method) => (method === "thread.import" ? gateImport : undefined),
+    intercept: (method) =>
+      method === "thread.import" && refuse
+        ? Promise.reject(new SessionsError("invalid", refuse))
+        : undefined,
+  });
+  const imports = () =>
+    h.calls.filter((c) => c.method === "thread.import").map((c) => c.params);
+  try {
+    await h.openDialog("relay");
+    const active = () =>
+      h.rows().findIndex((row) => attr(row, "data-active") === "true");
+    assert.equal(active(), 0);
+    await h.key("ArrowDown");
+    await h.key("ArrowDown");
+    assert.equal(active(), 2);
+    await h.key("ArrowUp");
+    assert.equal(active(), 1);
+    await h.key("ArrowUp");
+    await h.key("ArrowUp");
+    assert.equal(active(), 0, "Up stops at the first row");
+    assert.equal(
+      attr(h.search(), "aria-activedescendant"),
+      attr(h.rows()[0], "id"),
+    );
+
+    // Already here: Enter opens that thread, imports nothing, and closes.
+    await h.key("ArrowDown");
+    await h.key("ArrowDown");
+    await h.key("Enter");
+    assert.equal(h.dialog(), undefined);
+    assert.equal(h.store.getSnapshot().openThreadId, "demo-thread-idle");
+    assert.deepEqual(imports(), []);
+    assert.deepEqual(
+      h.selected.map((t) => t.id),
+      ["demo-thread-idle"],
+    );
+
+    // A live one asks first; Cancel and Esc go back to the list without importing.
+    await h.openDialog("relay");
+    await h.key("Enter");
+    const confirm = () => h.slot("continue-confirm");
+    assert.ok(confirm());
+    assert.match(
+      textOf(confirm()!),
+      /This session looks open in another program\. Continuing it here while it is used there can mix the two up\./,
+    );
+    assert.match(textOf(confirm()!), /Fix the flaky continuation-lab test/);
+    await h.click(h.slot("continue-confirm-cancel")!);
+    assert.equal(confirm(), undefined);
+    assert.ok(h.dialog());
+    assert.equal(h.rows().length, 5);
+    await h.key("Enter");
+    assert.ok(confirm());
+    await h.escape();
+    assert.equal(confirm(), undefined, "Esc leaves the confirm");
+    assert.ok(h.dialog(), "and keeps the dialog");
+    assert.deepEqual(imports(), []);
+
+    // A refusal stays in the dialog as a line, the list usable again.
+    refuse = "This session is already a thread here (t-9).";
+    await h.key("ArrowDown");
+    await h.key("Enter");
+    assert.equal(
+      textOf(h.slot("continue-refusal")!),
+      "This session is already a thread here (t-9).",
+    );
+    assert.equal(attr(h.slot("continue-refusal")!, "role"), "status");
+    assert.ok(h.dialog());
+    assert.equal(h.slot("continue-importing"), undefined);
+    refuse = undefined;
+
+    // While it runs: the row's spinner, the list inert; then the thread opens and the dialog closes.
+    gateImport = new Promise<void>((resolve) => {
+      releaseImport = resolve;
+    });
+    await h.click(h.rows()[0]);
+    await h.click(h.slot("continue-confirm-accept")!);
+    assert.ok(h.slot("continue-importing", h.rows()[0]));
+    assert.equal(attr(h.slot("continue-list")!, "aria-busy"), "true");
+    assert.notEqual(attr(h.slot("continue-list")!, "inert"), undefined);
+    assert.equal(attr(h.search(), "disabled"), "");
+    await h.click(h.rows()[1]);
+    releaseImport();
+    gateImport = undefined;
+    await h.settle();
+
+    assert.equal(h.dialog(), undefined);
+    const lastImports = imports().slice(-1);
+    assert.deepEqual(lastImports, [
+      {
+        projectId: "demo-project-relay",
+        agent: "codex",
+        nativeId: "ext-codex-flaky",
+      },
+    ]);
+    const state = h.store.getSnapshot();
+    const opened = state.threads.find((t) => t.nativeId === "ext-codex-flaky");
+    assert.ok(opened, "the imported thread is in the list");
+    assert.equal(state.openThreadId, opened.id);
+    assert.equal(h.selected.at(-1)?.id, opened.id);
+    assert.equal(state.openThread?.items.at(-1)?.type, "notice");
+    assert.ok(
+      find(
+        h.env.rootEl,
+        (n) =>
+          attr(n, "data-slot") === "thread-row" &&
+          attr(n, "data-thread-id") === opened.id,
+      ),
+      "a row for it",
+    );
+
+    // Enter on a Claude conversation sends its account.
+    await h.openDialog("relay");
+    await h.type("release notes");
+    await h.key("Enter");
+    assert.deepEqual(imports().slice(-1), [
+      {
+        projectId: "demo-project-relay",
+        agent: "claude",
+        nativeId: "ext-claude-notes",
+        accountId: "demo-account-work",
+      },
+    ]);
+    assert.equal(h.dialog(), undefined);
+  } finally {
+    await h.unmount();
+  }
+});
 
 test("images: pick, paste and drop add thumbnails, Send waits for an upload, remove takes one back, a failed send keeps the row and a sent one clears it", async () => {
   const h = await imageHarness({ agent: "codex" });

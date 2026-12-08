@@ -16,6 +16,7 @@ export {
   type ChangesStatus,
   type StoreClock,
 } from "./changes";
+export { type ExternalController, type ExternalList } from "./external";
 export {
   IMAGE_CACHE_BYTES,
   type ImageCache,

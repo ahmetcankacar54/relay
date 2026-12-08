@@ -321,6 +321,24 @@ export interface Changes {
   truncated: boolean;
 }
 
+/** A conversation an agent keeps for a project's folder, started outside this page (B4a). */
+export interface ExternalSession {
+  agent: Agent;
+  /** The agent's own id for the conversation. */
+  nativeId: string;
+  /** The agent's title, or the first words of the first message. */
+  title: string;
+  /** Unix ms. */
+  updatedAt: number;
+  /** Claude only: the account the conversation was found under. */
+  accountId?: string;
+  accountName?: string;
+  /** Looks open in another program right now. */
+  live: boolean;
+  /** Present when the conversation already is a thread here. */
+  threadId?: string;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };
@@ -421,6 +439,23 @@ export interface SessionsMethods {
   "changes.get": {
     params: { threadId: string };
     result: Changes;
+  };
+  /** The conversations the agents keep for a project's folder, newest first; desktop only.
+   * An agent that could not be read is named in `failed` and the rest still answer. */
+  "external.list": {
+    params: { projectId: string };
+    result: { sessions: ExternalSession[]; failed: Agent[] };
+  };
+  /** Takes one of those conversations over as a thread with its earlier messages; desktop only.
+   * Refused (`invalid`) when a thread for that conversation exists. */
+  "thread.import": {
+    params: {
+      projectId: string;
+      agent: Agent;
+      nativeId: string;
+      accountId?: string;
+    };
+    result: { thread: Thread };
   };
   /** Adds an image to a thread, unsent until a `thread.send` names it. `data` is base64. Over
    * HTTP an image goes to `POST /attachments` instead, with its bytes as the body. */

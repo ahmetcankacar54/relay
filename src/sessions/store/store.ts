@@ -30,6 +30,7 @@ import {
   type ChangesEntry,
   type StoreClock,
 } from "./changes";
+import { createExternalController, type ExternalController } from "./external";
 import { createImageCache, type ImageCache } from "./images";
 
 export interface PendingMessage {
@@ -104,6 +105,8 @@ export interface SessionsStore {
   readonly client: SessionsClient;
   /** The open thread's message images; emptied whenever another thread opens or it closes. */
   readonly images: ImageCache;
+  /** Sessions started elsewhere: listing them for a project and taking one over. */
+  readonly external: ExternalController;
   getSnapshot(): SessionsState;
   subscribe(listener: () => void): () => void;
   start(): Promise<void>;
@@ -1129,9 +1132,17 @@ export function createSessionsStore(
     return req;
   }
 
+  const external = createExternalController({
+    client,
+    getState: () => state,
+    setState,
+    openThread,
+  });
+
   return {
     client,
     images,
+    external,
     getSnapshot: () => state,
     subscribe(listener) {
       listeners.add(listener);

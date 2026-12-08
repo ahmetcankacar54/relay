@@ -204,6 +204,8 @@ export interface HttpClientTimings {
 export interface HttpClientOptions {
   base: string;
   timings?: HttpClientTimings;
+  /** The engine sees this page as the computer's own app (the development proxy), not a device. */
+  desktop?: boolean;
 }
 
 /**
@@ -214,6 +216,7 @@ export interface HttpClientOptions {
 export function createHttpClient({
   base,
   timings,
+  desktop,
 }: HttpClientOptions): SessionsClient {
   const root = base.replace(/\/+$/, "");
   const idleTimeoutMs = timings?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
@@ -289,6 +292,7 @@ export function createHttpClient({
   }
 
   return {
+    ...(desktop ? { desktop: true } : {}),
     call<M extends keyof SessionsMethods>(
       method: M,
       params: SessionsMethods[M]["params"],

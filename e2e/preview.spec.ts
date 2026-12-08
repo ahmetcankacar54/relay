@@ -346,6 +346,125 @@ for (const viewport of [
   });
 }
 
+/** Whether an element lies wholly inside a scroller's box, to the pixel. */
+async function insideScroller(element: Locator, scroller: Locator) {
+  const [box, frame] = await Promise.all([
+    element.boundingBox(),
+    scroller.boundingBox(),
+  ]);
+  return frame !== null && inside(box, frame);
+}
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+]) {
+  test(`sessions continue: a long list scrolls inside the dialog and the confirm for one open elsewhere fits at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    if (viewport.width < 720) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    await page.getByRole("button", { name: "storefront actions" }).click();
+    await page
+      .getByRole("menuitem", { name: "Continue a session…", exact: true })
+      .click();
+
+    const dialog = page.locator('[data-slot="continue-dialog"]');
+    await expect(dialog).toBeVisible();
+    const rows = dialog.locator('[data-slot="continue-row"]');
+    await expect(rows).toHaveCount(44);
+    const dialogBox = await dialog.boundingBox();
+    expect(inside(dialogBox, window)).toBe(true);
+    if (viewport.width < 720) {
+      // Full width below 720 px, less a small margin.
+      expect(dialogBox!.width).toBeGreaterThan(viewport.width - 20);
+    } else {
+      expect(dialogBox!.width).toBeCloseTo(560, 0);
+    }
+
+    // The list scrolls inside the dialog to its last row; the search field, the failed line with
+    // Try again, and Close stay in view.
+    const scroller = dialog.locator('[data-slot="continue-scroller"]');
+    const scrolls = await scroller.evaluate(
+      (el) => el.scrollHeight > el.clientHeight,
+    );
+    expect(scrolls).toBe(true);
+    const search = dialog.locator('[data-slot="continue-search"]');
+    const failed = dialog.locator('[data-slot="continue-failed"]');
+    await expect(failed).toHaveText(/Could not read Codex sessions/);
+    const fixed = [
+      search,
+      failed,
+      failed.getByRole("button", { name: "Try again" }),
+      dialog.getByRole("button", { name: "Close" }),
+    ];
+    for (const element of fixed) {
+      expect(inside(await element.boundingBox(), dialogBox!)).toBe(true);
+    }
+
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await search.press("PageDown");
+    await expect(rows.last()).toHaveAttribute("data-active", "true");
+    expect(await insideScroller(rows.last(), scroller)).toBe(true);
+    for (const element of fixed) {
+      expect(inside(await element.boundingBox(), window)).toBe(true);
+    }
+
+    // A very long title wraps within its row, at most two lines, never sideways.
+    const titles = dialog.locator('[data-slot="continue-title"]');
+    const overflow = await titles.evaluateAll((els) =>
+      els.map((el) => ({
+        sideways: el.scrollWidth - el.clientWidth,
+        lines: Math.round(
+          el.getBoundingClientRect().height /
+            parseFloat(getComputedStyle(el).lineHeight),
+        ),
+      })),
+    );
+    expect(overflow.every((o) => o.sideways <= 1 && o.lines <= 2)).toBe(true);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    // One that looks open elsewhere asks first; Esc goes back to the list.
+    await search.fill("speed up the product grid (2)");
+    await expect(rows).toHaveCount(1);
+    await expect(
+      rows.first().locator('[data-slot="continue-live"]'),
+    ).toHaveText(/Open in another program/);
+    await search.press("Enter");
+    const confirm = dialog.locator('[data-slot="continue-confirm"]');
+    await expect(confirm).toContainText(
+      "This session looks open in another program.",
+    );
+    const accept = confirm.getByRole("button", { name: "Continue here" });
+    const cancel = confirm.getByRole("button", { name: "Cancel" });
+    for (const element of [dialog, accept, cancel]) {
+      expect(inside(await element.boundingBox(), window)).toBe(true);
+    }
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    await expect(search).toBeVisible();
+
+    // Confirmed, it becomes a thread here and opens with its messages and the notice.
+    await search.press("Enter");
+    await accept.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.locator('[data-slot="thread-header"]').getByRole("heading"),
+    ).toHaveText("Speed up the product grid (2)");
+    await expect(page.locator('[data-slot="notice-row"]')).toHaveText(
+      /Earlier steps of this session are in Claude Code/,
+    );
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
+
 /**
  * Drags a small PNG onto the element `selector` finds, as the browser does for a file from
  * Finder: `dragenter`, `dragover` and `drop` with a DataTransfer holding a File. Answers whether

@@ -739,8 +739,19 @@ test("Sessions page guards the HTTP dev switch behind import.meta.env.DEV", () =
     "utf8",
   );
   assert.match(source, /import\.meta\.env\.DEV/);
-  assert.match(source, /createHttpClient\(\{\s*base:\s*"\/api\/v2"\s*\}\)/);
+  assert.match(
+    source,
+    /createHttpClient\(\{\s*base:\s*"\/api\/v2",\s*desktop:\s*true\s*\}\)/,
+  );
   assert.match(source, /inTauri\(\)/);
+});
+
+test("an HTTP client says it is the desktop only when told (a phone is a device)", () => {
+  assert.equal(createHttpClient({ base: "/api/v2" }).desktop, undefined);
+  assert.equal(
+    createHttpClient({ base: "/api/v2", desktop: true }).desktop,
+    true,
+  );
 });
 
 test("reconnect delay starts at 250 ms and doubles to at most 5 s", () => {

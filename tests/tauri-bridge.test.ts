@@ -348,6 +348,7 @@ test("createTauriClient wraps sessionsCall, parses bridged ApiError JSON into Se
   );
 
   assert.equal(typeof client.openExternal, "function");
+  assert.equal(client.desktop, true, "the app's own window is the desktop");
   client.openExternal?.("https://example.com/docs");
   await flush();
   assert.ok(

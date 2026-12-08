@@ -17,6 +17,7 @@ import type {
   Cursor,
   Enforcer,
   Envelope,
+  ExternalSession,
   EnvelopeBase,
   Failure,
   FailureClass,
@@ -491,6 +492,30 @@ const attachmentGetResultSchema = z.strictObject({
 const attachmentRemoveParamsSchema = z.strictObject({ id: z.string() });
 const attachmentRemoveResultSchema = z.strictObject({});
 
+// Sessions started elsewhere (B4a).
+const externalSessionSchema = z.strictObject({
+  agent: agentSchema,
+  nativeId: z.string(),
+  title: z.string(),
+  updatedAt: z.number().int(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  live: z.boolean(),
+  threadId: z.string().optional(),
+});
+const externalListParamsSchema = z.strictObject({ projectId: z.string() });
+const externalListResultSchema = z.strictObject({
+  sessions: z.array(externalSessionSchema),
+  failed: z.array(agentSchema),
+});
+const threadImportParamsSchema = z.strictObject({
+  projectId: z.string(),
+  agent: agentSchema,
+  nativeId: z.string(),
+  accountId: z.string().optional(),
+});
+const threadImportResultSchema = z.strictObject({ thread: threadSchema });
+
 const wireSamplesSchema = z.strictObject({
   agents: z.array(agentSchema),
   accessModes: z.array(accessModeSchema),
@@ -601,7 +626,29 @@ const typeParityChecks: [
     z.infer<typeof attachmentRemoveResultSchema>,
     SessionsMethods["attachment.remove"]["result"]
   >,
+  MutuallyAssignable<z.infer<typeof externalSessionSchema>, ExternalSession>,
+  MutuallyAssignable<
+    z.infer<typeof externalListParamsSchema>,
+    SessionsMethods["external.list"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof externalListResultSchema>,
+    SessionsMethods["external.list"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadImportParamsSchema>,
+    SessionsMethods["thread.import"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadImportResultSchema>,
+    SessionsMethods["thread.import"]["result"]
+  >,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -742,4 +789,82 @@ test("attachment methods and the image limit match the shapes B2a gives", () => 
   assert.throws(() =>
     capabilitiesSchema.parse({ ...capabilities, imageMaxBytes: -1 }),
   );
+});
+
+// The fixture has no answers for these until the engine's side of B4 lands; these follow B4a.md.
+// Once `wire.json` carries them, they are parsed here as well.
+test("external.list and thread.import match the shapes B4a gives", () => {
+  const claude = {
+    agent: "claude",
+    nativeId: "5b0c3a44-1f0e-4d1e-9a1f-1c2d3e4f5a6b",
+    title: "Tidy the release notes",
+    updatedAt: 1_765_200_000_000,
+    accountId: "acc-1",
+    accountName: "Personal 2",
+    live: false,
+    threadId: "th-1",
+  };
+  const codex = {
+    agent: "codex",
+    nativeId: "019a2b3c-4d5e",
+    title: "Fix the flaky test",
+    updatedAt: 1_765_100_000_000,
+    live: true,
+  };
+  externalListParamsSchema.parse({ projectId: "p-1" });
+  externalListResultSchema.parse({
+    sessions: [claude, codex],
+    failed: ["antigravity"],
+  });
+  externalListResultSchema.parse({ sessions: [], failed: [] });
+  assert.throws(() => externalListResultSchema.parse({ sessions: [claude] }));
+  assert.throws(() =>
+    externalSessionSchema.parse({ ...codex, live: undefined }),
+  );
+  assert.throws(() => externalSessionSchema.parse({ ...codex, agent: "x" }));
+
+  threadImportParamsSchema.parse({
+    projectId: "p-1",
+    agent: "claude",
+    nativeId: claude.nativeId,
+    accountId: "acc-1",
+  });
+  threadImportParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    nativeId: codex.nativeId,
+  });
+  threadImportResultSchema.parse({
+    thread: {
+      id: "th-2",
+      projectId: "p-1",
+      agent: "codex",
+      nativeId: codex.nativeId,
+      title: codex.title,
+      access: "ask",
+      state: "idle",
+      unread: false,
+      pinned: false,
+      archived: false,
+      turn: 0,
+      createdAt: 1_765_200_000_000,
+      updatedAt: 1_765_200_000_000,
+    },
+  });
+
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  for (const [key, schema] of [
+    ["externalList", externalListResultSchema],
+    ["threadImport", threadImportResultSchema],
+  ] as const) {
+    if (key in raw) schema.parse(raw[key]);
+  }
 });

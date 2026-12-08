@@ -25,6 +25,9 @@ export interface SessionsClient {
   openExternal?(url: string): void; // absent where links cannot be opened
   openPage?(page: "hesaplar"): void; // absent outside the app
   homeDir?: string; // absent outside desktop or when unknown
+  /** True where the engine sees the caller as this computer's own app; a paired device may not
+   * list or take over sessions started elsewhere, so the page does not offer it there. */
+  desktop?: boolean;
 }
 
 export class SessionsError extends Error {
