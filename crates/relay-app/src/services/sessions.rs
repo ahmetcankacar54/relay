@@ -11,12 +11,16 @@ use std::time::Duration;
 use relay_agents::engine::{
     AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription, SubscriptionEnded,
 };
+use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller};
 use relay_agents::provider::Provider;
+use relay_agents::providers::InstalledOptions;
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
+use relay_core::host::AppPaths;
 use relay_core::process_lock::LockBy;
 use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
+use relay_core::relay_cli_path::bundled_relay_cli;
 use relay_core::shared::types::{Account, AccountProvider};
 use relay_core::store::Store as AccountStore;
 use serde_json::{Value, json};
@@ -40,14 +44,58 @@ fn fake_enabled() -> bool {
     std::env::var_os("RELAY_SESSIONS_FAKE").is_some_and(|v| !v.is_empty())
 }
 
-fn build_providers(fake: bool) -> HashMap<Agent, Arc<dyn Provider>> {
-    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+fn resolve_approver(paths: &dyn AppPaths) -> Option<PathBuf> {
+    if let Some(bundled) = bundled_relay_cli(paths) {
+        return Some(bundled);
+    }
+    if paths.is_packaged() {
+        return None;
+    }
+    dev_approver_beside(&paths.exe_path())
+}
+
+fn dev_approver_beside(exe_path: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "relay.exe" } else { "relay" };
+    let exe_dir = exe_path.parent()?;
+    let candidates = [
+        Some(exe_dir.join(name)),
+        exe_dir
+            .file_name()
+            .is_some_and(|dir| dir == "deps")
+            .then(|| exe_dir.parent().map(|p| p.join(name)))
+            .flatten(),
+    ];
+    let self_canonical = std::fs::canonicalize(exe_path).ok();
+    candidates.into_iter().flatten().find(|candidate| {
+        candidate.is_file()
+            && self_canonical
+                .as_ref()
+                .is_none_or(|me| std::fs::canonicalize(candidate).ok().as_ref() != Some(me))
+    })
+}
+
+fn build_providers(
+    fake: bool,
+    env: &Env,
+    accounts: Arc<dyn Accounts>,
+    approver: Option<PathBuf>,
+    claude_executable: Option<String>,
+) -> HashMap<Agent, Arc<dyn Provider>> {
     if fake {
+        let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             providers.insert(agent, Arc::new(FakeProvider::for_agent(agent, FAKE_STEP)));
         }
+        return providers;
     }
-    providers
+    relay_agents::providers::installed(
+        env,
+        InstalledOptions {
+            accounts,
+            approver,
+            claude_executable,
+        },
+    )
 }
 
 /// Accounts exposed to the sessions engine from Relay's saved account store.
@@ -114,9 +162,33 @@ impl Accounts for AppAccounts {
     }
 }
 
-fn open_engine(dir: &Path, fake: bool, accounts: Arc<dyn Accounts>) -> Result<Arc<Engine>, String> {
+fn open_engine(
+    dir: &Path,
+    fake: bool,
+    accounts: Arc<dyn Accounts>,
+    approver: Option<PathBuf>,
+    claude_executable: Option<String>,
+) -> Result<Arc<Engine>, String> {
+    let env: Env = std::env::vars().collect();
+    open_engine_with_env(dir, fake, &env, accounts, approver, claude_executable)
+}
+
+fn open_engine_with_env(
+    dir: &Path,
+    fake: bool,
+    env: &Env,
+    accounts: Arc<dyn Accounts>,
+    approver: Option<PathBuf>,
+    claude_executable: Option<String>,
+) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
-    let providers = build_providers(fake);
+    let providers = build_providers(
+        fake,
+        env,
+        Arc::clone(&accounts),
+        approver,
+        claude_executable,
+    );
     Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
         .map_err(|error| error.to_string())
 }
@@ -158,7 +230,12 @@ pub fn start() {
         Arc::clone(&STATE.service().store),
         profile_locks(),
     ));
-    let engine = match open_engine(&dir, fake_enabled(), accounts) {
+    let approver = resolve_approver(STATE.paths().as_ref());
+    let claude_executable = STATE
+        .service()
+        .store
+        .with_state(|state| state.executable.clone());
+    let engine = match open_engine(&dir, fake_enabled(), accounts, approver, claude_executable) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
@@ -219,7 +296,7 @@ mod tests {
         let holder = ProcessLock::new(store_dir.join("owner.lock"), LockBy::Cli);
         holder.try_acquire("sessions").unwrap();
 
-        let err = open_engine(&store_dir, false, no_accounts())
+        let err = open_engine(&store_dir, false, no_accounts(), None, None)
             .err()
             .expect("busy store must refuse second owner");
         assert!(err.contains("Another Relay process owns the sessions store"));
@@ -229,7 +306,7 @@ mod tests {
     #[test]
     fn fake_providers_register_all_three_agents_with_matching_capabilities() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), true, no_accounts()).unwrap();
+        let engine = open_engine(dir.path(), true, no_accounts(), None, None).unwrap();
         let answer = engine
             .call(&Caller::Desktop, "agents.get", json!({}))
             .unwrap();
@@ -247,21 +324,55 @@ mod tests {
     }
 
     #[test]
-    fn default_providers_register_none_yet() {
+    fn default_providers_register_installed_clis_without_starting_them() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), false, no_accounts()).unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let marker = dir.path().join("codex-started");
+        let fake_codex = bin_dir.join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+        std::fs::write(
+            &fake_codex,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let env = Env::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+        let engine =
+            open_engine_with_env(dir.path(), false, &env, no_accounts(), None, None).unwrap();
         let answer = engine
             .call(&Caller::Desktop, "agents.get", json!({}))
             .unwrap();
         let agents = answer["agents"].as_array().unwrap();
-        assert!(agents.iter().all(|a| a["available"] == false));
+        let codex = agents.iter().find(|a| a["agent"] == "codex").unwrap();
+        assert_eq!(codex["available"], true);
+        assert_eq!(codex["capabilities"]["images"], true);
+        assert_eq!(codex["capabilities"]["questions"], true);
+        assert_eq!(codex["capabilities"]["interrupt"], true);
+        assert_eq!(codex["capabilities"]["steer"], false);
+        assert_eq!(codex["capabilities"]["resume"], true);
+        assert_eq!(codex["capabilities"]["import"], false);
+        assert_eq!(codex["capabilities"]["accounts"], false);
+
+        for other in ["claude", "antigravity"] {
+            let entry = agents.iter().find(|a| a["agent"] == other).unwrap();
+            assert_eq!(entry["available"], false);
+        }
+        assert!(
+            !marker.exists(),
+            "installed() must not start codex app-server at boot"
+        );
         engine.shutdown();
     }
 
     #[test]
     fn forward_loop_batches_up_to_256_and_exits_on_shutdown() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), false, no_accounts()).unwrap();
+        let engine = open_engine(dir.path(), false, no_accounts(), None, None).unwrap();
         let sub = engine.subscribe(Caller::Desktop);
 
         // Emit 300 distinct operations before starting the forwarder so they are all ready.
@@ -284,7 +395,7 @@ mod tests {
     #[test]
     fn forward_loop_resubscribes_and_sends_resync_when_lagged() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), true, no_accounts()).unwrap();
+        let engine = open_engine(dir.path(), true, no_accounts(), None, None).unwrap();
         let sub = engine.subscribe(Caller::Desktop);
 
         let project_dir = tempfile::tempdir().unwrap();
@@ -439,7 +550,7 @@ mod tests {
         assert!(accounts.list(Agent::Antigravity).is_empty());
 
         let sessions_dir = home.path().join("sessions");
-        let engine = open_engine(&sessions_dir, false, accounts).unwrap();
+        let engine = open_engine(&sessions_dir, false, accounts, None, None).unwrap();
         let claude_res = engine
             .call(
                 &Caller::Desktop,
@@ -525,5 +636,214 @@ mod tests {
         assert_eq!(err, "This account's Claude Code profile is busy.");
 
         drop(exclusive);
+    }
+
+    struct TestAppPaths {
+        exe: PathBuf,
+        resources: PathBuf,
+        packaged: bool,
+    }
+
+    impl AppPaths for TestAppPaths {
+        fn data_dir(&self) -> PathBuf {
+            self.resources.clone()
+        }
+        fn app_data_dir(&self) -> PathBuf {
+            self.resources.clone()
+        }
+        fn logs_dir(&self) -> PathBuf {
+            self.resources.clone()
+        }
+        fn temp_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn documents_dir(&self) -> PathBuf {
+            self.resources.clone()
+        }
+        fn exe_path(&self) -> PathBuf {
+            self.exe.clone()
+        }
+        fn resources_dir(&self) -> PathBuf {
+            self.resources.clone()
+        }
+        fn is_packaged(&self) -> bool {
+            self.packaged
+        }
+        fn app_version(&self) -> String {
+            "0.0.0-test".to_owned()
+        }
+    }
+
+    #[test]
+    fn resolve_approver_uses_bundled_when_packaged_and_beside_exe_in_dev() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin-app");
+        let res_dir = dir.path().join("Resources");
+        let bundled_dir = res_dir.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+
+        let app_exe = exe_dir.join(if cfg!(windows) {
+            "relay-app.exe"
+        } else {
+            "relay-app"
+        });
+        std::fs::write(&app_exe, b"app").unwrap();
+        let dev_relay = exe_dir.join(if cfg!(windows) { "relay.exe" } else { "relay" });
+        let bundled_relay = bundled_dir.join(if cfg!(windows) { "relay.exe" } else { "relay" });
+
+        // Packaged app with no bundled relay returns None even if a sibling `relay` exists.
+        std::fs::write(&dev_relay, b"dev").unwrap();
+        let packaged_missing = TestAppPaths {
+            exe: app_exe.clone(),
+            resources: res_dir.clone(),
+            packaged: true,
+        };
+        assert_eq!(resolve_approver(&packaged_missing), None);
+
+        // Packaged app with bundled relay returns Resources/bin/relay.
+        std::fs::write(&bundled_relay, b"bundled").unwrap();
+        assert_eq!(
+            resolve_approver(&packaged_missing),
+            Some(bundled_relay.clone())
+        );
+
+        // Development build uses the relay binary built next to the app executable.
+        let dev_paths = TestAppPaths {
+            exe: app_exe.clone(),
+            resources: res_dir.clone(),
+            packaged: false,
+        };
+        assert_eq!(resolve_approver(&dev_paths), Some(dev_relay.clone()));
+
+        // Development build with no relay beside it returns None.
+        std::fs::remove_file(&dev_relay).unwrap();
+        assert_eq!(resolve_approver(&dev_paths), None);
+    }
+
+    #[test]
+    fn installed_claude_without_approver_registers_but_fails_turns_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let project_dir = dir.path().join("project");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let marker = dir.path().join("claude-ran");
+        let fake_claude = bin_dir.join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(
+            &fake_claude,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let store = Arc::new(AccountStore::open(dir.path(), StoreOptions::default()).unwrap());
+        let account = store
+            .create(&CreateAccount {
+                name: "Primary".to_owned(),
+                kind: AccountKind::Personal,
+                group: None,
+                provider: Some(AccountProvider::Claude),
+            })
+            .unwrap();
+        let locks = dir.path().join("profiles").join(".locks");
+        let accounts: Arc<dyn Accounts> = Arc::new(AppAccounts::new(Arc::clone(&store), locks));
+
+        let env = Env::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+        let engine = open_engine_with_env(
+            &sessions_dir,
+            false,
+            &env,
+            accounts,
+            None,
+            Some(fake_claude.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let agents = engine
+            .call(&Caller::Desktop, "agents.get", json!({}))
+            .unwrap();
+        let claude = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == "claude")
+            .unwrap();
+        assert_eq!(claude["available"], true);
+        assert_eq!(claude["capabilities"]["accounts"], true);
+        assert!(!marker.exists(), "installed() must not start claude");
+
+        let sub = engine.subscribe(Caller::Desktop);
+        let project_id = engine
+            .call(
+                &Caller::Desktop,
+                "project.add",
+                json!({ "path": project_dir.to_string_lossy() }),
+            )
+            .unwrap()["project"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let thread_id = engine
+            .call(
+                &Caller::Desktop,
+                "thread.create",
+                json!({
+                    "projectId": project_id,
+                    "agent": "claude",
+                    "accountId": account.id,
+                    "access": "ask",
+                }),
+            )
+            .unwrap()["thread"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        engine
+            .call(
+                &Caller::Desktop,
+                "thread.send",
+                json!({
+                    "id": thread_id,
+                    "clientMsgId": "m-no-approver",
+                    "text": "hello",
+                }),
+            )
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let failed_thread = loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for Claude thread failure");
+            let env = sub.recv_timeout(remaining).unwrap();
+            if let relay_agents::model::Op::ThreadUpsert { thread } = env.op
+                && thread.id == thread_id
+                && thread.state == relay_agents::model::ThreadState::Failed
+            {
+                break thread;
+            }
+        };
+        let err_text = failed_thread.error.expect("thread error").text;
+        assert!(
+            err_text.to_ascii_lowercase().contains("approver"),
+            "expected approver missing message, got: {err_text}"
+        );
+        assert!(
+            !marker.exists(),
+            "claude must never run silently without an approver"
+        );
+        engine.shutdown();
     }
 }

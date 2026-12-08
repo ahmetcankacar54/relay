@@ -1,3 +1,328 @@
-//! Agent provider implementations.
+//! Agent provider implementations and shared provider discovery / child environment helpers.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::delegate::{Agent, child_env, fallback_dirs, find_executable};
+use crate::env::{Env, cli_environment, env_get};
+use crate::provider::{Accounts, NoAccounts, Provider};
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+pub mod diff;
 pub mod fake;
+pub mod rpc;
+
+fn apply_cli_path(out: &mut Env, base_env: &Env, exe: &Path) {
+    let mut ordered: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let key = if cfg!(windows) {
+            dir.to_string_lossy().to_ascii_lowercase()
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
+        if seen.insert(key) {
+            ordered.push(dir);
+        }
+    };
+
+    if let Some(parent) = exe.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        push(parent.to_path_buf());
+    }
+    for dir in fallback_dirs(base_env) {
+        if dir.is_absolute() {
+            push(dir);
+        }
+    }
+    if let Some(inherited) = env_get(base_env, "PATH") {
+        for dir in std::env::split_paths(inherited) {
+            push(dir);
+        }
+    }
+
+    if let Ok(joined) = std::env::join_paths(&ordered) {
+        let path_key = if cfg!(windows) {
+            out.keys()
+                .find(|k| k.eq_ignore_ascii_case("PATH"))
+                .cloned()
+                .unwrap_or_else(|| "PATH".to_owned())
+        } else {
+            "PATH".to_owned()
+        };
+        out.insert(path_key, joined.to_string_lossy().into_owned());
+    }
+}
+
+/// Builds the environment for a provider's child CLI process: drops keys meant for other agents
+/// (as [`child_env`] does) and prepends the executable's own folder and the usual CLI folders to
+/// `PATH` before the inherited `PATH` (without duplicating any folder). Never starts a login shell.
+pub fn provider_env(env: &Env, exe: &Path) -> Env {
+    let mut out = child_env(env);
+    apply_cli_path(&mut out, env, exe);
+    out
+}
+
+/// Builds the environment for a Claude Code turn in `profile`: `cli_environment` (the account's
+/// isolated profile with caller `TERM`/`COLORTERM`) plus the A5 `PATH` rule (the executable's own
+/// folder and the usual CLI folders before inherited `PATH`, deduplicated).
+pub fn claude_env(profile: &Path, env: &Env, exe: &Path) -> Env {
+    let mut out = cli_environment(&profile.to_string_lossy(), env);
+    apply_cli_path(&mut out, env, exe);
+    out
+}
+
+/// Finds the Claude Code CLI: the owner's chosen path first (ignoring Claude Desktop), else
+/// `~/.local/bin/claude`, `PATH` in `env`, the usual install folders, and Claude Desktop's
+/// verified bundled Claude Code. Checks the filesystem only and starts no child processes.
+pub fn find_claude_executable(env: &Env, chosen: Option<&str>) -> Option<PathBuf> {
+    let explicit = chosen.filter(|c| {
+        !c.is_empty()
+            && !relay_core::environment::is_claude_desktop_executable(
+                c,
+                &relay_core::environment::DesktopExecutableOptions::default(),
+            )
+    });
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let home = env_get(env, "HOME")
+        .or_else(|| env_get(env, "USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let candidates: Vec<PathBuf> = match explicit {
+        Some(path) => vec![PathBuf::from(path)],
+        None => {
+            let mut out = Vec::new();
+            if let Some(h) = &home {
+                out.push(h.join(".local").join("bin").join(name));
+            }
+            if let Some(path) = env_get(env, "PATH") {
+                for dir in std::env::split_paths(path) {
+                    if !dir.as_os_str().is_empty() {
+                        out.push(relay_core::fs_util::resolve(&dir.join(name)));
+                    }
+                }
+            }
+            if cfg!(windows) {
+                if let Some(h) = &home {
+                    out.push(h.join(".claude").join("local").join(name));
+                }
+            } else {
+                out.push(PathBuf::from("/opt/homebrew/bin/claude"));
+                out.push(PathBuf::from("/usr/local/bin/claude"));
+            }
+            out
+        }
+    };
+    if let Some(found) = candidates.into_iter().find(|candidate| {
+        let text = candidate.to_string_lossy();
+        relay_core::environment::usable_file(&text)
+    }) {
+        return Some(found);
+    }
+    if explicit.is_some() {
+        return None;
+    }
+    let home = home?;
+    relay_core::environment::desktop_bundled_claude(
+        &home,
+        relay_core::relay_paths::Platform::current(),
+        &relay_core::environment::usable_file,
+        &|k| env_get(env, k).map(OsString::from),
+    )
+    .map(PathBuf::from)
+}
+
+/// Host dependencies needed by [`installed`] to construct providers (in particular Claude Code).
+pub struct InstalledOptions {
+    /// The host's accounts seam, used by Claude Code to read per-account model lists.
+    pub accounts: Arc<dyn Accounts>,
+    /// Path to the `relay` executable used as `--mcp-config` approver (`relay __approver`).
+    /// When `None`, the Claude provider still registers if `claude` is found, but every Claude
+    /// turn fails with a sentence saying the approver is missing.
+    pub approver: Option<PathBuf>,
+    /// The owner's explicitly chosen `claude` executable path, checked first.
+    pub claude_executable: Option<String>,
+}
+
+impl Default for InstalledOptions {
+    fn default() -> Self {
+        Self {
+            accounts: Arc::new(NoAccounts),
+            approver: None,
+            claude_executable: None,
+        }
+    }
+}
+
+/// Returns a provider for every agent whose CLI is found on this computer.
+/// Finding a CLI only checks the filesystem and starts no child processes.
+pub fn installed(env: &Env, options: InstalledOptions) -> HashMap<Agent, Arc<dyn Provider>> {
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    if let Some(exe) = find_claude_executable(env, options.claude_executable.as_deref()) {
+        providers.insert(
+            Agent::Claude,
+            Arc::new(claude::ClaudeProvider::new(
+                exe,
+                env.clone(),
+                options.approver,
+                options.accounts,
+            )),
+        );
+    }
+    if let Some(exe) = find_executable(env, Agent::Codex.binary()) {
+        let child = provider_env(env, &exe);
+        providers.insert(
+            Agent::Codex,
+            Arc::new(codex::CodexProvider::new(exe, child)),
+        );
+    }
+    if let Some(exe) = find_executable(env, Agent::Antigravity.binary()) {
+        let child = provider_env(env, &exe);
+        providers.insert(
+            Agent::Antigravity,
+            Arc::new(antigravity::AntigravityProvider::new(exe, child)),
+        );
+    }
+    providers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_env_prepends_exe_dir_and_usual_places_deduplicated_and_drops_foreign_keys() {
+        let env = Env::from([
+            ("HOME".to_owned(), "/Users/tester".to_owned()),
+            (
+                "PATH".to_owned(),
+                "/usr/local/bin:/usr/bin:/bin:/custom/bin".to_owned(),
+            ),
+            ("ANTHROPIC_API_KEY".to_owned(), "secret".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "secret".to_owned()),
+            ("GEMINI_API_KEY".to_owned(), "secret".to_owned()),
+            ("KEEP_ME".to_owned(), "yes".to_owned()),
+        ]);
+        let exe = PathBuf::from("/custom/bin/codex");
+        let built = provider_env(&env, &exe);
+
+        assert!(!built.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!built.contains_key("OPENAI_API_KEY"));
+        assert!(!built.contains_key("GEMINI_API_KEY"));
+        assert_eq!(built.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+        let parts: Vec<PathBuf> = std::env::split_paths(built.get("PATH").unwrap()).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/custom/bin"),
+                PathBuf::from("/Users/tester/.local/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_env_combines_cli_environment_with_path_rule() {
+        let env = Env::from([
+            ("HOME".to_owned(), "/Users/tester".to_owned()),
+            (
+                "PATH".to_owned(),
+                "/usr/local/bin:/usr/bin:/bin:/custom/claude-bin".to_owned(),
+            ),
+            ("ANTHROPIC_API_KEY".to_owned(), "secret".to_owned()),
+            ("CLAUDECODE".to_owned(), "1".to_owned()),
+            ("RELAY_FOO".to_owned(), "bar".to_owned()),
+            ("TERM".to_owned(), "tmux-256color".to_owned()),
+            ("KEEP_ME".to_owned(), "yes".to_owned()),
+        ]);
+        let exe = PathBuf::from("/custom/claude-bin/claude");
+        let built = claude_env(Path::new("/profiles/work"), &env, &exe);
+
+        assert_eq!(
+            built.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/profiles/work")
+        );
+        assert!(!built.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!built.contains_key("CLAUDECODE"));
+        assert!(!built.contains_key("RELAY_FOO"));
+        assert_eq!(built.get("TERM").map(String::as_str), Some("tmux-256color"));
+        assert_eq!(built.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+        let parts: Vec<PathBuf> = std::env::split_paths(built.get("PATH").unwrap()).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/custom/claude-bin"),
+                PathBuf::from("/Users/tester/.local/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_claude_executable_prefers_chosen_and_ignores_claude_desktop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let path_bin = dir.path().join("path-bin");
+        let chosen_bin = dir.path().join("chosen-bin");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&chosen_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let on_path = path_bin.join("claude");
+        let chosen = chosen_bin.join("claude");
+        make_exec(&on_path);
+        make_exec(&chosen);
+
+        let env = Env::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            ("PATH".to_owned(), path_bin.to_string_lossy().into_owned()),
+        ]);
+
+        // Chosen path takes priority over PATH.
+        assert_eq!(
+            find_claude_executable(&env, Some(&chosen.to_string_lossy())),
+            Some(chosen.clone())
+        );
+
+        // Claude Desktop chosen path is ignored and falls back to PATH.
+        assert_eq!(
+            find_claude_executable(&env, Some("/Applications/Claude.app/Contents/MacOS/Claude")),
+            Some(on_path.clone())
+        );
+
+        // ~/.local/bin/claude takes priority over PATH when no chosen path is set.
+        let in_local = local_bin.join("claude");
+        make_exec(&in_local);
+        assert_eq!(find_claude_executable(&env, None), Some(in_local));
+    }
+}

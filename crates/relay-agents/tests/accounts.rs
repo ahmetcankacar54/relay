@@ -823,3 +823,104 @@ fn account_open_failure_ends_turn_failed_without_calling_provider_and_detects_re
 
     engine.shutdown();
 }
+
+#[test]
+fn models_get_enforces_phone_account_policy_even_when_cached() {
+    struct AccountModelsProvider;
+    impl Provider for AccountModelsProvider {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                agent: Agent::Claude,
+                access: vec![AccessOffer {
+                    mode: AccessMode::Read,
+                    by: Enforcer::PlanMode,
+                }],
+                images: false,
+                questions: false,
+                interrupt: true,
+                steer: false,
+                resume: true,
+                import: false,
+                accounts: true,
+            }
+        }
+        fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+            let Some(account_id) = account_id else {
+                return Vec::new();
+            };
+            vec![Model {
+                id: format!("model-for-{account_id}"),
+                name: format!("Model {account_id}"),
+                note: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: false,
+                variants: Vec::new(),
+            }]
+        }
+        fn run_turn(&self, _request: &TurnRequest, _sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+            TurnEnd::Completed
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let accounts = Arc::new(TestAccounts::new(
+        tmp.path().join("profiles"),
+        vec![("acct-1", "Personal"), ("acct-2", "Work")],
+    ));
+    let policy = Arc::new(AllowOneAccountPolicy {
+        allowed: "acct-2".to_owned(),
+    });
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(AccountModelsProvider));
+    providers.insert(
+        Agent::Codex,
+        Arc::new(FakeProvider::for_agent(Agent::Codex, Duration::ZERO)),
+    );
+    let engine = Engine::with_policy_and_accounts(store, providers, policy, accounts).unwrap();
+
+    // Desktop can fetch models for any account (warms the cache for acct-1).
+    let desktop_m1 = engine
+        .call(
+            &desktop(),
+            "models.get",
+            json!({ "agent": "claude", "accountId": "acct-1" }),
+        )
+        .unwrap();
+    assert_eq!(desktop_m1["models"][0]["id"], "model-for-acct-1");
+
+    // Device asking for a disallowed account receives Forbidden, even though it is cached.
+    let phone = device("iphone-1");
+    let err = engine
+        .call(
+            &phone,
+            "models.get",
+            json!({ "agent": "claude", "accountId": "acct-1" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Forbidden);
+
+    // Device asking for an allowed account succeeds.
+    let phone_m2 = engine
+        .call(
+            &phone,
+            "models.get",
+            json!({ "agent": "claude", "accountId": "acct-2" }),
+        )
+        .unwrap();
+    assert_eq!(phone_m2["models"][0]["id"], "model-for-acct-2");
+
+    // Device asking for models without an accountId (e.g. Codex, or Claude empty) still works.
+    let phone_codex = engine
+        .call(&phone, "models.get", json!({ "agent": "codex" }))
+        .unwrap();
+    assert!(!phone_codex["models"].as_array().unwrap().is_empty());
+
+    let phone_claude_none = engine
+        .call(&phone, "models.get", json!({ "agent": "claude" }))
+        .unwrap();
+    assert_eq!(phone_claude_none["models"], json!([]));
+
+    engine.shutdown();
+}

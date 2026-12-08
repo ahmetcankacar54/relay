@@ -65,6 +65,8 @@ pub struct TurnRequest {
     pub thread: Thread,
     /// The project's folder.
     pub folder: PathBuf,
+    /// The engine's message id for this turn.
+    pub message_id: String,
     /// Model, effort and access for this turn.
     pub options: TurnOptions,
     pub text: String,
@@ -274,6 +276,9 @@ pub enum ProviderEvent {
         detail: String,
         options: Vec<ApprovalOption>,
         reply: Reply<ApprovalAnswer>,
+    },
+    ApprovalWithdrawn {
+        key: String,
     },
     Question {
         key: String,

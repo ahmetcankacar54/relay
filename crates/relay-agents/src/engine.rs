@@ -36,8 +36,12 @@ pub const REPLAY: usize = 4096;
 pub const SUBSCRIPTION_QUEUE: usize = 2048;
 /// Window within which consecutive `ItemAppend` chunks for one item are merged.
 pub const COALESCE: Duration = Duration::from_millis(50);
+/// How long a non-empty model list is cached before asking the provider again.
+pub const MODELS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 const STORAGE_ERROR_TEXT: &str = "Relay could not save this session.";
+const APPROVAL_NOT_SHOWN_TEXT: &str =
+    "An action was refused because it could not be shown in full.";
 const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 
 #[derive(Debug, thiserror::Error)]
@@ -355,6 +359,11 @@ struct TurnLaunch {
     stop: Stop,
 }
 
+struct CachedModels {
+    models: Vec<Model>,
+    fetched_at: Instant,
+}
+
 struct Core {
     epoch: String,
     seq: u64,
@@ -363,7 +372,8 @@ struct Core {
     policy: Arc<dyn Policy>,
     accounts: Arc<dyn Accounts>,
     phone_projects: HashSet<String>,
-    models_cache: HashMap<(Agent, Option<String>), Vec<Model>>,
+    models_cache: HashMap<(Agent, Option<String>), CachedModels>,
+    models_ttl: Duration,
     replay: VecDeque<ReplayEntry>,
     subscribers: Vec<SubscriberEntry>,
     running: HashMap<String, ActiveTurn>,
@@ -395,6 +405,7 @@ impl Core {
             accounts,
             phone_projects,
             models_cache: HashMap::new(),
+            models_ttl: MODELS_CACHE_TTL,
             replay: VecDeque::new(),
             subscribers: Vec::new(),
             running: HashMap::new(),
@@ -681,6 +692,12 @@ impl Engine {
             core.flush_every = every;
         }
         self.wake_timer();
+    }
+
+    /// Overrides how long cached model lists are kept (defaults to [`MODELS_CACHE_TTL`]). Intended
+    /// for tests.
+    pub fn set_models_ttl(&self, ttl: Duration) {
+        self.lock_core().models_ttl = ttl;
     }
 
     /// Runs a closure against the underlying store under the engine's order lock.
@@ -1153,15 +1170,27 @@ impl Engine {
 
     pub(crate) fn models_get(
         &self,
+        caller: &Caller,
         agent: Agent,
         account_id: Option<String>,
     ) -> Result<Vec<Model>, EngineError> {
         let cache_key = (agent, account_id.clone());
+        let now = Instant::now();
         let provider = {
             let core = self.lock_core();
             let _ = core.store()?;
-            if let Some(cached) = core.models_cache.get(&cache_key) {
-                return Ok(cached.clone());
+            if matches!(caller, Caller::Device { .. })
+                && let Some(id) = account_id.as_deref()
+                && !core.policy.account_on_phone(id)
+            {
+                return Err(EngineError::Forbidden(
+                    "This account is not allowed on a phone.".to_owned(),
+                ));
+            }
+            if let Some(cached) = core.models_cache.get(&cache_key)
+                && now.saturating_duration_since(cached.fetched_at) < core.models_ttl
+            {
+                return Ok(cached.models.clone());
             }
             core.providers
                 .get(&agent)
@@ -1174,8 +1203,18 @@ impl Engine {
 
         let mut core = self.lock_core();
         let _ = core.store()?;
-        let entry = core.models_cache.entry(cache_key).or_insert(fetched);
-        Ok(entry.clone())
+        if fetched.is_empty() {
+            core.models_cache.remove(&cache_key);
+            return Ok(fetched);
+        }
+        core.models_cache.insert(
+            cache_key,
+            CachedModels {
+                models: fetched.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        Ok(fetched)
     }
 
     pub(crate) fn open_thread_for(
@@ -2213,62 +2252,169 @@ impl Engine {
                         let active = &core.running[thread_id];
                         (active.turn, active.project_id.clone())
                     };
-                    let item = match core.store.as_ref().unwrap().append_item(
-                        thread_id,
-                        turn,
-                        ItemKind::Approval {
-                            tool,
-                            detail,
-                            options,
-                            decision: None,
-                        },
-                        ItemStatus::InProgress,
-                    ) {
-                        Ok(item) => item,
-                        Err(_) => {
-                            drop(reply);
-                            launches.extend(
-                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
-                            );
-                            drop(core);
-                            for launch in launches {
-                                spawn_turn(launch);
-                            }
-                            return;
-                        }
-                    };
-                    let stopped = {
-                        let active = core.running.get_mut(thread_id).unwrap();
-                        active.keys.insert(key, item.id.clone());
-                        active.item_order.push(item.id.clone());
-                        active.items.insert(
-                            item.id.clone(),
-                            LiveItem {
-                                item: item.clone(),
-                                dirty_since: None,
-                                coalesce: CoalesceState::default(),
-                            },
-                        );
-                        if active.stop.is_set() {
-                            true
+                    let tool = crate::approval::visible(&tool);
+                    let detail = crate::approval::visible(&detail);
+                    if !crate::approval::showable(&detail) {
+                        if let Some(deny) = options
+                            .iter()
+                            .find(|opt| opt.choice == ApprovalChoice::Deny)
+                        {
+                            reply.send(ApprovalAnswer {
+                                option_id: deny.id.clone(),
+                                choice: ApprovalChoice::Deny,
+                            });
                         } else {
-                            active.pending_approvals.insert(item.id.clone(), reply);
-                            false
+                            drop(reply);
                         }
-                    };
-                    core.emit_for_project(&project_id, Op::ItemUpsert { item });
-                    if !stopped {
-                        match core.store.as_ref().unwrap().thread(thread_id) {
-                            Ok(Some(mut thread)) => {
-                                thread.state = ThreadState::WaitingApproval;
-                                thread.updated_at = core.store.as_ref().unwrap().now();
-                                match core.store.as_ref().unwrap().save_thread(&thread) {
-                                    Ok(saved) => {
-                                        if let Some(active) = core.running.get_mut(thread_id) {
-                                            active.thread = saved.clone();
-                                        }
-                                        core.emit_thread_upsert(saved);
+                        match core.store.as_ref().unwrap().append_item(
+                            thread_id,
+                            turn,
+                            ItemKind::Notice {
+                                level: NoticeLevel::Warning,
+                                code: "approval-not-shown".to_owned(),
+                                text: APPROVAL_NOT_SHOWN_TEXT.to_owned(),
+                            },
+                            ItemStatus::Completed,
+                        ) {
+                            Ok(notice) => {
+                                core.emit_for_project(&project_id, Op::ItemUpsert { item: notice });
+                            }
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        let item =
+                            match core.store.as_ref().unwrap().append_item(
+                                thread_id,
+                                turn,
+                                ItemKind::Approval {
+                                    tool,
+                                    detail,
+                                    options,
+                                    decision: None,
+                                },
+                                ItemStatus::InProgress,
+                            ) {
+                                Ok(item) => item,
+                                Err(_) => {
+                                    drop(reply);
+                                    launches.extend(self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ));
+                                    drop(core);
+                                    for launch in launches {
+                                        spawn_turn(launch);
                                     }
+                                    return;
+                                }
+                            };
+                        let stopped = {
+                            let active = core.running.get_mut(thread_id).unwrap();
+                            active.keys.insert(key, item.id.clone());
+                            active.item_order.push(item.id.clone());
+                            active.items.insert(
+                                item.id.clone(),
+                                LiveItem {
+                                    item: item.clone(),
+                                    dirty_since: None,
+                                    coalesce: CoalesceState::default(),
+                                },
+                            );
+                            if active.stop.is_set() {
+                                true
+                            } else {
+                                active.pending_approvals.insert(item.id.clone(), reply);
+                                false
+                            }
+                        };
+                        core.emit_for_project(&project_id, Op::ItemUpsert { item });
+                        if !stopped {
+                            match core.store.as_ref().unwrap().thread(thread_id) {
+                                Ok(Some(mut thread)) => {
+                                    thread.state = ThreadState::WaitingApproval;
+                                    thread.updated_at = core.store.as_ref().unwrap().now();
+                                    match core.store.as_ref().unwrap().save_thread(&thread) {
+                                        Ok(saved) => {
+                                            if let Some(active) = core.running.get_mut(thread_id) {
+                                                active.thread = saved.clone();
+                                            }
+                                            core.emit_thread_upsert(saved);
+                                        }
+                                        Err(_) => {
+                                            launches.extend(self.fail_turn_for_store_error_locked(
+                                                &mut core, thread_id, token,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    launches.extend(self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                ProviderEvent::ApprovalWithdrawn { key } => {
+                    let withdrawn = {
+                        let active = core.running.get_mut(thread_id).unwrap();
+                        let project_id = active.project_id.clone();
+                        active.keys.get(&key).cloned().and_then(|item_id| {
+                            let reply = active.pending_approvals.remove(&item_id)?;
+                            drop(reply);
+                            let updated_item = active.items.get_mut(&item_id).map(|live| {
+                                live.item.status = ItemStatus::Cancelled;
+                                live.dirty_since = None;
+                                live.item.clone()
+                            })?;
+                            let next_state = active_thread_state(active);
+                            Some((project_id, item_id, updated_item, next_state))
+                        })
+                    };
+                    if let Some((project_id, item_id, updated_item, next_state)) = withdrawn {
+                        match core.store.as_ref().unwrap().save_item(&updated_item) {
+                            Ok(saved_item) => {
+                                if let Some(live) = core
+                                    .running
+                                    .get_mut(thread_id)
+                                    .and_then(|a| a.items.get_mut(&item_id))
+                                {
+                                    live.item = saved_item.clone();
+                                }
+                                core.emit_for_project(
+                                    &project_id,
+                                    Op::ItemUpsert { item: saved_item },
+                                );
+                                match core.store.as_ref().unwrap().thread(thread_id) {
+                                    Ok(Some(mut thread)) => {
+                                        thread.state = next_state;
+                                        thread.updated_at = core.store.as_ref().unwrap().now();
+                                        match core.store.as_ref().unwrap().save_thread(&thread) {
+                                            Ok(saved) => {
+                                                if let Some(active) =
+                                                    core.running.get_mut(thread_id)
+                                                {
+                                                    active.thread = saved.clone();
+                                                }
+                                                core.emit_thread_upsert(saved);
+                                            }
+                                            Err(_) => {
+                                                launches.extend(
+                                                    self.fail_turn_for_store_error_locked(
+                                                        &mut core, thread_id, token,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
                                     Err(_) => {
                                         launches.extend(self.fail_turn_for_store_error_locked(
                                             &mut core, thread_id, token,
@@ -2276,7 +2422,6 @@ impl Engine {
                                     }
                                 }
                             }
-                            Ok(None) => {}
                             Err(_) => {
                                 launches.extend(
                                     self.fail_turn_for_store_error_locked(
@@ -3116,6 +3261,7 @@ fn start_turn_locked(
     let request = TurnRequest {
         thread: saved_thread.clone(),
         folder,
+        message_id: started_msg.id.clone(),
         options: started_msg.options.clone(),
         text: started_msg.text.clone(),
         files,

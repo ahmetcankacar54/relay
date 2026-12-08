@@ -5,9 +5,10 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use relay_agents::approval;
 use relay_agents::engine::{
-    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, NewMessage, NewThread, STOP_GRACE, Subscription,
-    ThreadPatch,
+    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage, NewThread,
+    STOP_GRACE, Subscription, ThreadPatch,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Enforcer,
@@ -1932,6 +1933,667 @@ fn removing_last_queued_message_of_queued_thread_returns_it_to_idle() {
             .state,
         ThreadState::Idle
     );
+
+    engine.shutdown();
+}
+
+struct ApprovalSafetyProvider {
+    answers: Arc<Mutex<Vec<Option<relay_agents::provider::ApprovalAnswer>>>>,
+}
+
+impl Provider for ApprovalSafetyProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let options = || {
+            vec![
+                relay_agents::model::ApprovalOption {
+                    id: "accept".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "decline".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ]
+        };
+
+        // 1. Empty after trimming -> engine must deny automatically without showing a card.
+        let (reply_empty, rx_empty) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-empty".to_owned(),
+            tool: "Shell".to_owned(),
+            detail: "   \t\n   ".to_owned(),
+            options: options(),
+            reply: reply_empty,
+        });
+        let ans_empty = rx_empty.recv();
+        self.answers.lock().unwrap().push(ans_empty);
+
+        // 2. Over-long detail (> approval::MAX_DETAIL chars) -> engine must deny automatically.
+        let (reply_long, rx_long) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-long".to_owned(),
+            tool: "Shell".to_owned(),
+            detail: "x".repeat(approval::MAX_DETAIL + 1),
+            options: options(),
+            reply: reply_long,
+        });
+        let ans_long = rx_long.recv();
+        self.answers.lock().unwrap().push(ans_long);
+
+        // 3. Valid detail containing hidden control & bidirectional override characters ->
+        //    must be shown with control characters escaped via approval::visible.
+        let (reply_bidi, rx_bidi) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-bidi".to_owned(),
+            tool: "Shell".to_owned(),
+            detail: "echo ok\u{202E}rm -rf /\x07\u{2066}".to_owned(),
+            options: options(),
+            reply: reply_bidi,
+        });
+        let ans_bidi = rx_bidi.recv();
+        self.answers.lock().unwrap().push(ans_bidi);
+
+        // Turn continues after the refused approvals and finishes normally.
+        sink.event(ProviderEvent::Started {
+            key: "msg-after".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: "Turn kept going.".to_owned(),
+                truncated: false,
+            },
+        });
+        sink.event(ProviderEvent::Updated {
+            key: "msg-after".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: "Turn kept going.".to_owned(),
+                truncated: false,
+            },
+            status: ItemStatus::Completed,
+        });
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn approval_safety_escapes_control_chars_and_auto_denies_empty_or_overlong_details() {
+    let tmp = tempdir().unwrap();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(ApprovalSafetyProvider {
+            answers: Arc::clone(&answers),
+        }),
+    );
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Safety"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-safety", "go")).unwrap();
+
+    // Only the third approval (escaped bidi/control chars) must appear as an Approval card.
+    let events = recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. })
+        )
+    });
+    let Op::ItemUpsert {
+        item: approval_item,
+    } = events.into_iter().last().unwrap().op
+    else {
+        unreachable!();
+    };
+    let ItemKind::Approval { detail, .. } = &approval_item.kind else {
+        unreachable!();
+    };
+    assert_eq!(detail, r"echo ok\u{202E}rm -rf /\u{0007}\u{2066}");
+    assert!(!detail.contains('\u{202E}'));
+    assert!(!detail.contains('\u{2066}'));
+    assert!(!detail.contains('\x07'));
+
+    engine
+        .answer_approval(&thread.id, &approval_item.id, ApprovalChoice::AllowOnce)
+        .unwrap();
+
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 20))
+        .unwrap();
+    let approval_cards: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::Approval { .. }))
+        .collect();
+    assert_eq!(
+        approval_cards.len(),
+        1,
+        "empty and over-long approvals must never produce approval cards"
+    );
+
+    let notices: Vec<_> = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                &i.kind,
+                ItemKind::Notice {
+                    level: NoticeLevel::Warning,
+                    code,
+                    text,
+                } if code == "approval-not-shown" && !text.trim().is_empty()
+            )
+        })
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "expected two warning notices with code approval-not-shown"
+    );
+
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::AssistantMessage { text, .. } if text == "Turn kept going."
+    )));
+
+    let recorded = answers.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0],
+        Some(relay_agents::provider::ApprovalAnswer {
+            option_id: "decline".to_owned(),
+            choice: ApprovalChoice::Deny,
+        })
+    );
+    assert_eq!(
+        recorded[1],
+        Some(relay_agents::provider::ApprovalAnswer {
+            option_id: "decline".to_owned(),
+            choice: ApprovalChoice::Deny,
+        })
+    );
+    assert_eq!(
+        recorded[2],
+        Some(relay_agents::provider::ApprovalAnswer {
+            option_id: "accept".to_owned(),
+            choice: ApprovalChoice::AllowOnce,
+        })
+    );
+
+    engine.shutdown();
+}
+
+struct ChangingModelsProvider {
+    responses: Mutex<std::collections::VecDeque<Vec<Model>>>,
+    calls: Arc<AtomicI64>,
+}
+
+impl Provider for ChangingModelsProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _account_id: Option<&str>) -> Vec<Model> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default()
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, _sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn model_cache_skips_empty_answers_and_refreshes_after_ttl() {
+    assert_eq!(MODELS_CACHE_TTL, Duration::from_secs(10 * 60));
+
+    let model = |id: &str| Model {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        note: None,
+        efforts: vec![],
+        default_effort: None,
+        is_default: true,
+        variants: vec![],
+    };
+
+    let calls = Arc::new(AtomicI64::new(0));
+    let provider = Arc::new(ChangingModelsProvider {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            vec![],
+            vec![model("m-v1")],
+            vec![model("m-v2")],
+        ])),
+        calls: Arc::clone(&calls),
+    });
+
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, provider);
+    let engine = Engine::new(store, providers).unwrap();
+    engine.set_models_ttl(Duration::from_millis(60));
+
+    // 1. Empty answer is returned and NOT cached.
+    let r1 = engine
+        .call(
+            &Caller::Desktop,
+            "models.get",
+            serde_json::json!({ "agent": "claude" }),
+        )
+        .unwrap();
+    assert_eq!(r1["models"], serde_json::json!([]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Immediate next call asks the provider again because the empty answer was not kept.
+    let r2 = engine
+        .call(
+            &Caller::Desktop,
+            "models.get",
+            serde_json::json!({ "agent": "claude" }),
+        )
+        .unwrap();
+    assert_eq!(r2["models"][0]["id"], "m-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. Within TTL, the kept non-empty list is served from cache.
+    let r3 = engine
+        .call(
+            &Caller::Desktop,
+            "models.get",
+            serde_json::json!({ "agent": "claude" }),
+        )
+        .unwrap();
+    assert_eq!(r3["models"][0]["id"], "m-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 4. After TTL expires, the provider is asked again and the new list replaces the old one.
+    std::thread::sleep(Duration::from_millis(90));
+    let r4 = engine
+        .call(
+            &Caller::Desktop,
+            "models.get",
+            serde_json::json!({ "agent": "claude" }),
+        )
+        .unwrap();
+    assert_eq!(r4["models"][0]["id"], "m-v2");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // 5. The refreshed list is cached again until the next TTL expiry.
+    let r5 = engine
+        .call(
+            &Caller::Desktop,
+            "models.get",
+            serde_json::json!({ "agent": "claude" }),
+        )
+        .unwrap();
+    assert_eq!(r5["models"][0]["id"], "m-v2");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    engine.shutdown();
+}
+
+struct WithdrawSingleProvider {
+    withdraw_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    finish_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    reply_dropped: Arc<AtomicBool>,
+}
+
+impl Provider for WithdrawSingleProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let (reply, rx) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-1".to_owned(),
+            tool: "Bash".to_owned(),
+            detail: "echo wait".to_owned(),
+            options: vec![
+                relay_agents::model::ApprovalOption {
+                    id: "allow".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "deny".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ],
+            reply,
+        });
+
+        let (lock, cv) = &*self.withdraw_gate;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+        drop(ready);
+
+        // Unknown key must be ignored.
+        sink.event(ProviderEvent::ApprovalWithdrawn {
+            key: "unknown-key".to_owned(),
+        });
+        // Withdraw the pending approval.
+        sink.event(ProviderEvent::ApprovalWithdrawn {
+            key: "apr-1".to_owned(),
+        });
+        if rx.recv().is_none() {
+            self.reply_dropped.store(true, Ordering::SeqCst);
+        }
+
+        let (lock, cv) = &*self.finish_gate;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn withdrawn_approval_cancels_item_returns_thread_to_running_and_refuses_late_answer() {
+    let tmp = tempdir().unwrap();
+    let withdraw_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let finish_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let reply_dropped = Arc::new(AtomicBool::new(false));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(WithdrawSingleProvider {
+            withdraw_gate: Arc::clone(&withdraw_gate),
+            finish_gate: Arc::clone(&finish_gate),
+            reply_dropped: Arc::clone(&reply_dropped),
+        }),
+    );
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Withdraw One"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-w1", "go")).unwrap();
+
+    // Wait until approval is shown and thread enters WaitingApproval.
+    let opened = recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::WaitingApproval
+        )
+    });
+    let apr_id = opened
+        .iter()
+        .find_map(|env| match &env.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    // Let provider withdraw the approval.
+    {
+        let (lock, cv) = &*withdraw_gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    // Item becomes Cancelled (with decision: None) and thread returns to Running.
+    let after_withdraw = recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Running
+        )
+    });
+    assert!(after_withdraw.iter().any(|env| matches!(
+        &env.op,
+        Op::ItemUpsert { item }
+            if item.id == apr_id
+                && item.status == ItemStatus::Cancelled
+                && matches!(item.kind, ItemKind::Approval { decision: None, .. })
+    )));
+
+    // Reply was dropped.
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while !reply_dropped.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "reply was not dropped on withdraw"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Stored item and thread reflect Cancelled + Running.
+    let stored_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_thread.state, ThreadState::Running);
+    let stored_items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    let stored_apr = stored_items.iter().find(|i| i.id == apr_id).unwrap();
+    assert_eq!(stored_apr.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        stored_apr.kind,
+        ItemKind::Approval { decision: None, .. }
+    ));
+
+    // Late answer is refused just like any closed approval.
+    let late = engine.answer_approval(&thread.id, &apr_id, ApprovalChoice::AllowOnce);
+    assert!(matches!(late, Err(EngineError::NotWaiting)), "{late:?}");
+
+    // Let turn complete.
+    {
+        let (lock, cv) = &*finish_gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1
+        )
+    });
+
+    engine.shutdown();
+}
+
+struct WithdrawOneOfTwoProvider {
+    withdraw_first_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Provider for WithdrawOneOfTwoProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let options = || {
+            vec![
+                relay_agents::model::ApprovalOption {
+                    id: "allow".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "deny".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ]
+        };
+        let (reply1, rx1) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-a".to_owned(),
+            tool: "Bash".to_owned(),
+            detail: "first command".to_owned(),
+            options: options(),
+            reply: reply1,
+        });
+        let (reply2, rx2) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "apr-b".to_owned(),
+            tool: "Bash".to_owned(),
+            detail: "second command".to_owned(),
+            options: options(),
+            reply: reply2,
+        });
+
+        let (lock, cv) = &*self.withdraw_first_gate;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+        drop(ready);
+
+        sink.event(ProviderEvent::ApprovalWithdrawn {
+            key: "apr-a".to_owned(),
+        });
+        assert!(rx1.recv().is_none());
+
+        // Wait for the owner to answer the second approval, then send a redundant withdraw for it
+        // (must be ignored because it was already answered).
+        let ans2 = rx2.recv().expect("second approval answered");
+        assert_eq!(ans2.choice, ApprovalChoice::AllowOnce);
+        sink.event(ProviderEvent::ApprovalWithdrawn {
+            key: "apr-b".to_owned(),
+        });
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn withdrawing_one_of_two_pending_approvals_leaves_thread_waiting() {
+    let tmp = tempdir().unwrap();
+    let withdraw_first_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(WithdrawOneOfTwoProvider {
+            withdraw_first_gate: Arc::clone(&withdraw_first_gate),
+        }),
+    );
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Withdraw One Of Two"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-w2", "go")).unwrap();
+
+    // Wait until both approvals have been inserted.
+    let mut apr_ids: Vec<(String, String)> = Vec::new();
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        if let Op::ItemUpsert { item } = &env.op
+            && let ItemKind::Approval { detail, .. } = &item.kind
+            && !apr_ids.iter().any(|(id, _)| id == &item.id)
+        {
+            apr_ids.push((item.id.clone(), detail.clone()));
+        }
+        apr_ids.len() == 2
+    });
+    let first_id = apr_ids
+        .iter()
+        .find(|(_, d)| d == "first command")
+        .unwrap()
+        .0
+        .clone();
+    let second_id = apr_ids
+        .iter()
+        .find(|(_, d)| d == "second command")
+        .unwrap()
+        .0
+        .clone();
+
+    // Withdraw the first approval.
+    {
+        let (lock, cv) = &*withdraw_first_gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    // First approval becomes Cancelled, and thread stays WaitingApproval.
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ItemUpsert { item } if item.id == first_id && item.status == ItemStatus::Cancelled
+        )
+    });
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::WaitingApproval
+        )
+    });
+    let stored_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_thread.state, ThreadState::WaitingApproval);
+    assert!(matches!(
+        engine.answer_approval(&thread.id, &first_id, ApprovalChoice::AllowOnce),
+        Err(EngineError::NotWaiting)
+    ));
+
+    // Answering the second approval lets the turn complete, and the redundant withdraw after
+    // answering does not overwrite its Completed status or decision.
+    engine
+        .answer_approval(&thread.id, &second_id, ApprovalChoice::AllowOnce)
+        .unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1
+        )
+    });
+
+    let stored_items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    let item1 = stored_items.iter().find(|i| i.id == first_id).unwrap();
+    assert_eq!(item1.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        item1.kind,
+        ItemKind::Approval { decision: None, .. }
+    ));
+    let item2 = stored_items.iter().find(|i| i.id == second_id).unwrap();
+    assert_eq!(item2.status, ItemStatus::Completed);
+    assert!(matches!(
+        item2.kind,
+        ItemKind::Approval {
+            decision: Some(ApprovalChoice::AllowOnce),
+            ..
+        }
+    ));
 
     engine.shutdown();
 }

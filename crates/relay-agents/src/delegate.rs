@@ -20,6 +20,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
 pub const APPROVAL_SERVER: &str = "relay_approval";
 pub const APPROVAL_TOOL: &str = "approve";
 pub const APPROVAL_DIR_ENV: &str = "RELAY_APPROVAL_DIR";
+pub const APPROVAL_WAIT_ENV: &str = "RELAY_APPROVAL_WAIT_SECS";
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How much of a CLI's error output goes back to the caller.
 const ERROR_TAIL: usize = 800;
@@ -48,7 +49,7 @@ impl Agent {
             Agent::Claude => "claude",
         }
     }
-    const fn binary(self) -> &'static str {
+    pub const fn binary(self) -> &'static str {
         match self {
             Agent::Codex => "codex",
             Agent::Antigravity => "agy",
@@ -567,18 +568,76 @@ fn paths(mut files: Vec<PathBuf>) -> Value {
     )
 }
 
+/// The usual folders checked when a CLI is not on `PATH` (an app started from the Dock often has
+/// a short `PATH`).
+pub fn fallback_dirs(env: &Env) -> Vec<PathBuf> {
+    let home = home_of(env);
+    let mut fallback = vec![
+        home.join(".local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    // Where npm puts a global install's launchers on Windows.
+    if let Some(roaming) = env_get(env, "APPDATA").filter(|v| !v.is_empty()) {
+        fallback.push(PathBuf::from(roaming).join("npm"));
+    }
+    fallback
+}
+
+/// Finds `name` on `PATH` in `env`, else in `fallback`.
+pub fn find_executable_with_fallback(
+    env: &Env,
+    fallback: &[PathBuf],
+    name: &str,
+) -> Option<PathBuf> {
+    // On Windows an npm install is a .cmd launcher, a native one an .exe.
+    let files: Vec<String> = if cfg!(windows) {
+        ["exe", "cmd", "bat"]
+            .iter()
+            .map(|ext| format!("{name}.{ext}"))
+            .collect()
+    } else {
+        vec![name.to_string()]
+    };
+    let on_path = env_get(env, "PATH")
+        .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    on_path
+        .into_iter()
+        .chain(fallback.iter().cloned())
+        .flat_map(|dir| {
+            files
+                .iter()
+                .map(move |file| dir.join(file))
+                .collect::<Vec<_>>()
+        })
+        .find(|candidate| candidate.is_file())
+}
+
+/// Finds `name` on `PATH` in `env`, else in [`fallback_dirs`].
+pub fn find_executable(env: &Env, name: &str) -> Option<PathBuf> {
+    find_executable_with_fallback(env, &fallback_dirs(env), name)
+}
+
+/// Environment for a child agent CLI: keys meant for other agents stay behind.
+pub fn child_env(env: &Env) -> Env {
+    const DROP: &[&str] = &[
+        "ANTHROPIC_",
+        "CLAUDE_CODE_",
+        "CLAUDECODE",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ];
+    env.iter()
+        .filter(|(key, _)| !DROP.iter().any(|prefix| key.starts_with(prefix)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 impl Delegates {
     pub fn new(env: Env) -> Arc<Delegates> {
-        let home = home_of(&env);
-        let mut fallback = vec![
-            home.join(".local/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ];
-        // Where npm puts a global install's launchers on Windows.
-        if let Some(roaming) = env_get(&env, "APPDATA").filter(|v| !v.is_empty()) {
-            fallback.push(PathBuf::from(roaming).join("npm"));
-        }
+        let fallback = fallback_dirs(&env);
         Delegates::with_fallback(env, fallback)
     }
 
@@ -596,45 +655,12 @@ impl Delegates {
 
     /// The CLI on PATH, else where its installer puts it (an app's PATH is often short).
     fn executable(&self, name: &str) -> Option<PathBuf> {
-        // On Windows an npm install is a .cmd launcher, a native one an .exe.
-        let files: Vec<String> = if cfg!(windows) {
-            ["exe", "cmd", "bat"]
-                .iter()
-                .map(|ext| format!("{name}.{ext}"))
-                .collect()
-        } else {
-            vec![name.to_string()]
-        };
-        let on_path = env_get(&self.env, "PATH")
-            .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
-            .unwrap_or_default();
-        on_path
-            .into_iter()
-            .chain(self.fallback.iter().cloned())
-            .flat_map(|dir| {
-                files
-                    .iter()
-                    .map(move |file| dir.join(file))
-                    .collect::<Vec<_>>()
-            })
-            .find(|candidate| candidate.is_file())
+        find_executable_with_fallback(&self.env, &self.fallback, name)
     }
 
     /// The delegate signs in as itself: keys meant for the caller stay behind.
     fn child_env(&self) -> Env {
-        const DROP: &[&str] = &[
-            "ANTHROPIC_",
-            "CLAUDE_CODE_",
-            "CLAUDECODE",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-        ];
-        self.env
-            .iter()
-            .filter(|(key, _)| !DROP.iter().any(|prefix| key.starts_with(prefix)))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        child_env(&self.env)
     }
 
     fn execute(
