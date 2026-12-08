@@ -1,0 +1,293 @@
+import type { ReactNode, RefObject } from "react";
+import { Folder } from "lucide-react";
+import type { Agent, AgentInfo, Project } from "../../../shared/sessions";
+import { PlusIcon } from "@/components/icons";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useI18n } from "@/data/i18n";
+import {
+  modelsCacheKey,
+  type AccountsCacheEntry,
+  type ModelsCacheEntry,
+} from "../store";
+import { AccessPicker } from "./AccessPicker";
+import { AccountPicker } from "./AccountPicker";
+import { Composer } from "./Composer";
+import { EffortPicker } from "./EffortPicker";
+import { ModelPicker } from "./ModelPicker";
+import type { ComposerOptionsState } from "./useComposerOptions";
+import type { ThreadDraftState } from "./useThreadDraft";
+
+const ADD_PROJECT_VALUE = "__add_project__";
+
+export interface NewSessionViewProps {
+  sharedOverlays: ReactNode;
+  listButton: ReactNode;
+  ready: boolean;
+  projects: readonly Project[];
+  agents: readonly AgentInfo[];
+  models: Readonly<Record<string, ModelsCacheEntry>>;
+  accounts: Readonly<Partial<Record<Agent, AccountsCacheEntry>>>;
+  isNarrow: boolean;
+  creating: boolean;
+  actionError?: string;
+  effectiveProjectId: string;
+  onSelectProject: (projectId: string) => void;
+  canPickFolder: boolean;
+  onAddProject: () => void;
+  draftState: ThreadDraftState;
+  activeComposerRef: RefObject<HTMLTextAreaElement | null>;
+  onSend: () => void;
+  composerOptions: ComposerOptionsState;
+  onLoadAccounts: (agent: Agent) => void;
+  onOpenAccounts?: () => void;
+}
+
+export function NewSessionView({
+  sharedOverlays,
+  listButton,
+  ready,
+  projects,
+  agents,
+  models,
+  accounts,
+  isNarrow,
+  creating,
+  actionError,
+  effectiveProjectId,
+  onSelectProject,
+  canPickFolder,
+  onAddProject,
+  draftState,
+  activeComposerRef,
+  onSend,
+  composerOptions,
+  onLoadAccounts,
+  onOpenAccounts,
+}: NewSessionViewProps) {
+  const { t } = useI18n();
+  const {
+    newOptions,
+    selectedAccountByAgent,
+    chosenAgentInfo,
+    newAccessOffers,
+    fallbackNewNonFullAccess,
+    effectiveNewAccess,
+    newReturnAccess,
+    newSelectedAccountId,
+    newAccountsEntry,
+    newSelectedAccount,
+    newModelState,
+    requestNewSessionModels,
+    handleSelectNewModel,
+    handleSelectNewEffort,
+    handleSelectNewAccess,
+    handleSelectNewAccount,
+  } = composerOptions;
+
+  const requiresAccount = Boolean(chosenAgentInfo?.capabilities.accounts);
+  const missingRequiredAccount = requiresAccount && !newSelectedAccount;
+  const canSendNew = Boolean(
+    !creating &&
+    effectiveProjectId &&
+    chosenAgentInfo?.available &&
+    effectiveNewAccess &&
+    !missingRequiredAccount,
+  );
+
+  return (
+    <section
+      data-slot="thread-column"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
+    >
+      {sharedOverlays}
+      <header
+        data-tauri-drag-region="deep"
+        className="flex h-13 shrink-0 items-center gap-2 border-b border-border px-4 min-[720px]:px-6"
+      >
+        {listButton}
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-6 min-[720px]:px-6">
+        <div className="flex w-full max-w-[760px] flex-col gap-4">
+          <h2 className="text-center text-xl font-semibold text-foreground">
+            {t("sessions.newSessionHeading")}
+          </h2>
+
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-crit"
+            >
+              {actionError}
+            </div>
+          )}
+
+          {ready && projects.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 py-4 text-center">
+              <p className="text-sm text-muted-foreground">
+                {t("sessions.noProjects")}
+              </p>
+              {canPickFolder && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={creating}
+                  onClick={onAddProject}
+                >
+                  <PlusIcon className="size-4" />
+                  <span>{t("sessions.addProject")}</span>
+                </Button>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-center gap-2">
+                <label
+                  htmlFor="sessions-new-project"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  {t("sessions.project")}
+                </label>
+                <Select
+                  value={effectiveProjectId}
+                  disabled={creating || projects.length === 0}
+                  onValueChange={(nextValue) => {
+                    if (nextValue === ADD_PROJECT_VALUE) {
+                      onAddProject();
+                      return;
+                    }
+                    onSelectProject(nextValue);
+                  }}
+                >
+                  <SelectTrigger
+                    id="sessions-new-project"
+                    size="sm"
+                    aria-label={t("sessions.project")}
+                    data-slot="project-select"
+                    className="w-auto min-w-44 max-w-full"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Folder
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                      <SelectValue placeholder={t("sessions.chooseProject")} />
+                    </span>
+                  </SelectTrigger>
+                  <SelectContent position="popper">
+                    {projects.map((proj) => (
+                      <SelectItem key={proj.id} value={proj.id}>
+                        {proj.name}
+                      </SelectItem>
+                    ))}
+                    {canPickFolder && (
+                      <>
+                        <SelectSeparator />
+                        <SelectItem value={ADD_PROJECT_VALUE}>
+                          {t("sessions.addProjectOption")}
+                        </SelectItem>
+                      </>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <Composer
+                id="sessions-new-composer"
+                value={draftState.draft}
+                onChange={draftState.handleComposerEdit}
+                onSend={onSend}
+                placeholder={t("sessions.askAnything")}
+                disabled={!canSendNew}
+                textareaRef={activeComposerRef}
+                error={draftState.composerError}
+                chips={
+                  chosenAgentInfo ? (
+                    <>
+                      <ModelPicker
+                        agents={agents}
+                        selectedAgent={chosenAgentInfo.agent}
+                        selectedModelId={newOptions.model}
+                        allowAgentSwitch={true}
+                        isNarrow={isNarrow}
+                        disabled={creating}
+                        modelsEntryFor={(agent) => {
+                          const info = agents.find((a) => a.agent === agent);
+                          const acctId = info?.capabilities.accounts
+                            ? selectedAccountByAgent[agent]
+                            : undefined;
+                          return models[modelsCacheKey(agent, acctId)];
+                        }}
+                        accountNameFor={(agent) => {
+                          const acctId = selectedAccountByAgent[agent];
+                          if (!acctId) return undefined;
+                          return accounts[agent]?.accounts.find(
+                            (a) => a.id === acctId,
+                          )?.name;
+                        }}
+                        onRequestModels={requestNewSessionModels}
+                        onSelect={handleSelectNewModel}
+                      />
+
+                      {newModelState.showEffortChip && (
+                        <EffortPicker
+                          efforts={newModelState.availableEfforts}
+                          value={newModelState.effectiveEffort}
+                          isNarrow={isNarrow}
+                          disabled={creating}
+                          onSelect={handleSelectNewEffort}
+                        />
+                      )}
+
+                      {effectiveNewAccess && (
+                        <AccessPicker
+                          agent={chosenAgentInfo.agent}
+                          offers={newAccessOffers}
+                          value={effectiveNewAccess}
+                          returnMode={
+                            newReturnAccess ??
+                            fallbackNewNonFullAccess ??
+                            effectiveNewAccess
+                          }
+                          isNarrow={isNarrow}
+                          disabled={creating}
+                          onSelect={handleSelectNewAccess}
+                        />
+                      )}
+
+                      {chosenAgentInfo.capabilities.accounts && (
+                        <AccountPicker
+                          entry={newAccountsEntry}
+                          selectedAccountId={newSelectedAccountId}
+                          isNarrow={isNarrow}
+                          disabled={creating}
+                          onOpen={() => onLoadAccounts(chosenAgentInfo.agent)}
+                          onRetry={() => onLoadAccounts(chosenAgentInfo.agent)}
+                          onSelect={(account) =>
+                            handleSelectNewAccount(
+                              chosenAgentInfo.agent,
+                              account.id,
+                            )
+                          }
+                          onOpenAccounts={onOpenAccounts}
+                        />
+                      )}
+                    </>
+                  ) : null
+                }
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
