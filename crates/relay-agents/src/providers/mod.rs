@@ -8,6 +8,7 @@ use crate::delegate::{Agent, child_env, fallback_dirs, find_executable};
 use crate::env::{Env, env_get};
 use crate::provider::Provider;
 
+pub mod antigravity;
 pub mod codex;
 pub mod fake;
 pub mod rpc;
@@ -74,6 +75,13 @@ pub fn installed(env: &Env) -> HashMap<Agent, Arc<dyn Provider>> {
         providers.insert(
             Agent::Codex,
             Arc::new(codex::CodexProvider::new(exe, child)),
+        );
+    }
+    if let Some(exe) = find_executable(env, Agent::Antigravity.binary()) {
+        let child = provider_env(env, &exe);
+        providers.insert(
+            Agent::Antigravity,
+            Arc::new(antigravity::AntigravityProvider::new(exe, child)),
         );
     }
     providers

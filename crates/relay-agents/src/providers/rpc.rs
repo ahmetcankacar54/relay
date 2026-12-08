@@ -384,6 +384,49 @@ impl Shared {
     }
 }
 
+/// Handle to an in-flight JSON-RPC request started by [`RpcClient::start_request`].
+///
+/// Dropping it removes the pending waiter slot so abandoned requests never leak entries.
+pub struct PendingResponse {
+    shared: Arc<Shared>,
+    id: u64,
+    slot: Arc<ResponseSlot>,
+    resolved: bool,
+}
+
+impl PendingResponse {
+    /// Returns the response if it has already arrived, without blocking.
+    pub fn try_recv(&mut self) -> Option<Result<Value, RpcError>> {
+        let res = self.slot.take_now();
+        if res.is_some() {
+            self.resolved = true;
+        }
+        res
+    }
+
+    /// Waits up to `timeout` for the response to arrive.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<Result<Value, RpcError>> {
+        let res = self.slot.wait_timeout(timeout);
+        if res.is_some() {
+            self.resolved = true;
+        }
+        res
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiters
+                .remove(&self.id);
+        }
+    }
+}
+
 /// Line-delimited JSON-RPC client speaking to a child process over stdin and stdout.
 pub struct RpcClient {
     shared: Arc<Shared>,
@@ -448,13 +491,9 @@ impl RpcClient {
         })
     }
 
-    /// Sends a JSON-RPC request and waits up to `timeout` for its response.
-    pub fn request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, RpcError> {
+    /// Sends a JSON-RPC request and returns a handle that can be polled while concurrently
+    /// reading server notifications and requests from [`RpcClient::next`].
+    pub fn start_request(&self, method: &str, params: Value) -> Result<PendingResponse, RpcError> {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(ResponseSlot::new());
         {
@@ -489,7 +528,23 @@ impl RpcClient {
             return Err(err);
         }
 
-        match slot.wait_timeout(timeout) {
+        Ok(PendingResponse {
+            shared: Arc::clone(&self.shared),
+            id,
+            slot,
+            resolved: false,
+        })
+    }
+
+    /// Sends a JSON-RPC request and waits up to `timeout` for its response.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let mut pending = self.start_request(method, params)?;
+        match pending.wait_timeout(timeout) {
             Some(result) => result,
             None => {
                 self.shared
@@ -497,10 +552,11 @@ impl RpcClient {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .waiters
-                    .remove(&id);
-                if let Some(result) = slot.take_now() {
+                    .remove(&pending.id);
+                if let Some(result) = pending.try_recv() {
                     return result;
                 }
+                pending.resolved = true;
                 Err(RpcError::Timeout(method.to_owned()))
             }
         }
