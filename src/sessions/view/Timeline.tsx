@@ -16,11 +16,12 @@ import { WorkGroup } from "./WorkGroup";
 
 export interface TimelineProps {
   thread: Thread;
+  projectPath?: string;
+  homeDir?: string;
   openThread?: OpenThreadState;
   items: readonly Item[];
   pending: readonly PendingMessage[];
   showWorkingRow: boolean;
-  actionError?: string;
   scroll: ThreadScrollState;
   responses: ThreadResponsesState;
   onOpenLink?: (url: string) => void;
@@ -29,11 +30,12 @@ export interface TimelineProps {
 
 export function Timeline({
   thread,
+  projectPath,
+  homeDir,
   openThread,
   items,
   pending,
   showWorkingRow,
-  actionError,
   scroll,
   responses,
   onOpenLink,
@@ -61,12 +63,12 @@ export function Timeline({
         className="min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4 min-[720px]:px-6">
-          {(actionError ?? openThread?.error) && (
+          {openThread?.error && (
             <div
               role="alert"
               className="rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-crit"
             >
-              {actionError ?? openThread?.error}
+              {openThread.error}
             </div>
           )}
 
@@ -93,7 +95,14 @@ export function Timeline({
 
           {entries.map((entry) => {
             if (entry.kind === "work-group") {
-              return <WorkGroup key={entry.id} entry={entry} />;
+              return (
+                <WorkGroup
+                  key={entry.id}
+                  entry={entry}
+                  projectPath={projectPath}
+                  homeDir={homeDir}
+                />
+              );
             }
             const item = entry.item;
             switch (item.type) {

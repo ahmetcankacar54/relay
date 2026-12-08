@@ -819,7 +819,7 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.match(claudeTr, /Salt okunur/);
   assert.match(
     claudeTr,
-    /Plan kipi: okur ve planlar, dosya düzenlemez\. Güvenlik denetiminin onayladığı komutlar yine çalışabilir\. · Plan modu uygular/,
+    /Plan modu: okur ve planlar, dosya düzenlemez\. Güvenlik denetiminin onayladığı komutlar yine çalışabilir\. · Plan modu uygular/,
   );
   assert.match(claudeTr, /Önce sor/);
   assert.match(claudeTr, /Düzenleyebilir/);
@@ -851,7 +851,7 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   const agyTr = renderPicker("tr", "antigravity", agyOffers, "ask");
   assert.match(
     agyTr,
-    /Plan kipi: okur ve kendi klasörüne bir plan yazar; projede hiçbir şeyi değiştirmez\. · Plan modu uygular/,
+    /Plan modu: okur ve kendi klasörüne bir plan yazar; projede hiçbir şeyi değiştirmez\. · Plan modu uygular/,
   );
   assert.match(
     agyTr,

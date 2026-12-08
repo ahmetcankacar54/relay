@@ -70,12 +70,66 @@ function isBatch(value: unknown): value is Batch {
   );
 }
 
+const ABS_PATH_RE = /^(?:\/|[A-Za-z]:[\\/])/;
+
+/**
+ * Derives the user's home folder from Relay's already-exposed `diagnostics.dataDir` when it sits
+ * at the platform's standard location (`~/Library/Application Support/Relay`, `~/.config/Relay`,
+ * or `%USERPROFILE%\AppData\Roaming\Relay`). Returns `undefined` for custom overrides or previews.
+ */
+export function homeDirFromDiagnostics(diagnostics?: {
+  dataDir?: string;
+  platform?: string;
+}): string | undefined {
+  const raw = diagnostics?.dataDir?.trim();
+  if (!raw) return undefined;
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  const platform = diagnostics?.platform;
+
+  const stripSuffix = (
+    suffix: string,
+    caseInsensitive = false,
+  ): string | undefined => {
+    if (trimmed.length <= suffix.length) return undefined;
+    const matches = caseInsensitive
+      ? trimmed.toLowerCase().endsWith(suffix.toLowerCase())
+      : trimmed.endsWith(suffix);
+    if (!matches) return undefined;
+    const home = trimmed.slice(0, -suffix.length);
+    return ABS_PATH_RE.test(home) ? home : undefined;
+  };
+
+  if (platform === "darwin") {
+    return stripSuffix("/Library/Application Support/Relay");
+  }
+  if (platform === "linux") {
+    return stripSuffix("/.config/Relay");
+  }
+  if (platform === "win32") {
+    return (
+      stripSuffix("\\AppData\\Roaming\\Relay", true) ??
+      stripSuffix("/AppData/Roaming/Relay", true)
+    );
+  }
+  return (
+    stripSuffix("/Library/Application Support/Relay") ??
+    stripSuffix("/.config/Relay") ??
+    stripSuffix("\\AppData\\Roaming\\Relay", true) ??
+    stripSuffix("/AppData/Roaming/Relay", true)
+  );
+}
+
+export interface TauriClientOptions {
+  homeDir?: string | (() => string | undefined);
+}
+
 export function createTauriClient(
   api: Pick<
     RelayAPI,
     "sessionsCall" | "onSessions" | "pickFolder" | "sessionsOpenLink"
   >,
   go?: (page: "hesaplar") => void,
+  options?: TauriClientOptions,
 ): SessionsClient {
   const client: SessionsClient = {
     async call<M extends keyof SessionsMethods>(
@@ -108,6 +162,16 @@ export function createTauriClient(
   };
   if (go) {
     client.openPage = (page) => go(page);
+  }
+  const homeDirOpt = options?.homeDir;
+  if (typeof homeDirOpt === "function") {
+    Object.defineProperty(client, "homeDir", {
+      enumerable: true,
+      configurable: true,
+      get: homeDirOpt,
+    });
+  } else if (typeof homeDirOpt === "string" && homeDirOpt.trim().length > 0) {
+    client.homeDir = homeDirOpt.trim();
   }
   return client;
 }

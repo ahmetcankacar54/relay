@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
+import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
 import { ThreadStateMark } from "./StateMark";
@@ -123,6 +124,7 @@ export function ThreadList({
 
   function startNewSession(projectId?: string) {
     setActionError(undefined);
+    clearLastThreadId();
     store.closeThread();
     onNewSession?.(projectId);
   }

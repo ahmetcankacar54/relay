@@ -130,6 +130,19 @@ export function useThreadDraft({
     setComposerError(undefined);
   }, []);
 
+  const restoreDraft = useCallback(
+    (key: string, text: string, error?: string) => {
+      draftWriterRef.current?.flush();
+      draftKeyRef.current = key;
+      draftRef.current = text;
+      setDraft(text);
+      setComposerError(error);
+      pendingCaretEndRef.current = { key, pos: text.length };
+      getDraftWriter().schedule(key, text);
+    },
+    [getDraftWriter],
+  );
+
   return {
     draft,
     setDraft,
@@ -140,6 +153,7 @@ export function useThreadDraft({
     getDraftWriter,
     handleComposerEdit,
     handleComposerHistoryChange,
+    restoreDraft,
   };
 }
 

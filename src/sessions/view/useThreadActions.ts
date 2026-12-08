@@ -15,6 +15,26 @@ import type { SessionsStore } from "../store";
 import type { ComposerOptionsState } from "./useComposerOptions";
 import type { ThreadDraftState } from "./useThreadDraft";
 
+export type ThreadActionKind =
+  | "pin"
+  | "archive"
+  | "stop"
+  | "resume"
+  | "remove-queued"
+  | "create"
+  | "add-project";
+
+export interface ActionError {
+  id: number;
+  action: ThreadActionKind;
+  message: string;
+}
+
+export interface DialogError {
+  id: number;
+  message: string;
+}
+
 export interface UseThreadActionsParams {
   store: SessionsStore;
   threadId: string | undefined;
@@ -24,6 +44,7 @@ export interface UseThreadActionsParams {
   setSelectedProjectId: Dispatch<SetStateAction<string>>;
   lastTurnUserMessage: Extract<Item, { type: "user-message" }> | undefined;
   submitActionRef?: RefObject<(() => void) | null>;
+  stopActionRef?: RefObject<(() => void) | null>;
   draftState: ThreadDraftState;
   composerOptions: ComposerOptionsState;
 }
@@ -37,6 +58,7 @@ export function useThreadActions({
   setSelectedProjectId,
   lastTurnUserMessage,
   submitActionRef,
+  stopActionRef,
   draftState,
   composerOptions,
 }: UseThreadActionsParams) {
@@ -44,9 +66,9 @@ export function useThreadActions({
     draft,
     setDraft,
     draftRef,
-    draftKeyRef,
     getDraftWriter,
     setComposerError,
+    restoreDraft,
   } = draftState;
   const {
     newOptions,
@@ -67,14 +89,18 @@ export function useThreadActions({
     initialThreadAccessOverrideRef,
   } = composerOptions;
 
-  const [actionError, setActionError] = useState<string>();
+  const errorSeqRef = useRef(0);
+  const [actionError, setActionError] = useState<ActionError>();
   const sendingRef = useRef(false);
+  const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
 
   // Dialogs: rename and remove confirmation.
-  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameOpen, setRenameOpenState] = useState(false);
   const [renameValue, setRenameValue] = useState("");
-  const [removeOpen, setRemoveOpen] = useState(false);
+  const [renameError, setRenameError] = useState<DialogError>();
+  const [removeOpen, setRemoveOpenState] = useState(false);
+  const [removeError, setRemoveError] = useState<DialogError>();
   const [dialogBusy, setDialogBusy] = useState(false);
 
   // Dock action flags.
@@ -84,17 +110,59 @@ export function useThreadActions({
   const [resuming, setResuming] = useState(false);
   const [retryingFailure, setRetryingFailure] = useState(false);
 
+  const reportActionError = useCallback(
+    (action: ThreadActionKind, error: unknown, forThreadId?: string) => {
+      if (
+        forThreadId !== undefined &&
+        store.getSnapshot().openThreadId !== forThreadId
+      ) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      setActionError({ id: ++errorSeqRef.current, action, message });
+    },
+    [store],
+  );
+
+  const clearActionErrorFor = useCallback((action: ThreadActionKind) => {
+    setActionError((prev) => (prev?.action === action ? undefined : prev));
+  }, []);
+
+  const dismissActionError = useCallback(() => {
+    setActionError(undefined);
+  }, []);
+
+  const setRenameOpen = useCallback((open: boolean) => {
+    setRenameOpenState(open);
+    setRenameError(undefined);
+  }, []);
+
+  const setRemoveOpen = useCallback((open: boolean) => {
+    setRemoveOpenState(open);
+    setRemoveError(undefined);
+  }, []);
+
+  // Clear per-thread action and dialog errors whenever the open thread changes.
+  useEffect(() => {
+    setActionError(undefined);
+    setRenameOpenState(false);
+    setRenameError(undefined);
+    setRemoveOpenState(false);
+    setRemoveError(undefined);
+  }, [threadId]);
+
   const handleRemoveQueued = useCallback(
     async (messageId: string) => {
       if (!threadId) return;
-      setActionError(undefined);
+      const targetThreadId = threadId;
       setRemovingQueuedIds((prev) =>
         prev[messageId] ? prev : { ...prev, [messageId]: true },
       );
       try {
-        await store.removeQueued(threadId, messageId);
+        await store.removeQueued(targetThreadId, messageId);
+        clearActionErrorFor("remove-queued");
       } catch (error) {
-        setActionError(error instanceof Error ? error.message : String(error));
+        reportActionError("remove-queued", error, targetThreadId);
       } finally {
         setRemovingQueuedIds((prev) => {
           if (!(messageId in prev)) return prev;
@@ -104,7 +172,96 @@ export function useThreadActions({
         });
       }
     },
-    [store, threadId],
+    [store, threadId, clearActionErrorFor, reportActionError],
+  );
+
+  const sendOpenThreadMessage = useCallback(
+    async ({
+      text,
+      attachments,
+      rawDraft,
+    }: {
+      text: string;
+      attachments?: string[];
+      rawDraft?: string;
+    }): Promise<boolean> => {
+      const draftOptions = activeThreadDraft ?? initialThreadDraft;
+      if (!threadId || !thread || !draftOptions || sendingRef.current) {
+        return false;
+      }
+
+      const sendThreadId = threadId;
+      const sendKey = threadDraftKey(sendThreadId);
+      const currentAccess = draftOptions.access;
+      const turnOptions = resolveTurnOptions({
+        modelsEntry: threadModelsEntry,
+        selectedModelId: draftOptions.model,
+        selectedEffort: draftOptions.effort,
+        effortExplicit: draftOptions.effortExplicit,
+        access: currentAccess,
+      });
+
+      sendingRef.current = true;
+      setComposerError(undefined);
+      try {
+        const result = await store.send(
+          sendThreadId,
+          text,
+          turnOptions,
+          attachments,
+        );
+        if (!result.ok) {
+          store.dismissPending(sendThreadId, result.clientMsgId);
+          if (store.getSnapshot().openThreadId === sendThreadId) {
+            setComposerError(result.error);
+          }
+          return false;
+        }
+
+        if (
+          currentAccess === "full" &&
+          store.getSnapshot().openThreadId === sendThreadId
+        ) {
+          const revertTo =
+            draftOptions.returnAccess && draftOptions.returnAccess !== "full"
+              ? draftOptions.returnAccess
+              : fallbackThreadNonFullAccess;
+          setThreadDraft({
+            ...draftOptions,
+            access: revertTo,
+            returnAccess: undefined,
+          });
+        }
+
+        if (rawDraft !== undefined) {
+          getDraftWriter().clear(sendKey);
+          if (
+            store.getSnapshot().openThreadId === sendThreadId &&
+            draftRef.current === rawDraft
+          ) {
+            draftRef.current = "";
+            setDraft("");
+          }
+        }
+        return true;
+      } finally {
+        sendingRef.current = false;
+      }
+    },
+    [
+      threadId,
+      thread,
+      activeThreadDraft,
+      initialThreadDraft,
+      threadModelsEntry,
+      fallbackThreadNonFullAccess,
+      getDraftWriter,
+      draftRef,
+      setDraft,
+      setComposerError,
+      setThreadDraft,
+      store,
+    ],
   );
 
   const handleTryAgainFailure = useCallback(async () => {
@@ -113,39 +270,17 @@ export function useThreadActions({
       !thread ||
       running ||
       !lastTurnUserMessage ||
-      retryingFailure
+      retryingFailure ||
+      sendingRef.current
     ) {
       return;
     }
-    const draftOptions = activeThreadDraft ?? initialThreadDraft;
-    const currentAccess = draftOptions?.access ?? fallbackThreadNonFullAccess;
-    const turnOptions = resolveTurnOptions({
-      modelsEntry: threadModelsEntry,
-      selectedModelId: draftOptions?.model,
-      selectedEffort: draftOptions?.effort,
-      effortExplicit: draftOptions?.effortExplicit,
-      access: currentAccess,
-    });
-    if (currentAccess === "full" && draftOptions) {
-      const revertTo =
-        draftOptions.returnAccess && draftOptions.returnAccess !== "full"
-          ? draftOptions.returnAccess
-          : fallbackThreadNonFullAccess;
-      setThreadDraft({
-        ...draftOptions,
-        access: revertTo,
-        returnAccess: undefined,
-      });
-    }
-    setActionError(undefined);
     setRetryingFailure(true);
     try {
-      await store.send(
-        threadId,
-        lastTurnUserMessage.text,
-        turnOptions,
-        lastTurnUserMessage.attachments,
-      );
+      await sendOpenThreadMessage({
+        text: lastTurnUserMessage.text,
+        attachments: lastTurnUserMessage.attachments,
+      });
     } finally {
       setRetryingFailure(false);
     }
@@ -155,88 +290,23 @@ export function useThreadActions({
     running,
     lastTurnUserMessage,
     retryingFailure,
-    activeThreadDraft,
-    initialThreadDraft,
-    fallbackThreadNonFullAccess,
-    threadModelsEntry,
-    setThreadDraft,
-    store,
+    sendOpenThreadMessage,
   ]);
 
   const handleSendOpenThread = useCallback(async () => {
-    if (!threadId || !thread || !activeThreadDraft || sendingRef.current) {
-      return;
-    }
     const rawDraft = draft;
     const text = rawDraft.trim();
     if (!text) return;
-
-    const sendThreadId = threadId;
-    const sendKey = threadDraftKey(sendThreadId);
-    const currentAccess = activeThreadDraft.access;
-    const turnOptions = resolveTurnOptions({
-      modelsEntry: threadModelsEntry,
-      selectedModelId: activeThreadDraft.model,
-      selectedEffort: activeThreadDraft.effort,
-      effortExplicit: activeThreadDraft.effortExplicit,
-      access: currentAccess,
-    });
-
-    sendingRef.current = true;
-    setActionError(undefined);
-    setComposerError(undefined);
-    try {
-      const result = await store.send(sendThreadId, text, turnOptions);
-      if (!result.ok) {
-        store.dismissPending(sendThreadId, result.clientMsgId);
-        if (draftKeyRef.current === sendKey) {
-          setComposerError(result.error);
-        }
-        return;
-      }
-
-      if (currentAccess === "full" && draftKeyRef.current === sendKey) {
-        const revertTo =
-          activeThreadDraft.returnAccess &&
-          activeThreadDraft.returnAccess !== "full"
-            ? activeThreadDraft.returnAccess
-            : fallbackThreadNonFullAccess;
-        setThreadDraft({
-          ...activeThreadDraft,
-          access: revertTo,
-          returnAccess: undefined,
-        });
-      }
-
-      getDraftWriter().clear(sendKey);
-      if (draftKeyRef.current === sendKey && draftRef.current === rawDraft) {
-        draftRef.current = "";
-        setDraft("");
-      }
-    } finally {
-      sendingRef.current = false;
-    }
-  }, [
-    threadId,
-    thread,
-    activeThreadDraft,
-    draft,
-    threadModelsEntry,
-    fallbackThreadNonFullAccess,
-    getDraftWriter,
-    draftKeyRef,
-    draftRef,
-    setDraft,
-    setComposerError,
-    setThreadDraft,
-    store,
-  ]);
+    await sendOpenThreadMessage({ text, rawDraft });
+  }, [draft, sendOpenThreadMessage]);
 
   const handleSendNewSession = useCallback(async () => {
-    const text = draft.trim();
+    const rawDraft = draft;
+    const text = rawDraft.trim();
     if (
       !text ||
       creating ||
+      creatingRef.current ||
       !effectiveProjectId ||
       !chosenAgentInfo ||
       !chosenAgentInfo.available ||
@@ -247,6 +317,8 @@ export function useThreadActions({
     if (chosenAgentInfo.capabilities.accounts && !newSelectedAccount) {
       return;
     }
+
+    creatingRef.current = true;
 
     const turnOptions = resolveTurnOptions({
       modelsEntry: newModelsEntry,
@@ -270,7 +342,6 @@ export function useThreadActions({
     });
 
     const newKey = newSessionDraftKey(effectiveProjectId);
-    setActionError(undefined);
     setComposerError(undefined);
     setCreating(true);
     try {
@@ -291,6 +362,7 @@ export function useThreadActions({
             }
           : {}),
       });
+      clearActionErrorFor("create");
       if (effectiveNewAccess === "full" && rememberedAccess) {
         initialThreadAccessOverrideRef.current.set(
           created.id,
@@ -309,15 +381,18 @@ export function useThreadActions({
       const result = await store.send(created.id, text, turnOptions);
       if (!result.ok) {
         store.dismissPending(created.id, result.clientMsgId);
-        if (draftKeyRef.current === threadDraftKey(created.id)) {
-          draftRef.current = text;
-          setDraft(text);
-          setComposerError(result.error);
+        if (store.getSnapshot().openThreadId === created.id) {
+          if (draftRef.current === "") {
+            restoreDraft(threadDraftKey(created.id), rawDraft, result.error);
+          } else {
+            setComposerError(result.error);
+          }
         }
       }
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      reportActionError("create", error);
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   }, [
@@ -336,14 +411,27 @@ export function useThreadActions({
     newModelState.effectiveEffort,
     persistNewSessionDefaults,
     getDraftWriter,
-    draftKeyRef,
     draftRef,
     setDraft,
     setComposerError,
+    restoreDraft,
     initialThreadAccessOverrideRef,
     setNewOptions,
+    clearActionErrorFor,
+    reportActionError,
     store,
   ]);
+
+  const handleStop = useCallback(async () => {
+    if (!threadId) return;
+    const targetThreadId = threadId;
+    try {
+      await store.stop(targetThreadId);
+      clearActionErrorFor("stop");
+    } catch (error) {
+      reportActionError("stop", error, targetThreadId);
+    }
+  }, [store, threadId, clearActionErrorFor, reportActionError]);
 
   useEffect(() => {
     if (!submitActionRef) return;
@@ -356,24 +444,25 @@ export function useThreadActions({
     };
   }, [submitActionRef, threadId, handleSendOpenThread, handleSendNewSession]);
 
-  async function handleStop() {
-    if (!threadId) return;
-    setActionError(undefined);
-    try {
-      await store.stop(threadId);
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
-    }
-  }
+  useEffect(() => {
+    if (!stopActionRef) return;
+    stopActionRef.current = () => {
+      void handleStop();
+    };
+    return () => {
+      stopActionRef.current = null;
+    };
+  }, [stopActionRef, handleStop]);
 
   async function handleResume() {
     if (!threadId || resuming) return;
-    setActionError(undefined);
+    const targetThreadId = threadId;
     setResuming(true);
     try {
-      await store.resume(threadId);
+      await store.resume(targetThreadId);
+      clearActionErrorFor("resume");
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      reportActionError("resume", error, targetThreadId);
     } finally {
       setResuming(false);
     }
@@ -381,7 +470,6 @@ export function useThreadActions({
 
   async function handleAddProject() {
     if (!store.client.pickFolder) return;
-    setActionError(undefined);
     setCreating(true);
     try {
       const picked = await store.client.pickFolder();
@@ -389,8 +477,9 @@ export function useThreadActions({
         const added = await store.addProject(picked);
         setSelectedProjectId(added.id);
       }
+      clearActionErrorFor("add-project");
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      reportActionError("add-project", error);
     } finally {
       setCreating(false);
     }
@@ -401,13 +490,19 @@ export function useThreadActions({
     if (!thread) return;
     const trimmed = renameValue.trim();
     if (!trimmed) return;
+    const targetThreadId = thread.id;
     setDialogBusy(true);
-    setActionError(undefined);
     try {
-      await store.updateThread({ id: thread.id, title: trimmed });
-      setRenameOpen(false);
+      await store.updateThread({ id: targetThreadId, title: trimmed });
+      setRenameError(undefined);
+      setRenameOpenState(false);
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      if (store.getSnapshot().openThreadId === targetThreadId) {
+        setRenameError({
+          id: ++errorSeqRef.current,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       setDialogBusy(false);
     }
@@ -415,33 +510,44 @@ export function useThreadActions({
 
   async function handleTogglePin() {
     if (!thread) return;
-    setActionError(undefined);
+    const targetThreadId = thread.id;
     try {
-      await store.updateThread({ id: thread.id, pinned: !thread.pinned });
+      await store.updateThread({ id: targetThreadId, pinned: !thread.pinned });
+      clearActionErrorFor("pin");
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      reportActionError("pin", error, targetThreadId);
     }
   }
 
   async function handleToggleArchive() {
     if (!thread) return;
-    setActionError(undefined);
+    const targetThreadId = thread.id;
     try {
-      await store.updateThread({ id: thread.id, archived: !thread.archived });
+      await store.updateThread({
+        id: targetThreadId,
+        archived: !thread.archived,
+      });
+      clearActionErrorFor("archive");
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      reportActionError("archive", error, targetThreadId);
     }
   }
 
   async function handleConfirmRemove() {
     if (!thread) return;
+    const targetThreadId = thread.id;
     setDialogBusy(true);
-    setActionError(undefined);
     try {
-      await store.removeThread(thread.id);
-      setRemoveOpen(false);
+      await store.removeThread(targetThreadId);
+      setRemoveError(undefined);
+      setRemoveOpenState(false);
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      if (store.getSnapshot().openThreadId === targetThreadId) {
+        setRemoveError({
+          id: ++errorSeqRef.current,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       setDialogBusy(false);
     }
@@ -449,13 +555,16 @@ export function useThreadActions({
 
   return {
     actionError,
+    dismissActionError,
     creating,
     renameOpen,
     setRenameOpen,
     renameValue,
     setRenameValue,
+    renameError,
     removeOpen,
     setRemoveOpen,
+    removeError,
     dialogBusy,
     removingQueuedIds,
     resuming,

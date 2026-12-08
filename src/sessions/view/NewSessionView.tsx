@@ -1,6 +1,7 @@
 import type { ReactNode, RefObject } from "react";
-import { Folder } from "lucide-react";
+import { AlertCircle, Folder } from "lucide-react";
 import type { Agent, AgentInfo, Project } from "../../../shared/sessions";
+import { Banner } from "@/components/Banner";
 import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,7 +38,8 @@ export interface NewSessionViewProps {
   accounts: Readonly<Partial<Record<Agent, AccountsCacheEntry>>>;
   isNarrow: boolean;
   creating: boolean;
-  actionError?: string;
+  actionError?: { id: number; message: string };
+  onDismissActionError?: () => void;
   effectiveProjectId: string;
   onSelectProject: (projectId: string) => void;
   canPickFolder: boolean;
@@ -61,6 +63,7 @@ export function NewSessionView({
   isNarrow,
   creating,
   actionError,
+  onDismissActionError,
   effectiveProjectId,
   onSelectProject,
   canPickFolder,
@@ -122,11 +125,21 @@ export function NewSessionView({
           </h2>
 
           {actionError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-crit"
-            >
-              {actionError}
+            <div key={actionError.id} data-slot="action-error-banner">
+              <Banner
+                tone="error"
+                role="status"
+                onDismiss={onDismissActionError}
+                dismissLabel={t("sessions.dismiss")}
+              >
+                <AlertCircle
+                  aria-hidden="true"
+                  className="size-4 shrink-0 text-crit"
+                />
+                <span className="min-w-0 break-words text-xs text-crit">
+                  {actionError.message}
+                </span>
+              </Banner>
             </div>
           )}
 

@@ -7,6 +7,11 @@ import {
 } from "@/components/ui/sheet";
 import { useI18n } from "@/data/i18n";
 import type { SessionsClient } from "../client/types";
+import {
+  clearLastThreadId,
+  loadLastThreadId,
+  saveLastThreadId,
+} from "../lib/last-thread";
 import { groupThreads, isActiveThreadState } from "../lib/threads";
 import { useMediaQuery } from "../lib/use-media-query";
 import { SessionsProvider, useSessions, useSessionsStore } from "../store";
@@ -20,13 +25,22 @@ function isDialogOpen(): boolean {
   );
 }
 
-function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
+function SessionsLayout({
+  sidePanel,
+  initialThreadId,
+}: {
+  sidePanel?: ReactNode;
+  initialThreadId?: string;
+}) {
   const { t, language } = useI18n();
   const store = useSessionsStore();
+  const ready = useSessions((s) => s.ready);
   const projects = useSessions((s) => s.projects);
   const threads = useSessions((s) => s.threads);
   const openThreadId = useSessions((s) => s.openThreadId);
   const openThread = useSessions((s) => s.openThread);
+
+  const mountChoiceHandledRef = useRef(false);
 
   const isNarrow = useMediaQuery("(max-width: 719px)");
   const isSidePanelSheet = useMediaQuery("(max-width: 1179px)");
@@ -40,6 +54,7 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const submitActionRef = useRef<(() => void) | null>(null);
+  const stopActionRef = useRef<(() => void) | null>(null);
 
   const untitled = t("sessions.untitled");
   const grouped = useMemo(
@@ -58,6 +73,33 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
     }
   }, [isNarrow, drawerOpen]);
 
+  // Remember the open thread so the page comes back to it after the window discards the view.
+  useEffect(() => {
+    if (openThreadId) {
+      mountChoiceHandledRef.current = true;
+      saveLastThreadId(openThreadId);
+    }
+  }, [openThreadId]);
+
+  // On mount, open an explicit thread if requested; otherwise restore the last open thread
+  // once state loads (removing the stored entry if that thread no longer exists).
+  useEffect(() => {
+    if (mountChoiceHandledRef.current || !ready) return;
+    mountChoiceHandledRef.current = true;
+    if (store.getSnapshot().openThreadId) return;
+    if (initialThreadId) {
+      void store.openThread(initialThreadId);
+      return;
+    }
+    const savedId = loadLastThreadId();
+    if (!savedId) return;
+    if (threads.some((candidate) => candidate.id === savedId)) {
+      void store.openThread(savedId);
+    } else {
+      clearLastThreadId();
+    }
+  }, [ready, threads, initialThreadId, store]);
+
   // Global page shortcuts (UI.md section 8). Never fire while a dialog is open,
   // and never take over the app's own ⌘1–⌘9 / ⌘, keys.
   useEffect(() => {
@@ -70,6 +112,8 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
 
       if (key === "n" && !event.shiftKey) {
         event.preventDefault();
+        mountChoiceHandledRef.current = true;
+        clearLastThreadId();
         store.closeThread();
         setDrawerOpen(false);
         requestAnimationFrame(() => composerRef.current?.focus());
@@ -94,7 +138,8 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
       if (event.key === "." && !event.shiftKey) {
         if (activeThread && isActiveThreadState(activeThread.state)) {
           event.preventDefault();
-          void store.stop(activeThread.id);
+          if (stopActionRef.current) stopActionRef.current();
+          else void store.stop(activeThread.id);
         }
         return;
       }
@@ -132,6 +177,10 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
       searchInputRef={searchInputRef}
       inDrawer={inDrawer}
       onNewSession={(projectId) => {
+        if (!store.getSnapshot().openThreadId) {
+          mountChoiceHandledRef.current = true;
+          clearLastThreadId();
+        }
         if (projectId) {
           setNewSessionProjectId(projectId);
           setNewSessionRequestKey((prev) => prev + 1);
@@ -177,6 +226,7 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
         newSessionRequestKey={newSessionRequestKey}
         composerRef={composerRef}
         submitActionRef={submitActionRef}
+        stopActionRef={stopActionRef}
       />
 
       {showSidePanel &&
@@ -201,10 +251,16 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
   );
 }
 
-export function SessionsPage({ client }: { client: SessionsClient }) {
+export function SessionsPage({
+  client,
+  initialThreadId,
+}: {
+  client: SessionsClient;
+  initialThreadId?: string;
+}) {
   return (
     <SessionsProvider client={client}>
-      <SessionsLayout />
+      <SessionsLayout initialThreadId={initialThreadId} />
     </SessionsProvider>
   );
 }

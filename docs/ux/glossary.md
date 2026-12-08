@@ -19,6 +19,36 @@ uses "sen". English uses curly apostrophes (’).
 | Starting a limit period ahead of work | önceden başlatma | early start | Never "ısıtma" / "warm-up" on screen. |
 | A label Claude itself shows | Claude’s own words | Claude’s own words | Quoted exactly as Claude shows it, in both languages: “Auto-continue when limits reset”, “Auto”, “Manual”. |
 
+## Sessions
+
+| Thing | Türkçe | English | Notes |
+| --- | --- | --- | --- |
+| A conversation on the Sessions page | oturum | session | Page title: "Oturumlar" / "Sessions". |
+| A project folder | proje | project | |
+| A session with no title yet | Başlıksız oturum | Untitled session | |
+| The coding agent running a session | ajan | agent | |
+| The model an agent runs | model | model | |
+| How much thinking the model does | Düşünme düzeyi | Effort | |
+| What an agent is allowed to do | Erişim | Access | Mode names are the same for every agent; what a mode does differs per agent and is said in the note under the name. "mod" is the Turkish word for "mode"; never "kip". "sandbox" stays "sandbox" in Turkish. |
+| Access mode: read only | Salt okunur | Read only | |
+| Access mode: ask first | Önce sor | Ask first | |
+| Access mode: can edit | Düzenleyebilir | Can edit | |
+| Access mode: automatic | Otomatik | Auto | |
+| Access mode: full access | Tam erişim | Full access | Applies to one message. |
+| Access mode: refuse | Sormadan reddet | Refuse without asking | |
+| The Relay account a Claude session runs as | hesap | account | Label: "Hesap" / "Account". Stays with the session it started with. |
+| A permission request from an agent | onay | approval | Label: "Onay" / "Approval". |
+| A question from an agent | soru | question | Label: "Soru" / "Question". |
+| A message waiting for the current turn | sıradaki mesaj | queued message | Label: "Sırada" / "Queued". |
+| Unsent message text | Taslak | Draft | |
+| One message and the agent’s reply | tur | turn | |
+| A session stopped before finishing | Yarıda kaldı | Stopped midway | Banner: "Bu oturum yarıda kaldı" / "This session was stopped midway". |
+| State mark: agent is running | Çalışıyor | Working | |
+| State mark: waiting for approval | Onay bekliyor | Needs approval | |
+| State mark: waiting for your reply | Yanıt bekliyor | Needs an answer | |
+| State mark: unseen reply | Okunmadı | Unread | |
+| State mark: turn failed | Başarısız | Failed | |
+
 ## Actions
 
 Each action keeps one name everywhere it appears: banners, the Accounts table and its ⋯ menu, the

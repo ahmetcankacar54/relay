@@ -67,14 +67,18 @@ export function OpenLinkDialog({
   );
 }
 
+import type { DialogError } from "./useThreadActions";
+
 export interface ThreadDialogsProps {
   renameOpen: boolean;
   onRenameOpenChange: (open: boolean) => void;
   renameValue: string;
   onRenameValueChange: (value: string) => void;
+  renameError?: DialogError;
   onRenameSubmit: (event: FormEvent) => void;
   removeOpen: boolean;
   onRemoveOpenChange: (open: boolean) => void;
+  removeError?: DialogError;
   onConfirmRemove: () => void;
   dialogBusy: boolean;
 }
@@ -84,9 +88,11 @@ export function ThreadDialogs({
   onRenameOpenChange,
   renameValue,
   onRenameValueChange,
+  renameError,
   onRenameSubmit,
   removeOpen,
   onRemoveOpenChange,
+  removeError,
   onConfirmRemove,
   dialogBusy,
 }: ThreadDialogsProps) {
@@ -110,6 +116,17 @@ export function ThreadDialogs({
                 disabled={dialogBusy}
                 autoFocus
               />
+              {renameError && (
+                <p
+                  key={renameError.id}
+                  role="status"
+                  aria-live="polite"
+                  data-slot="rename-dialog-error"
+                  className="mt-2 break-words text-xs text-crit"
+                >
+                  {renameError.message}
+                </p>
+              )}
             </div>
             <DialogFooter>
               <Button
@@ -138,6 +155,17 @@ export function ThreadDialogs({
             <DialogTitle>{t("sessions.removeTitle")}</DialogTitle>
             <DialogDescription>{t("sessions.removeConfirm")}</DialogDescription>
           </DialogHeader>
+          {removeError && (
+            <p
+              key={removeError.id}
+              role="status"
+              aria-live="polite"
+              data-slot="remove-dialog-error"
+              className="break-words text-xs text-crit"
+            >
+              {removeError.message}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"

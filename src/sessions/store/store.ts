@@ -20,6 +20,7 @@ import {
 } from "../client/types";
 import { randomUuid } from "../id";
 import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
+import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import { isActiveThreadState } from "../lib/threads";
 
 export interface PendingMessage {
@@ -327,6 +328,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     cursor?: Cursor,
   ): SessionsState {
     deleteDraft(threadDraftKey(id));
+    if (loadLastThreadId() === id) clearLastThreadId();
     const threads = current.threads.filter((t) => t.id !== id);
     const removingOpen =
       current.openThreadId === id || current.openThread?.id === id;
@@ -496,6 +498,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
 
       if (targetThreadId && state.openThreadId === targetThreadId) {
         if (openRes === null) {
+          if (loadLastThreadId() === targetThreadId) clearLastThreadId();
           nextOpenThreadId = undefined;
           nextOpenThread = undefined;
         } else if (openRes) {
@@ -687,6 +690,10 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
       if (gen !== openGen || !started) return;
       openInFlight = false;
       openBuffer = [];
+      if (error instanceof SessionsError && error.code === "not-found") {
+        setState(clearThreadState(state, id));
+        return;
+      }
       setState({
         ...state,
         openThreadId: id,
@@ -919,6 +926,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
   async function removeThread(id: string): Promise<void> {
     await client.call("thread.remove", { id });
     deleteDraft(threadDraftKey(id));
+    if (loadLastThreadId() === id) clearLastThreadId();
   }
 
   async function stop(threadId: string): Promise<void> {

@@ -50,6 +50,7 @@ export interface ThreadViewProps {
   newSessionRequestKey?: number;
   composerRef?: RefObject<HTMLTextAreaElement | null>;
   submitActionRef?: RefObject<(() => void) | null>;
+  stopActionRef?: RefObject<(() => void) | null>;
 }
 
 export function ThreadView({
@@ -59,6 +60,7 @@ export function ThreadView({
   newSessionRequestKey,
   composerRef,
   submitActionRef,
+  stopActionRef,
 }: ThreadViewProps = {}) {
   const { t } = useI18n();
   const store = useSessionsStore();
@@ -204,6 +206,7 @@ export function ThreadView({
     setSelectedProjectId,
     lastTurnUserMessage,
     submitActionRef,
+    stopActionRef,
     draftState,
     composerOptions,
   });
@@ -263,6 +266,7 @@ export function ThreadView({
         isNarrow={isNarrow}
         creating={actions.creating}
         actionError={actions.actionError}
+        onDismissActionError={actions.dismissActionError}
         effectiveProjectId={effectiveProjectId}
         onSelectProject={setSelectedProjectId}
         canPickFolder={Boolean(store.client.pickFolder)}
@@ -341,11 +345,12 @@ export function ThreadView({
 
       <Timeline
         thread={thread}
+        projectPath={project?.path}
+        homeDir={store.client.homeDir}
         openThread={openThread}
         items={items}
         pending={pending}
         showWorkingRow={showWorkingRow}
-        actionError={actions.actionError}
         scroll={scroll}
         responses={responses}
         onOpenLink={onOpenLink}
@@ -358,6 +363,8 @@ export function ThreadView({
         threadState={thread.state}
         running={running}
         error={thread.error}
+        actionError={actions.actionError}
+        onDismissActionError={actions.dismissActionError}
         queued={queued}
         removingQueuedIds={actions.removingQueuedIds}
         resuming={actions.resuming}
@@ -473,9 +480,11 @@ export function ThreadView({
         onRenameOpenChange={actions.setRenameOpen}
         renameValue={actions.renameValue}
         onRenameValueChange={actions.setRenameValue}
+        renameError={actions.renameError}
         onRenameSubmit={(event) => void actions.handleRenameSubmit(event)}
         removeOpen={actions.removeOpen}
         onRemoveOpenChange={actions.setRemoveOpen}
+        removeError={actions.removeError}
         onConfirmRemove={() => void actions.handleConfirmRemove()}
         dialogBusy={actions.dialogBusy}
       />

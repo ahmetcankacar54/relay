@@ -34,6 +34,8 @@ export interface ComposerDockProps {
   threadState: ThreadState;
   running: boolean;
   error?: Failure;
+  actionError?: { id: number; message: string };
+  onDismissActionError?: () => void;
   queued: readonly Message[];
   removingQueuedIds: Readonly<Record<string, true>>;
   resuming: boolean;
@@ -62,6 +64,8 @@ export function ComposerDock({
   threadState,
   running,
   error,
+  actionError,
+  onDismissActionError,
   queued,
   removingQueuedIds,
   resuming,
@@ -102,7 +106,8 @@ export function ComposerDock({
     !oldestQuestion &&
     !showFailure &&
     !showInterrupted &&
-    !showQueued
+    !showQueued &&
+    !actionError
   ) {
     return null;
   }
@@ -182,6 +187,25 @@ export function ComposerDock({
               />
               <span className="min-w-0 break-words text-xs text-crit">
                 {failureBannerText(error, language, t)}
+              </span>
+            </Banner>
+          </div>
+        )}
+
+        {actionError && (
+          <div key={actionError.id} data-slot="action-error-banner">
+            <Banner
+              tone="error"
+              role="status"
+              onDismiss={onDismissActionError}
+              dismissLabel={t("sessions.dismiss")}
+            >
+              <AlertCircle
+                aria-hidden="true"
+                className="size-4 shrink-0 text-crit"
+              />
+              <span className="min-w-0 break-words text-xs text-crit">
+                {actionError.message}
               </span>
             </Banner>
           </div>

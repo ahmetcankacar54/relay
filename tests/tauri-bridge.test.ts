@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { errorMessage } from "../src/data/error-message";
-import { createTauriClient } from "../src/sessions/client/tauri";
+import {
+  createTauriClient,
+  homeDirFromDiagnostics,
+} from "../src/sessions/client/tauri";
 import { SessionsError } from "../src/sessions/client/types";
 import {
   applyLegacyStorage,
@@ -431,5 +434,55 @@ test("Electron's saved window preferences fill only the keys this webview lacks"
   legacy = null;
   await applyLegacyStorage();
   assert.equal(stored.size, 3);
+  clearMocks();
+});
+
+test("homeDirFromDiagnostics derives home folder on macOS, Linux and Windows and createTauriClient exposes homeDir", () => {
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "darwin",
+      dataDir: "/Users/alice/Library/Application Support/Relay",
+    }),
+    "/Users/alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "linux",
+      dataDir: "/home/alice/.config/Relay",
+    }),
+    "/home/alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "win32",
+      dataDir: "C:\\Users\\alice\\AppData\\Roaming\\Relay",
+    }),
+    "C:\\Users\\alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "preview",
+      dataDir: "Masaüstü uygulamasında yerel olarak saklanır",
+    }),
+    undefined,
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "darwin",
+      dataDir: "/tmp/custom-relay-home",
+    }),
+    undefined,
+  );
+
+  fakeTauri();
+  let currentHome: string | undefined = "/Users/alice";
+  const client = createTauriClient(tauriRelayApi(), undefined, {
+    homeDir: () => currentHome,
+  });
+  assert.equal(client.homeDir, "/Users/alice");
+  currentHome = "/Users/bob";
+  assert.equal(client.homeDir, "/Users/bob");
+  const withoutHome = createTauriClient(tauriRelayApi());
+  assert.equal(withoutHome.homeDir, undefined);
   clearMocks();
 });
