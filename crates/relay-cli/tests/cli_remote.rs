@@ -757,6 +757,8 @@ fn limits_are_read_once_a_minute_at_most() {
 struct Rich {
     last: Mutex<Option<relay_cli::delegate::Request>>,
     hold: AtomicBool,
+    /// While set, Codex's model list is not read yet.
+    models_hold: AtomicBool,
 }
 
 impl TurnRunner for Rich {
@@ -777,6 +779,18 @@ impl TurnRunner for Rich {
     }
     fn models(&self) -> Value {
         json!({ "claude": [{ "id": "opus", "name": "Opus" }] })
+    }
+    fn models_of(&self, agent: relay_cli::delegate::Agent) -> Value {
+        if agent == relay_cli::delegate::Agent::Codex {
+            while self.models_hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return json!([{ "id": "gpt-a", "name": "GPT A" }]);
+        }
+        self.models()
+            .get(agent.as_str())
+            .cloned()
+            .unwrap_or(json!([]))
     }
     fn desktop_sessions(&self, account: &AccountChoice) -> Vec<Value> {
         let root = std::env::var("RICH_ROOT").unwrap_or_default();
@@ -856,6 +870,18 @@ fn rich() -> RichRig {
 }
 
 impl RichRig {
+    /// The model lists once no agent is being read any more.
+    fn models_read(&self) -> Value {
+        for _ in 0..500 {
+            let models = json_of(&self.send("GET", "/api/models", json!(null)));
+            if models["pending"] == json!([]) {
+                return models;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the model lists were never all read");
+    }
+
     fn send(&self, method: &str, path: &str, body: Value) -> Reply {
         self.remote.handle(&Incoming {
             method,
@@ -1024,11 +1050,8 @@ fn attached_images_are_checked_saved_privately_and_handed_to_the_agent() {
 #[test]
 fn the_computer_s_own_sessions_in_an_open_folder_can_be_read_and_continued() {
     let r = rich();
-    let models = json_of(&r.send("GET", "/api/models", json!(null)));
-    assert_eq!(
-        models,
-        json!({ "claude": [{ "id": "opus", "name": "Opus" }] })
-    );
+    let models = r.models_read();
+    assert_eq!(models["claude"], json!([{ "id": "opus", "name": "Opus" }]));
     let listed = json_of(&r.send("GET", "/api/desktop", json!(null)));
     let app = r.root.join("app").to_string_lossy().into_owned();
     assert_eq!(
@@ -1536,4 +1559,25 @@ fn a_session_runs_with_the_access_chosen_and_only_one_its_agent_offers() {
         more(json!({ "prompt": "No.", "access": "refuse" })).status,
         400
     );
+}
+
+#[test]
+fn an_agent_whose_models_are_slow_to_read_does_not_hold_up_the_others() {
+    let r = rich();
+    r.runner.models_hold.store(true, Ordering::SeqCst);
+    let mut first = Value::Null;
+    for _ in 0..500 {
+        first = json_of(&r.send("GET", "/api/models", json!(null)));
+        if first.get("claude").is_some() && first.get("antigravity").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(first["claude"], json!([{ "id": "opus", "name": "Opus" }]));
+    assert_eq!(first["pending"], json!(["codex"]));
+    assert!(first.get("codex").is_none());
+    r.runner.models_hold.store(false, Ordering::SeqCst);
+    let all = r.models_read();
+    assert_eq!(all["codex"], json!([{ "id": "gpt-a", "name": "GPT A" }]));
+    assert_eq!(all["antigravity"], json!([]));
 }

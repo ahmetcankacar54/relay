@@ -291,6 +291,8 @@ function el(tag, props, ...kids) {
 }
 
 let state = { agents:[], accounts:[], folders:[], sessions:[], access:{} }, ownSessions = [], models = null, limits = null;
+// The agents whose models are still being read, and the open menu's redraw.
+let modelsPending = ["claude", "codex", "antigravity"], redrawMenu = null;
 // view: what the pane shows. mode: what Send does there ("new", "session", "desktop" or nothing).
 let view = "", mode = "", current = null, resume = null, wasRunning = false, sending = false, session = null;
 let listTimer = null, paneTimer = null, drawnList = "", drawnPane = "", nodes = new Map();
@@ -520,7 +522,7 @@ function home() { showNew(); if (narrow()) showList(); }
 async function start() {
   view = ""; await refreshList(); home();
   // The model lists start two CLIs and the limits ask every account: neither holds the page up.
-  api("models").then((m) => { models = m; chips(); }).catch(() => { models = {}; chips(); });
+  loadModels(0);
   api("limits").then((l) => { limits = l; }).catch(() => {});
 }
 
@@ -533,6 +535,21 @@ const ACCESS = {
   refuse:{ icon:"x", name:() => L.accessRefuse, note:() => L.accessRefuseNote },
 };
 const ways = (agent) => (state.access && state.access[agent]) || ["read", "edit"];
+// Each agent's models arrive when its CLI has answered: a quick one is not held up by a slow one,
+// and an open menu shows a list as soon as it comes.
+function loadModels(tries) {
+  api("models").then((m) => {
+    modelsPending = m.pending || [];
+    delete m.pending;
+    models = m;
+    chips(); if (redrawMenu) redrawMenu();
+    if (modelsPending.length && tries < 75) setTimeout(() => loadModels(tries + 1), 800);
+  }).catch(() => {
+    if (tries < 3) { setTimeout(() => loadModels(tries + 1), 2000); return; }
+    models = models || {}; modelsPending = []; chips(); if (redrawMenu) redrawMenu();
+  });
+}
+const known = (agent) => !!models && !modelsPending.includes(agent);
 // What the chips say. A model is one of the agent's own list; none is the CLI's own default.
 const listed = (agent) => (models && models[agent]) || [];
 const model = () => listed(draft.agent).find((m) => m.id === draft.model) || (draft.model ? { id:draft.model, name:draft.model } : listed(draft.agent).find((m) => m.default));
@@ -542,8 +559,9 @@ const title = (word) => word.length < 3 ? word : word[0].toUpperCase() + word.sl
 function chips() {
   if (!mode) return;
   const fresh = mode === "new";
-  if (models && draft.model && fresh && listed(draft.agent).length && !listed(draft.agent).some((m) => m.id === draft.model)) draft.model = "";
-  if (draft.effort && !efforts().includes(draft.effort)) draft.effort = models ? "" : draft.effort;
+  // A choice is dropped only once the agent's own list says it is not there.
+  if (known(draft.agent) && draft.model && fresh && listed(draft.agent).length && !listed(draft.agent).some((m) => m.id === draft.model)) draft.model = "";
+  if (draft.effort && known(draft.agent) && !efforts().includes(draft.effort)) draft.effort = "";
   if (!ways(draft.agent).includes(draft.access)) draft.access = "edit";
   const m = model(), who = el("span", { className:"who" });
   who.style.background = TINTS[draft.agent] || "var(--mute)";
@@ -568,10 +586,10 @@ function chips() {
   if (fresh) { choice = { agent:draft.agent, account:draft.account, folder:draft.folder, access:draft.access === "full" ? "edit" : draft.access, model:draft.model, effort:draft.effort }; store("relay.choice", choice); }
 }
 // Menus. One is open at a time; a tap outside or Escape closes it.
-function closeMenu() { $("menu").hidden = true; $("veil").hidden = true; $("menu").replaceChildren(); }
+function closeMenu() { $("menu").hidden = true; $("veil").hidden = true; $("menu").replaceChildren(); redrawMenu = null; }
 function openMenu(anchor, build) {
   const menu = $("menu"), draw = () => { menu.replaceChildren(...build(draw)); };
-  draw(); menu.hidden = false; $("veil").hidden = false;
+  draw(); menu.hidden = false; $("veil").hidden = false; redrawMenu = draw;
   const at = anchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(at.left, innerWidth - 348)) + "px";
   // It opens to the side of the chip that has more room, and never past the screen's edge.
@@ -620,7 +638,7 @@ function modelMenu() {
     const pick = (id) => () => { draft.model = id; if (!efforts().includes(draft.effort)) draft.effort = ""; chips(); closeMenu(); $("prompt").focus(); };
     const usual = all.find((m) => m.default);
     if (!query) rows.append(option(L.default, usual ? usual.name : "", !draft.model, pick("")));
-    if (!models) rows.append(el("div", { className:"empty", style:"padding-left:10px", textContent:L.loading }));
+    if (!known(draft.agent)) rows.append(el("div", { className:"empty", style:"padding-left:10px", textContent:L.loading }));
     for (const m of all) {
       if (query && !(m.name + " " + m.id).toLowerCase().includes(query.toLowerCase())) continue;
       rows.append(option(m.name, m.note || (m.name.toLowerCase() !== m.id ? m.id : ""), m.id === draft.model, pick(m.id)));
@@ -851,7 +869,9 @@ async function send() {
   sending = true; $("send").disabled = true; $("composerErr").textContent = "";
   try {
     const images = await readImages(pending);
-    const how = { model:draft.model || "", effort:efforts().includes(draft.effort) ? draft.effort : "", access:draft.access || "edit" };
+    // Before its list is read, an agent keeps the effort chosen for it last time.
+    const effort = !known(draft.agent) || efforts().includes(draft.effort) ? draft.effort || "" : "";
+    const how = { model:draft.model || "", effort, access:draft.access || "edit" };
     let id = current;
     if (mode === "new") id = (await api("sessions", { agent:draft.agent, account:draft.account || "", folder:draft.folder, prompt:text, images, ...how })).id;
     else if (mode === "desktop") id = (await api("sessions", { agent:resume.agent, account:resume.account || "", resume:resume.id, prompt:text, ...how })).id;

@@ -210,9 +210,17 @@ impl TurnRunner for CliRunner {
 
     fn models(&self) -> Value {
         json!({
-            "claude": self.claude_models(),
-            "codex": self.delegates.codex_models(),
-            "antigravity": self.delegates.antigravity_models(),
+            "claude": self.models_of(Agent::Claude),
+            "codex": self.models_of(Agent::Codex),
+            "antigravity": self.models_of(Agent::Antigravity),
+        })
+    }
+
+    fn models_of(&self, agent: Agent) -> Value {
+        json!(match agent {
+            Agent::Claude => self.claude_models(),
+            Agent::Codex => self.delegates.codex_models(),
+            Agent::Antigravity => self.delegates.antigravity_models(),
         })
     }
 

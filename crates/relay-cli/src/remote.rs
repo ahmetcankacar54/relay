@@ -310,6 +310,14 @@ pub trait TurnRunner: Send + Sync {
     fn models(&self) -> Value {
         json!({})
     }
+    /// One agent's models, as [`TurnRunner::models`] gives them for it. Each agent is read on
+    /// its own, so a list that is quick to read is not held up by a slow one.
+    fn models_of(&self, agent: Agent) -> Value {
+        self.models()
+            .get(agent.as_str())
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    }
     /// The account's Claude Code sessions on this computer: `id`, `folder`, `title`,
     /// `updatedAt`.
     fn desktop_sessions(&self, _account: &AccountChoice) -> Vec<Value> {
@@ -539,7 +547,9 @@ pub struct Remote {
     desktop: Mutex<Option<(i64, Vec<Value>)>>,
     agent_list: Mutex<Option<(i64, Vec<Value>)>>,
     reading: Mutex<()>,
-    models: std::sync::OnceLock<Value>,
+    /// Each agent's models once read, and whether reading them started.
+    models: Mutex<HashMap<String, Value>>,
+    models_started: AtomicBool,
 }
 
 impl Remote {
@@ -566,8 +576,35 @@ impl Remote {
             desktop: Mutex::new(None),
             agent_list: Mutex::new(None),
             reading: Mutex::new(()),
-            models: std::sync::OnceLock::new(),
+            models: Mutex::new(HashMap::new()),
+            models_started: AtomicBool::new(false),
         })
+    }
+
+    /// Each agent's models as far as they are read, and in `pending` the agents still being
+    /// read. The first ask starts one reader per agent; the lists are kept while the server runs.
+    fn models_now(self: &Arc<Self>) -> Value {
+        const AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+        if !self.models_started.swap(true, Ordering::SeqCst) {
+            for agent in AGENTS {
+                let this = Arc::clone(self);
+                std::thread::spawn(move || {
+                    // A reader that fails still ends the wait: its agent offers no list.
+                    let read = std::panic::AssertUnwindSafe(|| this.runner.models_of(agent));
+                    let list = std::panic::catch_unwind(read).unwrap_or_else(|_| json!([]));
+                    lock(&this.models).insert(agent.as_str().to_string(), list);
+                });
+            }
+        }
+        let mut out: serde_json::Map<String, Value> =
+            lock(&self.models).clone().into_iter().collect();
+        let pending: Vec<&str> = AGENTS
+            .iter()
+            .map(|a| a.as_str())
+            .filter(|a| !out.contains_key(*a))
+            .collect();
+        out.insert("pending".into(), json!(pending));
+        Value::Object(out)
     }
 
     fn save(&self, sessions: &[Session]) {
@@ -1312,10 +1349,7 @@ impl Remote {
         match (request.method, api) {
             ("GET", "state") => reply(200, self.state()),
             // Asked for apart from the state: two CLIs are started to answer it once.
-            ("GET", "models") => reply(
-                200,
-                self.models.get_or_init(|| self.runner.models()).clone(),
-            ),
+            ("GET", "models") => reply(200, self.models_now()),
             ("GET", "desktop") => reply(200, json!({ "sessions": self.desktop_new() })),
             ("POST", "desktop/transcript") => {
                 let body: Value = serde_json::from_str(request.body).unwrap_or(Value::Null);
