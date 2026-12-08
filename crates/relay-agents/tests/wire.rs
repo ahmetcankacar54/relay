@@ -378,6 +378,7 @@ fn samples() -> WireSamples {
         .map(|(idx, op)| Envelope {
             epoch: cursor.epoch.clone(),
             seq: (idx + 1) as u64,
+            prev: idx as u64,
             op: op.clone(),
         })
         .collect();
@@ -544,6 +545,7 @@ fn flattened_item_and_envelope_round_trip_negative_exit_code() {
     let env = Envelope {
         epoch: "ep1".to_string(),
         seq: 99,
+        prev: 98,
         op: Op::ItemUpsert {
             item: Item {
                 id: "item-neg".to_string(),

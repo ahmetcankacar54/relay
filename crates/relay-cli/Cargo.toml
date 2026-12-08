@@ -19,7 +19,7 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
-relay-agents = { path = "../relay-agents" }
+relay-agents = { path = "../relay-agents", features = ["http"] }
 relay-core = { path = "../relay-core" }
 relay-gateway = { path = "../relay-gateway" }
 async-trait = "0.1.92"

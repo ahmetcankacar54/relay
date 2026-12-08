@@ -8,21 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use relay_agents::engine::{
-    AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription, SubscriptionEnded,
-};
+use relay_agents::engine::{Accounts, DefaultPolicy, Engine, Subscription, SubscriptionEnded};
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller};
 use relay_agents::provider::Provider;
 use relay_agents::providers::InstalledOptions;
-use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_core::host::AppPaths;
 use relay_core::process_lock::LockBy;
-use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
 use relay_core::relay_cli_path::bundled_relay_cli;
-use relay_core::shared::types::{Account, AccountProvider};
-use relay_core::store::Store as AccountStore;
 use serde_json::{Value, json};
 
 use crate::services::desktop_lock::profile_locks;
@@ -82,11 +76,7 @@ fn build_providers(
     claude_executable: Option<String>,
 ) -> HashMap<Agent, Arc<dyn Provider>> {
     if fake {
-        let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
-        for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
-            providers.insert(agent, Arc::new(FakeProvider::for_agent(agent, FAKE_STEP)));
-        }
-        return providers;
+        return relay_agents::providers::fake(FAKE_STEP);
     }
     relay_agents::providers::installed(
         env,
@@ -99,68 +89,7 @@ fn build_providers(
 }
 
 /// Accounts exposed to the sessions engine from Relay's saved account store.
-pub struct AppAccounts {
-    store: Arc<AccountStore>,
-    locks: PathBuf,
-}
-
-impl AppAccounts {
-    pub fn new(store: Arc<AccountStore>, locks: PathBuf) -> Self {
-        Self { store, locks }
-    }
-}
-
-fn is_claude_account(account: &Account) -> bool {
-    account.provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude
-}
-
-impl Accounts for AppAccounts {
-    fn list(&self, agent: Agent) -> Vec<AccountInfo> {
-        if agent != Agent::Claude {
-            return Vec::new();
-        }
-        self.store.with_state(|state| {
-            state
-                .accounts
-                .iter()
-                .filter(|account| is_claude_account(account))
-                .map(|account| AccountInfo {
-                    id: account.id.clone(),
-                    name: account.name.clone(),
-                })
-                .collect()
-        })
-    }
-
-    fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
-        if agent != Agent::Claude {
-            return Err("This agent does not use Relay accounts.".to_owned());
-        }
-        let account = self
-            .store
-            .account(account_id)
-            .map_err(|_| "Account not found.".to_owned())?;
-        if !is_claude_account(&account) {
-            return Err("This account is not a Claude account.".to_owned());
-        }
-        let profile = self
-            .store
-            .profile(account_id)
-            .map_err(|error| error.to_string())?;
-        let guard = acquire_profile_lock(&self.locks, account_id, ProfileLockKind::Shared)
-            .map_err(|error| match error {
-                ProfileLockError::Busy(_) => {
-                    "This account's Claude Code profile is busy.".to_owned()
-                }
-                other => other.to_string(),
-            })?;
-        Ok(OpenAccount {
-            name: account.name,
-            profile,
-            guard: Box::new(guard),
-        })
-    }
-}
+pub use relay_agents::engine::RelayAccounts as AppAccounts;
 
 fn open_engine(
     dir: &Path,
@@ -279,10 +208,11 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relay_agents::engine::{NoAccounts, SUBSCRIPTION_QUEUE};
+    use relay_agents::engine::{AccountInfo, NoAccounts, SUBSCRIPTION_QUEUE};
     use relay_core::process_lock::ProcessLock;
-    use relay_core::shared::types::{AccountKind, CreateAccount};
-    use relay_core::store::StoreOptions;
+    use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
+    use relay_core::shared::types::{AccountKind, AccountProvider, CreateAccount};
+    use relay_core::store::{Store as AccountStore, StoreOptions};
 
     fn no_accounts() -> Arc<dyn Accounts> {
         Arc::new(NoAccounts)

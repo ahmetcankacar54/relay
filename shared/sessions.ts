@@ -261,6 +261,7 @@ export type Op =
 export interface EnvelopeBase {
   epoch: string;
   seq: number;
+  prev?: number;
 }
 
 export type Envelope = EnvelopeBase & Op;

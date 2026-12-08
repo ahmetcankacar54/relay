@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::delegate::{Agent, child_env, fallback_dirs, find_executable};
 use crate::env::{Env, cli_environment, env_get};
@@ -165,6 +166,15 @@ impl Default for InstalledOptions {
             claude_executable: None,
         }
     }
+}
+
+/// Returns the scripted fake provider for all three agents with `step` delay between steps.
+pub fn fake(step: Duration) -> HashMap<Agent, Arc<dyn Provider>> {
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+        providers.insert(agent, Arc::new(fake::FakeProvider::for_agent(agent, step)));
+    }
+    providers
 }
 
 /// Returns a provider for every agent whose CLI is found on this computer.

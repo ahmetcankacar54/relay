@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use relay_agents::approval;
 use relay_agents::engine::{
-    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage, NewThread,
-    STOP_GRACE, Subscription, ThreadPatch,
+    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage, NewThread, Replay,
+    STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded, ThreadPatch,
 };
 use relay_agents::model::{
-    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Enforcer,
-    Envelope, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState, Model,
-    NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
+    Enforcer, Envelope, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState,
+    Model, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
 use relay_agents::providers::fake::FakeProvider;
@@ -1329,7 +1329,8 @@ fn provider_ignoring_stop_is_ended_after_grace_and_late_events_ignored() {
         .with_store(|s| s.thread(&thread.id))
         .unwrap()
         .unwrap();
-    assert_eq!(stored_thread.title, "");
+    // First turn took the fallback title; late ProviderEvent::Title after grace was ignored.
+    assert_eq!(stored_thread.title, "ignore stop");
     assert_eq!(stored_thread.state, ThreadState::Idle);
     assert_eq!(
         engine
@@ -2596,4 +2597,389 @@ fn withdrawing_one_of_two_pending_approvals_leaves_thread_waiting() {
     ));
 
     engine.shutdown();
+}
+
+#[test]
+fn prev_chains_on_desktop_filtered_device_since_and_resubscribe_after_lag() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+
+    let hidden_dir = tmp.path().join("hidden");
+    let phone_dir = tmp.path().join("phone");
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::create_dir_all(&phone_dir).unwrap();
+
+    let desktop_sub = engine.subscribe(Caller::Desktop);
+    let device = Caller::Device {
+        id: "dev-1".to_owned(),
+    };
+    let device_sub = engine.subscribe(device.clone());
+
+    let p_hidden = engine.add_project(&hidden_dir).unwrap();
+    let p_phone = engine.add_project(&phone_dir).unwrap();
+    engine.set_project_phone(&p_phone.id, true).unwrap();
+
+    let t_hidden = engine
+        .create_thread(new_thread(&p_hidden.id, "Hidden"))
+        .unwrap();
+    let t_phone = engine
+        .create_thread(new_thread(&p_phone.id, "Phone"))
+        .unwrap();
+
+    let cursor_mid = engine.cursor();
+
+    // Interleave hidden and phone updates so device skips seq numbers.
+    engine
+        .update_thread(
+            &t_hidden.id,
+            ThreadPatch {
+                title: Some("Hidden 2".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .update_thread(
+            &t_phone.id,
+            ThreadPatch {
+                title: Some("Phone 2".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .update_thread(
+            &t_hidden.id,
+            ThreadPatch {
+                title: Some("Hidden 3".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .update_thread(
+            &t_phone.id,
+            ThreadPatch {
+                title: Some("Phone 3".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Desktop stream: unbroken chain starting at 0, each prev == previous seq.
+    let desktop_envs = recv_until(
+        &desktop_sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == t_phone.id && thread.title == "Phone 3"),
+    );
+    assert!(desktop_envs.len() >= 9);
+    let mut expected_prev = 0u64;
+    for env in &desktop_envs {
+        assert_eq!(env.prev, expected_prev);
+        assert!(env.seq > expected_prev);
+        expected_prev = env.seq;
+    }
+
+    // 2. Device stream: skips hidden seqs, yet prev chain is unbroken starting at 0.
+    let device_envs = recv_until(
+        &device_sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == t_phone.id && thread.title == "Phone 3"),
+    );
+    assert_eq!(device_envs.len(), 4); // ProjectUpsert(phone), ThreadUpsert(Phone), Phone 2, Phone 3
+    let mut jumped = false;
+    let mut expected_prev = 0u64;
+    for env in &device_envs {
+        assert_eq!(env.prev, expected_prev);
+        if expected_prev > 0 && env.seq > expected_prev + 1 {
+            jumped = true;
+        }
+        expected_prev = env.seq;
+    }
+    assert!(
+        jumped,
+        "expected device seq numbers to skip hidden ops: {device_envs:#?}"
+    );
+
+    // 3. `since` chains from the given cursor for both desktop and filtered device.
+    let Replay::Events(since_desktop) = engine.since(&Caller::Desktop, &cursor_mid) else {
+        panic!("expected Replay::Events for desktop");
+    };
+    assert_eq!(since_desktop.len(), 4);
+    let mut expected_prev = cursor_mid.seq;
+    for env in &since_desktop {
+        assert_eq!(env.prev, expected_prev);
+        expected_prev = env.seq;
+    }
+
+    let Replay::Events(since_device) = engine.since(&device, &cursor_mid) else {
+        panic!("expected Replay::Events for device");
+    };
+    assert_eq!(since_device.len(), 2);
+    assert_eq!(since_device[0].prev, cursor_mid.seq);
+    assert!(since_device[0].seq > cursor_mid.seq + 1);
+    assert_eq!(since_device[1].prev, since_device[0].seq);
+    assert!(since_device[1].seq > since_device[0].seq + 1);
+
+    // 4. Resubscribing after lagging starts prev from 0.
+    let lagging_sub = engine.subscribe(Caller::Desktop);
+    for i in 0..=SUBSCRIPTION_QUEUE {
+        engine
+            .update_thread(
+                &t_phone.id,
+                ThreadPatch {
+                    title: Some(format!("Lag {i}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(lagging_sub.recv(), Err(SubscriptionEnded::Lagged));
+
+    let fresh_sub = engine.subscribe(Caller::Desktop);
+    engine
+        .update_thread(
+            &t_phone.id,
+            ThreadPatch {
+                title: Some("After lag 1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .update_thread(
+            &t_phone.id,
+            ThreadPatch {
+                title: Some("After lag 2".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let first = fresh_sub.recv_timeout(WAIT_TIMEOUT).unwrap();
+    let second = fresh_sub.recv_timeout(WAIT_TIMEOUT).unwrap();
+    assert_eq!(first.prev, 0);
+    assert!(first.seq > SUBSCRIPTION_QUEUE as u64);
+    assert_eq!(second.prev, first.seq);
+
+    // Also verify `since` with seq 0 chains from 0 when still inside replay window.
+    let tmp2 = tempdir().unwrap();
+    let engine2 = new_engine(tmp2.path());
+    let p2 = engine2.add_project(tmp2.path()).unwrap();
+    let _t2 = engine2.create_thread(new_thread(&p2.id, "Zero")).unwrap();
+    let Replay::Events(from_zero) = engine2.since(
+        &Caller::Desktop,
+        &Cursor {
+            epoch: engine2.cursor().epoch,
+            seq: 0,
+        },
+    ) else {
+        panic!("expected Replay::Events from 0");
+    };
+    assert_eq!(from_zero.len(), 2);
+    assert_eq!(from_zero[0].prev, 0);
+    assert_eq!(from_zero[0].seq, 1);
+    assert_eq!(from_zero[1].prev, 1);
+    assert_eq!(from_zero[1].seq, 2);
+
+    engine2.shutdown();
+    engine.shutdown();
+}
+
+struct GatedTitleProvider {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    titles: Vec<String>,
+}
+
+impl Provider for GatedTitleProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        {
+            let (lock, cv) = &*self.entered;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        for title in &self.titles {
+            sink.event(ProviderEvent::Title(title.clone()));
+        }
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn thread_auto_title_fallback_provider_replacement_and_owner_rename() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    // 1. Fallback takes first line, trimmed, cut at word boundary <= 80 chars.
+    let long_first_line = format!(
+        "{} wordboundary extra words here\nsecond line ignored",
+        "a".repeat(72)
+    );
+    let t_word = engine.create_thread(new_thread(&project.id, "")).unwrap();
+    engine
+        .send(&t_word.id, msg("m-word", &long_first_line))
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == t_word.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+    let stored_word = engine
+        .with_store(|s| s.thread(&t_word.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_word.title, "a".repeat(72));
+    assert!(stored_word.title.chars().count() <= 80);
+
+    // Hard cut at 80 characters when there is no whitespace in the first 80 characters.
+    let no_spaces = "é".repeat(95);
+    let t_hard = engine.create_thread(new_thread(&project.id, "")).unwrap();
+    engine.send(&t_hard.id, msg("m-hard", &no_spaces)).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == t_hard.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+    let stored_hard = engine
+        .with_store(|s| s.thread(&t_hard.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_hard.title, "é".repeat(80));
+    assert_eq!(stored_hard.title.chars().count(), 80);
+    engine.shutdown();
+
+    // 2. Provider title replaces the fallback once; a second provider title is ignored.
+    let tmp2 = tempdir().unwrap();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(GatedTitleProvider {
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+            titles: vec![
+                "Provider Title".to_owned(),
+                "Second Provider Title".to_owned(),
+            ],
+        }),
+    );
+    let store2 = Store::open(tmp2.path(), LockBy::Cli).unwrap();
+    let engine2 = Engine::new(store2, providers).unwrap();
+    let project2 = engine2.add_project(tmp2.path()).unwrap();
+    let sub2 = engine2.subscribe(Caller::Desktop);
+
+    let t_replace = engine2.create_thread(new_thread(&project2.id, "")).unwrap();
+    engine2
+        .send(
+            &t_replace.id,
+            msg("m-rep", "Initial fallback line\nsecond line"),
+        )
+        .unwrap();
+    // Wait until turn has started; fallback title is already stored.
+    {
+        let (lock, cv) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cv.wait(started).unwrap();
+        }
+    }
+    let mid = engine2
+        .with_store(|s| s.thread(&t_replace.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid.title, "Initial fallback line");
+
+    // Release provider to emit two titles.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    recv_until(
+        &sub2,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == t_replace.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+    let after = engine2
+        .with_store(|s| s.thread(&t_replace.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.title, "Provider Title");
+    engine2.shutdown();
+
+    // 3. Owner rename while running prevents a later provider title from overwriting it.
+    let tmp3 = tempdir().unwrap();
+    let gate3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut providers3: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers3.insert(
+        Agent::Claude,
+        Arc::new(GatedTitleProvider {
+            gate: Arc::clone(&gate3),
+            entered: Arc::clone(&entered3),
+            titles: vec!["Late Provider Title".to_owned()],
+        }),
+    );
+    let store3 = Store::open(tmp3.path(), LockBy::Cli).unwrap();
+    let engine3 = Engine::new(store3, providers3).unwrap();
+    let project3 = engine3.add_project(tmp3.path()).unwrap();
+    let sub3 = engine3.subscribe(Caller::Desktop);
+
+    let t_renamed = engine3.create_thread(new_thread(&project3.id, "")).unwrap();
+    engine3
+        .send(&t_renamed.id, msg("m-ren", "Original first message"))
+        .unwrap();
+    {
+        let (lock, cv) = &*entered3;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cv.wait(started).unwrap();
+        }
+    }
+    // Owner renames the thread before the provider reports a title.
+    let renamed = engine3
+        .update_thread(
+            &t_renamed.id,
+            ThreadPatch {
+                title: Some("Owner Chosen Title".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(renamed.title, "Owner Chosen Title");
+
+    {
+        let (lock, cv) = &*gate3;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    recv_until(
+        &sub3,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == t_renamed.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+    let final_thread = engine3
+        .with_store(|s| s.thread(&t_renamed.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_thread.title, "Owner Chosen Title");
+    engine3.shutdown();
 }
