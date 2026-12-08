@@ -3953,7 +3953,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "libc",
+ "relay-core",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "uuid",
 ]
 

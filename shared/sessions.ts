@@ -1,0 +1,266 @@
+/** Shared session wire types mirrored from `crates/relay-agents/src/model.rs`. */
+
+export type Agent = "claude" | "codex" | "antigravity";
+
+export type AccessMode = "read" | "ask" | "edit" | "auto" | "full" | "refuse";
+
+export type ThreadState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "waiting-approval"
+  | "waiting-input"
+  | "failed"
+  | "interrupted";
+
+export type FailureClass =
+  | "usage-limit"
+  | "signed-out"
+  | "provider"
+  | "transport"
+  | "permission"
+  | "validation"
+  | "unknown";
+
+export interface Failure {
+  class: FailureClass;
+  text: string;
+  resetsAt?: number;
+}
+
+export interface Project {
+  id: string;
+  path: string;
+  name: string;
+  phone: boolean;
+  createdAt: number;
+}
+
+export interface Thread {
+  id: string;
+  projectId: string;
+  agent: Agent;
+  accountId?: string;
+  accountName?: string;
+  nativeId?: string;
+  title: string;
+  model?: string;
+  effort?: string;
+  access: AccessMode;
+  state: ThreadState;
+  unread: boolean;
+  pinned: boolean;
+  archived: boolean;
+  error?: Failure;
+  turn: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
+
+export type ToolKind =
+  | "command"
+  | "edit"
+  | "read"
+  | "search"
+  | "fetch"
+  | "mcp"
+  | "subagent"
+  | "think"
+  | "other";
+
+export interface FileDiff {
+  path: string;
+  patch: string;
+  added: number;
+  removed: number;
+}
+
+export type PlanStatus = "pending" | "in-progress" | "completed";
+
+export interface PlanEntry {
+  text: string;
+  status: PlanStatus;
+}
+
+export type ApprovalChoice = "allow-once" | "allow-session" | "deny";
+
+export interface ApprovalOption {
+  id: string;
+  choice: ApprovalChoice;
+}
+
+export type NoticeLevel = "info" | "warning" | "error";
+
+export interface TurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  contextUsed?: number;
+  contextSize?: number;
+}
+
+export type ItemKind =
+  | {
+      type: "user-message";
+      text: string;
+      attachments: string[];
+      clientMsgId?: string;
+    }
+  | {
+      type: "assistant-message";
+      text: string;
+      truncated: boolean;
+    }
+  | {
+      type: "reasoning";
+      text: string;
+      truncated: boolean;
+    }
+  | {
+      type: "tool-call";
+      tool: ToolKind;
+      title: string;
+      input?: string;
+      output?: string;
+      truncated: boolean;
+      exitCode?: number;
+      diffs: FileDiff[];
+    }
+  | {
+      type: "plan";
+      entries: PlanEntry[];
+    }
+  | {
+      type: "approval";
+      tool: string;
+      detail: string;
+      options: ApprovalOption[];
+      decision?: ApprovalChoice;
+    }
+  | {
+      type: "question";
+      prompt: string;
+      choices: string[];
+      answer?: string;
+    }
+  | {
+      type: "notice";
+      level: NoticeLevel;
+      code: string;
+      text: string;
+    }
+  | {
+      type: "turn-summary";
+      durationMs: number;
+      steps: number;
+      files: string[];
+      usage?: TurnUsage;
+    };
+
+export interface ItemBase {
+  id: string;
+  threadId: string;
+  seq: number;
+  turn: number;
+  status: ItemStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type Item = ItemBase & ItemKind;
+
+export type MessageState =
+  "queued" | "started" | "completed" | "failed" | "interrupted";
+
+export interface TurnOptions {
+  model?: string;
+  effort?: string;
+  access: AccessMode;
+}
+
+export interface Message {
+  id: string;
+  threadId: string;
+  text: string;
+  attachments: string[];
+  options: TurnOptions;
+  state: MessageState;
+  itemId?: string;
+  device?: string;
+  createdAt: number;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface Attachment {
+  id: string;
+  threadId: string;
+  name: string;
+  mime: string;
+  bytes: number;
+}
+
+export type Enforcer =
+  "plan-mode" | "sandbox" | "prompts" | "classifier" | "none";
+
+export interface AccessOffer {
+  mode: AccessMode;
+  by: Enforcer;
+}
+
+export interface Capabilities {
+  agent: Agent;
+  access: AccessOffer[];
+  images: boolean;
+  questions: boolean;
+  interrupt: boolean;
+  steer: boolean;
+  resume: boolean;
+  import: boolean;
+  accounts: boolean;
+}
+
+export interface ModelVariant {
+  effort: string;
+  id: string;
+}
+
+export interface Model {
+  id: string;
+  name: string;
+  note?: string;
+  efforts: string[];
+  defaultEffort?: string;
+  isDefault: boolean;
+  variants: ModelVariant[];
+}
+
+export interface Cursor {
+  epoch: string;
+  seq: number;
+}
+
+export type AppendField = "text" | "output";
+
+export type Op =
+  | { op: "thread-upsert"; thread: Thread }
+  | { op: "thread-remove"; id: string }
+  | { op: "project-upsert"; project: Project }
+  | { op: "project-remove"; id: string }
+  | { op: "item-upsert"; item: Item }
+  | {
+      op: "item-append";
+      threadId: string;
+      itemId: string;
+      field: AppendField;
+      chunk: string;
+    }
+  | { op: "item-remove"; threadId: string; itemId: string };
+
+export interface EnvelopeBase {
+  epoch: string;
+  seq: number;
+}
+
+export type Envelope = EnvelopeBase & Op;

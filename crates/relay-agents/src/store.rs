@@ -1,0 +1,1031 @@
+//! Durable SQLite store for Relay agent projects, threads, items, messages and attachments.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use relay_core::clock::now_ms;
+use relay_core::fs_util::{create_new_private, create_private_dir_all, set_mode};
+use relay_core::process_lock::{LockBy, LockInfo, ProcessLock, ProcessLockError};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::model::{
+    AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
+    Project, Thread, ThreadState, TurnOptions, new_id,
+};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+type Migration = (i64, fn(&Transaction<'_>) -> Result<(), StoreError>);
+
+const MIGRATIONS: &[Migration] = &[(1, migrate_v1)];
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("Another Relay process owns the sessions store (pid {}).", .0.pid)]
+    Busy(LockInfo),
+    #[error(
+        "The sessions store schema version {found} is newer than supported version {supported}."
+    )]
+    Newer { found: i64, supported: i64 },
+    #[error("Not found: {0}")]
+    NotFound(&'static str),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("Corrupt store data: {0}")]
+    Corrupt(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewThread {
+    pub project_id: String,
+    pub agent: Agent,
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    pub native_id: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub access: AccessMode,
+}
+
+struct LockGuard(ProcessLock);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+    clock: fn() -> i64,
+    // Declared before `_lock` so SQLite closes before `owner.lock` is released.
+    conn: Mutex<Connection>,
+    _lock: LockGuard,
+}
+
+impl Store {
+    pub fn open(dir: &Path, by: LockBy) -> Result<Store, StoreError> {
+        Store::open_with(dir, by, now_ms)
+    }
+
+    pub fn open_with(dir: &Path, by: LockBy, clock: fn() -> i64) -> Result<Store, StoreError> {
+        create_private_dir_all(dir)?;
+        set_mode(dir, 0o700)?;
+
+        let lock = ProcessLock::new(dir.join("owner.lock"), by);
+        match lock.try_acquire("sessions") {
+            Ok(()) => {}
+            Err(ProcessLockError::Busy(busy)) => return Err(StoreError::Busy(busy.holder)),
+            Err(ProcessLockError::Io(err)) => return Err(StoreError::Io(err)),
+        }
+        let lock = LockGuard(lock);
+
+        let db_path = dir.join("sessions.db");
+        // Create the db file privately before SQLite opens it so `-wal` and `-shm` inherit 0600.
+        match create_new_private(&db_path) {
+            Ok(_file) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+        set_mode(&db_path, 0o600)?;
+
+        let mut conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+
+        migrate(&mut conn)?;
+        tighten_sqlite_sidecars(&db_path)?;
+
+        Ok(Store {
+            dir: dir.to_path_buf(),
+            clock,
+            conn: Mutex::new(conn),
+            _lock: lock,
+        })
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn with_tx<T>(
+        &self,
+        behavior: TransactionBehavior,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(behavior)?;
+        let result = body(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn add_project(&self, path: impl AsRef<Path>) -> Result<Project, StoreError> {
+        let (clean_path, name) = normalize_project_path(path.as_ref());
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if let Some(existing) = tx
+                .query_row(
+                    "SELECT id, path, name, phone, created_at FROM projects WHERE path = ?1",
+                    [&clean_path],
+                    row_to_project,
+                )
+                .optional()?
+            {
+                return Ok(existing);
+            }
+            let project = Project {
+                id: new_id(),
+                path: clean_path,
+                name,
+                phone: false,
+                created_at: (self.clock)(),
+            };
+            tx.execute(
+                "INSERT INTO projects (id, path, name, phone, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    project.id,
+                    project.path,
+                    project.name,
+                    project.phone,
+                    project.created_at
+                ],
+            )?;
+            Ok(project)
+        })
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, path, name, phone, created_at
+                 FROM projects
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_project)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
+        })
+    }
+
+    pub fn set_project_phone(&self, id: &str, phone: bool) -> Result<Project, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE projects SET phone = ?2 WHERE id = ?1",
+                params![id, phone],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("project"));
+            }
+            tx.query_row(
+                "SELECT id, path, name, phone, created_at FROM projects WHERE id = ?1",
+                [id],
+                row_to_project,
+            )
+            .map_err(StoreError::Sql)
+        })
+    }
+
+    pub fn remove_project(&self, id: &str) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let thread_ids = {
+            let mut stmt = tx.prepare("SELECT id FROM threads WHERE project_id = ?1")?;
+            let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let changed = tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound("project"));
+        }
+        tx.commit()?;
+        for thread_id in thread_ids {
+            remove_dir_if_present(&self.thread_attachments_dir(&thread_id))?;
+        }
+        Ok(())
+    }
+
+    pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_project_exists(tx, &new_thread.project_id)?;
+            let now = (self.clock)();
+            let thread = Thread {
+                id: new_id(),
+                project_id: new_thread.project_id,
+                agent: new_thread.agent,
+                account_id: new_thread.account_id,
+                account_name: new_thread.account_name,
+                native_id: new_thread.native_id,
+                title: new_thread.title,
+                model: new_thread.model,
+                effort: new_thread.effort,
+                access: new_thread.access,
+                state: ThreadState::Idle,
+                unread: false,
+                pinned: false,
+                archived: false,
+                error: None,
+                turn: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.execute(
+                "INSERT INTO threads (
+                    id, project_id, agent, account_id, account_name, native_id,
+                    title, model, effort, access, state, unread, pinned, archived,
+                    error_json, turn, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18
+                 )",
+                params![
+                    thread.id,
+                    thread.project_id,
+                    thread.agent.as_str(),
+                    thread.account_id,
+                    thread.account_name,
+                    thread.native_id,
+                    thread.title,
+                    thread.model,
+                    thread.effort,
+                    thread.access.as_str(),
+                    thread.state.as_str(),
+                    thread.unread,
+                    thread.pinned,
+                    thread.archived,
+                    Option::<String>::None,
+                    thread.turn,
+                    thread.created_at,
+                    thread.updated_at,
+                ],
+            )?;
+            Ok(thread)
+        })
+    }
+
+    pub fn thread(&self, id: &str) -> Result<Option<Thread>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| load_thread(tx, id))
+    }
+
+    pub fn threads(&self, include_archived: bool) -> Result<Vec<Thread>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, project_id, agent, account_id, account_name, native_id,
+                        title, model, effort, access, state, unread, pinned, archived,
+                        error_json, turn, created_at, updated_at
+                 FROM threads
+                 WHERE (?1 = 1 OR archived = 0)
+                 ORDER BY updated_at DESC, rowid DESC",
+            )?;
+            let mut rows = stmt.query([i64::from(include_archived)])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_thread(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn save_thread(&self, thread: &Thread) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let error_json = thread
+                .error
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let changed = tx.execute(
+                "UPDATE threads SET
+                    project_id = ?2,
+                    agent = ?3,
+                    account_id = ?4,
+                    account_name = ?5,
+                    native_id = ?6,
+                    title = ?7,
+                    model = ?8,
+                    effort = ?9,
+                    access = ?10,
+                    state = ?11,
+                    unread = ?12,
+                    pinned = ?13,
+                    archived = ?14,
+                    error_json = ?15,
+                    turn = ?16,
+                    updated_at = ?17
+                 WHERE id = ?1",
+                params![
+                    thread.id,
+                    thread.project_id,
+                    thread.agent.as_str(),
+                    thread.account_id,
+                    thread.account_name,
+                    thread.native_id,
+                    thread.title,
+                    thread.model,
+                    thread.effort,
+                    thread.access.as_str(),
+                    thread.state.as_str(),
+                    thread.unread,
+                    thread.pinned,
+                    thread.archived,
+                    error_json,
+                    thread.turn,
+                    thread.updated_at,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, &thread.id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    pub fn remove_thread(&self, id: &str) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound("thread"));
+        }
+        tx.commit()?;
+        remove_dir_if_present(&self.thread_attachments_dir(id))?;
+        Ok(())
+    }
+
+    pub fn append_item(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        kind: ItemKind,
+        status: ItemStatus,
+    ) -> Result<Item, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, thread_id)?;
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE thread_id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            let now = (self.clock)();
+            let kind_type = kind.tag();
+            let kind_json = serde_json::to_string(&kind)?;
+            let item = Item {
+                id: new_id(),
+                thread_id: thread_id.to_owned(),
+                seq,
+                turn,
+                status,
+                kind,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.execute(
+                "INSERT INTO items (
+                    thread_id, seq, id, turn, status, kind_type, kind_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.thread_id,
+                    item.seq,
+                    item.id,
+                    item.turn,
+                    item.status.as_str(),
+                    kind_type,
+                    kind_json,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )?;
+            Ok(item)
+        })
+    }
+
+    pub fn save_item(&self, item: &Item) -> Result<Item, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let kind_type = item.kind.tag();
+            let kind_json = serde_json::to_string(&item.kind)?;
+            let changed = tx.execute(
+                "UPDATE items SET
+                    turn = ?2,
+                    status = ?3,
+                    kind_type = ?4,
+                    kind_json = ?5,
+                    updated_at = ?6
+                 WHERE id = ?1",
+                params![
+                    item.id,
+                    item.turn,
+                    item.status.as_str(),
+                    kind_type,
+                    kind_json,
+                    now,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("item"));
+            }
+            load_item(tx, &item.id)?.ok_or(StoreError::NotFound("item"))
+        })
+    }
+
+    pub fn item(&self, id: &str) -> Result<Option<Item>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| load_item(tx, id))
+    }
+
+    pub fn items(
+        &self,
+        thread_id: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut items = Vec::new();
+            match before {
+                Some(seq_before) => {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, thread_id, seq, turn, status, kind_json, created_at, updated_at
+                         FROM items
+                         WHERE thread_id = ?1 AND seq < ?2
+                         ORDER BY seq DESC
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![thread_id, seq_before, limit])?;
+                    while let Some(row) = rows.next()? {
+                        items.push(row_to_item(row)?);
+                    }
+                }
+                None => {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, thread_id, seq, turn, status, kind_json, created_at, updated_at
+                         FROM items
+                         WHERE thread_id = ?1
+                         ORDER BY seq DESC
+                         LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query(params![thread_id, limit])?;
+                    while let Some(row) = rows.next()? {
+                        items.push(row_to_item(row)?);
+                    }
+                }
+            }
+            items.reverse();
+            Ok(items)
+        })
+    }
+
+    pub fn enqueue(&self, message: Message) -> Result<(Message, bool), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if let Some(existing) = load_message(tx, &message.id)? {
+                return Ok((existing, false));
+            }
+            ensure_thread_exists(tx, &message.thread_id)?;
+            let queue_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(queue_pos), 0) + 1 FROM messages WHERE thread_id = ?1",
+                [&message.thread_id],
+                |row| row.get(0),
+            )?;
+            let attachments_json = serde_json::to_string(&message.attachments)?;
+            let options_json = serde_json::to_string(&message.options)?;
+            tx.execute(
+                "INSERT INTO messages (
+                    id, thread_id, queue_pos, text, attachments_json, options_json,
+                    state, item_id, device, created_at, started_at, ended_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    message.id,
+                    message.thread_id,
+                    queue_pos,
+                    message.text,
+                    attachments_json,
+                    options_json,
+                    message.state.as_str(),
+                    message.item_id,
+                    message.device,
+                    message.created_at,
+                    message.started_at,
+                    message.ended_at,
+                ],
+            )?;
+            Ok((message, true))
+        })
+    }
+
+    pub fn queued(&self, thread_id: &str) -> Result<Vec<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, text, attachments_json, options_json,
+                        state, item_id, device, created_at, started_at, ended_at
+                 FROM messages
+                 WHERE thread_id = ?1 AND state = 'queued'
+                 ORDER BY queue_pos ASC",
+            )?;
+            let mut rows = stmt.query([thread_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_message(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn message(&self, id: &str) -> Result<Option<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| load_message(tx, id))
+    }
+
+    pub fn mark_started(&self, id: &str, item_id: &str) -> Result<Message, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let changed = tx.execute(
+                "UPDATE messages
+                 SET state = 'started', item_id = ?2, started_at = ?3
+                 WHERE id = ?1",
+                params![id, item_id, now],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("message"));
+            }
+            load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
+        })
+    }
+
+    pub fn mark_ended(&self, id: &str, state: MessageState) -> Result<Message, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let changed = tx.execute(
+                "UPDATE messages
+                 SET state = ?2, ended_at = ?3
+                 WHERE id = ?1",
+                params![id, state.as_str(), now],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("message"));
+            }
+            load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
+        })
+    }
+
+    pub fn remove_queued(&self, thread_id: &str, message_id: &str) -> Result<(), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "DELETE FROM messages
+                 WHERE id = ?1 AND thread_id = ?2 AND state = 'queued'",
+                params![message_id, thread_id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("message"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_attachment(
+        &self,
+        thread_id: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<Attachment, StoreError> {
+        let byte_len = i64::try_from(bytes.len())
+            .map_err(|_| StoreError::Corrupt("attachment exceeds i64 byte length".to_owned()))?;
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_exists(&tx, thread_id)?;
+
+        let id = new_id();
+        let attachments_root = self.dir.join("attachments");
+        create_private_dir_all(&attachments_root)?;
+        set_mode(&attachments_root, 0o700)?;
+
+        let thread_dir = attachments_root.join(thread_id);
+        create_private_dir_all(&thread_dir)?;
+        set_mode(&thread_dir, 0o700)?;
+
+        let file_path = thread_dir.join(&id);
+        let mut file = create_new_private(&file_path)?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&file_path);
+            return Err(StoreError::Io(err));
+        }
+        drop(file);
+        set_mode(&file_path, 0o600)?;
+
+        let insert = tx.execute(
+            "INSERT INTO attachments (id, thread_id, name, mime, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, thread_id, name, mime, byte_len],
+        );
+        if let Err(err) = insert {
+            let _ = fs::remove_file(&file_path);
+            return Err(StoreError::Sql(err));
+        }
+        if let Err(err) = tx.commit() {
+            let _ = fs::remove_file(&file_path);
+            return Err(StoreError::Sql(err));
+        }
+
+        Ok(Attachment {
+            id,
+            thread_id: thread_id.to_owned(),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            bytes: byte_len,
+        })
+    }
+
+    pub fn attachment_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        let thread_id = self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT thread_id FROM attachments WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("attachment"))
+        })?;
+        Ok(self.thread_attachments_dir(&thread_id).join(id))
+    }
+
+    pub fn recover(&self) -> Result<Vec<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let changed_threads = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM threads
+                     WHERE state IN ('queued', 'running', 'waiting-approval', 'waiting-input')
+                     ORDER BY updated_at DESC, rowid DESC",
+                )?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            tx.execute(
+                "UPDATE threads
+                 SET state = 'interrupted'
+                 WHERE state IN ('queued', 'running', 'waiting-approval', 'waiting-input')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE messages
+                 SET state = 'interrupted', ended_at = ?1
+                 WHERE state = 'started'",
+                [now],
+            )?;
+            tx.execute(
+                "UPDATE items
+                 SET status = 'cancelled', updated_at = ?1
+                 WHERE status = 'in-progress'",
+                [now],
+            )?;
+            Ok(changed_threads)
+        })
+    }
+
+    fn thread_attachments_dir(&self, thread_id: &str) -> PathBuf {
+        self.dir.join("attachments").join(thread_id)
+    }
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_meta = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    let mut current: i64 = if has_meta {
+        match tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(raw) => {
+                let version = raw
+                    .parse::<i64>()
+                    .map_err(|_| StoreError::Corrupt(format!("invalid schema_version: {raw}")))?;
+                if version > SCHEMA_VERSION {
+                    return Err(StoreError::Newer {
+                        found: version,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+                version
+            }
+            None => 0,
+        }
+    } else {
+        0
+    };
+
+    for &(version, step) in MIGRATIONS {
+        if version > current {
+            step(&tx)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [version.to_string()],
+            )?;
+            current = version;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v1(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+             key   TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+
+         CREATE TABLE projects (
+             id         TEXT PRIMARY KEY,
+             path       TEXT NOT NULL UNIQUE,
+             name       TEXT NOT NULL,
+             phone      INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE threads (
+             id           TEXT PRIMARY KEY,
+             project_id   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+             agent        TEXT NOT NULL,
+             account_id   TEXT,
+             account_name TEXT,
+             native_id    TEXT,
+             title        TEXT NOT NULL,
+             model        TEXT,
+             effort       TEXT,
+             access       TEXT NOT NULL,
+             state        TEXT NOT NULL,
+             unread       INTEGER NOT NULL DEFAULT 0,
+             pinned       INTEGER NOT NULL DEFAULT 0,
+             archived     INTEGER NOT NULL DEFAULT 0,
+             error_json   TEXT,
+             turn         INTEGER NOT NULL DEFAULT 0,
+             created_at   INTEGER NOT NULL,
+             updated_at   INTEGER NOT NULL
+         );
+         CREATE INDEX idx_threads_project ON threads(project_id);
+         CREATE INDEX idx_threads_updated ON threads(updated_at DESC);
+
+         CREATE TABLE items (
+             thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+             seq        INTEGER NOT NULL,
+             id         TEXT NOT NULL UNIQUE,
+             turn       INTEGER NOT NULL,
+             status     TEXT NOT NULL,
+             kind_type  TEXT NOT NULL,
+             kind_json  TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (thread_id, seq)
+         );
+
+         CREATE TABLE messages (
+             id               TEXT PRIMARY KEY,
+             thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+             queue_pos        INTEGER NOT NULL,
+             text             TEXT NOT NULL,
+             attachments_json TEXT NOT NULL,
+             options_json     TEXT NOT NULL,
+             state            TEXT NOT NULL,
+             item_id          TEXT,
+             device           TEXT,
+             created_at       INTEGER NOT NULL,
+             started_at       INTEGER,
+             ended_at         INTEGER
+         );
+         CREATE INDEX idx_messages_thread_queue ON messages(thread_id, queue_pos);
+
+         CREATE TABLE attachments (
+             id        TEXT PRIMARY KEY,
+             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+             name      TEXT NOT NULL,
+             mime      TEXT NOT NULL,
+             bytes     INTEGER NOT NULL
+         );
+         CREATE INDEX idx_attachments_thread ON attachments(thread_id);",
+    )?;
+    Ok(())
+}
+
+fn tighten_sqlite_sidecars(db_path: &Path) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = OsString::from(db_path.as_os_str());
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if sidecar.exists() {
+            set_mode(&sidecar, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
+fn normalize_project_path(path: &Path) -> (String, String) {
+    let raw = path.to_string_lossy();
+    let trimmed = trim_trailing_seps(&raw);
+    let name = Path::new(trimmed)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| trimmed.to_owned());
+    (trimmed.to_owned(), name)
+}
+
+fn trim_trailing_seps(raw: &str) -> &str {
+    let mut s = raw;
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn ensure_project_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    tx.query_row("SELECT 1 FROM projects WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .ok_or(StoreError::NotFound("project"))
+}
+
+fn ensure_thread_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    tx.query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .ok_or(StoreError::NotFound("thread"))
+}
+
+fn parse_agent(value: &str) -> Result<Agent, StoreError> {
+    match value {
+        "claude" => Ok(Agent::Claude),
+        "codex" => Ok(Agent::Codex),
+        "antigravity" => Ok(Agent::Antigravity),
+        other => Err(StoreError::Corrupt(format!("unknown agent: {other}"))),
+    }
+}
+
+fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        phone: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, project_id, agent, account_id, account_name, native_id,
+                title, model, effort, access, state, unread, pinned, archived,
+                error_json, turn, created_at, updated_at
+         FROM threads
+         WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_thread(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
+    let agent_str: String = row.get(2)?;
+    let access_str: String = row.get(9)?;
+    let state_str: String = row.get(10)?;
+    let error_json: Option<String> = row.get(14)?;
+
+    let agent = parse_agent(&agent_str)?;
+    let access = AccessMode::parse(&access_str)
+        .ok_or_else(|| StoreError::Corrupt(format!("unknown access mode: {access_str}")))?;
+    let state = ThreadState::parse(&state_str)
+        .ok_or_else(|| StoreError::Corrupt(format!("unknown thread state: {state_str}")))?;
+    let error: Option<Failure> = error_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+
+    Ok(Thread {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        agent,
+        account_id: row.get(3)?,
+        account_name: row.get(4)?,
+        native_id: row.get(5)?,
+        title: row.get(6)?,
+        model: row.get(7)?,
+        effort: row.get(8)?,
+        access,
+        state,
+        unread: row.get(11)?,
+        pinned: row.get(12)?,
+        archived: row.get(13)?,
+        error,
+        turn: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+    })
+}
+
+fn load_item(tx: &Transaction<'_>, id: &str) -> Result<Option<Item>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, thread_id, seq, turn, status, kind_json, created_at, updated_at
+         FROM items
+         WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_item(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_item(row: &Row<'_>) -> Result<Item, StoreError> {
+    let status_str: String = row.get(4)?;
+    let kind_json: String = row.get(5)?;
+    let status = ItemStatus::parse(&status_str)
+        .ok_or_else(|| StoreError::Corrupt(format!("unknown item status: {status_str}")))?;
+    let kind: ItemKind = serde_json::from_str(&kind_json)?;
+
+    Ok(Item {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        seq: row.get(2)?,
+        turn: row.get(3)?,
+        status,
+        kind,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn load_message(tx: &Transaction<'_>, id: &str) -> Result<Option<Message>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, thread_id, text, attachments_json, options_json,
+                state, item_id, device, created_at, started_at, ended_at
+         FROM messages
+         WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_message(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_message(row: &Row<'_>) -> Result<Message, StoreError> {
+    let attachments_json: String = row.get(3)?;
+    let options_json: String = row.get(4)?;
+    let state_str: String = row.get(5)?;
+
+    let attachments: Vec<String> = serde_json::from_str(&attachments_json)?;
+    let options: TurnOptions = serde_json::from_str(&options_json)?;
+    let state = MessageState::parse(&state_str)
+        .ok_or_else(|| StoreError::Corrupt(format!("unknown message state: {state_str}")))?;
+
+    Ok(Message {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        text: row.get(2)?,
+        attachments,
+        options,
+        state,
+        item_id: row.get(6)?,
+        device: row.get(7)?,
+        created_at: row.get(8)?,
+        started_at: row.get(9)?,
+        ended_at: row.get(10)?,
+    })
+}

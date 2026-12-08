@@ -1,0 +1,741 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use relay_agents::model::{
+    AccessMode, Agent, Failure, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Message,
+    MessageState, ThreadState, TurnOptions, capped,
+};
+use relay_agents::store::{NewThread, Store, StoreError};
+use relay_core::process_lock::LockBy;
+use tempfile::tempdir;
+
+thread_local! {
+    static TEST_NOW: Cell<i64> = const { Cell::new(1_750_000_000_000) };
+}
+
+fn set_clock(ms: i64) {
+    TEST_NOW.with(|cell| cell.set(ms));
+}
+
+fn advance_clock(delta_ms: i64) -> i64 {
+    TEST_NOW.with(|cell| {
+        let next = cell.get() + delta_ms;
+        cell.set(next);
+        next
+    })
+}
+
+fn test_clock() -> i64 {
+    TEST_NOW.with(Cell::get)
+}
+
+fn open_test_store(dir: &Path) -> Store {
+    Store::open_with(dir, LockBy::Cli, test_clock).unwrap()
+}
+
+fn new_thread(project_id: &str, agent: Agent, title: &str) -> NewThread {
+    NewThread {
+        project_id: project_id.to_string(),
+        agent,
+        account_id: (agent == Agent::Claude).then(|| "acct-1".to_string()),
+        account_name: (agent == Agent::Claude).then(|| "Personal".to_string()),
+        native_id: None,
+        title: title.to_string(),
+        model: Some("model-a".to_string()),
+        effort: Some("medium".to_string()),
+        access: AccessMode::Edit,
+    }
+}
+
+fn sample_message(id: &str, thread_id: &str, text: &str, created_at: i64) -> Message {
+    Message {
+        id: id.to_string(),
+        thread_id: thread_id.to_string(),
+        text: text.to_string(),
+        attachments: vec![],
+        options: TurnOptions {
+            model: Some("model-a".to_string()),
+            effort: None,
+            access: AccessMode::Ask,
+        },
+        state: MessageState::Queued,
+        item_id: None,
+        device: None,
+        created_at,
+        started_at: None,
+        ended_at: None,
+    }
+}
+
+#[test]
+fn store_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Store>();
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_database_wal_shm_and_attachments_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("sessions-data");
+    set_clock(1_750_000_000_000);
+    let store = Store::open_with(&dir, LockBy::App, test_clock).unwrap();
+
+    let proj = store.add_project("/tmp/private-proj").unwrap();
+    let thread = store
+        .create_thread(new_thread(&proj.id, Agent::Claude, "Secret"))
+        .unwrap();
+    let att = store
+        .add_attachment(&thread.id, "note.txt", "text/plain", b"classified")
+        .unwrap();
+    let att_path = store.attachment_path(&att.id).unwrap();
+
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    assert_eq!(mode(&dir), 0o700, "store dir must be 0700");
+    assert_eq!(
+        mode(&dir.join("sessions.db")),
+        0o600,
+        "sessions.db must be 0600"
+    );
+    assert_eq!(
+        mode(&dir.join("owner.lock")),
+        0o600,
+        "owner.lock must be 0600"
+    );
+    for sidecar in ["sessions.db-wal", "sessions.db-shm"] {
+        let path = dir.join(sidecar);
+        assert!(
+            path.exists(),
+            "{sidecar} must exist while WAL connection is open"
+        );
+        assert_eq!(
+            mode(&path) & 0o077,
+            0,
+            "{sidecar} must not be group/world accessible, got {:o}",
+            mode(&path)
+        );
+    }
+    assert_eq!(
+        mode(&dir.join("attachments")),
+        0o700,
+        "attachments dir must be 0700"
+    );
+    assert_eq!(
+        mode(&dir.join("attachments").join(&thread.id)),
+        0o700,
+        "thread attachments dir must be 0700"
+    );
+    assert_eq!(mode(&att_path), 0o600, "attachment file must be 0600");
+}
+
+#[test]
+fn second_open_is_busy_until_first_is_dropped() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("locked");
+
+    let first = Store::open(&dir, LockBy::App).unwrap();
+    let second = Store::open(&dir, LockBy::Cli);
+    assert!(
+        matches!(second, Err(StoreError::Busy(_))),
+        "expected Busy while first store is alive"
+    );
+
+    drop(first);
+
+    let reopened = Store::open(&dir, LockBy::Cli).unwrap();
+    assert!(reopened.projects().unwrap().is_empty());
+}
+
+#[test]
+fn newer_schema_version_fails_with_newer_and_releases_lock() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("future");
+
+    {
+        let _store = open_test_store(&dir);
+    }
+
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute(
+        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let err = Store::open_with(&dir, LockBy::Cli, test_clock)
+        .err()
+        .expect("expected Newer error");
+    assert!(
+        matches!(
+            err,
+            StoreError::Newer {
+                found: 2,
+                supported: 1
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Owner lock must have been released after the failed open.
+    assert!(!dir.join("owner.lock").exists());
+}
+
+#[test]
+fn add_project_deduplicates_path_and_sets_folder_name() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_000);
+    let store = open_test_store(tmp.path());
+
+    let p1 = store.add_project("/Users/me/projects/relay").unwrap();
+    assert_eq!(p1.path, "/Users/me/projects/relay");
+    assert_eq!(p1.name, "relay");
+    assert!(!p1.phone);
+    assert_eq!(p1.created_at, 1_000);
+    assert_eq!(p1.id.len(), 32);
+
+    advance_clock(500);
+    let p2 = store.add_project("/Users/me/projects/relay").unwrap();
+    assert_eq!(p1, p2);
+
+    let p2_slash = store.add_project("/Users/me/projects/relay/").unwrap();
+    assert_eq!(p1, p2_slash);
+
+    let updated = store.set_project_phone(&p1.id, true).unwrap();
+    assert!(updated.phone);
+
+    let all = store.projects().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0], updated);
+}
+
+#[test]
+fn remove_project_cascades_threads_items_messages_and_attachment_files() {
+    let tmp = tempdir().unwrap();
+    set_clock(2_000);
+    let store = open_test_store(tmp.path());
+
+    let p1 = store.add_project("/tmp/alpha").unwrap();
+    let p2 = store.add_project("/tmp/beta").unwrap();
+
+    let t1 = store
+        .create_thread(new_thread(&p1.id, Agent::Claude, "Alpha work"))
+        .unwrap();
+    let t2 = store
+        .create_thread(new_thread(&p2.id, Agent::Codex, "Beta work"))
+        .unwrap();
+
+    let i1 = store
+        .append_item(
+            &t1.id,
+            1,
+            ItemKind::UserMessage {
+                text: "hi".to_string(),
+                attachments: vec![],
+                client_msg_id: None,
+            },
+            ItemStatus::Completed,
+        )
+        .unwrap();
+    let (m1, inserted) = store
+        .enqueue(sample_message("msg-a", &t1.id, "queued", 2_100))
+        .unwrap();
+    assert!(inserted);
+    let a1 = store
+        .add_attachment(&t1.id, "img.png", "image/png", b"\x89PNG\r\n")
+        .unwrap();
+    let a1_path = store.attachment_path(&a1.id).unwrap();
+    assert!(a1_path.is_file());
+    assert_eq!(fs::read(&a1_path).unwrap(), b"\x89PNG\r\n");
+
+    let a2 = store
+        .add_attachment(&t2.id, "keep.txt", "text/plain", b"keep")
+        .unwrap();
+    let a2_path = store.attachment_path(&a2.id).unwrap();
+    assert!(a2_path.is_file());
+
+    store.remove_project(&p1.id).unwrap();
+
+    assert_eq!(store.projects().unwrap(), vec![p2]);
+    assert_eq!(store.thread(&t1.id).unwrap(), None);
+    assert_eq!(store.item(&i1.id).unwrap(), None);
+    assert!(store.items(&t1.id, None, 10).unwrap().is_empty());
+    assert_eq!(store.message(&m1.id).unwrap(), None);
+    assert!(store.queued(&t1.id).unwrap().is_empty());
+    assert!(matches!(
+        store.attachment_path(&a1.id),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(!a1_path.exists());
+    assert!(!tmp.path().join("attachments").join(&t1.id).exists());
+
+    // Other project's data and files stay untouched.
+    assert!(store.thread(&t2.id).unwrap().is_some());
+    assert!(a2_path.is_file());
+
+    // Removing a single thread also removes its attachment files.
+    store.remove_thread(&t2.id).unwrap();
+    assert_eq!(store.thread(&t2.id).unwrap(), None);
+    assert!(!a2_path.exists());
+    assert!(!tmp.path().join("attachments").join(&t2.id).exists());
+}
+
+#[test]
+fn threads_order_by_updated_at_desc_and_filter_archived() {
+    let tmp = tempdir().unwrap();
+    set_clock(10_000);
+    let store = open_test_store(tmp.path());
+    let proj = store.add_project("/tmp/repo").unwrap();
+
+    let mut t1 = store
+        .create_thread(new_thread(&proj.id, Agent::Claude, "First"))
+        .unwrap();
+    advance_clock(1_000);
+    let mut t2 = store
+        .create_thread(new_thread(&proj.id, Agent::Codex, "Second"))
+        .unwrap();
+    advance_clock(1_000);
+    let t3 = store
+        .create_thread(new_thread(&proj.id, Agent::Antigravity, "Third"))
+        .unwrap();
+
+    // Initially newest first: t3, t2, t1.
+    let ids: Vec<String> = store
+        .threads(false)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, vec![t3.id.clone(), t2.id.clone(), t1.id.clone()]);
+
+    // Pinning or renaming without changing updated_at preserves updated_at, created_at, and order.
+    advance_clock(1_000);
+    t1.title = "First renamed".to_string();
+    t1.pinned = true;
+    t1.created_at = 999; // must be ignored by save_thread
+    let saved_t1 = store.save_thread(&t1).unwrap();
+    assert_eq!(saved_t1.updated_at, 10_000);
+    assert_eq!(saved_t1.created_at, 10_000);
+    assert!(saved_t1.pinned);
+    assert_eq!(store.thread(&t1.id).unwrap(), Some(saved_t1.clone()));
+    let unchanged_order: Vec<String> = store
+        .threads(false)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        unchanged_order,
+        vec![t3.id.clone(), t2.id.clone(), t1.id.clone()]
+    );
+
+    // Updating t1 with a caller-supplied updated_at writes that exact value and reorders the list.
+    t1 = saved_t1;
+    t1.updated_at = 15_000;
+    t1.error = Some(Failure {
+        class: FailureClass::Provider,
+        text: "boom".to_string(),
+        resets_at: Some(99_999),
+    });
+    let saved_t1 = store.save_thread(&t1).unwrap();
+    assert_eq!(saved_t1.updated_at, 15_000);
+    assert_eq!(store.thread(&t1.id).unwrap(), Some(saved_t1.clone()));
+
+    // Archive t2 without changing its updated_at.
+    advance_clock(1_000);
+    t2.archived = true;
+    let saved_t2 = store.save_thread(&t2).unwrap();
+    assert_eq!(saved_t2.updated_at, 11_000);
+
+    let active_ids: Vec<String> = store
+        .threads(false)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(active_ids, vec![t1.id.clone(), t3.id.clone()]);
+
+    let all_ids: Vec<String> = store
+        .threads(true)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(all_ids, vec![t1.id, t3.id, t2.id]);
+}
+
+#[test]
+fn append_item_assigns_sequential_seq_and_items_pages_oldest_first() {
+    let tmp = tempdir().unwrap();
+    set_clock(20_000);
+    let store = open_test_store(tmp.path());
+    let proj = store.add_project("/tmp/repo").unwrap();
+    let t1 = store
+        .create_thread(new_thread(&proj.id, Agent::Claude, "Main"))
+        .unwrap();
+    let t2 = store
+        .create_thread(new_thread(&proj.id, Agent::Codex, "Other"))
+        .unwrap();
+
+    let mut created = Vec::new();
+    for idx in 1..=5 {
+        advance_clock(10);
+        let item = store
+            .append_item(
+                &t1.id,
+                1,
+                ItemKind::AssistantMessage {
+                    text: format!("msg {idx}"),
+                    truncated: false,
+                },
+                ItemStatus::Completed,
+            )
+            .unwrap();
+        assert_eq!(item.seq, idx);
+        created.push(item);
+    }
+
+    // Separate thread starts its own seq at 1.
+    let other_item = store
+        .append_item(
+            &t2.id,
+            1,
+            ItemKind::Reasoning {
+                text: "thinking".to_string(),
+                truncated: false,
+            },
+            ItemStatus::InProgress,
+        )
+        .unwrap();
+    assert_eq!(other_item.seq, 1);
+
+    // save_item updates by id and bumps updated_at.
+    advance_clock(100);
+    let mut edited = created[2].clone();
+    edited.status = ItemStatus::Failed;
+    edited.kind = ItemKind::AssistantMessage {
+        text: "msg 3 edited".to_string(),
+        truncated: true,
+    };
+    let saved = store.save_item(&edited).unwrap();
+    assert_eq!(saved.updated_at, test_clock());
+    assert_eq!(store.item(&saved.id).unwrap(), Some(saved));
+
+    // Paging: last 2 of all -> [4, 5].
+    let page1 = store.items(&t1.id, None, 2).unwrap();
+    assert_eq!(page1.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![4, 5]);
+
+    // Last 2 below seq 4 -> [2, 3].
+    let page2 = store.items(&t1.id, Some(4), 2).unwrap();
+    assert_eq!(page2.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![2, 3]);
+
+    // Last 2 below seq 2 -> [1].
+    let page3 = store.items(&t1.id, Some(2), 2).unwrap();
+    assert_eq!(page3.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![1]);
+
+    // Below seq 1 -> [].
+    assert!(store.items(&t1.id, Some(1), 2).unwrap().is_empty());
+
+    // Limit 0 -> [].
+    assert!(store.items(&t1.id, None, 0).unwrap().is_empty());
+}
+
+#[test]
+fn enqueue_deduplicates_id_and_preserves_queue_order() {
+    let tmp = tempdir().unwrap();
+    set_clock(30_000);
+    let store = open_test_store(tmp.path());
+    let proj = store.add_project("/tmp/repo").unwrap();
+    let thread = store
+        .create_thread(new_thread(&proj.id, Agent::Codex, "Queue"))
+        .unwrap();
+
+    let first = sample_message("client-1", &thread.id, "first text", 30_001);
+    let (stored, inserted) = store.enqueue(first.clone()).unwrap();
+    assert!(inserted);
+    assert_eq!(stored, first);
+
+    // Same id with different text returns the stored message and false.
+    let dup = sample_message("client-1", &thread.id, "CHANGED TEXT", 30_999);
+    let (returned, inserted_again) = store.enqueue(dup).unwrap();
+    assert!(!inserted_again);
+    assert_eq!(returned, first);
+
+    let second = sample_message("client-2", &thread.id, "second text", 30_002);
+    let (_, inserted2) = store.enqueue(second.clone()).unwrap();
+    assert!(inserted2);
+
+    let queued = store.queued(&thread.id).unwrap();
+    assert_eq!(
+        queued.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["client-1", "client-2"]
+    );
+
+    advance_clock(500);
+    let started = store.mark_started("client-1", "item-abc").unwrap();
+    assert_eq!(started.state, MessageState::Started);
+    assert_eq!(started.item_id.as_deref(), Some("item-abc"));
+    assert_eq!(started.started_at, Some(30_500));
+
+    // Started message is no longer in queued().
+    let remaining = store.queued(&thread.id).unwrap();
+    assert_eq!(
+        remaining.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["client-2"]
+    );
+
+    advance_clock(500);
+    let ended = store
+        .mark_ended("client-1", MessageState::Completed)
+        .unwrap();
+    assert_eq!(ended.state, MessageState::Completed);
+    assert_eq!(ended.ended_at, Some(31_000));
+}
+
+#[test]
+fn remove_queued_deletes_only_queued_message_in_matching_thread() {
+    let tmp = tempdir().unwrap();
+    set_clock(35_000);
+    let store = open_test_store(tmp.path());
+    let proj = store.add_project("/tmp/repo").unwrap();
+    let t1 = store
+        .create_thread(new_thread(&proj.id, Agent::Claude, "One"))
+        .unwrap();
+    let t2 = store
+        .create_thread(new_thread(&proj.id, Agent::Codex, "Two"))
+        .unwrap();
+
+    store
+        .enqueue(sample_message("q1", &t1.id, "queued one", 35_001))
+        .unwrap();
+    store
+        .enqueue(sample_message("q2", &t1.id, "queued two", 35_002))
+        .unwrap();
+    store
+        .enqueue(sample_message("started", &t1.id, "in flight", 35_003))
+        .unwrap();
+    store.mark_started("started", "item-1").unwrap();
+    store
+        .enqueue(sample_message("done", &t1.id, "finished", 35_004))
+        .unwrap();
+    store.mark_ended("done", MessageState::Completed).unwrap();
+    store
+        .enqueue(sample_message("other-q", &t2.id, "other thread", 35_005))
+        .unwrap();
+
+    // Missing id -> NotFound.
+    assert!(matches!(
+        store.remove_queued(&t1.id, "missing"),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Wrong thread -> NotFound and leaves other thread's queued message intact.
+    assert!(matches!(
+        store.remove_queued(&t1.id, "other-q"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(store.queued(&t2.id).unwrap().len(), 1);
+
+    // Non-queued messages -> NotFound and left intact.
+    assert!(matches!(
+        store.remove_queued(&t1.id, "started"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.remove_queued(&t1.id, "done"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(store.message("started").unwrap().is_some());
+    assert!(store.message("done").unwrap().is_some());
+
+    // Queued message in matching thread -> deleted.
+    store.remove_queued(&t1.id, "q1").unwrap();
+    assert_eq!(store.message("q1").unwrap(), None);
+    assert_eq!(
+        store
+            .queued(&t1.id)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q2"]
+    );
+
+    // Deleting again -> NotFound.
+    assert!(matches!(
+        store.remove_queued(&t1.id, "q1"),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn recover_interrupts_active_threads_and_started_messages_and_cancels_in_progress_items() {
+    let tmp = tempdir().unwrap();
+    set_clock(40_000);
+    let store = open_test_store(tmp.path());
+    let proj = store.add_project("/tmp/repo").unwrap();
+
+    let all_states = [
+        ThreadState::Idle,
+        ThreadState::Queued,
+        ThreadState::Running,
+        ThreadState::WaitingApproval,
+        ThreadState::WaitingInput,
+        ThreadState::Failed,
+        ThreadState::Interrupted,
+    ];
+
+    let mut threads_by_state = Vec::new();
+    for state in all_states {
+        advance_clock(100);
+        let mut t = store
+            .create_thread(new_thread(&proj.id, Agent::Claude, state.as_str()))
+            .unwrap();
+        t.state = state;
+        let t = store.save_thread(&t).unwrap();
+        threads_by_state.push((state, t));
+    }
+
+    let running_id = &threads_by_state[2].1.id;
+
+    let item_in_progress = store
+        .append_item(
+            running_id,
+            1,
+            ItemKind::AssistantMessage {
+                text: "partial".to_string(),
+                truncated: false,
+            },
+            ItemStatus::InProgress,
+        )
+        .unwrap();
+    let item_completed = store
+        .append_item(
+            running_id,
+            1,
+            ItemKind::AssistantMessage {
+                text: "done".to_string(),
+                truncated: false,
+            },
+            ItemStatus::Completed,
+        )
+        .unwrap();
+    let item_failed = store
+        .append_item(
+            running_id,
+            1,
+            ItemKind::AssistantMessage {
+                text: "err".to_string(),
+                truncated: false,
+            },
+            ItemStatus::Failed,
+        )
+        .unwrap();
+
+    store
+        .enqueue(sample_message("m-started", running_id, "running", 40_001))
+        .unwrap();
+    store
+        .mark_started("m-started", &item_in_progress.id)
+        .unwrap();
+
+    store
+        .enqueue(sample_message("m-queued", running_id, "waiting", 40_002))
+        .unwrap();
+
+    store
+        .enqueue(sample_message("m-done", running_id, "finished", 40_003))
+        .unwrap();
+    store.mark_ended("m-done", MessageState::Completed).unwrap();
+
+    advance_clock(5_000);
+    let changed = store.recover().unwrap();
+
+    let expected_changed: HashSet<String> = [
+        threads_by_state[1].1.id.clone(), // Queued
+        threads_by_state[2].1.id.clone(), // Running
+        threads_by_state[3].1.id.clone(), // WaitingApproval
+        threads_by_state[4].1.id.clone(), // WaitingInput
+    ]
+    .into_iter()
+    .collect();
+    let actual_changed: HashSet<String> = changed.iter().cloned().collect();
+    assert_eq!(actual_changed, expected_changed);
+    assert_eq!(changed.len(), 4);
+
+    // Check every thread's post-recovery state and unchanged updated_at.
+    for (initial, t) in &threads_by_state {
+        let after = store.thread(&t.id).unwrap().unwrap();
+        let expected = match initial {
+            ThreadState::Queued
+            | ThreadState::Running
+            | ThreadState::WaitingApproval
+            | ThreadState::WaitingInput => ThreadState::Interrupted,
+            other => *other,
+        };
+        assert_eq!(after.state, expected, "initial state {initial:?}");
+        assert_eq!(
+            after.updated_at, t.updated_at,
+            "recover must not change updated_at for {initial:?}"
+        );
+    }
+
+    // Started message -> Interrupted with ended_at set; Queued stays Queued; Completed stays Completed.
+    let m_started = store.message("m-started").unwrap().unwrap();
+    assert_eq!(m_started.state, MessageState::Interrupted);
+    assert_eq!(m_started.ended_at, Some(test_clock()));
+
+    let m_queued = store.message("m-queued").unwrap().unwrap();
+    assert_eq!(m_queued.state, MessageState::Queued);
+    assert_eq!(
+        store.queued(running_id).unwrap().len(),
+        1,
+        "queued message must stay queued"
+    );
+
+    let m_done = store.message("m-done").unwrap().unwrap();
+    assert_eq!(m_done.state, MessageState::Completed);
+
+    // InProgress item -> Cancelled with updated_at bumped; Completed and Failed stay as-is.
+    let after_in_progress = store.item(&item_in_progress.id).unwrap().unwrap();
+    assert_eq!(after_in_progress.status, ItemStatus::Cancelled);
+    assert_eq!(after_in_progress.updated_at, test_clock());
+    let after_completed = store.item(&item_completed.id).unwrap().unwrap();
+    assert_eq!(after_completed.status, ItemStatus::Completed);
+    assert_eq!(after_completed.updated_at, item_completed.updated_at);
+    let after_failed = store.item(&item_failed.id).unwrap().unwrap();
+    assert_eq!(after_failed.status, ItemStatus::Failed);
+    assert_eq!(after_failed.updated_at, item_failed.updated_at);
+
+    // Running recover a second time is a no-op.
+    assert!(store.recover().unwrap().is_empty());
+}
+
+#[test]
+fn capped_cuts_on_char_boundary_and_reports_truncation() {
+    assert_eq!(MAX_OUTPUT, 64 * 1024);
+    assert_eq!(MAX_TEXT, 256 * 1024);
+
+    assert_eq!(capped("hello", 10), ("hello".to_string(), false));
+    assert_eq!(capped("hello", 5), ("hello".to_string(), false));
+    assert_eq!(capped("hello", 3), ("hel".to_string(), true));
+    assert_eq!(capped("", 0), ("".to_string(), false));
+    assert_eq!(capped("a", 0), ("".to_string(), true));
+
+    // Multi-byte UTF-8: 'a' (1) + 'ğ' (2) + '😀' (4) + '中' (3) = 10 bytes.
+    let text = "ağ😀中";
+    assert_eq!(text.len(), 10);
+    assert_eq!(capped(text, 10), ("ağ😀中".to_string(), false));
+    assert_eq!(capped(text, 9), ("ağ😀".to_string(), true));
+    assert_eq!(capped(text, 7), ("ağ😀".to_string(), true));
+    assert_eq!(capped(text, 6), ("ağ".to_string(), true));
+    assert_eq!(capped(text, 3), ("ağ".to_string(), true));
+    assert_eq!(capped(text, 2), ("a".to_string(), true));
+    assert_eq!(capped(text, 1), ("a".to_string(), true));
+    assert_eq!(capped("😀", 2), ("".to_string(), true));
+}

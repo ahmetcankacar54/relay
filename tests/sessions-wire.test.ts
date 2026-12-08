@@ -1,0 +1,594 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { z } from "zod";
+import type {
+  AccessMode,
+  AccessOffer,
+  Agent,
+  AppendField,
+  ApprovalChoice,
+  ApprovalOption,
+  Attachment,
+  Capabilities,
+  Cursor,
+  Enforcer,
+  Envelope,
+  EnvelopeBase,
+  Failure,
+  FailureClass,
+  FileDiff,
+  Item,
+  ItemBase,
+  ItemKind,
+  ItemStatus,
+  Message,
+  MessageState,
+  Model,
+  ModelVariant,
+  NoticeLevel,
+  Op,
+  PlanEntry,
+  PlanStatus,
+  Project,
+  Thread,
+  ThreadState,
+  ToolKind,
+  TurnOptions,
+  TurnUsage,
+} from "../shared/sessions";
+
+const agentSchema = z.enum(["claude", "codex", "antigravity"]);
+
+const accessModeSchema = z.enum([
+  "read",
+  "ask",
+  "edit",
+  "auto",
+  "full",
+  "refuse",
+]);
+
+const threadStateSchema = z.enum([
+  "idle",
+  "queued",
+  "running",
+  "waiting-approval",
+  "waiting-input",
+  "failed",
+  "interrupted",
+]);
+
+const failureClassSchema = z.enum([
+  "usage-limit",
+  "signed-out",
+  "provider",
+  "transport",
+  "permission",
+  "validation",
+  "unknown",
+]);
+
+const failureSchema = z.strictObject({
+  class: failureClassSchema,
+  text: z.string(),
+  resetsAt: z.number().int().optional(),
+});
+
+const projectSchema = z.strictObject({
+  id: z.string(),
+  path: z.string(),
+  name: z.string(),
+  phone: z.boolean(),
+  createdAt: z.number().int(),
+});
+
+const threadSchema = z.strictObject({
+  id: z.string(),
+  projectId: z.string(),
+  agent: agentSchema,
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  nativeId: z.string().optional(),
+  title: z.string(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  access: accessModeSchema,
+  state: threadStateSchema,
+  unread: z.boolean(),
+  pinned: z.boolean(),
+  archived: z.boolean(),
+  error: failureSchema.optional(),
+  turn: z.number().int(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+
+const itemStatusSchema = z.enum([
+  "in-progress",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+const toolKindSchema = z.enum([
+  "command",
+  "edit",
+  "read",
+  "search",
+  "fetch",
+  "mcp",
+  "subagent",
+  "think",
+  "other",
+]);
+
+const fileDiffSchema = z.strictObject({
+  path: z.string(),
+  patch: z.string(),
+  added: z.number().int().nonnegative(),
+  removed: z.number().int().nonnegative(),
+});
+
+const planStatusSchema = z.enum(["pending", "in-progress", "completed"]);
+
+const planEntrySchema = z.strictObject({
+  text: z.string(),
+  status: planStatusSchema,
+});
+
+const approvalChoiceSchema = z.enum(["allow-once", "allow-session", "deny"]);
+
+const approvalOptionSchema = z.strictObject({
+  id: z.string(),
+  choice: approvalChoiceSchema,
+});
+
+const noticeLevelSchema = z.enum(["info", "warning", "error"]);
+
+const turnUsageSchema = z.strictObject({
+  inputTokens: z.number().int().optional(),
+  outputTokens: z.number().int().optional(),
+  contextUsed: z.number().int().optional(),
+  contextSize: z.number().int().optional(),
+});
+
+const itemKindSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("user-message"),
+    text: z.string(),
+    attachments: z.array(z.string()),
+    clientMsgId: z.string().optional(),
+  }),
+  z.strictObject({
+    type: z.literal("assistant-message"),
+    text: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    type: z.literal("reasoning"),
+    text: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    type: z.literal("tool-call"),
+    tool: toolKindSchema,
+    title: z.string(),
+    input: z.string().optional(),
+    output: z.string().optional(),
+    truncated: z.boolean(),
+    exitCode: z.number().int().optional(),
+    diffs: z.array(fileDiffSchema),
+  }),
+  z.strictObject({
+    type: z.literal("plan"),
+    entries: z.array(planEntrySchema),
+  }),
+  z.strictObject({
+    type: z.literal("approval"),
+    tool: z.string(),
+    detail: z.string(),
+    options: z.array(approvalOptionSchema),
+    decision: approvalChoiceSchema.optional(),
+  }),
+  z.strictObject({
+    type: z.literal("question"),
+    prompt: z.string(),
+    choices: z.array(z.string()),
+    answer: z.string().optional(),
+  }),
+  z.strictObject({
+    type: z.literal("notice"),
+    level: noticeLevelSchema,
+    code: z.string(),
+    text: z.string(),
+  }),
+  z.strictObject({
+    type: z.literal("turn-summary"),
+    durationMs: z.number().int(),
+    steps: z.number().int().nonnegative(),
+    files: z.array(z.string()),
+    usage: turnUsageSchema.optional(),
+  }),
+]);
+
+const itemBaseSchema = z.strictObject({
+  id: z.string(),
+  threadId: z.string(),
+  seq: z.number().int(),
+  turn: z.number().int(),
+  status: itemStatusSchema,
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+
+const itemSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("user-message"),
+    text: z.string(),
+    attachments: z.array(z.string()),
+    clientMsgId: z.string().optional(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("assistant-message"),
+    text: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("reasoning"),
+    text: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("tool-call"),
+    tool: toolKindSchema,
+    title: z.string(),
+    input: z.string().optional(),
+    output: z.string().optional(),
+    truncated: z.boolean(),
+    exitCode: z.number().int().optional(),
+    diffs: z.array(fileDiffSchema),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("plan"),
+    entries: z.array(planEntrySchema),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("approval"),
+    tool: z.string(),
+    detail: z.string(),
+    options: z.array(approvalOptionSchema),
+    decision: approvalChoiceSchema.optional(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("question"),
+    prompt: z.string(),
+    choices: z.array(z.string()),
+    answer: z.string().optional(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("notice"),
+    level: noticeLevelSchema,
+    code: z.string(),
+    text: z.string(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("turn-summary"),
+    durationMs: z.number().int(),
+    steps: z.number().int().nonnegative(),
+    files: z.array(z.string()),
+    usage: turnUsageSchema.optional(),
+  }),
+]);
+
+const messageStateSchema = z.enum([
+  "queued",
+  "started",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+
+const turnOptionsSchema = z.strictObject({
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  access: accessModeSchema,
+});
+
+const messageSchema = z.strictObject({
+  id: z.string(),
+  threadId: z.string(),
+  text: z.string(),
+  attachments: z.array(z.string()),
+  options: turnOptionsSchema,
+  state: messageStateSchema,
+  itemId: z.string().optional(),
+  device: z.string().optional(),
+  createdAt: z.number().int(),
+  startedAt: z.number().int().optional(),
+  endedAt: z.number().int().optional(),
+});
+
+const attachmentSchema = z.strictObject({
+  id: z.string(),
+  threadId: z.string(),
+  name: z.string(),
+  mime: z.string(),
+  bytes: z.number().int(),
+});
+
+const enforcerSchema = z.enum([
+  "plan-mode",
+  "sandbox",
+  "prompts",
+  "classifier",
+  "none",
+]);
+
+const accessOfferSchema = z.strictObject({
+  mode: accessModeSchema,
+  by: enforcerSchema,
+});
+
+const capabilitiesSchema = z.strictObject({
+  agent: agentSchema,
+  access: z.array(accessOfferSchema),
+  images: z.boolean(),
+  questions: z.boolean(),
+  interrupt: z.boolean(),
+  steer: z.boolean(),
+  resume: z.boolean(),
+  import: z.boolean(),
+  accounts: z.boolean(),
+});
+
+const modelVariantSchema = z.strictObject({
+  effort: z.string(),
+  id: z.string(),
+});
+
+const modelSchema = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  note: z.string().optional(),
+  efforts: z.array(z.string()),
+  defaultEffort: z.string().optional(),
+  isDefault: z.boolean(),
+  variants: z.array(modelVariantSchema),
+});
+
+const cursorSchema = z.strictObject({
+  epoch: z.string(),
+  seq: z.number().int().nonnegative(),
+});
+
+const appendFieldSchema = z.enum(["text", "output"]);
+
+const opSchema = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("thread-upsert"), thread: threadSchema }),
+  z.strictObject({ op: z.literal("thread-remove"), id: z.string() }),
+  z.strictObject({ op: z.literal("project-upsert"), project: projectSchema }),
+  z.strictObject({ op: z.literal("project-remove"), id: z.string() }),
+  z.strictObject({ op: z.literal("item-upsert"), item: itemSchema }),
+  z.strictObject({
+    op: z.literal("item-append"),
+    threadId: z.string(),
+    itemId: z.string(),
+    field: appendFieldSchema,
+    chunk: z.string(),
+  }),
+  z.strictObject({
+    op: z.literal("item-remove"),
+    threadId: z.string(),
+    itemId: z.string(),
+  }),
+]);
+
+const envelopeBaseSchema = z.strictObject({
+  epoch: z.string(),
+  seq: z.number().int().nonnegative(),
+});
+
+const envelopeSchema = z.discriminatedUnion("op", [
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("thread-upsert"),
+    thread: threadSchema,
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("thread-remove"),
+    id: z.string(),
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("project-upsert"),
+    project: projectSchema,
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("project-remove"),
+    id: z.string(),
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("item-upsert"),
+    item: itemSchema,
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("item-append"),
+    threadId: z.string(),
+    itemId: z.string(),
+    field: appendFieldSchema,
+    chunk: z.string(),
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("item-remove"),
+    threadId: z.string(),
+    itemId: z.string(),
+  }),
+]);
+
+const wireSamplesSchema = z.strictObject({
+  agents: z.array(agentSchema),
+  accessModes: z.array(accessModeSchema),
+  threadStates: z.array(threadStateSchema),
+  failureClasses: z.array(failureClassSchema),
+  itemStatuses: z.array(itemStatusSchema),
+  toolKinds: z.array(toolKindSchema),
+  planStatuses: z.array(planStatusSchema),
+  approvalChoices: z.array(approvalChoiceSchema),
+  noticeLevels: z.array(noticeLevelSchema),
+  messageStates: z.array(messageStateSchema),
+  enforcers: z.array(enforcerSchema),
+  appendFields: z.array(appendFieldSchema),
+  failureFull: failureSchema,
+  failureMinimal: failureSchema,
+  project: projectSchema,
+  threadFull: threadSchema,
+  threadMinimal: threadSchema,
+  fileDiff: fileDiffSchema,
+  planEntry: planEntrySchema,
+  approvalOption: approvalOptionSchema,
+  turnUsageFull: turnUsageSchema,
+  turnUsageMinimal: turnUsageSchema,
+  itemKinds: z.array(itemKindSchema),
+  items: z.array(itemSchema),
+  turnOptionsFull: turnOptionsSchema,
+  turnOptionsMinimal: turnOptionsSchema,
+  messageFull: messageSchema,
+  messageMinimal: messageSchema,
+  attachment: attachmentSchema,
+  accessOffer: accessOfferSchema,
+  capabilities: capabilitiesSchema,
+  modelVariant: modelVariantSchema,
+  modelFull: modelSchema,
+  modelMinimal: modelSchema,
+  cursor: cursorSchema,
+  ops: z.array(opSchema),
+  envelopes: z.array(envelopeSchema),
+});
+
+// Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
+// must be mutually assignable in both directions.
+type MutuallyAssignable<A, B> = [A] extends [B]
+  ? [B] extends [A]
+    ? true
+    : never
+  : never;
+
+const typeParityChecks: [
+  MutuallyAssignable<z.infer<typeof agentSchema>, Agent>,
+  MutuallyAssignable<z.infer<typeof accessModeSchema>, AccessMode>,
+  MutuallyAssignable<z.infer<typeof threadStateSchema>, ThreadState>,
+  MutuallyAssignable<z.infer<typeof failureClassSchema>, FailureClass>,
+  MutuallyAssignable<z.infer<typeof failureSchema>, Failure>,
+  MutuallyAssignable<z.infer<typeof projectSchema>, Project>,
+  MutuallyAssignable<z.infer<typeof threadSchema>, Thread>,
+  MutuallyAssignable<z.infer<typeof itemStatusSchema>, ItemStatus>,
+  MutuallyAssignable<z.infer<typeof toolKindSchema>, ToolKind>,
+  MutuallyAssignable<z.infer<typeof fileDiffSchema>, FileDiff>,
+  MutuallyAssignable<z.infer<typeof planStatusSchema>, PlanStatus>,
+  MutuallyAssignable<z.infer<typeof planEntrySchema>, PlanEntry>,
+  MutuallyAssignable<z.infer<typeof approvalChoiceSchema>, ApprovalChoice>,
+  MutuallyAssignable<z.infer<typeof approvalOptionSchema>, ApprovalOption>,
+  MutuallyAssignable<z.infer<typeof noticeLevelSchema>, NoticeLevel>,
+  MutuallyAssignable<z.infer<typeof turnUsageSchema>, TurnUsage>,
+  MutuallyAssignable<z.infer<typeof itemKindSchema>, ItemKind>,
+  MutuallyAssignable<z.infer<typeof itemBaseSchema>, ItemBase>,
+  MutuallyAssignable<z.infer<typeof itemSchema>, Item>,
+  MutuallyAssignable<z.infer<typeof messageStateSchema>, MessageState>,
+  MutuallyAssignable<z.infer<typeof turnOptionsSchema>, TurnOptions>,
+  MutuallyAssignable<z.infer<typeof messageSchema>, Message>,
+  MutuallyAssignable<z.infer<typeof attachmentSchema>, Attachment>,
+  MutuallyAssignable<z.infer<typeof enforcerSchema>, Enforcer>,
+  MutuallyAssignable<z.infer<typeof accessOfferSchema>, AccessOffer>,
+  MutuallyAssignable<z.infer<typeof capabilitiesSchema>, Capabilities>,
+  MutuallyAssignable<z.infer<typeof modelVariantSchema>, ModelVariant>,
+  MutuallyAssignable<z.infer<typeof modelSchema>, Model>,
+  MutuallyAssignable<z.infer<typeof cursorSchema>, Cursor>,
+  MutuallyAssignable<z.infer<typeof appendFieldSchema>, AppendField>,
+  MutuallyAssignable<z.infer<typeof opSchema>, Op>,
+  MutuallyAssignable<z.infer<typeof envelopeBaseSchema>, EnvelopeBase>,
+  MutuallyAssignable<z.infer<typeof envelopeSchema>, Envelope>,
+] = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+];
+
+test("wire.json samples match every Zod schema and cover all variants", () => {
+  assert.ok(typeParityChecks.every(Boolean));
+
+  const fixtureUrl = new URL(
+    "../crates/relay-agents/tests/fixtures/wire.json",
+    import.meta.url,
+  );
+  const raw = JSON.parse(readFileSync(fixtureUrl, "utf8")) as unknown;
+  const parsed = wireSamplesSchema.parse(raw);
+
+  assert.equal(new Set(parsed.agents).size, 3);
+  assert.equal(new Set(parsed.accessModes).size, 6);
+  assert.equal(new Set(parsed.threadStates).size, 7);
+  assert.equal(new Set(parsed.failureClasses).size, 7);
+  assert.equal(new Set(parsed.itemStatuses).size, 4);
+  assert.equal(new Set(parsed.toolKinds).size, 9);
+  assert.equal(new Set(parsed.planStatuses).size, 3);
+  assert.equal(new Set(parsed.approvalChoices).size, 3);
+  assert.equal(new Set(parsed.noticeLevels).size, 3);
+  assert.equal(new Set(parsed.messageStates).size, 5);
+  assert.equal(new Set(parsed.enforcers).size, 5);
+  assert.equal(new Set(parsed.appendFields).size, 2);
+
+  assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 9);
+  assert.equal(new Set(parsed.items.map((i) => i.type)).size, 9);
+  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 7);
+  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 7);
+
+  // None fields are omitted from JSON, not serialized as null.
+  assert.equal("accountId" in parsed.threadMinimal, false);
+  assert.equal("error" in parsed.threadMinimal, false);
+  assert.equal("resetsAt" in parsed.failureMinimal, false);
+  assert.deepEqual(parsed.turnUsageMinimal, {});
+});
