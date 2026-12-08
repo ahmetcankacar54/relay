@@ -1,5 +1,6 @@
 import type {
-  AccessMode,
+  AccessOffer,
+  AccountInfo,
   Agent,
   AgentInfo,
   AppendField,
@@ -31,13 +32,9 @@ const MAX_OPEN_LIMIT = 500;
 const MAX_SEND_CHARS = 20_000;
 
 const ALL_AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
-const ALL_ACCESS: readonly AccessMode[] = [
-  "read",
-  "ask",
-  "edit",
-  "auto",
-  "full",
-  "refuse",
+const DEMO_CLAUDE_ACCOUNTS: readonly AccountInfo[] = [
+  { id: "demo-account-personal", name: "Personal" },
+  { id: "demo-account-work", name: "Work" },
 ];
 
 export interface DemoClientOptions {
@@ -73,17 +70,50 @@ function isAbsolutePath(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
 }
 
+function accessOffersFor(agent: Agent): AccessOffer[] {
+  if (agent === "claude") {
+    return [
+      { mode: "read", by: "plan-mode" },
+      { mode: "ask", by: "prompts" },
+      { mode: "edit", by: "prompts" },
+      { mode: "auto", by: "classifier" },
+      { mode: "full", by: "none" },
+      { mode: "refuse", by: "prompts" },
+    ];
+  }
+  if (agent === "codex") {
+    return [
+      { mode: "read", by: "sandbox" },
+      { mode: "ask", by: "prompts" },
+      { mode: "edit", by: "sandbox" },
+      { mode: "auto", by: "classifier" },
+      { mode: "full", by: "none" },
+    ];
+  }
+  return [
+    { mode: "read", by: "plan-mode" },
+    { mode: "ask", by: "prompts" },
+    { mode: "edit", by: "prompts" },
+    { mode: "auto", by: "classifier" },
+    { mode: "full", by: "none" },
+  ];
+}
+
+function accountsFor(agent: Agent): AccountInfo[] {
+  return agent === "claude" ? clone([...DEMO_CLAUDE_ACCOUNTS]) : [];
+}
+
 function capabilitiesFor(agent: Agent): Capabilities {
   return {
     agent,
-    access: ALL_ACCESS.map((mode) => ({ mode, by: "none" })),
+    access: accessOffersFor(agent),
     images: false,
     questions: true,
     interrupt: true,
     steer: false,
     resume: true,
     import: false,
-    accounts: false,
+    accounts: agent === "claude",
   };
 }
 
@@ -105,6 +135,18 @@ function modelsFor(): Model[] {
       efforts: [],
       isDefault: false,
       variants: [],
+    },
+    {
+      id: "fake-think",
+      name: "Fake Think",
+      note: "Scripted model whose efforts pick a variant",
+      efforts: ["low", "high"],
+      defaultEffort: "low",
+      isDefault: false,
+      variants: [
+        { effort: "low", id: "fake-think-low" },
+        { effort: "high", id: "fake-think-high" },
+      ],
     },
   ];
 }
@@ -869,11 +911,13 @@ export function createDemoClient(
       queuedByThread.set(t.id, []);
     };
 
-    // 1. Idle (completed) thread with rich items.
+    // 1. Idle (completed) thread with rich items and markdown.
     addThread({
       id: "demo-thread-idle",
       projectId: pRelay.id,
       agent: "claude",
+      accountId: "demo-account-personal",
+      accountName: "Personal",
       nativeId: "demo-native-1",
       title: "Add sessions client and store",
       model: "fake-pro",
@@ -953,7 +997,27 @@ export function createDemoClient(
       1,
       {
         type: "assistant-message",
-        text: "The sessions client and store are wired up and all checks pass.",
+        text: [
+          "## Sessions client and store",
+          "",
+          "The client, store, and live subscription loop are wired up and all checks pass:",
+          "",
+          "- Envelopes apply in cursor order and trigger a resync if the epoch changes or a `prev` gap appears.",
+          "- Pending messages reconcile by `clientMsgId` as soon as the persisted user item arrives.",
+          "- Model and account lists cache per agent so a slow provider never blocks the others.",
+          "",
+          "| Layer | Module | Responsibility |",
+          "| --- | --- | --- |",
+          "| Transport | `src/sessions/client/tauri.ts` | Bridges Tauri calls and parses `ApiError` |",
+          "| State | `src/sessions/store/store.ts` | Holds projects, threads, items, and caches |",
+          "| View | `src/sessions/view/ThreadView.tsx` | Renders the timeline and composer pickers |",
+          "",
+          "```ts",
+          "export function modelsCacheKey(agent: Agent, accountId?: string): string {",
+          '  return `${agent}:${accountId ?? ""}`;',
+          "}",
+          "```",
+        ].join("\n"),
         truncated: false,
       },
       "completed",
@@ -977,6 +1041,8 @@ export function createDemoClient(
       id: "demo-thread-approval",
       projectId: pRelay.id,
       agent: "claude",
+      accountId: "demo-account-personal",
+      accountName: "Personal",
       nativeId: "demo-native-2",
       title: "Run database migration",
       model: "fake-pro",
@@ -1237,6 +1303,8 @@ export function createDemoClient(
       id: "demo-thread-failed",
       projectId: pStorefront.id,
       agent: "claude",
+      accountId: "demo-account-work",
+      accountName: "Work",
       title: "Generate product copy",
       model: "fake-pro",
       access: "edit",
@@ -1271,6 +1339,8 @@ export function createDemoClient(
       id: "demo-thread-interrupted",
       projectId: pStorefront.id,
       agent: "claude",
+      accountId: "demo-account-personal",
+      accountName: "Personal",
       title: "Refactor cart reducer",
       model: "fake-pro",
       access: "edit",
@@ -1370,6 +1440,13 @@ export function createDemoClient(
         return { agents } as SessionsMethods[M]["result"];
       }
 
+      case "accounts.get": {
+        const p = params as SessionsMethods["accounts.get"]["params"];
+        return {
+          accounts: accountsFor(p.agent),
+        } as SessionsMethods[M]["result"];
+      }
+
       case "models.get": {
         const p = params as SessionsMethods["models.get"]["params"];
         const key = `${p.agent}:${p.accountId ?? ""}`;
@@ -1458,14 +1535,19 @@ export function createDemoClient(
             "Access mode is not offered by this agent.",
           );
         }
+        const resolvedAccountName =
+          p.accountName ??
+          (p.accountId !== undefined
+            ? accountsFor(p.agent).find((a) => a.id === p.accountId)?.name
+            : undefined);
         const now = Date.now();
         const thread: Thread = {
           id: newId(),
           projectId: p.projectId,
           agent: p.agent,
           ...(p.accountId !== undefined ? { accountId: p.accountId } : {}),
-          ...(p.accountName !== undefined
-            ? { accountName: p.accountName }
+          ...(resolvedAccountName !== undefined
+            ? { accountName: resolvedAccountName }
             : {}),
           title: p.title ?? "",
           ...(p.model !== undefined ? { model: p.model } : {}),

@@ -35,6 +35,7 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
   const [sidePanelOpen, setSidePanelOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [newSessionProjectId, setNewSessionProjectId] = useState<string>();
+  const [newSessionRequestKey, setNewSessionRequestKey] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -115,12 +116,6 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
         const nextId = ids[nextIndex];
         if (nextId) {
           void store.openThread(nextId);
-          const target = threads.find((candidate) => candidate.id === nextId);
-          if (target?.unread) {
-            void store
-              .updateThread({ id: target.id, unread: false })
-              .catch(() => {});
-          }
           setDrawerOpen(false);
         }
       }
@@ -128,14 +123,7 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    store,
-    isNarrow,
-    activeThread,
-    grouped.orderedIds,
-    openThreadId,
-    threads,
-  ]);
+  }, [store, isNarrow, activeThread, grouped.orderedIds, openThreadId]);
 
   const list = (inDrawer: boolean) => (
     <ThreadList
@@ -144,7 +132,10 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
       searchInputRef={searchInputRef}
       inDrawer={inDrawer}
       onNewSession={(projectId) => {
-        if (projectId) setNewSessionProjectId(projectId);
+        if (projectId) {
+          setNewSessionProjectId(projectId);
+          setNewSessionRequestKey((prev) => prev + 1);
+        }
         setDrawerOpen(false);
         requestAnimationFrame(() => composerRef.current?.focus());
       }}
@@ -183,6 +174,7 @@ function SessionsLayout({ sidePanel }: { sidePanel?: ReactNode }) {
         showListButton={isNarrow}
         onOpenList={() => setDrawerOpen(true)}
         initialProjectId={newSessionProjectId}
+        newSessionRequestKey={newSessionRequestKey}
         composerRef={composerRef}
         submitActionRef={submitActionRef}
       />

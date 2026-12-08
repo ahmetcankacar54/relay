@@ -1,7 +1,9 @@
 import type {
   AccessMode,
+  AccessOffer,
   Agent,
   ApprovalChoice,
+  Enforcer,
   Failure,
   ItemStatus,
   PlanStatus,
@@ -25,6 +27,61 @@ export function accessModeLabel(mode: AccessMode, t: T): string {
       return t("sessions.accessFull");
     case "refuse":
       return t("sessions.accessRefuse");
+  }
+}
+
+export function accessModeNote(mode: AccessMode, t: T): string {
+  switch (mode) {
+    case "read":
+      return t("sessions.accessReadNote");
+    case "ask":
+      return t("sessions.accessAskNote");
+    case "edit":
+      return t("sessions.accessEditNote");
+    case "auto":
+      return t("sessions.accessAutoNote");
+    case "full":
+      return t("sessions.accessFullNote");
+    case "refuse":
+      return t("sessions.accessRefuseNote");
+  }
+}
+
+export function enforcerNote(by: Enforcer, t: T): string {
+  switch (by) {
+    case "plan-mode":
+      return t("sessions.enforcerPlanMode");
+    case "sandbox":
+      return t("sessions.enforcerSandbox");
+    case "prompts":
+      return t("sessions.enforcerPrompts");
+    case "classifier":
+      return t("sessions.enforcerClassifier");
+    case "none":
+      return t("sessions.enforcerNone");
+  }
+}
+
+export function accessOfferNote(offer: AccessOffer, t: T): string {
+  return `${accessModeNote(offer.mode, t)} · ${enforcerNote(offer.by, t)}`;
+}
+
+export function effortLabel(effort: string, t: T): string {
+  switch (effort.toLowerCase()) {
+    case "minimal":
+      return t("sessions.effortMinimal");
+    case "low":
+      return t("sessions.effortLow");
+    case "medium":
+      return t("sessions.effortMedium");
+    case "high":
+      return t("sessions.effortHigh");
+    case "xhigh":
+      return t("sessions.effortXHigh");
+    case "max":
+      return t("sessions.effortMax");
+    default:
+      return effort;
   }
 }
 

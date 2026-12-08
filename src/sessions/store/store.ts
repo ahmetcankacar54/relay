@@ -1,4 +1,5 @@
 import type {
+  AccountInfo,
   Agent,
   AgentInfo,
   ApprovalChoice,
@@ -47,6 +48,12 @@ export interface ModelsCacheEntry {
   error?: string;
 }
 
+export interface AccountsCacheEntry {
+  status: "loading" | "ready" | "error";
+  accounts: AccountInfo[];
+  error?: string;
+}
+
 export interface SessionsState {
   ready: boolean;
   loading: boolean;
@@ -60,6 +67,7 @@ export interface SessionsState {
   pending: Record<string, PendingMessage[]>;
   agents: AgentInfo[];
   models: Record<string, ModelsCacheEntry>;
+  accounts: Partial<Record<Agent, AccountsCacheEntry>>;
 }
 
 export interface SendResult {
@@ -110,6 +118,7 @@ export interface SessionsStore {
   ): Promise<void>;
   removeQueued(threadId: string, messageId: string): Promise<void>;
   loadModels(agent: Agent, accountId?: string): Promise<Model[]>;
+  loadAccounts(agent: Agent): Promise<AccountInfo[]>;
 }
 
 export function modelsCacheKey(agent: Agent, accountId?: string): string {
@@ -233,10 +242,12 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     pending: {},
     agents: [],
     models: {},
+    accounts: {},
   };
 
   const listeners = new Set<() => void>();
   const modelPromises = new Map<string, Promise<Model[]>>();
+  const accountPromises = new Map<Agent, Promise<AccountInfo[]>>();
 
   let started = false;
   let unsubClient: (() => void) | undefined;
@@ -947,6 +958,54 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     return req;
   }
 
+  function loadAccounts(agent: Agent): Promise<AccountInfo[]> {
+    const cached = state.accounts[agent];
+    if (cached?.status === "ready") {
+      return Promise.resolve(cached.accounts);
+    }
+    const existing = accountPromises.get(agent);
+    if (existing) return existing;
+
+    setState({
+      ...state,
+      accounts: {
+        ...state.accounts,
+        [agent]: { status: "loading", accounts: [] },
+      },
+    });
+
+    const req = client
+      .call("accounts.get", { agent })
+      .then((res) => {
+        accountPromises.delete(agent);
+        setState({
+          ...state,
+          accounts: {
+            ...state.accounts,
+            [agent]: { status: "ready", accounts: res.accounts },
+          },
+        });
+        return res.accounts;
+      })
+      .catch((error) => {
+        accountPromises.delete(agent);
+        setState({
+          ...state,
+          accounts: {
+            ...state.accounts,
+            [agent]: {
+              status: "error",
+              accounts: [],
+              error: errorText(error),
+            },
+          },
+        });
+        throw error;
+      });
+    accountPromises.set(agent, req);
+    return req;
+  }
+
   return {
     client,
     getSnapshot: () => state,
@@ -977,5 +1036,6 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
     answerQuestion,
     removeQueued,
     loadModels,
+    loadAccounts,
   };
 }

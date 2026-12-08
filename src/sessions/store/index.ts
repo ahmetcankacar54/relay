@@ -1,6 +1,7 @@
 export {
   createSessionsStore,
   modelsCacheKey,
+  type AccountsCacheEntry,
   type ModelsCacheEntry,
   type OpenThreadState,
   type PendingMessage,

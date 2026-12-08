@@ -89,6 +89,7 @@ function scriptedClient(
   let seq = 1;
   const listeners = new Set<(batch: Batch) => void>();
   const sent: Array<{ threadId: string; text: string }> = [];
+  const updates: Array<SessionsMethods["thread.update"]["params"]> = [];
   const threads = new Map(initial.threads.map((t) => [t.id, { ...t }]));
   const itemsByThread = new Map<string, Item[]>(
     Object.entries(initial.itemsByThread ?? {}).map(([k, v]) => [k, [...v]]),
@@ -142,6 +143,7 @@ function scriptedClient(
         }
         case "thread.update": {
           const p = params as SessionsMethods["thread.update"]["params"];
+          updates.push(p);
           const existing = threads.get(p.id);
           if (!existing) throw new SessionsError("not-found", "Not found.");
           const updated: Thread = {
@@ -198,6 +200,7 @@ function scriptedClient(
   return {
     client,
     sent,
+    updates,
     pushItem(item: Item) {
       const list = itemsByThread.get(item.threadId) ?? [];
       list.push(item);
@@ -937,5 +940,118 @@ test("polite live region announces finished, needs approval, and needs an answer
     dom.uninstall();
     store.dispose();
     client.shutdown();
+  }
+});
+
+test("open thread is marked read on open and turn completion when visible, but stays unread when another thread is open or page is hidden", async () => {
+  const p = makeProject("p1", "relay");
+  const tUnread = makeThread("t-unread", p.id, {
+    title: "Unread on open",
+    state: "idle",
+    unread: true,
+  });
+  const tOther = makeThread("t-other", p.id, {
+    title: "Other thread",
+    state: "running",
+    unread: false,
+  });
+  const script = scriptedClient({
+    projects: [p],
+    threads: [tUnread, tOther],
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+
+  const dom = fakeDom();
+  dom.install();
+  readableText();
+  let root: { unmount(): void } | undefined;
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const mounted = createRoot(dom.container as unknown as Element);
+    root = mounted;
+    await act(async () => {
+      mounted.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsProvider, { store }, createElement(ThreadView)),
+        ),
+      );
+    });
+
+    // 1. Opening an unread thread while visible marks it read (`thread.update` with unread: false).
+    await act(async () => {
+      await store.openThread("t-unread");
+    });
+    assert.deepEqual(script.updates, [{ id: "t-unread", unread: false }]);
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
+      false,
+    );
+
+    // 2. When the open thread runs and completes while visible, it is marked read immediately.
+    await act(async () => {
+      script.pushThread({ ...tUnread, state: "running", unread: false });
+    });
+    await act(async () => {
+      script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 2 });
+    });
+    assert.deepEqual(script.updates, [
+      { id: "t-unread", unread: false },
+      { id: "t-unread", unread: false },
+    ]);
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
+      false,
+    );
+
+    // 3. Another thread completing while t-unread is open stays unread until opened.
+    await act(async () => {
+      script.pushThread({ ...tOther, state: "idle", unread: true, turn: 2 });
+    });
+    assert.equal(script.updates.length, 2);
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
+      true,
+    );
+
+    // 4. Open thread completing while document is hidden stays unread until opened while visible.
+    await act(async () => {
+      script.pushThread({ ...tUnread, state: "running", unread: false });
+    });
+    dom.setVisibility("hidden");
+    await act(async () => {
+      script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 3 });
+    });
+    assert.equal(script.updates.length, 2);
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
+      true,
+    );
+
+    // Once visible again, opening t-other marks t-other read, and re-opening t-unread marks t-unread read.
+    dom.setVisibility("visible");
+    await act(async () => {
+      await store.openThread("t-other");
+    });
+    assert.deepEqual(script.updates[2], { id: "t-other", unread: false });
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
+      false,
+    );
+
+    await act(async () => {
+      await store.openThread("t-unread");
+    });
+    assert.deepEqual(script.updates[3], { id: "t-unread", unread: false });
+    assert.equal(
+      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
+      false,
+    );
+  } finally {
+    if (root) await act(async () => root!.unmount());
+    dom.uninstall();
+    store.dispose();
   }
 });

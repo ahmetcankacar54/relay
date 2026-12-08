@@ -12,12 +12,13 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
+  Folder,
   Info,
   MoreHorizontal,
 } from "lucide-react";
 import type {
   AccessMode,
-  AccountInfo,
+  AccessOffer,
   Agent,
   ApprovalChoice,
   Item,
@@ -42,10 +43,26 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n, type T } from "@/data/i18n";
-import { cn } from "@/lib/utils";
 import { MarkdownContent } from "../lib/markdown";
+import {
+  defaultAccessMode,
+  findModelById,
+  loadProjectDefaults,
+  modelEfforts,
+  resolveModelState,
+  resolveTurnOptions,
+  saveProjectDefaults,
+} from "../lib/pickers";
 import { isNearBottom } from "../lib/scroll";
 import { isActiveThreadState } from "../lib/threads";
 import {
@@ -53,30 +70,48 @@ import {
   groupTimelineItems,
   noticeText,
 } from "../lib/timeline";
+import { useMediaQuery } from "../lib/use-media-query";
 import {
   modelsCacheKey,
   useSessions,
   useSessionsStore,
   type PendingMessage,
 } from "../store";
+import { AccessPicker } from "./AccessPicker";
+import { AccountPicker, AccountReadOnlyChip } from "./AccountPicker";
 import { Composer } from "./Composer";
-import {
-  accessModeLabel,
-  agentLabel,
-  approvalChoiceLabel,
-  failureBannerText,
-} from "./labels";
+import { EffortPicker } from "./EffortPicker";
+import { agentLabel, approvalChoiceLabel, failureBannerText } from "./labels";
+import { ModelPicker } from "./ModelPicker";
 import { SessionSpinner } from "./StateMark";
 import { WorkGroup } from "./WorkGroup";
 
 const ADD_PROJECT_VALUE = "__add_project__";
 const EMPTY_PENDING: PendingMessage[] = [];
+const EMPTY_ACCESS_OFFERS: readonly AccessOffer[] = [];
 
-const selectClass =
-  "h-7 max-w-full rounded-sm border border-input bg-control px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50";
+function isDocumentVisible(): boolean {
+  if (typeof document === "undefined") return true;
+  return document.visibilityState !== "hidden";
+}
 
-const chipClass =
-  "inline-flex h-6 shrink-0 items-center rounded-sm bg-secondary px-2 text-2xs font-medium text-muted-foreground";
+interface NewSessionOptions {
+  agent?: Agent;
+  model?: string;
+  effort?: string;
+  effortExplicit?: boolean;
+  access?: AccessMode;
+  returnAccess?: AccessMode;
+}
+
+interface ThreadDraftOptions {
+  threadId: string;
+  model?: string;
+  effort?: string;
+  effortExplicit?: boolean;
+  access: AccessMode;
+  returnAccess?: AccessMode;
+}
 
 /** Plain approval card (final design is package A10). */
 function ApprovalRow({
@@ -339,6 +374,7 @@ export interface ThreadViewProps {
   showListButton?: boolean;
   onOpenList?: () => void;
   initialProjectId?: string;
+  newSessionRequestKey?: number;
   composerRef?: RefObject<HTMLTextAreaElement | null>;
   submitActionRef?: RefObject<(() => void) | null>;
 }
@@ -347,6 +383,7 @@ export function ThreadView({
   showListButton = false,
   onOpenList,
   initialProjectId,
+  newSessionRequestKey,
   composerRef,
   submitActionRef,
 }: ThreadViewProps = {}) {
@@ -359,11 +396,14 @@ export function ThreadView({
   const projects = useSessions((s) => s.projects);
   const agents = useSessions((s) => s.agents);
   const models = useSessions((s) => s.models);
+  const accounts = useSessions((s) => s.accounts);
   const pending = useSessions((s) =>
     s.openThreadId
       ? (s.pending[s.openThreadId] ?? EMPTY_PENDING)
       : EMPTY_PENDING,
   );
+
+  const isNarrow = useMediaQuery("(max-width: 719px)");
 
   // Fall back to `openThread.thread` so archiving the open thread when archived threads are hidden
   // never leaves the header blank.
@@ -378,15 +418,21 @@ export function ThreadView({
   const [draft, setDraft] = useState("");
   const [actionError, setActionError] = useState<string>();
 
-  // New-session form state (plain selects until package A9).
+  // New-session picker state (with per-project remembered defaults, never restoring "full").
   const [selectedProjectId, setSelectedProjectId] = useState(
     initialProjectId ?? "",
   );
-  const [selectedAgent, setSelectedAgent] = useState<Agent | "">("");
-  const [selectedAccess, setSelectedAccess] = useState<AccessMode | "">("");
-  const [selectedAccountId, setSelectedAccountId] = useState("");
-  const [agentAccounts, setAgentAccounts] = useState<AccountInfo[]>([]);
+  const [newOptions, setNewOptions] = useState<NewSessionOptions>({});
+  const [selectedAccountByAgent, setSelectedAccountByAgent] = useState<
+    Partial<Record<Agent, string>>
+  >({});
   const [creating, setCreating] = useState(false);
+  const restoredProjectKeyRef = useRef<string>("");
+
+  // Open-thread picker state (keyed by thread id so incoming thread-upsert never overwrites edits
+  // or restores one-shot "full" access after a message is sent).
+  const [threadDraft, setThreadDraft] = useState<ThreadDraftOptions>();
+  const initialThreadAccessOverrideRef = useRef(new Map<string, AccessMode>());
 
   // Dialogs: rename, remove confirmation, and external link confirmation.
   const [renameOpen, setRenameOpen] = useState(false);
@@ -400,6 +446,10 @@ export function ThreadView({
   const prevThreadStateRef = useRef<{
     id?: string;
     state?: Thread["state"];
+  }>({});
+  const prevReadStateRef = useRef<{
+    id?: string;
+    unread?: boolean;
   }>({});
 
   // Timeline sticky-bottom scrolling & "Jump to latest" pill state.
@@ -420,7 +470,7 @@ export function ThreadView({
     if (initialProjectId) {
       setSelectedProjectId(initialProjectId);
     }
-  }, [initialProjectId]);
+  }, [initialProjectId, newSessionRequestKey]);
 
   // Announce open thread state transitions politely (never on initial mount or thread switch).
   useEffect(() => {
@@ -444,13 +494,21 @@ export function ThreadView({
     prevThreadStateRef.current = { id: nextId, state: nextState };
   }, [thread?.id, thread?.state, t]);
 
-  // Load models for the open thread so read-only Model & Effort chips show real names/availability.
-  const openAgent = thread?.agent;
-  const openAccountId = thread?.accountId;
+  // While the page is visible, mark the open thread read when it is opened unread
+  // and when its turn completes (transitions from read to unread while open).
   useEffect(() => {
-    if (!openAgent) return;
-    void store.loadModels(openAgent, openAccountId).catch(() => {});
-  }, [store, openAgent, openAccountId]);
+    const nextId = thread?.id;
+    const nextUnread = thread?.unread;
+    const prev = prevReadStateRef.current;
+    if (nextId && nextUnread === true && isDocumentVisible()) {
+      const justOpened = prev.id !== nextId;
+      const becameUnread = prev.id === nextId && prev.unread === false;
+      if (justOpened || becameUnread) {
+        void store.updateThread({ id: nextId, unread: false }).catch(() => {});
+      }
+    }
+    prevReadStateRef.current = { id: nextId, unread: nextUnread };
+  }, [store, thread?.id, thread?.unread]);
 
   const availableAgents = useMemo(
     () => agents.filter((a) => a.available),
@@ -460,41 +518,251 @@ export function ThreadView({
     projects.find((p) => p.id === selectedProjectId)?.id ??
     projects[0]?.id ??
     "";
-  const chosenAgentInfo =
-    availableAgents.find((a) => a.agent === selectedAgent) ??
-    availableAgents[0];
-  const accessOffers = chosenAgentInfo?.capabilities.access ?? [];
-  const effectiveAccess =
-    accessOffers.find((o) => o.mode === selectedAccess)?.mode ??
-    accessOffers[0]?.mode ??
-    "";
 
-  // Load selectable accounts for new sessions when the chosen agent exposes accounts.
-  const newSessionAgent = !openThreadId ? chosenAgentInfo?.agent : undefined;
+  // Restore remembered per-project choices (agent, model, effort, access — never "full")
+  // whenever entering a new session or switching the selected project.
+  const agentsLoaded = agents.length > 0;
+  useEffect(() => {
+    if (openThreadId) {
+      restoredProjectKeyRef.current = "";
+      return;
+    }
+    if (!effectiveProjectId || !agentsLoaded) return;
+    const restoreKey = effectiveProjectId;
+    if (restoredProjectKeyRef.current === restoreKey) return;
+    restoredProjectKeyRef.current = restoreKey;
+
+    const saved = loadProjectDefaults(effectiveProjectId);
+    if (!saved) {
+      setNewOptions({});
+      return;
+    }
+    const savedAgentInfo = saved.agent
+      ? availableAgents.find((a) => a.agent === saved.agent)
+      : undefined;
+    if (saved.agent && !savedAgentInfo) {
+      setNewOptions({});
+      return;
+    }
+    const targetAgentInfo = savedAgentInfo ?? availableAgents[0];
+    const offeredAccess = targetAgentInfo?.capabilities.access ?? [];
+    const restoredAccess =
+      saved.access && offeredAccess.some((o) => o.mode === saved.access)
+        ? saved.access
+        : undefined;
+
+    setNewOptions({
+      agent: savedAgentInfo?.agent,
+      model: saved.model,
+      effort: saved.effort,
+      effortExplicit: false,
+      access: restoredAccess,
+      returnAccess: undefined,
+    });
+  }, [openThreadId, effectiveProjectId, agentsLoaded, availableAgents]);
+
+  const chosenAgentInfo =
+    availableAgents.find((a) => a.agent === newOptions.agent) ??
+    availableAgents[0] ??
+    agents[0];
+  const newAccessOffers = chosenAgentInfo?.capabilities.access ?? [];
+  const fallbackNewNonFullAccess =
+    defaultAccessMode(newAccessOffers) ?? newAccessOffers[0]?.mode;
+  const effectiveNewAccess: AccessMode | undefined =
+    (newOptions.access &&
+    newAccessOffers.some((o) => o.mode === newOptions.access)
+      ? newOptions.access
+      : undefined) ?? fallbackNewNonFullAccess;
+  const newReturnAccess: AccessMode | undefined =
+    newOptions.returnAccess &&
+    newOptions.returnAccess !== "full" &&
+    newAccessOffers.some((o) => o.mode === newOptions.returnAccess)
+      ? newOptions.returnAccess
+      : fallbackNewNonFullAccess;
+
+  const newSessionAgent =
+    !openThreadId && chosenAgentInfo?.available
+      ? chosenAgentInfo.agent
+      : undefined;
   const newSessionSupportsAccounts = Boolean(
     !openThreadId && chosenAgentInfo?.capabilities.accounts,
   );
-  useEffect(() => {
-    if (!newSessionAgent || !newSessionSupportsAccounts) {
-      setAgentAccounts([]);
-      return;
-    }
-    let cancelled = false;
-    void store.client.call("accounts.get", { agent: newSessionAgent }).then(
-      (res) => {
-        if (!cancelled) setAgentAccounts(res.accounts);
-      },
-      () => {
-        if (!cancelled) setAgentAccounts([]);
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [store.client, newSessionAgent, newSessionSupportsAccounts]);
+  const newSelectedAccountId = chosenAgentInfo
+    ? selectedAccountByAgent[chosenAgentInfo.agent]
+    : undefined;
+  const newAccountsEntry = chosenAgentInfo
+    ? accounts[chosenAgentInfo.agent]
+    : undefined;
+  const newSelectedAccount = newAccountsEntry?.accounts.find(
+    (a) => a.id === newSelectedAccountId,
+  );
+  const newModelsAccountId = newSessionSupportsAccounts
+    ? newSelectedAccount?.id
+    : undefined;
+  const newModelsEntry = chosenAgentInfo
+    ? models[modelsCacheKey(chosenAgentInfo.agent, newModelsAccountId)]
+    : undefined;
 
-  const effectiveAccount =
-    agentAccounts.find((a) => a.id === selectedAccountId) ?? agentAccounts[0];
+  const newModelState = useMemo(
+    () =>
+      resolveModelState({
+        modelsEntry: newModelsEntry,
+        selectedModelId: newOptions.model,
+        selectedEffort: newOptions.effort,
+        effortExplicit: newOptions.effortExplicit,
+      }),
+    [
+      newModelsEntry,
+      newOptions.model,
+      newOptions.effort,
+      newOptions.effortExplicit,
+    ],
+  );
+
+  // Load accounts & models for the chosen new-session agent.
+  useEffect(() => {
+    if (!newSessionAgent) return;
+    if (newSessionSupportsAccounts) {
+      void store.loadAccounts(newSessionAgent).catch(() => {});
+    }
+    void store.loadModels(newSessionAgent, newModelsAccountId).catch(() => {});
+  }, [store, newSessionAgent, newSessionSupportsAccounts, newModelsAccountId]);
+
+  // Drop a saved effort not offered by the new-session model only after its list has loaded.
+  useEffect(() => {
+    if (openThreadId || !newModelState.shouldDropEffort) return;
+    setNewOptions((prev) =>
+      prev.effort !== undefined ? { ...prev, effort: undefined } : prev,
+    );
+  }, [openThreadId, newModelState.shouldDropEffort]);
+
+  // Open-thread agent info, models, accounts, and per-thread composer draft options.
+  const openAgent = thread?.agent;
+  const openAccountId = thread?.accountId;
+  const threadAgentInfo = openAgent
+    ? agents.find((a) => a.agent === openAgent)
+    : undefined;
+  const threadAccessOffers =
+    threadAgentInfo?.capabilities.access ?? EMPTY_ACCESS_OFFERS;
+  const fallbackThreadNonFullAccess: AccessMode =
+    defaultAccessMode(threadAccessOffers) ??
+    (thread && thread.access !== "full" ? thread.access : "edit");
+
+  const initialThreadDraft = useMemo<ThreadDraftOptions | undefined>(() => {
+    if (!thread) return undefined;
+    const pendingOverride = initialThreadAccessOverrideRef.current.get(
+      thread.id,
+    );
+    let initialAccess: AccessMode;
+    if (pendingOverride) {
+      initialAccess = pendingOverride;
+    } else if (thread.access === "full") {
+      const remembered = loadProjectDefaults(thread.projectId)?.access;
+      initialAccess =
+        remembered && threadAccessOffers.some((o) => o.mode === remembered)
+          ? remembered
+          : fallbackThreadNonFullAccess;
+    } else {
+      initialAccess = thread.access;
+    }
+    return {
+      threadId: thread.id,
+      model: thread.model,
+      effort: thread.effort,
+      effortExplicit: false,
+      access: initialAccess,
+      returnAccess: undefined,
+    };
+  }, [thread, threadAccessOffers, fallbackThreadNonFullAccess]);
+
+  const activeThreadDraft =
+    thread && threadDraft?.threadId === thread.id
+      ? threadDraft
+      : initialThreadDraft;
+
+  // Sync per-thread draft options once when a thread opens (consuming any one-shot override).
+  useEffect(() => {
+    if (!thread || !initialThreadDraft) return;
+    if (threadDraft?.threadId === thread.id) return;
+    initialThreadAccessOverrideRef.current.delete(thread.id);
+    setThreadDraft(initialThreadDraft);
+  }, [thread, initialThreadDraft, threadDraft?.threadId]);
+
+  // Load models (and accounts for dot color consistency) for the open thread.
+  const threadSupportsAccounts = Boolean(
+    threadAgentInfo?.capabilities.accounts,
+  );
+  useEffect(() => {
+    if (!openAgent) return;
+    void store.loadModels(openAgent, openAccountId).catch(() => {});
+    if (threadSupportsAccounts) {
+      void store.loadAccounts(openAgent).catch(() => {});
+    }
+  }, [store, openAgent, openAccountId, threadSupportsAccounts]);
+
+  const threadModelsEntry = openAgent
+    ? models[modelsCacheKey(openAgent, openAccountId)]
+    : undefined;
+  const threadModelState = useMemo(
+    () =>
+      resolveModelState({
+        modelsEntry: threadModelsEntry,
+        selectedModelId: activeThreadDraft?.model,
+        selectedEffort: activeThreadDraft?.effort,
+        effortExplicit: activeThreadDraft?.effortExplicit,
+      }),
+    [
+      threadModelsEntry,
+      activeThreadDraft?.model,
+      activeThreadDraft?.effort,
+      activeThreadDraft?.effortExplicit,
+    ],
+  );
+
+  // Drop a saved effort not offered by the open thread's model only after its list has loaded.
+  useEffect(() => {
+    if (!thread || !threadModelState.shouldDropEffort) return;
+    setThreadDraft((prev) => {
+      const base = prev?.threadId === thread.id ? prev : initialThreadDraft;
+      if (!base || base.effort === undefined) return prev;
+      return { ...base, effort: undefined };
+    });
+  }, [thread, threadModelState.shouldDropEffort, initialThreadDraft]);
+
+  const requestNewSessionModels = useCallback(
+    (agent: Agent) => {
+      const info = agents.find((a) => a.agent === agent);
+      const acctId = info?.capabilities.accounts
+        ? selectedAccountByAgent[agent]
+        : undefined;
+      void store.loadModels(agent, acctId).catch(() => {});
+    },
+    [store, agents, selectedAccountByAgent],
+  );
+
+  const requestOpenThreadModels = useCallback(
+    (agent: Agent) => {
+      void store.loadModels(agent, openAccountId).catch(() => {});
+    },
+    [store, openAccountId],
+  );
+
+  const persistNewSessionDefaults = useCallback(
+    (
+      projectId: string,
+      next: {
+        agent?: Agent;
+        model?: string;
+        effort?: string;
+        access?: AccessMode;
+        previousAccess?: AccessMode;
+      },
+    ) => {
+      if (!projectId) return;
+      saveProjectDefaults(projectId, next);
+    },
+    [],
+  );
 
   const threadId = thread?.id;
   const items = useMemo(
@@ -610,13 +878,45 @@ export function ThreadView({
   }
 
   const handleSendOpenThread = useCallback(async () => {
-    if (!threadId || running) return;
+    if (!threadId || !thread || running || !activeThreadDraft) return;
     const text = draft.trim();
     if (!text) return;
+
+    const currentAccess = activeThreadDraft.access;
+    const turnOptions = resolveTurnOptions({
+      modelsEntry: threadModelsEntry,
+      selectedModelId: activeThreadDraft.model,
+      selectedEffort: activeThreadDraft.effort,
+      effortExplicit: activeThreadDraft.effortExplicit,
+      access: currentAccess,
+    });
+
+    if (currentAccess === "full") {
+      const revertTo =
+        activeThreadDraft.returnAccess &&
+        activeThreadDraft.returnAccess !== "full"
+          ? activeThreadDraft.returnAccess
+          : fallbackThreadNonFullAccess;
+      setThreadDraft({
+        ...activeThreadDraft,
+        access: revertTo,
+        returnAccess: undefined,
+      });
+    }
+
     setActionError(undefined);
     setDraft("");
-    await store.send(threadId, text);
-  }, [threadId, running, draft, store]);
+    await store.send(threadId, text, turnOptions);
+  }, [
+    threadId,
+    thread,
+    running,
+    activeThreadDraft,
+    draft,
+    threadModelsEntry,
+    fallbackThreadNonFullAccess,
+    store,
+  ]);
 
   const handleSendNewSession = useCallback(async () => {
     const text = draft.trim();
@@ -625,27 +925,70 @@ export function ThreadView({
       creating ||
       !effectiveProjectId ||
       !chosenAgentInfo ||
-      !effectiveAccess
+      !chosenAgentInfo.available ||
+      !effectiveNewAccess
     ) {
       return;
     }
+    if (chosenAgentInfo.capabilities.accounts && !newSelectedAccount) {
+      return;
+    }
+
+    const turnOptions = resolveTurnOptions({
+      modelsEntry: newModelsEntry,
+      selectedModelId: newOptions.model,
+      selectedEffort: newOptions.effort,
+      effortExplicit: newOptions.effortExplicit,
+      access: effectiveNewAccess,
+    });
+
+    const rememberedAccess =
+      effectiveNewAccess === "full"
+        ? (newReturnAccess ?? fallbackNewNonFullAccess)
+        : effectiveNewAccess;
+
+    persistNewSessionDefaults(effectiveProjectId, {
+      agent: chosenAgentInfo.agent,
+      model: newOptions.model,
+      effort: newModelState.effectiveEffort,
+      access: effectiveNewAccess,
+      previousAccess: newReturnAccess ?? fallbackNewNonFullAccess,
+    });
+
     setActionError(undefined);
     setCreating(true);
     try {
       const created = await store.createThread({
         projectId: effectiveProjectId,
         agent: chosenAgentInfo.agent,
-        access: effectiveAccess,
-        ...(effectiveAccount
+        access: turnOptions.access,
+        ...(turnOptions.model !== undefined
+          ? { model: turnOptions.model }
+          : {}),
+        ...(turnOptions.effort !== undefined
+          ? { effort: turnOptions.effort }
+          : {}),
+        ...(newSelectedAccount
           ? {
-              accountId: effectiveAccount.id,
-              accountName: effectiveAccount.name,
+              accountId: newSelectedAccount.id,
+              accountName: newSelectedAccount.name,
             }
           : {}),
       });
+      if (effectiveNewAccess === "full" && rememberedAccess) {
+        initialThreadAccessOverrideRef.current.set(
+          created.id,
+          rememberedAccess,
+        );
+        setNewOptions((prev) => ({
+          ...prev,
+          access: rememberedAccess,
+          returnAccess: undefined,
+        }));
+      }
       setDraft("");
       await store.openThread(created.id);
-      await store.send(created.id, text);
+      await store.send(created.id, text, turnOptions);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -656,8 +999,16 @@ export function ThreadView({
     creating,
     effectiveProjectId,
     chosenAgentInfo,
-    effectiveAccess,
-    effectiveAccount,
+    effectiveNewAccess,
+    newSelectedAccount,
+    newModelsEntry,
+    newOptions.model,
+    newOptions.effort,
+    newOptions.effortExplicit,
+    newReturnAccess,
+    fallbackNewNonFullAccess,
+    newModelState.effectiveEffort,
+    persistNewSessionDefaults,
     store,
   ]);
 
@@ -843,6 +1194,108 @@ export function ThreadView({
   // New session view (when no thread is open).
   if (!openThreadId) {
     const canPickFolder = Boolean(store.client.pickFolder);
+    const requiresAccount = Boolean(chosenAgentInfo?.capabilities.accounts);
+    const missingRequiredAccount = requiresAccount && !newSelectedAccount;
+    const canSendNew = Boolean(
+      !creating &&
+      effectiveProjectId &&
+      chosenAgentInfo?.available &&
+      effectiveNewAccess &&
+      !missingRequiredAccount,
+    );
+
+    const handleSelectNewModel = (
+      agent: Agent,
+      modelId: string | undefined,
+    ) => {
+      const agentInfo = agents.find((a) => a.agent === agent);
+      const nextOffers = agentInfo?.capabilities.access ?? [];
+      const switchingAgent = agent !== chosenAgentInfo?.agent;
+      const prevNonFull =
+        effectiveNewAccess === "full" ? newReturnAccess : effectiveNewAccess;
+      const nextAccess = switchingAgent
+        ? prevNonFull && nextOffers.some((o) => o.mode === prevNonFull)
+          ? prevNonFull
+          : defaultAccessMode(nextOffers)
+        : effectiveNewAccess;
+      const nextAccountId = agentInfo?.capabilities.accounts
+        ? selectedAccountByAgent[agent]
+        : undefined;
+      const entry = models[modelsCacheKey(agent, nextAccountId)];
+      let nextEffort = switchingAgent ? undefined : newOptions.effort;
+      if (!switchingAgent && entry?.status === "ready") {
+        const nextModel = modelId
+          ? findModelById(entry.models, modelId)?.model
+          : entry.models.find((m) => m.isDefault);
+        const nextEfforts = nextModel ? modelEfforts(nextModel) : [];
+        if (nextEffort && !nextEfforts.includes(nextEffort)) {
+          nextEffort = undefined;
+        }
+      }
+
+      setNewOptions({
+        agent,
+        model: modelId,
+        effort: nextEffort,
+        effortExplicit: true,
+        access: nextAccess,
+        returnAccess: switchingAgent ? undefined : newOptions.returnAccess,
+      });
+
+      persistNewSessionDefaults(effectiveProjectId, {
+        agent,
+        model: modelId,
+        effort: nextEffort,
+        access: nextAccess,
+        previousAccess: switchingAgent
+          ? undefined
+          : (newReturnAccess ?? fallbackNewNonFullAccess),
+      });
+    };
+
+    const handleSelectNewEffort = (effort: string | undefined) => {
+      const baseModel =
+        newOptions.model && newModelState.matched
+          ? newModelState.matched.id
+          : newOptions.model;
+      setNewOptions((prev) => ({
+        ...prev,
+        model: baseModel,
+        effort,
+        effortExplicit: true,
+      }));
+      if (chosenAgentInfo) {
+        persistNewSessionDefaults(effectiveProjectId, {
+          agent: chosenAgentInfo.agent,
+          model: baseModel,
+          effort,
+          access: effectiveNewAccess,
+          previousAccess: newReturnAccess ?? fallbackNewNonFullAccess,
+        });
+      }
+    };
+
+    const handleSelectNewAccess = (mode: AccessMode) => {
+      const priorNonFull =
+        effectiveNewAccess && effectiveNewAccess !== "full"
+          ? effectiveNewAccess
+          : (newReturnAccess ?? fallbackNewNonFullAccess);
+      setNewOptions((prev) => ({
+        ...prev,
+        access: mode,
+        returnAccess: mode === "full" ? priorNonFull : undefined,
+      }));
+      if (chosenAgentInfo) {
+        persistNewSessionDefaults(effectiveProjectId, {
+          agent: chosenAgentInfo.agent,
+          model: newOptions.model,
+          effort: newModelState.effectiveEffort,
+          access: mode,
+          previousAccess: priorNonFull,
+        });
+      }
+    };
+
     return (
       <section
         data-slot="thread-column"
@@ -897,30 +1350,50 @@ export function ThreadView({
                   >
                     {t("sessions.project")}
                   </label>
-                  <select
-                    id="sessions-new-project"
-                    className={cn(selectClass, "w-auto min-w-44")}
+                  <Select
                     value={effectiveProjectId}
                     disabled={creating || projects.length === 0}
-                    onChange={(event) => {
-                      if (event.target.value === ADD_PROJECT_VALUE) {
+                    onValueChange={(nextValue) => {
+                      if (nextValue === ADD_PROJECT_VALUE) {
                         void handleAddProject();
                         return;
                       }
-                      setSelectedProjectId(event.target.value);
+                      setSelectedProjectId(nextValue);
                     }}
                   >
-                    {projects.map((proj) => (
-                      <option key={proj.id} value={proj.id}>
-                        {proj.name}
-                      </option>
-                    ))}
-                    {canPickFolder && (
-                      <option value={ADD_PROJECT_VALUE}>
-                        {t("sessions.addProjectOption")}
-                      </option>
-                    )}
-                  </select>
+                    <SelectTrigger
+                      id="sessions-new-project"
+                      size="sm"
+                      aria-label={t("sessions.project")}
+                      data-slot="project-select"
+                      className="w-auto min-w-44 max-w-full"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Folder
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                        <SelectValue
+                          placeholder={t("sessions.chooseProject")}
+                        />
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      {projects.map((proj) => (
+                        <SelectItem key={proj.id} value={proj.id}>
+                          {proj.name}
+                        </SelectItem>
+                      ))}
+                      {canPickFolder && (
+                        <>
+                          <SelectSeparator />
+                          <SelectItem value={ADD_PROJECT_VALUE}>
+                            {t("sessions.addProjectOption")}
+                          </SelectItem>
+                        </>
+                      )}
+                    </SelectContent>
+                  </Select>
                 </div>
 
                 <Composer
@@ -929,76 +1402,92 @@ export function ThreadView({
                   onChange={setDraft}
                   onSend={() => void handleSendNewSession()}
                   placeholder={t("sessions.askAnything")}
-                  disabled={
-                    creating ||
-                    !effectiveProjectId ||
-                    !chosenAgentInfo ||
-                    !effectiveAccess
-                  }
+                  disabled={!canSendNew}
                   textareaRef={composerRef}
                   chips={
-                    <>
-                      <select
-                        aria-label={t("sessions.agent")}
-                        className={selectClass}
-                        value={chosenAgentInfo?.agent ?? ""}
-                        disabled={creating || availableAgents.length === 0}
-                        onChange={(event) => {
-                          setSelectedAgent(event.target.value as Agent);
-                          setSelectedAccess("");
-                          setSelectedAccountId("");
-                        }}
-                      >
-                        {agents.map((info) => (
-                          <option
-                            key={info.agent}
-                            value={info.agent}
-                            disabled={!info.available}
-                          >
-                            {info.available
-                              ? agentLabel(info.agent, t)
-                              : t("sessions.agentUnavailable", {
-                                  agent: agentLabel(info.agent, t),
-                                })}
-                          </option>
-                        ))}
-                      </select>
+                    chosenAgentInfo ? (
+                      <>
+                        <ModelPicker
+                          agents={agents}
+                          selectedAgent={chosenAgentInfo.agent}
+                          selectedModelId={newOptions.model}
+                          allowAgentSwitch={true}
+                          isNarrow={isNarrow}
+                          disabled={creating}
+                          modelsEntryFor={(agent) => {
+                            const info = agents.find((a) => a.agent === agent);
+                            const acctId = info?.capabilities.accounts
+                              ? selectedAccountByAgent[agent]
+                              : undefined;
+                            return models[modelsCacheKey(agent, acctId)];
+                          }}
+                          accountNameFor={(agent) => {
+                            const acctId = selectedAccountByAgent[agent];
+                            if (!acctId) return undefined;
+                            return accounts[agent]?.accounts.find(
+                              (a) => a.id === acctId,
+                            )?.name;
+                          }}
+                          onRequestModels={requestNewSessionModels}
+                          onSelect={handleSelectNewModel}
+                        />
 
-                      <select
-                        aria-label={t("sessions.access")}
-                        className={selectClass}
-                        value={effectiveAccess}
-                        disabled={creating || accessOffers.length === 0}
-                        onChange={(event) =>
-                          setSelectedAccess(event.target.value as AccessMode)
-                        }
-                      >
-                        {accessOffers.map((offer) => (
-                          <option key={offer.mode} value={offer.mode}>
-                            {accessModeLabel(offer.mode, t)}
-                          </option>
-                        ))}
-                      </select>
-
-                      {chosenAgentInfo?.capabilities.accounts &&
-                        agentAccounts.length > 0 && (
-                          <select
-                            aria-label={t("sessions.account")}
-                            className={selectClass}
-                            value={effectiveAccount?.id ?? ""}
+                        {newModelState.showEffortChip && (
+                          <EffortPicker
+                            efforts={newModelState.availableEfforts}
+                            value={newModelState.effectiveEffort}
+                            isNarrow={isNarrow}
                             disabled={creating}
-                            onChange={(event) =>
-                              setSelectedAccountId(event.target.value)
-                            }
-                          >
-                            {agentAccounts.map((account) => (
-                              <option key={account.id} value={account.id}>
-                                {account.name}
-                              </option>
-                            ))}
-                          </select>
+                            onSelect={handleSelectNewEffort}
+                          />
                         )}
-                    </>
+
+                        {effectiveNewAccess && (
+                          <AccessPicker
+                            offers={newAccessOffers}
+                            value={effectiveNewAccess}
+                            returnMode={
+                              newReturnAccess ??
+                              fallbackNewNonFullAccess ??
+                              effectiveNewAccess
+                            }
+                            isNarrow={isNarrow}
+                            disabled={creating}
+                            onSelect={handleSelectNewAccess}
+                          />
+                        )}
+
+                        {chosenAgentInfo.capabilities.accounts && (
+                          <AccountPicker
+                            entry={newAccountsEntry}
+                            selectedAccountId={newSelectedAccountId}
+                            isNarrow={isNarrow}
+                            disabled={creating}
+                            onOpen={() => {
+                              void store
+                                .loadAccounts(chosenAgentInfo.agent)
+                                .catch(() => {});
+                            }}
+                            onRetry={() => {
+                              void store
+                                .loadAccounts(chosenAgentInfo.agent)
+                                .catch(() => {});
+                            }}
+                            onSelect={(account) => {
+                              setSelectedAccountByAgent((prev) => ({
+                                ...prev,
+                                [chosenAgentInfo.agent]: account.id,
+                              }));
+                            }}
+                            onOpenAccounts={
+                              store.client.openPage
+                                ? () => store.client.openPage?.("hesaplar")
+                                : undefined
+                            }
+                          />
+                        )}
+                      </>
+                    ) : null
                   }
                 />
               </>
@@ -1042,18 +1531,69 @@ export function ThreadView({
     .filter(Boolean)
     .join(" · ");
 
-  // Model & effort read-only chips for the open thread (pickers are package A9).
-  const modelsEntry = models[modelsCacheKey(thread.agent, thread.accountId)];
-  const chosenModel =
-    modelsEntry?.models.find((m) => m.id === thread.model) ??
-    modelsEntry?.models.find((m) => m.isDefault);
-  const modelChipLabel =
-    chosenModel?.name ?? thread.model ?? t("sessions.default");
-  const showEffortChip = chosenModel
-    ? chosenModel.efforts.length > 0
-    : Boolean(thread.effort);
-  const effortChipLabel =
-    thread.effort ?? chosenModel?.defaultEffort ?? t("sessions.default");
+  const currentThreadDraft: ThreadDraftOptions = activeThreadDraft ?? {
+    threadId: thread.id,
+    model: thread.model,
+    effort: thread.effort,
+    effortExplicit: false,
+    access:
+      thread.access === "full" ? fallbackThreadNonFullAccess : thread.access,
+  };
+
+  const handleSelectThreadModel = (
+    _agent: Agent,
+    modelId: string | undefined,
+  ) => {
+    let nextEffort = currentThreadDraft.effort;
+    if (threadModelsEntry?.status === "ready") {
+      const nextModel = modelId
+        ? findModelById(threadModelsEntry.models, modelId)?.model
+        : threadModelsEntry.models.find((m) => m.isDefault);
+      const nextEfforts = nextModel ? modelEfforts(nextModel) : [];
+      if (nextEffort && !nextEfforts.includes(nextEffort)) {
+        nextEffort = undefined;
+      }
+    }
+    setThreadDraft({
+      ...currentThreadDraft,
+      model: modelId,
+      effort: nextEffort,
+      effortExplicit: true,
+    });
+  };
+
+  const handleSelectThreadEffort = (effort: string | undefined) => {
+    const baseModel =
+      currentThreadDraft.model && threadModelState.matched
+        ? threadModelState.matched.id
+        : currentThreadDraft.model;
+    setThreadDraft({
+      ...currentThreadDraft,
+      model: baseModel,
+      effort,
+      effortExplicit: true,
+    });
+  };
+
+  const handleSelectThreadAccess = (mode: AccessMode) => {
+    const priorNonFull =
+      currentThreadDraft.access !== "full"
+        ? currentThreadDraft.access
+        : (currentThreadDraft.returnAccess ?? fallbackThreadNonFullAccess);
+    setThreadDraft({
+      ...currentThreadDraft,
+      access: mode,
+      returnAccess: mode === "full" ? priorNonFull : undefined,
+    });
+  };
+
+  const threadReturnMode: AccessMode =
+    currentThreadDraft.returnAccess &&
+    currentThreadDraft.returnAccess !== "full"
+      ? currentThreadDraft.returnAccess
+      : currentThreadDraft.access !== "full"
+        ? currentThreadDraft.access
+        : fallbackThreadNonFullAccess;
 
   // Elapsed start timestamp for the active turn's Working row.
   const turnUserMsg = [...items]
@@ -1338,23 +1878,46 @@ export function ThreadView({
             textareaRef={composerRef}
             chips={
               <>
-                <span data-slot="composer-chip" className={chipClass}>
-                  {modelChipLabel}
-                </span>
-                {showEffortChip && (
-                  <span data-slot="composer-chip" className={chipClass}>
-                    {effortChipLabel}
-                  </span>
+                <ModelPicker
+                  agents={agents}
+                  selectedAgent={thread.agent}
+                  selectedModelId={currentThreadDraft.model}
+                  allowAgentSwitch={false}
+                  isNarrow={isNarrow}
+                  modelsEntryFor={(agent) =>
+                    models[modelsCacheKey(agent, thread.accountId)]
+                  }
+                  accountNameFor={() => thread.accountName ?? thread.accountId}
+                  onRequestModels={requestOpenThreadModels}
+                  onSelect={handleSelectThreadModel}
+                />
+
+                {threadModelState.showEffortChip && (
+                  <EffortPicker
+                    efforts={threadModelState.availableEfforts}
+                    value={threadModelState.effectiveEffort}
+                    isNarrow={isNarrow}
+                    onSelect={handleSelectThreadEffort}
+                  />
                 )}
-                <span data-slot="composer-chip" className={chipClass}>
-                  {accessModeLabel(thread.access, t)}
-                </span>
-                {thread.agent === "claude" &&
-                  (thread.accountName || thread.accountId) && (
-                    <span data-slot="composer-chip" className={chipClass}>
-                      {thread.accountName ?? thread.accountId}
-                    </span>
-                  )}
+
+                {threadAccessOffers.length > 0 && (
+                  <AccessPicker
+                    offers={threadAccessOffers}
+                    value={currentThreadDraft.access}
+                    returnMode={threadReturnMode}
+                    isNarrow={isNarrow}
+                    onSelect={handleSelectThreadAccess}
+                  />
+                )}
+
+                {(threadSupportsAccounts || thread.agent === "claude") && (
+                  <AccountReadOnlyChip
+                    accountId={thread.accountId}
+                    accountName={thread.accountName}
+                    accounts={accounts[thread.agent]?.accounts}
+                  />
+                )}
               </>
             }
           />

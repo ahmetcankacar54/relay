@@ -128,7 +128,11 @@ export function ThreadList({
   function openThread(thread: Thread) {
     setActionError(undefined);
     void store.openThread(thread.id);
-    if (thread.unread) {
+    if (
+      thread.id === openThreadId &&
+      thread.unread &&
+      (typeof document === "undefined" || document.visibilityState !== "hidden")
+    ) {
       void store.updateThread({ id: thread.id, unread: false }).catch(() => {});
     }
     onSelectThread?.(thread);
