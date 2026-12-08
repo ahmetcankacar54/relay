@@ -117,6 +117,17 @@ impl Engine {
                 }
             }
 
+            // A send to a thread that runs nothing starts the oldest waiting message. When that is
+            // an older one that asks for full access, it needs the owner's confirmation again
+            // (`thread.resume` with `full`), so the send is refused and nothing is queued.
+            if !core.running.contains_key(thread_id)
+                && !core.wait_queue.iter().any(|id| id == thread_id)
+                && peek_next_allowed_queued_message(&core, &thread)?
+                    .is_some_and(|next| next.options.access == AccessMode::Full)
+            {
+                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+            }
+
             // A message without options takes the thread's settings, which never include full
             // access (a thread stored before that rule keeps its agent's ask mode instead).
             let options = message.options.unwrap_or_else(|| TurnOptions {
@@ -350,6 +361,20 @@ fn reject_queued_message(
         .map_err(map_store_err)?;
     core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: notice });
     Ok(())
+}
+
+/// The waiting message that would start next, without refusing the ones that may not run.
+fn peek_next_allowed_queued_message(
+    core: &Core,
+    thread: &Thread,
+) -> Result<Option<Message>, EngineError> {
+    let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
+    for msg in queued {
+        if is_queued_message_allowed(core, thread, &msg)? {
+            return Ok(Some(msg));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn take_next_allowed_queued_message(

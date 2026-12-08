@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::delegate::{end, spawn_piped};
 use crate::env::Env;
+use crate::providers::{READER_WAIT, join_until};
 
 /// Maximum unread notifications and server requests buffered before the reader blocks.
 pub const INCOMING_QUEUE_CAPACITY: usize = 4096;
@@ -307,11 +308,17 @@ impl Shared {
         let serialized =
             serde_json::to_string(message).map_err(|err| RpcError::Io(err.to_string()))?;
         let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            // Closed while another write held stdin: close it now.
+            guard.take();
+        }
         let Some(stdin) = guard.as_mut() else {
             drop(guard);
             return Err(RpcError::Closed(self.closed_reason()));
         };
         if let Err(err) = writeln!(stdin, "{serialized}").and_then(|()| stdin.flush()) {
+            // The pipe is broken (or the child is gone): nothing more can be written.
+            guard.take();
             drop(guard);
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = &pending.closed {
@@ -330,9 +337,23 @@ impl Shared {
             .unwrap_or_else(|| "RPC client closed".to_owned())
     }
 
+    fn is_closed(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+            .is_some()
+    }
+
     fn mark_closed(&self, reason: String) {
-        // Close stdin first so the child stops waiting for input.
-        let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Close stdin first so the child stops waiting for input. A write in progress holds it
+        // and may be blocked on a child that stopped reading: it is not waited for here, and it
+        // closes stdin itself once it ends (see `write_message`).
+        match self.stdin.try_lock() {
+            Ok(mut stdin) => drop(stdin.take()),
+            Err(TryLockError::Poisoned(poisoned)) => drop(poisoned.into_inner().take()),
+            Err(TryLockError::WouldBlock) => {}
+        }
 
         let waiters: Vec<Arc<ResponseSlot>> = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -626,30 +647,32 @@ impl RpcClient {
             .clone()
     }
 
-    /// Closes the client, ends the child's entire process group, and joins internal threads.
+    /// Ends the child's entire process group, closes the client, and joins internal threads (each
+    /// at most [`READER_WAIT`]). Ending the child first makes a write blocked on a child that
+    /// stopped reading fail, so nothing here waits for it.
     pub fn close(&self) {
-        self.shared.mark_closed("Client closed".to_owned());
+        let reason = "Client closed".to_owned();
+        {
+            // Said first, so waiters learn the client was closed rather than that the child ended.
+            let mut pending = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.closed.is_none() {
+                pending.closed = Some(reason.clone());
+            }
+        }
         self.shared.end_child();
+        self.shared.mark_closed(reason);
 
         let current = thread::current().id();
-        if let Some(handle) = self
-            .reader_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            && handle.thread().id() != current
-        {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self
-            .stderr_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            && handle.thread().id() != current
-        {
-            let _ = handle.join();
-        }
+        let handles: Vec<JoinHandle<()>> = [&self.reader_thread, &self.stderr_thread]
+            .into_iter()
+            .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+            .filter(|handle| handle.thread().id() != current)
+            .collect();
+        join_until(handles, Instant::now() + READER_WAIT);
     }
 }
 

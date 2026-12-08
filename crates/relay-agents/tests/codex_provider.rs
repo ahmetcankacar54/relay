@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use relay_agents::delegate::find_executable;
-use relay_agents::engine::{Engine, NewMessage, NewThread};
+use relay_agents::engine::{Engine, NewMessage, NewThread, STOP_GRACE};
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, FailureClass,
@@ -188,6 +188,11 @@ while True:
                 "error": {"code": -32602, "message": "approvalsReviewer auto_review is disabled by policy"},
             })
             continue
+
+        if scenario == "never-starts":
+            # Never answers turn/start, and reads nothing more.
+            time.sleep(60)
+            sys.exit(0)
 
         send({
             "id": req_id,
@@ -1462,6 +1467,58 @@ fn stop_ignored_by_server_ends_server_after_deadline_and_next_turn_restarts_and_
             .any(|m| m["method"] == "thread/resume" && m["params"]["threadId"] == "codex-thread-1"),
         "new server must resume the existing thread: {sent:?}"
     );
+    provider.shutdown();
+}
+
+/// Kills the listed processes when dropped, so a failed assertion leaves nothing running.
+struct KillOnDrop(Vec<String>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[test]
+fn a_turn_stopped_while_turn_start_is_unanswered_ends_as_interrupted_within_the_grace() {
+    let h = Harness::new();
+    let provider = Arc::new(h.provider());
+    let stop = Stop::new();
+    let stopper = stop.clone();
+    let req = h.request("never-starts", None, AccessMode::Read);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(&provider);
+    thread::spawn(move || {
+        let end = prov.run_turn(&req, &RecordingSink::new(), &stop);
+        let _ = done_tx.send(end);
+    });
+
+    let deadline = Instant::now() + WAIT;
+    while !h.sent().iter().any(|m| m["method"] == "turn/start") {
+        assert!(Instant::now() < deadline, "turn/start was never sent");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _kill = KillOnDrop(h.pids());
+    let started = Instant::now();
+    stopper.set();
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the turn kept waiting for turn/start after Stop");
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(started.elapsed() < STOP_GRACE, "{:?}", started.elapsed());
+
+    // The server that never answered was ended.
+    let pids = h.pids();
+    let reap = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap && pids.iter().any(|p| process_alive(p)) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pids.iter().all(|p| !process_alive(p)), "{pids:?}");
     provider.shutdown();
 }
 

@@ -543,8 +543,10 @@ pub enum Caller {
     Device { id: String },
 }
 
-/// A tool call's output limit.
+/// A tool call's output limit; its input has the same one.
 pub const MAX_OUTPUT: usize = 64 * 1024;
+/// The limit of all the diffs of one tool call together (their file list is always complete).
+pub const MAX_DIFFS: usize = 256 * 1024;
 /// Any other text limit of one item.
 pub const MAX_TEXT: usize = 256 * 1024;
 

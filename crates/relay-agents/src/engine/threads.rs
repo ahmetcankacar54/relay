@@ -325,6 +325,16 @@ impl Engine {
         Ok(saved)
     }
 
+    /// The thread `caller` may see: not one being removed, and for a device only one in a project
+    /// open to phones.
+    pub(crate) fn visible_thread(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+    ) -> Result<Thread, EngineError> {
+        load_visible_thread(&self.lock_core(), caller, thread_id)
+    }
+
     pub fn remove_thread(&self, thread_id: &str) -> Result<(), EngineError> {
         self.remove_thread_for(&Caller::Desktop, thread_id)
     }

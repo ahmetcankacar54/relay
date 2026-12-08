@@ -463,6 +463,21 @@ elif scenario == "hang":
     emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "waiting..."}}})
     time.sleep(30)
 
+elif scenario == "background":
+    # A program the agent started in the background keeps stdout and stderr open after
+    # `claude` itself has printed its result and exited.
+    pid_file = os.environ["STANDIN_TEST_CHILD_PID"]
+    sub = subprocess.Popen(["/bin/sleep", "30"])
+    with open(pid_file, "w") as f:
+        f.write(f"{os.getpid()}\n{sub.pid}\n")
+    emit({"type": "system", "subtype": "init", "session_id": "sess-bg"})
+    emit({
+        "type": "assistant",
+        "message": {"id": "msg_bg", "role": "assistant", "content": [{"type": "text", "text": "started it"}]},
+    })
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "started it", "session_id": "sess-bg"})
+    os._exit(0)
+
 elif scenario == "hang-approval":
     pid_file = os.environ["STANDIN_TEST_CHILD_PID"]
     with open(pid_file, "w") as f:
@@ -1591,6 +1606,7 @@ fn stop_ends_process_group_leaving_nothing_running_and_denies_pending_approval()
     let provider = Arc::new(h.provider());
     let stop = Stop::new();
     let stop_trigger = stop.clone();
+    let _stop_guard = StopOnDrop(stop.clone());
     let pid_file = h.child_pid_file.clone();
 
     let req = h.turn_request("hang", AccessMode::Edit, None);
@@ -1636,6 +1652,7 @@ fn stop_ends_process_group_leaving_nothing_running_and_denies_pending_approval()
     let _ = std::fs::remove_file(&h.child_pid_file);
     let stop2 = Stop::new();
     let stop2_trigger = stop2.clone();
+    let _stop2_guard = StopOnDrop(stop2.clone());
     let approval_seen = Arc::new(AtomicBool::new(false));
     let approval_seen_sink = Arc::clone(&approval_seen);
     let held_reply: Arc<Mutex<Option<Reply<ApprovalAnswer>>>> = Arc::new(Mutex::new(None));
@@ -1666,6 +1683,87 @@ fn stop_ends_process_group_leaving_nothing_running_and_denies_pending_approval()
             assert!(!process_alive(pid), "process {pid} still alive after stop");
         }
     }
+}
+
+/// Reads the stand-in's pid file once it lists `count` pids.
+fn wait_for_pids(pid_file: &std::path::Path, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(pid_file) {
+            let lines: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if lines.len() >= count {
+                return lines;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stand-in pids"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Kills the listed processes when dropped, so a failed assertion leaves nothing running.
+struct KillOnDrop(Vec<String>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Sets a turn's Stop when dropped, so a failed assertion never leaves a turn running.
+struct StopOnDrop(Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+#[test]
+fn a_background_program_holding_the_output_open_does_not_hold_the_turn() {
+    let h = Harness::new();
+    let provider = Arc::new(h.provider());
+    let req = h.turn_request("background", AccessMode::Read, None);
+    let stop = Stop::new();
+    let _stop_guard = StopOnDrop(stop.clone());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let prov = Arc::clone(&provider);
+    thread::spawn(move || {
+        let end = prov.run_turn(&req, &CollectingSink::new(), &stop);
+        let _ = done_tx.send(end);
+    });
+
+    let pids = wait_for_pids(&h.child_pid_file, 2);
+    let _kill_guard = KillOnDrop(pids.clone());
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the turn did not return while a background program held its output");
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // The whole process group was ended, the background program with it.
+    let reap = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap && process_alive(&pids[1]) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!process_alive(&pids[1]), "background program still alive");
 }
 
 #[test]

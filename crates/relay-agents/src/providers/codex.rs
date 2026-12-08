@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,12 +16,13 @@ use crate::delegate::{is_effort, is_model};
 use crate::env::Env;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, NoticeLevel, PlanEntry,
-    PlanStatus, ToolKind, TurnUsage,
+    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
+    NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
 };
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
+use crate::providers::push_kept;
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
 
 /// How long `initialize` may take on a newly started app-server.
@@ -42,11 +43,21 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const LOOP_POLL: Duration = Duration::from_millis(10);
 /// Polling interval inside the dispatcher thread reading from the RPC queue.
 const DISPATCH_POLL: Duration = Duration::from_millis(100);
+/// Server messages routed to one turn and not yet handled. A dispatcher that is this far ahead
+/// waits, which holds the app-server back through its pipe.
+const TURN_QUEUE: usize = 256;
 
 const TRANSPORT_ENDED_TEXT: &str = "Codex stopped unexpectedly before the turn finished.";
 const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.";
 const NO_ALLOW_DECISION_TEXT: &str =
     "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
+
+/// Why a wait for an answer ended without one.
+enum Unanswered {
+    /// Stop was set or the provider shuts down.
+    Stopped,
+    Rpc(RpcError),
+}
 
 /// Server messages routed to one active turn by `threadId`.
 enum ServerMsg {
@@ -65,7 +76,7 @@ enum ServerMsg {
 struct SessionInner {
     rpc: RpcClient,
     loaded_threads: Mutex<HashSet<String>>,
-    turns: Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>,
+    turns: Mutex<HashMap<String, mpsc::SyncSender<ServerMsg>>>,
 }
 
 impl SessionInner {
@@ -94,7 +105,7 @@ impl SessionInner {
         self: &Arc<Self>,
         thread_id: &str,
     ) -> (mpsc::Receiver<ServerMsg>, TurnRegistration) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(TURN_QUEUE);
         self.turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -133,11 +144,14 @@ impl ServerSession {
     fn close(&self) {
         self.inner.rpc.close();
         let current = thread::current().id();
-        if let Some(handle) = self
+        // Taken in its own statement so the lock is released before the join: the dispatcher
+        // may be closing this session itself.
+        let dispatcher = self
             .dispatcher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take();
+        if let Some(handle) = dispatcher
             && handle.thread().id() != current
         {
             let _ = handle.join();
@@ -259,7 +273,10 @@ impl CodexProvider {
         }
     }
 
-    fn acquire_server(&self) -> Result<(Arc<ServerSession>, ActiveOpGuard), String> {
+    fn acquire_server(
+        &self,
+        stop: Option<&Stop>,
+    ) -> Result<(Arc<ServerSession>, ActiveOpGuard), String> {
         // Fast path: reuse an already-running, healthy server.
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -303,7 +320,7 @@ impl CodexProvider {
             old.close();
         }
 
-        let session = self.start_server()?;
+        let session = self.start_server(stop)?;
         self.ensure_reaper_started();
 
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,7 +340,7 @@ impl CodexProvider {
         ))
     }
 
-    fn start_server(&self) -> Result<Arc<ServerSession>, String> {
+    fn start_server(&self, stop: Option<&Stop>) -> Result<Arc<ServerSession>, String> {
         let cwd = std::env::temp_dir();
         let args = vec!["app-server".to_owned()];
         let rpc = RpcClient::spawn(&self.exe, &args, &cwd, self.env.clone(), Dialect::Bare)
@@ -336,9 +353,16 @@ impl CodexProvider {
                 "version": env!("CARGO_PKG_VERSION"),
             }
         });
-        if let Err(err) = rpc.request("initialize", init_params, HANDSHAKE_TIMEOUT) {
-            rpc.close();
-            return Err(format!("Codex app-server handshake failed: {err}"));
+        match self.call(&rpc, "initialize", init_params, HANDSHAKE_TIMEOUT, stop) {
+            Ok(_) => {}
+            Err(Unanswered::Stopped) => {
+                rpc.close();
+                return Err("Codex app-server start was stopped.".to_owned());
+            }
+            Err(Unanswered::Rpc(err)) => {
+                rpc.close();
+                return Err(format!("Codex app-server handshake failed: {err}"));
+            }
         }
         if let Err(err) = rpc.notify("initialized", Value::Null) {
             rpc.close();
@@ -370,6 +394,42 @@ impl CodexProvider {
     fn reset_server(&self, server: &Arc<ServerSession>) {
         self.shared.clear_server_if_same(&server.inner);
         server.close();
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutting_down
+    }
+
+    /// Sends `method` and waits up to `timeout` for its answer; the wait also ends when `stop` is
+    /// set or the provider shuts down.
+    fn call(
+        &self,
+        rpc: &RpcClient,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        stop: Option<&Stop>,
+    ) -> Result<Value, Unanswered> {
+        let mut pending = rpc.start_request(method, params).map_err(Unanswered::Rpc)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stop.is_some_and(Stop::is_set) || self.shutting_down() {
+                return Err(Unanswered::Stopped);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return pending
+                    .try_recv()
+                    .unwrap_or_else(|| Err(RpcError::Timeout(method.to_owned())))
+                    .map_err(Unanswered::Rpc);
+            };
+            if let Some(answer) = pending.wait_timeout(left.min(LOOP_POLL)) {
+                return answer.map_err(Unanswered::Rpc);
+            }
+        }
     }
 
     fn fail_rpc(&self, server: &Arc<ServerSession>, err: RpcError, fallback: &str) -> TurnEnd {
@@ -437,7 +497,7 @@ impl Provider for CodexProvider {
     }
 
     fn models(&self, _account_id: Option<&str>) -> Vec<Model> {
-        let Ok((server, _guard)) = self.acquire_server() else {
+        let Ok((server, _guard)) = self.acquire_server(None) else {
             return Vec::new();
         };
 
@@ -492,8 +552,9 @@ impl Provider for CodexProvider {
             });
         };
 
-        let (server, _op_guard) = match self.acquire_server() {
+        let (server, _op_guard) = match self.acquire_server(Some(stop)) {
             Ok(pair) => pair,
+            Err(_) if stop.is_set() => return TurnEnd::Interrupted,
             Err(text) => {
                 return TurnEnd::Failed(Failure {
                     class: FailureClass::Transport,
@@ -521,11 +582,13 @@ impl Provider for CodexProvider {
                     "cwd": folder,
                     "excludeTurns": true,
                 });
-                match server
-                    .inner
-                    .rpc
-                    .request("thread/resume", params, THREAD_TIMEOUT)
-                {
+                match self.call(
+                    &server.inner.rpc,
+                    "thread/resume",
+                    params,
+                    THREAD_TIMEOUT,
+                    Some(stop),
+                ) {
                     Ok(res) => {
                         let id = res
                             .pointer("/thread/id")
@@ -536,18 +599,21 @@ impl Provider for CodexProvider {
                         server.inner.mark_thread_loaded(&id);
                         id
                     }
-                    Err(err) => {
+                    Err(Unanswered::Stopped) => return TurnEnd::Interrupted,
+                    Err(Unanswered::Rpc(err)) => {
                         return self.fail_rpc(&server, err, "Codex could not resume this thread.");
                     }
                 }
             }
             None => {
                 let params = json!({ "cwd": folder });
-                match server
-                    .inner
-                    .rpc
-                    .request("thread/start", params, THREAD_TIMEOUT)
-                {
+                match self.call(
+                    &server.inner.rpc,
+                    "thread/start",
+                    params,
+                    THREAD_TIMEOUT,
+                    Some(stop),
+                ) {
                     Ok(res) => {
                         let Some(id) = res
                             .pointer("/thread/id")
@@ -564,7 +630,8 @@ impl Provider for CodexProvider {
                         sink.event(ProviderEvent::NativeId(id.to_owned()));
                         id.to_owned()
                     }
-                    Err(err) => {
+                    Err(Unanswered::Stopped) => return TurnEnd::Interrupted,
+                    Err(Unanswered::Rpc(err)) => {
                         return self.fail_rpc(&server, err, "Codex could not start a new thread.");
                     }
                 }
@@ -598,21 +665,64 @@ impl Provider for CodexProvider {
             turn_params.insert("effort".to_owned(), json!(effort));
         }
 
-        let turn_id = match server.inner.rpc.request(
-            "turn/start",
-            Value::Object(turn_params),
-            TURN_START_TIMEOUT,
-        ) {
-            Ok(res) => res
-                .pointer("/turn/id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+        // A turn stopped while `turn/start` is unanswered still waits for its id (within the
+        // interrupt deadline) so the server can be told to interrupt it; a server that does not
+        // answer by then is ended.
+        let mut interrupt_deadline: Option<Instant> = None;
+        let mut turn_start = match server
+            .inner
+            .rpc
+            .start_request("turn/start", Value::Object(turn_params))
+        {
+            Ok(pending) => pending,
             Err(err) => return self.fail_rpc(&server, err, "Codex could not start the turn."),
         };
+        let answer_deadline = Instant::now() + TURN_START_TIMEOUT;
+        let turn_id = loop {
+            if interrupt_deadline.is_none() && (stop.is_set() || self.shutting_down()) {
+                interrupt_deadline = Some(Instant::now() + self.interrupt_timeout);
+            }
+            match turn_start.wait_timeout(LOOP_POLL) {
+                Some(Ok(res)) => {
+                    break res
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                Some(Err(_)) if interrupt_deadline.is_some() => {
+                    self.reset_server(&server);
+                    return TurnEnd::Interrupted;
+                }
+                Some(Err(err)) => {
+                    return self.fail_rpc(&server, err, "Codex could not start the turn.");
+                }
+                None => {}
+            }
+            let now = Instant::now();
+            if interrupt_deadline.is_some_and(|deadline| now >= deadline) {
+                self.reset_server(&server);
+                return TurnEnd::Interrupted;
+            }
+            if now >= answer_deadline {
+                return self.fail_rpc(
+                    &server,
+                    RpcError::Timeout("turn/start".to_owned()),
+                    "Codex could not start the turn.",
+                );
+            }
+        };
+        drop(turn_start);
 
         let mut state = TurnState::new(native_id, turn_id);
-        let mut interrupt_deadline: Option<Instant> = None;
+        if interrupt_deadline.is_some() && !state.turn_id.is_empty() {
+            send_interrupt_async(
+                Arc::clone(&server.inner),
+                state.thread_id.clone(),
+                state.turn_id.clone(),
+                self.interrupt_timeout,
+            );
+        }
 
         loop {
             if stop.is_set() && interrupt_deadline.is_none() {
@@ -735,7 +845,7 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
         match inner.rpc.next(DISPATCH_POLL) {
             Incoming::Timeout => continue,
             Incoming::Closed(_) => {
-                let senders: Vec<mpsc::Sender<ServerMsg>> = inner
+                let senders: Vec<mpsc::SyncSender<ServerMsg>> = inner
                     .turns
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -743,7 +853,8 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                     .map(|(_, tx)| tx)
                     .collect();
                 for tx in senders {
-                    let _ = tx.send(ServerMsg::Closed);
+                    // A turn whose queue is full learns it from the queue ending instead.
+                    let _ = tx.try_send(ServerMsg::Closed);
                 }
                 shared.clear_server_if_same(&inner);
                 return;
@@ -762,7 +873,7 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                         .get(tid)
                         .cloned();
                     if let Some(tx) = tx {
-                        let _ = tx.send(ServerMsg::Notification { method, params });
+                        deliver(&inner, &tx, ServerMsg::Notification { method, params });
                     }
                 }
             }
@@ -792,14 +903,12 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                                 .cloned()
                         });
                     if let Some(tx) = routed {
-                        if tx
-                            .send(ServerMsg::Request {
-                                id: id.clone(),
-                                method: method.clone(),
-                                params,
-                            })
-                            .is_err()
-                        {
+                        let request = ServerMsg::Request {
+                            id: id.clone(),
+                            method: method.clone(),
+                            params,
+                        };
+                        if !deliver(&inner, &tx, request) {
                             respond_cancelled(&inner.rpc, id, &method);
                         }
                     } else {
@@ -814,6 +923,25 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                     );
                 }
             },
+        }
+    }
+}
+
+/// Hands `msg` to a turn. While the turn's queue is full this waits, which holds the server back
+/// through its pipe; it gives up when the turn has ended or the client is closed. Whether the
+/// turn got it.
+fn deliver(inner: &SessionInner, tx: &mpsc::SyncSender<ServerMsg>, mut msg: ServerMsg) -> bool {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(back)) => {
+                if inner.rpc.is_closed() {
+                    return false;
+                }
+                msg = back;
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -980,15 +1108,33 @@ impl PendingPrompt {
     }
 }
 
+/// A provider's own copy of streamed text, kept only up to what the engine keeps of the item.
+#[derive(Default)]
+struct Kept {
+    text: String,
+    cut: bool,
+}
+
+impl Kept {
+    fn push(&mut self, chunk: &str, max: usize) {
+        push_kept(&mut self.text, &mut self.cut, chunk, max);
+    }
+
+    fn into_parts(self) -> (String, bool) {
+        (self.text, self.cut)
+    }
+}
+
 struct TurnState {
     thread_id: String,
     turn_id: String,
     started_keys: HashSet<String>,
     commands: HashMap<String, String>,
     file_changes: HashMap<String, String>,
-    streamed_text: HashMap<String, String>,
-    streamed_reasoning: HashMap<String, String>,
-    streamed_output: HashMap<String, String>,
+    // What was streamed of an item, kept only to finish it when its completion carries no text.
+    streamed_text: HashMap<String, Kept>,
+    streamed_reasoning: HashMap<String, Kept>,
+    streamed_output: HashMap<String, Kept>,
     pending_prompts: Vec<PendingPrompt>,
     last_error: Option<Value>,
 }
@@ -1233,7 +1379,7 @@ impl TurnState {
                 self.streamed_text
                     .entry(item_id.to_owned())
                     .or_default()
-                    .push_str(delta);
+                    .push(delta, MAX_TEXT);
                 sink.event(ProviderEvent::Append {
                     key: item_id.to_owned(),
                     field: AppendField::Text,
@@ -1261,7 +1407,7 @@ impl TurnState {
                 self.streamed_reasoning
                     .entry(item_id.to_owned())
                     .or_default()
-                    .push_str(delta);
+                    .push(delta, MAX_TEXT);
                 sink.event(ProviderEvent::Append {
                     key: item_id.to_owned(),
                     field: AppendField::Text,
@@ -1295,7 +1441,7 @@ impl TurnState {
                 self.streamed_output
                     .entry(item_id.to_owned())
                     .or_default()
-                    .push_str(delta);
+                    .push(delta, MAX_OUTPUT);
                 sink.event(ProviderEvent::Append {
                     key: item_id.to_owned(),
                     field: AppendField::Output,
@@ -1397,38 +1543,39 @@ impl TurnState {
         match kind_name {
             "agentMessage" => {
                 let raw = item["text"].as_str().unwrap_or_default();
-                let text = if raw.is_empty() && completed {
-                    self.streamed_text.get(id).cloned().unwrap_or_default()
+                let kept = if completed {
+                    self.streamed_text.remove(id)
                 } else {
-                    raw.to_owned()
+                    None
+                };
+                let (text, truncated) = if raw.is_empty() {
+                    kept.map(Kept::into_parts).unwrap_or_default()
+                } else {
+                    (raw.to_owned(), false)
                 };
                 Some((
-                    ItemKind::AssistantMessage {
-                        text,
-                        truncated: false,
-                    },
+                    ItemKind::AssistantMessage { text, truncated },
                     ItemStatus::Completed,
                 ))
             }
             "reasoning" => {
                 let summary = join_str_array(&item["summary"]);
                 let content = join_str_array(&item["content"]);
-                let combined = match (summary.is_empty(), content.is_empty()) {
-                    (false, false) => format!("{summary}\n\n{content}"),
-                    (false, true) => summary,
-                    (true, false) => content,
-                    (true, true) => {
-                        if completed {
-                            self.streamed_reasoning.get(id).cloned().unwrap_or_default()
-                        } else {
-                            String::new()
-                        }
-                    }
+                let kept = if completed {
+                    self.streamed_reasoning.remove(id)
+                } else {
+                    None
+                };
+                let (combined, truncated) = match (summary.is_empty(), content.is_empty()) {
+                    (false, false) => (format!("{summary}\n\n{content}"), false),
+                    (false, true) => (summary, false),
+                    (true, false) => (content, false),
+                    (true, true) => kept.map(Kept::into_parts).unwrap_or_default(),
                 };
                 Some((
                     ItemKind::Reasoning {
                         text: combined,
-                        truncated: false,
+                        truncated,
                     },
                     ItemStatus::Completed,
                 ))
@@ -1442,15 +1589,22 @@ impl TurnState {
                     .get("exitCode")
                     .and_then(Value::as_i64)
                     .and_then(|code| i32::try_from(code).ok());
-                let output = item
-                    .get("aggregatedOutput")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        completed
-                            .then(|| self.streamed_output.get(id).cloned())
-                            .flatten()
-                    });
+                let kept = if completed {
+                    self.streamed_output.remove(id)
+                } else {
+                    None
+                };
+                let (output, truncated) = match item.get("aggregatedOutput").and_then(Value::as_str)
+                {
+                    Some(full) => (Some(full.to_owned()), false),
+                    None => match kept {
+                        Some(kept) => {
+                            let (text, cut) = kept.into_parts();
+                            (Some(text), cut)
+                        }
+                        None => (None, false),
+                    },
+                };
                 let status = map_exec_status(item["status"].as_str(), exit_code);
                 Some((
                     ItemKind::ToolCall {
@@ -1458,7 +1612,7 @@ impl TurnState {
                         title: command.clone(),
                         input: Some(command),
                         output,
-                        truncated: false,
+                        truncated,
                         exit_code,
                         diffs: vec![],
                     },

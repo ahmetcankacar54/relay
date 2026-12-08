@@ -19,14 +19,15 @@ use crate::delegate::{end, is_model, spawn_piped};
 use crate::env::Env;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, ModelVariant,
-    PlanEntry, PlanStatus, ToolKind, TurnUsage,
+    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
+    ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile,
     TurnRequest,
 };
 pub use crate::providers::diff::build_file_diff;
+use crate::providers::push_kept;
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
 
 /// ACP protocol version spoken by this provider.
@@ -1471,7 +1472,9 @@ fn respond_cancelled_request(rpc: &RpcClient, id: Value, method: &str) {
 
 struct ActiveText {
     key: String,
+    /// Kept up to what the engine keeps of an item; `cut` says something was left out.
     text: String,
+    cut: bool,
     message_id: Option<String>,
 }
 
@@ -1480,7 +1483,9 @@ struct ToolCallState {
     tool: ToolKind,
     title: String,
     input: Option<String>,
+    /// Kept up to what the engine keeps of a tool's output; `output_cut` says it was cut.
     output: Option<String>,
+    output_cut: bool,
     diffs: Vec<FileDiff>,
     status: ItemStatus,
     raw_input: Value,
@@ -1494,7 +1499,7 @@ impl ToolCallState {
             title: self.title.clone(),
             input: self.input.clone(),
             output: self.output.clone(),
-            truncated: false,
+            truncated: self.output_cut,
             exit_code: None,
             diffs: self.diffs.clone(),
         }
@@ -1577,7 +1582,7 @@ impl TurnState {
                 key: active.key,
                 kind: ItemKind::AssistantMessage {
                     text: active.text,
-                    truncated: false,
+                    truncated: active.cut,
                 },
                 status: ItemStatus::Completed,
             });
@@ -1590,7 +1595,7 @@ impl TurnState {
                 key: active.key,
                 kind: ItemKind::Reasoning {
                     text: active.text,
-                    truncated: false,
+                    truncated: active.cut,
                 },
                 status: ItemStatus::Completed,
             });
@@ -1748,12 +1753,13 @@ impl TurnState {
             self.active_message = Some(ActiveText {
                 key,
                 text: String::new(),
+                cut: false,
                 message_id,
             });
         }
 
         let active = self.active_message.as_mut().unwrap();
-        active.text.push_str(text);
+        push_kept(&mut active.text, &mut active.cut, text, MAX_TEXT);
         sink.event(ProviderEvent::Append {
             key: active.key.clone(),
             field: AppendField::Text,
@@ -1792,12 +1798,13 @@ impl TurnState {
             self.active_thought = Some(ActiveText {
                 key,
                 text: String::new(),
+                cut: false,
                 message_id,
             });
         }
 
         let active = self.active_thought.as_mut().unwrap();
-        active.text.push_str(text);
+        push_kept(&mut active.text, &mut active.cut, text, MAX_TEXT);
         sink.event(ProviderEvent::Append {
             key: active.key.clone(),
             field: AppendField::Text,
@@ -1825,6 +1832,7 @@ impl TurnState {
             title,
             input,
             output: None,
+            output_cut: false,
             diffs: Vec::new(),
             status,
             raw_input,
@@ -1874,6 +1882,7 @@ impl TurnState {
                 title: extract_tool_title(update),
                 input: None,
                 output: None,
+                output_cut: false,
                 diffs: Vec::new(),
                 status: ItemStatus::InProgress,
                 raw_input: Value::Null,
@@ -2185,13 +2194,20 @@ fn apply_tool_content(state: &mut ToolCallState, update: &Value) {
         }
     }
 
-    if !texts.is_empty() {
-        state.output = Some(texts.join("\n"));
+    let output = if !texts.is_empty() {
+        Some(texts.join("\n"))
     } else if state.output.is_none()
         && let Some(raw_out) = update.get("rawOutput").and_then(Value::as_str)
         && !raw_out.is_empty()
     {
-        state.output = Some(raw_out.to_owned());
+        Some(raw_out.to_owned())
+    } else {
+        None
+    };
+    if let Some(output) = output {
+        let (kept, cut) = capped(&output, MAX_OUTPUT);
+        state.output = Some(kept);
+        state.output_cut = cut;
     }
 
     for diff in diffs {

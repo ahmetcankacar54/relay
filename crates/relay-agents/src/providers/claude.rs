@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -24,15 +24,15 @@ use crate::delegate::{
 use crate::env::Env;
 use crate::model::{
     AccessMode, AccessOffer, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Enforcer,
-    Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Model, NoticeLevel, PlanEntry,
-    PlanStatus, ToolKind, TurnUsage,
+    Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
+    NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
     Accounts, ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd,
     TurnRequest,
 };
-use crate::providers::claude_env;
 use crate::providers::diff::build_file_diff;
+use crate::providers::{READER_WAIT, claude_env, join_until, push_kept};
 
 /// Polling interval inside the turn loop for stdout lines, replies, and stop.
 const LOOP_POLL: Duration = Duration::from_millis(15);
@@ -53,6 +53,12 @@ const ERROR_TAIL: usize = 800;
 const STDERR_KEEP_BYTES: usize = 64 * 1024;
 /// Safety cap on a single line read from stdout so malformed output cannot exhaust memory.
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Lines read from `claude`'s stdout and not yet handled. A reader that is this far ahead waits,
+/// which holds `claude` back through its pipe.
+const STDOUT_QUEUE: usize = 256;
+/// How much of a tool call's streamed input is kept to read it once complete (as much as one
+/// line may hold). A longer input is shown cut, from its start.
+const INPUT_JSON_KEEP: usize = MAX_LINE_BYTES;
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -275,11 +281,12 @@ impl Provider for ClaudeProvider {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (stdout_tx, stdout_rx) = mpsc::channel::<StdoutMsg>();
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StdoutMsg>(STDOUT_QUEUE);
         let stdout_handle = thread::spawn(move || read_stdout_lines(stdout, stdout_tx));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_sink = Arc::clone(&stderr_tail);
         let stderr_handle = thread::spawn(move || drain_stderr(stderr, stderr_sink));
+        let readers = [stdout_handle, stderr_handle];
 
         let mut state = TurnState::new(account.name.clone());
         let mut seen_approvals: HashSet<String> = HashSet::new();
@@ -294,8 +301,7 @@ impl Provider for ClaudeProvider {
                     deny_all_approvals(dir.path(), &mut pending_approvals);
                 }
                 end(&mut child);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                release_readers(stdout_rx, readers);
                 return TurnEnd::Interrupted;
             }
 
@@ -362,14 +368,12 @@ impl Provider for ClaudeProvider {
 
         if stop.is_set() && outcome.is_none() {
             end(&mut child);
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            release_readers(stdout_rx, readers);
             return TurnEnd::Interrupted;
         }
 
         wait_or_end(&mut child, stop, EXIT_GRACE);
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
+        release_readers(stdout_rx, readers);
 
         if let Some(mut turn_end) = outcome {
             if let TurnEnd::Failed(ref mut failure) = turn_end
@@ -512,24 +516,21 @@ fn spawn_claude(exe: &Path, args: &[String], cwd: &Path, env: Env) -> std::io::R
     command.spawn()
 }
 
+/// Gives `claude` up to `grace` to exit by itself, then ends its whole process group, always: a
+/// program it started may still run and hold its output open.
 fn wait_or_end(child: &mut Child, stop: &Stop, grace: Duration) {
     let deadline = Instant::now() + grace;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {
-                if stop.is_set() || Instant::now() >= deadline {
-                    end(child);
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                end(child);
-                return;
-            }
-        }
+    while matches!(child.try_wait(), Ok(None)) && !stop.is_set() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
+    end(child);
+}
+
+/// After the process group has ended: stops reading `claude`'s output (a reader waiting on a full
+/// queue gives up at once) and waits for the readers at most [`READER_WAIT`].
+fn release_readers(stdout_rx: mpsc::Receiver<StdoutMsg>, readers: [JoinHandle<()>; 2]) {
+    drop(stdout_rx);
+    join_until(readers, Instant::now() + READER_WAIT);
 }
 
 enum StdoutMsg {
@@ -537,7 +538,7 @@ enum StdoutMsg {
     Eof,
 }
 
-fn read_stdout_lines(stdout: Option<std::process::ChildStdout>, tx: mpsc::Sender<StdoutMsg>) {
+fn read_stdout_lines(stdout: Option<std::process::ChildStdout>, tx: mpsc::SyncSender<StdoutMsg>) {
     let Some(stdout) = stdout else {
         let _ = tx.send(StdoutMsg::Eof);
         return;
@@ -886,6 +887,8 @@ struct ToolBlockState {
     tool: ToolKind,
     title: String,
     input_json: String,
+    /// The streamed input grew past [`INPUT_JSON_KEEP`]: only its start is kept and shown.
+    input_cut: bool,
     input_text: Option<String>,
     output: Option<String>,
     diffs: Vec<FileDiff>,
@@ -899,7 +902,7 @@ impl ToolBlockState {
             title: self.title.clone(),
             input: self.input_text.clone(),
             output: self.output.clone(),
-            truncated: false,
+            truncated: self.input_cut,
             exit_code: None,
             diffs: self.diffs.clone(),
         }
@@ -907,6 +910,7 @@ impl ToolBlockState {
 
     fn apply_input(&mut self, value: &Value) {
         let mapped = map_tool_input(&self.name, value);
+        self.input_cut = false;
         self.tool = mapped.tool;
         self.title = mapped.title;
         self.input_text = mapped.input;
@@ -915,19 +919,23 @@ impl ToolBlockState {
 }
 
 enum BlockState {
+    // `text` is kept up to what the engine keeps of an item; `cut` says something was left out.
     Text {
         key: String,
         text: String,
+        cut: bool,
         completed: bool,
     },
     Thinking {
         key: String,
         text: String,
+        cut: bool,
         completed: bool,
     },
     ToolUse(ToolBlockState),
     TodoWrite {
         input_json: String,
+        cut: bool,
     },
 }
 
@@ -1066,43 +1074,49 @@ impl TurnState {
 
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        let initial = block
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                        let (initial, cut) = capped(
+                            block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                            MAX_TEXT,
+                        );
                         self.blocks.entry(slot).or_insert_with(|| {
                             sink.event(ProviderEvent::Started {
                                 key: key.clone(),
                                 kind: ItemKind::AssistantMessage {
                                     text: initial.clone(),
-                                    truncated: false,
+                                    truncated: cut,
                                 },
                             });
                             BlockState::Text {
                                 key,
                                 text: initial,
+                                cut,
                                 completed: false,
                             }
                         });
                     }
                     Some("thinking") => {
-                        let initial = block
-                            .get("thinking")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                        let (initial, cut) = capped(
+                            block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                            MAX_TEXT,
+                        );
                         self.blocks.entry(slot).or_insert_with(|| {
                             sink.event(ProviderEvent::Started {
                                 key: key.clone(),
                                 kind: ItemKind::Reasoning {
                                     text: initial.clone(),
-                                    truncated: false,
+                                    truncated: cut,
                                 },
                             });
                             BlockState::Thinking {
                                 key,
                                 text: initial,
+                                cut,
                                 completed: false,
                             }
                         });
@@ -1127,6 +1141,7 @@ impl TurnState {
                                 slot,
                                 BlockState::TodoWrite {
                                     input_json: String::new(),
+                                    cut: false,
                                 },
                             );
                             return;
@@ -1145,6 +1160,7 @@ impl TurnState {
                                     name.clone()
                                 },
                                 input_json: String::new(),
+                                input_cut: false,
                                 input_text: None,
                                 output: None,
                                 diffs: Vec::new(),
@@ -1180,13 +1196,13 @@ impl TurnState {
                     return;
                 };
                 match (delta_type, block) {
-                    ("text_delta", BlockState::Text { key, text, .. }) => {
+                    ("text_delta", BlockState::Text { key, text, cut, .. }) => {
                         if let Some(chunk) = delta
                             .get("text")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            text.push_str(chunk);
+                            push_kept(text, cut, chunk, MAX_TEXT);
                             sink.event(ProviderEvent::Append {
                                 key: key.clone(),
                                 field: AppendField::Text,
@@ -1194,13 +1210,13 @@ impl TurnState {
                             });
                         }
                     }
-                    ("thinking_delta", BlockState::Thinking { key, text, .. }) => {
+                    ("thinking_delta", BlockState::Thinking { key, text, cut, .. }) => {
                         if let Some(chunk) = delta
                             .get("thinking")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            text.push_str(chunk);
+                            push_kept(text, cut, chunk, MAX_TEXT);
                             sink.event(ProviderEvent::Append {
                                 key: key.clone(),
                                 field: AppendField::Text,
@@ -1210,12 +1226,17 @@ impl TurnState {
                     }
                     ("input_json_delta", BlockState::ToolUse(tool_state)) => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
-                            tool_state.input_json.push_str(partial);
+                            push_kept(
+                                &mut tool_state.input_json,
+                                &mut tool_state.input_cut,
+                                partial,
+                                INPUT_JSON_KEEP,
+                            );
                         }
                     }
-                    ("input_json_delta", BlockState::TodoWrite { input_json }) => {
+                    ("input_json_delta", BlockState::TodoWrite { input_json, cut }) => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
-                            input_json.push_str(partial);
+                            push_kept(input_json, cut, partial, INPUT_JSON_KEEP);
                         }
                     }
                     _ => {}
@@ -1233,6 +1254,7 @@ impl TurnState {
                     Some(BlockState::Text {
                         key,
                         text,
+                        cut,
                         completed,
                     }) => {
                         *completed = true;
@@ -1240,7 +1262,7 @@ impl TurnState {
                             key: key.clone(),
                             kind: ItemKind::AssistantMessage {
                                 text: text.clone(),
-                                truncated: false,
+                                truncated: *cut,
                             },
                             status: ItemStatus::Completed,
                         });
@@ -1249,6 +1271,7 @@ impl TurnState {
                     Some(BlockState::Thinking {
                         key,
                         text,
+                        cut,
                         completed,
                     }) => {
                         *completed = true;
@@ -1256,16 +1279,19 @@ impl TurnState {
                             key: key.clone(),
                             kind: ItemKind::Reasoning {
                                 text: text.clone(),
-                                truncated: false,
+                                truncated: *cut,
                             },
                             status: ItemStatus::Completed,
                         });
                         None
                     }
                     Some(BlockState::ToolUse(tool_state)) => {
-                        if !tool_state.input_json.is_empty()
-                            && let Ok(parsed) =
-                                serde_json::from_str::<Value>(&tool_state.input_json)
+                        // The streamed input is needed only until here.
+                        let input_json = std::mem::take(&mut tool_state.input_json);
+                        if tool_state.input_cut {
+                            tool_state.input_text = Some(capped(&input_json, MAX_OUTPUT).0);
+                        } else if !input_json.is_empty()
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&input_json)
                         {
                             tool_state.apply_input(&parsed);
                         }
@@ -1276,7 +1302,7 @@ impl TurnState {
                         });
                         None
                     }
-                    Some(BlockState::TodoWrite { input_json }) => (!input_json.is_empty())
+                    Some(BlockState::TodoWrite { input_json, .. }) => (!input_json.is_empty())
                         .then(|| serde_json::from_str::<Value>(input_json).ok())
                         .flatten(),
                     None => None,
@@ -1315,20 +1341,23 @@ impl TurnState {
                         .to_owned();
                     let slot = self.resolve_text_slot(&msg_id, index, false);
                     let key = block_key(&slot.0, slot.1);
+                    let (final_text, final_cut) = capped(&final_text, MAX_TEXT);
                     if let Some(BlockState::Text {
                         key,
                         text,
+                        cut,
                         completed,
                     }) = self.blocks.get_mut(&slot)
                     {
-                        if !*completed || *text != final_text {
+                        if !*completed || *text != final_text || *cut != final_cut {
                             *text = final_text;
+                            *cut = final_cut;
                             *completed = true;
                             sink.event(ProviderEvent::Updated {
                                 key: key.clone(),
                                 kind: ItemKind::AssistantMessage {
                                     text: text.clone(),
-                                    truncated: false,
+                                    truncated: *cut,
                                 },
                                 status: ItemStatus::Completed,
                             });
@@ -1339,6 +1368,7 @@ impl TurnState {
                             BlockState::Text {
                                 key: key.clone(),
                                 text: final_text.clone(),
+                                cut: final_cut,
                                 completed: true,
                             },
                         );
@@ -1346,14 +1376,14 @@ impl TurnState {
                             key: key.clone(),
                             kind: ItemKind::AssistantMessage {
                                 text: final_text.clone(),
-                                truncated: false,
+                                truncated: final_cut,
                             },
                         });
                         sink.event(ProviderEvent::Updated {
                             key,
                             kind: ItemKind::AssistantMessage {
                                 text: final_text,
-                                truncated: false,
+                                truncated: final_cut,
                             },
                             status: ItemStatus::Completed,
                         });
@@ -1367,20 +1397,23 @@ impl TurnState {
                         .to_owned();
                     let slot = self.resolve_text_slot(&msg_id, index, true);
                     let key = block_key(&slot.0, slot.1);
+                    let (final_text, final_cut) = capped(&final_text, MAX_TEXT);
                     if let Some(BlockState::Thinking {
                         key,
                         text,
+                        cut,
                         completed,
                     }) = self.blocks.get_mut(&slot)
                     {
-                        if !*completed || *text != final_text {
+                        if !*completed || *text != final_text || *cut != final_cut {
                             *text = final_text;
+                            *cut = final_cut;
                             *completed = true;
                             sink.event(ProviderEvent::Updated {
                                 key: key.clone(),
                                 kind: ItemKind::Reasoning {
                                     text: text.clone(),
-                                    truncated: false,
+                                    truncated: *cut,
                                 },
                                 status: ItemStatus::Completed,
                             });
@@ -1391,6 +1424,7 @@ impl TurnState {
                             BlockState::Thinking {
                                 key: key.clone(),
                                 text: final_text.clone(),
+                                cut: final_cut,
                                 completed: true,
                             },
                         );
@@ -1398,14 +1432,14 @@ impl TurnState {
                             key: key.clone(),
                             kind: ItemKind::Reasoning {
                                 text: final_text.clone(),
-                                truncated: false,
+                                truncated: final_cut,
                             },
                         });
                         sink.event(ProviderEvent::Updated {
                             key,
                             kind: ItemKind::Reasoning {
                                 text: final_text,
-                                truncated: false,
+                                truncated: final_cut,
                             },
                             status: ItemStatus::Completed,
                         });
@@ -1474,6 +1508,7 @@ impl TurnState {
                                 name.clone()
                             },
                             input_json: String::new(),
+                            input_cut: false,
                             input_text: None,
                             output: None,
                             diffs: Vec::new(),

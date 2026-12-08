@@ -4,8 +4,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use relay_core::clock::now_ms;
 use relay_core::fs_util::{create_new_private, create_private_dir_all, set_mode};
@@ -56,6 +57,38 @@ pub struct NewThread {
     pub access: AccessMode,
 }
 
+/// What [`Store::start_turn`] saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartedTurn {
+    pub thread: Thread,
+    pub item: Item,
+    pub message: Message,
+}
+
+/// The end of a turn, saved by [`Store::end_turn`].
+#[derive(Clone, Debug)]
+pub struct TurnEnding<'a> {
+    /// The thread as it is saved: its state, error, unread mark and activity time.
+    pub thread: &'a Thread,
+    /// The turn the new items belong to.
+    pub turn: i64,
+    pub message_id: &'a str,
+    pub message_state: MessageState,
+    /// Items of the turn still to be saved.
+    pub items: &'a [Item],
+    /// New completed items, appended in this order (the turn summary, a notice).
+    pub appended: Vec<ItemKind>,
+}
+
+/// What [`Store::end_turn`] saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedTurn {
+    pub items: Vec<Item>,
+    pub appended: Vec<Item>,
+    pub message: Message,
+    pub thread: Thread,
+}
+
 struct LockGuard(ProcessLock);
 
 impl Drop for LockGuard {
@@ -64,12 +97,64 @@ impl Drop for LockGuard {
     }
 }
 
+/// Test seam failing a number of operations with a synthetic I/O error after skipping some.
+#[derive(Default)]
+struct FaultHook {
+    // Fast path: unset while no fault is armed.
+    armed: AtomicBool,
+    left: Mutex<Option<(usize, usize)>>,
+}
+
+impl FaultHook {
+    fn arm(&self, skip: usize, count: usize) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        if count == 0 {
+            *left = None;
+            self.armed.store(false, Ordering::Release);
+        } else {
+            *left = Some((skip, count));
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    fn check(&self) -> Result<(), StoreError> {
+        if !self.armed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((skip, count)) = left.as_mut() else {
+            self.armed.store(false, Ordering::Release);
+            return Ok(());
+        };
+        if *skip > 0 {
+            *skip -= 1;
+            return Ok(());
+        }
+        if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                *left = None;
+                self.armed.store(false, Ordering::Release);
+            }
+            return Err(StoreError::Io(io::Error::other(
+                "injected store write failure",
+            )));
+        }
+        *left = None;
+        self.armed.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     clock: fn() -> i64,
-    // Fast-path test seam for injecting mid-turn / recovery write failures.
-    has_fail_hook: AtomicBool,
-    fail_writes: Mutex<Option<(usize, usize)>>,
+    // Test seams for injecting write failures: before a write transaction, and between the
+    // steps of a turn's start or end.
+    write_faults: FaultHook,
+    step_faults: FaultHook,
+    // Test seam: milliseconds every write transaction waits first.
+    write_delay_ms: AtomicU64,
     // Declared before `_lock` so SQLite closes before `owner.lock` is released.
     conn: Mutex<Connection>,
     _lock: LockGuard,
@@ -114,8 +199,9 @@ impl Store {
         Ok(Store {
             dir: dir.to_path_buf(),
             clock,
-            has_fail_hook: AtomicBool::new(false),
-            fail_writes: Mutex::new(None),
+            write_faults: FaultHook::default(),
+            step_faults: FaultHook::default(),
+            write_delay_ms: AtomicU64::new(0),
             conn: Mutex::new(conn),
             _lock: lock,
         })
@@ -125,42 +211,30 @@ impl Store {
     /// transactions with a synthetic I/O error. Pass `count == 0` to clear.
     #[doc(hidden)]
     pub fn fail_writes_after(&self, skip: usize, count: usize) {
-        let mut hook = self.fail_writes.lock().unwrap_or_else(|e| e.into_inner());
-        if count == 0 {
-            *hook = None;
-            self.has_fail_hook.store(false, Ordering::Release);
-        } else {
-            *hook = Some((skip, count));
-            self.has_fail_hook.store(true, Ordering::Release);
-        }
+        self.write_faults.arm(skip, count);
+    }
+
+    /// Test seam: after skipping `skip` steps of [`Store::start_turn`] and [`Store::end_turn`]
+    /// (each statement of them is one step, the last one just before the commit), fail the next
+    /// `count` steps with a synthetic I/O error. Pass `count == 0` to clear.
+    #[doc(hidden)]
+    pub fn fail_steps_after(&self, skip: usize, count: usize) {
+        self.step_faults.arm(skip, count);
+    }
+
+    /// Test seam: every later write transaction waits `delay` first, as on a slow disk.
+    #[doc(hidden)]
+    pub fn slow_writes(&self, delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.write_delay_ms.store(ms, Ordering::Release);
     }
 
     fn check_write_failure(&self) -> Result<(), StoreError> {
-        if !self.has_fail_hook.load(Ordering::Acquire) {
-            return Ok(());
+        let delay = self.write_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
         }
-        let mut hook = self.fail_writes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((skip, count)) = hook.as_mut() else {
-            self.has_fail_hook.store(false, Ordering::Release);
-            return Ok(());
-        };
-        if *skip > 0 {
-            *skip -= 1;
-            return Ok(());
-        }
-        if *count > 0 {
-            *count -= 1;
-            if *count == 0 {
-                *hook = None;
-                self.has_fail_hook.store(false, Ordering::Release);
-            }
-            return Err(StoreError::Io(io::Error::other(
-                "injected store write failure",
-            )));
-        }
-        *hook = None;
-        self.has_fail_hook.store(false, Ordering::Release);
-        Ok(())
+        self.write_faults.check()
     }
 
     pub fn now(&self) -> i64 {
@@ -367,54 +441,74 @@ impl Store {
 
     pub fn save_thread(&self, thread: &Thread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            let error_json = thread
-                .error
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            let changed = tx.execute(
-                "UPDATE threads SET
-                    project_id = ?2,
-                    agent = ?3,
-                    account_id = ?4,
-                    account_name = ?5,
-                    native_id = ?6,
-                    title = ?7,
-                    model = ?8,
-                    effort = ?9,
-                    access = ?10,
-                    state = ?11,
-                    unread = ?12,
-                    pinned = ?13,
-                    archived = ?14,
-                    error_json = ?15,
-                    turn = ?16,
-                    updated_at = ?17
-                 WHERE id = ?1",
-                params![
-                    thread.id,
-                    thread.project_id,
-                    thread.agent.as_str(),
-                    thread.account_id,
-                    thread.account_name,
-                    thread.native_id,
-                    thread.title,
-                    thread.model,
-                    thread.effort,
-                    thread.access.as_str(),
-                    thread.state.as_str(),
-                    thread.unread,
-                    thread.pinned,
-                    thread.archived,
-                    error_json,
-                    thread.turn,
-                    thread.updated_at,
-                ],
+            save_thread_tx(tx, thread)
+        })
+    }
+
+    /// Starts the turn of a waiting message, in one transaction: the thread as given (running,
+    /// with its new turn number and settings), the owner's message as a completed item of that
+    /// turn, and the message as started with that item. Either all of it is saved or nothing.
+    pub fn start_turn(
+        &self,
+        thread: &Thread,
+        message_id: &str,
+        user_message: ItemKind,
+    ) -> Result<StartedTurn, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let thread = save_thread_tx(tx, thread)?;
+            self.step_faults.check()?;
+            let item = append_item_tx(
+                tx,
+                (self.clock)(),
+                &thread.id,
+                thread.turn,
+                user_message,
+                ItemStatus::Completed,
             )?;
-            if changed == 0 {
-                return Err(StoreError::NotFound("thread"));
+            self.step_faults.check()?;
+            let message = mark_started_tx(tx, (self.clock)(), message_id, &item.id)?;
+            self.step_faults.check()?;
+            Ok(StartedTurn {
+                thread,
+                item,
+                message,
+            })
+        })
+    }
+
+    /// Ends a turn, in one transaction: the items still to be saved, the new items (its summary
+    /// and notices), the message's end state and the thread. Either all of it is saved or
+    /// nothing.
+    pub fn end_turn(&self, ending: TurnEnding<'_>) -> Result<EndedTurn, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let mut items = Vec::with_capacity(ending.items.len());
+            for item in ending.items {
+                items.push(save_item_tx(tx, now, item)?);
+                self.step_faults.check()?;
             }
-            load_thread(tx, &thread.id)?.ok_or(StoreError::NotFound("thread"))
+            let mut appended = Vec::with_capacity(ending.appended.len());
+            for kind in ending.appended {
+                appended.push(append_item_tx(
+                    tx,
+                    now,
+                    &ending.thread.id,
+                    ending.turn,
+                    kind,
+                    ItemStatus::Completed,
+                )?);
+                self.step_faults.check()?;
+            }
+            let message = mark_ended_tx(tx, now, ending.message_id, ending.message_state)?;
+            self.step_faults.check()?;
+            let thread = save_thread_tx(tx, ending.thread)?;
+            self.step_faults.check()?;
+            Ok(EndedTurn {
+                items,
+                appended,
+                message,
+                thread,
+            })
         })
     }
 
@@ -439,71 +533,13 @@ impl Store {
         status: ItemStatus,
     ) -> Result<Item, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            ensure_thread_exists(tx, thread_id)?;
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE thread_id = ?1",
-                [thread_id],
-                |row| row.get(0),
-            )?;
-            let now = (self.clock)();
-            let kind_type = kind.tag();
-            let kind_json = serde_json::to_string(&kind)?;
-            let item = Item {
-                id: new_id(),
-                thread_id: thread_id.to_owned(),
-                seq,
-                turn,
-                status,
-                kind,
-                created_at: now,
-                updated_at: now,
-            };
-            tx.execute(
-                "INSERT INTO items (
-                    thread_id, seq, id, turn, status, kind_type, kind_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    item.thread_id,
-                    item.seq,
-                    item.id,
-                    item.turn,
-                    item.status.as_str(),
-                    kind_type,
-                    kind_json,
-                    item.created_at,
-                    item.updated_at,
-                ],
-            )?;
-            Ok(item)
+            append_item_tx(tx, (self.clock)(), thread_id, turn, kind, status)
         })
     }
 
     pub fn save_item(&self, item: &Item) -> Result<Item, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            let now = (self.clock)();
-            let kind_type = item.kind.tag();
-            let kind_json = serde_json::to_string(&item.kind)?;
-            let changed = tx.execute(
-                "UPDATE items SET
-                    turn = ?2,
-                    status = ?3,
-                    kind_type = ?4,
-                    kind_json = ?5,
-                    updated_at = ?6
-                 WHERE id = ?1",
-                params![
-                    item.id,
-                    item.turn,
-                    item.status.as_str(),
-                    kind_type,
-                    kind_json,
-                    now,
-                ],
-            )?;
-            if changed == 0 {
-                return Err(StoreError::NotFound("item"));
-            }
-            load_item(tx, &item.id)?.ok_or(StoreError::NotFound("item"))
+            save_item_tx(tx, (self.clock)(), item)
         })
     }
 
@@ -617,33 +653,13 @@ impl Store {
 
     pub fn mark_started(&self, id: &str, item_id: &str) -> Result<Message, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            let now = (self.clock)();
-            let changed = tx.execute(
-                "UPDATE messages
-                 SET state = 'started', item_id = ?2, started_at = ?3
-                 WHERE id = ?1",
-                params![id, item_id, now],
-            )?;
-            if changed == 0 {
-                return Err(StoreError::NotFound("message"));
-            }
-            load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
+            mark_started_tx(tx, (self.clock)(), id, item_id)
         })
     }
 
     pub fn mark_ended(&self, id: &str, state: MessageState) -> Result<Message, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            let now = (self.clock)();
-            let changed = tx.execute(
-                "UPDATE messages
-                 SET state = ?2, ended_at = ?3
-                 WHERE id = ?1",
-                params![id, state.as_str(), now],
-            )?;
-            if changed == 0 {
-                return Err(StoreError::NotFound("message"));
-            }
-            load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
+            mark_ended_tx(tx, (self.clock)(), id, state)
         })
     }
 
@@ -1013,6 +1029,164 @@ fn ensure_thread_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError
     tx.query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |_| Ok(()))
         .optional()?
         .ok_or(StoreError::NotFound("thread"))
+}
+
+fn save_thread_tx(tx: &Transaction<'_>, thread: &Thread) -> Result<Thread, StoreError> {
+    let error_json = thread
+        .error
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let changed = tx.execute(
+        "UPDATE threads SET
+            project_id = ?2,
+            agent = ?3,
+            account_id = ?4,
+            account_name = ?5,
+            native_id = ?6,
+            title = ?7,
+            model = ?8,
+            effort = ?9,
+            access = ?10,
+            state = ?11,
+            unread = ?12,
+            pinned = ?13,
+            archived = ?14,
+            error_json = ?15,
+            turn = ?16,
+            updated_at = ?17
+         WHERE id = ?1",
+        params![
+            thread.id,
+            thread.project_id,
+            thread.agent.as_str(),
+            thread.account_id,
+            thread.account_name,
+            thread.native_id,
+            thread.title,
+            thread.model,
+            thread.effort,
+            thread.access.as_str(),
+            thread.state.as_str(),
+            thread.unread,
+            thread.pinned,
+            thread.archived,
+            error_json,
+            thread.turn,
+            thread.updated_at,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound("thread"));
+    }
+    load_thread(tx, &thread.id)?.ok_or(StoreError::NotFound("thread"))
+}
+
+fn append_item_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    thread_id: &str,
+    turn: i64,
+    kind: ItemKind,
+    status: ItemStatus,
+) -> Result<Item, StoreError> {
+    ensure_thread_exists(tx, thread_id)?;
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE thread_id = ?1",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    let kind_type = kind.tag();
+    let kind_json = serde_json::to_string(&kind)?;
+    let item = Item {
+        id: new_id(),
+        thread_id: thread_id.to_owned(),
+        seq,
+        turn,
+        status,
+        kind,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO items (
+            thread_id, seq, id, turn, status, kind_type, kind_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            item.thread_id,
+            item.seq,
+            item.id,
+            item.turn,
+            item.status.as_str(),
+            kind_type,
+            kind_json,
+            item.created_at,
+            item.updated_at,
+        ],
+    )?;
+    Ok(item)
+}
+
+fn save_item_tx(tx: &Transaction<'_>, now: i64, item: &Item) -> Result<Item, StoreError> {
+    let kind_type = item.kind.tag();
+    let kind_json = serde_json::to_string(&item.kind)?;
+    let changed = tx.execute(
+        "UPDATE items SET
+            turn = ?2,
+            status = ?3,
+            kind_type = ?4,
+            kind_json = ?5,
+            updated_at = ?6
+         WHERE id = ?1",
+        params![
+            item.id,
+            item.turn,
+            item.status.as_str(),
+            kind_type,
+            kind_json,
+            now,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound("item"));
+    }
+    load_item(tx, &item.id)?.ok_or(StoreError::NotFound("item"))
+}
+
+fn mark_started_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    id: &str,
+    item_id: &str,
+) -> Result<Message, StoreError> {
+    let changed = tx.execute(
+        "UPDATE messages
+         SET state = 'started', item_id = ?2, started_at = ?3
+         WHERE id = ?1",
+        params![id, item_id, now],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound("message"));
+    }
+    load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
+}
+
+fn mark_ended_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    id: &str,
+    state: MessageState,
+) -> Result<Message, StoreError> {
+    let changed = tx.execute(
+        "UPDATE messages
+         SET state = ?2, ended_at = ?3
+         WHERE id = ?1",
+        params![id, state.as_str(), now],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound("message"));
+    }
+    load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
 }
 
 fn parse_agent(value: &str) -> Result<Agent, StoreError> {
