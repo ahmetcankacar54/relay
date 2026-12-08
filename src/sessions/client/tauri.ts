@@ -71,7 +71,10 @@ function isBatch(value: unknown): value is Batch {
 }
 
 export function createTauriClient(
-  api: Pick<RelayAPI, "sessionsCall" | "onSessions" | "pickFolder">,
+  api: Pick<
+    RelayAPI,
+    "sessionsCall" | "onSessions" | "pickFolder" | "sessionsOpenLink"
+  >,
   go?: (page: "hesaplar") => void,
 ): SessionsClient {
   const client: SessionsClient = {
@@ -98,6 +101,9 @@ export function createTauriClient(
     async pickFolder(): Promise<string | undefined> {
       const picked = await api.pickFolder();
       return picked ?? undefined;
+    },
+    openExternal(url: string): void {
+      void api.sessionsOpenLink(url).catch(() => {});
     },
   };
   if (go) {

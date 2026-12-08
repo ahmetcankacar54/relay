@@ -31,6 +31,7 @@ export interface PendingMessage {
 
 export interface OpenThreadState {
   id: string;
+  thread?: Thread;
   items: Item[];
   queued: Message[];
   more: boolean;
@@ -285,6 +286,12 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           ? { ...open, items: nextItems, cursor: nextCursor }
           : { ...open, cursor: nextCursor };
       }
+      case "thread-upsert": {
+        if (env.thread.id !== open.id) {
+          return { ...open, cursor: nextCursor };
+        }
+        return { ...open, thread: env.thread, cursor: nextCursor };
+      }
       case "item-remove": {
         if (env.threadId !== open.id) {
           return { ...open, cursor: nextCursor };
@@ -469,6 +476,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
           );
           nextOpenThread = {
             id: targetThreadId,
+            thread: openRes.thread,
             items: openRes.items,
             queued: openRes.queued,
             more: openRes.more,
@@ -595,6 +603,7 @@ export function createSessionsStore(client: SessionsClient): SessionsStore {
 
       let open: OpenThreadState = {
         id,
+        thread: res.thread,
         items: res.items,
         queued: res.queued,
         more: res.more,

@@ -147,6 +147,7 @@ export const CHANNELS = {
   terminalBuffer: "relay:buffer",
   stop: "relay:stop",
   sessionsCall: "relay:sessions-call",
+  sessionsOpenLink: "relay:sessions-open-link",
 } as const satisfies Record<InvokeMethod, string>;
 
 /** Fire-and-forget calls, through `relay_send`. */

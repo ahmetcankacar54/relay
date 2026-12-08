@@ -1,18 +1,23 @@
-//! The sessions engine RPC bridge: one main-window-only channel `relay:sessions-call` forwarding
-//! `[method, params]` to `relay_agents::engine::Engine::call`.
+//! The sessions engine RPC bridge: main-window-only channels `relay:sessions-call` (forwarding
+//! `[method, params]` to `relay_agents::engine::Engine::call`) and `relay:sessions-open-link`
+//! (opening a validated `http` or `https` URL in the default browser).
 
 use relay_agents::api::ApiError;
 use relay_agents::model::Caller;
 use relay_core::store::schema;
 use serde_json::{Value, json};
+use url::Url;
 
-use super::{Call, Callers, IpcResult, Registry};
+use super::{Call, Callers, IpcResult, Registry, done};
+use crate::state::STATE;
 
 const MAX_METHOD_LEN: usize = 64;
+const MAX_LINK_LEN: usize = 2048;
 const NO_ENGINE_MESSAGE: &str = "Sessions are not available in this Relay process.";
 
 pub fn register(registry: &mut Registry) {
     registry.handle_for("sessions-call", Callers::Main, sessions_call);
+    registry.handle_for("sessions-open-link", Callers::Main, sessions_open_link);
 }
 
 /// Formats an [`ApiError`] as the JSON error string `{"code":"…","message":"…"}` returned over IPC.
@@ -44,6 +49,38 @@ fn sessions_call(call: &Call) -> IpcResult {
     engine
         .call(&Caller::Desktop, &method, params)
         .map_err(|error| api_error_text(&error))
+}
+
+fn validate_link(call: &Call) -> Result<String, String> {
+    if call.args.len() != 1 {
+        return Err("Expected one link URL.".to_owned());
+    }
+    let Some(raw) = call.arg(0).as_str() else {
+        return Err("Link must be a text URL.".to_owned());
+    };
+    if raw.is_empty() {
+        return Err("Link must not be empty.".to_owned());
+    }
+    if raw.chars().count() > MAX_LINK_LEN {
+        return Err("Link must be at most 2,048 characters long.".to_owned());
+    }
+    let parsed = Url::parse(raw).map_err(|_| "Link is not a valid URL.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http and https links can be opened.".to_owned());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Link must include a host.".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Links with a user name or password cannot be opened.".to_owned());
+    }
+    Ok(parsed.into())
+}
+
+fn sessions_open_link(call: &Call) -> IpcResult {
+    let url = validate_link(call)?;
+    STATE.shell().open_external(&url)?;
+    done()
 }
 
 #[cfg(test)]
@@ -124,5 +161,50 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_link_allows_only_plain_http_and_https_within_limit() {
+        assert_eq!(
+            validate_link(&Call::new(
+                Sender::Main,
+                vec![json!("https://example.com/path?a=1#frag")]
+            ))
+            .unwrap(),
+            "https://example.com/path?a=1#frag"
+        );
+        assert_eq!(
+            validate_link(&Call::new(Sender::Main, vec![json!("http://example.com")])).unwrap(),
+            "http://example.com/"
+        );
+
+        let exact = format!("https://example.com/{}", "a".repeat(MAX_LINK_LEN - 20));
+        assert_eq!(exact.chars().count(), MAX_LINK_LEN);
+        assert!(validate_link(&Call::new(Sender::Main, vec![json!(exact)])).is_ok());
+
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_LINK_LEN - 19));
+        assert_eq!(too_long.chars().count(), MAX_LINK_LEN + 1);
+
+        let bad_cases = [
+            vec![],
+            vec![json!("https://example.com"), json!("extra")],
+            vec![json!(42)],
+            vec![json!("")],
+            vec![json!(too_long)],
+            vec![json!("not a url")],
+            vec![json!("/relative/path")],
+            vec![json!("javascript:alert(1)")],
+            vec![json!("data:text/html,<script>alert(1)</script>")],
+            vec![json!("file:///etc/passwd")],
+            vec![json!("mailto:test@example.com")],
+            vec![json!("https://user@example.com")],
+            vec![json!("https://:pass@example.com")],
+            vec![json!("https://user:pass@example.com/secret")],
+        ];
+        for args in bad_cases {
+            let err = validate_link(&Call::new(Sender::Main, args)).unwrap_err();
+            assert!(!err.is_empty());
+            assert!(err.ends_with('.'), "expected plain sentence, got: {err}");
+        }
     }
 }

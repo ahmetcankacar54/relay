@@ -70,6 +70,14 @@
   --account-blue: #0284c7;
   --account-plum: #d946ef;
   --account-none: #a8a29e;
+  /* Syntax highlighting in session code blocks (4.5:1 or better on --card). */
+  --hl-comment: #645e58;
+  --hl-keyword: #b43403;
+  --hl-string: #166534;
+  --hl-number: #1d4ed8;
+  --hl-title: #7c3aed;
+  --hl-attr: #9a3412;
+  --hl-meta: #0f766e;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -111,6 +119,13 @@
     --tone-3: #2dd4bf;
     --tone-4: #78716c;
     --account-none: #78716c;
+    --hl-comment: #958e87;
+    --hl-keyword: #ff8a4c;
+    --hl-string: #7bcf9f;
+    --hl-number: #7c9cff;
+    --hl-title: #c4b5fd;
+    --hl-attr: #f5c84c;
+    --hl-meta: #2dd4bf;
   }
 }
 /*
@@ -248,4 +263,66 @@ svg.lucide {
 :root[data-motion-paused] .panda,
 :root[data-motion-paused] .panda * {
   animation-play-state: paused !important;
+}
+/* Syntax highlighting (rehype-highlight / lowlight) reading only theme tokens. */
+.hljs {
+  color: var(--foreground);
+}
+.hljs-comment,
+.hljs-quote {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-operator {
+  color: var(--hl-keyword);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-template-tag,
+.hljs-template-variable {
+  color: var(--hl-string);
+}
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: var(--hl-number);
+}
+.hljs-title,
+.hljs-section,
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-function .hljs-title {
+  color: var(--hl-title);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-variable,
+.hljs-params,
+.hljs-name,
+.hljs-tag {
+  color: var(--hl-attr);
+}
+.hljs-meta,
+.hljs-built_in,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: var(--hl-meta);
+}
+.hljs-addition {
+  color: var(--ok-foreground);
+}
+.hljs-deletion {
+  color: var(--crit);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
 }

@@ -1508,5 +1508,24 @@ export const previewApi: RelayAPI = {
       method as keyof SessionsMethods,
       params as never,
     ),
+  sessionsOpenLink: async (url) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("Link is not a valid URL.");
+    }
+    if (
+      [...url].length > 2048 ||
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      throw new Error(
+        "Only http and https links without a user name or password can be opened.",
+      );
+    }
+    window.open(parsed.href, "_blank", "noopener");
+  },
   onSessions: (listener) => previewSessions.subscribe(listener),
 };

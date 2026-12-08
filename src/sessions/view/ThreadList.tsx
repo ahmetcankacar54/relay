@@ -1,48 +1,92 @@
-import { useState, type FormEvent } from "react";
-import type { AccessMode, Agent } from "../../../shared/sessions";
-import { PlusIcon } from "@/components/icons";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import { Folder, MoreHorizontal, Pin } from "lucide-react";
+import type { Project, Thread } from "../../../shared/sessions";
+import { PlusIcon, SearchIcon } from "@/components/icons";
+import { ProviderLogo } from "@/components/ProviderLogo";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
-import { accessModeLabel, agentLabel, threadStateLabel } from "./labels";
+import { ThreadStateMark } from "./StateMark";
 
-const selectClass =
-  "h-8 w-full rounded-sm border border-input bg-control px-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50";
+const RELATIVE_TICK_MS = 30_000;
 
-export function ThreadList() {
-  const { t } = useI18n();
+export interface ThreadListProps {
+  search?: string;
+  onSearchChange?: (query: string) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
+  onNewSession?: (projectId?: string) => void;
+  onSelectThread?: (thread: Thread) => void;
+  inDrawer?: boolean;
+  className?: string;
+}
+
+export function ThreadList({
+  search: controlledSearch,
+  onSearchChange,
+  searchInputRef,
+  onNewSession,
+  onSelectThread,
+  inDrawer = false,
+  className,
+}: ThreadListProps = {}) {
+  const { t, language } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
   const loading = useSessions((s) => s.loading);
   const storeError = useSessions((s) => s.error);
+  const includeArchived = useSessions((s) => s.includeArchived);
   const projects = useSessions((s) => s.projects);
   const threads = useSessions((s) => s.threads);
   const openThreadId = useSessions((s) => s.openThreadId);
-  const agents = useSessions((s) => s.agents);
 
-  const [creating, setCreating] = useState(false);
-  const [selectedProjectId, setSelectedProjectId] = useState("");
-  const [selectedAgent, setSelectedAgent] = useState<Agent | "">("");
-  const [selectedAccess, setSelectedAccess] = useState<AccessMode | "">("");
+  const [uncontrolledSearch, setUncontrolledSearch] = useState("");
+  const query = controlledSearch ?? uncontrolledSearch;
+  const setQuery = onSearchChange ?? setUncontrolledSearch;
+
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [removingProject, setRemovingProject] = useState<Project>();
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const availableAgents = agents.filter((a) => a.available);
-  const effectiveProjectId =
-    projects.find((p) => p.id === selectedProjectId)?.id ??
-    projects[0]?.id ??
-    "";
-  const chosenAgentInfo =
-    availableAgents.find((a) => a.agent === selectedAgent) ??
-    availableAgents[0];
-  const accessOffers = chosenAgentInfo?.capabilities.access ?? [];
-  const effectiveAccess =
-    accessOffers.find((o) => o.mode === selectedAccess)?.mode ??
-    accessOffers[0]?.mode ??
-    "";
-
+  const rowRefs = useRef(new Map<string, HTMLAnchorElement>());
   const canPickFolder = Boolean(store.client.pickFolder);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), RELATIVE_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  const untitled = t("sessions.untitled");
+  const grouped = useMemo(
+    () => groupThreads(projects, threads, query, untitled, language),
+    [projects, threads, query, untitled, language],
+  );
 
   async function handleAddProject() {
     if (!store.client.pickFolder) return;
@@ -52,7 +96,7 @@ export function ThreadList() {
       const picked = await store.client.pickFolder();
       if (picked) {
         const project = await store.addProject(picked);
-        setSelectedProjectId(project.id);
+        onNewSession?.(project.id);
       }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
@@ -61,19 +105,13 @@ export function ThreadList() {
     }
   }
 
-  async function handleCreateSession(event: FormEvent) {
-    event.preventDefault();
-    if (!effectiveProjectId || !chosenAgentInfo || !effectiveAccess) return;
+  async function confirmRemoveProject() {
+    if (!removingProject) return;
     setActionError(undefined);
     setBusy(true);
     try {
-      const thread = await store.createThread({
-        projectId: effectiveProjectId,
-        agent: chosenAgentInfo.agent,
-        access: effectiveAccess,
-      });
-      setCreating(false);
-      await store.openThread(thread.id);
+      await store.removeProject(removingProject.id);
+      setRemovingProject(undefined);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -81,219 +119,359 @@ export function ThreadList() {
     }
   }
 
+  function startNewSession(projectId?: string) {
+    setActionError(undefined);
+    store.closeThread();
+    onNewSession?.(projectId);
+  }
+
+  function openThread(thread: Thread) {
+    setActionError(undefined);
+    void store.openThread(thread.id);
+    if (thread.unread) {
+      void store.updateThread({ id: thread.id, unread: false }).catch(() => {});
+    }
+    onSelectThread?.(thread);
+  }
+
+  function handleRowKeyDown(
+    event: KeyboardEvent<HTMLAnchorElement>,
+    thread: Thread,
+  ) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      openThread(thread);
+      return;
+    }
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const ids = grouped.orderedIds;
+    if (ids.length === 0) return;
+    const index = ids.indexOf(thread.id);
+    if (index < 0) return;
+    event.preventDefault();
+    let nextIndex = index;
+    if (event.key === "ArrowDown") {
+      nextIndex = Math.min(ids.length - 1, index + 1);
+    } else if (event.key === "ArrowUp") {
+      nextIndex = Math.max(0, index - 1);
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = ids.length - 1;
+    }
+    rowRefs.current.get(ids[nextIndex])?.focus();
+  }
+
+  function renderThreadRow(thread: Thread) {
+    const selected = thread.id === openThreadId;
+    const isUnreadIdle = thread.state === "idle" && thread.unread;
+    return (
+      <li key={thread.id}>
+        <a
+          href="#/oturumlar"
+          ref={(el) => {
+            if (el) rowRefs.current.set(thread.id, el);
+            else rowRefs.current.delete(thread.id);
+          }}
+          data-slot="thread-row"
+          data-thread-id={thread.id}
+          aria-current={selected ? "true" : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            openThread(thread);
+          }}
+          onKeyDown={(event) => handleRowKeyDown(event, thread)}
+          className={cn(
+            "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
+            selected && "bg-accent text-accent-foreground",
+            thread.archived && "opacity-70",
+          )}
+        >
+          <ProviderLogo provider={thread.agent} size="lg" />
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate",
+              isUnreadIdle && "font-medium",
+            )}
+          >
+            {thread.title || untitled}
+          </span>
+          <ThreadStateMark thread={thread} nowMs={nowMs} t={t} />
+        </a>
+      </li>
+    );
+  }
+
   const errorBanner = actionError ?? storeError;
 
   return (
-    <section
+    <nav
       aria-label={t("sessions.title")}
-      className="flex h-full min-h-0 w-70 shrink-0 flex-col border-r bg-background max-md:w-56"
+      data-slot="thread-list"
+      className={cn(
+        "flex h-full min-h-0 flex-col bg-background",
+        !inDrawer && "w-70 shrink-0 border-r border-border",
+        className,
+      )}
     >
       <div
         data-tauri-drag-region="deep"
-        className="flex h-13 shrink-0 items-center justify-between gap-2 border-b px-3"
+        className="flex h-13 shrink-0 items-center gap-2 border-b border-border px-3"
       >
-        <h1 className="truncate text-lg font-semibold text-foreground">
-          {t("sessions.title")}
-        </h1>
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-3 py-2">
         <Button
           type="button"
           variant="outline"
           size="sm"
-          disabled={
-            busy || projects.length === 0 || availableAgents.length === 0
-          }
-          onClick={() => {
-            setActionError(undefined);
-            setCreating((prev) => !prev);
-          }}
+          data-tauri-drag-region="false"
+          onClick={() => startNewSession()}
+          className="shrink-0 px-2.5 shadow-none"
         >
           <PlusIcon className="size-3.5" />
-          {t("sessions.newSession")}
+          <span>{t("sessions.newSession")}</span>
         </Button>
-        {canPickFolder && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleAddProject()}
-          >
-            {t("sessions.addProject")}
-          </Button>
-        )}
-      </div>
-
-      {creating && (
-        <form
-          onSubmit={(e) => void handleCreateSession(e)}
-          className="flex shrink-0 flex-col gap-2 border-b bg-card p-3"
-        >
-          <label className="grid gap-1 text-2xs font-medium text-muted-foreground">
-            {t("sessions.project")}
-            <select
-              className={selectClass}
-              value={effectiveProjectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
-              disabled={busy || projects.length === 0}
-            >
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="grid gap-1 text-2xs font-medium text-muted-foreground">
-            {t("sessions.agent")}
-            <select
-              className={selectClass}
-              value={chosenAgentInfo?.agent ?? ""}
-              onChange={(e) => {
-                setSelectedAgent(e.target.value as Agent);
-                setSelectedAccess("");
-              }}
-              disabled={busy || availableAgents.length === 0}
-            >
-              {agents.map((info) => (
-                <option
-                  key={info.agent}
-                  value={info.agent}
-                  disabled={!info.available}
-                >
-                  {info.available
-                    ? agentLabel(info.agent, t)
-                    : t("sessions.agentUnavailable", {
-                        agent: agentLabel(info.agent, t),
-                      })}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="grid gap-1 text-2xs font-medium text-muted-foreground">
-            {t("sessions.access")}
-            <select
-              className={selectClass}
-              value={effectiveAccess}
-              onChange={(e) => setSelectedAccess(e.target.value as AccessMode)}
-              disabled={busy || accessOffers.length === 0}
-            >
-              {accessOffers.map((offer) => (
-                <option key={offer.mode} value={offer.mode}>
-                  {accessModeLabel(offer.mode, t)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div className="flex items-center justify-end gap-1.5 pt-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={() => setCreating(false)}
-            >
-              {t("sessions.cancel")}
-            </Button>
-            <Button
-              type="submit"
-              variant="outline"
-              size="sm"
-              disabled={
-                busy ||
-                !effectiveProjectId ||
-                !chosenAgentInfo ||
-                !effectiveAccess
+        <div data-tauri-drag-region="false" className="relative min-w-0 flex-1">
+          <SearchIcon
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            ref={searchInputRef}
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && query) {
+                event.stopPropagation();
+                setQuery("");
               }
-            >
-              {t("sessions.start")}
-            </Button>
-          </div>
-        </form>
-      )}
+            }}
+            placeholder={t("sessions.searchPlaceholder")}
+            aria-label={t("sessions.searchPlaceholder")}
+            className="h-7 pl-7 pr-2 text-xs shadow-none"
+          />
+        </div>
+      </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {errorBanner && (
           <div
             role="alert"
-            className="mb-2 rounded-sm border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
+            className="mb-2 rounded-sm border border-destructive/30 bg-destructive/8 px-2.5 py-2 text-xs text-crit"
           >
             {errorBanner}
           </div>
         )}
 
         {!ready && loading && (
-          <p className="px-2 py-2 text-xs text-muted-foreground">
-            {t("sessions.loading")}
-          </p>
+          <div className="flex flex-col gap-2 px-1 py-1" aria-busy="true">
+            <Skeleton className="h-4 w-24" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+          </div>
         )}
 
         {ready && projects.length === 0 && (
-          <p className="px-2 py-2 text-xs text-muted-foreground">
-            {t("sessions.noProjects")}
-          </p>
+          <div
+            data-slot="thread-list-empty"
+            className="flex flex-col items-center gap-3 px-3 py-8 text-center"
+          >
+            <p className="text-xs text-muted-foreground">
+              {t("sessions.noProjects")}
+            </p>
+            {canPickFolder && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => void handleAddProject()}
+              >
+                <PlusIcon className="size-3.5" />
+                <span>{t("sessions.addProject")}</span>
+              </Button>
+            )}
+          </div>
         )}
 
-        <div className="flex flex-col gap-3">
-          {projects.map((project) => {
-            const projectThreads = threads
-              .filter((thread) => thread.projectId === project.id)
-              .sort((a, b) => b.updatedAt - a.updatedAt);
+        {ready &&
+          projects.length > 0 &&
+          query.trim().length > 0 &&
+          !grouped.hasMatches && (
+            <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+              {t("sessions.noMatches")}
+            </p>
+          )}
 
-            return (
-              <div key={project.id} className="flex flex-col gap-1">
-                <h2
-                  title={project.path}
-                  className="truncate px-2 text-xs font-semibold text-muted-foreground"
+        {grouped.pinned.length > 0 && (
+          <section
+            aria-label={t("sessions.pinned")}
+            data-slot="pinned-section"
+            className="mb-3 flex flex-col gap-0.5"
+          >
+            <h2 className="flex h-7 items-center gap-1.5 px-2 text-xs font-semibold text-muted-foreground">
+              <Pin aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">{t("sessions.pinned")}</span>
+            </h2>
+            <ul className="flex flex-col gap-0.5">
+              {grouped.pinned.map(renderThreadRow)}
+            </ul>
+          </section>
+        )}
+
+        {grouped.groups.map(({ project, threads: projectThreads }) => (
+          <section
+            key={project.id}
+            aria-label={project.name}
+            data-slot="project-group"
+            data-project-id={project.id}
+            className="mb-3 flex flex-col gap-0.5 last:mb-0"
+          >
+            <div className="group/project flex h-7 items-center gap-1 px-2">
+              <Folder
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <h2
+                title={project.path}
+                className="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground"
+              >
+                {project.name}
+              </h2>
+              <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 [@media(hover:none)]:opacity-100">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t("sessions.newSessionInProject", {
+                    project: project.name,
+                  })}
+                  onClick={() => startNewSession(project.id)}
                 >
-                  {project.name}
-                </h2>
-                {projectThreads.length === 0 ? (
-                  <p className="px-2 text-2xs text-muted-foreground">
-                    {t("sessions.noThreads")}
-                  </p>
-                ) : (
-                  <ul className="flex flex-col gap-0.5">
-                    {projectThreads.map((thread) => {
-                      const selected = thread.id === openThreadId;
-                      return (
-                        <li key={thread.id}>
-                          <button
-                            type="button"
-                            aria-current={selected ? "true" : undefined}
-                            onClick={() => void store.openThread(thread.id)}
-                            className={cn(
-                              "flex h-8 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                              selected && "bg-accent text-accent-foreground",
-                            )}
-                          >
-                            <span
-                              className={cn(
-                                "min-w-0 truncate",
-                                thread.unread && "font-medium",
-                              )}
-                            >
-                              {thread.title || t("sessions.untitled")}
-                            </span>
-                            <span className="shrink-0 text-2xs text-muted-foreground">
-                              {threadStateLabel(thread.state, t)}
-                            </span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
+                  <PlusIcon className="size-3.5" />
+                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t("sessions.projectActions", {
+                        project: project.name,
+                      })}
+                    >
+                      <MoreHorizontal className="size-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={() => setRemovingProject(project)}
+                    >
+                      {t("sessions.removeProject")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </div>
-            );
-          })}
-        </div>
+            </div>
+
+            {projectThreads.length === 0 ? (
+              <p className="px-2 py-1 text-2xs text-muted-foreground">
+                {t("sessions.noThreads")}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-0.5">
+                {projectThreads.map(renderThreadRow)}
+              </ul>
+            )}
+          </section>
+        ))}
       </div>
-    </section>
+
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-border px-2">
+        <div>
+          {canPickFolder && projects.length > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleAddProject()}
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <PlusIcon className="size-3.5" />
+              <span>{t("sessions.addProject")}</span>
+            </Button>
+          )}
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={t("sessions.listOptions")}
+            >
+              <MoreHorizontal className="size-3.5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" side="top">
+            <DropdownMenuCheckboxItem
+              checked={includeArchived}
+              onCheckedChange={(checked) =>
+                void store.setIncludeArchived(checked === true)
+              }
+            >
+              {t("sessions.showArchived")}
+            </DropdownMenuCheckboxItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+
+      <Dialog
+        open={Boolean(removingProject)}
+        onOpenChange={(open) => {
+          if (!open) setRemovingProject(undefined);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("sessions.removeProject")}</DialogTitle>
+            <DialogDescription>
+              {removingProject
+                ? t("sessions.removeProjectConfirm", {
+                    project: removingProject.name,
+                  })
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() => setRemovingProject(undefined)}
+            >
+              {t("sessions.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={busy}
+              onClick={() => void confirmRemoveProject()}
+            >
+              {t("sessions.remove")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </nav>
   );
 }

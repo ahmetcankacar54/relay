@@ -70,7 +70,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test("every bridge method has one channel and one kind of call, and the built APIs have exactly those methods", () => {
   const tables = [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].map(Object.keys);
   const methods = tables.flat();
-  assert.equal(methods.length, 130);
+  assert.equal(methods.length, 131);
   assert.equal(new Set(methods).size, methods.length, "a method in two tables");
   for (const channel of [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].flatMap(
     Object.values,
@@ -344,7 +344,18 @@ test("createTauriClient wraps sessionsCall, parses bridged ApiError JSON into Se
     navigated.push(page),
   );
 
-  assert.equal(client.openExternal, undefined);
+  assert.equal(typeof client.openExternal, "function");
+  client.openExternal?.("https://example.com/docs");
+  await flush();
+  assert.ok(
+    fake.calls.some(
+      (call) =>
+        call.cmd === "relay_invoke" &&
+        call.args.channel === "relay:sessions-open-link" &&
+        JSON.stringify(call.args.args) ===
+          JSON.stringify(["https://example.com/docs"]),
+    ),
+  );
   assert.equal(await client.pickFolder?.(), undefined);
   client.openPage?.("hesaplar");
   assert.deepEqual(navigated, ["hesaplar"]);

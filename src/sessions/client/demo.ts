@@ -46,6 +46,7 @@ export interface DemoClientOptions {
   /** Populate two sample projects and threads in every state (default true). */
   seed?: boolean;
   pickFolder?: () => Promise<string | undefined>;
+  openExternal?: (url: string) => void;
   openPage?: (page: "hesaplar") => void;
 }
 
@@ -1810,6 +1811,7 @@ export function createDemoClient(
     shutdown,
   };
   if (options.pickFolder) client.pickFolder = options.pickFolder;
+  if (options.openExternal) client.openExternal = options.openExternal;
   if (options.openPage) client.openPage = options.openPage;
   return client;
 }

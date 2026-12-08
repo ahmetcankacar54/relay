@@ -2,11 +2,14 @@ import type {
   AccessMode,
   Agent,
   ApprovalChoice,
+  Failure,
   ItemStatus,
   PlanStatus,
   ThreadState,
 } from "../../../shared/sessions";
-import type { T } from "@/data/i18n";
+import { clockLocative } from "../../../shared/tr-dative";
+import type { Locale, T } from "@/data/i18n";
+import { formatClock } from "@/lib/time";
 
 export function accessModeLabel(mode: AccessMode, t: T): string {
   switch (mode) {
@@ -88,4 +91,29 @@ export function approvalChoiceLabel(choice: ApprovalChoice, t: T): string {
     case "deny":
       return t("sessions.deny");
   }
+}
+
+export function failureBannerText(
+  failure: Failure,
+  language: Locale,
+  t: T,
+): string {
+  if (failure.class === "signed-out") {
+    return t("sessions.signedOutBanner");
+  }
+  if (failure.class === "usage-limit") {
+    const base = t("sessions.usageLimitBanner");
+    if (failure.resetsAt !== undefined && Number.isFinite(failure.resetsAt)) {
+      const clock = formatClock(failure.resetsAt, language);
+      if (clock) {
+        const renews = t("sessions.renewsAt", {
+          time: clock,
+          timeLocative: clockLocative(clock),
+        });
+        return `${base} · ${renews}`;
+      }
+    }
+    return base;
+  }
+  return failure.text;
 }

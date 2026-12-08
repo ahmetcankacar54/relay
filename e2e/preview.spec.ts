@@ -89,3 +89,22 @@ test("the risk consent dialog has no serious accessibility violations", async ({
   const serious = await seriousViolations(page);
   expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
 });
+
+test.describe("sessions narrow", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("looks as before", async ({ page }) => {
+    test.skip(
+      process.platform !== "darwin",
+      "screenshots are compared on macOS only",
+    );
+    await open(page, "#/oturumlar", "Sessions");
+    await expect(page).toHaveScreenshot("sessions-390.png");
+  });
+
+  test("has no serious accessibility violations", async ({ page }) => {
+    await open(page, "#/oturumlar", "Sessions");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  });
+});
