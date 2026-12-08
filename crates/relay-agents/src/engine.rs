@@ -20,6 +20,7 @@ use crate::provider::{
 };
 use crate::store::{Store, StoreError};
 
+pub use crate::accounts::RelayAccounts;
 pub use crate::model::AccountInfo;
 pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
 pub use crate::store::NewThread;
@@ -43,6 +44,7 @@ const STORAGE_ERROR_TEXT: &str = "Relay could not save this session.";
 const APPROVAL_NOT_SHOWN_TEXT: &str =
     "An action was refused because it could not be shown in full.";
 const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+const MAX_AUTO_TITLE_CHARS: usize = 80;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -149,6 +151,8 @@ struct SubState {
     queue: VecDeque<Envelope>,
     closed: Option<SubClose>,
     dropped: bool,
+    last_seq: u64,
+    waker: Option<std::task::Waker>,
 }
 
 struct SubInner {
@@ -167,30 +171,45 @@ impl SubscriberEntry {
         st.dropped || st.closed.is_some()
     }
 
-    fn push(&self, env: Envelope) -> bool {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.dropped || st.closed.is_some() {
-            return false;
+    fn push(&self, mut env: Envelope) -> bool {
+        let (pushed, waker) = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.dropped || st.closed.is_some() {
+                return false;
+            }
+            if st.queue.len() >= SUBSCRIPTION_QUEUE {
+                st.queue.clear();
+                st.closed = Some(SubClose::Lagged);
+                self.inner.cv.notify_all();
+                (false, st.waker.take())
+            } else {
+                env.prev = st.last_seq;
+                st.last_seq = env.seq;
+                st.queue.push_back(env);
+                self.inner.cv.notify_one();
+                (true, st.waker.take())
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
-        if st.queue.len() >= SUBSCRIPTION_QUEUE {
-            st.queue.clear();
-            st.closed = Some(SubClose::Lagged);
-            self.inner.cv.notify_all();
-            return false;
-        }
-        st.queue.push_back(env);
-        self.inner.cv.notify_one();
-        true
+        pushed
     }
 
     fn close_stopped(&self, clear_queue: bool) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if clear_queue {
-            st.queue.clear();
-        }
-        if st.closed.is_none() {
-            st.closed = Some(SubClose::Stopped);
-            self.inner.cv.notify_all();
+        let waker = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if clear_queue {
+                st.queue.clear();
+            }
+            if st.closed.is_none() {
+                st.closed = Some(SubClose::Stopped);
+                self.inner.cv.notify_all();
+            }
+            st.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }
@@ -204,6 +223,7 @@ impl Drop for Subscription {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dropped = true;
         st.queue.clear();
+        st.waker = None;
     }
 }
 
@@ -271,6 +291,38 @@ impl Subscription {
     pub fn lagged(&self) -> bool {
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed == Some(SubClose::Lagged)
+    }
+
+    /// Polls for up to `max` ready envelopes without blocking an OS thread, waking `cx` when
+    /// more arrive or the subscription ends.
+    #[cfg(feature = "http")]
+    pub(crate) fn poll_batch(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        max: usize,
+    ) -> std::task::Poll<Result<Vec<Envelope>, SubscriptionEnded>> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.queue.is_empty() {
+            let count = st.queue.len().min(max.max(1));
+            let batch: Vec<Envelope> = st.queue.drain(..count).collect();
+            return std::task::Poll::Ready(Ok(batch));
+        }
+        if let Some(reason) = st.closed {
+            return std::task::Poll::Ready(Err(match reason {
+                SubClose::Lagged => SubscriptionEnded::Lagged,
+                SubClose::Stopped => SubscriptionEnded::Closed,
+            }));
+        }
+        st.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+
+    /// Returns `true` when the subscription was closed by shutdown or `drop_device` and has no
+    /// buffered envelopes remaining.
+    #[cfg(feature = "http")]
+    pub(crate) fn is_stopped_empty(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed == Some(SubClose::Stopped) && st.queue.is_empty()
     }
 }
 
@@ -380,6 +432,7 @@ struct Core {
     wait_queue: VecDeque<String>,
     removing: HashSet<String>,
     removing_projects: HashSet<String>,
+    fallback_titles: HashSet<String>,
     next_token: u64,
     stop_grace: Duration,
     flush_every: Duration,
@@ -412,6 +465,7 @@ impl Core {
             wait_queue: VecDeque::new(),
             removing: HashSet::new(),
             removing_projects: HashSet::new(),
+            fallback_titles: HashSet::new(),
             next_token: 1,
             stop_grace: STOP_GRACE,
             flush_every: FLUSH_EVERY,
@@ -464,6 +518,7 @@ impl Core {
         let env = Envelope {
             epoch: self.epoch.clone(),
             seq: self.seq,
+            prev: 0,
             op,
         };
         self.replay.push_back(ReplayEntry {
@@ -722,6 +777,8 @@ impl Engine {
                     None
                 },
                 dropped: false,
+                last_seq: 0,
+                waker: None,
             }),
             cv: Condvar::new(),
         });
@@ -763,6 +820,7 @@ impl Engine {
         if oldest.envelope.seq > cursor.seq.saturating_add(1) {
             return Replay::Resync;
         }
+        let mut prev = cursor.seq;
         let events = core
             .replay
             .iter()
@@ -770,7 +828,12 @@ impl Engine {
                 entry.envelope.seq > cursor.seq
                     && entry.audience.matches_replay(caller, &core.phone_projects)
             })
-            .map(|entry| entry.envelope.clone())
+            .map(|entry| {
+                let mut env = entry.envelope.clone();
+                env.prev = prev;
+                prev = env.seq;
+                env
+            })
             .collect();
         Replay::Events(events)
     }
@@ -918,6 +981,7 @@ impl Engine {
             let was_phone = core.phone_projects.remove(project_id) || project.phone;
             let audience = removal_audience(was_phone);
             for tid in thread_ids {
+                core.fallback_titles.remove(&tid);
                 core.emit_op(Op::ThreadRemove { id: tid }, audience.clone());
             }
             core.emit_op(
@@ -1752,6 +1816,7 @@ impl Engine {
 
         if let Some(title) = patch.title {
             thread.title = title;
+            core.fallback_titles.remove(thread_id);
         }
         if let Some(pinned) = patch.pinned {
             thread.pinned = pinned;
@@ -1843,6 +1908,7 @@ impl Engine {
                 }
                 return Err(err);
             }
+            core.fallback_titles.remove(thread_id);
             let was_phone = core.phone_projects.contains(&project_id);
             core.emit_op(
                 Op::ThreadRemove {
@@ -2009,21 +2075,24 @@ impl Engine {
                             return;
                         }
                     };
-                    if thread.title.is_empty() {
-                        thread.title = title;
-                        match core.store.as_ref().unwrap().save_thread(&thread) {
-                            Ok(saved) => {
-                                if let Some(active) = core.running.get_mut(thread_id) {
-                                    active.thread = saved.clone();
+                    let can_replace =
+                        thread.title.is_empty() || core.fallback_titles.contains(thread_id);
+                    if can_replace {
+                        core.fallback_titles.remove(thread_id);
+                        if thread.title != title {
+                            thread.title = title;
+                            match core.store.as_ref().unwrap().save_thread(&thread) {
+                                Ok(saved) => {
+                                    if let Some(active) = core.running.get_mut(thread_id) {
+                                        active.thread = saved.clone();
+                                    }
+                                    core.emit_thread_upsert(saved);
                                 }
-                                core.emit_thread_upsert(saved);
-                            }
-                            Err(_) => {
-                                launches.extend(
-                                    self.fail_turn_for_store_error_locked(
+                                Err(_) => {
+                                    launches.extend(self.fail_turn_for_store_error_locked(
                                         &mut core, thread_id, token,
-                                    ),
-                                );
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3147,7 +3216,15 @@ fn start_turn_locked(
     };
 
     let now = core.store()?.now();
+    let is_first_turn = thread.turn == 0;
     thread.turn += 1;
+    if is_first_turn && thread.title.is_empty() {
+        let title = fallback_title(&message.text);
+        if !title.is_empty() {
+            thread.title = title;
+            core.fallback_titles.insert(thread.id.clone());
+        }
+    }
     thread.error = None;
     thread.state = ThreadState::Running;
     thread.model = message.options.model.clone();
@@ -3407,4 +3484,26 @@ fn map_store_err(err: StoreError) -> EngineError {
         StoreError::NotFound(_) => EngineError::NotFound,
         other => EngineError::Store(other),
     }
+}
+
+/// First non-empty line of a turn's message, trimmed and cut to at most 80 characters on a word
+/// boundary where possible.
+fn fallback_title(text: &str) -> String {
+    let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let Some((cut_byte, next_char)) = line.char_indices().nth(MAX_AUTO_TITLE_CHARS) else {
+        return line.to_owned();
+    };
+    let prefix = &line[..cut_byte];
+    if next_char.is_whitespace() {
+        return prefix.trim_end().to_owned();
+    }
+    if let Some(ws_idx) = prefix.rfind(char::is_whitespace) {
+        let trimmed = prefix[..ws_idx].trim_end();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    prefix.trim_end().to_owned()
 }

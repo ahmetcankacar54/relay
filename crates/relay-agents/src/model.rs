@@ -526,6 +526,7 @@ pub enum Op {
 pub struct Envelope {
     pub epoch: String,
     pub seq: u64,
+    pub prev: u64,
     #[serde(flatten)]
     pub op: Op,
 }

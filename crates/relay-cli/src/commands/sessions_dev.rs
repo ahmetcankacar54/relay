@@ -1,0 +1,178 @@
+//! `relay __sessions-dev`: hidden development server exposing the sessions engine over loopback
+//! HTTP for plain-browser UI work and end-to-end tests.
+
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use relay_agents::engine::{Accounts, DefaultPolicy, Engine, NoAccounts, RelayAccounts};
+use relay_agents::http::{Gate, TokenGate, serve};
+use relay_agents::providers::{self, InstalledOptions};
+use relay_agents::store::Store as SessionsStore;
+use relay_core::process_lock::LockBy;
+
+use crate::CommandRun;
+use crate::context::{Needs, cli_paths, open_context};
+use crate::errors::CliResult;
+use crate::io::{CliError, exit};
+
+const FAKE_STEP: Duration = Duration::from_millis(150);
+const USAGE: &str = "Usage: relay __sessions-dev --data <folder> [--port <n>] [--fake]";
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let cleaned = lexical_clean(&abs);
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut full = real;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return lexical_clean(&full);
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => return cleaned,
+                }
+            }
+            None => return cleaned,
+        }
+    }
+}
+
+fn is_same_or_inside(candidate: &Path, base: &Path) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut cand_it = candidate.components();
+        for base_comp in base.components() {
+            let Some(cand_comp) = cand_it.next() else {
+                return false;
+            };
+            let a = base_comp.as_os_str().to_string_lossy().to_lowercase();
+            let b = cand_comp.as_os_str().to_string_lossy().to_lowercase();
+            if a != b {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        candidate.starts_with(base)
+    }
+}
+
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
+    if !run.parsed.positionals.is_empty() {
+        return Err(CliError::new(USAGE, exit::USAGE).into());
+    }
+    let flags = &run.parsed.flags;
+    let Some(data_arg) = flags.str("data").map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(CliError::new(USAGE, exit::USAGE).into());
+    };
+    let port =
+        match flags.str("port") {
+            None => 0u16,
+            Some(raw) => raw.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+                CliError::new("Port must be a number from 1 to 65535.", exit::USAGE)
+            })?,
+        };
+    let fake = flags.truthy("fake");
+
+    let relay_data = resolve_path(&cli_paths(&run.io.env).data, &run.io.cwd);
+    let data_dir = resolve_path(Path::new(data_arg), &run.io.cwd);
+    if is_same_or_inside(&data_dir, &relay_data) {
+        return Err(CliError::new(
+            "Refusing to open a sessions store in Relay's own data folder.",
+            exit::USAGE,
+        )
+        .into());
+    }
+
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&bind_addr).map_err(|err| {
+        CliError::new(
+            format!("Could not listen on {bind_addr}: {err}"),
+            exit::FAILED,
+        )
+    })?;
+    let actual_port = listener.local_addr()?.port();
+
+    let (providers, accounts): (_, Arc<dyn Accounts>) = if fake {
+        (providers::fake(FAKE_STEP), Arc::new(NoAccounts))
+    } else {
+        let ctx = open_context(run.io, run.deps, flags, Needs::READ)?;
+        let accounts: Arc<dyn Accounts> = Arc::new(RelayAccounts::new(
+            Arc::clone(&ctx.store),
+            ctx.paths.locks.clone(),
+        ));
+        let approver =
+            (!run.deps.self_exe.as_os_str().is_empty()).then(|| run.deps.self_exe.clone());
+        let claude_executable = ctx.store.with_state(|state| state.executable.clone());
+        let found = providers::installed(
+            &run.io.env,
+            InstalledOptions {
+                accounts: Arc::clone(&accounts),
+                approver,
+                claude_executable,
+            },
+        );
+        (found, accounts)
+    };
+
+    let store = SessionsStore::open(&data_dir, LockBy::Cli)
+        .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
+    let engine =
+        Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
+            .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
+
+    let token = random_token();
+    let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(actual_port, token.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    run.io
+        .signal(Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))));
+    run.io.out(&format!(
+        "sessions-dev http://127.0.0.1:{actual_port} {token}"
+    ));
+
+    let served = serve(Arc::clone(&engine), gate, listener, stop);
+    run.io.signal(None);
+    engine.shutdown();
+    served?;
+    Ok(exit::OK)
+}
