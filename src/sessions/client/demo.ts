@@ -30,6 +30,31 @@ const MAX_TEXT = 256 * 1024;
 const DEFAULT_OPEN_LIMIT = 200;
 const MAX_OPEN_LIMIT = 500;
 const MAX_SEND_CHARS = 20_000;
+const MAX_AUTO_TITLE = 80;
+
+/**
+ * Derives a thread title from the first non-empty line of its first message,
+ * capped at 80 characters and cut at a word boundary where possible.
+ */
+export function deriveThreadTitle(text: string): string {
+  const firstLine =
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const normalized = firstLine.replace(/\s+/g, " ");
+  const chars = [...normalized];
+  if (chars.length <= MAX_AUTO_TITLE) return normalized;
+  const slice = chars.slice(0, MAX_AUTO_TITLE).join("");
+  if (/\s/.test(chars[MAX_AUTO_TITLE] ?? "")) {
+    return slice.trimEnd();
+  }
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace > 0) {
+    return slice.slice(0, lastSpace).trimEnd();
+  }
+  return slice;
+}
 
 const ALL_AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
 const DEMO_CLAUDE_ACCOUNTS: readonly AccountInfo[] = [
@@ -215,6 +240,7 @@ export function createDemoClient(
   const queuedByThread = new Map<string, Message[]>();
   const running = new Map<string, ActiveTurn>();
   const waitQueue: string[] = [];
+  const autoTitled = new Set<string>();
   const modelsCache = new Map<string, Model[]>();
   const subscribers = new Set<{
     listener: (batch: Batch) => void;
@@ -783,6 +809,23 @@ export function createDemoClient(
           finishTurn(active.threadId, active.token, { kind: "interrupted" });
           return;
         }
+      } else if (line.startsWith("title ")) {
+        const nextTitle = line.slice(6).trim();
+        const current = threads.get(active.threadId);
+        if (
+          nextTitle &&
+          current &&
+          (!current.title.trim() || autoTitled.has(active.threadId))
+        ) {
+          autoTitled.delete(active.threadId);
+          const renamed: Thread = {
+            ...current,
+            title: nextTitle,
+            updatedAt: Date.now(),
+          };
+          threads.set(active.threadId, renamed);
+          emit({ op: "thread-upsert", thread: renamed });
+        }
       } else if (line.startsWith("fail ")) {
         finishTurn(active.threadId, active.token, {
           kind: "failed",
@@ -828,8 +871,17 @@ export function createDemoClient(
   function startTurn(thread: Thread, message: Message): Message {
     const now = Date.now();
     const nextTurn = thread.turn + 1;
+    let nextTitle = thread.title;
+    if (!nextTitle.trim()) {
+      const derived = deriveThreadTitle(message.text);
+      if (derived) {
+        nextTitle = derived;
+        autoTitled.add(thread.id);
+      }
+    }
     const updatedThread: Thread = {
       ...thread,
+      title: nextTitle,
       state: "running",
       turn: nextTurn,
       access: message.options.access,
@@ -1068,6 +1120,22 @@ export function createDemoClient(
       "completed",
       false,
     );
+    appendItem(
+      "demo-thread-approval",
+      1,
+      {
+        type: "approval",
+        tool: "read",
+        detail: "migrations/004.sql",
+        options: [
+          { id: "allow-once", choice: "allow-once" },
+          { id: "deny", choice: "deny" },
+        ],
+        decision: "allow-once",
+      },
+      "completed",
+      false,
+    );
     const seedApproval = appendItem(
       "demo-thread-approval",
       1,
@@ -1147,6 +1215,18 @@ export function createDemoClient(
         text: "Add a response cache for usage queries.",
         attachments: [],
         clientMsgId: "seed-msg-3",
+      },
+      "completed",
+      false,
+    );
+    appendItem(
+      "demo-thread-question",
+      1,
+      {
+        type: "question",
+        prompt: "How long should cached usage readings stay fresh?",
+        choices: [],
+        answer: "5 minutes",
       },
       "completed",
       false,
@@ -1298,7 +1378,7 @@ export function createDemoClient(
       false,
     );
 
-    // 6. Failed thread.
+    // 6. Failed threads covering usage-limit, signed-out, and transport errors.
     addThread({
       id: "demo-thread-failed",
       projectId: pStorefront.id,
@@ -1334,7 +1414,73 @@ export function createDemoClient(
       false,
     );
 
-    // 7. Interrupted thread.
+    addThread({
+      id: "demo-thread-signed-out",
+      projectId: pStorefront.id,
+      agent: "claude",
+      accountId: "demo-account-work",
+      accountName: "Work",
+      title: "Summarize release notes",
+      model: "fake-pro",
+      access: "read",
+      state: "failed",
+      unread: false,
+      pinned: false,
+      archived: false,
+      error: {
+        class: "signed-out",
+        text: "Signed out",
+      },
+      turn: 1,
+      createdAt: now - 5_200_000,
+      updatedAt: now - 840_000,
+    });
+    appendItem(
+      "demo-thread-signed-out",
+      1,
+      {
+        type: "user-message",
+        text: "Summarize the changes since the last tag.",
+        attachments: [],
+        clientMsgId: "seed-msg-6b",
+      },
+      "completed",
+      false,
+    );
+
+    addThread({
+      id: "demo-thread-transport",
+      projectId: pRelay.id,
+      agent: "codex",
+      title: "Check IPC reconnection",
+      model: "fake-pro",
+      access: "edit",
+      state: "failed",
+      unread: false,
+      pinned: false,
+      archived: false,
+      error: {
+        class: "transport",
+        text: "Agent process exited unexpectedly.",
+      },
+      turn: 1,
+      createdAt: now - 5_000_000,
+      updatedAt: now - 780_000,
+    });
+    appendItem(
+      "demo-thread-transport",
+      1,
+      {
+        type: "user-message",
+        text: "say Reconnected after retry.",
+        attachments: [],
+        clientMsgId: "seed-msg-6c",
+      },
+      "completed",
+      false,
+    );
+
+    // 7. Interrupted thread (with a queued follow-up ready to Continue).
     addThread({
       id: "demo-thread-interrupted",
       projectId: pStorefront.id,
@@ -1376,6 +1522,17 @@ export function createDemoClient(
       "completed",
       false,
     );
+    const interruptedQueuedMsg: Message = {
+      id: "seed-msg-7-queued",
+      threadId: "demo-thread-interrupted",
+      text: "say Finished splitting the cart reducer.",
+      attachments: [],
+      options: { model: "fake-pro", access: "edit" },
+      state: "queued",
+      createdAt: now - 1_100_000,
+    };
+    messagesById.set(interruptedQueuedMsg.id, interruptedQueuedMsg);
+    queuedByThread.get("demo-thread-interrupted")!.push(interruptedQueuedMsg);
 
     // 8. Queued thread.
     addThread({
@@ -1503,6 +1660,7 @@ export function createDemoClient(
           threads.delete(t.id);
           itemsByThread.delete(t.id);
           queuedByThread.delete(t.id);
+          autoTitled.delete(t.id);
           emit({ op: "thread-remove", id: t.id });
         }
         projects.delete(p.id);
@@ -1657,8 +1815,20 @@ export function createDemoClient(
 
         const alreadyRunning = running.has(p.id);
         const alreadyWaiting = waitQueue.includes(p.id);
+        let titleForQueued = thread.title;
+        if (!titleForQueued.trim()) {
+          const derived = deriveThreadTitle(message.text);
+          if (derived) {
+            titleForQueued = derived;
+            autoTitled.add(p.id);
+          }
+        }
         if (alreadyRunning || alreadyWaiting) {
-          const bumped: Thread = { ...thread, updatedAt: now };
+          const bumped: Thread = {
+            ...thread,
+            title: titleForQueued,
+            updatedAt: now,
+          };
           threads.set(p.id, bumped);
           emit({ op: "thread-upsert", thread: bumped });
           return {
@@ -1669,6 +1839,7 @@ export function createDemoClient(
         if (running.size >= MAX_RUNNING) {
           const waiting: Thread = {
             ...thread,
+            title: titleForQueued,
             state: "queued",
             updatedAt: now,
           };
@@ -1754,6 +1925,7 @@ export function createDemoClient(
         threads.delete(p.id);
         itemsByThread.delete(p.id);
         queuedByThread.delete(p.id);
+        autoTitled.delete(p.id);
         emit({ op: "thread-remove", id: p.id });
         return {} as SessionsMethods[M]["result"];
       }
@@ -1762,6 +1934,9 @@ export function createDemoClient(
         const p = params as SessionsMethods["thread.update"]["params"];
         const existing = threads.get(p.id);
         if (!existing) throw new SessionsError("not-found", "Not found.");
+        if (p.title !== undefined) {
+          autoTitled.delete(p.id);
+        }
         const updated: Thread = {
           ...existing,
           ...(p.title !== undefined ? { title: p.title } : {}),

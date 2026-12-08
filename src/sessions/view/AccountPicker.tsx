@@ -230,7 +230,7 @@ export function AccountPicker({
       }}
       isNarrow={isNarrow}
       title={t("sessions.account")}
-      appliesNote={t("sessions.appliesNextMessage")}
+      appliesNote={t("sessions.accountStaysWithSession")}
       slot="account-picker"
       trigger={trigger}
       popoverClassName="w-72 max-w-[calc(100vw-2rem)]"

@@ -228,7 +228,7 @@ export function ModelPickerContent({
     if (info.capabilities.accounts) {
       return accountNameFor(info.agent) ?? t("sessions.chooseAccount");
     }
-    return t("sessions.signedIn");
+    return t("sessions.usesOwnSignIn");
   }
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {

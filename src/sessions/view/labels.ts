@@ -150,6 +150,17 @@ export function approvalChoiceLabel(choice: ApprovalChoice, t: T): string {
   }
 }
 
+export function approvalDecisionLabel(choice: ApprovalChoice, t: T): string {
+  switch (choice) {
+    case "allow-once":
+      return t("sessions.allowedOnce");
+    case "allow-session":
+      return t("sessions.allowedSession");
+    case "deny":
+      return t("sessions.denied");
+  }
+}
+
 export function failureBannerText(
   failure: Failure,
   language: Locale,
@@ -172,5 +183,11 @@ export function failureBannerText(
     }
     return base;
   }
-  return failure.text;
+  if (failure.class === "permission") {
+    return t("sessions.permissionDeniedBanner");
+  }
+  if (failure.class === "transport") {
+    return t("sessions.transportErrorBanner");
+  }
+  return failure.text.trim() ? failure.text : t("sessions.stateFailed");
 }

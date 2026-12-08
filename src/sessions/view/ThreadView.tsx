@@ -25,7 +25,6 @@ import type {
   Thread,
 } from "../../../shared/sessions";
 import { PlusIcon, SidebarIcon } from "@/components/icons";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -79,10 +78,13 @@ import {
 } from "../store";
 import { AccessPicker } from "./AccessPicker";
 import { AccountPicker, AccountReadOnlyChip } from "./AccountPicker";
+import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
+import { ComposerDock } from "./ComposerDock";
 import { EffortPicker } from "./EffortPicker";
-import { agentLabel, approvalChoiceLabel, failureBannerText } from "./labels";
+import { agentLabel } from "./labels";
 import { ModelPicker } from "./ModelPicker";
+import { QuestionCard } from "./QuestionCard";
 import { SessionSpinner } from "./StateMark";
 import { WorkGroup } from "./WorkGroup";
 
@@ -111,161 +113,6 @@ interface ThreadDraftOptions {
   effortExplicit?: boolean;
   access: AccessMode;
   returnAccess?: AccessMode;
-}
-
-/** Plain approval card (final design is package A10). */
-function ApprovalRow({
-  item,
-  threadId,
-  t,
-}: {
-  item: Extract<Item, { type: "approval" }>;
-  threadId: string;
-  t: T;
-}) {
-  const store = useSessionsStore();
-  const [busy, setBusy] = useState(false);
-
-  async function decide(choice: ApprovalChoice) {
-    setBusy(true);
-    try {
-      await store.answerApproval(threadId, item.id, choice);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div
-      data-slot="approval-card"
-      className="rounded-lg border border-border bg-card px-3 py-2.5"
-    >
-      <div className="mb-1 text-2xs font-medium text-muted-foreground">
-        {t("sessions.roleApproval")}
-      </div>
-      <div className="flex flex-col gap-2">
-        <div className="text-xs font-medium text-foreground">{item.tool}</div>
-        <pre className="max-h-60 overflow-auto rounded-sm bg-muted p-2 font-mono text-2xs whitespace-pre-wrap break-words text-foreground">
-          {item.detail}
-        </pre>
-        {item.status === "in-progress" ? (
-          <div className="flex flex-wrap gap-1.5">
-            {item.options.map((option) => (
-              <Button
-                key={option.id}
-                type="button"
-                variant={option.choice === "allow-once" ? "default" : "outline"}
-                size="sm"
-                disabled={busy}
-                onClick={() => void decide(option.choice)}
-              >
-                {approvalChoiceLabel(option.choice, t)}
-              </Button>
-            ))}
-          </div>
-        ) : item.decision ? (
-          <p className="text-xs text-muted-foreground">
-            {approvalChoiceLabel(item.decision, t)}
-          </p>
-        ) : item.status === "cancelled" ? (
-          <p className="text-xs text-muted-foreground">
-            {t("sessions.noLongerNeeded")}
-          </p>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-/** Plain question card (final design is package A10). */
-function QuestionRow({
-  item,
-  threadId,
-  t,
-}: {
-  item: Extract<Item, { type: "question" }>;
-  threadId: string;
-  t: T;
-}) {
-  const store = useSessionsStore();
-  const [freeAnswer, setFreeAnswer] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function submit(answer: string) {
-    const trimmed = answer.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    try {
-      await store.answerQuestion(threadId, item.id, trimmed);
-      setFreeAnswer("");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div
-      data-slot="question-card"
-      className="rounded-lg border border-border bg-card px-3 py-2.5"
-    >
-      <div className="mb-1 text-2xs font-medium text-muted-foreground">
-        {t("sessions.roleQuestion")}
-      </div>
-      <div className="flex flex-col gap-2">
-        <p className="text-sm whitespace-pre-wrap break-words text-foreground">
-          {item.prompt}
-        </p>
-        {item.status === "in-progress" ? (
-          item.choices.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {item.choices.map((choice) => (
-                <Button
-                  key={choice}
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void submit(choice)}
-                >
-                  {choice}
-                </Button>
-              ))}
-            </div>
-          ) : (
-            <form
-              className="flex items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void submit(freeAnswer);
-              }}
-            >
-              <Input
-                value={freeAnswer}
-                onChange={(event) => setFreeAnswer(event.target.value)}
-                placeholder={t("sessions.answerPlaceholder")}
-                aria-label={t("sessions.answerPlaceholder")}
-                disabled={busy}
-              />
-              <Button
-                type="submit"
-                variant="outline"
-                size="sm"
-                disabled={busy || !freeAnswer.trim()}
-              >
-                {t("sessions.send")}
-              </Button>
-            </form>
-          )
-        ) : item.answer !== undefined ? (
-          <p className="text-xs text-muted-foreground">{item.answer}</p>
-        ) : item.status === "cancelled" ? (
-          <p className="text-xs text-muted-foreground">
-            {t("sessions.noLongerNeeded")}
-          </p>
-        ) : null}
-      </div>
-    </div>
-  );
 }
 
 function NoticeRow({
@@ -387,7 +234,7 @@ export function ThreadView({
   composerRef,
   submitActionRef,
 }: ThreadViewProps = {}) {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
   const openThreadId = useSessions((s) => s.openThreadId);
@@ -441,6 +288,30 @@ export function ThreadView({
   const [dialogBusy, setDialogBusy] = useState(false);
   const [pendingLink, setPendingLink] = useState<string | null>(null);
 
+  // Shared approval/question submission locks, quiet error lines, drafts, and dock action flags.
+  const approvalInFlightRef = useRef(new Set<string>());
+  const [approvalLockedIds, setApprovalLockedIds] = useState<
+    Record<string, true>
+  >({});
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+    {},
+  );
+  const questionInFlightRef = useRef(new Set<string>());
+  const [questionLockedIds, setQuestionLockedIds] = useState<
+    Record<string, true>
+  >({});
+  const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
+    {},
+  );
+  const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>(
+    {},
+  );
+  const [removingQueuedIds, setRemovingQueuedIds] = useState<
+    Record<string, true>
+  >({});
+  const [resuming, setResuming] = useState(false);
+  const [retryingFailure, setRetryingFailure] = useState(false);
+
   // Polite live region for the open thread's state transitions.
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const prevThreadStateRef = useRef<{
@@ -477,18 +348,19 @@ export function ThreadView({
     const prev = prevThreadStateRef.current;
     const nextId = thread?.id;
     const nextState = thread?.state;
-    if (
-      nextId &&
-      prev.id === nextId &&
-      prev.state &&
-      prev.state !== nextState
-    ) {
+    if (prev.id !== nextId) {
+      setLiveAnnouncement("");
+    } else if (nextId && prev.state && prev.state !== nextState) {
       if (nextState === "waiting-approval") {
         setLiveAnnouncement(t("sessions.stateWaitingApproval"));
       } else if (nextState === "waiting-input") {
         setLiveAnnouncement(t("sessions.stateWaitingInput"));
+      } else if (nextState === "failed") {
+        setLiveAnnouncement(t("sessions.announceFailed"));
       } else if (nextState === "idle" && isActiveThreadState(prev.state)) {
         setLiveAnnouncement(t("sessions.announceFinished"));
+      } else if (nextState === "running") {
+        setLiveAnnouncement("");
       }
     }
     prevThreadStateRef.current = { id: nextId, state: nextState };
@@ -781,16 +653,256 @@ export function ThreadView({
   const running = thread ? isActiveThreadState(thread.state) : false;
   const showWorkingRow =
     thread?.state === "running" || thread?.state === "queued";
-  const hasWaitingApproval = items.some(
-    (item) => item.type === "approval" && item.status === "in-progress",
+  const waitingApprovals = useMemo(
+    () =>
+      items
+        .filter(
+          (item): item is Extract<Item, { type: "approval" }> =>
+            item.type === "approval" && item.status === "in-progress",
+        )
+        .sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt),
+    [items],
   );
-  const canResume = Boolean(
-    thread &&
-    queued.length > 0 &&
-    thread.state !== "running" &&
-    thread.state !== "waiting-approval" &&
-    thread.state !== "waiting-input",
+  const waitingQuestions = useMemo(
+    () =>
+      items
+        .filter(
+          (item): item is Extract<Item, { type: "question" }> =>
+            item.type === "question" && item.status === "in-progress",
+        )
+        .sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt),
+    [items],
   );
+  const hasWaitingApproval = waitingApprovals.length > 0;
+
+  const lastTurnUserMessage = useMemo(() => {
+    if (!thread) return undefined;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.type === "user-message" && item.turn === thread.turn) {
+        return item;
+      }
+    }
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.type === "user-message") {
+        return item;
+      }
+    }
+    return undefined;
+  }, [items, thread]);
+
+  // Release submission locks once the engine returns the updated item (status !== "in-progress").
+  useEffect(() => {
+    if (!threadId) return;
+    const waitingKeys = new Set<string>();
+    for (const item of items) {
+      if (
+        (item.type === "approval" || item.type === "question") &&
+        item.status === "in-progress"
+      ) {
+        waitingKeys.add(`${threadId}:${item.id}`);
+      }
+    }
+    const prefix = `${threadId}:`;
+    for (const key of [...approvalInFlightRef.current]) {
+      if (key.startsWith(prefix) && !waitingKeys.has(key)) {
+        approvalInFlightRef.current.delete(key);
+      }
+    }
+    for (const key of [...questionInFlightRef.current]) {
+      if (key.startsWith(prefix) && !waitingKeys.has(key)) {
+        questionInFlightRef.current.delete(key);
+      }
+    }
+    setApprovalLockedIds((prev) => {
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (key.startsWith(prefix) && !waitingKeys.has(key)) {
+          changed = true;
+        } else {
+          next[key] = value;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setQuestionLockedIds((prev) => {
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (key.startsWith(prefix) && !waitingKeys.has(key)) {
+          changed = true;
+        } else {
+          next[key] = value;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [threadId, items]);
+
+  const handleDecideApproval = useCallback(
+    async (itemId: string, choice: ApprovalChoice) => {
+      if (!threadId) return;
+      const key = `${threadId}:${itemId}`;
+      if (approvalInFlightRef.current.has(key)) return;
+      approvalInFlightRef.current.add(key);
+      setApprovalLockedIds((prev) =>
+        prev[key] ? prev : { ...prev, [key]: true },
+      );
+      setApprovalErrors((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      try {
+        await store.answerApproval(threadId, itemId, choice);
+      } catch {
+        approvalInFlightRef.current.delete(key);
+        setApprovalLockedIds((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setApprovalErrors((prev) => ({
+          ...prev,
+          [key]: t("sessions.answerFailed"),
+        }));
+      }
+    },
+    [store, threadId, t],
+  );
+
+  const handleAnswerQuestion = useCallback(
+    async (itemId: string, answer: string) => {
+      if (!threadId) return;
+      const trimmed = answer.trim();
+      if (!trimmed) return;
+      const key = `${threadId}:${itemId}`;
+      if (questionInFlightRef.current.has(key)) return;
+      questionInFlightRef.current.add(key);
+      setQuestionLockedIds((prev) =>
+        prev[key] ? prev : { ...prev, [key]: true },
+      );
+      setQuestionErrors((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      try {
+        await store.answerQuestion(threadId, itemId, trimmed);
+        setQuestionDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      } catch {
+        questionInFlightRef.current.delete(key);
+        setQuestionLockedIds((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setQuestionErrors((prev) => ({
+          ...prev,
+          [key]: t("sessions.answerFailed"),
+        }));
+      }
+    },
+    [store, threadId, t],
+  );
+
+  const handleQuestionDraftChange = useCallback(
+    (itemId: string, nextValue: string) => {
+      if (!threadId) return;
+      const key = `${threadId}:${itemId}`;
+      setQuestionDrafts((prev) => ({ ...prev, [key]: nextValue }));
+    },
+    [threadId],
+  );
+
+  const handleRemoveQueued = useCallback(
+    async (messageId: string) => {
+      if (!threadId) return;
+      setActionError(undefined);
+      setRemovingQueuedIds((prev) =>
+        prev[messageId] ? prev : { ...prev, [messageId]: true },
+      );
+      try {
+        await store.removeQueued(threadId, messageId);
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      } finally {
+        setRemovingQueuedIds((prev) => {
+          if (!(messageId in prev)) return prev;
+          const next = { ...prev };
+          delete next[messageId];
+          return next;
+        });
+      }
+    },
+    [store, threadId],
+  );
+
+  const handleTryAgainFailure = useCallback(async () => {
+    if (
+      !threadId ||
+      !thread ||
+      running ||
+      !lastTurnUserMessage ||
+      retryingFailure
+    ) {
+      return;
+    }
+    const draftOptions = activeThreadDraft ?? initialThreadDraft;
+    const currentAccess = draftOptions?.access ?? fallbackThreadNonFullAccess;
+    const turnOptions = resolveTurnOptions({
+      modelsEntry: threadModelsEntry,
+      selectedModelId: draftOptions?.model,
+      selectedEffort: draftOptions?.effort,
+      effortExplicit: draftOptions?.effortExplicit,
+      access: currentAccess,
+    });
+    if (currentAccess === "full" && draftOptions) {
+      const revertTo =
+        draftOptions.returnAccess && draftOptions.returnAccess !== "full"
+          ? draftOptions.returnAccess
+          : fallbackThreadNonFullAccess;
+      setThreadDraft({
+        ...draftOptions,
+        access: revertTo,
+        returnAccess: undefined,
+      });
+    }
+    setActionError(undefined);
+    setRetryingFailure(true);
+    try {
+      await store.send(
+        threadId,
+        lastTurnUserMessage.text,
+        turnOptions,
+        lastTurnUserMessage.attachments,
+      );
+    } finally {
+      setRetryingFailure(false);
+    }
+  }, [
+    threadId,
+    thread,
+    running,
+    lastTurnUserMessage,
+    retryingFailure,
+    activeThreadDraft,
+    initialThreadDraft,
+    fallbackThreadNonFullAccess,
+    threadModelsEntry,
+    store,
+  ]);
 
   const lastItem = items[items.length - 1];
   const firstItemId = items[0]?.id;
@@ -1034,12 +1146,15 @@ export function ThreadView({
   }
 
   async function handleResume() {
-    if (!threadId) return;
+    if (!threadId || resuming) return;
     setActionError(undefined);
+    setResuming(true);
     try {
       await store.resume(threadId);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -1751,63 +1866,42 @@ export function ThreadView({
                 case "notice":
                   return <NoticeRow key={item.id} item={item} t={t} />;
 
-                case "approval":
+                case "approval": {
+                  const key = `${activeThreadId}:${item.id}`;
                   return (
-                    <ApprovalRow
+                    <ApprovalCard
                       key={item.id}
                       item={item}
-                      threadId={activeThreadId}
-                      t={t}
+                      placement="timeline"
+                      primaryAction={false}
+                      locked={Boolean(approvalLockedIds[key])}
+                      error={approvalErrors[key]}
+                      onDecide={(itemId, choice) =>
+                        void handleDecideApproval(itemId, choice)
+                      }
                     />
                   );
+                }
 
-                case "question":
+                case "question": {
+                  const key = `${activeThreadId}:${item.id}`;
                   return (
-                    <QuestionRow
+                    <QuestionCard
                       key={item.id}
                       item={item}
-                      threadId={activeThreadId}
-                      t={t}
+                      placement="timeline"
+                      draft={questionDrafts[key] ?? ""}
+                      onDraftChange={handleQuestionDraftChange}
+                      locked={Boolean(questionLockedIds[key])}
+                      error={questionErrors[key]}
+                      onAnswer={(itemId, answer) =>
+                        void handleAnswerQuestion(itemId, answer)
+                      }
                     />
                   );
+                }
               }
             })}
-
-            {queued.map((msg) => (
-              <div key={msg.id} className="flex justify-end">
-                <div className="flex max-w-[85%] flex-col gap-1.5 rounded-lg border border-border bg-muted/60 px-3.5 py-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <Badge variant="secondary">{t("sessions.queued")}</Badge>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() =>
-                        void store.removeQueued(activeThreadId, msg.id)
-                      }
-                    >
-                      {t("sessions.remove")}
-                    </Button>
-                  </div>
-                  <p className="text-sm whitespace-pre-wrap break-words text-foreground">
-                    {msg.text}
-                  </p>
-                </div>
-              </div>
-            ))}
-
-            {canResume && (
-              <div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleResume()}
-                >
-                  {t("sessions.resume")}
-                </Button>
-              </div>
-            )}
 
             {pending.map((entry) => (
               <PendingRow
@@ -1841,28 +1935,49 @@ export function ThreadView({
         )}
       </div>
 
-      {thread.error && (
-        <div
-          data-slot="failure-banner"
-          className="shrink-0 border-t border-destructive/30 bg-destructive/8 px-4 py-2 min-[720px]:px-6"
-        >
-          <div className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2">
-            <p role="alert" className="text-xs text-crit">
-              {failureBannerText(thread.error, language, t)}
-            </p>
-            {thread.error.class === "signed-out" && store.client.openPage && (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => store.client.openPage?.("hesaplar")}
-              >
-                {t("sessions.openAccounts")}
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
+      <ComposerDock
+        threadState={thread.state}
+        running={running}
+        error={thread.error}
+        queued={queued}
+        removingQueuedIds={removingQueuedIds}
+        resuming={resuming}
+        retryingFailure={retryingFailure}
+        waitingApprovals={waitingApprovals}
+        waitingQuestions={waitingQuestions}
+        approvalLockedFor={(itemId) =>
+          Boolean(approvalLockedIds[`${activeThreadId}:${itemId}`])
+        }
+        approvalErrorFor={(itemId) =>
+          approvalErrors[`${activeThreadId}:${itemId}`]
+        }
+        onDecideApproval={(itemId, choice) =>
+          void handleDecideApproval(itemId, choice)
+        }
+        questionDraftFor={(itemId) =>
+          questionDrafts[`${activeThreadId}:${itemId}`] ?? ""
+        }
+        onQuestionDraftChange={handleQuestionDraftChange}
+        questionLockedFor={(itemId) =>
+          Boolean(questionLockedIds[`${activeThreadId}:${itemId}`])
+        }
+        questionErrorFor={(itemId) =>
+          questionErrors[`${activeThreadId}:${itemId}`]
+        }
+        onAnswerQuestion={(itemId, answer) =>
+          void handleAnswerQuestion(itemId, answer)
+        }
+        onRemoveQueued={(messageId) => void handleRemoveQueued(messageId)}
+        onResume={() => void handleResume()}
+        onOpenAccounts={
+          store.client.openPage
+            ? () => store.client.openPage?.("hesaplar")
+            : undefined
+        }
+        onTryAgain={
+          lastTurnUserMessage ? () => void handleTryAgainFailure() : undefined
+        }
+      />
 
       <div className="shrink-0 bg-background px-4 pt-2 pb-4 min-[720px]:px-6">
         <div className="mx-auto w-full max-w-[760px]">

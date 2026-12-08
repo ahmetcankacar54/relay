@@ -1454,10 +1454,22 @@ test("an account is required for an agent with accounts, and hidden for agents w
     });
     assert.equal(script.createdThreads.length, 0);
 
-    // Open Account picker -> shows both accounts with colour dots and reserved meta slot.
+    // Open Account picker -> shows both accounts with colour dots, reserved meta slot, and account-specific footer note.
     await act(async () => {
       env.dispatch(accountChip()!, "click", { detail: 1 });
     });
+    const accountPickerNote = find(
+      env.body,
+      (n) => attr(n, "data-slot") === "picker-applies-note",
+    );
+    assert.match(
+      textOf(accountPickerNote),
+      /A session keeps the account it starts with\./,
+    );
+    assert.doesNotMatch(
+      textOf(accountPickerNote),
+      /Applies from your next message/,
+    );
     const accountRows = collect(env.body).filter(
       (n) => attr(n, "data-slot") === "account-row",
     );
