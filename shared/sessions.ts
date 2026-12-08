@@ -281,6 +281,11 @@ export interface AgentInfo {
   capabilities: Capabilities;
 }
 
+export interface AccountInfo {
+  id: string;
+  name: string;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };
@@ -289,6 +294,10 @@ export interface SessionsMethods {
   "agents.get": {
     params: Record<string, never>;
     result: { agents: AgentInfo[] };
+  };
+  "accounts.get": {
+    params: { agent: Agent };
+    result: { accounts: AccountInfo[] };
   };
   "models.get": {
     params: { agent: Agent; accountId?: string };

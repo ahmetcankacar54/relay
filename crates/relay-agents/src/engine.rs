@@ -20,6 +20,8 @@ use crate::provider::{
 };
 use crate::store::{Store, StoreError};
 
+pub use crate::model::AccountInfo;
+pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
 pub use crate::store::NewThread;
 
 /// Maximum number of turns that may run at the same time across all threads.
@@ -359,6 +361,7 @@ struct Core {
     store: Option<Store>,
     providers: HashMap<Agent, Arc<dyn Provider>>,
     policy: Arc<dyn Policy>,
+    accounts: Arc<dyn Accounts>,
     phone_projects: HashSet<String>,
     models_cache: HashMap<(Agent, Option<String>), Vec<Model>>,
     replay: VecDeque<ReplayEntry>,
@@ -380,6 +383,7 @@ impl Core {
         store: Store,
         providers: HashMap<Agent, Arc<dyn Provider>>,
         policy: Arc<dyn Policy>,
+        accounts: Arc<dyn Accounts>,
         phone_projects: HashSet<String>,
     ) -> Self {
         Self {
@@ -388,6 +392,7 @@ impl Core {
             store: Some(store),
             providers,
             policy,
+            accounts,
             phone_projects,
             models_cache: HashMap::new(),
             replay: VecDeque::new(),
@@ -609,19 +614,27 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Creates a new engine with the default [`Policy`], calling `store.recover()` once first.
+    /// Creates a new engine with the default [`Policy`] and no [`Accounts`], calling
+    /// `store.recover()` once first.
     pub fn new(
         store: Store,
         providers: HashMap<Agent, Arc<dyn Provider>>,
     ) -> Result<Arc<Engine>, EngineError> {
-        Self::with_policy(store, providers, Arc::new(DefaultPolicy))
+        Self::with_policy_and_accounts(
+            store,
+            providers,
+            Arc::new(DefaultPolicy),
+            Arc::new(NoAccounts),
+        )
     }
 
-    /// Creates a new engine with a custom [`Policy`], calling `store.recover()` once first.
-    pub fn with_policy(
+    /// Creates a new engine with a custom [`Policy`] and [`Accounts`], calling `store.recover()`
+    /// once first.
+    pub fn with_policy_and_accounts(
         store: Store,
         providers: HashMap<Agent, Arc<dyn Provider>>,
         policy: Arc<dyn Policy>,
+        accounts: Arc<dyn Accounts>,
     ) -> Result<Arc<Engine>, EngineError> {
         store.recover().map_err(map_store_err)?;
         let phone_projects: HashSet<String> = store
@@ -634,7 +647,13 @@ impl Engine {
         let timer_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let engine = Arc::new_cyclic(|me| Engine {
             self_weak: me.clone(),
-            core: Mutex::new(Core::new(store, providers, policy, phone_projects)),
+            core: Mutex::new(Core::new(
+                store,
+                providers,
+                policy,
+                accounts,
+                phone_projects,
+            )),
             turn_done: Condvar::new(),
             timer_notify: Arc::clone(&timer_notify),
         });
@@ -990,7 +1009,7 @@ impl Engine {
     fn create_thread_inner(
         &self,
         caller: &Caller,
-        new: NewThread,
+        mut new: NewThread,
         validate_access: bool,
     ) -> Result<Thread, EngineError> {
         let mut core = self.lock_core();
@@ -1027,16 +1046,36 @@ impl Engine {
             .cloned()
             .ok_or(EngineError::NoProvider)?;
 
-        if validate_access
-            && !provider
-                .capabilities()
-                .access
-                .iter()
-                .any(|offer| offer.mode == new.access)
-        {
+        let caps = provider.capabilities();
+
+        if validate_access && !caps.access.iter().any(|offer| offer.mode == new.access) {
             return Err(EngineError::Invalid(
                 "Access mode is not offered by this agent.".to_owned(),
             ));
+        }
+
+        if caps.accounts {
+            let Some(account_id) = new.account_id.as_deref() else {
+                return Err(EngineError::Invalid(
+                    "This agent requires an account.".to_owned(),
+                ));
+            };
+            let Some(info) = core
+                .accounts
+                .list(new.agent)
+                .into_iter()
+                .find(|account| account.id == account_id)
+            else {
+                return Err(EngineError::Invalid("Unknown account.".to_owned()));
+            };
+            new.account_name = Some(info.name);
+        } else {
+            if new.account_id.is_some() {
+                return Err(EngineError::Invalid(
+                    "This agent does not take an account.".to_owned(),
+                ));
+            }
+            new.account_name = None;
         }
 
         let thread = core.store()?.create_thread(new).map_err(map_store_err)?;
@@ -1093,6 +1132,23 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn accounts_get(
+        &self,
+        caller: &Caller,
+        agent: Agent,
+    ) -> Result<Vec<AccountInfo>, EngineError> {
+        let (accounts, policy) = {
+            let core = self.lock_core();
+            let _ = core.store()?;
+            (Arc::clone(&core.accounts), Arc::clone(&core.policy))
+        };
+        let mut list = accounts.list(agent);
+        if matches!(caller, Caller::Device { .. }) {
+            list.retain(|account| policy.account_on_phone(&account.id));
+        }
+        Ok(list)
     }
 
     pub(crate) fn models_get(
@@ -1349,7 +1405,7 @@ impl Engine {
                         queued: true,
                     }
                 };
-                (sent, Some(launch))
+                (sent, launch)
             } else {
                 let current_msg = core
                     .store()?
@@ -1437,7 +1493,7 @@ impl Engine {
                 None
             } else {
                 let (_, launch) = start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
-                Some(launch)
+                launch
             }
         };
 
@@ -2527,7 +2583,7 @@ impl Engine {
             if core.wait_queue.is_empty() && core.running.len() < MAX_RUNNING {
                 if let Ok(Some(thread)) = core.store.as_ref().unwrap().thread(thread_id)
                     && let Ok(Some(next_msg)) = take_next_allowed_queued_message(core, &thread)
-                    && let Ok((_, launch)) =
+                    && let Ok((_, Some(launch))) =
                         start_turn_locked(core, &self.self_weak, thread, next_msg)
                 {
                     launches.push(launch);
@@ -2557,7 +2613,7 @@ impl Engine {
             };
             match take_next_allowed_queued_message(core, &thread) {
                 Ok(Some(next_msg)) => {
-                    if let Ok((_, launch)) =
+                    if let Ok((_, Some(launch))) =
                         start_turn_locked(core, &self.self_weak, thread, next_msg)
                     {
                         launches.push(launch);
@@ -2722,12 +2778,16 @@ fn spawn_turn(launch: TurnLaunch) {
             token,
             armed: true,
         };
+        // Bind `request` after `guard` so its `OpenAccount` guard drops before `PanicGuard::drop`
+        // notifies the engine if the provider panics.
+        let request = request;
         let sink = TurnSink {
             engine: engine.clone(),
             thread_id: thread_id.clone(),
             token,
         };
         let end = provider.run_turn(&request, &sink, &stop);
+        drop(request);
         guard.armed = false;
         if let Some(engine) = engine.upgrade() {
             engine.finish_turn(&thread_id, token, end);
@@ -2881,12 +2941,37 @@ fn take_next_allowed_queued_message(
     Ok(None)
 }
 
+fn fail_turn_start_locked(
+    core: &mut Core,
+    mut thread: Thread,
+    message_id: &str,
+    failure: Failure,
+) -> Option<Message> {
+    thread.state = ThreadState::Failed;
+    thread.error = Some(failure);
+    let project_id = thread.project_id.clone();
+    let mut ended_msg = None;
+    if let Ok(store) = core.store() {
+        thread.updated_at = store.now();
+        ended_msg = store.mark_ended(message_id, MessageState::Failed).ok();
+        match store.save_thread(&thread) {
+            Ok(saved) => {
+                core.emit_for_project(&project_id, Op::ThreadUpsert { thread: saved });
+            }
+            Err(_) => {
+                core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
+            }
+        }
+    }
+    ended_msg
+}
+
 fn start_turn_locked(
     core: &mut Core,
     engine_weak: &Weak<Engine>,
     mut thread: Thread,
     message: Message,
-) -> Result<(Message, TurnLaunch), EngineError> {
+) -> Result<(Message, Option<TurnLaunch>), EngineError> {
     let provider = core
         .providers
         .get(&thread.agent)
@@ -2965,33 +3050,43 @@ fn start_turn_locked(
         Ok(msg) => msg,
         Err(err) => {
             // The thread was already saved as Running: do not leave it Running without a turn.
-            let mut failed_thread = saved_thread;
-            failed_thread.state = ThreadState::Failed;
-            failed_thread.error = Some(Failure {
-                class: FailureClass::Unknown,
-                text: err.to_string(),
-                resets_at: None,
-            });
-            let project_id = failed_thread.project_id.clone();
-            if let Ok(store) = core.store() {
-                failed_thread.updated_at = store.now();
-                let _ = store.mark_ended(&message.id, MessageState::Failed);
-                match store.save_thread(&failed_thread) {
-                    Ok(saved) => {
-                        core.emit_for_project(&project_id, Op::ThreadUpsert { thread: saved });
-                    }
-                    Err(_) => {
-                        core.emit_for_project(
-                            &project_id,
-                            Op::ThreadUpsert {
-                                thread: failed_thread,
-                            },
-                        );
-                    }
-                }
-            }
+            fail_turn_start_locked(
+                core,
+                saved_thread,
+                &message.id,
+                Failure {
+                    class: FailureClass::Unknown,
+                    text: err.to_string(),
+                    resets_at: None,
+                },
+            );
             return Err(err);
         }
+    };
+
+    let open_account = match saved_thread.account_id.as_deref() {
+        Some(account_id) => match core.accounts.open(saved_thread.agent, account_id) {
+            Ok(opened) => Some(Arc::new(opened)),
+            Err(reason) => {
+                let exists = core
+                    .accounts
+                    .list(saved_thread.agent)
+                    .iter()
+                    .any(|account| account.id == account_id);
+                let failure = Failure {
+                    class: if exists {
+                        FailureClass::Provider
+                    } else {
+                        FailureClass::SignedOut
+                    },
+                    text: reason,
+                    resets_at: None,
+                };
+                let ended = fail_turn_start_locked(core, saved_thread, &message.id, failure);
+                return Ok((ended.unwrap_or(started_msg), None));
+            }
+        },
+        None => None,
     };
 
     let token = core.next_token;
@@ -3024,6 +3119,7 @@ fn start_turn_locked(
         options: started_msg.options.clone(),
         text: started_msg.text.clone(),
         files,
+        account: open_account,
     };
 
     let launch = TurnLaunch {
@@ -3035,7 +3131,7 @@ fn start_turn_locked(
         stop,
     };
 
-    Ok((started_msg, launch))
+    Ok((started_msg, Some(launch)))
 }
 
 fn active_thread_state(active: &ActiveTurn) -> ThreadState {
