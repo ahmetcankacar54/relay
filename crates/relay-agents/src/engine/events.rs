@@ -8,7 +8,8 @@ use crate::provider::{ApprovalAnswer, ProviderEvent, Reply};
 
 use super::coalesce::CoalesceState;
 use super::turns::{TurnLaunch, active_thread_state, spawn_turn};
-use super::{APPROVAL_NOT_SHOWN_TEXT, Core, Engine};
+use super::{APPROVAL_EMPTY_TEXT, APPROVAL_NOT_SHOWN_TEXT, Core, Engine};
+use crate::approval::Unshowable;
 
 /// Which kind of waiting item a provider withdrew.
 #[derive(Clone, Copy)]
@@ -78,6 +79,7 @@ impl Engine {
                     key,
                     tool,
                     detail,
+                    diffs,
                     options,
                     reply,
                 } => {
@@ -87,7 +89,7 @@ impl Engine {
                         token,
                         key,
                         tool,
-                        detail,
+                        (detail, diffs),
                         options,
                         reply,
                         &mut launches,
@@ -473,7 +475,7 @@ impl Engine {
         token: u64,
         key: String,
         tool: String,
-        detail: String,
+        (detail, diffs): (String, Vec<FileDiff>),
         options: Vec<ApprovalOption>,
         reply: Reply<ApprovalAnswer>,
         launches: &mut Vec<TurnLaunch>,
@@ -482,9 +484,17 @@ impl Engine {
             let active = &core.running[thread_id];
             (active.turn, active.project_id.clone())
         };
+        // Shown equals allowed: the text and the diffs reach the owner whole, with hidden
+        // characters written out, or the action is refused without asking. No cap of the
+        // timeline's steps (`cap_item_kind`) ever touches an approval.
         let tool = crate::approval::visible(&tool);
         let detail = crate::approval::visible(&detail);
-        if !crate::approval::showable(&detail) {
+        let diffs = crate::approval::visible_diffs(diffs);
+        if let Some(why) = crate::approval::unshowable(&detail, &diffs) {
+            let text = match why {
+                Unshowable::Nothing => APPROVAL_EMPTY_TEXT,
+                Unshowable::TooLarge => APPROVAL_NOT_SHOWN_TEXT,
+            };
             if let Some(deny) = options
                 .iter()
                 .find(|opt| opt.choice == ApprovalChoice::Deny)
@@ -502,7 +512,7 @@ impl Engine {
                 ItemKind::Notice {
                     level: NoticeLevel::Warning,
                     code: "approval-not-shown".to_owned(),
-                    text: APPROVAL_NOT_SHOWN_TEXT.to_owned(),
+                    text: text.to_owned(),
                 },
                 ItemStatus::Completed,
             ) {
@@ -520,6 +530,7 @@ impl Engine {
                 ItemKind::Approval {
                     tool,
                     detail,
+                    diffs,
                     options,
                     decision: None,
                 },

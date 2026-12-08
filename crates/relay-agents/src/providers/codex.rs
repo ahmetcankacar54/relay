@@ -23,6 +23,7 @@ use crate::model::{
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
+use crate::providers::diff::{TextKind, exact_file_diff};
 use crate::providers::push_kept;
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
 
@@ -1412,7 +1413,9 @@ struct TurnState {
     turn_id: String,
     started_keys: HashSet<String>,
     commands: HashMap<String, String>,
-    file_changes: HashMap<String, String>,
+    /// The `changes` of each file change item that has started and not completed, as the server
+    /// last sent them: what an approval for that item allows.
+    file_changes: HashMap<String, Value>,
     // What was streamed of an item, kept only to finish it when its completion carries no text.
     streamed_text: HashMap<String, Kept>,
     streamed_reasoning: HashMap<String, Kept>,
@@ -1633,6 +1636,16 @@ impl TurnState {
                     return None;
                 }
                 self.handle_item(&params["item"], false, sink);
+            }
+            "item/fileChange/patchUpdated" => {
+                // An approval for this item allows the changes as they are now.
+                if self.matches_turn(params)
+                    && let Some(item_id) = params["itemId"].as_str()
+                    && self.file_changes.contains_key(item_id)
+                {
+                    self.file_changes
+                        .insert(item_id.to_owned(), params["changes"].clone());
+                }
             }
             "item/completed" => {
                 if !self.matches_turn(params) {
@@ -1918,8 +1931,11 @@ impl TurnState {
                         removed,
                     });
                 }
-                if !paths.is_empty() {
-                    self.file_changes.insert(id.to_owned(), paths.join("\n"));
+                if completed {
+                    self.file_changes.remove(id);
+                } else {
+                    self.file_changes
+                        .insert(id.to_owned(), item["changes"].clone());
                 }
                 let title = if paths.is_empty() {
                     "Edit files".to_owned()
@@ -2137,72 +2153,68 @@ impl TurnState {
         }
 
         let item_id = params["itemId"].as_str().unwrap_or_default();
-        let reason = params["reason"].as_str().unwrap_or_default();
-
         match method {
             "item/commandExecution/requestApproval" => {
-                let network = &params["networkApprovalContext"];
-                let (tool, action) = if let Some(host) = network["host"].as_str() {
-                    let protocol = network["protocol"].as_str().unwrap_or_default();
-                    (
-                        "Network".to_owned(),
-                        format!("{protocol} {host}").trim().to_owned(),
-                    )
+                let network = params
+                    .get("networkApprovalContext")
+                    .filter(|n| n.is_object());
+                let tool = if network.is_some() {
+                    "Network".to_owned()
                 } else {
-                    let command = params["command"]
-                        .as_str()
-                        .or_else(|| self.commands.get(item_id).map(String::as_str))
-                        .unwrap_or_default();
-                    let tool = match params["kind"].as_str() {
+                    match params["kind"].as_str() {
                         None | Some("") | Some("command") => "Shell".to_owned(),
                         Some("writeStdin") => "Input to running command".to_owned(),
                         Some("humanCommand") => "Shell (human command)".to_owned(),
                         Some(other) => format!("Shell ({other})"),
-                    };
-                    (tool, command.to_owned())
+                    }
                 };
-                let cwd = params["cwd"]
+                let command = params["command"]
                     .as_str()
+                    .or_else(|| self.commands.get(item_id).map(String::as_str))
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let mut action_with_cwd = match (action.trim(), cwd) {
-                    (a, Some(folder)) if !a.is_empty() => format!("{a}\nFolder: {folder}"),
-                    (_, Some(folder)) => format!("Folder: {folder}"),
-                    (a, None) => a.to_owned(),
+                    .filter(|c| !c.is_empty());
+                // What is allowed is the command, or the network access it asks for: with neither
+                // there is nothing to show, and the engine refuses the request without asking.
+                let detail = if command.is_none() && network.is_none() {
+                    String::new()
+                } else {
+                    command_approval_detail(command, params)
                 };
-                // With the experimental API a command may ask for more permissions at once;
-                // allowing it grants them, so they are shown.
-                if let Some(extra) = requested_permissions(&params["additionalPermissions"]) {
-                    action_with_cwd =
-                        format!("{action_with_cwd}\n\nAlso asks for these permissions:\n{extra}")
-                            .trim()
-                            .to_owned();
-                }
-                let detail = join_detail(&action_with_cwd, reason);
-                self.ask_decision(id, tool, detail, params, rpc, sink);
+                self.ask_decision(id, tool, (detail, Vec::new()), params, rpc, sink);
             }
             "item/fileChange/requestApproval" => {
-                let mut action = self.file_changes.get(item_id).cloned().unwrap_or_default();
-                if let Some(root) = params["grantRoot"].as_str().filter(|r| !r.is_empty()) {
-                    if action.is_empty() {
-                        action = format!("Anywhere under: {root}");
-                    } else {
-                        action = format!("{action}\n\nAnd anywhere under: {root}");
-                    }
-                }
-                let detail = join_detail(&action, reason);
-                self.ask_decision(id, "Edit files".to_owned(), detail, params, rpc, sink);
+                // The changes of the item it asks about. Unknown changes cannot be shown, whatever
+                // else the request says: the engine refuses an approval with nothing to show.
+                let (detail, diffs) = self
+                    .file_changes
+                    .get(item_id)
+                    .and_then(approval_changes)
+                    .map(|(moves, diffs)| {
+                        let mut parts = moves;
+                        parts.extend(labelled_fields(params, &["grantRoot", "reason"]));
+                        (parts.join("\n"), diffs)
+                    })
+                    .unwrap_or_default();
+                let tool = "Edit files".to_owned();
+                self.ask_decision(id, tool, (detail, diffs), params, rpc, sink);
             }
             "item/permissions/requestApproval" => {
                 let requested_permissions = params["permissions"].clone();
-                let action = serde_json::to_string_pretty(&requested_permissions)
-                    .unwrap_or_else(|_| requested_permissions.to_string());
-                let detail = join_detail(&action, reason);
+                let detail = match requested_permissions_text(&requested_permissions) {
+                    Some(asked) => {
+                        let mut parts = vec![format!("permissions:\n{asked}")];
+                        parts.extend(labelled_fields(params, &["cwd", "environmentId", "reason"]));
+                        parts.join("\n")
+                    }
+                    // Nothing is asked for: nothing to show, refused without asking.
+                    None => String::new(),
+                };
                 let (reply, rx) = Reply::pair();
                 sink.event(ProviderEvent::Approval {
                     key: approval_key(&id),
                     tool: "Permissions".to_owned(),
                     detail,
+                    diffs: Vec::new(),
                     options: standard_approval_options(),
                     reply,
                 });
@@ -2265,18 +2277,14 @@ impl TurnState {
         &mut self,
         id: Value,
         tool: String,
-        detail: String,
+        (detail, diffs): (String, Vec<FileDiff>),
         params: &Value,
         rpc: &RpcClient,
         sink: &dyn Sink,
     ) {
         let options = offered_approval_options(params);
         if !options.iter().any(|opt| opt.choice != ApprovalChoice::Deny) {
-            let decline = options
-                .iter()
-                .find(|opt| opt.choice == ApprovalChoice::Deny)
-                .map_or("decline", |opt| opt.id.as_str());
-            let _ = rpc.respond(id.clone(), json!({ "decision": decline }));
+            let _ = rpc.respond(id.clone(), json!({ "decision": "decline" }));
             let key = format!("notice:{id}");
             let notice = ItemKind::Notice {
                 level: NoticeLevel::Warning,
@@ -2299,6 +2307,7 @@ impl TurnState {
             key: approval_key(&id),
             tool,
             detail,
+            diffs,
             options: options.clone(),
             reply,
         });
@@ -2341,9 +2350,12 @@ fn ask_user_question(
     rx
 }
 
-/// The choices an approval offers: the server's `availableDecisions` mapped to ours, leaving
-/// out any decision we have no word for (`cancel` stands for no only when `decline` is not
-/// offered). A request without the list gets the usual three.
+/// The choices a command or file change approval offers. To allow: only what the server's
+/// `availableDecisions` names (`accept`, `acceptForSession`; never a decision that would change
+/// the owner's Codex rules for good, such as `acceptWithExecpolicyAmendment`). To deny: always
+/// `decline`, which both responses take (the server accepts it even when its list leaves it out)
+/// and which lets the turn go on; `cancel` would end the whole turn, and the owner has Stop for
+/// that. A request without the list gets the usual three.
 fn offered_approval_options(params: &Value) -> Vec<ApprovalOption> {
     let Some(decisions) = params.get("availableDecisions").and_then(Value::as_array) else {
         return standard_approval_options();
@@ -2353,7 +2365,6 @@ fn offered_approval_options(params: &Value) -> Vec<ApprovalOption> {
     for (word, choice) in [
         ("accept", ApprovalChoice::AllowOnce),
         ("acceptForSession", ApprovalChoice::AllowSession),
-        ("decline", ApprovalChoice::Deny),
     ] {
         if offered.contains(&word) {
             options.push(ApprovalOption {
@@ -2362,12 +2373,10 @@ fn offered_approval_options(params: &Value) -> Vec<ApprovalOption> {
             });
         }
     }
-    if !offered.contains(&"decline") && offered.contains(&"cancel") {
-        options.push(ApprovalOption {
-            id: "cancel".to_owned(),
-            choice: ApprovalChoice::Deny,
-        });
-    }
+    options.push(ApprovalOption {
+        id: "decline".to_owned(),
+        choice: ApprovalChoice::Deny,
+    });
     options
 }
 
@@ -2418,7 +2427,7 @@ fn permissions_response(choice: ApprovalChoice, requested: &Value) -> Value {
 
 /// The permissions a request names (the fields that are set), as pretty JSON; `None` when it
 /// names none.
-fn requested_permissions(value: &Value) -> Option<String> {
+fn requested_permissions_text(value: &Value) -> Option<String> {
     let set: Map<String, Value> = value
         .as_object()?
         .iter()
@@ -2432,12 +2441,97 @@ fn requested_permissions(value: &Value) -> Option<String> {
     Some(serde_json::to_string_pretty(&set).unwrap_or_else(|_| set.to_string()))
 }
 
-fn join_detail(action: &str, reason: &str) -> String {
-    match (action.trim(), reason.trim()) {
-        (a, "") => a.to_owned(),
-        ("", r) => r.to_owned(),
-        (a, r) => format!("{a}\n\n{r}"),
+/// The request's `fields` that are set, each on its own line under the server's own name: a text
+/// as it is, anything else as JSON. `environmentId: local` is left out: it says the action runs
+/// on this computer, as every action Relay is asked about does; any other environment is shown.
+fn labelled_fields(params: &Value, fields: &[&str]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|name| {
+            let shown = match params.get(*name)? {
+                Value::Null => return None,
+                Value::String(text) if text.trim().is_empty() => return None,
+                Value::String(text) if *name == "environmentId" && text == "local" => return None,
+                Value::String(text) => text.trim().to_owned(),
+                other => other.to_string(),
+            };
+            Some(format!("{name}: {shown}"))
+        })
+        .collect()
+}
+
+/// A command approval's text: the command and its folder, the extra permissions it asks for, and
+/// every other field of the request that says what is being allowed, under the server's own
+/// names (`networkApprovalContext`, `environmentId` unless it is `local`, `reason`). Left out:
+/// the ids and the time
+/// (`itemId`, `approvalId`, `threadId`, `turnId`, `startedAtMs`), the decisions
+/// (`availableDecisions`, honoured as the choices), the server's own reading of the command
+/// (`commandActions`), and the rule changes it proposes (`proposedExecpolicyAmendment`,
+/// `proposedNetworkPolicyAmendments`), which only a decision Relay never sends would apply.
+/// `kind` is shown in the tool's name.
+fn command_approval_detail(command: Option<&str>, params: &Value) -> String {
+    let cwd = params["cwd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let action = match (command, cwd) {
+        (Some(command), Some(folder)) => format!("{command}\nFolder: {folder}"),
+        (Some(command), None) => command.to_owned(),
+        (None, Some(folder)) => format!("Folder: {folder}"),
+        (None, None) => String::new(),
+    };
+    let mut sections = vec![action];
+    // With the experimental API a command may ask for more permissions at once; allowing it
+    // grants them, so they are shown.
+    if let Some(extra) = requested_permissions_text(&params["additionalPermissions"]) {
+        sections.push(format!("Also asks for these permissions:\n{extra}"));
     }
+    sections.push(
+        labelled_fields(
+            params,
+            &["networkApprovalContext", "environmentId", "reason"],
+        )
+        .join("\n"),
+    );
+    sections
+        .into_iter()
+        .filter(|section| !section.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// What an approval for a file change item shows: the moves its changes make (`move_path`, the
+/// server's own name) and one diff per change. A new or deleted file comes as its whole text and
+/// gets an exact diff; an update comes as the server's unified diff and is passed on unchanged.
+/// `None` when the item has no change, or a change lacks its path or its text, or is of a kind
+/// this client does not know: then the change cannot be shown.
+fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
+    let changes = changes.as_array().filter(|c| !c.is_empty())?;
+    let mut moves = Vec::new();
+    let mut diffs = Vec::with_capacity(changes.len());
+    for change in changes {
+        let path = change["path"].as_str().filter(|p| !p.is_empty())?;
+        let text = change["diff"].as_str()?;
+        let kind = &change["kind"];
+        diffs.push(match kind["type"].as_str()? {
+            "add" => exact_file_diff(path, None, Some(text), TextKind::File),
+            "delete" => exact_file_diff(path, Some(text), None, TextKind::File),
+            "update" => {
+                let (added, removed) = count_diff_lines(text);
+                FileDiff {
+                    path: path.to_owned(),
+                    patch: text.to_owned(),
+                    added,
+                    removed,
+                }
+            }
+            _ => return None,
+        });
+        if let Some(to) = kind["move_path"].as_str().filter(|p| !p.is_empty()) {
+            moves.push(format!("{path}\nmove_path: {to}"));
+        }
+    }
+    Some((moves, diffs))
 }
 
 fn join_str_array(value: &Value) -> String {

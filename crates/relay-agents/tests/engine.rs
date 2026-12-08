@@ -13,8 +13,8 @@ use relay_agents::engine::{
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
-    Enforcer, Envelope, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState,
-    Model, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
+    Enforcer, Envelope, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
+    MessageState, Model, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
 use relay_agents::providers::fake::FakeProvider;
@@ -1819,6 +1819,7 @@ impl Provider for UnansweredApprovalProvider {
             key: "orphan-approval".to_owned(),
             tool: "bash".to_owned(),
             detail: "Never waited on".to_owned(),
+            diffs: vec![],
             options: vec![relay_agents::model::ApprovalOption {
                 id: "allow-once".to_owned(),
                 choice: ApprovalChoice::AllowOnce,
@@ -1972,18 +1973,21 @@ impl Provider for ApprovalSafetyProvider {
             key: "apr-empty".to_owned(),
             tool: "Shell".to_owned(),
             detail: "   \t\n   ".to_owned(),
+            diffs: vec![],
             options: options(),
             reply: reply_empty,
         });
         let ans_empty = rx_empty.recv();
         self.answers.lock().unwrap().push(ans_empty);
 
-        // 2. Over-long detail (> approval::MAX_DETAIL chars) -> engine must deny automatically.
+        // 2. Over-long detail (> engine::MAX_APPROVAL_SHOWN bytes) -> engine must deny
+        //    automatically.
         let (reply_long, rx_long) = relay_agents::provider::Reply::pair();
         sink.event(ProviderEvent::Approval {
             key: "apr-long".to_owned(),
             tool: "Shell".to_owned(),
-            detail: "x".repeat(approval::MAX_DETAIL + 1),
+            detail: "x".repeat(relay_agents::engine::MAX_APPROVAL_SHOWN + 1),
+            diffs: vec![],
             options: options(),
             reply: reply_long,
         });
@@ -1997,6 +2001,7 @@ impl Provider for ApprovalSafetyProvider {
             key: "apr-bidi".to_owned(),
             tool: "Shell".to_owned(),
             detail: "echo ok\u{202E}rm -rf /\x07\u{2066}".to_owned(),
+            diffs: vec![],
             options: options(),
             reply: reply_bidi,
         });
@@ -2139,6 +2144,260 @@ fn approval_safety_escapes_control_chars_and_auto_denies_empty_or_overlong_detai
     engine.shutdown();
 }
 
+/// Sends approvals with diffs: one of 60 KiB (asked), one of 70 KiB (refused), one with nothing
+/// (refused), one with hidden characters and a tab in a diff (asked), and one exactly at the
+/// limit that the turn leaves waiting when it ends.
+struct DiffApprovalProvider {
+    answers: Arc<Mutex<Vec<Option<relay_agents::provider::ApprovalAnswer>>>>,
+}
+
+fn sized_diff(path: &str, bytes: usize) -> FileDiff {
+    let line = "+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    let mut patch = String::with_capacity(bytes);
+    while patch.len() + line.len() <= bytes {
+        patch.push_str(line);
+    }
+    patch.push_str(&"y".repeat(bytes - patch.len()));
+    FileDiff {
+        path: path.to_owned(),
+        patch,
+        added: 1,
+        removed: 0,
+    }
+}
+
+impl Provider for DiffApprovalProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let options = || {
+            vec![
+                relay_agents::model::ApprovalOption {
+                    id: "accept".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "decline".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ]
+        };
+        let ask = |key: &str, detail: String, diffs: Vec<FileDiff>, wait: bool| {
+            let (reply, rx) = relay_agents::provider::Reply::pair();
+            sink.event(ProviderEvent::Approval {
+                key: key.to_owned(),
+                tool: "Edit".to_owned(),
+                detail,
+                diffs,
+                options: options(),
+                reply,
+            });
+            if wait {
+                let answer = rx.recv();
+                self.answers.lock().unwrap().push(answer);
+            }
+        };
+        // 20 KiB of text and two diffs of 20 KiB together with their paths: 60 KiB.
+        let kib = 1024;
+        ask(
+            "apr-60",
+            "d".repeat(20 * kib),
+            vec![
+                sized_diff("a.txt", 20 * kib - "a.txt".len()),
+                sized_diff("b.txt", 20 * kib - "b.txt".len()),
+            ],
+            true,
+        );
+        ask(
+            "apr-70",
+            "d".repeat(30 * kib),
+            vec![
+                sized_diff("a.txt", 20 * kib - "a.txt".len()),
+                sized_diff("b.txt", 20 * kib - "b.txt".len()),
+            ],
+            true,
+        );
+        ask("apr-nothing", String::new(), Vec::new(), true);
+        ask(
+            "apr-hidden",
+            "{}".to_owned(),
+            vec![FileDiff {
+                path: "ev\u{202E}il.txt".to_owned(),
+                patch: "--- /dev/null\n+++ b/x\n@@ -0,0 +1,1 @@\n+a\tb\u{0007}\r\n".to_owned(),
+                added: 1,
+                removed: 0,
+            }],
+            true,
+        );
+        // Exactly the limit: shown, and left waiting when the turn ends.
+        let detail = "e".repeat(1000);
+        let rest = relay_agents::engine::MAX_APPROVAL_SHOWN - detail.len() - "edge.txt".len();
+        ask(
+            "apr-edge",
+            detail,
+            vec![sized_diff("edge.txt", rest)],
+            false,
+        );
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn an_approval_is_shown_whole_up_to_its_limit_and_refused_past_it() {
+    let tmp = tempdir().unwrap();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(DiffApprovalProvider {
+            answers: Arc::clone(&answers),
+        }),
+    );
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Diffs"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    engine.send(&thread.id, msg("m-diffs", "go")).unwrap();
+
+    let next_approval = |sub: &Subscription| {
+        let events = recv_until(sub, WAIT_TIMEOUT, |env| {
+            matches!(&env.op, Op::ItemUpsert { item }
+                if item.status == ItemStatus::InProgress
+                    && matches!(item.kind, ItemKind::Approval { decision: None, .. }))
+        });
+        let Op::ItemUpsert { item } = events.into_iter().last().unwrap().op else {
+            unreachable!();
+        };
+        item
+    };
+
+    // 60 KiB: asked, whole.
+    let first = next_approval(&sub);
+    let ItemKind::Approval { detail, diffs, .. } = &first.kind else {
+        unreachable!();
+    };
+    assert_eq!(detail.len(), 20 * 1024);
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(
+        detail.len()
+            + diffs
+                .iter()
+                .map(|d| d.path.len() + d.patch.len())
+                .sum::<usize>(),
+        60 * 1024
+    );
+    engine
+        .answer_approval(&thread.id, &first.id, ApprovalChoice::AllowOnce)
+        .unwrap();
+
+    // 70 KiB and nothing at all are refused without a card; the next card is the hidden one.
+    let hidden = next_approval(&sub);
+    let ItemKind::Approval { diffs, .. } = &hidden.kind else {
+        unreachable!();
+    };
+    assert_eq!(diffs[0].path, r"ev\u{202E}il.txt");
+    assert_eq!(
+        diffs[0].patch,
+        "--- /dev/null\n+++ b/x\n@@ -0,0 +1,1 @@\n+a⇥b\\u{0007}\\u{000D}\n"
+    );
+    assert_eq!(diffs[0].patch, approval::visible_whole(&diffs[0].patch));
+    engine
+        .answer_approval(&thread.id, &hidden.id, ApprovalChoice::Deny)
+        .unwrap();
+
+    // Exactly at the limit: reaches the stream byte for byte.
+    let edge = next_approval(&sub);
+    let ItemKind::Approval {
+        detail: edge_detail,
+        diffs: edge_diffs,
+        ..
+    } = &edge.kind
+    else {
+        unreachable!();
+    };
+    assert_eq!(edge_detail, &"e".repeat(1000));
+    let expected = sized_diff(
+        "edge.txt",
+        relay_agents::engine::MAX_APPROVAL_SHOWN - 1000 - "edge.txt".len(),
+    );
+    assert_eq!(edge_diffs, &vec![expected.clone()]);
+
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 50))
+        .unwrap();
+    let cards: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::Approval { .. }))
+        .collect();
+    assert_eq!(cards.len(), 3, "only the three that fit are cards");
+    // The one the turn left waiting is cancelled, and still shows all it asked, byte for byte.
+    let stored_edge = cards.iter().find(|i| i.id == edge.id).unwrap();
+    assert_eq!(stored_edge.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        &stored_edge.kind,
+        ItemKind::Approval { detail, diffs, decision: None, .. }
+            if detail == edge_detail && diffs == &vec![expected.clone()]
+    ));
+    let stored_first = cards.iter().find(|i| i.id == first.id).unwrap();
+    assert_eq!(stored_first.kind, {
+        let mut kind = first.kind.clone();
+        if let ItemKind::Approval { decision, .. } = &mut kind {
+            *decision = Some(ApprovalChoice::AllowOnce);
+        }
+        kind
+    });
+
+    let notices: Vec<&str> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Notice { code, text, .. } if code == "approval-not-shown" => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    // One sentence for the action too large to show, another for the one with nothing to show.
+    assert_eq!(
+        notices,
+        vec![
+            "The agent asked to do something too large to show in full, so Relay refused it without asking. Choose \u{201c}Can edit\u{201d} for a message to let it make large changes without asking.",
+            "The agent asked for permission without saying what for, so Relay refused it without asking.",
+        ]
+    );
+
+    let recorded = answers.lock().unwrap();
+    let choices: Vec<_> = recorded
+        .iter()
+        .map(|a| a.as_ref().map(|a| (a.option_id.as_str(), a.choice)))
+        .collect();
+    assert_eq!(
+        choices,
+        vec![
+            Some(("accept", ApprovalChoice::AllowOnce)),
+            Some(("decline", ApprovalChoice::Deny)),
+            Some(("decline", ApprovalChoice::Deny)),
+            Some(("decline", ApprovalChoice::Deny)),
+        ]
+    );
+
+    engine.shutdown();
+}
+
 struct ChangingModelsProvider {
     responses: Mutex<std::collections::VecDeque<Vec<Model>>>,
     calls: Arc<AtomicI64>,
@@ -2274,6 +2533,7 @@ impl Provider for WithdrawSingleProvider {
             key: "apr-1".to_owned(),
             tool: "Bash".to_owned(),
             detail: "echo wait".to_owned(),
+            diffs: vec![],
             options: vec![
                 relay_agents::model::ApprovalOption {
                     id: "allow".to_owned(),
@@ -2456,6 +2716,7 @@ impl Provider for WithdrawOneOfTwoProvider {
             key: "apr-a".to_owned(),
             tool: "Bash".to_owned(),
             detail: "first command".to_owned(),
+            diffs: vec![],
             options: options(),
             reply: reply1,
         });
@@ -2464,6 +2725,7 @@ impl Provider for WithdrawOneOfTwoProvider {
             key: "apr-b".to_owned(),
             tool: "Bash".to_owned(),
             detail: "second command".to_owned(),
+            diffs: vec![],
             options: options(),
             reply: reply2,
         });
@@ -3437,6 +3699,7 @@ impl Provider for GoneReceiverProvider {
             key: "apr".to_owned(),
             tool: "Bash".to_owned(),
             detail: "echo gone".to_owned(),
+            diffs: vec![],
             options: vec![
                 relay_agents::model::ApprovalOption {
                     id: "allow".to_owned(),

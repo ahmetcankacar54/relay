@@ -225,6 +225,7 @@ impl Provider for FakeProvider {
                     key,
                     tool: tool.to_owned(),
                     detail: format!("Allow {tool}?"),
+                    diffs: vec![],
                     options: vec![
                         ApprovalOption {
                             id: "allow-once".to_owned(),

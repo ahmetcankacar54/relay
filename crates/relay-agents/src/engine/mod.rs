@@ -53,8 +53,13 @@ pub const COALESCE: Duration = Duration::from_millis(50);
 pub const MODELS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 const STORAGE_ERROR_TEXT: &str = "Relay could not save this session.";
-const APPROVAL_NOT_SHOWN_TEXT: &str =
-    "An action was refused because it could not be shown in full.";
+/// The most an approval may show: the bytes of its `detail` plus the bytes of every diff's path and
+/// patch, once hidden characters are written out ([`crate::approval::visible`]). An action over it
+/// is refused without asking, since the owner could not read all of it.
+pub const MAX_APPROVAL_SHOWN: usize = 64 * 1024;
+const APPROVAL_NOT_SHOWN_TEXT: &str = "The agent asked to do something too large to show in full, so Relay refused it without asking. Choose \u{201c}Can edit\u{201d} for a message to let it make large changes without asking.";
+const APPROVAL_EMPTY_TEXT: &str =
+    "The agent asked for permission without saying what for, so Relay refused it without asking.";
 const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 const MAX_AUTO_TITLE_CHARS: usize = 80;
 

@@ -31,7 +31,9 @@ use crate::provider::{
     Accounts, ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd,
     TurnRequest,
 };
-use crate::providers::diff::build_file_diff;
+use crate::providers::diff::{
+    REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file,
+};
 use crate::providers::{READER_WAIT, claude_env, join_until, push_kept};
 
 /// Polling interval inside the turn loop for stdout lines, replies, and stop.
@@ -315,6 +317,7 @@ impl Provider for ClaudeProvider {
                     withdraw_missing_approvals(dir.path(), &mut pending_approvals, sink);
                     scan_approval_dir(
                         dir.path(),
+                        &request.folder,
                         &mut seen_approvals,
                         &mut pending_approvals,
                         &mut undelivered,
@@ -777,6 +780,7 @@ fn deny_all_approvals(dir: &Path, pending: &mut Vec<PendingApproval>) {
 
 fn scan_approval_dir(
     dir: &Path,
+    folder: &Path,
     seen: &mut HashSet<String>,
     pending: &mut Vec<PendingApproval>,
     undelivered: &mut Undelivered,
@@ -822,16 +826,27 @@ fn scan_approval_dir(
         seen.insert(ask_id.to_owned());
 
         let tool = approval::visible(question["tool"].as_str().unwrap_or_default());
-        // Pass the whole action through `approval::visible` without shortening: the engine itself
-        // refuses empty or oversized actions without asking.
-        let detail = approval::visible(question["detail"].as_str().unwrap_or_default());
-        let showable = approval::showable(&detail);
+        // The whole action, whole: the engine writes hidden characters out and refuses without
+        // asking what it cannot show in full. An input the approver had to cut, or one that is
+        // not JSON, has nothing that can be shown.
+        let (detail, diffs) = match question["input"].as_str() {
+            Some(text) if text.len() <= approval::MAX_APPROVAL_SHOWN => {
+                match serde_json::from_str::<Value>(text) {
+                    Ok(input) => tool_approval(&tool, &input, folder),
+                    Err(_) => (String::new(), Vec::new()),
+                }
+            }
+            _ => (String::new(), Vec::new()),
+        };
+        let (detail, diffs) = (approval::visible(&detail), approval::visible_diffs(diffs));
+        let showable = approval::shown_whole(&detail, &diffs);
         let key = format!("approval:{ask_id}");
         let (reply, rx) = Reply::pair();
         sink.event(ProviderEvent::Approval {
             key: key.clone(),
             tool,
             detail,
+            diffs,
             options: vec![
                 ApprovalOption {
                     id: "allow".to_owned(),
@@ -856,6 +871,117 @@ fn scan_approval_dir(
                 rx,
             }),
         }
+    }
+}
+
+/// What an approval shows for a Claude Code tool and its raw `input`: the text (`detail`) and the
+/// file changes as exact diffs. Together they hold the whole input: the shell tool shows its
+/// command (and a line when it runs in the background or has a time limit); the file tools show
+/// their texts as diffs and every other field as indented JSON; any other tool, or a file tool
+/// whose input lacks a field it needs, shows its whole input as indented JSON. The edit tools'
+/// texts are parts of a file ([`TextKind::Part`]); `Write`'s content is a whole file, and when a
+/// file may be at its path already (a relative path is taken from `folder`), the text starts with
+/// [`REPLACES_FILE`].
+pub(crate) fn tool_approval(tool: &str, input: &Value, folder: &Path) -> (String, Vec<FileDiff>) {
+    let whole = || serde_json::to_string_pretty(input).unwrap_or_default();
+    let text =
+        |value: &Value, field: &str| value.get(field).and_then(Value::as_str).map(str::to_owned);
+    let without = |value: &Value, fields: &[&str]| {
+        let mut rest = value.clone();
+        if let Some(map) = rest.as_object_mut() {
+            for field in fields {
+                map.remove(*field);
+            }
+        }
+        rest
+    };
+    let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_default();
+    match tool {
+        "Bash" => {
+            // A field beyond these could change what the command may do (running it outside the
+            // sandbox, say): then the whole input is shown.
+            const SHOWN: [&str; 4] = ["command", "description", "run_in_background", "timeout"];
+            let other = input.as_object().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|(name, value)| !SHOWN.contains(&name.as_str()) && !value.is_null())
+            });
+            let Some(command) = text(input, "command").filter(|_| !other) else {
+                return (whole(), Vec::new());
+            };
+            let mut notes = Vec::new();
+            if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                notes.push("Runs in the background.".to_owned());
+            }
+            if let Some(timeout) = input.get("timeout").filter(|t| !t.is_null()) {
+                notes.push(format!("Time limit: {timeout} ms."));
+            }
+            if notes.is_empty() {
+                (command, Vec::new())
+            } else {
+                (format!("{command}\n{}", notes.join(" ")), Vec::new())
+            }
+        }
+        "Edit" => match (
+            text(input, "file_path"),
+            text(input, "old_string"),
+            text(input, "new_string"),
+        ) {
+            (Some(path), Some(old), Some(new)) => (
+                pretty(&without(input, &["old_string", "new_string"])),
+                vec![exact_file_diff(
+                    &path,
+                    Some(&old),
+                    Some(&new),
+                    TextKind::Part,
+                )],
+            ),
+            _ => (whole(), Vec::new()),
+        },
+        "MultiEdit" => {
+            let (Some(path), Some(edits)) = (
+                text(input, "file_path"),
+                input.get("edits").and_then(Value::as_array),
+            ) else {
+                return (whole(), Vec::new());
+            };
+            let mut diffs = Vec::with_capacity(edits.len());
+            let mut rest_edits = Vec::with_capacity(edits.len());
+            for edit in edits {
+                let (Some(old), Some(new)) = (text(edit, "old_string"), text(edit, "new_string"))
+                else {
+                    return (whole(), Vec::new());
+                };
+                diffs.push(exact_file_diff(
+                    &path,
+                    Some(&old),
+                    Some(&new),
+                    TextKind::Part,
+                ));
+                rest_edits.push(without(edit, &["old_string", "new_string"]));
+            }
+            let mut rest = input.clone();
+            rest["edits"] = Value::Array(rest_edits);
+            (pretty(&rest), diffs)
+        }
+        "Write" => match (text(input, "file_path"), text(input, "content")) {
+            (Some(path), Some(content)) => {
+                let rest = pretty(&without(input, &["content"]));
+                // The content is the whole file; a file that is there now (or may be) is said to
+                // be replaced, without reading it.
+                let detail = if may_replace_file(folder, &path) {
+                    format!("{REPLACES_FILE}\n{rest}")
+                } else {
+                    rest
+                };
+                (
+                    detail,
+                    vec![exact_file_diff(&path, None, Some(&content), TextKind::File)],
+                )
+            }
+            _ => (whole(), Vec::new()),
+        },
+        _ => (whole(), Vec::new()),
     }
 }
 
@@ -2294,4 +2420,185 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
     }
     models.extend(offered);
     models
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::providers::diff::rebuild;
+
+    /// The input rebuilt from what the approval shows: the text read back as JSON (after the line
+    /// saying a file is replaced, if any), with the texts the diffs hold put back where the tool
+    /// keeps them.
+    fn rebuilt(tool: &str, detail: &str, diffs: &[FileDiff]) -> Value {
+        let json_text = detail
+            .strip_prefix(REPLACES_FILE)
+            .map_or(detail, |rest| rest.strip_prefix('\n').unwrap());
+        let mut input: Value = serde_json::from_str(json_text).unwrap();
+        match tool {
+            "Edit" => {
+                let (old, new) = rebuild(&diffs[0].patch, TextKind::Part);
+                assert_eq!(diffs[0].path, input["file_path"]);
+                input["old_string"] = json!(old.unwrap());
+                input["new_string"] = json!(new.unwrap());
+            }
+            "MultiEdit" => {
+                assert_eq!(diffs.len(), input["edits"].as_array().unwrap().len());
+                for (index, diff) in diffs.iter().enumerate() {
+                    assert_eq!(diff.path, input["file_path"]);
+                    let (old, new) = rebuild(&diff.patch, TextKind::Part);
+                    input["edits"][index]["old_string"] = json!(old.unwrap());
+                    input["edits"][index]["new_string"] = json!(new.unwrap());
+                }
+            }
+            "Write" => {
+                let (old, new) = rebuild(&diffs[0].patch, TextKind::File);
+                assert_eq!(old, None);
+                assert_eq!(diffs[0].path, input["file_path"]);
+                input["content"] = json!(new.unwrap());
+            }
+            _ => unreachable!(),
+        }
+        input
+    }
+
+    #[test]
+    fn each_file_tool_can_be_rebuilt_from_its_text_and_diffs() {
+        let inputs = [
+            (
+                "Edit",
+                json!({ "file_path": "src/a.rs", "old_string": "fn a() {}\n", "new_string": "fn a() {\n    b();\n}", "replace_all": true }),
+            ),
+            (
+                "Edit",
+                json!({ "file_path": "win.txt", "old_string": "one\r\ntwo\r\n", "new_string": "one\r\n2\r\n" }),
+            ),
+            (
+                "MultiEdit",
+                json!({ "file_path": "src/b.rs", "edits": [
+                    { "old_string": "x", "new_string": "y", "replace_all": true },
+                    { "old_string": "keep\nold\n", "new_string": "keep\nnew\n" },
+                    { "old_string": "", "new_string": "" },
+                ] }),
+            ),
+            (
+                "Write",
+                json!({ "file_path": "notes.md", "content": "# Notes\r\n\nno final newline" }),
+            ),
+            ("Write", json!({ "file_path": "empty.txt", "content": "" })),
+            (
+                "Write",
+                json!({ "file_path": "there.md", "content": "new text\n" }),
+            ),
+        ];
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("there.md"), "old text\n").unwrap();
+        for (tool, input) in inputs {
+            let (detail, diffs) = tool_approval(tool, &input, folder.path());
+            assert!(!diffs.is_empty(), "{tool}: {detail}");
+            for text in ["old_string", "new_string", "content"] {
+                assert!(!detail.contains(&format!("\"{text}\"")), "{tool}: {detail}");
+            }
+            assert_eq!(rebuilt(tool, &detail, &diffs), input, "{tool}");
+        }
+
+        // An edit's texts are parts of a file: no "No newline" mark on the ordinary edit.
+        let edit =
+            json!({ "file_path": "a", "old_string": "x", "new_string": "y", "replace_all": true });
+        let (detail, diffs) = tool_approval("Edit", &edit, folder.path());
+        assert!(detail.contains("\"replace_all\": true"), "{detail}");
+        assert_eq!(
+            diffs[0].patch,
+            "--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+        );
+        // The flags stay with what they belong to.
+        let multi = json!({ "file_path": "f", "edits": [
+            { "old_string": "a", "new_string": "b" },
+            { "old_string": "c", "new_string": "d", "replace_all": true },
+        ] });
+        let (detail, _) = tool_approval("MultiEdit", &multi, folder.path());
+        let shown: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(shown["edits"], json!([{}, { "replace_all": true }]));
+    }
+
+    #[test]
+    fn a_write_over_a_file_that_is_there_says_so_without_reading_it() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("there.md"), "what it holds now").unwrap();
+        let write = |path: &str| {
+            tool_approval(
+                "Write",
+                &json!({ "file_path": path, "content": "new\n" }),
+                folder.path(),
+            )
+        };
+        // A file that is there, by a relative and by an absolute path.
+        let (detail, diffs) = write("there.md");
+        assert_eq!(
+            detail,
+            format!("{REPLACES_FILE}\n{{\n  \"file_path\": \"there.md\"\n}}")
+        );
+        assert!(!diffs[0].patch.contains("what it holds now"));
+        let absolute = folder.path().join("there.md");
+        assert!(
+            write(absolute.to_str().unwrap())
+                .0
+                .starts_with(REPLACES_FILE)
+        );
+        // Nothing there: no line.
+        assert_eq!(
+            write("missing.md").0,
+            "{\n  \"file_path\": \"missing.md\"\n}"
+        );
+    }
+
+    #[test]
+    fn other_tools_and_incomplete_file_tools_show_their_whole_input() {
+        let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap();
+        let folder = Path::new("/nowhere");
+        // An unknown tool with a `command` field shows every field.
+        let other = json!({ "command": "status", "server": "prod", "force": true });
+        assert_eq!(
+            tool_approval("mcp__deploy__run", &other, folder),
+            (pretty(&other), vec![])
+        );
+        // A file tool without a field it needs.
+        let edit = json!({ "file_path": "a.rs", "old_string": "x" });
+        assert_eq!(
+            tool_approval("Edit", &edit, folder),
+            (pretty(&edit), vec![])
+        );
+        let multi = json!({ "file_path": "a.rs", "edits": [{ "old_string": "x" }] });
+        assert_eq!(
+            tool_approval("MultiEdit", &multi, folder),
+            (pretty(&multi), vec![])
+        );
+        let write = json!({ "content": "x" });
+        assert_eq!(
+            tool_approval("Write", &write, folder),
+            (pretty(&write), vec![])
+        );
+
+        // The shell tool: its command, and a line when it runs in the background or has a limit.
+        let bash = |input: Value| tool_approval("Bash", &input, folder).0;
+        assert_eq!(
+            bash(json!({ "command": "cargo test", "description": "Run tests" })),
+            "cargo test"
+        );
+        assert_eq!(
+            bash(json!({ "command": "npm run dev", "run_in_background": true })),
+            "npm run dev\nRuns in the background."
+        );
+        assert_eq!(
+            bash(json!({ "command": "sleep 5", "timeout": 600000, "run_in_background": true })),
+            "sleep 5\nRuns in the background. Time limit: 600000 ms."
+        );
+        // A field that may change what the command can do shows the whole input.
+        let unsandboxed = json!({ "command": "ls", "dangerouslyDisableSandbox": true });
+        assert_eq!(bash(unsandboxed.clone()), pretty(&unsandboxed));
+        let odd = json!({ "cmd": "ls" });
+        assert_eq!(bash(odd.clone()), pretty(&odd));
+    }
 }

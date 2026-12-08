@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, ItemKind,
+    Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, FileDiff, ItemKind,
     ItemStatus, Model, Thread, TurnOptions, TurnUsage,
 };
 
@@ -296,7 +296,10 @@ pub enum ProviderEvent {
     Approval {
         key: String,
         tool: String,
+        /// Everything the action does that is not in `diffs`.
         detail: String,
+        /// The file changes the action makes, as exact diffs (see `providers::diff::exact_file_diff`).
+        diffs: Vec<FileDiff>,
         options: Vec<ApprovalOption>,
         reply: Reply<ApprovalAnswer>,
     },
