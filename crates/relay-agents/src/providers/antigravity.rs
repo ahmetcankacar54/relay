@@ -27,6 +27,7 @@ use crate::provider::{
     TurnRequest,
 };
 pub use crate::providers::diff::build_file_diff;
+use crate::providers::diff::{REPLACES_FILE, TextKind, exact_file_diff, may_replace_file};
 use crate::providers::push_kept;
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
 
@@ -894,7 +895,7 @@ impl Provider for AntigravityProvider {
         };
 
         // 5-9. Stream updates and handle agent requests until `session/prompt` answers.
-        let mut turn_state = TurnState::new(session_id.clone());
+        let mut turn_state = TurnState::new(session_id.clone(), request.folder.clone());
         let mut cancel_deadline: Option<Instant> = None;
 
         let end_result = loop {
@@ -1569,6 +1570,8 @@ impl PendingPrompt {
 
 struct TurnState {
     session_id: String,
+    /// The project's folder, which a relative path in a tool call is taken from.
+    folder: PathBuf,
     next_msg_seq: u64,
     next_thought_seq: u64,
     active_message: Option<ActiveText>,
@@ -1581,9 +1584,10 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn new(session_id: String) -> Self {
+    fn new(session_id: String, folder: PathBuf) -> Self {
         Self {
             session_id,
+            folder,
             next_msg_seq: 0,
             next_thought_seq: 0,
             active_message: None,
@@ -2085,12 +2089,13 @@ impl TurnState {
 
         // Pass the whole action unchanged: the engine escapes hidden characters and refuses empty
         // or oversized actions without asking.
-        let detail = permission_action_detail(call, remembered);
+        let (detail, diffs) = permission_action(call, remembered, &self.folder);
         let (reply, rx) = Reply::pair();
         sink.event(ProviderEvent::Approval {
             key: format!("approval:{id}"),
             tool,
             detail,
+            diffs,
             options,
             reply,
         });
@@ -2290,21 +2295,103 @@ fn map_permission_options(options: &Value) -> Vec<ApprovalOption> {
     mapped
 }
 
-/// Formats the tool call's whole action for an approval request without shortening or filtering.
-fn permission_action_detail(call: &Value, remembered: Option<&ToolCallState>) -> String {
-    const SINGLE_ACTION_KEYS: &[&str] = &[
-        "CommandLine",
-        "command",
-        "Path",
-        "path",
-        "AbsolutePath",
-        "TargetFile",
-        "file_path",
-        "Url",
-        "url",
-        "Query",
-        "query",
-    ];
+/// The tool call's whole action for an approval request, without shortening or filtering: its
+/// text, and the file changes its content carries (old and new text for a path) as exact diffs.
+/// With diffs, the raw input is shown as indented JSON with the texts the diffs hold taken out
+/// where they are the very same strings; without, as before. A call with no raw input and no
+/// content shows its title, labelled; with not even that, nothing (the engine refuses it).
+///
+/// A diff with an old text shows parts of a file; one with no old text is a whole file, and when a
+/// file may be at its path already (a relative path is taken from `folder`; nothing is read), the
+/// text starts by saying it is replaced: [`REPLACES_FILE`] alone for an approval of one diff, and
+/// after the path, one line each, for an approval of several.
+fn permission_action(
+    call: &Value,
+    remembered: Option<&ToolCallState>,
+    folder: &Path,
+) -> (String, Vec<FileDiff>) {
+    let (detail, diffs) = permission_parts(call, remembered);
+    let replaced: Vec<&str> = call
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "diff" && item.get("oldText").is_none_or(Value::is_null))
+        .filter(|item| item["newText"].is_string())
+        .filter_map(|item| item["path"].as_str().filter(|s| !s.is_empty()))
+        .filter(|path| may_replace_file(folder, path))
+        .collect();
+    if replaced.is_empty() {
+        return (detail, diffs);
+    }
+    let mut lines: Vec<String> = if diffs.len() == 1 {
+        vec![REPLACES_FILE.to_owned()]
+    } else {
+        replaced
+            .iter()
+            .map(|path| format!("{path}: {REPLACES_FILE}"))
+            .collect()
+    };
+    if !detail.is_empty() {
+        lines.push(detail);
+    }
+    (lines.join("\n"), diffs)
+}
+
+fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String, Vec<FileDiff>) {
+    let mut diffs = Vec::new();
+    let mut covered: Vec<&str> = Vec::new();
+    let mut texts = Vec::new();
+    for item in call
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item["type"].as_str().unwrap_or_default() {
+            "diff" => {
+                let path = item["path"].as_str().filter(|s| !s.is_empty());
+                let new_text = item["newText"].as_str();
+                // `oldText` is absent or null for a new file; any other value cannot be read as
+                // a text, so the item is shown as it came.
+                let old_text = match item.get("oldText") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(old)) => Ok(Some(old.as_str())),
+                    Some(_) => Err(()),
+                };
+                match (path, new_text, old_text) {
+                    (Some(path), Some(new_text), Ok(old_text)) => {
+                        // With an old text, both are parts of the file; without, the new text
+                        // is the whole file.
+                        let kind = if old_text.is_some() {
+                            TextKind::Part
+                        } else {
+                            TextKind::File
+                        };
+                        diffs.push(exact_file_diff(path, old_text, Some(new_text), kind));
+                        covered.push(new_text);
+                        covered.extend(old_text);
+                    }
+                    _ => texts.push(serde_json::to_string_pretty(item).unwrap_or_default()),
+                }
+            }
+            "content" => {
+                if let Some(text) = item.pointer("/content/text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    texts.push(text.to_owned());
+                }
+            }
+            "text" => {
+                if let Some(text) = item["text"].as_str()
+                    && !text.is_empty()
+                {
+                    texts.push(text.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
 
     let raw_input = call
         .get("rawInput")
@@ -2317,30 +2404,22 @@ fn permission_action_detail(call: &Value, remembered: Option<&ToolCallState>) ->
         });
 
     if let Some(raw) = raw_input {
-        match raw {
-            Value::String(s) => return s.clone(),
-            Value::Object(map) => {
-                // If the action is a single primary string field (optionally paired only with the
-                // `BypassSandbox` flag already shown on the tool label), show that string directly;
-                // otherwise serialize the full object so no field is hidden.
-                let substantive: Vec<(&String, &Value)> = map
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != "BypassSandbox")
-                    .collect();
-                if substantive.len() == 1
-                    && SINGLE_ACTION_KEYS.contains(&substantive[0].0.as_str())
-                    && let Some(val) = substantive[0].1.as_str()
-                {
-                    return val.to_owned();
-                }
-                return serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string());
-            }
-            other => {
-                return serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string());
-            }
+        if diffs.is_empty() {
+            return (raw_input_detail(raw), diffs);
         }
+        let detail = match raw {
+            Value::String(text) if covered.contains(&text.as_str()) => String::new(),
+            Value::String(text) => text.clone(),
+            other => {
+                let mut rest = other.clone();
+                take_out_texts(&mut rest, &covered);
+                serde_json::to_string_pretty(&rest).unwrap_or_else(|_| rest.to_string())
+            }
+        };
+        return (detail, diffs);
     }
 
+    let mut parts = Vec::new();
     let locations = call
         .get("locations")
         .and_then(Value::as_array)
@@ -2357,55 +2436,82 @@ fn permission_action_detail(call: &Value, remembered: Option<&ToolCallState>) ->
             .filter(|s| !s.is_empty())
             .collect();
         if !paths.is_empty() {
-            return paths.join("\n");
+            parts.push(paths.join("\n"));
         }
     }
+    parts.extend(texts);
+    if parts.is_empty() && diffs.is_empty() {
+        let title = call
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| remembered.map(|r| r.title.as_str()))
+            .filter(|t| !t.trim().is_empty());
+        return (
+            title.map(|t| format!("title: {t}")).unwrap_or_default(),
+            diffs,
+        );
+    }
+    (parts.join("\n\n"), diffs)
+}
 
-    if let Some(items) = call.get("content").and_then(Value::as_array) {
-        let mut parts = Vec::new();
-        for item in items {
-            match item["type"].as_str().unwrap_or_default() {
-                "diff" => {
-                    if let Some(path) = item["path"].as_str().filter(|s| !s.is_empty()) {
-                        let diff = build_file_diff(
-                            path,
-                            item["oldText"].as_str(),
-                            item["newText"].as_str().unwrap_or_default(),
-                        );
-                        if diff.patch.is_empty() {
-                            parts.push(path.to_owned());
-                        } else {
-                            parts.push(diff.patch);
-                        }
-                    }
-                }
-                "content" => {
-                    if let Some(text) = item.pointer("/content/text").and_then(Value::as_str)
-                        && !text.is_empty()
-                    {
-                        parts.push(text.to_owned());
-                    }
-                }
-                "text" => {
-                    if let Some(text) = item["text"].as_str()
-                        && !text.is_empty()
-                    {
-                        parts.push(text.to_owned());
-                    }
-                }
-                _ => {}
+/// Takes out of `value`, at any depth, every field whose value is one of `texts` (the texts the
+/// diffs hold), so they are not shown twice. Only the very same strings, and never an empty one.
+fn take_out_texts(value: &mut Value, texts: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, field| {
+                !matches!(field, Value::String(s) if !s.is_empty() && texts.contains(&s.as_str()))
+            });
+            for field in map.values_mut() {
+                take_out_texts(field, texts);
             }
         }
-        if !parts.is_empty() {
-            return parts.join("\n\n");
+        Value::Array(items) => {
+            for item in items {
+                take_out_texts(item, texts);
+            }
         }
+        _ => {}
     }
+}
 
-    call.get("title")
-        .and_then(Value::as_str)
-        .or_else(|| remembered.map(|r| r.title.as_str()))
-        .unwrap_or_default()
-        .to_owned()
+/// The raw input of a tool call with no file changes to show: a single action string (a command,
+/// a path, a URL) as it is, anything else as indented JSON.
+fn raw_input_detail(raw: &Value) -> String {
+    const SINGLE_ACTION_KEYS: &[&str] = &[
+        "CommandLine",
+        "command",
+        "Path",
+        "path",
+        "AbsolutePath",
+        "TargetFile",
+        "file_path",
+        "Url",
+        "url",
+        "Query",
+        "query",
+    ];
+
+    match raw {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            // If the action is a single primary string field (optionally paired only with the
+            // `BypassSandbox` flag already shown on the tool label), show that string directly;
+            // otherwise serialize the full object so no field is hidden.
+            let substantive: Vec<(&String, &Value)> = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "BypassSandbox")
+                .collect();
+            if substantive.len() == 1
+                && SINGLE_ACTION_KEYS.contains(&substantive[0].0.as_str())
+                && let Some(val) = substantive[0].1.as_str()
+            {
+                return val.to_owned();
+            }
+            serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string())
+        }
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
 }
 
 fn is_empty_json(value: &Value) -> bool {

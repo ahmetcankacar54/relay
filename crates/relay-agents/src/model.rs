@@ -287,6 +287,10 @@ pub enum ItemKind {
     Approval {
         tool: String,
         detail: String,
+        /// The file changes the action makes, as exact diffs; empty when it changes no file text.
+        /// Always sent; an item stored before the field existed reads as empty.
+        #[serde(default)]
+        diffs: Vec<FileDiff>,
         options: Vec<ApprovalOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<ApprovalChoice>,

@@ -188,6 +188,7 @@ fn samples() -> WireSamples {
         ItemKind::Approval {
             tool: "bash".to_string(),
             detail: "rm -rf target/tmp".to_string(),
+            diffs: vec![],
             options: vec![
                 approval_option.clone(),
                 ApprovalOption {
@@ -199,7 +200,13 @@ fn samples() -> WireSamples {
         },
         ItemKind::Approval {
             tool: "edit".to_string(),
-            detail: "Edit Cargo.toml".to_string(),
+            detail: "{\n  \"file_path\": \"Cargo.toml\",\n  \"replace_all\": false\n}".to_string(),
+            diffs: vec![FileDiff {
+                path: "Cargo.toml".to_string(),
+                patch: "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n".to_string(),
+                added: 1,
+                removed: 1,
+            }],
             options: vec![ApprovalOption {
                 id: "opt-session".to_string(),
                 choice: ApprovalChoice::AllowSession,

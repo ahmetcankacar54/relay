@@ -14,8 +14,8 @@ use relay_agents::engine::{Engine, NewMessage, NewThread};
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, FailureClass,
-    ItemKind, ItemStatus, ModelVariant, PlanEntry, PlanStatus, Thread, ThreadState, ToolKind,
-    TurnOptions, TurnUsage,
+    FileDiff, ItemKind, ItemStatus, ModelVariant, PlanEntry, PlanStatus, Thread, ThreadState,
+    ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -350,8 +350,51 @@ while True:
             msg_chunk(sid, f"Permission outcome: {chosen}")
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
 
+        elif scenario in ("perm-diffs", "perm-title-only", "perm-nothing"):
+            if scenario == "perm-diffs":
+                # Two files: an edit with old and new text, and a new file. The raw input holds
+                # the very same texts for the first file and a different one for the second.
+                tool_call = {
+                    "toolCallId": "call_diffs",
+                    "kind": "edit",
+                    "status": "pending",
+                    "title": "Edit two files",
+                    "rawInput": {
+                        "TargetFile": "src/a.rs",
+                        "TargetContent": "fn a() {}\n",
+                        "ReplacementContent": "fn a() {\n    b();\n}\n",
+                        "AllowMultiple": False,
+                        "Second": {"Path": "notes.txt", "Text": "not the same text"},
+                    },
+                    "content": [
+                        {"type": "diff", "path": "src/a.rs", "oldText": "fn a() {}\n", "newText": "fn a() {\n    b();\n}\n"},
+                        {"type": "diff", "path": "notes.txt", "oldText": None, "newText": "hello\r\nworld"},
+                    ],
+                }
+            elif scenario == "perm-title-only":
+                tool_call = {"toolCallId": "call_title", "title": "Open the settings page"}
+            else:
+                tool_call = {"toolCallId": "call_nothing"}
+            send({
+                "id": "perm-x",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": tool_call,
+                    "options": [
+                        {"optionId": "opt-once", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "opt-deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            answer = recv()
+            outcome = answer["result"]["outcome"]
+            chosen = outcome.get("optionId", outcome.get("outcome"))
+            msg_chunk(sid, f"Outcome: {chosen}")
+            send({"id": req_id, "result": {"stopReason": "end_turn"}})
+
         elif scenario == "permission-huge":
-            huge_cmd = "echo " + ("A" * 9000)
+            huge_cmd = "echo " + ("A" * 70000)
             send({
                 "id": "perm-huge",
                 "method": "session/request_permission",
@@ -767,6 +810,8 @@ type EventCallback = Box<dyn Fn(&Recorded) + Send + Sync>;
 
 struct RecordingSink {
     events: Mutex<Vec<Recorded>>,
+    /// The diffs of each approval, by its key.
+    approval_diffs: Mutex<Vec<(String, Vec<FileDiff>)>>,
     on_approval: Option<ApprovalCallback>,
     on_question: Option<QuestionCallback>,
     on_event: Option<EventCallback>,
@@ -776,10 +821,21 @@ impl RecordingSink {
     fn new() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            approval_diffs: Mutex::new(Vec::new()),
             on_approval: None,
             on_question: None,
             on_event: None,
         }
+    }
+
+    fn diffs_of(&self, key: &str) -> Vec<FileDiff> {
+        self.approval_diffs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, diffs)| diffs.clone())
+            .unwrap_or_else(|| panic!("no approval {key}"))
     }
 
     fn recorded(&self) -> Vec<Recorded> {
@@ -800,9 +856,14 @@ impl Sink for RecordingSink {
                 key,
                 tool,
                 detail,
+                diffs,
                 options,
                 reply,
             } => {
+                self.approval_diffs
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), diffs));
                 let saved_opts = options.clone();
                 if let Some(cb) = &self.on_approval {
                     cb(&tool, &detail, options, reply);
@@ -1145,6 +1206,132 @@ fn tool_call_kind_mapping_and_update_with_diff() {
             "missing expected tool call {key} ({expected_kind:?})"
         );
     }
+
+    provider.shutdown();
+}
+
+#[test]
+fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_asked() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let answer = |choice: ApprovalChoice| -> ApprovalCallback {
+        Box::new(move |_tool, _detail, options, reply| {
+            let option = options.iter().find(|o| o.choice == choice).unwrap().clone();
+            reply.send(ApprovalAnswer {
+                option_id: option.id,
+                choice,
+            });
+        })
+    };
+    let outcome = |sink: &RecordingSink| {
+        sink.recorded().iter().find_map(|e| match e {
+            Recorded::Updated(
+                _,
+                ItemKind::AssistantMessage { text, .. },
+                ItemStatus::Completed,
+            ) => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let approval = |sink: &RecordingSink| {
+        sink.recorded()
+            .into_iter()
+            .find_map(|e| match e {
+                Recorded::Approval(key, tool, detail, _) => Some((key, tool, detail)),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // Two files: exact diffs; the raw input without the texts the first diff holds (the very
+    // same strings), the second file's different text kept.
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(answer(ApprovalChoice::AllowOnce));
+    let end = provider.run_turn(
+        &h.request("t-diffs", "perm-diffs", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let (key, tool, detail) = approval(&sink);
+    assert_eq!(tool, "Edit two files");
+    let shown: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(
+        shown,
+        json!({
+            "TargetFile": "src/a.rs",
+            "AllowMultiple": false,
+            "Second": { "Path": "notes.txt", "Text": "not the same text" },
+        })
+    );
+    assert_eq!(
+        sink.diffs_of(&key),
+        vec![
+            FileDiff {
+                path: "src/a.rs".to_owned(),
+                // Old and new text are parts of the file: a final line break is marked as such.
+                patch: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,3 @@\n-fn a() {}\n\\ Ends with a line break\n+fn a() {\n+    b();\n+}\n\\ Ends with a line break\n".to_owned(),
+                added: 3,
+                removed: 1,
+            },
+            FileDiff {
+                path: "notes.txt".to_owned(),
+                patch: "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+hello\r\n+world\n\\ No newline at end of file\n".to_owned(),
+                added: 2,
+                removed: 0,
+            },
+        ]
+    );
+    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-once"));
+
+    // The same request once a file is at the new file's path (relative to the turn's folder):
+    // the text says, for that path, that it is replaced; what it holds is never shown.
+    std::fs::write(h.work.join("notes.txt"), "what it holds now").unwrap();
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(answer(ApprovalChoice::AllowOnce));
+    provider.run_turn(
+        &h.request("t-diffs", "perm-diffs", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    let (key, _, detail) = approval(&sink);
+    let (first, rest) = detail.split_once('\n').unwrap();
+    assert_eq!(
+        first,
+        "notes.txt: Replaces the file that is there now; what it holds now is not shown."
+    );
+    assert_eq!(serde_json::from_str::<Value>(rest).unwrap(), shown);
+    assert!(
+        sink.diffs_of(&key)
+            .iter()
+            .all(|d| !d.patch.contains("what it holds now"))
+    );
+
+    // No raw input and no content: the title, labelled.
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(answer(ApprovalChoice::Deny));
+    provider.run_turn(
+        &h.request("t-title", "perm-title-only", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    let (key, _, detail) = approval(&sink);
+    assert_eq!(detail, "title: Open the settings page");
+    assert!(sink.diffs_of(&key).is_empty());
+    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-deny"));
+
+    // Not even a title: nothing to show (the engine refuses it unasked with the deny option).
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(answer(ApprovalChoice::Deny));
+    provider.run_turn(
+        &h.request("t-nothing", "perm-nothing", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    let (key, _, detail) = approval(&sink);
+    assert_eq!(detail, "");
+    assert!(sink.diffs_of(&key).is_empty());
+    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-deny"));
 
     provider.shutdown();
 }
@@ -2244,7 +2431,7 @@ fn engine_end_to_end_persists_antigravity_items_and_enforces_approval_size_limit
             && i["usage"]["contextSize"] == 1_048_576
     }));
 
-    // Second turn on the same thread: an oversized approval action (> 8000 chars) must be passed
+    // Second turn on the same thread: an oversized approval action (> 64 KiB) must be passed
     // unshortened by the provider so the engine refuses it automatically without asking.
     engine
         .send(

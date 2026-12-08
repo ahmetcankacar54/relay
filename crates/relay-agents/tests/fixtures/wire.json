@@ -221,6 +221,7 @@
       "type": "approval",
       "tool": "bash",
       "detail": "rm -rf target/tmp",
+      "diffs": [],
       "options": [
         {
           "id": "opt-allow-once",
@@ -236,7 +237,15 @@
     {
       "type": "approval",
       "tool": "edit",
-      "detail": "Edit Cargo.toml",
+      "detail": "{\n  \"file_path\": \"Cargo.toml\",\n  \"replace_all\": false\n}",
+      "diffs": [
+        {
+          "path": "Cargo.toml",
+          "patch": "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n",
+          "added": 1,
+          "removed": 1
+        }
+      ],
       "options": [
         {
           "id": "opt-session",
@@ -407,6 +416,7 @@
       "type": "approval",
       "tool": "bash",
       "detail": "rm -rf target/tmp",
+      "diffs": [],
       "options": [
         {
           "id": "opt-allow-once",
@@ -429,7 +439,15 @@
       "status": "completed",
       "type": "approval",
       "tool": "edit",
-      "detail": "Edit Cargo.toml",
+      "detail": "{\n  \"file_path\": \"Cargo.toml\",\n  \"replace_all\": false\n}",
+      "diffs": [
+        {
+          "path": "Cargo.toml",
+          "patch": "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n",
+          "added": 1,
+          "removed": 1
+        }
+      ],
       "options": [
         {
           "id": "opt-session",

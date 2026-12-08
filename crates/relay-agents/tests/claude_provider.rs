@@ -17,8 +17,8 @@ use relay_agents::engine::{
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, Envelope,
-    FailureClass, Item, ItemKind, ItemStatus, NoticeLevel, Op, PlanEntry, PlanStatus, Thread,
-    ThreadState, ToolKind, TurnOptions, TurnUsage,
+    FailureClass, FileDiff, Item, ItemKind, ItemStatus, NoticeLevel, Op, PlanEntry, PlanStatus,
+    Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -97,14 +97,21 @@ def approval_dir():
     srv = servers.get("relay_approval") or {}
     return (srv.get("env") or {}).get("RELAY_APPROVAL_DIR")
 
-def ask_approver(ask_id, tool, detail):
+def ask_approver(ask_id, tool, command):
+    return ask_tool(ask_id, tool, {"command": command})
+
+def ask_tool(ask_id, tool, tool_input):
+    # As `relay __approver` writes it: the tool's raw input as JSON text, cut just past 64 KiB.
+    return ask_text(ask_id, tool, json.dumps(tool_input)[:64 * 1024 + 1])
+
+def ask_text(ask_id, tool, input_text):
     d = approval_dir()
     if not d:
         return "no-dir"
     req_path = os.path.join(d, f"{ask_id}.request.json")
     dec_path = os.path.join(d, f"{ask_id}.decision")
     with open(req_path, "w") as f:
-        json.dump({"tool": tool, "detail": detail}, f)
+        json.dump({"tool": tool, "input": input_text}, f)
     deadline = time.time() + 15.0
     while time.time() < deadline:
         if os.path.exists(dec_path):
@@ -325,7 +332,7 @@ elif scenario == "approvals":
     d1 = ask_approver("ask1", "Bash", "echo ok\u202E\u0007\tnow")
     d2 = ask_approver("ask2", "Bash", "rm -rf /tmp/nope")
     d3 = ask_approver("ask3", "Bash", "unanswered command")
-    d4 = ask_approver("ask4", "Bash", "x" * 8001)
+    d4 = ask_approver("ask4", "Bash", "x" * 70000)
     d5 = ask_approver("ask5", "Bash", "   \n ")
     emit({
         "type": "assistant",
@@ -333,12 +340,28 @@ elif scenario == "approvals":
     })
     emit({"type": "result", "subtype": "success", "is_error": False, "result": f"decisions:{d1},{d2},{d3},{d4},{d5}", "session_id": "sess-apr"})
 
+elif scenario == "file-approvals":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-files"})
+    results = [
+        ask_tool("fa1", "Edit", {"file_path": "src/a.rs", "old_string": "a\n", "new_string": "b", "replace_all": True}),
+        ask_tool("fa2", "MultiEdit", {"file_path": "win.txt", "edits": [{"old_string": "x\r\n", "new_string": "y\r\n"}, {"old_string": "p", "new_string": "q", "replace_all": True}]}),
+        ask_tool("fa3", "Write", {"file_path": "new.md", "content": "hello\tworld\n"}),
+        ask_tool("fa4", "mcp__deploy__run", {"command": "status", "server": "prod"}),
+        ask_tool("fa5", "Edit", {"file_path": "src/a.rs", "old_string": "only old"}),
+        ask_tool("fa6", "Write", {"file_path": "big.txt", "content": "z" * 70000}),
+        ask_text("fa7", "Edit", "{not json"),
+        ask_tool("fa8", "Write", {"file_path": "existing.md", "content": "new\n"}),
+    ]
+    text = "files:" + ",".join(results)
+    emit({"type": "assistant", "message": {"id": "msg_f1", "role": "assistant", "content": [{"type": "text", "text": text}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "sess-files"})
+
 elif scenario == "withdraw-approval":
     emit({"type": "system", "subtype": "init", "session_id": "sess-wdr"})
     d = approval_dir()
     req_path = os.path.join(d, "askgone.request.json")
     with open(req_path, "w") as f:
-        json.dump({"tool": "Bash", "detail": "echo vanished"}, f)
+        json.dump({"tool": "Bash", "input": json.dumps({"command": "echo vanished"})}, f)
     # Wait until the test sink confirms it received the approval event.
     marker = os.environ["STANDIN_TEST_DECISION_OUT"]
     deadline = time.time() + 10.0
@@ -355,7 +378,7 @@ elif scenario == "readonly-approval":
     req_path = os.path.join(d, "askro.request.json")
     dec_path = os.path.join(d, "askro.decision")
     with open(req_path, "w") as f:
-        json.dump({"tool": "Bash", "detail": "echo readonly"}, f)
+        json.dump({"tool": "Bash", "input": json.dumps({"command": "echo readonly"})}, f)
     # The test has seen the question: make the folder read-only before the answer comes.
     marker = os.environ["STANDIN_TEST_DECISION_OUT"]
     deadline = time.time() + 10.0
@@ -501,7 +524,7 @@ elif scenario == "e2e":
     emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": "echo hi"})}}})
     emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 2}})
     d_ok = ask_approver("e2eok", "Bash", "echo hi")
-    d_big = ask_approver("e2ebig", "Bash", "x" * 9000)
+    d_big = ask_approver("e2ebig", "Bash", "x" * 70000)
     emit({
         "type": "user",
         "message": {"role": "user", "content": [
@@ -649,6 +672,7 @@ enum Recorded {
         key: String,
         tool: String,
         detail: String,
+        diffs: Vec<FileDiff>,
         options: Vec<ApprovalChoice>,
     },
     ApprovalWithdrawn(String),
@@ -708,6 +732,7 @@ impl Sink for CollectingSink {
                 key,
                 tool,
                 detail,
+                diffs,
                 options,
                 reply,
             } => {
@@ -716,6 +741,7 @@ impl Sink for CollectingSink {
                     key,
                     tool: tool.clone(),
                     detail: detail.clone(),
+                    diffs,
                     options: choices,
                 });
                 if let Some(handler) = &self.on_approval {
@@ -1393,6 +1419,7 @@ fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol(
                 tool,
                 detail,
                 options,
+                ..
             } => Some((key.clone(), tool.clone(), detail.clone(), options.clone())),
             _ => None,
         })
@@ -1423,6 +1450,146 @@ fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol(
         })
         .unwrap();
     assert_eq!(text, "decisions:allow,deny,deny,unshown,unshown");
+}
+
+#[test]
+fn a_file_tool_is_asked_with_exact_diffs_and_an_input_too_long_to_show_is_refused() {
+    let h = Harness::new();
+    let provider = h.provider();
+    // A file the last `Write` replaces, in the turn's folder.
+    std::fs::write(h.project.join("existing.md"), "what it holds now\n").unwrap();
+    // Allow what can be shown; the engine refuses an approval with nothing to show by answering
+    // with its deny option, as this handler does.
+    let sink = CollectingSink::with_approvals(|_tool, detail, reply| {
+        let choice = if detail.is_empty() {
+            ApprovalChoice::Deny
+        } else {
+            ApprovalChoice::AllowOnce
+        };
+        let option_id = if choice == ApprovalChoice::Deny {
+            "deny"
+        } else {
+            "allow"
+        };
+        reply.send(ApprovalAnswer {
+            option_id: option_id.to_owned(),
+            choice,
+        });
+    });
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request("file-approvals", AccessMode::Ask, None),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let events = sink.take();
+    let approvals: Vec<(String, String, String, Vec<FileDiff>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Approval {
+                key,
+                tool,
+                detail,
+                diffs,
+                ..
+            } => Some((key.clone(), tool.clone(), detail.clone(), diffs.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals.len(), 8, "{events:#?}");
+
+    // Edit, with `replace_all` and a missing final newline.
+    let (key, tool, detail, diffs) = &approvals[0];
+    assert_eq!((key.as_str(), tool.as_str()), ("approval:fa1", "Edit"));
+    assert_eq!(
+        detail,
+        "{\n  \"file_path\": \"src/a.rs\",\n  \"replace_all\": true\n}"
+    );
+    assert_eq!(
+        diffs,
+        &vec![FileDiff {
+            path: "src/a.rs".to_owned(),
+            patch: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-a\n\\ Ends with a line break\n+b\n".to_owned(),
+            added: 1,
+            removed: 1,
+        }]
+    );
+
+    // MultiEdit with CRLF: one diff per edit, in order; the carriage return is written out.
+    let (_, tool, detail, diffs) = &approvals[1];
+    assert_eq!(tool, "MultiEdit");
+    let shown: Value = serde_json::from_str(detail).unwrap();
+    assert_eq!(
+        shown,
+        json!({ "file_path": "win.txt", "edits": [{}, { "replace_all": true }] })
+    );
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(
+        diffs[0].patch,
+        "--- a/win.txt\n+++ b/win.txt\n@@ -1,1 +1,1 @@\n-x\\u{000D}\n\\ Ends with a line break\n+y\\u{000D}\n\\ Ends with a line break\n"
+    );
+    // A part of a file with no final line break has no mark.
+    assert_eq!(
+        diffs[1].patch,
+        "--- a/win.txt\n+++ b/win.txt\n@@ -1,1 +1,1 @@\n-p\n+q\n"
+    );
+
+    // Write: no old text, the content as the new text (a tab shown as its mark).
+    let (_, tool, detail, diffs) = &approvals[2];
+    assert_eq!(tool, "Write");
+    assert_eq!(detail, "{\n  \"file_path\": \"new.md\"\n}");
+    assert_eq!(
+        diffs[0].patch,
+        "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,1 @@\n+hello⇥world\n"
+    );
+
+    // Another tool with a `command` field shows its whole input; so does a file tool missing a
+    // field.
+    assert_eq!(
+        approvals[3].2,
+        "{\n  \"command\": \"status\",\n  \"server\": \"prod\"\n}"
+    );
+    assert!(approvals[3].3.is_empty());
+    assert_eq!(
+        approvals[4].2,
+        "{\n  \"file_path\": \"src/a.rs\",\n  \"old_string\": \"only old\"\n}"
+    );
+    assert!(approvals[4].3.is_empty());
+
+    // An input past the limit (cut by the approver) or not readable: nothing to show.
+    // A Write over a file that is there says so first; what the file holds now is never shown.
+    let (_, tool, detail, diffs) = &approvals[7];
+    assert_eq!(tool, "Write");
+    assert_eq!(
+        detail,
+        "Replaces the file that is there now; what it holds now is not shown.\n{\n  \"file_path\": \"existing.md\"\n}"
+    );
+    assert_eq!(
+        diffs[0].patch,
+        "--- /dev/null\n+++ b/existing.md\n@@ -0,0 +1,1 @@\n+new\n"
+    );
+
+    for (key, _, detail, diffs) in &approvals[5..7] {
+        assert!(detail.is_empty() && diffs.is_empty(), "{key}");
+    }
+
+    let text = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Recorded::Updated {
+                kind: ItemKind::AssistantMessage { text, .. },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        text,
+        "files:allow,allow,allow,allow,allow,unshown,unshown,allow"
+    );
 }
 
 #[test]

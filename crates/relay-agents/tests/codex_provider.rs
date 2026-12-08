@@ -324,7 +324,7 @@ while True:
         elif scenario == "cmd-approval":
             send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi", "cwd": "/tmp", "status": "inProgress", "commandActions": [], "aggregatedOutput": None, "exitCode": None}}})
             aid = next_req_id("apr")
-            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-1", "startedAtMs": 1, "command": "echo hi", "cwd": "/tmp", "reason": "needs shell"}})
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-1", "startedAtMs": 1, "command": "echo hi", "cwd": "/tmp", "reason": "needs shell", "environmentId": "local"}})
             # Send a notification WHILE approval is waiting to prove the turn loop stays non-blocking!
             send({"method": "thread/name/updated", "params": {"threadId": tid, "threadName": "During Approval"}})
             reply = recv()
@@ -403,9 +403,11 @@ while True:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-q3", "text": f"answers={got}"}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
-        elif scenario in ("decisions-limited", "decisions-unknown", "decisions-no-allow"):
+        elif scenario in ("decisions-limited", "decisions-unknown", "decisions-no-allow", "decisions-live"):
             offered = {
                 "decisions-limited": ["accept", "decline"],
+                # What codex-cli 0.167.0 lists with the experimental API: no `decline`.
+                "decisions-live": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["ls"]}}, "cancel"],
                 "decisions-unknown": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["ls"]}}, "somethingNew", "decline"],
                 "decisions-no-allow": [{"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["ls"]}}, "decline"],
             }[scenario]
@@ -470,6 +472,31 @@ while True:
                     },
                 },
             })
+
+        elif scenario in ("file-approval-two", "file-approval-reason-only", "approval-nothing"):
+            if scenario == "file-approval-two":
+                # As codex-cli 0.167.0 sends it: an update as a unified diff (here moved to a new
+                # path), a new file as its whole text.
+                update = "@@ -1,2 +1,2 @@\n fn main() {\n-    old();\n+    new();\n"
+                changes = [
+                    {"path": "src/lib.rs", "kind": {"type": "update", "move_path": "src/core.rs"}, "diff": update},
+                    {"path": "notes/new.txt", "kind": {"type": "add"}, "diff": "first\nsecond"},
+                ]
+                send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-two", "status": "inProgress", "changes": changes[:1]}}})
+                # The patch grows before the approval: the approval shows it as it is now.
+                send({"method": "item/fileChange/patchUpdated", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-two", "changes": changes}})
+                aid = next_req_id("ftwo")
+                send({"id": aid, "method": "item/fileChange/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-two", "startedAtMs": 1, "reason": "write two files", "grantRoot": None}})
+            elif scenario == "file-approval-reason-only":
+                aid = next_req_id("freason")
+                send({"id": aid, "method": "item/fileChange/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-unknown", "startedAtMs": 1, "reason": "trust me"}})
+            else:
+                aid = next_req_id("nothing")
+                send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-unknown", "startedAtMs": 1, "command": None, "cwd": None}})
+            reply = recv()
+            decision = (reply.get("result") or {}).get("decision")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-fa", "text": f"decision={decision}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
         elif scenario == "stop-at-approval":
             send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-stop", "status": "inProgress", "changes": [{"path": "a.txt", "kind": {"type": "add"}, "diff": "+hi"}]}}})
@@ -589,7 +616,7 @@ while True:
 
         elif scenario == "cmd-extra-perms":
             aid = next_req_id("xp")
-            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-xp", "startedAtMs": 1, "command": "curl example.com", "cwd": "/tmp", "additionalPermissions": {"network": {"enabled": True}, "fileSystem": None}}})
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-xp", "startedAtMs": 1, "command": "curl example.com", "cwd": "/tmp", "additionalPermissions": {"network": {"enabled": True}, "fileSystem": None}, "networkApprovalContext": {"host": "example.com", "protocol": "https"}, "environmentId": "env-1", "reason": "fetch the page", "approvalId": None, "commandActions": [{"type": "unknown", "command": "curl example.com"}], "proposedExecpolicyAmendment": ["curl"]}})
             recv()
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
@@ -744,6 +771,8 @@ type EventCallback = Box<dyn Fn(&Recorded) + Send + Sync>;
 
 struct RecordingSink {
     events: Mutex<Vec<Recorded>>,
+    /// The diffs of each approval, by its key.
+    approval_diffs: Mutex<Vec<(String, Vec<FileDiff>)>>,
     on_approval: Option<ApprovalCallback>,
     on_question: Option<QuestionCallback>,
     on_event: Option<EventCallback>,
@@ -753,10 +782,21 @@ impl RecordingSink {
     fn new() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            approval_diffs: Mutex::new(Vec::new()),
             on_approval: None,
             on_question: None,
             on_event: None,
         }
+    }
+
+    fn diffs_of(&self, key: &str) -> Vec<FileDiff> {
+        self.approval_diffs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, diffs)| diffs.clone())
+            .unwrap_or_else(|| panic!("no approval {key}"))
     }
 
     fn recorded(&self) -> Vec<Recorded> {
@@ -794,9 +834,14 @@ impl Sink for RecordingSink {
                 key,
                 tool,
                 detail,
+                diffs,
                 options,
                 reply,
             } => {
+                self.approval_diffs
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), diffs));
                 let count = options.len();
                 if let Some(cb) = &self.on_approval {
                     cb(&tool, &detail, options, reply);
@@ -1009,9 +1054,9 @@ fn command_with_output_chunks_approval_allowed_and_denied_and_nonblocking_while_
     let mut sink_allow = RecordingSink::new();
     sink_allow.on_approval = Some(Box::new(move |tool, detail, options, reply| {
         assert_eq!(tool, "Shell");
-        assert!(detail.contains("echo hi"));
-        assert!(detail.lines().any(|line| line == "Folder: /tmp"));
-        assert!(detail.contains("needs shell"));
+        // The command and its folder, then every other field under the server's own name;
+        // `environmentId: local` (this computer) is left out.
+        assert_eq!(detail, "echo hi\nFolder: /tmp\n\nreason: needs shell");
         assert_eq!(options[0].id, "accept");
         assert_eq!(options[1].id, "acceptForSession");
         assert_eq!(options[2].id, "decline");
@@ -1200,7 +1245,10 @@ fn file_change_with_diff_question_plan_permissions_and_tools_variety() {
     let mut sink_perm = RecordingSink::new();
     sink_perm.on_approval = Some(Box::new(|tool, detail, _options, reply| {
         assert_eq!(tool, "Permissions");
-        assert!(detail.contains("need network"));
+        assert_eq!(
+            detail,
+            "permissions:\n{\n  \"network\": {\n    \"enabled\": true\n  }\n}\ncwd: /tmp\nreason: need network"
+        );
         reply.send(ApprovalAnswer {
             option_id: "acceptForSession".to_owned(),
             choice: ApprovalChoice::AllowSession,
@@ -1321,9 +1369,13 @@ fn an_approval_offers_only_the_decisions_the_server_lists() {
     let h = Harness::new();
     let provider = h.provider();
 
+    // `decisions-live` is the list codex-cli 0.167.0 sends with the experimental API: `accept`,
+    // `acceptWithExecpolicyAmendment` and `cancel`. Allow once and deny are offered, deny answers
+    // `decline` (never `cancel`, which would end the turn), and the turn goes on to complete.
     for (scenario, native) in [
         ("decisions-limited", None),
         ("decisions-unknown", Some("codex-thread-1")),
+        ("decisions-live", Some("codex-thread-1")),
     ] {
         let offered = Arc::new(Mutex::new(Vec::new()));
         let offered_cb = Arc::clone(&offered);
@@ -1387,6 +1439,110 @@ fn an_approval_offers_only_the_decisions_the_server_lists() {
         Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
         if k == "m-dec" && text == "decision=decline"
     )));
+
+    provider.shutdown();
+}
+
+#[test]
+fn a_file_change_approval_carries_the_changes_as_diffs_and_nothing_unknown_is_asked() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    // Two files: the server's unified diff for the update, passed on unchanged, and an exact diff
+    // built from the new file's text. The move and the request's fields are in the text.
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(|tool, detail, _options, reply| {
+        assert_eq!(tool, "Edit files");
+        assert_eq!(
+            detail,
+            "src/lib.rs\nmove_path: src/core.rs\nreason: write two files"
+        );
+        reply.send(ApprovalAnswer {
+            option_id: "accept".to_owned(),
+            choice: ApprovalChoice::AllowOnce,
+        });
+    }));
+    let end = provider.run_turn(
+        &h.request("file-approval-two", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let key = sink
+        .recorded()
+        .iter()
+        .find_map(|e| match e {
+            Recorded::Approval(k, ..) => Some(k.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        sink.diffs_of(&key),
+        vec![
+            FileDiff {
+                path: "src/lib.rs".to_owned(),
+                patch: "@@ -1,2 +1,2 @@\n fn main() {\n-    old();\n+    new();\n".to_owned(),
+                added: 1,
+                removed: 1,
+            },
+            FileDiff {
+                path: "notes/new.txt".to_owned(),
+                patch: "--- /dev/null\n+++ b/notes/new.txt\n@@ -0,0 +1,2 @@\n+first\n+second\n\\ No newline at end of file\n".to_owned(),
+                added: 2,
+                removed: 0,
+            },
+        ]
+    );
+    assert!(sink.recorded().iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+        if k == "m-fa" && text == "decision=accept"
+    )));
+
+    // A file change whose changes are unknown, with only a reason, and a command approval with
+    // neither a command nor network access: nothing that is allowed can be shown, so they carry
+    // nothing (the engine refuses those unasked with its deny option: `decline`).
+    for scenario in ["file-approval-reason-only", "approval-nothing"] {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = Arc::clone(&seen);
+        let mut sink = RecordingSink::new();
+        sink.on_approval = Some(Box::new(move |_tool, detail, options, reply| {
+            *seen_cb.lock().unwrap() = Some(detail.to_owned());
+            let deny = options
+                .iter()
+                .find(|o| o.choice == ApprovalChoice::Deny)
+                .unwrap();
+            reply.send(ApprovalAnswer {
+                option_id: deny.id.clone(),
+                choice: ApprovalChoice::Deny,
+            });
+        }));
+        let end = provider.run_turn(
+            &h.request(scenario, Some("codex-thread-1"), AccessMode::Ask),
+            &sink,
+            &Stop::new(),
+        );
+        assert_eq!(end, TurnEnd::Completed, "{scenario}");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(""), "{scenario}");
+        let key = sink
+            .recorded()
+            .iter()
+            .find_map(|e| match e {
+                Recorded::Approval(k, ..) => Some(k.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(sink.diffs_of(&key).is_empty(), "{scenario}");
+        assert!(
+            sink.recorded().iter().any(|e| matches!(
+                e,
+                Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+                if k == "m-fa" && text == "decision=decline"
+            )),
+            "{scenario}"
+        );
+    }
 
     provider.shutdown();
 }
@@ -1502,8 +1658,7 @@ fn failed_turn_with_usage_limit_and_signed_out_and_stop_cancels_approval() {
     let mut sink_stop = RecordingSink::new();
     sink_stop.on_approval = Some(Box::new(move |tool, detail, _options, reply| {
         assert_eq!(tool, "Edit files");
-        assert!(detail.contains("a.txt"));
-        assert!(detail.contains("/etc"));
+        assert_eq!(detail, "grantRoot: /etc\nreason: outside root");
         drop(reply);
         stop_trigger.set();
     }));
@@ -1513,6 +1668,19 @@ fn failed_turn_with_usage_limit_and_signed_out_and_stop_cancels_approval() {
         &stop,
     );
     assert_eq!(end_stop, TurnEnd::Interrupted);
+    // The new file comes as its whole text and is shown as an exact diff.
+    let (_, stop_diffs) = sink_stop.approval_diffs.lock().unwrap()[0].clone();
+    assert_eq!(
+        stop_diffs,
+        vec![FileDiff {
+            path: "a.txt".to_owned(),
+            patch:
+                "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n++hi\n\\ No newline at end of file\n"
+                    .to_owned(),
+            added: 1,
+            removed: 0,
+        }]
+    );
     let sent = h.sent();
     assert!(sent.iter().any(|m| {
         m["id"].as_str().is_some_and(|s| s.starts_with("fapr-"))
@@ -2590,15 +2758,12 @@ fn a_command_approval_shows_the_extra_permissions_it_asks_for() {
     );
     assert_eq!(end, TurnEnd::Completed);
     let detail = seen.lock().unwrap().clone();
-    assert!(
-        detail.starts_with("curl example.com\nFolder: /tmp"),
-        "{detail}"
+    // The command and folder, the extra permissions, then every other field that says what is
+    // allowed, under the server's own names. The ids, the server's reading of the command and the
+    // rule change it proposes (which only a decision Relay never sends would apply) are left out.
+    assert_eq!(
+        detail,
+        "curl example.com\nFolder: /tmp\n\nAlso asks for these permissions:\n{\n  \"network\": {\n    \"enabled\": true\n  }\n}\n\nnetworkApprovalContext: {\"host\":\"example.com\",\"protocol\":\"https\"}\nenvironmentId: env-1\nreason: fetch the page"
     );
-    assert!(
-        detail.contains("Also asks for these permissions:"),
-        "{detail}"
-    );
-    assert!(detail.contains("\"network\""), "{detail}");
-    assert!(!detail.contains("fileSystem"), "{detail}");
     provider.shutdown();
 }

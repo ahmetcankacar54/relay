@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+pub use crate::engine::MAX_APPROVAL_SHOWN;
+use crate::model::FileDiff;
+
 /// How long a question waits for the owner before the answer is no.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
-/// The longest action a question can show. A longer one is refused unasked: the owner must
-/// never allow something whose end they could not read.
+/// The longest action a question of the old `relay remote` page ([`ask`]) can show. A longer one
+/// is refused unasked: the owner must never allow something whose end they could not read. The
+/// sessions engine uses [`MAX_APPROVAL_SHOWN`] instead.
 pub const MAX_DETAIL: usize = 8000;
 
 /// Answer written by the sessions engine for a host-mode permission question.
@@ -52,6 +56,69 @@ pub fn visible(text: &str) -> String {
         }
     }
     out
+}
+
+/// Like [`visible`], but keeps the whitespace at either end: for a diff's path and patch, whose
+/// every byte counts (a patch's last line may be an added line of spaces, a file name may start
+/// with one).
+pub fn visible_whole(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push(TAB_MARK),
+            c if is_hidden(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The diffs as the owner must see them: each path and patch through [`visible_whole`].
+pub fn visible_diffs(diffs: Vec<FileDiff>) -> Vec<FileDiff> {
+    diffs
+        .into_iter()
+        .map(|diff| FileDiff {
+            path: visible_whole(&diff.path),
+            patch: visible_whole(&diff.patch),
+            ..diff
+        })
+        .collect()
+}
+
+/// Why an approval cannot be shown whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unshowable {
+    /// It has nothing to show.
+    Nothing,
+    /// It is longer than [`MAX_APPROVAL_SHOWN`].
+    TooLarge,
+}
+
+/// Why an approval whose `detail` and `diffs` are already visible ([`visible`],
+/// [`visible_diffs`]) cannot be shown whole, or `None` when it can: something to show, and no more
+/// than [`MAX_APPROVAL_SHOWN`] bytes of it.
+pub fn unshowable(detail: &str, diffs: &[FileDiff]) -> Option<Unshowable> {
+    let empty = detail.is_empty()
+        && diffs
+            .iter()
+            .all(|diff| diff.path.is_empty() && diff.patch.is_empty());
+    let size = diffs.iter().fold(detail.len(), |size, diff| {
+        size.saturating_add(diff.path.len())
+            .saturating_add(diff.patch.len())
+    });
+    if empty {
+        Some(Unshowable::Nothing)
+    } else if size > MAX_APPROVAL_SHOWN {
+        Some(Unshowable::TooLarge)
+    } else {
+        None
+    }
+}
+
+/// Whether an approval whose `detail` and `diffs` are already visible can be shown whole
+/// ([`unshowable`] has nothing against it).
+pub fn shown_whole(detail: &str, diffs: &[FileDiff]) -> bool {
+    unshowable(detail, diffs).is_none()
 }
 
 /// Like [`visible`], but stops once `max_chars` visible characters have been accumulated so a huge
@@ -210,28 +277,41 @@ pub fn ask(
     answer
 }
 
+/// `input` cut just past [`MAX_APPROVAL_SHOWN`] bytes, on a character boundary, so whoever reads
+/// it can still tell that it was longer than an approval may show.
+pub fn cut_input(input: &str) -> &str {
+    if input.len() <= MAX_APPROVAL_SHOWN + 1 {
+        return input;
+    }
+    let mut end = MAX_APPROVAL_SHOWN + 1;
+    while !input.is_char_boundary(end) {
+        end += 1;
+    }
+    &input[..end]
+}
+
 /// Host-mode counterpart to [`ask`] used when the sessions engine owns the turn.
 ///
-/// Always writes `<id>.request.json`—even when `detail` is empty or longer than [`MAX_DETAIL`]—so
-/// the engine can refuse unshowable actions itself and show the owner why. Actions longer than
-/// [`MAX_DETAIL`] are cut to `MAX_DETAIL + 1` visible characters before being written.
+/// Writes `<id>.request.json` with the tool's name and its raw input (`input`, JSON text) and
+/// decides nothing about what to show: the engine turns the input into the approval's text and
+/// diffs, and refuses unasked what it cannot show whole. An input longer than
+/// [`MAX_APPROVAL_SHOWN`] bytes is written cut just past it ([`cut_input`]); it can never be shown.
 pub fn ask_host(
     dir: &Path,
     tool: &str,
-    detail: &str,
+    input: &str,
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> Option<Answer> {
     if !dir.is_dir() {
         return None;
     }
-    let detail = visible_capped(detail, MAX_DETAIL + 1);
     let id = uuid::Uuid::new_v4().simple().to_string();
     let (request, decision) = (
         dir.join(format!("{id}.request.json")),
         dir.join(format!("{id}.decision")),
     );
-    let question = json!({ "tool": visible(tool), "detail": detail });
+    let question = json!({ "tool": visible(tool), "input": cut_input(input) });
     let temp = dir.join(format!(".{id}.request.tmp"));
     let written =
         std::fs::write(&temp, question.to_string()).and_then(|()| std::fs::rename(&temp, &request));

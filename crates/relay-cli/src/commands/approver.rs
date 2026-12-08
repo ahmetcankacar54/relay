@@ -60,27 +60,6 @@ fn detail(input: &Value) -> String {
     }
 }
 
-/// Host mode: the shell tool shows its command (and one more line when it runs in the background
-/// or has a time limit); every other tool shows its whole input, since any field may matter.
-fn host_detail(tool: &str, input: &Value) -> String {
-    if tool == "Bash"
-        && let Some(command) = input.get("command").and_then(Value::as_str)
-    {
-        let mut notes = Vec::new();
-        if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-            notes.push("Runs in the background.".to_owned());
-        }
-        if let Some(timeout) = input.get("timeout").filter(|t| !t.is_null()) {
-            notes.push(format!("Time limit: {timeout} ms."));
-        }
-        if notes.is_empty() {
-            return command.to_string();
-        }
-        return format!("{command}\n{}", notes.join(" "));
-    }
-    serde_json::to_string_pretty(input).unwrap_or_default()
-}
-
 /// Whether the process `pid` is gone for sure. Where that cannot be asked cheaply, it never is.
 fn host_gone(pid: u32) -> bool {
     #[cfg(unix)]
@@ -132,13 +111,10 @@ impl Tools for Approver {
         if self.host_mode {
             let host_pid = self.host_pid;
             let host_left = move || host_pid.is_some_and(host_gone);
-            let answer = ask_host(
-                dir,
-                tool,
-                &host_detail(tool, &arguments["input"]),
-                self.timeout,
-                &host_left,
-            );
+            // Host mode passes the tool's raw input on: the sessions engine decides what the
+            // owner sees (text and diffs) and refuses what it cannot show whole.
+            let input = serde_json::to_string(&arguments["input"]).unwrap_or_default();
+            let answer = ask_host(dir, tool, &input, self.timeout, &host_left);
             return Ok(match answer {
                 Some(Answer::Allow) => Value::String(json!({ "behavior": "allow" }).to_string()),
                 Some(Answer::Deny) => deny("The owner said no."),
@@ -176,52 +152,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_mode_shows_the_command_for_bash_and_the_whole_input_for_other_tools() {
-        assert_eq!(
-            host_detail(
-                "Bash",
-                &json!({ "command": "cargo test", "description": "Run tests" })
-            ),
-            "cargo test"
-        );
-        assert_eq!(
-            host_detail(
-                "Bash",
-                &json!({ "command": "npm run dev", "run_in_background": true })
-            ),
-            "npm run dev\nRuns in the background."
-        );
-        assert_eq!(
-            host_detail(
-                "Bash",
-                &json!({ "command": "sleep 5", "timeout": 600000, "run_in_background": true })
-            ),
-            "sleep 5\nRuns in the background. Time limit: 600000 ms."
-        );
-        assert_eq!(
-            host_detail(
-                "Bash",
-                &json!({ "command": "ls", "run_in_background": false })
-            ),
-            "ls"
-        );
-
-        // Another tool with a `command` field shows every field, not only the command.
+    fn the_old_path_shows_a_command_field_alone() {
         let other = json!({ "command": "status", "server": "prod", "force": true });
-        let shown = host_detail("mcp__deploy__run", &other);
-        assert_eq!(shown, serde_json::to_string_pretty(&other).unwrap());
-        assert!(shown.contains("\"server\": \"prod\""));
-        assert!(shown.contains("\"force\": true"));
-
-        // A shell call without a command string is shown whole as well.
-        let odd = json!({ "cmd": "ls" });
-        assert_eq!(
-            host_detail("Bash", &odd),
-            serde_json::to_string_pretty(&odd).unwrap()
-        );
-
-        // The old `relay remote` path is unchanged: a `command` field is shown alone.
         assert_eq!(detail(&other), "status");
+        let odd = json!({ "cmd": "ls" });
+        assert_eq!(detail(&odd), serde_json::to_string_pretty(&odd).unwrap());
     }
 
     #[cfg(unix)]
