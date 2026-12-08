@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 
-use crate::io::{Env, env_get};
+use crate::env::{Env, env_get};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
 /// The MCP server and tool a Claude Code turn asks for permission through.

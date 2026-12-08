@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::approval::{ANSWER_TIMEOUT, ask};
 use crate::delegate::{Access, Listed, Live, Outcome, end, is_session_id, spawn_piped};
-use crate::io::Env;
+use crate::env::Env;
 
 /// The protocol version this client speaks.
 const PROTOCOL: u64 = 1;

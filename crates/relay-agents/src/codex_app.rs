@@ -24,7 +24,7 @@ use crate::approval;
 use crate::delegate::{
     Access, Listed, Live, Outcome, Request, end, is_effort, is_model, spawn_piped,
 };
-use crate::io::Env;
+use crate::env::Env;
 
 /// How long the server has to answer the first request before it counts as unusable.
 const HANDSHAKE: Duration = Duration::from_secs(30);
