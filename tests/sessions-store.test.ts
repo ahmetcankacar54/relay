@@ -1289,3 +1289,189 @@ test("demo client queues while running, removes queued entries, and transitions 
     seeded.shutdown();
   }
 });
+
+test("a late thread.open answer or error after thread-remove does not restore the removed thread", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { title: "Doomed" });
+  const t2 = makeThread("t2", "p1", { title: "Other" });
+  let resolveOpen!: (res: SessionsMethods["thread.open"]["result"]) => void;
+  let rejectOpen!: (err: unknown) => void;
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1, t2],
+    cursor: { epoch: "e1", seq: 10 },
+  }));
+  script.on(
+    "thread.open",
+    () =>
+      new Promise((resolve, reject) => {
+        resolveOpen = resolve;
+        rejectOpen = reject;
+      }),
+  );
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    // 1. thread-remove arrives while thread.open is in flight, then the late answer arrives.
+    const opening = store.openThread("t1");
+    assert.equal(store.getSnapshot().openThreadId, "t1");
+
+    script.push([
+      { epoch: "e1", seq: 11, prev: 10, op: "thread-remove", id: "t1" },
+    ]);
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+    assert.deepEqual(
+      store.getSnapshot().threads.map((t) => t.id),
+      ["t2"],
+    );
+
+    resolveOpen({
+      thread: t1,
+      items: [
+        {
+          id: "late-item",
+          threadId: "t1",
+          seq: 1,
+          turn: 1,
+          status: "completed",
+          type: "assistant-message",
+          text: "ghost",
+          truncated: false,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 10 },
+    });
+    await opening;
+    await flush();
+
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+    assert.deepEqual(
+      store.getSnapshot().threads.map((t) => t.id),
+      ["t2"],
+    );
+
+    // 2. Same when the late thread.open rejects after thread-remove.
+    const openingErr = store.openThread("t2");
+    script.push([
+      { epoch: "e1", seq: 12, prev: 11, op: "thread-remove", id: "t2" },
+    ]);
+    rejectOpen(new SessionsError("not-found", "Thread gone"));
+    await openingErr;
+    await flush();
+
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+    assert.deepEqual(store.getSnapshot().threads, []);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("a late loadEarlier answer after thread-remove does not restore the thread, and a remove after an answer still removes", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { title: "One" });
+  const t2 = makeThread("t2", "p1", { title: "Two" });
+  let resolveEarlier!: (res: SessionsMethods["thread.open"]["result"]) => void;
+
+  const item2: Item = {
+    id: "i2",
+    threadId: "t1",
+    seq: 2,
+    turn: 1,
+    status: "completed",
+    type: "assistant-message",
+    text: "newer",
+    truncated: false,
+    createdAt: 2000,
+    updatedAt: 2000,
+  };
+  const item1: Item = {
+    id: "i1",
+    threadId: "t1",
+    seq: 1,
+    turn: 1,
+    status: "completed",
+    type: "user-message",
+    text: "older",
+    attachments: [],
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1, t2],
+    cursor: { epoch: "e1", seq: 10 },
+  }));
+  script.on("thread.open", (params) => {
+    if (params.before !== undefined) {
+      return new Promise((resolve) => {
+        resolveEarlier = resolve;
+      });
+    }
+    const thread = params.id === "t1" ? t1 : t2;
+    return {
+      thread,
+      items: params.id === "t1" ? [item2] : [],
+      queued: [],
+      more: params.id === "t1",
+      cursor: { epoch: "e1", seq: 10 },
+    };
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    await store.openThread("t1");
+    assert.equal(store.getSnapshot().openThread?.id, "t1");
+
+    // Start loadEarlier, deliver thread-remove before the answer, then resolve the answer.
+    const loading = store.loadEarlier();
+    assert.equal(store.getSnapshot().openThread?.loadingMore, true);
+
+    script.push([
+      { epoch: "e1", seq: 11, prev: 10, op: "thread-remove", id: "t1" },
+    ]);
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+
+    resolveEarlier({
+      thread: t1,
+      items: [item1],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 10 },
+    });
+    await loading;
+    await flush();
+
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+    assert.deepEqual(
+      store.getSnapshot().threads.map((t) => t.id),
+      ["t2"],
+    );
+
+    // Open t2, let the answer land first, then deliver thread-remove: t2 is removed.
+    await store.openThread("t2");
+    assert.equal(store.getSnapshot().openThreadId, "t2");
+    assert.equal(store.getSnapshot().openThread?.id, "t2");
+
+    script.push([
+      { epoch: "e1", seq: 12, prev: 11, op: "thread-remove", id: "t2" },
+    ]);
+    assert.equal(store.getSnapshot().openThreadId, undefined);
+    assert.equal(store.getSnapshot().openThread, undefined);
+    assert.deepEqual(store.getSnapshot().threads, []);
+  } finally {
+    store.dispose();
+  }
+});

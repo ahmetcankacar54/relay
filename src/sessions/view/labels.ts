@@ -10,7 +10,7 @@ import type {
   ThreadState,
 } from "../../../shared/sessions";
 import { clockLocative } from "../../../shared/tr-dative";
-import type { Locale, T } from "@/data/i18n";
+import type { Locale, MessageId, T } from "@/data/i18n";
 import { formatClock } from "@/lib/time";
 
 export function accessModeLabel(mode: AccessMode, t: T): string {
@@ -30,21 +30,41 @@ export function accessModeLabel(mode: AccessMode, t: T): string {
   }
 }
 
-export function accessModeNote(mode: AccessMode, t: T): string {
-  switch (mode) {
-    case "read":
-      return t("sessions.accessReadNote");
-    case "ask":
-      return t("sessions.accessAskNote");
-    case "edit":
-      return t("sessions.accessEditNote");
-    case "auto":
-      return t("sessions.accessAutoNote");
-    case "full":
-      return t("sessions.accessFullNote");
-    case "refuse":
-      return t("sessions.accessRefuseNote");
-  }
+const ACCESS_NOTE_KEYS: Record<
+  Agent,
+  Partial<Record<AccessMode, MessageId>>
+> = {
+  claude: {
+    read: "sessions.accessNote.claude.read",
+    ask: "sessions.accessNote.claude.ask",
+    edit: "sessions.accessNote.claude.edit",
+    auto: "sessions.accessNote.claude.auto",
+    full: "sessions.accessNote.claude.full",
+    refuse: "sessions.accessNote.claude.refuse",
+  },
+  codex: {
+    read: "sessions.accessNote.codex.read",
+    ask: "sessions.accessNote.codex.ask",
+    edit: "sessions.accessNote.codex.edit",
+    auto: "sessions.accessNote.codex.auto",
+    full: "sessions.accessNote.codex.full",
+  },
+  antigravity: {
+    read: "sessions.accessNote.antigravity.read",
+    ask: "sessions.accessNote.antigravity.ask",
+    edit: "sessions.accessNote.antigravity.edit",
+    auto: "sessions.accessNote.antigravity.auto",
+    full: "sessions.accessNote.antigravity.full",
+  },
+};
+
+export function accessModeNote(
+  agent: Agent,
+  mode: AccessMode,
+  t: T,
+): string | undefined {
+  const key = ACCESS_NOTE_KEYS[agent]?.[mode];
+  return key ? t(key) : undefined;
 }
 
 export function enforcerNote(by: Enforcer, t: T): string {
@@ -62,8 +82,14 @@ export function enforcerNote(by: Enforcer, t: T): string {
   }
 }
 
-export function accessOfferNote(offer: AccessOffer, t: T): string {
-  return `${accessModeNote(offer.mode, t)} · ${enforcerNote(offer.by, t)}`;
+export function accessOfferNote(
+  agent: Agent,
+  offer: AccessOffer,
+  t: T,
+): string {
+  const note = accessModeNote(agent, offer.mode, t);
+  const enforcer = enforcerNote(offer.by, t);
+  return note ? `${note} · ${enforcer}` : enforcer;
 }
 
 export function effortLabel(effort: string, t: T): string {

@@ -15,6 +15,7 @@ export interface SessionsClient {
   pickFolder?(): Promise<string | undefined>; // absent where folders cannot be picked
   openExternal?(url: string): void; // absent where links cannot be opened
   openPage?(page: "hesaplar"): void; // absent outside the app
+  homeDir?: string; // absent outside desktop or when unknown
 }
 
 export class SessionsError extends Error {

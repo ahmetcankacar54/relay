@@ -1,5 +1,6 @@
 import type { Item, Thread } from "../../../shared/sessions";
 import type { T } from "@/data/i18n";
+import { partitionProjectFiles } from "./paths";
 import { isActiveThreadState } from "./threads";
 
 export type WorkItem = Extract<
@@ -125,6 +126,7 @@ export function formatWorkSummary(
   summary: Extract<Item, { type: "turn-summary" }> | undefined,
   items: readonly WorkItem[],
   t: T,
+  projectPath?: string,
 ): string {
   if (summary) {
     const parts = [
@@ -134,7 +136,18 @@ export function formatWorkSummary(
       parts.push(t("sessions.stepCount", { count: summary.steps }));
     }
     if (summary.files.length > 0) {
-      parts.push(t("sessions.fileCount", { count: summary.files.length }));
+      const { inside, outside } = partitionProjectFiles(
+        summary.files,
+        projectPath,
+      );
+      if (inside.length > 0) {
+        parts.push(t("sessions.fileCount", { count: inside.length }));
+      }
+      if (outside.length > 0) {
+        parts.push(
+          t("sessions.outsideProjectCount", { count: outside.length }),
+        );
+      }
     }
     return parts.join(" · ");
   }

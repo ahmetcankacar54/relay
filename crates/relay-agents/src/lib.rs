@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod agy_acp;
 pub mod api;
 pub mod approval;
+pub mod changes;
 pub mod codex_app;
 pub mod delegate;
 pub mod engine;

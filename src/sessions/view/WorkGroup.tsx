@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/collapsible";
 import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { formatDisplayPath, formatStepTitle } from "../lib/paths";
 import {
   formatWorkSummary,
   type WorkGroupEntry,
@@ -88,16 +89,29 @@ function StepStateIcon({ status, t }: { status: Item["status"]; t: T }) {
   );
 }
 
-function DiffBlock({ diff }: { diff: FileDiff }) {
+function DiffBlock({
+  diff,
+  projectPath,
+  homeDir,
+}: {
+  diff: FileDiff;
+  projectPath?: string;
+  homeDir?: string;
+}) {
   const lines = diff.patch.split(/\r?\n/);
+  const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
   return (
     <div
       data-slot="step-diff"
       className="overflow-hidden rounded-sm border border-border bg-card"
     >
       <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
-        <span className="min-w-0 truncate font-mono text-foreground">
-          {diff.path}
+        <span
+          data-slot="diff-path"
+          title={formatted.tooltip}
+          className="min-w-0 truncate font-mono text-foreground"
+        >
+          {formatted.display}
         </span>
         <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
           <span className="text-ok-foreground">+{diff.added}</span>
@@ -131,9 +145,13 @@ function DiffBlock({ diff }: { diff: FileDiff }) {
 export function StepRow({
   item,
   defaultOpen = false,
+  projectPath,
+  homeDir,
 }: {
   item: Extract<Item, { type: "tool-call" }>;
   defaultOpen?: boolean;
+  projectPath?: string;
+  homeDir?: string;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
@@ -141,6 +159,12 @@ export function StepRow({
   const hasInput = item.input !== undefined && item.input.length > 0;
   const hasDiffs = item.diffs.length > 0;
   const hasDetails = hasInput || hasOutput || hasDiffs || item.truncated;
+  const formattedTitle = formatStepTitle(
+    item.title,
+    item.tool,
+    projectPath,
+    homeDir,
+  );
 
   if (!hasDetails) {
     return (
@@ -150,12 +174,13 @@ export function StepRow({
       >
         <ToolKindIcon tool={item.tool} />
         <span
+          title={formattedTitle.tooltip}
           className={cn(
             "min-w-0 flex-1 truncate",
             item.tool === "command" && "font-mono",
           )}
         >
-          {item.title}
+          {formattedTitle.text}
         </span>
         <StepStateIcon status={item.status} t={t} />
       </div>
@@ -183,12 +208,13 @@ export function StepRow({
           />
           <ToolKindIcon tool={item.tool} />
           <span
+            title={formattedTitle.tooltip}
             className={cn(
               "min-w-0 flex-1 truncate",
               item.tool === "command" && "font-mono",
             )}
           >
-            {item.title}
+            {formattedTitle.text}
           </span>
           <StepStateIcon status={item.status} t={t} />
         </button>
@@ -197,7 +223,12 @@ export function StepRow({
         {hasDiffs && (
           <div className="flex flex-col gap-2">
             {item.diffs.map((diff, index) => (
-              <DiffBlock key={`${diff.path}-${index}`} diff={diff} />
+              <DiffBlock
+                key={`${diff.path}-${index}`}
+                diff={diff}
+                projectPath={projectPath}
+                homeDir={homeDir}
+              />
             ))}
           </div>
         )}
@@ -337,10 +368,20 @@ export function PlanCard({ item }: { item: Extract<Item, { type: "plan" }> }) {
   );
 }
 
-function WorkItemRow({ item }: { item: WorkItem }) {
+function WorkItemRow({
+  item,
+  projectPath,
+  homeDir,
+}: {
+  item: WorkItem;
+  projectPath?: string;
+  homeDir?: string;
+}) {
   switch (item.type) {
     case "tool-call":
-      return <StepRow item={item} />;
+      return (
+        <StepRow item={item} projectPath={projectPath} homeDir={homeDir} />
+      );
     case "reasoning":
       return <ReasoningRow item={item} />;
     case "plan":
@@ -348,7 +389,15 @@ function WorkItemRow({ item }: { item: WorkItem }) {
   }
 }
 
-export function WorkGroup({ entry }: { entry: WorkGroupEntry }) {
+export function WorkGroup({
+  entry,
+  projectPath,
+  homeDir,
+}: {
+  entry: WorkGroupEntry;
+  projectPath?: string;
+  homeDir?: string;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(!entry.finished);
   const prevFinished = useRef(entry.finished);
@@ -361,7 +410,7 @@ export function WorkGroup({ entry }: { entry: WorkGroupEntry }) {
   }, [entry.finished]);
 
   const summaryLine = entry.finished
-    ? formatWorkSummary(entry.summary, entry.items, t)
+    ? formatWorkSummary(entry.summary, entry.items, t, projectPath)
     : t("sessions.stateRunning");
 
   return (
@@ -389,7 +438,12 @@ export function WorkGroup({ entry }: { entry: WorkGroupEntry }) {
       </CollapsibleTrigger>
       <CollapsibleContent className="mt-1 flex flex-col gap-1 border-l border-border pl-2.5">
         {entry.items.map((item) => (
-          <WorkItemRow key={item.id} item={item} />
+          <WorkItemRow
+            key={item.id}
+            item={item}
+            projectPath={projectPath}
+            homeDir={homeDir}
+          />
         ))}
       </CollapsibleContent>
     </Collapsible>

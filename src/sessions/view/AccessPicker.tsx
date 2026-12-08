@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown, ShieldAlert } from "lucide-react";
-import type { AccessMode, AccessOffer } from "../../../shared/sessions";
+import type { AccessMode, AccessOffer, Agent } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -16,12 +16,14 @@ import { accessModeLabel, accessOfferNote } from "./labels";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
 
 export interface AccessPickerContentProps {
+  agent: Agent;
   offers: readonly AccessOffer[];
   value: AccessMode;
   onChoose: (mode: AccessMode) => void;
 }
 
 export function AccessPickerContent({
+  agent,
   offers,
   value,
   onChoose,
@@ -87,7 +89,7 @@ export function AccessPickerContent({
                 {accessModeLabel(offer.mode, t)}
               </div>
               <p className="mt-0.5 text-2xs text-muted-foreground">
-                {accessOfferNote(offer, t)}
+                {accessOfferNote(agent, offer, t)}
               </p>
             </div>
             <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
@@ -169,6 +171,7 @@ export function FullAccessDialog({
 }
 
 export interface AccessPickerProps {
+  agent: Agent;
   offers: readonly AccessOffer[];
   value: AccessMode;
   returnMode: AccessMode;
@@ -178,6 +181,7 @@ export interface AccessPickerProps {
 }
 
 export function AccessPicker({
+  agent,
   offers,
   value,
   returnMode,
@@ -238,6 +242,7 @@ export function AccessPicker({
         popoverClassName="w-80 max-w-[calc(100vw-2rem)]"
       >
         <AccessPickerContent
+          agent={agent}
           offers={offers}
           value={value}
           onChoose={(mode) => {

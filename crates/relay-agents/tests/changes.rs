@@ -1,0 +1,501 @@
+//! `changes::read` on real repositories made here: what it lists, and what it never reads or runs.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use relay_agents::changes::{self, ChangeStatus, ChangedFile, Changes, MAX_DIFF, MAX_FILES};
+use relay_agents::env::Env;
+use tempfile::TempDir;
+
+/// A temporary folder with an empty configuration file, so that git made by a test reads no
+/// configuration of the computer's.
+struct Scratch {
+    dir: TempDir,
+    empty: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        Self { dir, empty }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// Runs git in `dir` as a test's own setup, with a fixed author and no outside configuration.
+    fn git(&self, dir: &Path, args: &[&str]) {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", &self.empty)
+            .env("GIT_CONFIG_SYSTEM", &self.empty)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// A repository with one commit of `files`.
+    fn repo(&self, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let repo = self.path(name);
+        self.git(&repo, &["init", "-q"]);
+        for (file, content) in files {
+            write(&repo.join(file), content);
+        }
+        self.git(&repo, &["add", "-A"]);
+        self.git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        repo
+    }
+}
+
+fn write(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+/// Adds lines to the repository's own configuration file, as an agent writing there would.
+fn configure(repo: &Path, text: &str) {
+    use std::io::Write;
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(repo.join(".git/config"))
+        .unwrap();
+    writeln!(config, "{text}").unwrap();
+}
+
+fn env() -> Env {
+    std::env::vars().collect()
+}
+
+fn read(folder: &Path) -> Changes {
+    changes::read(folder, &env())
+}
+
+fn file<'a>(changes: &'a Changes, path: &str) -> &'a ChangedFile {
+    changes
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not listed in {:#?}", changes.files))
+}
+
+fn not_repository() -> Changes {
+    Changes::default()
+}
+
+fn hidden() -> Changes {
+    Changes {
+        repository: true,
+        hidden: true,
+        ..Changes::default()
+    }
+}
+
+#[test]
+fn each_kind_of_change_is_listed_with_its_status_and_counts() {
+    let s = Scratch::new();
+    let repo = s.repo(
+        "repo",
+        &[
+            ("modified.txt", b"one\ntwo\nthree\n"),
+            ("deleted.txt", b"a\nb\n"),
+            ("before.txt", b"1\n2\n3\n4\n5\n6\n7\n8\n"),
+            ("with space.txt", b"x\n"),
+            ("image.bin", b"\0\x01\x02binary\0"),
+        ],
+    );
+    write(&repo.join("modified.txt"), b"one\nTWO\nthree\nfour\n");
+    std::fs::remove_file(repo.join("deleted.txt")).unwrap();
+    s.git(&repo, &["mv", "before.txt", "after.txt"]);
+    write(&repo.join("after.txt"), b"1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&repo.join("added.txt"), b"new\nfile\n");
+    s.git(&repo, &["add", "added.txt"]);
+    write(&repo.join("untracked.txt"), b"never\nopened\n");
+    write(&repo.join("with space.txt"), b"x\ny\n");
+    write(&repo.join("dir/çay ü.txt"), b"tea\n");
+    s.git(&repo, &["add", "dir/çay ü.txt"]);
+    write(&repo.join("image.bin"), b"\0\x03\x04other\0");
+
+    let changes = read(&repo);
+    assert!(changes.repository && !changes.hidden && !changes.truncated);
+    let expect = |path: &str, status, old: Option<&str>, added, removed| {
+        let f = file(&changes, path);
+        assert_eq!(
+            (f.status, f.old_path.as_deref(), f.added, f.removed),
+            (status, old, added, removed),
+            "{path}"
+        );
+    };
+    expect(
+        "modified.txt",
+        ChangeStatus::Modified,
+        None,
+        Some(2),
+        Some(1),
+    );
+    expect("deleted.txt", ChangeStatus::Deleted, None, Some(0), Some(2));
+    expect(
+        "after.txt",
+        ChangeStatus::Renamed,
+        Some("before.txt"),
+        Some(1),
+        Some(0),
+    );
+    expect("added.txt", ChangeStatus::Added, None, Some(2), Some(0));
+    expect("untracked.txt", ChangeStatus::Untracked, None, None, None);
+    expect(
+        "with space.txt",
+        ChangeStatus::Modified,
+        None,
+        Some(1),
+        Some(0),
+    );
+    expect("dir/çay ü.txt", ChangeStatus::Added, None, Some(1), Some(0));
+    expect("image.bin", ChangeStatus::Modified, None, None, None);
+    assert_eq!(changes.files.len(), 8, "{:#?}", changes.files);
+    assert!(changes.diff.contains("+TWO"), "{}", changes.diff);
+    assert!(changes.diff.contains("rename from before.txt"));
+    assert!(changes.diff.contains("+tea"));
+    assert!(
+        !changes.diff.contains("never"),
+        "an untracked file was read"
+    );
+}
+
+#[test]
+fn a_repository_without_a_commit_shows_the_work_tree() {
+    let s = Scratch::new();
+    let repo = s.path("fresh");
+    s.git(&repo, &["init", "-q"]);
+    write(&repo.join("a.txt"), b"one\n");
+    s.git(&repo, &["add", "a.txt"]);
+    write(&repo.join("a.txt"), b"one\ntwo\n");
+    let changes = read(&repo);
+    assert!(changes.repository && !changes.hidden);
+    assert_eq!(file(&changes, "a.txt").status, ChangeStatus::Added);
+    assert!(changes.diff.contains("+two"), "{}", changes.diff);
+}
+
+#[test]
+fn only_a_folder_that_is_itself_a_repository_is_read() {
+    let s = Scratch::new();
+    assert_eq!(read(&s.path("plain")), not_repository());
+    assert_eq!(read(&s.path("missing/folder")), not_repository());
+
+    let parent = s.repo("parent", &[("secret.txt", b"above\n")]);
+    write(&parent.join("secret.txt"), b"changed above\n");
+    let inside = parent.join("inside");
+    write(&inside.join("a.txt"), b"x\n");
+    assert_eq!(read(&inside), not_repository());
+
+    // A `.git` file pointing at a repository elsewhere, as a linked work tree has.
+    let linked = s.path("linked");
+    write(
+        &linked.join(".git"),
+        format!("gitdir: {}\n", parent.join(".git").display()).as_bytes(),
+    );
+    assert_eq!(read(&linked), hidden());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_folder_that_is_a_symbolic_link_is_not_followed() {
+    let s = Scratch::new();
+    let elsewhere = s.repo("elsewhere", &[("a.txt", b"one\n")]);
+    write(&elsewhere.join("a.txt"), b"two\n");
+    let folder = s.path("folder");
+    std::os::unix::fs::symlink(elsewhere.join(".git"), folder.join(".git")).unwrap();
+    assert_eq!(read(&folder), hidden());
+}
+
+#[test]
+fn a_repository_whose_own_configuration_runs_something_is_not_read() {
+    let s = Scratch::new();
+    let marker = s.dir.path().join("ran");
+    let touch = format!("touch '{}'", marker.display());
+    let settings = [
+        format!("[filter \"x\"]\n\tclean = {touch}; cat\n\tsmudge = {touch}; cat"),
+        format!("[diff \"x\"]\n\ttextconv = {touch}; cat"),
+        format!("[diff \"x\"]\n\tcommand = {touch}"),
+        format!("[core]\n\tfsmonitor = {touch}"),
+        "[core]\n\thooksPath = hooks-elsewhere".to_owned(),
+        format!("[core]\n\tsshCommand = {touch}"),
+        format!("[include]\n\tpath = {}", s.empty.display()),
+        format!("[includeIf \"gitdir:/\"]\n\tpath = {}", s.empty.display()),
+    ];
+    for (n, setting) in settings.iter().enumerate() {
+        let repo = s.repo(&format!("r{n}"), &[("a.txt", b"one\n")]);
+        write(&repo.join(".gitattributes"), b"* filter=x diff=x\n");
+        write(&repo.join("a.txt"), b"two\n");
+        configure(&repo, setting);
+        assert_eq!(read(&repo), hidden(), "{setting}");
+        assert!(!marker.exists(), "{setting} was run");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_that_fails_is_cut_or_runs_late_hides_the_repository() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+
+    // Too many names to read whole.
+    let many: String = (0..2_000)
+        .map(|n| format!("[x \"{n:0>40}\"]\n\tk = v\n"))
+        .collect();
+    configure(&repo, &many);
+    assert_eq!(read(&repo), hidden());
+
+    let repo = s.repo("other", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+    let real = real_git();
+    let failing = fake_git(&s, "failing", &real, r#"*" config "*) exit 1;;"#);
+    assert_eq!(changes::read(&repo, &failing), hidden());
+    let slow = fake_git(&s, "slow", &real, r#"*" config "*) sleep 5;;"#);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        changes::read_within(&repo, &slow, Duration::from_millis(800)),
+        hidden()
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_time_limit_covers_the_whole_answer() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+    let real = real_git();
+    // Each call takes a while; together they take longer than the answer may.
+    let slow = fake_git(&s, "slow", &real, r#"*" diff "*) sleep 1;;"#);
+    let started = std::time::Instant::now();
+    let changes = changes::read_within(&repo, &slow, Duration::from_millis(1_500));
+    assert!(started.elapsed() < Duration::from_millis(2_500));
+    assert!(changes.repository && !changes.hidden && changes.truncated);
+    assert_eq!(file(&changes, "a.txt").status, ChangeStatus::Modified);
+    assert_eq!(changes.diff, "");
+}
+
+#[test]
+fn submodules_and_nested_repositories_are_not_entered() {
+    let s = Scratch::new();
+    let marker = s.dir.path().join("ran");
+    let lib = s.repo("lib", &[("lib.txt", b"lib\n")]);
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    s.git(
+        &repo,
+        &["submodule", "add", "-q", lib.to_str().unwrap(), "sub"],
+    );
+    s.git(&repo, &["commit", "-q", "-m", "sub"]);
+    write(&repo.join("sub/lib.txt"), b"changed inside\n");
+    // A nested repository, never added, whose own filter would leave the marker.
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    s.git(&nested, &["init", "-q"]);
+    write(&nested.join("inner.txt"), b"inner\n");
+    write(&nested.join(".gitattributes"), b"* filter=x\n");
+    configure(
+        &nested,
+        &format!(
+            "[filter \"x\"]\n\tclean = touch '{}'; cat",
+            marker.display()
+        ),
+    );
+
+    let changes = read(&repo);
+    assert!(changes.repository && !changes.hidden);
+    let paths: Vec<&str> = changes.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["nested/"], "{changes:#?}");
+    assert!(!changes.diff.contains("changed inside"));
+    assert!(!marker.exists(), "the nested repository's filter was run");
+}
+
+#[test]
+fn a_diff_over_the_cap_is_cut() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("big.txt", b"start\n")]);
+    let line = "x".repeat(99);
+    let big: String = (0..(MAX_DIFF / 100 + 100))
+        .map(|n| format!("{line}{}\n", n % 10))
+        .collect();
+    write(&repo.join("big.txt"), big.as_bytes());
+    let changes = read(&repo);
+    assert!(changes.truncated);
+    assert!(changes.diff.len() <= MAX_DIFF);
+    assert!(changes.diff.len() > MAX_DIFF - 4096);
+    assert_eq!(file(&changes, "big.txt").status, ChangeStatus::Modified);
+}
+
+#[test]
+fn more_files_than_the_list_holds_are_cut() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[]);
+    for n in 0..=MAX_FILES {
+        write(&repo.join(format!("f{n:04}.txt")), b"");
+    }
+    let changes = read(&repo);
+    assert_eq!(changes.files.len(), MAX_FILES);
+    assert!(changes.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_external_diffs_and_outside_settings_are_never_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new();
+    let marker = s.dir.path().join("ran");
+    let script = s.dir.path().join("mark.sh");
+    write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+    );
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = s.repo("repo", &[("a.txt", b"one\n"), ("b.txt", b"same\n")]);
+    for hook in ["post-index-change", "pre-commit", "post-checkout"] {
+        let path = repo.join(".git/hooks").join(hook);
+        std::fs::copy(&script, &path).unwrap();
+    }
+    // The index is out of date for b.txt, so a status that wrote it would run the hook.
+    std::thread::sleep(Duration::from_millis(1_100));
+    write(&repo.join("b.txt"), b"same\n");
+    write(&repo.join("a.txt"), b"two\n");
+    configure(&repo, &format!("[diff]\n\texternal = {}", script.display()));
+    // Configuration and variables of the computer's: none of them is used.
+    let global = s.dir.path().join("global.gitconfig");
+    write(
+        &global,
+        format!(
+            "[filter \"x\"]\n\tclean = {0}\n[diff]\n\texternal = {0}\n[core]\n\tfsmonitor = {0}\n",
+            script.display()
+        )
+        .as_bytes(),
+    );
+    write(&repo.join(".gitattributes"), b"* filter=x\n");
+    let mut env = env();
+    env.insert("GIT_CONFIG_GLOBAL".into(), global.display().to_string());
+    env.insert("GIT_EXTERNAL_DIFF".into(), script.display().to_string());
+    env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+    env.insert("GIT_CONFIG_KEY_0".into(), "core.fsmonitor".into());
+    env.insert("GIT_CONFIG_VALUE_0".into(), script.display().to_string());
+
+    let changes = changes::read(&repo, &env);
+    assert!(changes.repository && !changes.hidden, "{changes:#?}");
+    assert!(changes.diff.contains("+two"), "{}", changes.diff);
+    assert!(
+        !marker.exists(),
+        "a hook, a diff driver or a filter was run"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_symbolic_link_out_of_the_folder_is_listed_not_read() {
+    let s = Scratch::new();
+    let outside = s.dir.path().join("outside.txt");
+    write(&outside, b"SECRET OUTSIDE\n");
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    std::os::unix::fs::symlink(&outside, repo.join("link.txt")).unwrap();
+    let changes = read(&repo);
+    let link = file(&changes, "link.txt");
+    assert_eq!(link.status, ChangeStatus::Untracked);
+    assert_eq!((link.added, link.removed), (None, None));
+    assert!(!changes.diff.contains("SECRET"));
+}
+
+#[test]
+fn a_computer_without_git_has_no_repository() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    let empty = s.path("no-bin");
+    let env = Env::from([
+        ("PATH".to_owned(), empty.display().to_string()),
+        ("HOME".to_owned(), empty.display().to_string()),
+    ]);
+    // The usual folders are looked in too; only where none has git is there no repository.
+    let found = relay_agents::delegate::find_executable(&env, "git");
+    if found.is_none() {
+        assert_eq!(changes::read(&repo, &env), not_repository());
+    }
+}
+
+#[test]
+fn reading_writes_nothing_to_the_repository() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+    let before = snapshot(&repo.join(".git"));
+    let _ = read(&repo);
+    assert_eq!(snapshot(&repo.join(".git")), before);
+}
+
+/// Every file under `dir` with its length and change time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                out.push((entry.path(), meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn real_git() -> PathBuf {
+    relay_agents::delegate::find_executable(&env(), "git").expect("git is installed")
+}
+
+/// An environment whose `git` is a script that does `case` first, then runs the real git.
+#[cfg(unix)]
+fn fake_git(s: &Scratch, name: &str, real: &Path, case: &str) -> Env {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = s.path(name);
+    let script = bin.join("git");
+    write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n{case}\nesac\nexec '{}' \"$@\"\n",
+            real.display()
+        )
+        .as_bytes(),
+    );
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = env();
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    env.insert("PATH".into(), format!("{}:{path}", bin.display()));
+    env
+}

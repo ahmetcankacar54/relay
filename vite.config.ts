@@ -3,6 +3,13 @@ import { defineConfig, type ProxyOptions } from "vite";
 import tailwindcss from "@tailwindcss/vite";
 import { contentSecurityPolicyPlugin } from "./scripts/csp";
 
+const DEV_SERVER_HOST = "127.0.0.1";
+const DEV_SERVER_PORT = 5173;
+const ALLOWED_DEV_ORIGINS = new Set([
+  `http://${DEV_SERVER_HOST}:${DEV_SERVER_PORT}`,
+  `http://localhost:${DEV_SERVER_PORT}`,
+]);
+
 /**
  * Proxies `/api/v2` to `relay __sessions-dev` during development when both env vars are set,
  * supplying the loopback `Host` and bearer token the engine's dev gate expects.
@@ -24,6 +31,23 @@ export function sessionsDevProxy(
         host: target.host,
         authorization: `Bearer ${token}`,
       },
+      // Runs before http-proxy attaches `headers` and forwards the request.
+      bypass(req, res) {
+        const origin = req.headers.origin;
+        const isOptions = req.method?.toUpperCase() === "OPTIONS";
+        const foreignOrigin =
+          origin !== undefined &&
+          (typeof origin !== "string" || !ALLOWED_DEV_ORIGINS.has(origin));
+        if (isOptions || foreignOrigin) {
+          if (res) {
+            res.writeHead(403, { "content-type": "text/plain" });
+            res.end("Forbidden");
+            return req.url ?? "/api/v2";
+          }
+          return false;
+        }
+        return undefined;
+      },
     },
   };
 }
@@ -39,10 +63,10 @@ export default defineConfig(({ command }) => {
       alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
     },
     server: {
-      host: "127.0.0.1",
-      port: 5173,
+      host: DEV_SERVER_HOST,
+      port: DEV_SERVER_PORT,
       strictPort: true,
-      ...(proxy ? { proxy } : {}),
+      ...(proxy ? { cors: false, proxy } : {}),
     },
     build: {
       rollupOptions: {

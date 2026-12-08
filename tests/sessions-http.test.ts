@@ -570,6 +570,169 @@ test("vite sessions dev proxy activates only in serve mode when both env vars ar
   });
 });
 
+test("vite sessions dev proxy refuses foreign origins and OPTIONS with 403 and allows own origins or no origin", async () => {
+  const proxy = sessionsDevProxy("serve", {
+    RELAY_SESSIONS_DEV_URL: "http://127.0.0.1:8321",
+    RELAY_SESSIONS_DEV_TOKEN: "tok-123",
+  });
+  assert.ok(proxy && "/api/v2" in proxy);
+  const entry = proxy["/api/v2"];
+  assert.equal(typeof entry, "object");
+  assert.equal(typeof entry.bypass, "function");
+
+  const runBypass = async (reqInit: {
+    method: string;
+    url?: string;
+    origin?: string;
+  }) => {
+    const req = {
+      method: reqInit.method,
+      url: reqInit.url ?? "/api/v2/call",
+      headers: reqInit.origin !== undefined ? { origin: reqInit.origin } : {},
+    } as unknown as http.IncomingMessage;
+
+    let statusCode = 0;
+    let writableEnded = false;
+    let body = "";
+    const resHeaders: Record<string, string> = {};
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(code: number) {
+        statusCode = code;
+      },
+      get writableEnded() {
+        return writableEnded;
+      },
+      setHeader(name: string, value: string) {
+        resHeaders[name.toLowerCase()] = String(value);
+        return this;
+      },
+      writeHead(code: number, headers?: Record<string, string>) {
+        statusCode = code;
+        if (headers) {
+          for (const [k, v] of Object.entries(headers)) {
+            resHeaders[k.toLowerCase()] = String(v);
+          }
+        }
+        return this;
+      },
+      end(chunk?: string) {
+        if (chunk !== undefined) body += String(chunk);
+        writableEnded = true;
+        return this;
+      },
+    } as unknown as http.ServerResponse;
+
+    const result = await entry.bypass!(req, res, entry);
+    return { result, statusCode, writableEnded, body, resHeaders };
+  };
+
+  const refusedCases = [
+    {
+      label: "foreign localhost port",
+      method: "POST",
+      origin: "http://localhost:3000",
+    },
+    {
+      label: "foreign loopback port",
+      method: "GET",
+      origin: "http://127.0.0.1:9999",
+    },
+    {
+      label: "prefix spoof origin",
+      method: "POST",
+      origin: "http://127.0.0.1:5173.evil.example",
+    },
+    { label: "null origin", method: "POST", origin: "null" },
+    { label: "empty origin", method: "POST", origin: "" },
+    { label: "wrong scheme", method: "POST", origin: "https://127.0.0.1:5173" },
+    { label: "OPTIONS without origin", method: "OPTIONS" },
+    {
+      label: "OPTIONS with own origin",
+      method: "OPTIONS",
+      origin: "http://127.0.0.1:5173",
+    },
+    {
+      label: "OPTIONS with foreign origin",
+      method: "OPTIONS",
+      origin: "http://localhost:3000",
+    },
+  ];
+
+  for (const tc of refusedCases) {
+    const out = await runBypass(tc);
+    assert.equal(out.statusCode, 403, `${tc.label} should return 403`);
+    assert.equal(
+      out.writableEnded,
+      true,
+      `${tc.label} should end the response`,
+    );
+    assert.equal(
+      typeof out.result,
+      "string",
+      `${tc.label} should stop Vite before forwarding to the engine`,
+    );
+  }
+
+  const allowedCases = [
+    {
+      label: "own loopback origin",
+      method: "POST",
+      origin: "http://127.0.0.1:5173",
+    },
+    {
+      label: "own localhost origin",
+      method: "POST",
+      origin: "http://localhost:5173",
+    },
+    { label: "GET with no origin", method: "GET" },
+    { label: "POST with no origin", method: "POST" },
+  ];
+
+  for (const tc of allowedCases) {
+    const out = await runBypass(tc);
+    assert.equal(out.result, undefined, `${tc.label} should pass to proxy`);
+    assert.equal(
+      out.writableEnded,
+      false,
+      `${tc.label} should leave response open`,
+    );
+    assert.equal(
+      out.statusCode,
+      0,
+      `${tc.label} should not set an error status`,
+    );
+  }
+
+  // Upgrade path (`res` undefined) still refuses foreign origins and passes own/no origin.
+  assert.equal(
+    await entry.bypass!(
+      {
+        method: "GET",
+        url: "/api/v2/events",
+        headers: { origin: "http://localhost:3000" },
+      } as unknown as http.IncomingMessage,
+      undefined,
+      entry,
+    ),
+    false,
+  );
+  assert.equal(
+    await entry.bypass!(
+      {
+        method: "GET",
+        url: "/api/v2/events",
+        headers: { origin: "http://127.0.0.1:5173" },
+      } as unknown as http.IncomingMessage,
+      undefined,
+      entry,
+    ),
+    undefined,
+  );
+});
+
 test("Sessions page guards the HTTP dev switch behind import.meta.env.DEV", () => {
   const source = readFileSync(
     new URL("../src/pages/Sessions.tsx", import.meta.url),

@@ -36,107 +36,6 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const INDEX: &str = include_str!("remote.html");
 /// What a phone needs to put the page on its home screen as an app.
 const MANIFEST: &str = r##"{"name":"Relay","short_name":"Relay","start_url":"/","display":"standalone","background_color":"#161513","theme_color":"#161513","icons":[{"src":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23b4532a'/%3E%3Cpath d='M176 144h104a72 72 0 0 1 22 140l50 84h-56l-44-78h-28v78h-48zm48 44v58h52a29 29 0 0 0 0-58z' fill='%23fff'/%3E%3C/svg%3E","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
-/// How much of a folder's changes one answer carries.
-const MAX_DIFF: usize = 300 * 1024;
-
-/// How much of the status one answer carries, and how long git may take.
-const MAX_STATUS: usize = 64 * 1024;
-const GIT_TIME: Duration = Duration::from_secs(10);
-
-/// Runs git on the repository that is this very folder, reads at most `cap` bytes of what it
-/// prints and ends it. `None` when it failed, printed nothing readable, or took too long.
-fn git(folder: &Path, args: &[&str], cap: usize) -> Option<(String, bool)> {
-    use std::io::Read;
-    let mut child = std::process::Command::new("git")
-        .arg(format!("--git-dir={}", folder.join(".git").display()))
-        .arg(format!("--work-tree={}", folder.display()))
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let pipe = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut bytes);
-        let _ = tx.send(bytes);
-    });
-    let read = rx.recv_timeout(GIT_TIME).ok();
-    let cut = read.as_ref().is_some_and(|bytes| bytes.len() > cap);
-    // Whatever it still wanted to print is not wanted.
-    if cut || read.is_none() {
-        let _ = child.kill();
-    }
-    let done = child.wait().ok()?;
-    let mut bytes = read?;
-    if !cut && !done.success() {
-        return None;
-    }
-    bytes.truncate(cap);
-    Some((String::from_utf8_lossy(&bytes).into_owned(), cut))
-}
-
-/// What changed in a session's folder since its last commit, as git tells it. Only a folder
-/// that is itself a repository is read, with its own `.git` named outright, so that nothing
-/// above it, no other work tree and no submodule is looked at. A repository whose own
-/// configuration names filters is not read at all: git would run them.
-fn changes(folder: &Path) -> Value {
-    if !folder.join(".git").is_dir() {
-        return json!({ "repository": false });
-    }
-    let filters = git(
-        folder,
-        &[
-            "config",
-            "--local",
-            "--includes",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ],
-        4096,
-    );
-    if filters.is_some_and(|(names, _)| !names.trim().is_empty()) {
-        return json!({ "repository": true, "hidden": true });
-    }
-    let status = git(
-        folder,
-        &[
-            "status",
-            "--short",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        MAX_STATUS,
-    );
-    let Some((status, status_cut)) = status else {
-        return json!({ "repository": false });
-    };
-    let shape = [
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=all",
-    ];
-    let against_head: Vec<&str> = ["diff", "HEAD"].into_iter().chain(shape).collect();
-    let unstaged: Vec<&str> = ["diff"].into_iter().chain(shape).collect();
-    let (diff, diff_cut) = git(folder, &against_head, MAX_DIFF)
-        .or_else(|| git(folder, &unstaged, MAX_DIFF))
-        .unwrap_or_default();
-    json!({ "repository": true, "status": status, "diff": diff, "truncated": status_cut || diff_cut })
-}
-
 pub fn sha(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
@@ -1188,7 +1087,7 @@ impl Remote {
                     .find(|s| s.id == id)
                     .and_then(|s| self.folder(&s.folder));
                 match folder {
-                    Some(folder) => reply(200, changes(&folder)),
+                    Some(folder) => reply(200, relay_agents::changes::summary(&folder)),
                     None => refuse(404, "No such session."),
                 }
             }
