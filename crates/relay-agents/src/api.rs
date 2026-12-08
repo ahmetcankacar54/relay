@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::engine::{Engine, EngineError, NewMessage, NewThread, ThreadPatch};
 use crate::model::{
-    AccessMode, Agent, ApprovalChoice, Caller, Capabilities, Cursor, Item, Message, Model, Project,
-    Thread, TurnOptions,
+    AccessMode, AccountInfo, Agent, ApprovalChoice, Caller, Capabilities, Cursor, Item, Message,
+    Model, Project, Thread, TurnOptions,
 };
 use crate::store::StoreError;
 
@@ -113,6 +113,18 @@ struct AgentEntry {
 #[serde(rename_all = "camelCase")]
 struct AgentsGetAnswer {
     agents: Vec<AgentEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AccountsGetParams {
+    agent: Agent,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountsGetAnswer {
+    accounts: Vec<AccountInfo>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +312,11 @@ impl Engine {
                     })
                     .collect();
                 to_json(AgentsGetAnswer { agents })
+            }
+            "accounts.get" => {
+                let p: AccountsGetParams = parse_params(method, params)?;
+                let accounts = self.accounts_get(caller, p.agent).map_err(map_engine_err)?;
+                to_json(AccountsGetAnswer { accounts })
             }
             "models.get" => {
                 let p: ModelsGetParams = parse_params(method, params)?;

@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use relay_agents::api::{ApiCode, ApiError};
 use relay_agents::engine::{
-    COALESCE, Engine, EngineError, Policy, REPLAY, Replay, SUBSCRIPTION_QUEUE, Subscription,
-    SubscriptionEnded,
+    AccountInfo, Accounts, COALESCE, Engine, EngineError, OpenAccount, Policy, REPLAY, Replay,
+    SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, Caller, Capabilities, Cursor, Enforcer, Envelope,
@@ -281,8 +281,6 @@ fn all_methods_happy_path_and_caching_through_call() {
             json!({
                 "projectId": project.id,
                 "agent": "claude",
-                "accountId": "acct-1",
-                "accountName": "Work",
                 "model": "fake-pro",
                 "effort": "medium",
                 "access": "edit",
@@ -293,7 +291,7 @@ fn all_methods_happy_path_and_caching_through_call() {
     let thread: Thread = serde_json::from_value(thread_res["thread"].clone()).unwrap();
     assert_eq!(thread.title, "First");
     assert_eq!(thread.access, AccessMode::Edit);
-    assert_eq!(thread.account_id.as_deref(), Some("acct-1"));
+    assert_eq!(thread.account_id, None);
 
     // 6. state.get (with archived false/true)
     let state1 = engine.call(&desktop(), "state.get", json!({})).unwrap();
@@ -896,10 +894,71 @@ fn device_visibility_forbidden_methods_and_project_phone_stream_transitions() {
 
 #[test]
 fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
+    struct AccountsFakeProvider(FakeProvider);
+    impl Provider for AccountsFakeProvider {
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.0.capabilities();
+            caps.accounts = true;
+            caps
+        }
+        fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+            self.0.models(account_id)
+        }
+        fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+            self.0.run_turn(request, sink, stop)
+        }
+    }
+
+    struct StaticAccounts {
+        profile: PathBuf,
+    }
+    impl Accounts for StaticAccounts {
+        fn list(&self, agent: Agent) -> Vec<AccountInfo> {
+            if agent == Agent::Claude {
+                vec![AccountInfo {
+                    id: "acct-secret".to_owned(),
+                    name: "Secret".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+            if agent == Agent::Claude && account_id == "acct-secret" {
+                Ok(OpenAccount {
+                    name: "Secret".to_owned(),
+                    profile: self.profile.clone(),
+                    guard: Box::new(()),
+                })
+            } else {
+                Err("Unknown account.".to_owned())
+            }
+        }
+    }
+
     let tmp = tempdir().unwrap();
     let policy = Arc::new(TogglePolicy::new(false));
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
-    let engine = Engine::with_policy(store, claude_fake_providers(), policy.clone()).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(AccountsFakeProvider(FakeProvider::for_agent(
+            Agent::Claude,
+            Duration::from_millis(2),
+        ))),
+    );
+    providers.insert(
+        Agent::Codex,
+        Arc::new(FakeProvider::for_agent(
+            Agent::Codex,
+            Duration::from_millis(2),
+        )),
+    );
+    let accounts = Arc::new(StaticAccounts {
+        profile: tmp.path().join("profile-secret"),
+    });
+    let engine =
+        Engine::with_policy_and_accounts(store, providers, policy.clone(), accounts).unwrap();
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -977,7 +1036,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
             .call(
                 &phone,
                 "thread.create",
-                json!({ "projectId": proj_id, "agent": "claude", "access": "full" })
+                json!({ "projectId": proj_id, "agent": "codex", "access": "full" })
             )
             .unwrap_err()
             .code,
@@ -987,7 +1046,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
         .call(
             &phone,
             "thread.create",
-            json!({ "projectId": proj_id, "agent": "claude", "access": "edit" }),
+            json!({ "projectId": proj_id, "agent": "codex", "access": "edit" }),
         )
         .unwrap()["thread"]["id"]
         .as_str()

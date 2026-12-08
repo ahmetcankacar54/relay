@@ -7,9 +7,49 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, ItemKind, ItemStatus,
-    Model, Thread, TurnOptions, TurnUsage,
+    Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, ItemKind,
+    ItemStatus, Model, Thread, TurnOptions, TurnUsage,
 };
+
+pub use crate::model::AccountInfo;
+
+/// An account opened for one turn. `guard` is dropped when the turn ends.
+pub struct OpenAccount {
+    pub name: String,
+    pub profile: PathBuf,
+    pub guard: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for OpenAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAccount")
+            .field("name", &self.name)
+            .field("profile", &self.profile)
+            .field("guard", &"..")
+            .finish()
+    }
+}
+
+pub trait Accounts: Send + Sync {
+    /// The accounts a thread of `agent` may run as. Empty when the agent has no account choice.
+    fn list(&self, agent: Agent) -> Vec<AccountInfo>;
+    /// Opens `account_id` for a turn of `agent`. The error is a plain sentence for the owner.
+    fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String>;
+}
+
+/// Default [`Accounts`] implementation: no accounts exist and opening always fails.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoAccounts;
+
+impl Accounts for NoAccounts {
+    fn list(&self, _agent: Agent) -> Vec<AccountInfo> {
+        Vec::new()
+    }
+
+    fn open(&self, _agent: Agent, _account_id: &str) -> Result<OpenAccount, String> {
+        Err("No accounts are configured.".to_owned())
+    }
+}
 
 /// One file of a message, already on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +59,7 @@ pub struct TurnFile {
     pub mime: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TurnRequest {
     /// As it was when the turn started.
     pub thread: Thread,
@@ -29,6 +69,8 @@ pub struct TurnRequest {
     pub options: TurnOptions,
     pub text: String,
     pub files: Vec<TurnFile>,
+    /// The account opened for this turn, when the thread names an account.
+    pub account: Option<Arc<OpenAccount>>,
 }
 
 /// The owner's answer to an approval.

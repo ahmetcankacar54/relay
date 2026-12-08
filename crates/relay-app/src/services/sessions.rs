@@ -2,20 +2,26 @@
 //! window in batches, and ended cleanly at quit or data reset.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use relay_agents::engine::{Engine, Subscription, SubscriptionEnded};
+use relay_agents::engine::{
+    AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription, SubscriptionEnded,
+};
 use relay_agents::model::{Agent, Caller};
 use relay_agents::provider::Provider;
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_core::process_lock::LockBy;
+use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
+use relay_core::shared::types::{Account, AccountProvider};
+use relay_core::store::Store as AccountStore;
 use serde_json::{Value, json};
 
+use crate::services::desktop_lock::profile_locks;
 use crate::state::{STATE, lock};
 
 /// Step delay for `FakeProvider` when `RELAY_SESSIONS_FAKE` is enabled.
@@ -44,10 +50,75 @@ fn build_providers(fake: bool) -> HashMap<Agent, Arc<dyn Provider>> {
     providers
 }
 
-fn open_engine(dir: &Path, fake: bool) -> Result<Arc<Engine>, String> {
+/// Accounts exposed to the sessions engine from Relay's saved account store.
+pub struct AppAccounts {
+    store: Arc<AccountStore>,
+    locks: PathBuf,
+}
+
+impl AppAccounts {
+    pub fn new(store: Arc<AccountStore>, locks: PathBuf) -> Self {
+        Self { store, locks }
+    }
+}
+
+fn is_claude_account(account: &Account) -> bool {
+    account.provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude
+}
+
+impl Accounts for AppAccounts {
+    fn list(&self, agent: Agent) -> Vec<AccountInfo> {
+        if agent != Agent::Claude {
+            return Vec::new();
+        }
+        self.store.with_state(|state| {
+            state
+                .accounts
+                .iter()
+                .filter(|account| is_claude_account(account))
+                .map(|account| AccountInfo {
+                    id: account.id.clone(),
+                    name: account.name.clone(),
+                })
+                .collect()
+        })
+    }
+
+    fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+        if agent != Agent::Claude {
+            return Err("This agent does not use Relay accounts.".to_owned());
+        }
+        let account = self
+            .store
+            .account(account_id)
+            .map_err(|_| "Account not found.".to_owned())?;
+        if !is_claude_account(&account) {
+            return Err("This account is not a Claude account.".to_owned());
+        }
+        let profile = self
+            .store
+            .profile(account_id)
+            .map_err(|error| error.to_string())?;
+        let guard = acquire_profile_lock(&self.locks, account_id, ProfileLockKind::Shared)
+            .map_err(|error| match error {
+                ProfileLockError::Busy(_) => {
+                    "This account's Claude Code profile is busy.".to_owned()
+                }
+                other => other.to_string(),
+            })?;
+        Ok(OpenAccount {
+            name: account.name,
+            profile,
+            guard: Box::new(guard),
+        })
+    }
+}
+
+fn open_engine(dir: &Path, fake: bool, accounts: Arc<dyn Accounts>) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
     let providers = build_providers(fake);
-    Engine::new(store, providers).map_err(|error| error.to_string())
+    Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
+        .map_err(|error| error.to_string())
 }
 
 fn forward_loop(engine: &Engine, mut sub: Subscription, mut emit: impl FnMut(Value)) {
@@ -83,7 +154,11 @@ pub fn start() {
         return;
     }
     let dir = STATE.paths().data_dir().join("sessions");
-    let engine = match open_engine(&dir, fake_enabled()) {
+    let accounts: Arc<dyn Accounts> = Arc::new(AppAccounts::new(
+        Arc::clone(&STATE.service().store),
+        profile_locks(),
+    ));
+    let engine = match open_engine(&dir, fake_enabled(), accounts) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
@@ -127,8 +202,14 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relay_agents::engine::SUBSCRIPTION_QUEUE;
+    use relay_agents::engine::{NoAccounts, SUBSCRIPTION_QUEUE};
     use relay_core::process_lock::ProcessLock;
+    use relay_core::shared::types::{AccountKind, CreateAccount};
+    use relay_core::store::StoreOptions;
+
+    fn no_accounts() -> Arc<dyn Accounts> {
+        Arc::new(NoAccounts)
+    }
 
     #[test]
     fn busy_store_fails_gracefully_without_panicking() {
@@ -138,7 +219,7 @@ mod tests {
         let holder = ProcessLock::new(store_dir.join("owner.lock"), LockBy::Cli);
         holder.try_acquire("sessions").unwrap();
 
-        let err = open_engine(&store_dir, false)
+        let err = open_engine(&store_dir, false, no_accounts())
             .err()
             .expect("busy store must refuse second owner");
         assert!(err.contains("Another Relay process owns the sessions store"));
@@ -148,7 +229,7 @@ mod tests {
     #[test]
     fn fake_providers_register_all_three_agents_with_matching_capabilities() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), true).unwrap();
+        let engine = open_engine(dir.path(), true, no_accounts()).unwrap();
         let answer = engine
             .call(&Caller::Desktop, "agents.get", json!({}))
             .unwrap();
@@ -168,7 +249,7 @@ mod tests {
     #[test]
     fn default_providers_register_none_yet() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), false).unwrap();
+        let engine = open_engine(dir.path(), false, no_accounts()).unwrap();
         let answer = engine
             .call(&Caller::Desktop, "agents.get", json!({}))
             .unwrap();
@@ -180,7 +261,7 @@ mod tests {
     #[test]
     fn forward_loop_batches_up_to_256_and_exits_on_shutdown() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), false).unwrap();
+        let engine = open_engine(dir.path(), false, no_accounts()).unwrap();
         let sub = engine.subscribe(Caller::Desktop);
 
         // Emit 300 distinct operations before starting the forwarder so they are all ready.
@@ -203,7 +284,7 @@ mod tests {
     #[test]
     fn forward_loop_resubscribes_and_sends_resync_when_lagged() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = open_engine(dir.path(), true).unwrap();
+        let engine = open_engine(dir.path(), true, no_accounts()).unwrap();
         let sub = engine.subscribe(Caller::Desktop);
 
         let project_dir = tempfile::tempdir().unwrap();
@@ -292,5 +373,157 @@ mod tests {
         shutdown();
         shutdown();
         assert!(engine().is_none());
+    }
+
+    #[test]
+    fn app_accounts_lists_only_claude_accounts_and_exposes_them_via_engine() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(home.path(), StoreOptions::default()).unwrap());
+        let claude = store
+            .create(&CreateAccount {
+                name: "Claude Primary".to_owned(),
+                kind: AccountKind::Personal,
+                group: None,
+                provider: Some(AccountProvider::Claude),
+            })
+            .unwrap();
+        let legacy_claude = store
+            .create(&CreateAccount {
+                name: "Claude Legacy".to_owned(),
+                kind: AccountKind::Work,
+                group: None,
+                provider: None,
+            })
+            .unwrap();
+        // Simulate a legacy saved record whose `provider` field was omitted (`None`).
+        store
+            .update(|state| {
+                if let Some(account) = state.accounts.iter_mut().find(|a| a.id == legacy_claude.id)
+                {
+                    account.provider = None;
+                }
+            })
+            .unwrap();
+        let _codex = store
+            .create(&CreateAccount {
+                name: "Codex Account".to_owned(),
+                kind: AccountKind::Personal,
+                group: None,
+                provider: Some(AccountProvider::Codex),
+            })
+            .unwrap();
+        let _agy = store
+            .create(&CreateAccount {
+                name: "Antigravity Account".to_owned(),
+                kind: AccountKind::Personal,
+                group: None,
+                provider: Some(AccountProvider::Antigravity),
+            })
+            .unwrap();
+
+        let locks = home.path().join("profiles").join(".locks");
+        let accounts = Arc::new(AppAccounts::new(Arc::clone(&store), locks));
+
+        let expected = vec![
+            AccountInfo {
+                id: claude.id.clone(),
+                name: "Claude Primary".to_owned(),
+            },
+            AccountInfo {
+                id: legacy_claude.id.clone(),
+                name: "Claude Legacy".to_owned(),
+            },
+        ];
+        assert_eq!(accounts.list(Agent::Claude), expected);
+        assert!(accounts.list(Agent::Codex).is_empty());
+        assert!(accounts.list(Agent::Antigravity).is_empty());
+
+        let sessions_dir = home.path().join("sessions");
+        let engine = open_engine(&sessions_dir, false, accounts).unwrap();
+        let claude_res = engine
+            .call(
+                &Caller::Desktop,
+                "accounts.get",
+                json!({ "agent": "claude" }),
+            )
+            .unwrap();
+        let got: Vec<AccountInfo> = serde_json::from_value(claude_res["accounts"].clone()).unwrap();
+        assert_eq!(got, expected);
+
+        let codex_res = engine
+            .call(
+                &Caller::Desktop,
+                "accounts.get",
+                json!({ "agent": "codex" }),
+            )
+            .unwrap();
+        assert_eq!(codex_res["accounts"], json!([]));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn app_accounts_open_returns_profile_holds_shared_lock_until_drop_and_reports_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(home.path(), StoreOptions::default()).unwrap());
+        let claude = store
+            .create(&CreateAccount {
+                name: "Claude Work".to_owned(),
+                kind: AccountKind::Work,
+                group: None,
+                provider: Some(AccountProvider::Claude),
+            })
+            .unwrap();
+        let codex = store
+            .create(&CreateAccount {
+                name: "Codex Account".to_owned(),
+                kind: AccountKind::Personal,
+                group: None,
+                provider: Some(AccountProvider::Codex),
+            })
+            .unwrap();
+
+        let locks = home.path().join("profiles").join(".locks");
+        let accounts = AppAccounts::new(Arc::clone(&store), locks.clone());
+
+        // Non-Claude agents and non-Claude or missing accounts are refused.
+        assert!(accounts.open(Agent::Codex, &claude.id).is_err());
+        assert!(accounts.open(Agent::Antigravity, &claude.id).is_err());
+        assert!(accounts.open(Agent::Claude, &codex.id).is_err());
+        assert!(
+            accounts
+                .open(Agent::Claude, &uuid::Uuid::new_v4().to_string())
+                .is_err()
+        );
+
+        // Opening a Claude account returns its profile folder and holds a shared profile lock.
+        let opened = accounts.open(Agent::Claude, &claude.id).unwrap();
+        assert_eq!(opened.name, "Claude Work");
+        assert_eq!(opened.profile, store.profile(&claude.id).unwrap());
+
+        // While the guard is held, another shared open succeeds, but an exclusive lock is refused.
+        let second = accounts.open(Agent::Claude, &claude.id).unwrap();
+        assert!(matches!(
+            acquire_profile_lock(&locks, &claude.id, ProfileLockKind::Exclusive),
+            Err(ProfileLockError::Busy(_))
+        ));
+
+        // Dropping the first guard keeps the lock held via the second; dropping both releases it.
+        drop(opened);
+        assert!(matches!(
+            acquire_profile_lock(&locks, &claude.id, ProfileLockKind::Exclusive),
+            Err(ProfileLockError::Busy(_))
+        ));
+        drop(second);
+
+        let exclusive = acquire_profile_lock(&locks, &claude.id, ProfileLockKind::Exclusive)
+            .expect("exclusive lock must succeed once all guards drop");
+
+        // While an exclusive lock is held, `open` fails with the plain busy sentence.
+        let err = accounts
+            .open(Agent::Claude, &claude.id)
+            .expect_err("open must fail while profile is exclusively locked");
+        assert_eq!(err, "This account's Claude Code profile is busy.");
+
+        drop(exclusive);
     }
 }

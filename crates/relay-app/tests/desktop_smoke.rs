@@ -549,7 +549,27 @@ fn desktop_integration() {
         vec![json!({ "accountId": "../../invalid", "cwd": project.to_string_lossy() })],
     );
 
-    // Sessions engine with RELAY_SESSIONS_FAKE=1: main window RPC, fake codex turn, panel refusal.
+    // Sessions engine with RELAY_SESSIONS_FAKE=1: main window RPC, accounts, fake codex turn, panel refusal.
+    let claude_accounts = ok(
+        "sessions-call",
+        vec![json!("accounts.get"), json!({ "agent": "claude" })],
+    );
+    assert_eq!(
+        claude_accounts["accounts"],
+        json!([
+            { "id": a_id, "name": "Test Max A" },
+            { "id": b_id, "name": "Test Max B" },
+            { "id": work_id, "name": "Separate company" },
+        ])
+    );
+    assert_eq!(
+        ok(
+            "sessions-call",
+            vec![json!("accounts.get"), json!({ "agent": "codex" })],
+        )["accounts"],
+        json!([])
+    );
+
     let initial_sessions = ok("sessions-call", vec![json!("state.get"), json!({})]);
     assert_eq!(initial_sessions["projects"], json!([]));
     assert_eq!(initial_sessions["threads"], json!([]));
