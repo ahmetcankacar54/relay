@@ -1,0 +1,319 @@
+//! The seam every agent adapter implements to run turns for the engine.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::model::{
+    AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, ItemKind, ItemStatus,
+    Model, Thread, TurnOptions, TurnUsage,
+};
+
+/// One file of a message, already on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub mime: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnRequest {
+    /// As it was when the turn started.
+    pub thread: Thread,
+    /// The project's folder.
+    pub folder: PathBuf,
+    /// Model, effort and access for this turn.
+    pub options: TurnOptions,
+    pub text: String,
+    pub files: Vec<TurnFile>,
+}
+
+/// The owner's answer to an approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAnswer {
+    pub option_id: String,
+    pub choice: ApprovalChoice,
+}
+
+struct ReplySlot<T> {
+    value: Option<T>,
+    closed: bool,
+}
+
+struct ReplyInner<T> {
+    slot: Mutex<ReplySlot<T>>,
+    cv: Condvar,
+}
+
+/// Sender half of a one-shot answer held by the engine. Dropping it without answering ends
+/// the provider's wait with no answer.
+pub struct Reply<T> {
+    inner: Arc<ReplyInner<T>>,
+}
+
+impl<T> fmt::Debug for Reply<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Reply(..)")
+    }
+}
+
+/// Receiver half of a one-shot answer kept by the provider.
+pub struct ReplyReceiver<T> {
+    inner: Arc<ReplyInner<T>>,
+}
+
+impl<T> fmt::Debug for ReplyReceiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReplyReceiver(..)")
+    }
+}
+
+impl<T> Reply<T> {
+    /// Creates a matched `(Reply, ReplyReceiver)` one-shot pair.
+    pub fn pair() -> (Self, ReplyReceiver<T>) {
+        let inner = Arc::new(ReplyInner {
+            slot: Mutex::new(ReplySlot {
+                value: None,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            ReplyReceiver { inner },
+        )
+    }
+
+    /// Delivers the answer to the waiting receiver.
+    pub fn send(self, value: T) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.value = Some(value);
+        slot.closed = true;
+        self.inner.cv.notify_all();
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.closed {
+            slot.closed = true;
+            self.inner.cv.notify_all();
+        }
+    }
+}
+
+impl<T> ReplyReceiver<T> {
+    /// Blocks until an answer arrives (`Some`) or the sender is dropped without answering (`None`).
+    pub fn recv(&self) -> Option<T> {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.value.is_none() && !slot.closed {
+            slot = self.inner.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+        slot.value.take()
+    }
+
+    /// Waits up to `timeout` for an answer. Returns `Err(RecvTimeoutError::Disconnected)` if the
+    /// sender was dropped without answering, or `Err(RecvTimeoutError::Timeout)` if the wait
+    /// expired first.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = slot.value.take() {
+            return Ok(value);
+        }
+        if slot.closed {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let (guard, wait_res) = self
+                .inner
+                .cv
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = guard;
+            if let Some(value) = slot.value.take() {
+                return Ok(value);
+            }
+            if slot.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if wait_res.timed_out() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+}
+
+/// A stop flag the provider can poll or wait on with a timeout.
+#[derive(Clone, Debug, Default)]
+pub struct Stop {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Stop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*stopped {
+            *stopped = true;
+            cv.notify_all();
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `duration` for stop to be set. Returns `true` if stop is set, `false` if the
+    /// timeout elapsed first.
+    pub fn wait(&self, duration: Duration) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            return true;
+        }
+        let deadline = Instant::now() + duration;
+        while !*stopped {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait_res) = cv
+                .wait_timeout(stopped, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if *stopped {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a provider reports while a turn runs. `key` is the provider's own name for an item
+/// within this turn; the engine maps it to the stored item.
+#[derive(Debug)]
+pub enum ProviderEvent {
+    NativeId(String),
+    Title(String),
+    Started {
+        key: String,
+        kind: ItemKind,
+    },
+    Updated {
+        key: String,
+        kind: ItemKind,
+        status: ItemStatus,
+    },
+    Append {
+        key: String,
+        field: AppendField,
+        chunk: String,
+    },
+    Approval {
+        key: String,
+        tool: String,
+        detail: String,
+        options: Vec<ApprovalOption>,
+        reply: Reply<ApprovalAnswer>,
+    },
+    Question {
+        key: String,
+        prompt: String,
+        choices: Vec<String>,
+        reply: Reply<String>,
+    },
+    Usage(TurnUsage),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnEnd {
+    Completed,
+    Interrupted,
+    Failed(Failure),
+}
+
+pub trait Sink: Send + Sync {
+    fn event(&self, event: ProviderEvent);
+}
+
+pub trait Provider: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+    fn models(&self, account_id: Option<&str>) -> Vec<Model>;
+    /// Runs one turn to its end on the calling thread. It must come back soon after `stop` is set.
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd;
+    /// Ends everything it started. Called once when the engine shuts down.
+    fn shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn reply_delivers_answer_and_drop_signals_no_answer() {
+        let (tx, rx) = Reply::pair();
+        let handle = thread::spawn(move || {
+            tx.send("yes".to_owned());
+        });
+        assert_eq!(rx.recv(), Some("yes".to_owned()));
+        assert_eq!(rx.recv(), None);
+        handle.join().unwrap();
+
+        let (tx2, rx2) = Reply::<String>::pair();
+        drop(tx2);
+        assert_eq!(rx2.recv(), None);
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_millis(20)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn reply_recv_timeout_distinguishes_timeout_and_answer() {
+        let (tx, rx) = Reply::pair();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(10)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        tx.send(42u32);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Ok(42));
+    }
+
+    #[test]
+    fn stop_flag_polls_and_wakes_waiter_immediately() {
+        let stop = Stop::new();
+        assert!(!stop.is_set());
+        assert!(!stop.wait(Duration::from_millis(10)));
+
+        let stop2 = stop.clone();
+        let start = Instant::now();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            stop2.set();
+        });
+        assert!(stop.wait(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(stop.is_set());
+        assert!(stop.wait(Duration::ZERO));
+        handle.join().unwrap();
+    }
+}

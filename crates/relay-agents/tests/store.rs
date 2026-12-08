@@ -739,3 +739,25 @@ fn capped_cuts_on_char_boundary_and_reports_truncation() {
     assert_eq!(capped(text, 1), ("a".to_string(), true));
     assert_eq!(capped("😀", 2), ("".to_string(), true));
 }
+
+#[test]
+fn attachment_lookup_and_now_clock_work() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(tmp.path());
+    assert_eq!(store.now(), 1_750_000_000_000);
+
+    let proj = store.add_project("/tmp/att-proj").unwrap();
+    let thread = store
+        .create_thread(new_thread(&proj.id, Agent::Claude, "Files"))
+        .unwrap();
+    let att = store
+        .add_attachment(&thread.id, "shot.png", "image/png", b"png-bytes")
+        .unwrap();
+
+    assert_eq!(store.attachment(&att.id).unwrap(), Some(att));
+    assert_eq!(store.attachment("missing-attachment").unwrap(), None);
+
+    advance_clock(5_000);
+    assert_eq!(store.now(), 1_750_000_005_000);
+}

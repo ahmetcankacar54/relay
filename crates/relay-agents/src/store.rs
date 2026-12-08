@@ -115,6 +115,10 @@ impl Store {
         })
     }
 
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -645,6 +649,26 @@ impl Store {
             name: name.to_owned(),
             mime: mime.to_owned(),
             bytes: byte_len,
+        })
+    }
+
+    pub fn attachment(&self, id: &str) -> Result<Option<Attachment>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT id, thread_id, name, mime, bytes FROM attachments WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Attachment {
+                        id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        name: row.get(2)?,
+                        mime: row.get(3)?,
+                        bytes: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::Sql)
         })
     }
 

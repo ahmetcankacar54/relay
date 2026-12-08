@@ -1,0 +1,1937 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use relay_agents::engine::{
+    Engine, EngineError, FLUSH_EVERY, MAX_RUNNING, NewMessage, NewThread, STOP_GRACE, Subscription,
+    ThreadPatch,
+};
+use relay_agents::model::{
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Capabilities, Enforcer, Envelope,
+    FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState, Model, NoticeLevel, Op,
+    ThreadState, ToolKind, TurnOptions, TurnUsage,
+};
+use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
+use relay_agents::providers::fake::FakeProvider;
+use relay_agents::store::Store;
+use relay_core::process_lock::LockBy;
+use tempfile::tempdir;
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn fake_providers() -> HashMap<Agent, Arc<dyn Provider>> {
+    let mut map: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    map.insert(
+        Agent::Claude,
+        Arc::new(FakeProvider::new(Duration::from_millis(5))),
+    );
+    map
+}
+
+fn new_engine(dir: &Path) -> Arc<Engine> {
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    Engine::new(store, fake_providers())
+}
+
+fn new_thread(project_id: &str, title: &str) -> NewThread {
+    NewThread {
+        project_id: project_id.to_owned(),
+        agent: Agent::Claude,
+        account_id: None,
+        account_name: None,
+        native_id: None,
+        title: title.to_owned(),
+        model: Some("fake-pro".to_owned()),
+        effort: Some("medium".to_owned()),
+        access: AccessMode::Edit,
+    }
+}
+
+fn msg(id: &str, text: &str) -> NewMessage {
+    NewMessage {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        attachments: vec![],
+        options: None,
+        device: None,
+    }
+}
+
+fn recv_until(
+    sub: &Subscription,
+    timeout: Duration,
+    mut pred: impl FnMut(&Envelope) -> bool,
+) -> Vec<Envelope> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out waiting for expected envelope; received {seen:#?}");
+        };
+        match sub.recv_timeout(remaining) {
+            Ok(env) => {
+                let done = pred(&env);
+                seen.push(env);
+                if done {
+                    return seen;
+                }
+            }
+            Err(err) => {
+                panic!("subscription failed ({err:?}) before predicate matched; received {seen:#?}")
+            }
+        }
+    }
+}
+
+fn assert_monotone_order(envelopes: &[Envelope], expected_epoch: &str, start_seq: u64) {
+    for (idx, env) in envelopes.iter().enumerate() {
+        assert_eq!(env.epoch, expected_epoch);
+        assert_eq!(env.seq, start_seq + idx as u64);
+    }
+}
+
+#[test]
+fn constants_match_spec() {
+    assert_eq!(MAX_RUNNING, 4);
+    assert_eq!(STOP_GRACE, Duration::from_secs(10));
+    assert_eq!(FLUSH_EVERY, Duration::from_secs(2));
+}
+
+#[test]
+fn exact_op_sequence_of_simple_say_turn_and_one_order() {
+    let tmp1 = tempdir().unwrap();
+    let engine = new_engine(tmp1.path());
+    let cursor0 = engine.cursor();
+    assert_eq!(cursor0.seq, 0);
+    assert!(!cursor0.epoch.is_empty());
+
+    // A second engine has a distinct random epoch.
+    let tmp2 = tempdir().unwrap();
+    let other_engine = new_engine(tmp2.path());
+    assert_ne!(cursor0.epoch, other_engine.cursor().epoch);
+    other_engine.shutdown();
+
+    let sub = engine.subscribe();
+    let proj_dir = tmp1.path().join("workspace");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let project = engine.add_project(&proj_dir).unwrap();
+    let thread = engine.create_thread(new_thread(&project.id, "")).unwrap();
+
+    let sent = engine
+        .send(&thread.id, msg("m-say-1", "say hello world"))
+        .unwrap();
+    assert!(!sent.queued);
+    assert_eq!(sent.message.id, "m-say-1");
+    assert_eq!(sent.message.state, MessageState::Started);
+
+    let envs = recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.op,
+            Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1
+        )
+    });
+    assert_monotone_order(&envs, &cursor0.epoch, 1);
+    assert_eq!(engine.cursor().seq, envs.last().unwrap().seq);
+
+    // Exact operation sequence:
+    // 1. ProjectUpsert
+    // 2. ThreadUpsert (created Idle turn=0)
+    // 3. ThreadUpsert (turn start: Running turn=1)
+    // 4. ItemUpsert (UserMessage Completed, client_msg_id="m-say-1")
+    // 5. ThreadUpsert (NativeId "fake-1")
+    // 6. ItemUpsert (AssistantMessage InProgress, text="")
+    // 7. ItemAppend (Text, "hello")
+    // 8. ItemAppend (Text, " world")
+    // 9. ItemUpsert (AssistantMessage Completed, text="hello world")
+    // 10. ItemUpsert (TurnSummary Completed)
+    // 11. ThreadUpsert (turn end: Idle, unread=true)
+    assert_eq!(envs.len(), 11, "unexpected ops: {envs:#?}");
+
+    assert!(matches!(&envs[0].op, Op::ProjectUpsert { project: p } if p.id == project.id));
+    assert!(matches!(
+        &envs[1].op,
+        Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 0
+    ));
+    assert!(matches!(
+        &envs[2].op,
+        Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Running && t.turn == 1 && t.error.is_none()
+    ));
+
+    let user_item_id = match &envs[3].op {
+        Op::ItemUpsert { item } => {
+            assert_eq!(item.seq, 1);
+            assert_eq!(item.turn, 1);
+            assert_eq!(item.status, ItemStatus::Completed);
+            assert_eq!(
+                item.kind,
+                ItemKind::UserMessage {
+                    text: "say hello world".to_owned(),
+                    attachments: vec![],
+                    client_msg_id: Some("m-say-1".to_owned()),
+                }
+            );
+            item.id.clone()
+        }
+        other => panic!("expected UserMessage ItemUpsert, got {other:?}"),
+    };
+
+    assert!(matches!(
+        &envs[4].op,
+        Op::ThreadUpsert { thread: t } if t.native_id.as_deref() == Some("fake-1")
+    ));
+
+    let assistant_item_id = match &envs[5].op {
+        Op::ItemUpsert { item } => {
+            assert_eq!(item.seq, 2);
+            assert_eq!(item.turn, 1);
+            assert_eq!(item.status, ItemStatus::InProgress);
+            assert_eq!(
+                item.kind,
+                ItemKind::AssistantMessage {
+                    text: String::new(),
+                    truncated: false,
+                }
+            );
+            item.id.clone()
+        }
+        other => panic!("expected AssistantMessage start, got {other:?}"),
+    };
+
+    assert_eq!(
+        envs[6].op,
+        Op::ItemAppend {
+            thread_id: thread.id.clone(),
+            item_id: assistant_item_id.clone(),
+            field: AppendField::Text,
+            chunk: "hello".to_owned(),
+        }
+    );
+    assert_eq!(
+        envs[7].op,
+        Op::ItemAppend {
+            thread_id: thread.id.clone(),
+            item_id: assistant_item_id.clone(),
+            field: AppendField::Text,
+            chunk: " world".to_owned(),
+        }
+    );
+    assert!(matches!(
+        &envs[8].op,
+        Op::ItemUpsert { item }
+            if item.id == assistant_item_id
+                && item.status == ItemStatus::Completed
+                && item.kind == ItemKind::AssistantMessage { text: "hello world".to_owned(), truncated: false }
+    ));
+    assert!(matches!(
+        &envs[9].op,
+        Op::ItemUpsert { item }
+            if item.seq == 3
+                && item.status == ItemStatus::Completed
+                && matches!(&item.kind, ItemKind::TurnSummary { steps: 0, files, usage: None, .. } if files.is_empty())
+    ));
+    assert!(matches!(
+        &envs[10].op,
+        Op::ThreadUpsert { thread: t }
+            if t.id == thread.id && t.state == ThreadState::Idle && t.unread && t.error.is_none()
+    ));
+
+    // Verify store agrees with the stream.
+    let stored_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_thread.state, ThreadState::Idle);
+    assert!(stored_thread.unread);
+    assert_eq!(stored_thread.turn, 1);
+    assert_eq!(stored_thread.native_id.as_deref(), Some("fake-1"));
+
+    let stored_items = engine
+        .with_store(|s| s.items(&thread.id, None, 20))
+        .unwrap();
+    assert_eq!(stored_items.len(), 3);
+    assert_eq!(stored_items[0].id, user_item_id);
+    assert_eq!(stored_items[1].id, assistant_item_id);
+    assert!(matches!(stored_items[2].kind, ItemKind::TurnSummary { .. }));
+
+    let stored_msg = engine
+        .with_store(|s| s.message("m-say-1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_msg.state, MessageState::Completed);
+    assert_eq!(stored_msg.item_id.as_deref(), Some(user_item_id.as_str()));
+    assert!(stored_msg.started_at.is_some());
+    assert!(stored_msg.ended_at.is_some());
+
+    engine.shutdown();
+}
+
+#[test]
+fn duplicate_send_with_same_id_changes_nothing_and_returns_first_message() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Dup"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    // Start a waiting turn and wait until FakeProvider emitted NativeId and is parked in `wait`.
+    let first = engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
+    assert!(!first.queued);
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.native_id.is_some()),
+    );
+
+    // Duplicate of a started message changes nothing.
+    let cursor_before_dup_started = engine.cursor();
+    let dup_started = engine
+        .send(&thread.id, msg("m-wait", "different text"))
+        .unwrap();
+    assert!(!dup_started.queued);
+    assert_eq!(dup_started.message.text, "wait");
+    assert_eq!(engine.cursor().seq, cursor_before_dup_started.seq);
+
+    // Queue a second message, then send the same id again with different text.
+    let queued_first = engine.send(&thread.id, msg("m-q", "say original")).unwrap();
+    assert!(queued_first.queued);
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id),
+    );
+
+    let cursor_before_dup_queued = engine.cursor();
+    let queued_dup = engine
+        .send(&thread.id, msg("m-q", "say overwritten"))
+        .unwrap();
+    assert!(queued_dup.queued);
+    assert_eq!(queued_dup.message, queued_first.message);
+    assert_eq!(engine.cursor().seq, cursor_before_dup_queued.seq);
+
+    let queued = engine.with_store(|s| s.queued(&thread.id)).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, "m-q");
+    assert_eq!(queued[0].text, "say original");
+
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(50)),
+        Err(RecvTimeoutError::Timeout)
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn fifth_and_sixth_threads_wait_for_slot_and_start_oldest_first() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+
+    let mut threads = Vec::new();
+    for i in 0..6 {
+        threads.push(
+            engine
+                .create_thread(new_thread(&project.id, &format!("T{i}")))
+                .unwrap(),
+        );
+    }
+
+    let sub = engine.subscribe();
+
+    // Fill all MAX_RUNNING (4) slots with `wait`.
+    for (i, t) in threads.iter().take(4).enumerate() {
+        let sent = engine.send(&t.id, msg(&format!("w-{i}"), "wait")).unwrap();
+        assert!(!sent.queued);
+    }
+    let mut running_seen = 0usize;
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        if matches!(&env.op, Op::ThreadUpsert { thread } if thread.state == ThreadState::Running) {
+            running_seen += 1;
+        }
+        running_seen == 4
+    });
+
+    // 5th and 6th threads wait as Queued.
+    let s5 = engine
+        .send(&threads[4].id, msg("m-5", "say fifth"))
+        .unwrap();
+    assert!(s5.queued);
+    let s6 = engine
+        .send(&threads[5].id, msg("m-6", "say sixth"))
+        .unwrap();
+    assert!(s6.queued);
+
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&threads[4].id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Queued
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&threads[5].id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Queued
+    );
+
+    // Free one slot by stopping thread 0 -> thread 4 (oldest queued) must start before thread 5.
+    engine.stop(&threads[0].id).unwrap();
+
+    let mut start_order = Vec::new();
+    let mut done_t4 = false;
+    let mut done_t5 = false;
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        if let Op::ThreadUpsert { thread } = &env.op {
+            if thread.state == ThreadState::Running
+                && (thread.id == threads[4].id || thread.id == threads[5].id)
+                && !start_order.contains(&thread.id)
+            {
+                start_order.push(thread.id.clone());
+            }
+            if thread.id == threads[4].id && thread.state == ThreadState::Idle && thread.turn == 1 {
+                done_t4 = true;
+            }
+            if thread.id == threads[5].id && thread.state == ThreadState::Idle && thread.turn == 1 {
+                done_t5 = true;
+            }
+        }
+        done_t4 && done_t5
+    });
+
+    assert_eq!(
+        start_order,
+        vec![threads[4].id.clone(), threads[5].id.clone()]
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn scripted_think_run_edit_and_fallback_populate_turn_summary() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Steps"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    let prompt = "think deep thought\nrun echo hi\nedit src/main.rs\nplain fallback";
+    engine.send(&thread.id, msg("m-steps", prompt)).unwrap();
+
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let run_output_chunks: usize = envs
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.op,
+                Op::ItemAppend {
+                    field: AppendField::Output,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(run_output_chunks, 3);
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 20))
+        .unwrap();
+    // UserMessage, Reasoning, ToolCall(Command), ToolCall(Edit), AssistantMessage, TurnSummary
+    assert_eq!(items.len(), 6, "items: {items:#?}");
+    assert!(matches!(
+        &items[1].kind,
+        ItemKind::Reasoning { text, truncated: false } if text == "deep thought"
+    ));
+    assert!(matches!(
+        &items[2].kind,
+        ItemKind::ToolCall {
+            tool: ToolKind::Command,
+            exit_code: Some(0),
+            output: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &items[3].kind,
+        ItemKind::ToolCall { tool: ToolKind::Edit, diffs, .. } if diffs.len() == 1 && diffs[0].path == "src/main.rs"
+    ));
+    assert!(matches!(
+        &items[4].kind,
+        ItemKind::AssistantMessage { text, truncated: false } if text == "plain fallback"
+    ));
+    assert!(matches!(
+        &items[5].kind,
+        ItemKind::TurnSummary { steps: 2, files, usage: None, .. } if files == &vec!["src/main.rs".to_owned()]
+    ));
+
+    engine.shutdown();
+}
+
+#[test]
+fn output_cap_with_big_100_suppresses_chunks_past_cut_and_sets_truncated() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Big"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine.send(&thread.id, msg("m-big", "big 100")).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let appended_bytes: usize = envs
+        .iter()
+        .filter_map(|e| match &e.op {
+            Op::ItemAppend {
+                field: AppendField::Output,
+                chunk,
+                ..
+            } => Some(chunk.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(appended_bytes, MAX_OUTPUT);
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    let tool = items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::ToolCall { .. }))
+        .unwrap();
+    assert_eq!(tool.status, ItemStatus::Completed);
+    match &tool.kind {
+        ItemKind::ToolCall {
+            output: Some(out),
+            truncated,
+            ..
+        } => {
+            assert_eq!(out.len(), MAX_OUTPUT);
+            assert!(*truncated);
+        }
+        other => panic!("unexpected tool item: {other:?}"),
+    }
+
+    engine.shutdown();
+}
+
+struct CustomEventsProvider;
+
+impl Provider for CustomEventsProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        // First title applies only if thread title is empty; second title must be ignored.
+        sink.event(ProviderEvent::Title("Auto Title".to_owned()));
+        sink.event(ProviderEvent::Title("Should Be Ignored".to_owned()));
+
+        // Unknown keys in Append and Updated must be ignored.
+        sink.event(ProviderEvent::Append {
+            key: "ghost".to_owned(),
+            field: AppendField::Text,
+            chunk: "nope".to_owned(),
+        });
+        sink.event(ProviderEvent::Updated {
+            key: "ghost".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: "nope".to_owned(),
+                truncated: false,
+            },
+            status: ItemStatus::Completed,
+        });
+
+        // Stream past MAX_TEXT on a multi-byte UTF-8 boundary.
+        sink.event(ProviderEvent::Started {
+            key: "big-text".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: String::new(),
+                truncated: false,
+            },
+        });
+        sink.event(ProviderEvent::Append {
+            key: "big-text".to_owned(),
+            field: AppendField::Text,
+            chunk: "a".repeat(MAX_TEXT - 2),
+        });
+        // "b😀" is 1 + 4 = 5 bytes; only "b" fits in remaining 2 bytes.
+        sink.event(ProviderEvent::Append {
+            key: "big-text".to_owned(),
+            field: AppendField::Text,
+            chunk: "b😀".to_owned(),
+        });
+        // Past the cut: must not be sent.
+        sink.event(ProviderEvent::Append {
+            key: "big-text".to_owned(),
+            field: AppendField::Text,
+            chunk: "after-cut".to_owned(),
+        });
+
+        sink.event(ProviderEvent::Usage(TurnUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            context_used: Some(165),
+            context_size: Some(200_000),
+        }));
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn title_only_when_empty_unknown_keys_ignored_text_cap_and_usage() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(CustomEventsProvider));
+    let engine = Engine::new(store, providers);
+
+    let project = engine.add_project(tmp.path()).unwrap();
+    let empty_title = engine.create_thread(new_thread(&project.id, "")).unwrap();
+    let preset_title = engine
+        .create_thread(new_thread(&project.id, "Keep Me"))
+        .unwrap();
+
+    let sub = engine.subscribe();
+    engine.send(&empty_title.id, msg("m-1", "go")).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == empty_title.id && thread.state == ThreadState::Idle && thread.turn == 1),
+    );
+
+    // No chunk past MAX_TEXT was sent.
+    let chunks: Vec<&str> = envs
+        .iter()
+        .filter_map(|e| match &e.op {
+            Op::ItemAppend { chunk, .. } => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].len(), MAX_TEXT - 2);
+    assert_eq!(chunks[1], "b");
+
+    let stored_t1 = engine
+        .with_store(|s| s.thread(&empty_title.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_t1.title, "Auto Title");
+
+    let items = engine
+        .with_store(|s| s.items(&empty_title.id, None, 10))
+        .unwrap();
+    assert_eq!(items.len(), 3); // UserMessage, AssistantMessage, TurnSummary
+    match &items[1].kind {
+        ItemKind::AssistantMessage { text, truncated } => {
+            assert_eq!(text.len(), MAX_TEXT - 1);
+            assert!(*truncated);
+        }
+        other => panic!("unexpected assistant item: {other:?}"),
+    }
+    match &items[2].kind {
+        ItemKind::TurnSummary { usage, .. } => {
+            assert_eq!(usage.as_ref().and_then(|u| u.input_tokens), Some(120));
+            assert_eq!(usage.as_ref().and_then(|u| u.output_tokens), Some(45));
+        }
+        other => panic!("unexpected summary: {other:?}"),
+    }
+
+    // Thread with existing title must NOT have its title replaced.
+    engine.send(&preset_title.id, msg("m-2", "go")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == preset_title.id && thread.state == ThreadState::Idle && thread.turn == 1),
+    );
+    let stored_t2 = engine
+        .with_store(|s| s.thread(&preset_title.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_t2.title, "Keep Me");
+
+    engine.shutdown();
+}
+
+struct StreamingHoldProvider;
+
+impl Provider for StreamingHoldProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        sink.event(ProviderEvent::Started {
+            key: "stream".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: String::new(),
+                truncated: false,
+            },
+        });
+        sink.event(ProviderEvent::Append {
+            key: "stream".to_owned(),
+            field: AppendField::Text,
+            chunk: "flushed while streaming".to_owned(),
+        });
+        while !stop.wait(Duration::from_secs(60)) {}
+        TurnEnd::Interrupted
+    }
+}
+
+#[test]
+fn streaming_item_flushes_to_store_within_flush_interval() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(StreamingHoldProvider));
+    let engine = Engine::new(store, providers);
+    engine.set_flush_every(Duration::from_millis(50));
+
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Flush"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine.send(&thread.id, msg("m-flush", "go")).unwrap();
+    let envs = recv_until(&sub, WAIT_TIMEOUT, |env| {
+        matches!(&env.op, Op::ItemAppend { .. })
+    });
+    let item_id = match &envs.last().unwrap().op {
+        Op::ItemAppend { item_id, .. } => item_id.clone(),
+        _ => unreachable!(),
+    };
+
+    // Wait for the periodic flush without fixed sleep: poll store with short deadline.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let item = engine.with_store(|s| s.item(&item_id)).unwrap().unwrap();
+        if matches!(
+            &item.kind,
+            ItemKind::AssistantMessage { text, .. } if text == "flushed while streaming"
+        ) {
+            assert_eq!(item.status, ItemStatus::InProgress);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "streaming item was not flushed to store in time: {item:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    engine.shutdown();
+}
+
+#[test]
+fn approval_allow_and_answering_finished_approval_returns_not_waiting() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Approve"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine
+        .send(&thread.id, msg("m-ask", "ask bash\nsay approved ok"))
+        .unwrap();
+
+    let wait_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingApproval),
+    );
+    let approval_item_id = wait_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                assert_eq!(item.status, ItemStatus::InProgress);
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .expect("approval item not emitted");
+
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::WaitingApproval
+    );
+
+    engine
+        .answer_approval(&thread.id, &approval_item_id, ApprovalChoice::AllowOnce)
+        .unwrap();
+
+    let rest = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    assert!(rest.iter().any(|e| matches!(
+        &e.op,
+        Op::ItemUpsert { item }
+            if item.id == approval_item_id
+                && item.status == ItemStatus::Completed
+                && matches!(item.kind, ItemKind::Approval { decision: Some(ApprovalChoice::AllowOnce), .. })
+    )));
+    assert!(rest.iter().any(|e| matches!(
+        &e.op,
+        Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running
+    )));
+
+    // Answering the already-finished approval must return NotWaiting and change nothing.
+    let cursor_before = engine.cursor();
+    let err = engine
+        .answer_approval(&thread.id, &approval_item_id, ApprovalChoice::Deny)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::NotWaiting));
+    assert_eq!(engine.cursor().seq, cursor_before.seq);
+
+    let stored_approval = engine
+        .with_store(|s| s.item(&approval_item_id))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        stored_approval.kind,
+        ItemKind::Approval {
+            decision: Some(ApprovalChoice::AllowOnce),
+            ..
+        }
+    ));
+
+    engine.shutdown();
+}
+
+#[test]
+fn approval_deny_fails_turn_with_permission_class() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Deny"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine
+        .send(&thread.id, msg("m-deny", "ask rm\nsay should not run"))
+        .unwrap();
+
+    let wait_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingApproval),
+    );
+    let approval_item_id = wait_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    engine
+        .answer_approval(&thread.id, &approval_item_id, ApprovalChoice::Deny)
+        .unwrap();
+
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Failed),
+    );
+
+    let stored_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_thread.state, ThreadState::Failed);
+    assert_eq!(
+        stored_thread.error.as_ref().map(|f| f.class),
+        Some(FailureClass::Permission)
+    );
+    let stored_msg = engine.with_store(|s| s.message("m-deny")).unwrap().unwrap();
+    assert_eq!(stored_msg.state, MessageState::Failed);
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i.kind, ItemKind::AssistantMessage { .. }))
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn question_waits_for_input_and_echoes_answer() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine.create_thread(new_thread(&project.id, "Q")).unwrap();
+    let sub = engine.subscribe();
+
+    engine
+        .send(&thread.id, msg("m-q", "question proceed?"))
+        .unwrap();
+    let wait_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingInput),
+    );
+    let question_id = wait_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item }
+                if matches!(
+                    &item.kind,
+                    ItemKind::Question { prompt, choices, answer: None }
+                        if prompt == "proceed?" && choices == &vec!["yes".to_owned(), "no".to_owned()]
+                ) =>
+            {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .expect("question item not found");
+
+    engine
+        .answer_question(&thread.id, &question_id, "yes")
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    // Answering again returns NotWaiting.
+    assert!(matches!(
+        engine.answer_question(&thread.id, &question_id, "no"),
+        Err(EngineError::NotWaiting)
+    ));
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Question { answer: Some(a), .. } if a == "yes" && i.status == ItemStatus::Completed
+    )));
+    assert!(items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::AssistantMessage { text, .. } if text == "yes"
+    )));
+
+    engine.shutdown();
+}
+
+#[test]
+fn queued_message_starts_after_completed_turn_and_pauses_after_failed_or_stopped() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Queue"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    // 1. After a completed turn, next queued message auto-starts.
+    engine
+        .send(&thread.id, msg("m-1", "question first?"))
+        .unwrap();
+    let wait_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingInput),
+    );
+    let q1_id = wait_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Question { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    let s2 = engine.send(&thread.id, msg("m-2", "say second")).unwrap();
+    assert!(s2.queued);
+
+    engine.answer_question(&thread.id, &q1_id, "yes").unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-2"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Completed
+    );
+
+    // 2. After a failed turn, queued messages do NOT auto-start until resume / remove_queued.
+    engine
+        .send(
+            &thread.id,
+            msg("m-3", "question fail-gate?\nfail usage-limit"),
+        )
+        .unwrap();
+    let wait_envs2 = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingInput && t.turn == 3),
+    );
+    let q2_id = wait_envs2
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Question { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    assert!(
+        engine
+            .send(&thread.id, msg("m-4", "say drop-me"))
+            .unwrap()
+            .queued
+    );
+    assert!(
+        engine
+            .send(&thread.id, msg("m-5", "say resume-me"))
+            .unwrap()
+            .queued
+    );
+
+    engine.answer_question(&thread.id, &q2_id, "yes").unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Failed && t.turn == 3),
+    );
+
+    // Verify failure has resets_at and queued messages stay queued (turn stays 3).
+    let failed_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    let failure = failed_thread.error.expect("expected failure");
+    assert_eq!(failure.class, FailureClass::UsageLimit);
+    assert!(failure.resets_at.is_some());
+
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    let queued = engine.with_store(|s| s.queued(&thread.id)).unwrap();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].id, "m-4");
+    assert_eq!(queued[1].id, "m-5");
+
+    // Remove m-4, then resume -> m-5 runs and clears error.
+    engine.remove_queued(&thread.id, "m-4").unwrap();
+    assert!(matches!(
+        engine.remove_queued(&thread.id, "m-4"),
+        Err(EngineError::NotFound)
+    ));
+
+    engine.resume(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 4),
+    );
+    let after_resume = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert!(after_resume.error.is_none());
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-5"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Completed
+    );
+
+    // 3. After a stopped turn, queued messages also stay queued until resume.
+    engine.send(&thread.id, msg("m-6", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.turn == 5),
+    );
+    assert!(
+        engine
+            .send(&thread.id, msg("m-7", "say after-stop"))
+            .unwrap()
+            .queued
+    );
+    engine.stop(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 5),
+    );
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    assert_eq!(
+        engine.with_store(|s| s.queued(&thread.id)).unwrap().len(),
+        1
+    );
+
+    engine.resume(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 6),
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-7"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Completed
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn stop_during_wait_and_approval_cancels_items_and_adds_stopped_notice() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Stop"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    // Stop during `wait`.
+    engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.turn == 1),
+    );
+    engine.stop(&thread.id).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    assert!(envs.iter().any(|e| matches!(
+        &e.op,
+        Op::ItemUpsert { item }
+            if matches!(&item.kind, ItemKind::Notice { level: NoticeLevel::Info, code, .. } if code == "stopped")
+    )));
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-wait"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Interrupted
+    );
+
+    // Stop during pending approval cancels the approval item and drops its Reply.
+    engine.send(&thread.id, msg("m-ask", "ask bash")).unwrap();
+    let wait_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingApproval),
+    );
+    let approval_id = wait_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    engine.stop(&thread.id).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    let cancelled_approval = engine
+        .with_store(|s| s.item(&approval_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled_approval.status, ItemStatus::Cancelled);
+
+    engine.shutdown();
+}
+
+struct StubbornProvider {
+    release: Arc<(Mutex<bool>, Condvar)>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Provider for StubbornProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        sink.event(ProviderEvent::Started {
+            key: "stuck".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: String::new(),
+                truncated: false,
+            },
+        });
+        // Completely ignore `stop` and wait for test gate.
+        let (lock, cv) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        // Emit late events after the engine already gave up.
+        sink.event(ProviderEvent::Title("Late Title".to_owned()));
+        sink.event(ProviderEvent::Append {
+            key: "stuck".to_owned(),
+            field: AppendField::Text,
+            chunk: "late-chunk".to_owned(),
+        });
+        sink.event(ProviderEvent::Started {
+            key: "late-item".to_owned(),
+            kind: ItemKind::AssistantMessage {
+                text: "should not appear".to_owned(),
+                truncated: false,
+            },
+        });
+        let (flock, fcv) = &*self.finished;
+        *flock.lock().unwrap() = true;
+        fcv.notify_all();
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn provider_ignoring_stop_is_ended_after_grace_and_late_events_ignored() {
+    let tmp = tempdir().unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new((Mutex::new(false), Condvar::new()));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(StubbornProvider {
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        }),
+    );
+
+    let engine = Engine::new(store, providers);
+    engine.set_stop_grace(Duration::from_millis(80));
+
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine.create_thread(new_thread(&project.id, "")).unwrap();
+    let sub = engine.subscribe();
+
+    engine
+        .send(&thread.id, msg("m-stuck", "ignore stop"))
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(item.kind, ItemKind::AssistantMessage { .. })),
+    );
+
+    engine.stop(&thread.id).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+    assert!(envs.iter().any(|e| matches!(
+        &e.op,
+        Op::ItemUpsert { item }
+            if matches!(&item.kind, ItemKind::Notice { level: NoticeLevel::Info, code, .. } if code == "stopped")
+    )));
+    let cursor_after_grace = engine.cursor();
+
+    // Release the stubborn provider so it fires late events and returns Completed.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    {
+        let (flock, fcv) = &*finished;
+        let mut done = flock.lock().unwrap();
+        while !*done {
+            let (guard, res) = fcv.wait_timeout(done, WAIT_TIMEOUT).unwrap();
+            assert!(!res.timed_out(), "stubborn provider did not finish");
+            done = guard;
+        }
+    }
+
+    // Give a brief window for any stray return handling; nothing may be emitted or stored.
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    assert_eq!(engine.cursor().seq, cursor_after_grace.seq);
+
+    let stored_thread = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_thread.title, "");
+    assert_eq!(stored_thread.state, ThreadState::Idle);
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-stuck"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Interrupted
+    );
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 20))
+        .unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i.kind, ItemKind::AssistantMessage { ref text, .. } if text.is_empty() && i.status == ItemStatus::Cancelled))
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i.kind, ItemKind::AssistantMessage { ref text, .. } if text == "should not appear"))
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn recovery_after_dropping_engine_mid_turn() {
+    let tmp = tempdir().unwrap();
+
+    let (thread_id, approval_item_id) = {
+        let engine1 = new_engine(tmp.path());
+        let project = engine1.add_project(tmp.path()).unwrap();
+        let thread = engine1
+            .create_thread(new_thread(&project.id, "Crash"))
+            .unwrap();
+        let sub = engine1.subscribe();
+
+        engine1
+            .send(&thread.id, msg("m-started", "ask bash"))
+            .unwrap();
+        let envs = recv_until(
+            &sub,
+            WAIT_TIMEOUT,
+            |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingApproval),
+        );
+        let approval_id = envs
+            .iter()
+            .find_map(|e| match &e.op {
+                Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. }) => {
+                    Some(item.id.clone())
+                }
+                _ => None,
+            })
+            .expect("approval item");
+        assert!(
+            engine1
+                .send(&thread.id, msg("m-queued", "say after crash"))
+                .unwrap()
+                .queued
+        );
+
+        // Simulate crash: drop engine1 WITHOUT calling shutdown().
+        drop(sub);
+        drop(engine1);
+        (thread.id, approval_id)
+    };
+
+    // A new engine on the same store recovers the mid-turn thread and runs nothing by itself.
+    let engine2 = new_engine(tmp.path());
+    let recovered = engine2
+        .with_store(|s| s.thread(&thread_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.state, ThreadState::Interrupted);
+    assert_eq!(recovered.turn, 1);
+
+    let recovered_approval = engine2
+        .with_store(|s| s.item(&approval_item_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_approval.status, ItemStatus::Cancelled);
+
+    let m_started = engine2
+        .with_store(|s| s.message("m-started"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m_started.state, MessageState::Interrupted);
+
+    let queued = engine2.with_store(|s| s.queued(&thread_id)).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, "m-queued");
+
+    let sub2 = engine2.subscribe();
+    assert_eq!(
+        sub2.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    );
+
+    // `resume` runs ONLY the queued message; the started message is never sent again.
+    engine2.resume(&thread_id).unwrap();
+    recv_until(
+        &sub2,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread_id && t.state == ThreadState::Idle && t.turn == 2),
+    );
+
+    assert_eq!(
+        engine2
+            .with_store(|s| s.message("m-started"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Interrupted
+    );
+    assert_eq!(
+        engine2
+            .with_store(|s| s.message("m-queued"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Completed
+    );
+
+    let items = engine2
+        .with_store(|s| s.items(&thread_id, None, 20))
+        .unwrap();
+    let user_msgs: Vec<&str> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::UserMessage {
+                client_msg_id: Some(id),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_msgs, vec!["m-started", "m-queued"]);
+
+    engine2.shutdown();
+}
+
+#[test]
+fn remove_thread_stops_running_turn_then_removes_and_emits_thread_remove() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Remove"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+
+    engine.remove_thread(&thread.id).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadRemove { id } if id == &thread.id),
+    );
+    assert!(matches!(
+        envs.last().unwrap().op,
+        Op::ThreadRemove { ref id } if id == &thread.id
+    ));
+    assert!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    );
+
+    engine.shutdown();
+}
+
+struct ShutdownSpyProvider {
+    inner: FakeProvider,
+    shutdown_called: Arc<AtomicBool>,
+}
+
+impl Provider for ShutdownSpyProvider {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.inner.run_turn(request, sink, stop)
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_called.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn shutdown_stops_running_turns_calls_provider_shutdown_and_releases_store() {
+    let tmp = tempdir().unwrap();
+    let shutdown_called = Arc::new(AtomicBool::new(false));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(ShutdownSpyProvider {
+            inner: FakeProvider::new(Duration::from_millis(5)),
+            shutdown_called: Arc::clone(&shutdown_called),
+        }),
+    );
+
+    let engine = Engine::new(store, providers);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Shut"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+
+    // Keep `engine` alive while shutting down to verify `shutdown` releases the store itself.
+    engine.shutdown();
+    assert!(shutdown_called.load(Ordering::SeqCst));
+
+    // Reopening the store while `engine` Arc is still alive proves `owner.lock` was released.
+    let reopened = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let stored = reopened.thread(&thread.id).unwrap().unwrap();
+    assert_eq!(stored.state, ThreadState::Idle);
+    assert_eq!(
+        reopened.message("m-wait").unwrap().unwrap().state,
+        MessageState::Interrupted
+    );
+    drop(engine);
+}
+
+static ACTIVITY_NOW: AtomicI64 = AtomicI64::new(1_750_000_000_000);
+
+fn activity_clock() -> i64 {
+    ACTIVITY_NOW.load(Ordering::SeqCst)
+}
+
+#[test]
+fn activity_time_updates_on_lifecycle_and_not_on_update_thread() {
+    let tmp = tempdir().unwrap();
+    ACTIVITY_NOW.store(1_000, Ordering::SeqCst);
+    let store = Store::open_with(tmp.path(), LockBy::Cli, activity_clock).unwrap();
+    let engine = Engine::new(store, fake_providers());
+
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Orig"))
+        .unwrap();
+    assert_eq!(thread.updated_at, 1_000);
+
+    // `update_thread` (title, pinned, archived, unread) MUST leave updated_at alone.
+    ACTIVITY_NOW.store(2_000, Ordering::SeqCst);
+    let patched = engine
+        .update_thread(
+            &thread.id,
+            ThreadPatch {
+                title: Some("Renamed".to_owned()),
+                pinned: Some(true),
+                archived: Some(false),
+                unread: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(patched.title, "Renamed");
+    assert!(patched.pinned);
+    assert!(patched.unread);
+    assert_eq!(patched.updated_at, 1_000);
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        1_000
+    );
+
+    let sub = engine.subscribe();
+
+    // Starting a turn updates updated_at to 3_000.
+    ACTIVITY_NOW.store(3_000, Ordering::SeqCst);
+    engine
+        .send(&thread.id, msg("m-1", "question hold?"))
+        .unwrap();
+    let start_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::WaitingInput),
+    );
+    let q_id = start_envs
+        .iter()
+        .find_map(|e| match &e.op {
+            Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Question { .. }) => {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        3_000
+    );
+
+    // Queueing a message updates updated_at to 4_000.
+    ACTIVITY_NOW.store(4_000, Ordering::SeqCst);
+    assert!(
+        engine
+            .send(&thread.id, msg("m-2", "say next"))
+            .unwrap()
+            .queued
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        4_000
+    );
+
+    // Answering question changes state back to Running (5_000), then turn ends.
+    ACTIVITY_NOW.store(5_000, Ordering::SeqCst);
+    engine.answer_question(&thread.id, &q_id, "yes").unwrap();
+    let end_envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    assert!(end_envs.iter().any(|e| matches!(
+        &e.op,
+        Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.updated_at == 5_000
+    )));
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&thread.id))
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        5_000
+    );
+
+    engine.shutdown();
+}
+
+struct CaptureRequestProvider {
+    captured: Arc<Mutex<Option<TurnRequest>>>,
+}
+
+impl Provider for CaptureRequestProvider {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            agent: Agent::Claude,
+            access: vec![AccessOffer {
+                mode: AccessMode::Ask,
+                by: Enforcer::None,
+            }],
+            images: true,
+            questions: false,
+            interrupt: true,
+            steer: false,
+            resume: false,
+            import: false,
+            accounts: false,
+        }
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, request: &TurnRequest, _sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        *self.captured.lock().unwrap() = Some(request.clone());
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider_errors() {
+    let tmp = tempdir().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(CaptureRequestProvider {
+            captured: Arc::clone(&captured),
+        }),
+    );
+    let engine = Engine::new(store, providers);
+
+    let folder = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = engine.add_project(&folder).unwrap();
+
+    // Unregistered agent returns NoProvider.
+    let mut codex_thread = new_thread(&project.id, "Codex");
+    codex_thread.agent = Agent::Codex;
+    assert!(matches!(
+        engine.create_thread(codex_thread),
+        Err(EngineError::NoProvider)
+    ));
+
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Files"))
+        .unwrap();
+    let att = engine
+        .with_store(|s| s.add_attachment(&thread.id, "spec.png", "image/png", b"pngdata"))
+        .unwrap();
+    let expected_path = engine.with_store(|s| s.attachment_path(&att.id)).unwrap();
+
+    let sub = engine.subscribe();
+    let override_opts = TurnOptions {
+        model: Some("custom-model".to_owned()),
+        effort: Some("high".to_owned()),
+        access: AccessMode::Full,
+    };
+    engine
+        .send(
+            &thread.id,
+            NewMessage {
+                id: "m-files".to_owned(),
+                text: "look at this".to_owned(),
+                attachments: vec![att.id.clone()],
+                options: Some(override_opts.clone()),
+                device: None,
+            },
+        )
+        .unwrap();
+
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let req = captured.lock().unwrap().clone().expect("request captured");
+    assert_eq!(req.folder, folder);
+    assert_eq!(req.text, "look at this");
+    assert_eq!(req.options, override_opts);
+    assert_eq!(req.files.len(), 1);
+    assert_eq!(req.files[0].path, expected_path);
+    assert_eq!(req.files[0].name, "spec.png");
+    assert_eq!(req.files[0].mime, "image/png");
+
+    engine.shutdown();
+}
+
+struct UnansweredApprovalProvider {
+    dropped_without_answer: Arc<AtomicBool>,
+}
+
+impl Provider for UnansweredApprovalProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        let (reply, rx) = relay_agents::provider::Reply::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "orphan-approval".to_owned(),
+            tool: "bash".to_owned(),
+            detail: "Never waited on".to_owned(),
+            options: vec![relay_agents::model::ApprovalOption {
+                id: "allow-once".to_owned(),
+                choice: ApprovalChoice::AllowOnce,
+            }],
+            reply,
+        });
+        let flag = Arc::clone(&self.dropped_without_answer);
+        std::thread::spawn(move || {
+            if rx.recv().is_none() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn unanswered_approval_is_cancelled_and_reply_dropped_at_turn_end() {
+    let tmp = tempdir().unwrap();
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(UnansweredApprovalProvider {
+            dropped_without_answer: Arc::clone(&dropped_flag),
+        }),
+    );
+    let engine = Engine::new(store, providers);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Orphan"))
+        .unwrap();
+    let sub = engine.subscribe();
+
+    engine.send(&thread.id, msg("m-orphan", "go")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 1),
+    );
+
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    let approval = items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::Approval { .. }))
+        .unwrap();
+    assert_eq!(approval.status, ItemStatus::Cancelled);
+
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while !dropped_flag.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "Reply was not dropped at turn end"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    engine.shutdown();
+}
+
+#[test]
+fn removing_last_queued_message_of_queued_thread_returns_it_to_idle() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(tmp.path());
+    let project = engine.add_project(tmp.path()).unwrap();
+
+    let mut threads = Vec::new();
+    for i in 0..5 {
+        threads.push(
+            engine
+                .create_thread(new_thread(&project.id, &format!("Q{i}")))
+                .unwrap(),
+        );
+    }
+    let sub = engine.subscribe();
+
+    for (i, t) in threads.iter().take(4).enumerate() {
+        engine
+            .send(&t.id, msg(&format!("busy-{i}"), "wait"))
+            .unwrap();
+    }
+    let mut running = 0usize;
+    recv_until(&sub, WAIT_TIMEOUT, |env| {
+        if matches!(&env.op, Op::ThreadUpsert { thread } if thread.state == ThreadState::Running) {
+            running += 1;
+        }
+        running == 4
+    });
+
+    let sent = engine
+        .send(&threads[4].id, msg("m-cancel-queued", "say never"))
+        .unwrap();
+    assert!(sent.queued);
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&threads[4].id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Queued
+    );
+
+    engine
+        .remove_queued(&threads[4].id, "m-cancel-queued")
+        .unwrap();
+    assert_eq!(
+        engine
+            .with_store(|s| s.thread(&threads[4].id))
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadState::Idle
+    );
+
+    engine.shutdown();
+}
