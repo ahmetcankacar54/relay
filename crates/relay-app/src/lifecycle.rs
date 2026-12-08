@@ -54,6 +54,8 @@ pub fn on_event(app: &AppHandle, event: RunEvent) {
                 }
                 return;
             }
+            // Where the main window was left, before it goes with Relay (even if the quit is held).
+            crate::windows::main::remember_frame_at_quit(app);
             if !before_quit(app) {
                 api.prevent_exit();
             }
