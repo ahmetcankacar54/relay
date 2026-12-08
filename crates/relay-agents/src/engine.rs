@@ -1,17 +1,19 @@
 //! Core session engine: owns threads, runs turns through providers, serializes store writes and
-//! live operations in one order, handles approvals, queueing, stopping, recovery and shutdown.
+//! live operations in one order, handles approvals, queueing, stopping, recovery, caller policy,
+//! replay, coalescing and shutdown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, AppendField, ApprovalChoice, Cursor, Envelope, Failure, FailureClass, Item, ItemKind,
-    ItemStatus, MAX_OUTPUT, MAX_TEXT, Message, MessageState, NoticeLevel, Op, Project, Thread,
-    ThreadState, TurnOptions, TurnUsage, capped, new_id,
+    AccessMode, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor, Envelope,
+    Failure, FailureClass, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Message, MessageState,
+    Model, NoticeLevel, Op, Project, Thread, ThreadState, TurnOptions, TurnUsage, capped, new_id,
 };
 use crate::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -26,19 +28,66 @@ pub const MAX_RUNNING: usize = 4;
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Latest interval after which a streaming item is flushed to the store.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
+/// Number of recent envelopes kept in memory for cursor replay via [`Engine::since`].
+pub const REPLAY: usize = 4096;
+/// Maximum unread envelopes buffered per [`Subscription`] before it is ended for lagging.
+pub const SUBSCRIPTION_QUEUE: usize = 2048;
+/// Window within which consecutive `ItemAppend` chunks for one item are merged.
+pub const COALESCE: Duration = Duration::from_millis(50);
+
+const STORAGE_ERROR_TEXT: &str = "Relay could not save this session.";
+const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("Not found")]
     NotFound,
+    #[error("{0}")]
+    Forbidden(String),
     #[error("No provider registered for agent")]
     NoProvider,
     #[error("{0}")]
     Invalid(String),
     #[error("Item is not waiting for an answer")]
     NotWaiting,
+    #[error("Sessions engine is shut down")]
+    ShutDown,
+    #[error(transparent)]
+    Io(#[from] io::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// Host policy deciding what paired phones may do beyond project phone visibility.
+pub trait Policy: Send + Sync {
+    fn account_on_phone(&self, _account_id: &str) -> bool {
+        false
+    }
+    fn full_on_phone(&self, _device_id: &str) -> bool {
+        true
+    }
+}
+
+/// Default policy: accounts are not allowed on phones, full access is allowed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultPolicy;
+
+impl Policy for DefaultPolicy {}
+
+/// Answer to [`Engine::since`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Replay {
+    Events(Vec<Envelope>),
+    Resync,
+}
+
+/// Why a [`Subscription`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionEnded {
+    /// The subscriber fell more than [`SUBSCRIPTION_QUEUE`] envelopes behind.
+    Lagged,
+    /// The engine shut down or the device was dropped.
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,28 +113,225 @@ pub struct ThreadPatch {
     pub unread: Option<bool>,
 }
 
+pub(crate) struct StateSnapshot {
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub cursor: Cursor,
+}
+
+pub(crate) struct ThreadSnapshot {
+    pub thread: Thread,
+    pub items: Vec<Item>,
+    pub queued: Vec<Message>,
+    pub more: bool,
+    pub cursor: Cursor,
+}
+
+pub(crate) struct AgentAvailability {
+    pub agent: Agent,
+    pub available: bool,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubClose {
+    Stopped,
+    Lagged,
+}
+
+struct SubState {
+    queue: VecDeque<Envelope>,
+    closed: Option<SubClose>,
+    dropped: bool,
+}
+
+struct SubInner {
+    state: Mutex<SubState>,
+    cv: Condvar,
+}
+
+struct SubscriberEntry {
+    caller: Caller,
+    inner: Arc<SubInner>,
+}
+
+impl SubscriberEntry {
+    fn is_dead(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dropped || st.closed.is_some()
+    }
+
+    fn push(&self, env: Envelope) -> bool {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.dropped || st.closed.is_some() {
+            return false;
+        }
+        if st.queue.len() >= SUBSCRIPTION_QUEUE {
+            st.queue.clear();
+            st.closed = Some(SubClose::Lagged);
+            self.inner.cv.notify_all();
+            return false;
+        }
+        st.queue.push_back(env);
+        self.inner.cv.notify_one();
+        true
+    }
+
+    fn close_stopped(&self, clear_queue: bool) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if clear_queue {
+            st.queue.clear();
+        }
+        if st.closed.is_none() {
+            st.closed = Some(SubClose::Stopped);
+            self.inner.cv.notify_all();
+        }
+    }
+}
+
 pub struct Subscription {
-    rx: Receiver<Envelope>,
+    inner: Arc<SubInner>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dropped = true;
+        st.queue.clear();
+    }
 }
 
 impl Subscription {
+    /// Blocks until the next envelope arrives or the subscription ends.
+    pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(env) = st.queue.pop_front() {
+                return Ok(env);
+            }
+            if let Some(reason) = st.closed {
+                return Err(match reason {
+                    SubClose::Lagged => SubscriptionEnded::Lagged,
+                    SubClose::Stopped => SubscriptionEnded::Closed,
+                });
+            }
+            st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(env) = st.queue.pop_front() {
+            return Ok(env);
+        }
+        if st.closed.is_some() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let (guard, wait_res) = self
+                .inner
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if let Some(env) = st.queue.pop_front() {
+                return Ok(env);
+            }
+            if st.closed.is_some() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if wait_res.timed_out() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
     }
 
     pub fn try_recv(&self) -> Result<Envelope, TryRecvError> {
-        self.rx.try_recv()
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(env) = st.queue.pop_front() {
+            return Ok(env);
+        }
+        if st.closed.is_some() {
+            return Err(TryRecvError::Disconnected);
+        }
+        Err(TryRecvError::Empty)
     }
+
+    /// Returns `true` if this subscription was ended because it fell behind [`SUBSCRIPTION_QUEUE`].
+    pub fn lagged(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed == Some(SubClose::Lagged)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Audience {
+    /// Visible to desktop only.
+    DesktopOnly,
+    /// Visible to devices only (e.g. removals when a project's `phone` flag turns off).
+    DevicesOnly,
+    /// Visible to desktop and devices. When `project_id` is `Some`, replay for a device only
+    /// includes it while that project still has `phone` on.
+    All { project_id: Option<String> },
+}
+
+impl Audience {
+    fn matches_live(&self, caller: &Caller) -> bool {
+        match (self, caller) {
+            (Audience::DesktopOnly, Caller::Desktop) => true,
+            (Audience::DesktopOnly, Caller::Device { .. }) => false,
+            (Audience::DevicesOnly, Caller::Desktop) => false,
+            (Audience::DevicesOnly, Caller::Device { .. }) => true,
+            (Audience::All { .. }, _) => true,
+        }
+    }
+
+    fn matches_replay(&self, caller: &Caller, phone_projects: &HashSet<String>) -> bool {
+        match (self, caller) {
+            (Audience::DesktopOnly, Caller::Desktop) => true,
+            (Audience::DesktopOnly, Caller::Device { .. }) => false,
+            (Audience::DevicesOnly, Caller::Desktop) => false,
+            (Audience::DevicesOnly, Caller::Device { .. }) => true,
+            (Audience::All { .. }, Caller::Desktop) => true,
+            (Audience::All { project_id: None }, Caller::Device { .. }) => true,
+            (
+                Audience::All {
+                    project_id: Some(pid),
+                },
+                Caller::Device { .. },
+            ) => phone_projects.contains(pid),
+        }
+    }
+}
+
+struct ReplayEntry {
+    envelope: Envelope,
+    audience: Audience,
+}
+
+#[derive(Default)]
+struct CoalesceState {
+    last_emit: Option<Instant>,
+    pending_field: Option<AppendField>,
+    pending_chunk: String,
+    flush_at: Option<Instant>,
 }
 
 struct LiveItem {
     item: Item,
     dirty_since: Option<Instant>,
+    coalesce: CoalesceState,
 }
 
 struct ActiveTurn {
     token: u64,
     turn: i64,
+    project_id: String,
+    thread: Thread,
     message_id: String,
     started_at: Instant,
     stop: Stop,
@@ -112,50 +358,224 @@ struct Core {
     seq: u64,
     store: Option<Store>,
     providers: HashMap<Agent, Arc<dyn Provider>>,
-    subscribers: Vec<Sender<Envelope>>,
+    policy: Arc<dyn Policy>,
+    phone_projects: HashSet<String>,
+    models_cache: HashMap<(Agent, Option<String>), Vec<Model>>,
+    replay: VecDeque<ReplayEntry>,
+    subscribers: Vec<SubscriberEntry>,
     running: HashMap<String, ActiveTurn>,
     wait_queue: VecDeque<String>,
     removing: HashSet<String>,
+    removing_projects: HashSet<String>,
     next_token: u64,
     stop_grace: Duration,
     flush_every: Duration,
+    coalesce: Duration,
     shutting_down: bool,
     timer_thread: Option<JoinHandle<()>>,
 }
 
 impl Core {
-    fn new(store: Store, providers: HashMap<Agent, Arc<dyn Provider>>) -> Self {
+    fn new(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+        policy: Arc<dyn Policy>,
+        phone_projects: HashSet<String>,
+    ) -> Self {
         Self {
             epoch: new_id(),
             seq: 0,
             store: Some(store),
             providers,
+            policy,
+            phone_projects,
+            models_cache: HashMap::new(),
+            replay: VecDeque::new(),
             subscribers: Vec::new(),
             running: HashMap::new(),
             wait_queue: VecDeque::new(),
             removing: HashSet::new(),
+            removing_projects: HashSet::new(),
             next_token: 1,
             stop_grace: STOP_GRACE,
             flush_every: FLUSH_EVERY,
+            coalesce: COALESCE,
             shutting_down: false,
             timer_thread: None,
         }
     }
 
     fn store(&self) -> Result<&Store, EngineError> {
-        self.store
-            .as_ref()
-            .ok_or_else(|| EngineError::Invalid("engine is shut down".to_owned()))
+        if self.shutting_down {
+            return Err(EngineError::ShutDown);
+        }
+        self.store.as_ref().ok_or(EngineError::ShutDown)
     }
 
-    fn emit(&mut self, op: Op) {
+    fn project_audience(&self, project_id: &str) -> Audience {
+        if self.phone_projects.contains(project_id) {
+            Audience::All {
+                project_id: Some(project_id.to_owned()),
+            }
+        } else {
+            Audience::DesktopOnly
+        }
+    }
+
+    fn emit_for_project(&mut self, project_id: &str, op: Op) {
+        let audience = self.project_audience(project_id);
+        self.emit_op(op, audience);
+    }
+
+    fn emit_thread_upsert(&mut self, thread: Thread) {
+        let audience = self.project_audience(&thread.project_id);
+        self.emit_op(Op::ThreadUpsert { thread }, audience);
+    }
+
+    fn emit_op(&mut self, op: Op, audience: Audience) {
+        if audience != Audience::DevicesOnly
+            && let Some(tid) = op_thread_id(&op)
+            && !matches!(op, Op::ItemAppend { .. })
+        {
+            let tid = tid.to_owned();
+            self.flush_coalesced_for_thread(&tid);
+        }
+        self.emit_raw(op, audience);
+    }
+
+    fn emit_raw(&mut self, op: Op, audience: Audience) {
         self.seq += 1;
         let env = Envelope {
             epoch: self.epoch.clone(),
             seq: self.seq,
             op,
         };
-        self.subscribers.retain(|tx| tx.send(env.clone()).is_ok());
+        self.replay.push_back(ReplayEntry {
+            envelope: env.clone(),
+            audience: audience.clone(),
+        });
+        while self.replay.len() > REPLAY {
+            self.replay.pop_front();
+        }
+        self.subscribers.retain(|sub| {
+            if !audience.matches_live(&sub.caller) {
+                return !sub.is_dead();
+            }
+            sub.push(env.clone())
+        });
+    }
+
+    fn flush_coalesced_for_thread(&mut self, thread_id: &str) {
+        let now = Instant::now();
+        let (project_id, pending): (String, Vec<(String, AppendField, String)>) = {
+            let Some(active) = self.running.get_mut(thread_id) else {
+                return;
+            };
+            let mut out = Vec::new();
+            for item_id in &active.item_order {
+                if let Some(live) = active.items.get_mut(item_id)
+                    && !live.coalesce.pending_chunk.is_empty()
+                    && let Some(field) = live.coalesce.pending_field.take()
+                {
+                    let chunk = std::mem::take(&mut live.coalesce.pending_chunk);
+                    live.coalesce.flush_at = None;
+                    live.coalesce.last_emit = Some(now);
+                    out.push((item_id.clone(), field, chunk));
+                }
+            }
+            if out.is_empty() {
+                return;
+            }
+            (active.project_id.clone(), out)
+        };
+        let audience = self.project_audience(&project_id);
+        for (item_id, field, chunk) in pending {
+            self.emit_raw(
+                Op::ItemAppend {
+                    thread_id: thread_id.to_owned(),
+                    item_id,
+                    field,
+                    chunk,
+                },
+                audience.clone(),
+            );
+        }
+    }
+
+    fn flush_coalesced_other_items(&mut self, thread_id: &str, keep_item_id: &str) {
+        let now = Instant::now();
+        let (project_id, pending): (String, Vec<(String, AppendField, String)>) = {
+            let Some(active) = self.running.get_mut(thread_id) else {
+                return;
+            };
+            let mut out = Vec::new();
+            for item_id in &active.item_order {
+                if item_id == keep_item_id {
+                    continue;
+                }
+                if let Some(live) = active.items.get_mut(item_id)
+                    && !live.coalesce.pending_chunk.is_empty()
+                    && let Some(field) = live.coalesce.pending_field.take()
+                {
+                    let chunk = std::mem::take(&mut live.coalesce.pending_chunk);
+                    live.coalesce.flush_at = None;
+                    live.coalesce.last_emit = Some(now);
+                    out.push((item_id.clone(), field, chunk));
+                }
+            }
+            if out.is_empty() {
+                return;
+            }
+            (active.project_id.clone(), out)
+        };
+        let audience = self.project_audience(&project_id);
+        for (item_id, field, chunk) in pending {
+            self.emit_raw(
+                Op::ItemAppend {
+                    thread_id: thread_id.to_owned(),
+                    item_id,
+                    field,
+                    chunk,
+                },
+                audience.clone(),
+            );
+        }
+    }
+
+    fn flush_due_coalesced(&mut self, now: Instant) {
+        let mut to_emit: Vec<(String, String, String, AppendField, String)> = Vec::new();
+        for (tid, active) in self.running.iter_mut() {
+            for item_id in &active.item_order {
+                if let Some(live) = active.items.get_mut(item_id)
+                    && !live.coalesce.pending_chunk.is_empty()
+                    && live.coalesce.flush_at.is_some_and(|due| due <= now)
+                    && let Some(field) = live.coalesce.pending_field.take()
+                {
+                    let chunk = std::mem::take(&mut live.coalesce.pending_chunk);
+                    live.coalesce.flush_at = None;
+                    live.coalesce.last_emit = Some(now);
+                    to_emit.push((
+                        active.project_id.clone(),
+                        tid.clone(),
+                        item_id.clone(),
+                        field,
+                        chunk,
+                    ));
+                }
+            }
+        }
+        for (project_id, thread_id, item_id, field, chunk) in to_emit {
+            let audience = self.project_audience(&project_id);
+            self.emit_raw(
+                Op::ItemAppend {
+                    thread_id,
+                    item_id,
+                    field,
+                    chunk,
+                },
+                audience,
+            );
+        }
     }
 }
 
@@ -174,7 +594,9 @@ impl Drop for Engine {
         {
             let mut core = self.lock_core();
             core.shutting_down = true;
-            core.subscribers.clear();
+            for sub in core.subscribers.drain(..) {
+                sub.close_stopped(false);
+            }
             for active in core.running.values_mut() {
                 active.stop.set();
                 active.pending_approvals.clear();
@@ -187,23 +609,41 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Creates a new engine, calling `store.recover()` once before anything else.
-    pub fn new(store: Store, providers: HashMap<Agent, Arc<dyn Provider>>) -> Arc<Engine> {
-        store.recover().expect("store recovery failed");
+    /// Creates a new engine with the default [`Policy`], calling `store.recover()` once first.
+    pub fn new(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+    ) -> Result<Arc<Engine>, EngineError> {
+        Self::with_policy(store, providers, Arc::new(DefaultPolicy))
+    }
+
+    /// Creates a new engine with a custom [`Policy`], calling `store.recover()` once first.
+    pub fn with_policy(
+        store: Store,
+        providers: HashMap<Agent, Arc<dyn Provider>>,
+        policy: Arc<dyn Policy>,
+    ) -> Result<Arc<Engine>, EngineError> {
+        store.recover().map_err(map_store_err)?;
+        let phone_projects: HashSet<String> = store
+            .projects()
+            .map_err(map_store_err)?
+            .into_iter()
+            .filter(|p| p.phone)
+            .map(|p| p.id)
+            .collect();
         let timer_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let engine = Arc::new_cyclic(|me| Engine {
             self_weak: me.clone(),
-            core: Mutex::new(Core::new(store, providers)),
+            core: Mutex::new(Core::new(store, providers, policy, phone_projects)),
             turn_done: Condvar::new(),
             timer_notify: Arc::clone(&timer_notify),
         });
         let timer_engine = Arc::downgrade(&engine);
         let handle = thread::Builder::new()
             .name("relay-engine-timer".to_owned())
-            .spawn(move || timer_loop(timer_engine, timer_notify))
-            .expect("spawn engine timer thread");
+            .spawn(move || timer_loop(timer_engine, timer_notify))?;
         engine.lock_core().timer_thread = Some(handle);
-        engine
+        Ok(engine)
     }
 
     /// Overrides the stop grace timeout (defaults to [`STOP_GRACE`]). Intended for tests.
@@ -234,13 +674,69 @@ impl Engine {
         f(store).map_err(map_store_err)
     }
 
-    pub fn subscribe(&self) -> Subscription {
+    /// Subscribes to live operations visible to `caller`.
+    pub fn subscribe(&self, caller: Caller) -> Subscription {
         let mut core = self.lock_core();
-        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(SubInner {
+            state: Mutex::new(SubState {
+                queue: VecDeque::new(),
+                closed: if core.shutting_down {
+                    Some(SubClose::Stopped)
+                } else {
+                    None
+                },
+                dropped: false,
+            }),
+            cv: Condvar::new(),
+        });
         if !core.shutting_down {
-            core.subscribers.push(tx);
+            core.subscribers.push(SubscriberEntry {
+                caller,
+                inner: Arc::clone(&inner),
+            });
         }
-        Subscription { rx }
+        Subscription { inner }
+    }
+
+    /// Ends every active subscription belonging to device `id` at once.
+    pub fn drop_device(&self, id: &str) {
+        let mut core = self.lock_core();
+        core.subscribers.retain(|sub| {
+            if matches!(&sub.caller, Caller::Device { id: sub_id } if sub_id == id) {
+                sub.close_stopped(true);
+                false
+            } else {
+                !sub.is_dead()
+            }
+        });
+    }
+
+    /// Returns all buffered envelopes after `cursor` visible to `caller`, or [`Replay::Resync`]
+    /// if the epoch differs or any envelope after `cursor` has already left the replay buffer.
+    pub fn since(&self, caller: &Caller, cursor: &Cursor) -> Replay {
+        let core = self.lock_core();
+        if cursor.epoch != core.epoch || cursor.seq > core.seq {
+            return Replay::Resync;
+        }
+        if cursor.seq == core.seq {
+            return Replay::Events(Vec::new());
+        }
+        let Some(oldest) = core.replay.front() else {
+            return Replay::Resync;
+        };
+        if oldest.envelope.seq > cursor.seq.saturating_add(1) {
+            return Replay::Resync;
+        }
+        let events = core
+            .replay
+            .iter()
+            .filter(|entry| {
+                entry.envelope.seq > cursor.seq
+                    && entry.audience.matches_replay(caller, &core.phone_projects)
+            })
+            .map(|entry| entry.envelope.clone())
+            .collect();
+        Replay::Events(events)
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -265,50 +761,478 @@ impl Engine {
             let existed = existing_ids.contains(&project.id);
             (project, existed)
         };
+        if project.phone {
+            core.phone_projects.insert(project.id.clone());
+        }
         if !existed {
-            core.emit(Op::ProjectUpsert {
-                project: project.clone(),
-            });
+            core.emit_for_project(
+                &project.id,
+                Op::ProjectUpsert {
+                    project: project.clone(),
+                },
+            );
         }
         Ok(project)
     }
 
-    pub fn create_thread(&self, new: NewThread) -> Result<Thread, EngineError> {
-        let mut core = self.lock_core();
-        if !core.providers.contains_key(&new.agent) {
-            return Err(EngineError::NoProvider);
+    pub fn remove_project(&self, project_id: &str) -> Result<(), EngineError> {
+        let mut launches = Vec::new();
+        {
+            let mut core = self.lock_core();
+            if core.removing_projects.contains(project_id) {
+                return Err(EngineError::NotFound);
+            }
+            let project = core
+                .store()?
+                .project(project_id)
+                .map_err(map_store_err)?
+                .ok_or(EngineError::NotFound)?;
+
+            let thread_ids: Vec<String> = core
+                .store()?
+                .threads(true)
+                .map_err(map_store_err)?
+                .into_iter()
+                .filter(|t| t.project_id == project_id)
+                .map(|t| t.id)
+                .collect();
+
+            core.removing_projects.insert(project_id.to_owned());
+            let mut woke = false;
+            let stop_grace = core.stop_grace;
+            for tid in &thread_ids {
+                core.removing.insert(tid.clone());
+                if let Some(pos) = core.wait_queue.iter().position(|id| id == tid) {
+                    core.wait_queue.remove(pos);
+                }
+                if let Some(active) = core.running.get_mut(tid) {
+                    active.stop.set();
+                    active.pending_approvals.clear();
+                    active.pending_questions.clear();
+                    if active.stop_deadline.is_none() {
+                        active.stop_deadline = Some(Instant::now() + stop_grace);
+                    }
+                    woke = true;
+                }
+            }
+            if woke {
+                self.wake_timer();
+            }
+
+            // Wait for every running turn of this project to finish or hit its grace deadline.
+            loop {
+                let mut earliest: Option<Instant> = None;
+                let mut expired: Vec<(String, u64)> = Vec::new();
+                let now = Instant::now();
+                let mut any_running = false;
+                for tid in &thread_ids {
+                    if let Some(active) = core.running.get(tid) {
+                        any_running = true;
+                        let deadline = active
+                            .stop_deadline
+                            .unwrap_or_else(|| now + core.stop_grace);
+                        if deadline <= now {
+                            expired.push((tid.clone(), active.token));
+                        } else {
+                            earliest = Some(match earliest {
+                                Some(cur) => cur.min(deadline),
+                                None => deadline,
+                            });
+                        }
+                    }
+                }
+                for (tid, token) in expired {
+                    launches.extend(self.finish_turn_locked(
+                        &mut core,
+                        &tid,
+                        token,
+                        TurnEnd::Interrupted,
+                    ));
+                }
+                if !any_running || !thread_ids.iter().any(|tid| core.running.contains_key(tid)) {
+                    break;
+                }
+                let wait_for = earliest
+                    .map(|d| d.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(10));
+                let (guard, _) = self
+                    .turn_done
+                    .wait_timeout(core, wait_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                core = guard;
+            }
+
+            for tid in &thread_ids {
+                core.removing.remove(tid);
+            }
+            core.removing_projects.remove(project_id);
+
+            let remove_res = core
+                .store()?
+                .remove_project(project_id)
+                .map_err(map_store_err);
+            if let Err(err) = remove_res {
+                drop(core);
+                for launch in launches {
+                    spawn_turn(launch);
+                }
+                return Err(err);
+            }
+
+            let was_phone = core.phone_projects.remove(project_id) || project.phone;
+            let audience = removal_audience(was_phone);
+            for tid in thread_ids {
+                core.emit_op(Op::ThreadRemove { id: tid }, audience.clone());
+            }
+            core.emit_op(
+                Op::ProjectRemove {
+                    id: project_id.to_owned(),
+                },
+                audience,
+            );
         }
+
+        for launch in launches {
+            spawn_turn(launch);
+        }
+        Ok(())
+    }
+
+    pub fn set_project_phone(&self, project_id: &str, on: bool) -> Result<Project, EngineError> {
+        let mut core = self.lock_core();
+        if core.removing_projects.contains(project_id) {
+            return Err(EngineError::NotFound);
+        }
+        let existing = core
+            .store()?
+            .project(project_id)
+            .map_err(map_store_err)?
+            .ok_or(EngineError::NotFound)?;
+
+        if existing.phone == on {
+            if on {
+                core.phone_projects.insert(existing.id.clone());
+            } else {
+                core.phone_projects.remove(&existing.id);
+            }
+            return Ok(existing);
+        }
+
+        let threads: Vec<Thread> = core
+            .store()?
+            .threads(true)
+            .map_err(map_store_err)?
+            .into_iter()
+            .filter(|t| t.project_id == project_id)
+            .collect();
+
+        if on {
+            // Flush pre-existing coalesced text while `phone` is still off so devices do not
+            // receive partial chunks from before they saw the thread.
+            for thread in &threads {
+                core.flush_coalesced_for_thread(&thread.id);
+            }
+            let project = core
+                .store()?
+                .set_project_phone(project_id, true)
+                .map_err(map_store_err)?;
+            core.phone_projects.insert(project.id.clone());
+            let audience = Audience::All {
+                project_id: Some(project.id.clone()),
+            };
+            core.emit_op(
+                Op::ProjectUpsert {
+                    project: project.clone(),
+                },
+                audience.clone(),
+            );
+            for thread in threads {
+                core.emit_op(Op::ThreadUpsert { thread }, audience.clone());
+            }
+            Ok(project)
+        } else {
+            let project = core
+                .store()?
+                .set_project_phone(project_id, false)
+                .map_err(map_store_err)?;
+            core.phone_projects.remove(project_id);
+            core.emit_op(
+                Op::ProjectUpsert {
+                    project: project.clone(),
+                },
+                Audience::DesktopOnly,
+            );
+            for thread in threads {
+                core.emit_op(Op::ThreadRemove { id: thread.id }, Audience::DevicesOnly);
+            }
+            core.emit_op(
+                Op::ProjectRemove {
+                    id: project.id.clone(),
+                },
+                Audience::DevicesOnly,
+            );
+            Ok(project)
+        }
+    }
+
+    pub fn create_thread(&self, new: NewThread) -> Result<Thread, EngineError> {
+        self.create_thread_inner(&Caller::Desktop, new, false)
+    }
+
+    pub(crate) fn create_thread_for(
+        &self,
+        caller: &Caller,
+        new: NewThread,
+    ) -> Result<Thread, EngineError> {
+        self.create_thread_inner(caller, new, true)
+    }
+
+    fn create_thread_inner(
+        &self,
+        caller: &Caller,
+        new: NewThread,
+        validate_access: bool,
+    ) -> Result<Thread, EngineError> {
+        let mut core = self.lock_core();
+        if core.removing_projects.contains(&new.project_id) {
+            return Err(EngineError::NotFound);
+        }
+        let project = core
+            .store()?
+            .project(&new.project_id)
+            .map_err(map_store_err)?
+            .ok_or(EngineError::NotFound)?;
+
+        if let Caller::Device { id: device_id } = caller {
+            if !project.phone {
+                return Err(EngineError::NotFound);
+            }
+            if let Some(account_id) = new.account_id.as_deref()
+                && !core.policy.account_on_phone(account_id)
+            {
+                return Err(EngineError::Forbidden(
+                    "This account is not allowed on a phone.".to_owned(),
+                ));
+            }
+            if new.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
+                return Err(EngineError::Forbidden(
+                    "Full access is not allowed from this device.".to_owned(),
+                ));
+            }
+        }
+
+        let provider = core
+            .providers
+            .get(&new.agent)
+            .cloned()
+            .ok_or(EngineError::NoProvider)?;
+
+        if validate_access
+            && !provider
+                .capabilities()
+                .access
+                .iter()
+                .any(|offer| offer.mode == new.access)
+        {
+            return Err(EngineError::Invalid(
+                "Access mode is not offered by this agent.".to_owned(),
+            ));
+        }
+
         let thread = core.store()?.create_thread(new).map_err(map_store_err)?;
-        core.emit(Op::ThreadUpsert {
-            thread: thread.clone(),
-        });
+        core.emit_for_project(
+            &thread.project_id,
+            Op::ThreadUpsert {
+                thread: thread.clone(),
+            },
+        );
         Ok(thread)
     }
 
+    pub(crate) fn state_get(
+        &self,
+        caller: &Caller,
+        include_archived: bool,
+    ) -> Result<StateSnapshot, EngineError> {
+        let core = self.lock_core();
+        let store = core.store()?;
+        let mut projects = store.projects().map_err(map_store_err)?;
+        let mut threads = store.threads(include_archived).map_err(map_store_err)?;
+        if matches!(caller, Caller::Device { .. }) {
+            projects.retain(|p| p.phone);
+            let allowed_projects: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            threads.retain(|t| allowed_projects.contains(t.project_id.as_str()));
+        }
+        let cursor = Cursor {
+            epoch: core.epoch.clone(),
+            seq: core.seq,
+        };
+        Ok(StateSnapshot {
+            projects,
+            threads,
+            cursor,
+        })
+    }
+
+    pub(crate) fn agents_get(&self) -> Result<Vec<AgentAvailability>, EngineError> {
+        let core = self.lock_core();
+        let _ = core.store()?;
+        let mut out = Vec::with_capacity(ALL_AGENTS.len());
+        for agent in ALL_AGENTS {
+            match core.providers.get(&agent) {
+                Some(provider) => out.push(AgentAvailability {
+                    agent,
+                    available: true,
+                    capabilities: provider.capabilities(),
+                }),
+                None => out.push(AgentAvailability {
+                    agent,
+                    available: false,
+                    capabilities: empty_capabilities(agent),
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn models_get(
+        &self,
+        agent: Agent,
+        account_id: Option<String>,
+    ) -> Result<Vec<Model>, EngineError> {
+        let cache_key = (agent, account_id.clone());
+        let provider = {
+            let core = self.lock_core();
+            let _ = core.store()?;
+            if let Some(cached) = core.models_cache.get(&cache_key) {
+                return Ok(cached.clone());
+            }
+            core.providers
+                .get(&agent)
+                .cloned()
+                .ok_or(EngineError::NoProvider)?
+        };
+
+        // Call the provider outside the engine order lock so CLI probes never stall turns.
+        let fetched = provider.models(account_id.as_deref());
+
+        let mut core = self.lock_core();
+        let _ = core.store()?;
+        let entry = core.models_cache.entry(cache_key).or_insert(fetched);
+        Ok(entry.clone())
+    }
+
+    pub(crate) fn open_thread_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<ThreadSnapshot, EngineError> {
+        let mut core = self.lock_core();
+        let thread = load_visible_thread(&core, caller, thread_id)?;
+
+        // Flush any buffered coalesced text for this thread before capturing `cursor`, so every
+        // byte present in the in-memory `items` snapshot is at or below `cursor.seq`.
+        core.flush_coalesced_for_thread(thread_id);
+
+        let fetch_limit = limit.saturating_add(1);
+        let (mut items, queued) = {
+            let store = core.store()?;
+            let items = store
+                .items(thread_id, before, fetch_limit)
+                .map_err(map_store_err)?;
+            let queued = store.queued(thread_id).map_err(map_store_err)?;
+            (items, queued)
+        };
+
+        let more = items.len() > limit;
+        if more {
+            let excess = items.len() - limit;
+            items.drain(..excess);
+        }
+
+        if let Some(active) = core.running.get(thread_id) {
+            for item in &mut items {
+                if let Some(live) = active.items.get(&item.id) {
+                    *item = live.item.clone();
+                }
+            }
+        }
+
+        let cursor = Cursor {
+            epoch: core.epoch.clone(),
+            seq: core.seq,
+        };
+        Ok(ThreadSnapshot {
+            thread,
+            items,
+            queued,
+            more,
+            cursor,
+        })
+    }
+
     pub fn send(&self, thread_id: &str, message: NewMessage) -> Result<Sent, EngineError> {
+        self.send_inner(&Caller::Desktop, thread_id, message, false, false)
+    }
+
+    pub(crate) fn send_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        message: NewMessage,
+    ) -> Result<Sent, EngineError> {
+        self.send_inner(caller, thread_id, message, true, true)
+    }
+
+    fn send_inner(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        mut message: NewMessage,
+        validate_access: bool,
+        set_device_from_caller: bool,
+    ) -> Result<Sent, EngineError> {
         if message.id.trim().is_empty() {
             return Err(EngineError::Invalid(
-                "message id must not be empty".to_owned(),
+                "Message id must not be empty.".to_owned(),
             ));
         }
 
         let (sent, launch) = {
             let mut core = self.lock_core();
-            if core.removing.contains(thread_id) {
-                return Err(EngineError::NotFound);
-            }
+            let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
-            let mut thread = core
-                .store()?
-                .thread(thread_id)
-                .map_err(map_store_err)?
-                .ok_or(EngineError::NotFound)?;
+            if let Caller::Device { id: device_id } = caller {
+                if let Some(account_id) = thread.account_id.as_deref()
+                    && !core.policy.account_on_phone(account_id)
+                {
+                    return Err(EngineError::Forbidden(
+                        "This account is not allowed on a phone.".to_owned(),
+                    ));
+                }
+                let effective_access = message
+                    .options
+                    .as_ref()
+                    .map_or(thread.access, |opts| opts.access);
+                if effective_access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
+                    return Err(EngineError::Forbidden(
+                        "Full access is not allowed from this device.".to_owned(),
+                    ));
+                }
+                if set_device_from_caller {
+                    message.device = Some(device_id.clone());
+                }
+            } else if set_device_from_caller {
+                message.device = None;
+            }
 
             // Duplicate id check before mutating anything.
             if let Some(existing) = core.store()?.message(&message.id).map_err(map_store_err)? {
                 if existing.thread_id != thread_id {
                     return Err(EngineError::Invalid(
-                        "message id already belongs to another thread".to_owned(),
+                        "Message id already belongs to another thread.".to_owned(),
                     ));
                 }
                 let queued = existing.state == MessageState::Queued;
@@ -318,8 +1242,23 @@ impl Engine {
                 });
             }
 
-            if !core.providers.contains_key(&thread.agent) {
-                return Err(EngineError::NoProvider);
+            let provider = core
+                .providers
+                .get(&thread.agent)
+                .cloned()
+                .ok_or(EngineError::NoProvider)?;
+
+            if validate_access
+                && let Some(opts) = message.options.as_ref()
+                && !provider
+                    .capabilities()
+                    .access
+                    .iter()
+                    .any(|offer| offer.mode == opts.access)
+            {
+                return Err(EngineError::Invalid(
+                    "Access mode is not offered by this agent.".to_owned(),
+                ));
             }
 
             // Validate attachment ids belong to this thread.
@@ -330,11 +1269,11 @@ impl Engine {
                         .attachment(att_id)
                         .map_err(map_store_err)?
                         .ok_or_else(|| {
-                            EngineError::Invalid(format!("unknown attachment: {att_id}"))
+                            EngineError::Invalid(format!("Unknown attachment: {att_id}."))
                         })?;
                     if att.thread_id != thread_id {
                         return Err(EngineError::Invalid(format!(
-                            "attachment {att_id} does not belong to thread {thread_id}"
+                            "Attachment {att_id} does not belong to thread {thread_id}."
                         )));
                     }
                 }
@@ -375,7 +1314,7 @@ impl Engine {
             if already_running || already_waiting {
                 thread.updated_at = now;
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit(Op::ThreadUpsert { thread: saved });
+                core.emit_thread_upsert(saved);
                 (
                     Sent {
                         message: stored_msg,
@@ -387,7 +1326,7 @@ impl Engine {
                 thread.state = ThreadState::Queued;
                 thread.updated_at = now;
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit(Op::ThreadUpsert { thread: saved });
+                core.emit_thread_upsert(saved);
                 core.wait_queue.push_back(thread_id.to_owned());
                 (
                     Sent {
@@ -396,9 +1335,7 @@ impl Engine {
                     },
                     None,
                 )
-            } else {
-                let queued_msgs = core.store()?.queued(thread_id).map_err(map_store_err)?;
-                let next_msg = queued_msgs.into_iter().next().unwrap_or(stored_msg.clone());
+            } else if let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? {
                 let (started_msg, launch) =
                     start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
                 let sent = if started_msg.id == stored_msg.id {
@@ -413,6 +1350,19 @@ impl Engine {
                     }
                 };
                 (sent, Some(launch))
+            } else {
+                let current_msg = core
+                    .store()?
+                    .message(&stored_msg.id)
+                    .map_err(map_store_err)?
+                    .unwrap_or(stored_msg);
+                (
+                    Sent {
+                        message: current_msg,
+                        queued: false,
+                    },
+                    None,
+                )
             }
         };
 
@@ -423,14 +1373,14 @@ impl Engine {
     }
 
     pub fn stop(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.stop_for(&Caller::Desktop, thread_id)
+    }
+
+    pub(crate) fn stop_for(&self, caller: &Caller, thread_id: &str) -> Result<(), EngineError> {
         let mut wake = false;
         {
             let mut core = self.lock_core();
-            let mut thread = core
-                .store()?
-                .thread(thread_id)
-                .map_err(map_store_err)?
-                .ok_or(EngineError::NotFound)?;
+            let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
             let stop_grace = core.stop_grace;
             if let Some(active) = core.running.get_mut(thread_id) {
@@ -446,7 +1396,7 @@ impl Engine {
                 thread.state = ThreadState::Idle;
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit(Op::ThreadUpsert { thread: saved });
+                core.emit_thread_upsert(saved);
             }
         }
         if wake {
@@ -456,16 +1406,13 @@ impl Engine {
     }
 
     pub fn resume(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.resume_for(&Caller::Desktop, thread_id)
+    }
+
+    pub(crate) fn resume_for(&self, caller: &Caller, thread_id: &str) -> Result<(), EngineError> {
         let launch = {
             let mut core = self.lock_core();
-            if core.removing.contains(thread_id) {
-                return Err(EngineError::NotFound);
-            }
-            let mut thread = core
-                .store()?
-                .thread(thread_id)
-                .map_err(map_store_err)?
-                .ok_or(EngineError::NotFound)?;
+            let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
             if core.running.contains_key(thread_id)
                 || core.wait_queue.iter().any(|id| id == thread_id)
@@ -473,8 +1420,7 @@ impl Engine {
                 return Ok(());
             }
 
-            let queued = core.store()?.queued(thread_id).map_err(map_store_err)?;
-            let Some(next_msg) = queued.into_iter().next() else {
+            let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? else {
                 return Ok(());
             };
 
@@ -486,7 +1432,7 @@ impl Engine {
                 thread.state = ThreadState::Queued;
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit(Op::ThreadUpsert { thread: saved });
+                core.emit_thread_upsert(saved);
                 core.wait_queue.push_back(thread_id.to_owned());
                 None
             } else {
@@ -507,15 +1453,18 @@ impl Engine {
         item_id: &str,
         choice: ApprovalChoice,
     ) -> Result<(), EngineError> {
+        self.answer_approval_for(&Caller::Desktop, thread_id, item_id, choice)
+    }
+
+    pub(crate) fn answer_approval_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        item_id: &str,
+        choice: ApprovalChoice,
+    ) -> Result<(), EngineError> {
         let mut core = self.lock_core();
-        if core.removing.contains(thread_id) {
-            return Err(EngineError::NotFound);
-        }
-        let mut thread = core
-            .store()?
-            .thread(thread_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
+        let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
         let option_id = {
             let active = core.running.get(thread_id).ok_or(EngineError::NotWaiting)?;
@@ -529,7 +1478,9 @@ impl Engine {
                     .find(|o| o.choice == choice)
                     .map(|o| o.id.clone())
                     .ok_or_else(|| {
-                        EngineError::Invalid("approval choice is not in offered options".to_owned())
+                        EngineError::Invalid(
+                            "Approval choice is not one of the offered options.".to_owned(),
+                        )
                     })?,
                 _ => return Err(EngineError::NotWaiting),
             }
@@ -569,14 +1520,15 @@ impl Engine {
         {
             live.item = saved_item.clone();
         }
-        core.emit(Op::ItemUpsert { item: saved_item });
+        core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: saved_item });
 
         thread.state = next_state;
         thread.updated_at = core.store()?.now();
         let saved_thread = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-        core.emit(Op::ThreadUpsert {
-            thread: saved_thread,
-        });
+        if let Some(active) = core.running.get_mut(thread_id) {
+            active.thread = saved_thread.clone();
+        }
+        core.emit_thread_upsert(saved_thread);
 
         reply.send(ApprovalAnswer { option_id, choice });
         Ok(())
@@ -588,15 +1540,18 @@ impl Engine {
         item_id: &str,
         answer: &str,
     ) -> Result<(), EngineError> {
+        self.answer_question_for(&Caller::Desktop, thread_id, item_id, answer)
+    }
+
+    pub(crate) fn answer_question_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        item_id: &str,
+        answer: &str,
+    ) -> Result<(), EngineError> {
         let mut core = self.lock_core();
-        if core.removing.contains(thread_id) {
-            return Err(EngineError::NotFound);
-        }
-        let mut thread = core
-            .store()?
-            .thread(thread_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
+        let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
         let (reply, updated_item, next_state) = {
             let active = core
@@ -635,29 +1590,32 @@ impl Engine {
         {
             live.item = saved_item.clone();
         }
-        core.emit(Op::ItemUpsert { item: saved_item });
+        core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: saved_item });
 
         thread.state = next_state;
         thread.updated_at = core.store()?.now();
         let saved_thread = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-        core.emit(Op::ThreadUpsert {
-            thread: saved_thread,
-        });
+        if let Some(active) = core.running.get_mut(thread_id) {
+            active.thread = saved_thread.clone();
+        }
+        core.emit_thread_upsert(saved_thread);
 
         reply.send(answer.to_owned());
         Ok(())
     }
 
     pub fn remove_queued(&self, thread_id: &str, message_id: &str) -> Result<(), EngineError> {
+        self.remove_queued_for(&Caller::Desktop, thread_id, message_id)
+    }
+
+    pub(crate) fn remove_queued_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), EngineError> {
         let mut core = self.lock_core();
-        if core.removing.contains(thread_id) {
-            return Err(EngineError::NotFound);
-        }
-        let mut thread = core
-            .store()?
-            .thread(thread_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
+        let mut thread = load_visible_thread(&core, caller, thread_id)?;
         core.store()?
             .remove_queued(thread_id, message_id)
             .map_err(map_store_err)?;
@@ -675,7 +1633,7 @@ impl Engine {
             thread.state = ThreadState::Idle;
             thread.updated_at = core.store()?.now();
             let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-            core.emit(Op::ThreadUpsert { thread: saved });
+            core.emit_thread_upsert(saved);
         }
         Ok(())
     }
@@ -685,15 +1643,17 @@ impl Engine {
         thread_id: &str,
         patch: ThreadPatch,
     ) -> Result<Thread, EngineError> {
+        self.update_thread_for(&Caller::Desktop, thread_id, patch)
+    }
+
+    pub(crate) fn update_thread_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        patch: ThreadPatch,
+    ) -> Result<Thread, EngineError> {
         let mut core = self.lock_core();
-        if core.removing.contains(thread_id) {
-            return Err(EngineError::NotFound);
-        }
-        let mut thread = core
-            .store()?
-            .thread(thread_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
+        let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
         if let Some(title) = patch.title {
             thread.title = title;
@@ -709,27 +1669,32 @@ impl Engine {
         }
         // Leave `thread.updated_at` untouched (Rule 12).
         let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-        core.emit(Op::ThreadUpsert {
-            thread: saved.clone(),
-        });
+        if let Some(active) = core.running.get_mut(thread_id) {
+            active.thread = saved.clone();
+        }
+        core.emit_for_project(
+            &saved.project_id,
+            Op::ThreadUpsert {
+                thread: saved.clone(),
+            },
+        );
         Ok(saved)
     }
 
     pub fn remove_thread(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.remove_thread_for(&Caller::Desktop, thread_id)
+    }
+
+    pub(crate) fn remove_thread_for(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+    ) -> Result<(), EngineError> {
         let mut launches = Vec::new();
         {
             let mut core = self.lock_core();
-            if core.removing.contains(thread_id) {
-                return Err(EngineError::NotFound);
-            }
-            if core
-                .store()?
-                .thread(thread_id)
-                .map_err(map_store_err)?
-                .is_none()
-            {
-                return Err(EngineError::NotFound);
-            }
+            let thread = load_visible_thread(&core, caller, thread_id)?;
+            let project_id = thread.project_id;
 
             core.removing.insert(thread_id.to_owned());
             if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
@@ -772,12 +1737,24 @@ impl Engine {
             }
 
             core.removing.remove(thread_id);
-            core.store()?
+            let remove_res = core
+                .store()?
                 .remove_thread(thread_id)
-                .map_err(map_store_err)?;
-            core.emit(Op::ThreadRemove {
-                id: thread_id.to_owned(),
-            });
+                .map_err(map_store_err);
+            if let Err(err) = remove_res {
+                drop(core);
+                for launch in launches {
+                    spawn_turn(launch);
+                }
+                return Err(err);
+            }
+            let was_phone = core.phone_projects.contains(&project_id);
+            core.emit_op(
+                Op::ThreadRemove {
+                    id: thread_id.to_owned(),
+                },
+                removal_audience(was_phone),
+            );
         }
 
         for launch in launches {
@@ -844,7 +1821,9 @@ impl Engine {
 
         let (store, timer_thread) = {
             let mut core = self.lock_core();
-            core.subscribers.clear();
+            for sub in core.subscribers.drain(..) {
+                sub.close_stopped(false);
+            }
             (core.store.take(), core.timer_thread.take())
         };
         self.wake_timer();
@@ -867,6 +1846,7 @@ impl Engine {
 
     fn handle_event(&self, thread_id: &str, token: u64, event: ProviderEvent) {
         let mut wake = false;
+        let mut launches = Vec::new();
         {
             let mut core = self.lock_core();
             if core.shutting_down
@@ -883,14 +1863,36 @@ impl Engine {
 
             match event {
                 ProviderEvent::NativeId(native_id) => {
-                    let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(thread_id)
-                    else {
-                        return;
+                    let mut thread = match core.store.as_ref().unwrap().thread(thread_id) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => return,
+                        Err(_) => {
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                            drop(core);
+                            for launch in launches {
+                                spawn_turn(launch);
+                            }
+                            return;
+                        }
                     };
                     if thread.native_id.as_deref() != Some(native_id.as_str()) {
                         thread.native_id = Some(native_id);
-                        if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                            core.emit(Op::ThreadUpsert { thread: saved });
+                        match core.store.as_ref().unwrap().save_thread(&thread) {
+                            Ok(saved) => {
+                                if let Some(active) = core.running.get_mut(thread_id) {
+                                    active.thread = saved.clone();
+                                }
+                                core.emit_thread_upsert(saved);
+                            }
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -898,27 +1900,62 @@ impl Engine {
                     if title.is_empty() {
                         return;
                     }
-                    let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(thread_id)
-                    else {
-                        return;
+                    let mut thread = match core.store.as_ref().unwrap().thread(thread_id) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => return,
+                        Err(_) => {
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                            drop(core);
+                            for launch in launches {
+                                spawn_turn(launch);
+                            }
+                            return;
+                        }
                     };
                     if thread.title.is_empty() {
                         thread.title = title;
-                        if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                            core.emit(Op::ThreadUpsert { thread: saved });
+                        match core.store.as_ref().unwrap().save_thread(&thread) {
+                            Ok(saved) => {
+                                if let Some(active) = core.running.get_mut(thread_id) {
+                                    active.thread = saved.clone();
+                                }
+                                core.emit_thread_upsert(saved);
+                            }
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
                 ProviderEvent::Started { key, kind } => {
-                    let turn = core.running[thread_id].turn;
+                    let (turn, project_id) = {
+                        let active = &core.running[thread_id];
+                        (active.turn, active.project_id.clone())
+                    };
                     let kind = cap_item_kind(kind);
-                    let Ok(item) = core.store.as_ref().unwrap().append_item(
+                    let item = match core.store.as_ref().unwrap().append_item(
                         thread_id,
                         turn,
                         kind,
                         ItemStatus::InProgress,
-                    ) else {
-                        return;
+                    ) {
+                        Ok(item) => item,
+                        Err(_) => {
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                            drop(core);
+                            for launch in launches {
+                                spawn_turn(launch);
+                            }
+                            return;
+                        }
                     };
                     let active = core.running.get_mut(thread_id).unwrap();
                     active.keys.insert(key, item.id.clone());
@@ -928,14 +1965,16 @@ impl Engine {
                         LiveItem {
                             item: item.clone(),
                             dirty_since: None,
+                            coalesce: CoalesceState::default(),
                         },
                     );
-                    core.emit(Op::ItemUpsert { item });
+                    core.emit_for_project(&project_id, Op::ItemUpsert { item });
                 }
                 ProviderEvent::Updated { key, kind, status } => {
                     let kind = cap_item_kind(kind);
-                    let updated_item = {
+                    let (updated_item, project_id) = {
                         let active = core.running.get_mut(thread_id).unwrap();
+                        let project_id = active.project_id.clone();
                         let Some(item_id) = active.keys.get(&key).cloned() else {
                             return;
                         };
@@ -945,26 +1984,46 @@ impl Engine {
                         live.item.kind = kind;
                         live.item.status = status;
                         live.dirty_since = None;
-                        live.item.clone()
+                        (live.item.clone(), project_id)
                     };
-                    if let Ok(saved) = core.store.as_ref().unwrap().save_item(&updated_item) {
-                        if let Some(live) = core
-                            .running
-                            .get_mut(thread_id)
-                            .and_then(|a| a.items.get_mut(&saved.id))
-                        {
-                            live.item = saved.clone();
+                    match core.store.as_ref().unwrap().save_item(&updated_item) {
+                        Ok(saved) => {
+                            if let Some(live) = core
+                                .running
+                                .get_mut(thread_id)
+                                .and_then(|a| a.items.get_mut(&saved.id))
+                            {
+                                live.item = saved.clone();
+                            }
+                            core.emit_for_project(&project_id, Op::ItemUpsert { item: saved });
                         }
-                        core.emit(Op::ItemUpsert { item: saved });
+                        Err(_) => {
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                        }
                     }
                 }
                 ProviderEvent::Append { key, field, chunk } => {
                     let flush_every = core.flush_every;
-                    let (item_id, emitted, flush_item) = {
+                    let coalesce = core.coalesce;
+                    let now = Instant::now();
+
+                    let Some(item_id) = core
+                        .running
+                        .get(thread_id)
+                        .and_then(|a| a.keys.get(&key))
+                        .cloned()
+                    else {
+                        return;
+                    };
+
+                    // Keep order across items within the same thread.
+                    core.flush_coalesced_other_items(thread_id, &item_id);
+
+                    let (emitted, flush_item, project_id) = {
                         let active = core.running.get_mut(thread_id).unwrap();
-                        let Some(item_id) = active.keys.get(&key).cloned() else {
-                            return;
-                        };
+                        let project_id = active.project_id.clone();
                         let Some(live) = active.items.get_mut(&item_id) else {
                             return;
                         };
@@ -989,36 +2048,102 @@ impl Engine {
                         if changed {
                             match live.dirty_since {
                                 None => {
-                                    live.dirty_since = Some(Instant::now());
+                                    live.dirty_since = Some(now);
                                     wake = true;
                                 }
-                                Some(since) if since.elapsed() >= flush_every => {
+                                Some(since)
+                                    if now.saturating_duration_since(since) >= flush_every =>
+                                {
                                     live.dirty_since = None;
                                     flush_item = Some(live.item.clone());
                                 }
                                 Some(_) => {}
                             }
                         }
-                        (item_id, emitted, flush_item)
+                        (emitted, flush_item, project_id)
                     };
 
-                    if let Some(item_to_save) = flush_item
-                        && let Ok(saved) = core.store.as_ref().unwrap().save_item(&item_to_save)
-                        && let Some(live) = core
-                            .running
-                            .get_mut(thread_id)
-                            .and_then(|a| a.items.get_mut(&saved.id))
-                    {
-                        live.item = saved;
+                    if let Some(item_to_save) = flush_item {
+                        match core.store.as_ref().unwrap().save_item(&item_to_save) {
+                            Ok(saved) => {
+                                if let Some(live) = core
+                                    .running
+                                    .get_mut(thread_id)
+                                    .and_then(|a| a.items.get_mut(&saved.id))
+                                {
+                                    live.item = saved;
+                                }
+                            }
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                                drop(core);
+                                for launch in launches {
+                                    spawn_turn(launch);
+                                }
+                                return;
+                            }
+                        }
                     }
 
                     if let Some(chunk) = emitted {
-                        core.emit(Op::ItemAppend {
-                            thread_id: thread_id.to_owned(),
-                            item_id,
-                            field,
-                            chunk,
-                        });
+                        let mut to_emit: Vec<(AppendField, String)> = Vec::new();
+                        if let Some(live) = core
+                            .running
+                            .get_mut(thread_id)
+                            .and_then(|a| a.items.get_mut(&item_id))
+                        {
+                            if !live.coalesce.pending_chunk.is_empty()
+                                && live.coalesce.pending_field != Some(field)
+                                && let Some(prev_field) = live.coalesce.pending_field.take()
+                            {
+                                let prev_chunk = std::mem::take(&mut live.coalesce.pending_chunk);
+                                live.coalesce.flush_at = None;
+                                live.coalesce.last_emit = Some(now);
+                                to_emit.push((prev_field, prev_chunk));
+                            }
+
+                            if !live.coalesce.pending_chunk.is_empty() {
+                                live.coalesce.pending_chunk.push_str(&chunk);
+                                if live.coalesce.flush_at.is_some_and(|due| now >= due)
+                                    && let Some(f) = live.coalesce.pending_field.take()
+                                {
+                                    let c = std::mem::take(&mut live.coalesce.pending_chunk);
+                                    live.coalesce.flush_at = None;
+                                    live.coalesce.last_emit = Some(now);
+                                    to_emit.push((f, c));
+                                }
+                            } else {
+                                let quiet = live.coalesce.last_emit.is_none_or(|last| {
+                                    now.saturating_duration_since(last) >= coalesce
+                                });
+                                if quiet {
+                                    live.coalesce.last_emit = Some(now);
+                                    to_emit.push((field, chunk));
+                                } else {
+                                    let last = live.coalesce.last_emit.unwrap();
+                                    live.coalesce.pending_field = Some(field);
+                                    live.coalesce.pending_chunk.push_str(&chunk);
+                                    live.coalesce.flush_at = Some(last + coalesce);
+                                    wake = true;
+                                }
+                            }
+                        }
+                        let audience = core.project_audience(&project_id);
+                        for (f, c) in to_emit {
+                            core.emit_raw(
+                                Op::ItemAppend {
+                                    thread_id: thread_id.to_owned(),
+                                    item_id: item_id.clone(),
+                                    field: f,
+                                    chunk: c,
+                                },
+                                audience.clone(),
+                            );
+                        }
                     }
                 }
                 ProviderEvent::Approval {
@@ -1028,8 +2153,11 @@ impl Engine {
                     options,
                     reply,
                 } => {
-                    let turn = core.running[thread_id].turn;
-                    let Ok(item) = core.store.as_ref().unwrap().append_item(
+                    let (turn, project_id) = {
+                        let active = &core.running[thread_id];
+                        (active.turn, active.project_id.clone())
+                    };
+                    let item = match core.store.as_ref().unwrap().append_item(
                         thread_id,
                         turn,
                         ItemKind::Approval {
@@ -1039,8 +2167,19 @@ impl Engine {
                             decision: None,
                         },
                         ItemStatus::InProgress,
-                    ) else {
-                        return;
+                    ) {
+                        Ok(item) => item,
+                        Err(_) => {
+                            drop(reply);
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                            drop(core);
+                            for launch in launches {
+                                spawn_turn(launch);
+                            }
+                            return;
+                        }
                     };
                     let stopped = {
                         let active = core.running.get_mut(thread_id).unwrap();
@@ -1051,24 +2190,44 @@ impl Engine {
                             LiveItem {
                                 item: item.clone(),
                                 dirty_since: None,
+                                coalesce: CoalesceState::default(),
                             },
                         );
                         if active.stop.is_set() {
-                            // Turn is already stopping: drop `reply` immediately so provider unblocks.
                             true
                         } else {
                             active.pending_approvals.insert(item.id.clone(), reply);
                             false
                         }
                     };
-                    core.emit(Op::ItemUpsert { item });
-                    if !stopped
-                        && let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(thread_id)
-                    {
-                        thread.state = ThreadState::WaitingApproval;
-                        thread.updated_at = core.store.as_ref().unwrap().now();
-                        if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                            core.emit(Op::ThreadUpsert { thread: saved });
+                    core.emit_for_project(&project_id, Op::ItemUpsert { item });
+                    if !stopped {
+                        match core.store.as_ref().unwrap().thread(thread_id) {
+                            Ok(Some(mut thread)) => {
+                                thread.state = ThreadState::WaitingApproval;
+                                thread.updated_at = core.store.as_ref().unwrap().now();
+                                match core.store.as_ref().unwrap().save_thread(&thread) {
+                                    Ok(saved) => {
+                                        if let Some(active) = core.running.get_mut(thread_id) {
+                                            active.thread = saved.clone();
+                                        }
+                                        core.emit_thread_upsert(saved);
+                                    }
+                                    Err(_) => {
+                                        launches.extend(self.fail_turn_for_store_error_locked(
+                                            &mut core, thread_id, token,
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -1078,8 +2237,11 @@ impl Engine {
                     choices,
                     reply,
                 } => {
-                    let turn = core.running[thread_id].turn;
-                    let Ok(item) = core.store.as_ref().unwrap().append_item(
+                    let (turn, project_id) = {
+                        let active = &core.running[thread_id];
+                        (active.turn, active.project_id.clone())
+                    };
+                    let item = match core.store.as_ref().unwrap().append_item(
                         thread_id,
                         turn,
                         ItemKind::Question {
@@ -1088,8 +2250,19 @@ impl Engine {
                             answer: None,
                         },
                         ItemStatus::InProgress,
-                    ) else {
-                        return;
+                    ) {
+                        Ok(item) => item,
+                        Err(_) => {
+                            drop(reply);
+                            launches.extend(
+                                self.fail_turn_for_store_error_locked(&mut core, thread_id, token),
+                            );
+                            drop(core);
+                            for launch in launches {
+                                spawn_turn(launch);
+                            }
+                            return;
+                        }
                     };
                     let stopped = {
                         let active = core.running.get_mut(thread_id).unwrap();
@@ -1100,6 +2273,7 @@ impl Engine {
                             LiveItem {
                                 item: item.clone(),
                                 dirty_since: None,
+                                coalesce: CoalesceState::default(),
                             },
                         );
                         if active.stop.is_set() {
@@ -1109,14 +2283,34 @@ impl Engine {
                             false
                         }
                     };
-                    core.emit(Op::ItemUpsert { item });
-                    if !stopped
-                        && let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(thread_id)
-                    {
-                        thread.state = ThreadState::WaitingInput;
-                        thread.updated_at = core.store.as_ref().unwrap().now();
-                        if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                            core.emit(Op::ThreadUpsert { thread: saved });
+                    core.emit_for_project(&project_id, Op::ItemUpsert { item });
+                    if !stopped {
+                        match core.store.as_ref().unwrap().thread(thread_id) {
+                            Ok(Some(mut thread)) => {
+                                thread.state = ThreadState::WaitingInput;
+                                thread.updated_at = core.store.as_ref().unwrap().now();
+                                match core.store.as_ref().unwrap().save_thread(&thread) {
+                                    Ok(saved) => {
+                                        if let Some(active) = core.running.get_mut(thread_id) {
+                                            active.thread = saved.clone();
+                                        }
+                                        core.emit_thread_upsert(saved);
+                                    }
+                                    Err(_) => {
+                                        launches.extend(self.fail_turn_for_store_error_locked(
+                                            &mut core, thread_id, token,
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                launches.extend(
+                                    self.fail_turn_for_store_error_locked(
+                                        &mut core, thread_id, token,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -1127,9 +2321,37 @@ impl Engine {
                 }
             }
         }
+        for launch in launches {
+            spawn_turn(launch);
+        }
         if wake {
             self.wake_timer();
         }
+    }
+
+    fn fail_turn_for_store_error_locked(
+        &self,
+        core: &mut Core,
+        thread_id: &str,
+        token: u64,
+    ) -> Vec<TurnLaunch> {
+        if let Some(active) = core.running.get_mut(thread_id)
+            && active.token == token
+        {
+            active.stop.set();
+            active.pending_approvals.clear();
+            active.pending_questions.clear();
+        }
+        self.finish_turn_locked(
+            core,
+            thread_id,
+            token,
+            TurnEnd::Failed(Failure {
+                class: FailureClass::Unknown,
+                text: STORAGE_ERROR_TEXT.to_owned(),
+                resets_at: None,
+            }),
+        )
     }
 
     fn finish_turn(&self, thread_id: &str, token: u64, end: TurnEnd) {
@@ -1157,6 +2379,9 @@ impl Engine {
             return Vec::new();
         }
 
+        // Flush any buffered coalesced text before ending the turn so order is kept.
+        core.flush_coalesced_for_thread(thread_id);
+
         let mut active = core.running.remove(thread_id).unwrap();
         // Drop any waiting approval/question reply handles immediately.
         active.pending_approvals.clear();
@@ -1167,6 +2392,7 @@ impl Engine {
             return Vec::new();
         }
 
+        let project_id = active.project_id.clone();
         let completed_turn = matches!(end, TurnEnd::Completed);
         let default_end_status = if completed_turn {
             ItemStatus::Completed
@@ -1186,7 +2412,7 @@ impl Engine {
                 live.dirty_since = None;
                 if let Ok(saved) = core.store.as_ref().unwrap().save_item(&live.item) {
                     live.item = saved.clone();
-                    core.emit(Op::ItemUpsert { item: saved });
+                    core.emit_for_project(&project_id, Op::ItemUpsert { item: saved });
                 }
             }
         }
@@ -1220,7 +2446,7 @@ impl Engine {
             },
             ItemStatus::Completed,
         ) {
-            core.emit(Op::ItemUpsert { item: summary });
+            core.emit_for_project(&project_id, Op::ItemUpsert { item: summary });
         }
 
         // Mark message ended.
@@ -1248,11 +2474,17 @@ impl Engine {
                 ItemStatus::Completed,
             )
         {
-            core.emit(Op::ItemUpsert { item: notice });
+            core.emit_for_project(&project_id, Op::ItemUpsert { item: notice });
         }
 
-        // Update thread state and activity time.
-        if let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(thread_id) {
+        // Update thread state and activity time. Fall back to in-memory thread snapshot if the
+        // store is failing so subscribers still observe the Failed state.
+        let thread_opt = match core.store.as_ref().unwrap().thread(thread_id) {
+            Ok(Some(t)) => Some(t),
+            Ok(None) => None,
+            Err(_) => Some(active.thread.clone()),
+        };
+        if let Some(mut thread) = thread_opt {
             match &end {
                 TurnEnd::Completed => {
                     thread.state = ThreadState::Idle;
@@ -1269,8 +2501,13 @@ impl Engine {
                 }
             }
             thread.updated_at = core.store.as_ref().unwrap().now();
-            if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                core.emit(Op::ThreadUpsert { thread: saved });
+            match core.store.as_ref().unwrap().save_thread(&thread) {
+                Ok(saved) => {
+                    core.emit_thread_upsert(saved);
+                }
+                Err(_) => {
+                    core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
+                }
             }
         }
 
@@ -1289,12 +2526,9 @@ impl Engine {
         {
             if core.wait_queue.is_empty() && core.running.len() < MAX_RUNNING {
                 if let Ok(Some(thread)) = core.store.as_ref().unwrap().thread(thread_id)
-                    && let Ok((_, launch)) = start_turn_locked(
-                        core,
-                        &self.self_weak,
-                        thread,
-                        queued.into_iter().next().unwrap(),
-                    )
+                    && let Ok(Some(next_msg)) = take_next_allowed_queued_message(core, &thread)
+                    && let Ok((_, launch)) =
+                        start_turn_locked(core, &self.self_weak, thread, next_msg)
                 {
                     launches.push(launch);
                 }
@@ -1302,7 +2536,7 @@ impl Engine {
                 thread.state = ThreadState::Queued;
                 thread.updated_at = core.store.as_ref().unwrap().now();
                 if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
-                    core.emit(Op::ThreadUpsert { thread: saved });
+                    core.emit_thread_upsert(saved);
                 }
                 if !core.wait_queue.iter().any(|id| id == thread_id) {
                     core.wait_queue.push_back(thread_id.to_owned());
@@ -1318,17 +2552,27 @@ impl Engine {
             if core.removing.contains(&next_tid) || core.running.contains_key(&next_tid) {
                 continue;
             }
-            let Ok(Some(thread)) = core.store.as_ref().unwrap().thread(&next_tid) else {
+            let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(&next_tid) else {
                 continue;
             };
-            let Ok(queued) = core.store.as_ref().unwrap().queued(&next_tid) else {
-                continue;
-            };
-            let Some(next_msg) = queued.into_iter().next() else {
-                continue;
-            };
-            if let Ok((_, launch)) = start_turn_locked(core, &self.self_weak, thread, next_msg) {
-                launches.push(launch);
+            match take_next_allowed_queued_message(core, &thread) {
+                Ok(Some(next_msg)) => {
+                    if let Ok((_, launch)) =
+                        start_turn_locked(core, &self.self_weak, thread, next_msg)
+                    {
+                        launches.push(launch);
+                    }
+                }
+                Ok(None) => {
+                    if thread.state == ThreadState::Queued {
+                        thread.state = ThreadState::Idle;
+                        thread.updated_at = core.store.as_ref().unwrap().now();
+                        if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
+                            core.emit_thread_upsert(saved);
+                        }
+                    }
+                }
+                Err(_) => {}
             }
         }
 
@@ -1344,57 +2588,73 @@ impl Engine {
         let now = Instant::now();
         let flush_every = core.flush_every;
 
-        // 1. Flush any streaming item whose dirty_since + flush_every has elapsed.
-        let mut to_flush: Vec<(String, String, Item)> = Vec::new();
+        // 1. Flush any coalesced ItemAppend whose coalesce window elapsed.
+        core.flush_due_coalesced(now);
+
+        // 2. Flush any streaming item whose dirty_since + flush_every has elapsed.
+        let mut to_flush: Vec<(String, u64, String, Item)> = Vec::new();
         for (tid, active) in core.running.iter_mut() {
             for (item_id, live) in active.items.iter_mut() {
                 if let Some(since) = live.dirty_since
                     && now.saturating_duration_since(since) >= flush_every
                 {
                     live.dirty_since = None;
-                    to_flush.push((tid.clone(), item_id.clone(), live.item.clone()));
+                    to_flush.push((
+                        tid.clone(),
+                        active.token,
+                        item_id.clone(),
+                        live.item.clone(),
+                    ));
                 }
             }
         }
-        for (tid, item_id, item) in to_flush {
-            if let Ok(saved) = core.store.as_ref().unwrap().save_item(&item)
-                && let Some(live) = core
-                    .running
-                    .get_mut(&tid)
-                    .and_then(|a| a.items.get_mut(&item_id))
-            {
-                live.item = saved;
+        let mut store_failed: Vec<(String, u64)> = Vec::new();
+        for (tid, token, item_id, item) in to_flush {
+            match core.store.as_ref().unwrap().save_item(&item) {
+                Ok(saved) => {
+                    if let Some(live) = core
+                        .running
+                        .get_mut(&tid)
+                        .and_then(|a| a.items.get_mut(&item_id))
+                    {
+                        live.item = saved;
+                    }
+                }
+                Err(_) => {
+                    store_failed.push((tid, token));
+                }
             }
         }
 
-        // 2. End any stopped turn whose stop_deadline has elapsed.
+        let mut launches = Vec::new();
+        for (tid, token) in store_failed {
+            launches.extend(self.fail_turn_for_store_error_locked(&mut core, &tid, token));
+        }
+
+        // 3. End any stopped turn whose stop_deadline has elapsed.
         let expired: Vec<(String, u64)> = core
             .running
             .iter()
             .filter(|(_, active)| active.stop_deadline.is_some_and(|d| d <= now))
             .map(|(tid, active)| (tid.clone(), active.token))
             .collect();
-        let mut launches = Vec::new();
         for (tid, token) in expired {
             launches.extend(self.finish_turn_locked(&mut core, &tid, token, TurnEnd::Interrupted));
         }
 
-        // 3. Compute the earliest remaining deadline across dirty items and stopping turns.
+        // 4. Compute the earliest remaining deadline across dirty items, coalescing buffers,
+        //    and stopping turns.
         let mut next_deadline: Option<Instant> = None;
         for active in core.running.values() {
             if let Some(deadline) = active.stop_deadline {
-                next_deadline = Some(match next_deadline {
-                    Some(cur) => cur.min(deadline),
-                    None => deadline,
-                });
+                next_deadline = min_deadline(next_deadline, deadline);
             }
             for live in active.items.values() {
                 if let Some(since) = live.dirty_since {
-                    let due = since + flush_every;
-                    next_deadline = Some(match next_deadline {
-                        Some(cur) => cur.min(due),
-                        None => due,
-                    });
+                    next_deadline = min_deadline(next_deadline, since + flush_every);
+                }
+                if let Some(flush_at) = live.coalesce.flush_at {
+                    next_deadline = min_deadline(next_deadline, flush_at);
                 }
             }
         }
@@ -1529,6 +2789,98 @@ fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Condvar)>) {
     }
 }
 
+fn load_visible_thread(
+    core: &Core,
+    caller: &Caller,
+    thread_id: &str,
+) -> Result<Thread, EngineError> {
+    if core.removing.contains(thread_id) {
+        return Err(EngineError::NotFound);
+    }
+    let thread = core
+        .store()?
+        .thread(thread_id)
+        .map_err(map_store_err)?
+        .ok_or(EngineError::NotFound)?;
+    if matches!(caller, Caller::Device { .. }) {
+        let visible = core
+            .store()?
+            .project(&thread.project_id)
+            .map_err(map_store_err)?
+            .is_some_and(|p| p.phone);
+        if !visible {
+            return Err(EngineError::NotFound);
+        }
+    }
+    Ok(thread)
+}
+
+fn is_queued_message_allowed(
+    core: &Core,
+    thread: &Thread,
+    message: &Message,
+) -> Result<bool, EngineError> {
+    let Some(device_id) = message.device.as_deref() else {
+        return Ok(true);
+    };
+    let phone_on = core
+        .store()?
+        .project(&thread.project_id)
+        .map_err(map_store_err)?
+        .is_some_and(|p| p.phone);
+    if !phone_on {
+        return Ok(false);
+    }
+    if let Some(account_id) = thread.account_id.as_deref()
+        && !core.policy.account_on_phone(account_id)
+    {
+        return Ok(false);
+    }
+    if message.options.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn reject_queued_message(
+    core: &mut Core,
+    thread: &Thread,
+    message: &Message,
+) -> Result<(), EngineError> {
+    core.store()?
+        .mark_ended(&message.id, MessageState::Failed)
+        .map_err(map_store_err)?;
+    let notice = core
+        .store()?
+        .append_item(
+            &thread.id,
+            thread.turn,
+            ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                code: "not-allowed".to_owned(),
+                text: "Queued message was not allowed to run.".to_owned(),
+            },
+            ItemStatus::Completed,
+        )
+        .map_err(map_store_err)?;
+    core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: notice });
+    Ok(())
+}
+
+fn take_next_allowed_queued_message(
+    core: &mut Core,
+    thread: &Thread,
+) -> Result<Option<Message>, EngineError> {
+    let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
+    for msg in queued {
+        if is_queued_message_allowed(core, thread, &msg)? {
+            return Ok(Some(msg));
+        }
+        reject_queued_message(core, thread, &msg)?;
+    }
+    Ok(None)
+}
+
 fn start_turn_locked(
     core: &mut Core,
     engine_weak: &Weak<Engine>,
@@ -1544,10 +2896,8 @@ fn start_turn_locked(
     let (folder, files) = {
         let store = core.store()?;
         let project = store
-            .projects()
+            .project(&thread.project_id)
             .map_err(map_store_err)?
-            .into_iter()
-            .find(|p| p.id == thread.project_id)
             .ok_or(EngineError::NotFound)?;
 
         let mut files = Vec::with_capacity(message.attachments.len());
@@ -1576,31 +2926,73 @@ fn start_turn_locked(
     thread.updated_at = now;
 
     let saved_thread = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-    core.emit(Op::ThreadUpsert {
-        thread: saved_thread.clone(),
-    });
+    core.emit_for_project(
+        &saved_thread.project_id,
+        Op::ThreadUpsert {
+            thread: saved_thread.clone(),
+        },
+    );
 
-    let user_item = core
-        .store()?
-        .append_item(
-            &saved_thread.id,
-            saved_thread.turn,
-            ItemKind::UserMessage {
-                text: message.text.clone(),
-                attachments: message.attachments.clone(),
-                client_msg_id: Some(message.id.clone()),
+    let start_result: Result<Message, EngineError> = (|| {
+        let user_item = core
+            .store()?
+            .append_item(
+                &saved_thread.id,
+                saved_thread.turn,
+                ItemKind::UserMessage {
+                    text: message.text.clone(),
+                    attachments: message.attachments.clone(),
+                    client_msg_id: Some(message.id.clone()),
+                },
+                ItemStatus::Completed,
+            )
+            .map_err(map_store_err)?;
+        core.emit_for_project(
+            &saved_thread.project_id,
+            Op::ItemUpsert {
+                item: user_item.clone(),
             },
-            ItemStatus::Completed,
-        )
-        .map_err(map_store_err)?;
-    core.emit(Op::ItemUpsert {
-        item: user_item.clone(),
-    });
+        );
 
-    let started_msg = core
-        .store()?
-        .mark_started(&message.id, &user_item.id)
-        .map_err(map_store_err)?;
+        let started_msg = core
+            .store()?
+            .mark_started(&message.id, &user_item.id)
+            .map_err(map_store_err)?;
+        Ok(started_msg)
+    })();
+
+    let started_msg = match start_result {
+        Ok(msg) => msg,
+        Err(err) => {
+            // The thread was already saved as Running: do not leave it Running without a turn.
+            let mut failed_thread = saved_thread;
+            failed_thread.state = ThreadState::Failed;
+            failed_thread.error = Some(Failure {
+                class: FailureClass::Unknown,
+                text: err.to_string(),
+                resets_at: None,
+            });
+            let project_id = failed_thread.project_id.clone();
+            if let Ok(store) = core.store() {
+                failed_thread.updated_at = store.now();
+                let _ = store.mark_ended(&message.id, MessageState::Failed);
+                match store.save_thread(&failed_thread) {
+                    Ok(saved) => {
+                        core.emit_for_project(&project_id, Op::ThreadUpsert { thread: saved });
+                    }
+                    Err(_) => {
+                        core.emit_for_project(
+                            &project_id,
+                            Op::ThreadUpsert {
+                                thread: failed_thread,
+                            },
+                        );
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
 
     let token = core.next_token;
     core.next_token += 1;
@@ -1611,6 +3003,8 @@ fn start_turn_locked(
         ActiveTurn {
             token,
             turn: saved_thread.turn,
+            project_id: saved_thread.project_id.clone(),
+            thread: saved_thread.clone(),
             message_id: started_msg.id.clone(),
             started_at: Instant::now(),
             stop: stop.clone(),
@@ -1652,6 +3046,47 @@ fn active_thread_state(active: &ActiveTurn) -> ThreadState {
     } else {
         ThreadState::Running
     }
+}
+
+fn empty_capabilities(agent: Agent) -> Capabilities {
+    Capabilities {
+        agent,
+        access: Vec::new(),
+        images: false,
+        questions: false,
+        interrupt: false,
+        steer: false,
+        resume: false,
+        import: false,
+        accounts: false,
+    }
+}
+
+fn op_thread_id(op: &Op) -> Option<&str> {
+    match op {
+        Op::ThreadUpsert { thread } => Some(thread.id.as_str()),
+        Op::ThreadRemove { id } => Some(id.as_str()),
+        Op::ItemUpsert { item } => Some(item.thread_id.as_str()),
+        Op::ItemAppend { thread_id, .. } | Op::ItemRemove { thread_id, .. } => {
+            Some(thread_id.as_str())
+        }
+        Op::ProjectUpsert { .. } | Op::ProjectRemove { .. } => None,
+    }
+}
+
+fn removal_audience(was_phone: bool) -> Audience {
+    if was_phone {
+        Audience::All { project_id: None }
+    } else {
+        Audience::DesktopOnly
+    }
+}
+
+fn min_deadline(current: Option<Instant>, candidate: Instant) -> Option<Instant> {
+    Some(match current {
+        Some(cur) => cur.min(candidate),
+        None => candidate,
+    })
 }
 
 fn append_capped(

@@ -264,3 +264,111 @@ export interface EnvelopeBase {
 }
 
 export type Envelope = EnvelopeBase & Op;
+
+export type ApiCode =
+  "not-found" | "forbidden" | "invalid" | "busy" | "internal";
+
+export interface ApiError {
+  code: ApiCode;
+  message: string;
+}
+
+export interface AgentInfo {
+  agent: Agent;
+  available: boolean;
+  capabilities: Capabilities;
+}
+
+export interface SessionsMethods {
+  "state.get": {
+    params: { archived?: boolean };
+    result: { projects: Project[]; threads: Thread[]; cursor: Cursor };
+  };
+  "agents.get": {
+    params: Record<string, never>;
+    result: { agents: AgentInfo[] };
+  };
+  "models.get": {
+    params: { agent: Agent; accountId?: string };
+    result: { models: Model[] };
+  };
+  "project.add": {
+    params: { path: string };
+    result: { project: Project };
+  };
+  "project.remove": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "project.phone": {
+    params: { id: string; on: boolean };
+    result: { project: Project };
+  };
+  "thread.create": {
+    params: {
+      projectId: string;
+      agent: Agent;
+      accountId?: string;
+      accountName?: string;
+      model?: string;
+      effort?: string;
+      access: AccessMode;
+      title?: string;
+    };
+    result: { thread: Thread };
+  };
+  "thread.open": {
+    params: { id: string; before?: number; limit?: number };
+    result: {
+      thread: Thread;
+      items: Item[];
+      queued: Message[];
+      more: boolean;
+      cursor: Cursor;
+    };
+  };
+  "thread.send": {
+    params: {
+      id: string;
+      clientMsgId: string;
+      text: string;
+      attachments?: string[];
+      options?: TurnOptions;
+    };
+    result: { message: Message; queued: boolean };
+  };
+  "thread.stop": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "thread.resume": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "thread.remove": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "thread.update": {
+    params: {
+      id: string;
+      title?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      unread?: boolean;
+    };
+    result: { thread: Thread };
+  };
+  "approval.answer": {
+    params: { threadId: string; itemId: string; choice: ApprovalChoice };
+    result: Record<string, never>;
+  };
+  "question.answer": {
+    params: { threadId: string; itemId: string; answer: string };
+    result: Record<string, never>;
+  };
+  "queue.remove": {
+    params: { threadId: string; messageId: string };
+    result: Record<string, never>;
+  };
+}

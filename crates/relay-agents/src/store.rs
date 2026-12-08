@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use relay_core::clock::now_ms;
@@ -66,6 +67,9 @@ impl Drop for LockGuard {
 pub struct Store {
     dir: PathBuf,
     clock: fn() -> i64,
+    // Fast-path test seam for injecting mid-turn / recovery write failures.
+    has_fail_hook: AtomicBool,
+    fail_writes: Mutex<Option<(usize, usize)>>,
     // Declared before `_lock` so SQLite closes before `owner.lock` is released.
     conn: Mutex<Connection>,
     _lock: LockGuard,
@@ -110,9 +114,53 @@ impl Store {
         Ok(Store {
             dir: dir.to_path_buf(),
             clock,
+            has_fail_hook: AtomicBool::new(false),
+            fail_writes: Mutex::new(None),
             conn: Mutex::new(conn),
             _lock: lock,
         })
+    }
+
+    /// Test seam: after skipping `skip` write transactions, fail the next `count` write
+    /// transactions with a synthetic I/O error. Pass `count == 0` to clear.
+    #[doc(hidden)]
+    pub fn fail_writes_after(&self, skip: usize, count: usize) {
+        let mut hook = self.fail_writes.lock().unwrap_or_else(|e| e.into_inner());
+        if count == 0 {
+            *hook = None;
+            self.has_fail_hook.store(false, Ordering::Release);
+        } else {
+            *hook = Some((skip, count));
+            self.has_fail_hook.store(true, Ordering::Release);
+        }
+    }
+
+    fn check_write_failure(&self) -> Result<(), StoreError> {
+        if !self.has_fail_hook.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut hook = self.fail_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((skip, count)) = hook.as_mut() else {
+            self.has_fail_hook.store(false, Ordering::Release);
+            return Ok(());
+        };
+        if *skip > 0 {
+            *skip -= 1;
+            return Ok(());
+        }
+        if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                *hook = None;
+                self.has_fail_hook.store(false, Ordering::Release);
+            }
+            return Err(StoreError::Io(io::Error::other(
+                "injected store write failure",
+            )));
+        }
+        *hook = None;
+        self.has_fail_hook.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub fn now(&self) -> i64 {
@@ -128,6 +176,9 @@ impl Store {
         behavior: TransactionBehavior,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        if matches!(behavior, TransactionBehavior::Immediate) {
+            self.check_write_failure()?;
+        }
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(behavior)?;
         let result = body(&tx)?;
@@ -170,6 +221,18 @@ impl Store {
         })
     }
 
+    pub fn project(&self, id: &str) -> Result<Option<Project>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT id, path, name, phone, created_at FROM projects WHERE id = ?1",
+                [id],
+                row_to_project,
+            )
+            .optional()
+            .map_err(StoreError::Sql)
+        })
+    }
+
     pub fn projects(&self) -> Result<Vec<Project>, StoreError> {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             let mut stmt = tx.prepare(
@@ -201,6 +264,7 @@ impl Store {
     }
 
     pub fn remove_project(&self, id: &str) -> Result<(), StoreError> {
+        self.check_write_failure()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let thread_ids = {
@@ -355,6 +419,7 @@ impl Store {
     }
 
     pub fn remove_thread(&self, id: &str) -> Result<(), StoreError> {
+        self.check_write_failure()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
@@ -606,6 +671,7 @@ impl Store {
         let byte_len = i64::try_from(bytes.len())
             .map_err(|_| StoreError::Corrupt("attachment exceeds i64 byte length".to_owned()))?;
 
+        self.check_write_failure()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_thread_exists(&tx, thread_id)?;

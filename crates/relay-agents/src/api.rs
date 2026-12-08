@@ -1,0 +1,496 @@
+//! Typed JSON request door shared by every host (desktop IPC and paired phones over HTTP).
+
+use std::fmt;
+use std::path::Path;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::engine::{Engine, EngineError, NewMessage, NewThread, ThreadPatch};
+use crate::model::{
+    AccessMode, Agent, ApprovalChoice, Caller, Capabilities, Cursor, Item, Message, Model, Project,
+    Thread, TurnOptions,
+};
+use crate::store::StoreError;
+
+/// Default number of items returned by `thread.open`.
+pub const DEFAULT_OPEN_LIMIT: usize = 200;
+/// Maximum number of items returned by `thread.open`.
+pub const MAX_OPEN_LIMIT: usize = 500;
+/// Maximum character count accepted for `thread.send` text.
+pub const MAX_SEND_CHARS: usize = 20_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiCode {
+    NotFound,
+    Forbidden,
+    Invalid,
+    Busy,
+    Internal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: ApiCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiCode::NotFound,
+            message: message.into(),
+        }
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiCode::Forbidden,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiCode::Invalid,
+            message: message.into(),
+        }
+    }
+
+    pub fn busy(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiCode::Busy,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiCode::Internal,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StateGetParams {
+    #[serde(default)]
+    archived: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateGetAnswer {
+    projects: Vec<Project>,
+    threads: Vec<Thread>,
+    cursor: Cursor,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentEntry {
+    agent: Agent,
+    available: bool,
+    capabilities: Capabilities,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentsGetAnswer {
+    agents: Vec<AgentEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelsGetParams {
+    agent: Agent,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsGetAnswer {
+    models: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectAddParams {
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectAnswer {
+    project: Project,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IdParams {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectPhoneParams {
+    id: String,
+    on: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadCreateParams {
+    project_id: String,
+    agent: Agent,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    account_name: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    access: AccessMode,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadAnswer {
+    thread: Thread,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadOpenParams {
+    id: String,
+    #[serde(default)]
+    before: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadOpenAnswer {
+    thread: Thread,
+    items: Vec<Item>,
+    queued: Vec<Message>,
+    more: bool,
+    cursor: Cursor,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TurnOptionsParam {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    access: AccessMode,
+}
+
+impl From<TurnOptionsParam> for TurnOptions {
+    fn from(param: TurnOptionsParam) -> Self {
+        Self {
+            model: param.model,
+            effort: param.effort,
+            access: param.access,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadSendParams {
+    id: String,
+    client_msg_id: String,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    options: Option<TurnOptionsParam>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadSendAnswer {
+    message: Message,
+    queued: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadUpdateParams {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
+    #[serde(default)]
+    unread: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApprovalAnswerParams {
+    thread_id: String,
+    item_id: String,
+    choice: ApprovalChoice,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuestionAnswerParams {
+    thread_id: String,
+    item_id: String,
+    answer: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QueueRemoveParams {
+    thread_id: String,
+    message_id: String,
+}
+
+impl Engine {
+    /// Handles one JSON request on behalf of `caller`, enforcing visibility and policy rules.
+    pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value, ApiError> {
+        match method {
+            "state.get" => {
+                let p: StateGetParams = parse_params(method, params)?;
+                let snap = self.state_get(caller, p.archived).map_err(map_engine_err)?;
+                to_json(StateGetAnswer {
+                    projects: snap.projects,
+                    threads: snap.threads,
+                    cursor: snap.cursor,
+                })
+            }
+            "agents.get" => {
+                let _: EmptyParams = parse_params(method, params)?;
+                let agents = self
+                    .agents_get()
+                    .map_err(map_engine_err)?
+                    .into_iter()
+                    .map(|a| AgentEntry {
+                        agent: a.agent,
+                        available: a.available,
+                        capabilities: a.capabilities,
+                    })
+                    .collect();
+                to_json(AgentsGetAnswer { agents })
+            }
+            "models.get" => {
+                let p: ModelsGetParams = parse_params(method, params)?;
+                let models = self
+                    .models_get(p.agent, p.account_id)
+                    .map_err(map_engine_err)?;
+                to_json(ModelsGetAnswer { models })
+            }
+            "project.add" => {
+                let p: ProjectAddParams = parse_params(method, params)?;
+                require_desktop(caller, "Only the desktop app may add projects.")?;
+                let path = Path::new(&p.path);
+                if !path.is_absolute() {
+                    return Err(ApiError::invalid(
+                        "Project path must be absolute and point to an existing folder.",
+                    ));
+                }
+                match std::fs::metadata(path) {
+                    Ok(meta) if meta.is_dir() => {}
+                    _ => {
+                        return Err(ApiError::invalid(
+                            "Project path must be absolute and point to an existing folder.",
+                        ));
+                    }
+                }
+                let project = self.add_project(path).map_err(map_engine_err)?;
+                to_json(ProjectAnswer { project })
+            }
+            "project.remove" => {
+                let p: IdParams = parse_params(method, params)?;
+                require_desktop(caller, "Only the desktop app may remove projects.")?;
+                self.remove_project(&p.id).map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "project.phone" => {
+                let p: ProjectPhoneParams = parse_params(method, params)?;
+                require_desktop(
+                    caller,
+                    "Only the desktop app may change phone access for projects.",
+                )?;
+                let project = self
+                    .set_project_phone(&p.id, p.on)
+                    .map_err(map_engine_err)?;
+                to_json(ProjectAnswer { project })
+            }
+            "thread.create" => {
+                let p: ThreadCreateParams = parse_params(method, params)?;
+                let thread = self
+                    .create_thread_for(
+                        caller,
+                        NewThread {
+                            project_id: p.project_id,
+                            agent: p.agent,
+                            account_id: p.account_id,
+                            account_name: p.account_name,
+                            native_id: None,
+                            title: p.title.unwrap_or_default(),
+                            model: p.model,
+                            effort: p.effort,
+                            access: p.access,
+                        },
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "thread.open" => {
+                let p: ThreadOpenParams = parse_params(method, params)?;
+                let limit = p.limit.unwrap_or(DEFAULT_OPEN_LIMIT);
+                if limit == 0 || limit > MAX_OPEN_LIMIT {
+                    return Err(ApiError::invalid("Limit must be between 1 and 500."));
+                }
+                let snap = self
+                    .open_thread_for(caller, &p.id, p.before, limit)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadOpenAnswer {
+                    thread: snap.thread,
+                    items: snap.items,
+                    queued: snap.queued,
+                    more: snap.more,
+                    cursor: snap.cursor,
+                })
+            }
+            "thread.send" => {
+                let p: ThreadSendParams = parse_params(method, params)?;
+                let char_count = p.text.chars().count();
+                if char_count == 0 || char_count > MAX_SEND_CHARS {
+                    return Err(ApiError::invalid(
+                        "Message text must be between 1 and 20000 characters.",
+                    ));
+                }
+                let sent = self
+                    .send_for(
+                        caller,
+                        &p.id,
+                        NewMessage {
+                            id: p.client_msg_id,
+                            text: p.text,
+                            attachments: p.attachments,
+                            options: p.options.map(TurnOptions::from),
+                            device: None,
+                        },
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(ThreadSendAnswer {
+                    message: sent.message,
+                    queued: sent.queued,
+                })
+            }
+            "thread.stop" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.stop_for(caller, &p.id).map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "thread.resume" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.resume_for(caller, &p.id).map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "thread.remove" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.remove_thread_for(caller, &p.id)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "thread.update" => {
+                let p: ThreadUpdateParams = parse_params(method, params)?;
+                let thread = self
+                    .update_thread_for(
+                        caller,
+                        &p.id,
+                        ThreadPatch {
+                            title: p.title,
+                            pinned: p.pinned,
+                            archived: p.archived,
+                            unread: p.unread,
+                        },
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "approval.answer" => {
+                let p: ApprovalAnswerParams = parse_params(method, params)?;
+                self.answer_approval_for(caller, &p.thread_id, &p.item_id, p.choice)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "question.answer" => {
+                let p: QuestionAnswerParams = parse_params(method, params)?;
+                self.answer_question_for(caller, &p.thread_id, &p.item_id, &p.answer)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "queue.remove" => {
+                let p: QueueRemoveParams = parse_params(method, params)?;
+                self.remove_queued_for(caller, &p.thread_id, &p.message_id)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
+        }
+    }
+}
+
+fn require_desktop(caller: &Caller, message: &str) -> Result<(), ApiError> {
+    match caller {
+        Caller::Desktop => Ok(()),
+        Caller::Device { .. } => Err(ApiError::forbidden(message)),
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, ApiError> {
+    serde_json::from_value(params)
+        .map_err(|err| ApiError::invalid(format!("Invalid parameters for {method}: {err}.")))
+}
+
+fn to_json<T: Serialize>(value: T) -> Result<Value, ApiError> {
+    serde_json::to_value(value)
+        .map_err(|err| ApiError::internal(format!("Failed to serialize response: {err}.")))
+}
+
+fn map_engine_err(err: EngineError) -> ApiError {
+    match err {
+        EngineError::NotFound => ApiError::not_found("Not found."),
+        EngineError::Forbidden(msg) => ApiError::forbidden(msg),
+        EngineError::NoProvider => ApiError::invalid("No provider is registered for this agent."),
+        EngineError::Invalid(msg) => ApiError::invalid(msg),
+        EngineError::NotWaiting => ApiError::invalid("That item is not waiting for an answer."),
+        EngineError::ShutDown => ApiError::busy("The sessions engine is shut down."),
+        EngineError::Store(StoreError::Busy(_)) => ApiError::busy("The sessions store is busy."),
+        EngineError::Store(StoreError::NotFound(_)) => ApiError::not_found("Not found."),
+        EngineError::Io(err) => ApiError::internal(format!("Internal I/O error: {err}.")),
+        EngineError::Store(err) => ApiError::internal(format!("Internal store error: {err}.")),
+    }
+}

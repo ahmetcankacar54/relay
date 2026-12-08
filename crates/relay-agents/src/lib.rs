@@ -2,6 +2,7 @@
 //! and the `relay` command.
 
 pub mod agy_acp;
+pub mod api;
 pub mod approval;
 pub mod codex_app;
 pub mod delegate;

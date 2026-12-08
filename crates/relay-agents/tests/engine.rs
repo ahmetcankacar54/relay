@@ -10,9 +10,9 @@ use relay_agents::engine::{
     ThreadPatch,
 };
 use relay_agents::model::{
-    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Capabilities, Enforcer, Envelope,
-    FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState, Model, NoticeLevel, Op,
-    ThreadState, ToolKind, TurnOptions, TurnUsage,
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Enforcer,
+    Envelope, FailureClass, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, MessageState, Model,
+    NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
 use relay_agents::providers::fake::FakeProvider;
@@ -33,7 +33,7 @@ fn fake_providers() -> HashMap<Agent, Arc<dyn Provider>> {
 
 fn new_engine(dir: &Path) -> Arc<Engine> {
     let store = Store::open(dir, LockBy::Cli).unwrap();
-    Engine::new(store, fake_providers())
+    Engine::new(store, fake_providers()).unwrap()
 }
 
 fn new_thread(project_id: &str, title: &str) -> NewThread {
@@ -114,7 +114,7 @@ fn exact_op_sequence_of_simple_say_turn_and_one_order() {
     assert_ne!(cursor0.epoch, other_engine.cursor().epoch);
     other_engine.shutdown();
 
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
     let proj_dir = tmp1.path().join("workspace");
     std::fs::create_dir_all(&proj_dir).unwrap();
     let project = engine.add_project(&proj_dir).unwrap();
@@ -276,7 +276,7 @@ fn duplicate_send_with_same_id_changes_nothing_and_returns_first_message() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Dup"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     // Start a waiting turn and wait until FakeProvider emitted NativeId and is parked in `wait`.
     let first = engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
@@ -341,7 +341,7 @@ fn fifth_and_sixth_threads_wait_for_slot_and_start_oldest_first() {
         );
     }
 
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     // Fill all MAX_RUNNING (4) slots with `wait`.
     for (i, t) in threads.iter().take(4).enumerate() {
@@ -422,7 +422,7 @@ fn scripted_think_run_edit_and_fallback_populate_turn_summary() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Steps"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     let prompt = "think deep thought\nrun echo hi\nedit src/main.rs\nplain fallback";
     engine.send(&thread.id, msg("m-steps", prompt)).unwrap();
@@ -433,19 +433,19 @@ fn scripted_think_run_edit_and_fallback_populate_turn_summary() {
         |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1),
     );
 
-    let run_output_chunks: usize = envs
+    let run_output_chunks: Vec<&str> = envs
         .iter()
-        .filter(|e| {
-            matches!(
-                &e.op,
-                Op::ItemAppend {
-                    field: AppendField::Output,
-                    ..
-                }
-            )
+        .filter_map(|e| match &e.op {
+            Op::ItemAppend {
+                field: AppendField::Output,
+                chunk,
+                ..
+            } => Some(chunk.as_str()),
+            _ => None,
         })
-        .count();
-    assert_eq!(run_output_chunks, 3);
+        .collect();
+    assert!(!run_output_chunks.is_empty() && run_output_chunks.len() <= 3);
+    assert_eq!(run_output_chunks.concat(), "$ echo hi\nrunning...\ndone\n");
 
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 20))
@@ -489,7 +489,7 @@ fn output_cap_with_big_100_suppresses_chunks_past_cut_and_sets_truncated() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Big"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine.send(&thread.id, msg("m-big", "big 100")).unwrap();
     let envs = recv_until(
@@ -607,7 +607,7 @@ fn title_only_when_empty_unknown_keys_ignored_text_cap_and_usage() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(CustomEventsProvider));
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
 
     let project = engine.add_project(tmp.path()).unwrap();
     let empty_title = engine.create_thread(new_thread(&project.id, "")).unwrap();
@@ -615,7 +615,7 @@ fn title_only_when_empty_unknown_keys_ignored_text_cap_and_usage() {
         .create_thread(new_thread(&project.id, "Keep Me"))
         .unwrap();
 
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
     engine.send(&empty_title.id, msg("m-1", "go")).unwrap();
     let envs = recv_until(
         &sub,
@@ -711,14 +711,14 @@ fn streaming_item_flushes_to_store_within_flush_interval() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(StreamingHoldProvider));
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
     engine.set_flush_every(Duration::from_millis(50));
 
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Flush"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine.send(&thread.id, msg("m-flush", "go")).unwrap();
     let envs = recv_until(&sub, WAIT_TIMEOUT, |env| {
@@ -758,7 +758,7 @@ fn approval_allow_and_answering_finished_approval_returns_not_waiting() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Approve"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine
         .send(&thread.id, msg("m-ask", "ask bash\nsay approved ok"))
@@ -842,7 +842,7 @@ fn approval_deny_fails_turn_with_permission_class() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Deny"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine
         .send(&thread.id, msg("m-deny", "ask rm\nsay should not run"))
@@ -903,7 +903,7 @@ fn question_waits_for_input_and_echoes_answer() {
     let engine = new_engine(tmp.path());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine.create_thread(new_thread(&project.id, "Q")).unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine
         .send(&thread.id, msg("m-q", "question proceed?"))
@@ -967,7 +967,7 @@ fn queued_message_starts_after_completed_turn_and_pauses_after_failed_or_stopped
     let thread = engine
         .create_thread(new_thread(&project.id, "Queue"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     // 1. After a completed turn, next queued message auto-starts.
     engine
@@ -1147,7 +1147,7 @@ fn stop_during_wait_and_approval_cancels_items_and_adds_stopped_notice() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Stop"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     // Stop during `wait`.
     engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
@@ -1272,12 +1272,12 @@ fn provider_ignoring_stop_is_ended_after_grace_and_late_events_ignored() {
         }),
     );
 
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
     engine.set_stop_grace(Duration::from_millis(80));
 
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine.create_thread(new_thread(&project.id, "")).unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine
         .send(&thread.id, msg("m-stuck", "ignore stop"))
@@ -1365,7 +1365,7 @@ fn recovery_after_dropping_engine_mid_turn() {
         let thread = engine1
             .create_thread(new_thread(&project.id, "Crash"))
             .unwrap();
-        let sub = engine1.subscribe();
+        let sub = engine1.subscribe(Caller::Desktop);
 
         engine1
             .send(&thread.id, msg("m-started", "ask bash"))
@@ -1422,7 +1422,7 @@ fn recovery_after_dropping_engine_mid_turn() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].id, "m-queued");
 
-    let sub2 = engine2.subscribe();
+    let sub2 = engine2.subscribe(Caller::Desktop);
     assert_eq!(
         sub2.recv_timeout(Duration::from_millis(80)),
         Err(RecvTimeoutError::Timeout)
@@ -1479,7 +1479,7 @@ fn remove_thread_stops_running_turn_then_removes_and_emits_thread_remove() {
     let thread = engine
         .create_thread(new_thread(&project.id, "Remove"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
     recv_until(
@@ -1549,12 +1549,12 @@ fn shutdown_stops_running_turns_calls_provider_shutdown_and_releases_store() {
         }),
     );
 
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Shut"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine.send(&thread.id, msg("m-wait", "wait")).unwrap();
     recv_until(
@@ -1589,7 +1589,7 @@ fn activity_time_updates_on_lifecycle_and_not_on_update_thread() {
     let tmp = tempdir().unwrap();
     ACTIVITY_NOW.store(1_000, Ordering::SeqCst);
     let store = Store::open_with(tmp.path(), LockBy::Cli, activity_clock).unwrap();
-    let engine = Engine::new(store, fake_providers());
+    let engine = Engine::new(store, fake_providers()).unwrap();
 
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
@@ -1623,7 +1623,7 @@ fn activity_time_updates_on_lifecycle_and_not_on_update_thread() {
         1_000
     );
 
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     // Starting a turn updates updated_at to 3_000.
     ACTIVITY_NOW.store(3_000, Ordering::SeqCst);
@@ -1738,7 +1738,7 @@ fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider
             captured: Arc::clone(&captured),
         }),
     );
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
 
     let folder = tmp.path().join("my-repo");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1760,7 +1760,7 @@ fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider
         .unwrap();
     let expected_path = engine.with_store(|s| s.attachment_path(&att.id)).unwrap();
 
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
     let override_opts = TurnOptions {
         model: Some("custom-model".to_owned()),
         effort: Some("high".to_owned()),
@@ -1844,12 +1844,12 @@ fn unanswered_approval_is_cancelled_and_reply_dropped_at_turn_end() {
             dropped_without_answer: Arc::clone(&dropped_flag),
         }),
     );
-    let engine = Engine::new(store, providers);
+    let engine = Engine::new(store, providers).unwrap();
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Orphan"))
         .unwrap();
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     engine.send(&thread.id, msg("m-orphan", "go")).unwrap();
     recv_until(
@@ -1893,7 +1893,7 @@ fn removing_last_queued_message_of_queued_thread_returns_it_to_idle() {
                 .unwrap(),
         );
     }
-    let sub = engine.subscribe();
+    let sub = engine.subscribe(Caller::Desktop);
 
     for (i, t) in threads.iter().take(4).enumerate() {
         engine
