@@ -68,7 +68,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test("every bridge method has one channel and one kind of call, and the built APIs have exactly those methods", () => {
   const tables = [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].map(Object.keys);
   const methods = tables.flat();
-  assert.equal(methods.length, 128);
+  assert.equal(methods.length, 130);
   assert.equal(new Set(methods).size, methods.length, "a method in two tables");
   for (const channel of [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].flatMap(
     Object.values,
@@ -249,6 +249,74 @@ test("a refused call rejects with the Error Electron gives, which errorMessage r
     "Error invoking remote method 'relay:remove-account': Error: Account not found.",
   );
   assert.equal(errorMessage(error), "Account not found.");
+  clearMocks();
+});
+
+test("sessionsCall goes through relay:sessions-call and keeps ApiError JSON text on rejection", async () => {
+  const fake = fakeTauri((_cmd, args) => ({
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+    echoed: args.channel,
+  }));
+  const api = tauriRelayApi();
+  const reply = await api.sessionsCall("state.get", { archived: false });
+  assert.deepEqual(reply, {
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+    echoed: "relay:sessions-call",
+  });
+  assert.deepEqual(fake.calls, [
+    {
+      cmd: "relay_invoke",
+      args: {
+        channel: "relay:sessions-call",
+        args: ["state.get", { archived: false }],
+      },
+    },
+  ]);
+  clearMocks();
+
+  const busy = JSON.stringify({
+    code: "busy",
+    message: "Sessions are not available in this Relay process.",
+  });
+  fakeTauri(() => Promise.reject(busy));
+  const error = await tauriRelayApi()
+    .sessionsCall("state.get", {})
+    .then(
+      () => assert.fail("resolved"),
+      (rejected: unknown) => rejected,
+    );
+  assert.equal(errorMessage(error), busy);
+  clearMocks();
+});
+
+test("onSessions listens on relay:sessions and delivers batches and resync until unsubscribed", async () => {
+  const fake = fakeTauri(undefined, "main");
+  const api = tauriRelayApi();
+  const received: unknown[] = [];
+  const off = api.onSessions((batch) => received.push(batch));
+  await flush();
+  const listens = fake.calls.filter(
+    (call) => call.cmd === "plugin:event|listen",
+  );
+  assert.deepEqual(
+    listens.map((call) => [call.args.event, call.args.target]),
+    [["relay:sessions", { kind: "Webview", label: "main" }]],
+  );
+  const ops = [{ epoch: "e1", seq: 1, op: "project-remove", id: "p1" }];
+  fake.emit("relay:sessions", [ops]);
+  fake.emit("relay:sessions", [{ resync: true }]);
+  assert.deepEqual(received, [ops, { resync: true }]);
+
+  off();
+  await flush();
+  const warn = mock.method(console, "warn", () => {});
+  fake.emit("relay:sessions", [[{ epoch: "e1", seq: 2 }]]);
+  warn.mock.restore();
+  assert.equal(received.length, 2);
   clearMocks();
 });
 

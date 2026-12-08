@@ -168,6 +168,7 @@ fn boot(root: &Path) -> PathBuf {
         std::env::set_var("RELAY_CLAUDE_DIR", root.join("appdata").join("Claude"));
         std::env::set_var("RELAY_CLAUDE_APP", root.join("no-claude.app"));
         std::env::set_var("RELAY_SECURITY_TOOL", &security);
+        std::env::set_var("RELAY_SESSIONS_FAKE", "1");
         std::env::set_var("HOME", root);
     }
     let _ = STATE.shell.set(Arc::new(FakeShell {
@@ -547,5 +548,83 @@ fn desktop_integration() {
         "launch",
         vec![json!({ "accountId": "../../invalid", "cwd": project.to_string_lossy() })],
     );
+
+    // Sessions engine with RELAY_SESSIONS_FAKE=1: main window RPC, fake codex turn, panel refusal.
+    let initial_sessions = ok("sessions-call", vec![json!("state.get"), json!({})]);
+    assert_eq!(initial_sessions["projects"], json!([]));
+    assert_eq!(initial_sessions["threads"], json!([]));
+    assert!(initial_sessions["cursor"]["epoch"].is_string());
+
+    let session_project_dir = root.join("sessions-project");
+    std::fs::create_dir_all(&session_project_dir).unwrap();
+    let added_project = ok(
+        "sessions-call",
+        vec![
+            json!("project.add"),
+            json!({ "path": session_project_dir.to_string_lossy() }),
+        ],
+    );
+    let project_id = added_project["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
+
+    let created_thread = ok(
+        "sessions-call",
+        vec![
+            json!("thread.create"),
+            json!({
+                "projectId": project_id,
+                "agent": "codex",
+                "access": "ask",
+            }),
+        ],
+    );
+    let thread_id = created_thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+
+    ok(
+        "sessions-call",
+        vec![
+            json!("thread.send"),
+            json!({
+                "id": thread_id,
+                "clientMsgId": uuid(),
+                "text": "say hello from the fake",
+            }),
+        ],
+    );
+
+    let mut opened = Value::Null;
+    eventually("the fake codex turn to return to idle", || {
+        opened = ok(
+            "sessions-call",
+            vec![json!("thread.open"), json!({ "id": thread_id })],
+        );
+        opened["thread"]["state"] == "idle"
+    });
+    let assistant_saw_text = opened["items"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "assistant-message"
+            && item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("hello from the fake"))
+    });
+    assert!(
+        assistant_saw_text,
+        "expected assistant-message containing 'hello from the fake' in {opened}"
+    );
+
+    assert_eq!(
+        dispatch(
+            "relay:sessions-call",
+            &Call::new(Sender::Panel, vec![json!("state.get"), json!({})]),
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
+
+    relay_app::services::sessions::shutdown();
+    relay_app::services::sessions::shutdown();
     STATE.set_quitting(true);
 }

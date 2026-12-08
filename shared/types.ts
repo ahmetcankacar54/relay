@@ -839,6 +839,13 @@ export interface RelayAPI {
   onTerminal(
     callback: (event: TerminalEvent & { sequence?: number }) => void,
   ): () => void;
+  /** Calls a sessions engine method on the local app and returns its JSON result. */
+  sessionsCall(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown>;
+  /** Subscribes to live batches of operations pushed from the sessions engine. */
+  onSessions(listener: (batch: unknown) => void): () => void;
 }
 
 /** Desktop continuation's state, as the main window and the panel show it. */

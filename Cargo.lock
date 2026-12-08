@@ -3974,6 +3974,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-user-notifications",
+ "relay-agents",
  "relay-core",
  "relay-gateway",
  "relay-i18n",

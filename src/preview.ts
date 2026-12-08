@@ -1499,4 +1499,13 @@ export const previewApi: RelayAPI = {
   terminalResize: () => {},
   stop: desktopOnly,
   onTerminal: () => () => {},
+  sessionsCall: async () => {
+    throw new Error(
+      JSON.stringify({
+        code: "busy",
+        message: "Sessions are not available in the browser preview.",
+      }),
+    );
+  },
+  onSessions: () => () => {},
 };

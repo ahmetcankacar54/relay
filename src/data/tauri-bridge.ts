@@ -146,6 +146,7 @@ export const CHANNELS = {
   transcript: "relay:transcript",
   terminalBuffer: "relay:buffer",
   stop: "relay:stop",
+  sessionsCall: "relay:sessions-call",
 } as const satisfies Record<InvokeMethod, string>;
 
 /** Fire-and-forget calls, through `relay_send`. */
@@ -164,6 +165,7 @@ export const EVENT_CHANNELS = {
   onChanged: "relay:changed",
   onAuth: "relay:auth",
   onTerminal: "relay:terminal",
+  onSessions: "relay:sessions",
 } as const satisfies Record<ListenerMethod, string>;
 
 /** The channel that hands Electron's localStorage over once (crates/relay-app legacy_storage). */

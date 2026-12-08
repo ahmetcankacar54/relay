@@ -12,6 +12,7 @@ mod continuation;
 mod desktop;
 mod diagnostics_backup;
 mod proxy;
+mod sessions;
 mod settings;
 mod snapshots;
 
@@ -270,6 +271,8 @@ pub type SendHandler = fn(&Call) -> Result<(), String>;
 pub enum Callers {
     /// The main window and the menu bar panel showing Relay's own pages (`trusted`).
     Relay,
+    /// The main window only.
+    Main,
     /// The panel only (`fromPanel`).
     Panel,
     /// The switch window only.
@@ -280,6 +283,7 @@ impl Callers {
     fn admits(self, sender: Sender) -> bool {
         match self {
             Callers::Relay => matches!(sender, Sender::Main | Sender::Panel),
+            Callers::Main => sender == Sender::Main,
             Callers::Panel => sender == Sender::Panel,
             Callers::Switch => sender == Sender::Switch,
         }
@@ -289,14 +293,19 @@ impl Callers {
 /// Every channel's handler, by its name without the `relay:` prefix.
 #[derive(Default)]
 pub struct Registry {
-    invoke: HashMap<&'static str, Handler>,
+    invoke: HashMap<&'static str, (Callers, Handler)>,
     send: HashMap<&'static str, (Callers, SendHandler)>,
 }
 
 impl Registry {
     /// Registers `relay:<name>` for the main window and the menu bar panel.
     pub fn handle(&mut self, name: &'static str, handler: Handler) {
-        let replaced = self.invoke.insert(name, handler);
+        self.handle_for(name, Callers::Relay, handler);
+    }
+
+    /// Registers `relay:<name>` for `callers` only.
+    pub fn handle_for(&mut self, name: &'static str, callers: Callers, handler: Handler) {
+        let replaced = self.invoke.insert(name, (callers, handler));
         debug_assert!(replaced.is_none(), "relay:{name} registered twice");
     }
 
@@ -317,6 +326,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     accounts::register(&mut registry);
     desktop::register(&mut registry);
     proxy::register(&mut registry);
+    sessions::register(&mut registry);
     antigravity::register(&mut registry);
     settings::register(&mut registry);
     snapshots::register(&mut registry);
@@ -353,10 +363,14 @@ pub fn dispatch(channel: &str, call: &Call) -> IpcResult {
     if !Callers::Relay.admits(call.sender) {
         return Err(INVALID_SOURCE.into());
     }
-    let handler = channel
+    let (callers, handler) = channel
         .strip_prefix("relay:")
         .and_then(|name| REGISTRY.invoke.get(name))
+        .copied()
         .ok_or_else(|| format!("No handler registered for '{channel}'"))?;
+    if !callers.admits(call.sender) {
+        return Err(INVALID_SOURCE.into());
+    }
     if !STATE.initialized() {
         return Err("Relay is still starting.".into());
     }

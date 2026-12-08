@@ -66,6 +66,11 @@ fn only_the_main_window_and_the_panel_may_invoke() {
         dispatch("relay:snapshot", &call),
         Err("Invalid IPC source.".to_owned())
     );
+    let panel = Call::new(Sender::Panel, vec![json!("state.get"), json!({})]);
+    assert_eq!(
+        dispatch("relay:sessions-call", &panel),
+        Err("Invalid IPC source.".to_owned())
+    );
 }
 
 #[test]

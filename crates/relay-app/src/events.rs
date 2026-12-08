@@ -59,3 +59,9 @@ pub fn panel_visibility(shown: bool) {
 pub fn switch_scene(view: impl Serialize) {
     emit(SWITCH, "relay:switch-scene", vec![to_value(view)]);
 }
+
+/// Live session engine operations (a batch of envelopes or `{ "resync": true }`), to the main
+/// window only.
+pub fn sessions(batch: impl Serialize) {
+    emit(MAIN, "relay:sessions", vec![to_value(batch)]);
+}

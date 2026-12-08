@@ -205,6 +205,7 @@ fn before_quit(app: &AppHandle) -> bool {
 /// Electron's `will-quit`. Here, not in `before_quit`: that one can still be vetoed (a busy
 /// switch, a running terminal), which would leave Relay open with its gateway down.
 fn will_quit() {
+    crate::services::sessions::shutdown();
     // Without the gateway a client still pointed at it cannot answer at all; the next start
     // points it back.
     crate::services::gateway::shutdown();
