@@ -52,6 +52,8 @@ use turns::ActiveTurn;
 
 /// Maximum number of turns that may run at the same time across all threads.
 pub const MAX_RUNNING: usize = 4;
+/// Maximum number of messages one thread may hold waiting; a send beyond it is refused.
+pub const MAX_QUEUED_PER_THREAD: usize = 50;
 /// How long the engine waits for a stopped provider turn to return before ending it itself.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long removing a thread waits for its provider to end what it still runs for it
@@ -218,6 +220,11 @@ struct Core {
     /// agent: each is shut down once its last worker has returned.
     retiring: Vec<(Agent, Arc<dyn Provider>)>,
     wait_queue: VecDeque<String>,
+    /// By thread, the waiting messages that ask for full access and may start without a new
+    /// confirmation: the owner chose full access for them when sending, or confirmed it again,
+    /// and their queue has not halted since (`messages::halt_full`). Kept in memory only: after
+    /// a restart every waiting full-access message needs a new confirmation.
+    full_confirmed: HashMap<String, HashSet<String>>,
     removing: HashSet<String>,
     removing_projects: HashSet<String>,
     fallback_titles: HashSet<String>,
@@ -262,6 +269,7 @@ impl Core {
             workers: HashMap::new(),
             retiring: Vec::new(),
             wait_queue: VecDeque::new(),
+            full_confirmed: HashMap::new(),
             removing: HashSet::new(),
             removing_projects: HashSet::new(),
             fallback_titles: HashSet::new(),

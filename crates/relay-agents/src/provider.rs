@@ -311,7 +311,13 @@ pub enum ProviderEvent {
         options: Vec<ApprovalOption>,
         reply: Reply<ApprovalAnswer>,
     },
+    /// The CLI no longer waits for the answer to this approval, and had none from Relay.
     ApprovalWithdrawn {
+        key: String,
+    },
+    /// The CLI did not get the answer to this approval: the owner's answer, if one was given,
+    /// could not be passed on. Its card no longer says that anything was decided.
+    ApprovalNotDelivered {
         key: String,
     },
     Question {

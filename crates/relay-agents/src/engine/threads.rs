@@ -374,6 +374,7 @@ impl Engine {
             if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
                 core.wait_queue.remove(pos);
             }
+            super::messages::halt_full(&mut core, thread_id);
 
             let stop_grace = core.stop_grace;
             if let Some(active) = core.running.get_mut(thread_id) {

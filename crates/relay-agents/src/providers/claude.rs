@@ -86,6 +86,7 @@ const CLAUDE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const TRANSPORT_ENDED_TEXT: &str = "Claude Code stopped unexpectedly before the turn finished.";
 const APPROVAL_NOT_DELIVERED_TEXT: &str =
     "Relay could not pass your answer to Claude Code. It will keep trying while this turn runs.";
+const ALLOW_NOT_DELIVERED_TEXT: &str = "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.";
 
 /// Private temporary folder holding `<id>.request.json` and `<id>.decision` files for one turn.
 /// Removed automatically when the turn finishes or unwinds.
@@ -126,6 +127,13 @@ impl ApprovalDir {
 
 impl Drop for ApprovalDir {
     fn drop(&mut self) {
+        // The folder is Relay's own: make it writable again first, in case a turn ended while
+        // something had taken that away.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -472,6 +480,18 @@ impl Provider for ClaudeProvider {
                         &mut undelivered,
                         sink,
                     );
+                }
+                // The owner allowed something Claude Code could not be told: its card is
+                // withdrawn, and the turn ends rather than wait for an answer that never comes.
+                if undelivered.allow_failed {
+                    deny_all_approvals(dir.path(), &mut pending_approvals);
+                    end(&mut child);
+                    release_readers(stdout_rx, readers);
+                    return TurnEnd::Failed(Failure {
+                        class: FailureClass::Transport,
+                        text: ALLOW_NOT_DELIVERED_TEXT.to_owned(),
+                        resets_at: None,
+                    });
                 }
             }
 
@@ -887,17 +907,27 @@ fn write_approval_decision(dir: &Path, ask_id: &str, decision: ApprovalDecision)
     written.is_ok()
 }
 
-/// Answers that could not be written for the approver yet. Each is tried again on every scan
-/// while the turn runs, as long as its question is still there.
+/// Answers that could not be written for the approver yet. A refusal is tried again on every scan
+/// while the turn runs, as long as its question is still there. An allow that cannot be written
+/// is never left on its card as allowed: the card is withdrawn and the turn fails
+/// ([`Undelivered::allow_failed`]).
 #[derive(Default)]
 struct Undelivered {
     decisions: Vec<(String, ApprovalDecision)>,
     noticed: bool,
+    allow_failed: bool,
 }
 
 impl Undelivered {
     fn deliver(&mut self, dir: &Path, ask_id: &str, decision: ApprovalDecision, sink: &dyn Sink) {
         if write_approval_decision(dir, ask_id, decision) {
+            return;
+        }
+        if matches!(decision, ApprovalDecision::Allow) {
+            sink.event(ProviderEvent::ApprovalNotDelivered {
+                key: format!("approval:{ask_id}"),
+            });
+            self.allow_failed = true;
             return;
         }
         self.decisions.push((ask_id.to_owned(), decision));
@@ -1030,10 +1060,11 @@ fn scan_approval_dir(
         };
         seen.insert(ask_id.to_owned());
 
-        let tool = approval::visible(question["tool"].as_str().unwrap_or_default());
-        // The whole action, whole: the engine writes hidden characters out and refuses without
-        // asking what it cannot show in full. An input the approver had to cut, or one that is
-        // not JSON, has nothing that can be shown.
+        // The tool and the whole action, as they came: the engine writes hidden characters out
+        // (once: written out twice, a text would read as another) and refuses without asking
+        // what it cannot show in full. An input the approver had to cut, or one that is not
+        // JSON, has nothing that can be shown.
+        let tool = question["tool"].as_str().unwrap_or_default().to_owned();
         let (detail, diffs) = match question["input"].as_str() {
             Some(text) if text.len() <= approval::MAX_APPROVAL_SHOWN => {
                 match serde_json::from_str::<Value>(text) {
@@ -1043,8 +1074,10 @@ fn scan_approval_dir(
             }
             _ => (String::new(), Vec::new()),
         };
-        let (detail, diffs) = (approval::visible(&detail), approval::visible_diffs(diffs));
-        let showable = approval::shown_whole(&detail, &diffs);
+        let showable = approval::shown_whole(
+            &approval::visible(&detail),
+            &approval::visible_diffs(diffs.clone()),
+        );
         let key = format!("approval:{ask_id}");
         let (reply, rx) = Reply::pair();
         sink.event(ProviderEvent::Approval {

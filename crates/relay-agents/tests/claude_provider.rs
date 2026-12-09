@@ -688,6 +688,7 @@ enum Recorded {
         options: Vec<ApprovalChoice>,
     },
     ApprovalWithdrawn(String),
+    ApprovalNotDelivered(String),
     Usage(TurnUsage),
 }
 
@@ -765,6 +766,11 @@ impl Sink for CollectingSink {
                 .lock()
                 .unwrap()
                 .push(Recorded::ApprovalWithdrawn(key)),
+            ProviderEvent::ApprovalNotDelivered { key } => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::ApprovalNotDelivered(key)),
             ProviderEvent::Question { .. }
             | ProviderEvent::QuestionWithdrawn { .. }
             | ProviderEvent::NativeRecord(_) => {}
@@ -1441,7 +1447,12 @@ fn permission_questions_are_allowed_and_denied_through_approver_folder_protocol(
     assert_eq!(approvals.len(), 5, "{events:#?}");
     assert_eq!(approvals[0].0, "approval:ask1");
     assert_eq!(approvals[0].1, "Bash");
-    assert_eq!(approvals[0].2, "echo ok\\u{202E}\\u{0007}⇥now");
+    // The provider passes the action on as it came; the engine writes it out, once.
+    assert!(approvals[0].2.contains('\u{202E}'));
+    assert_eq!(
+        relay_agents::approval::visible(&approvals[0].2),
+        "echo ok\\u{202E}\\u{0007}⇥now"
+    );
     assert_eq!(
         approvals[0].3,
         vec![ApprovalChoice::AllowOnce, ApprovalChoice::Deny]
@@ -1541,7 +1552,7 @@ fn a_file_tool_is_asked_with_exact_diffs_and_an_input_too_long_to_show_is_refuse
     );
     assert_eq!(diffs.len(), 2);
     assert_eq!(
-        diffs[0].patch,
+        relay_agents::approval::visible_whole(&diffs[0].patch),
         "--- a/win.txt\n+++ b/win.txt\n@@ -1,1 +1,1 @@\n-x\\u{000D}\n\\ Ends with a line break\n+y\\u{000D}\n\\ Ends with a line break\n"
     );
     // A part of a file with no final line break has no mark.
@@ -1555,7 +1566,7 @@ fn a_file_tool_is_asked_with_exact_diffs_and_an_input_too_long_to_show_is_refuse
     assert_eq!(tool, "Write");
     assert_eq!(detail, "{\n  \"file_path\": \"new.md\"\n}");
     assert_eq!(
-        diffs[0].patch,
+        relay_agents::approval::visible_whole(&diffs[0].patch),
         "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,1 @@\n+hello⇥world\n"
     );
 
@@ -1606,27 +1617,82 @@ fn a_file_tool_is_asked_with_exact_diffs_and_an_input_too_long_to_show_is_refuse
     );
 }
 
-#[test]
-fn an_answer_that_cannot_be_written_is_tried_again_with_one_notice() {
-    let h = Harness::new();
-    let provider = h.provider();
+/// A sink that answers `choice` to the approval of the `readonly-approval` stand-in once its
+/// folder is read-only, so that the first write of the answer fails.
+fn answer_when_read_only(h: &Harness, choice: ApprovalChoice) -> CollectingSink {
     let marker = h.decision_out_file.clone();
     let read_only = h.child_pid_file.clone();
-    let sink = CollectingSink::with_approvals(move |_tool, _detail, reply| {
+    CollectingSink::with_approvals(move |_tool, _detail, reply| {
         std::fs::write(&marker, "seen").unwrap();
         let read_only = read_only.clone();
-        // Answer only once the folder is read-only, so the first write fails.
         std::thread::spawn(move || {
             let deadline = Instant::now() + WAIT;
             while !read_only.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let option_id = if choice == ApprovalChoice::Deny {
+                "deny"
+            } else {
+                "allow"
+            };
             reply.send(ApprovalAnswer {
-                option_id: "allow".to_owned(),
-                choice: ApprovalChoice::AllowOnce,
+                option_id: option_id.to_owned(),
+                choice,
             });
         });
-    });
+    })
+}
+
+#[test]
+fn an_allow_that_cannot_be_written_withdraws_its_card_and_fails_the_turn() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = answer_when_read_only(&h, ApprovalChoice::AllowOnce);
+
+    let end = provider.run_turn(
+        &h.turn_request("readonly-approval", AccessMode::Ask, None),
+        &sink,
+        &Stop::new(),
+    );
+    let TurnEnd::Failed(failure) = end else {
+        panic!("expected a failed turn, got {end:?}");
+    };
+    assert_eq!(
+        failure.text,
+        "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended."
+    );
+
+    let events = sink.take();
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            Recorded::Approval { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // The card is let go: the engine no longer shows it as allowed.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::ApprovalNotDelivered(k) if *k == key)),
+        "{events:#?}"
+    );
+    // Claude Code never reported that it went on.
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Recorded::Updated { kind: ItemKind::AssistantMessage { text, .. }, .. }
+                if text.starts_with("decision:")
+        )),
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn a_refusal_that_cannot_be_written_is_tried_again_with_one_notice() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let sink = answer_when_read_only(&h, ApprovalChoice::Deny);
 
     assert_eq!(
         provider.run_turn(
@@ -1670,7 +1736,7 @@ fn an_answer_that_cannot_be_written_is_tried_again_with_one_notice() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(text, "decision:allow");
+    assert_eq!(text, "decision:deny");
 }
 
 #[test]

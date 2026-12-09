@@ -557,6 +557,10 @@ while True:
                         "status": "pending",
                         "title": "Edit hello.txt",
                         "rawInput": {"path": "hello.txt"},
+                        # As agy 1.5.26 asks for an edit: the change itself is in the content.
+                        "content": [
+                            {"type": "diff", "path": "hello.txt", "oldText": "hi\n", "newText": "hello\nworld\n"},
+                        ],
                     },
                     "options": [
                         {"optionId": "allow-1", "name": "Allow", "kind": "allow_once"},
@@ -906,7 +910,9 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, saved_opts)
             }
-            ProviderEvent::ApprovalWithdrawn { .. } | ProviderEvent::QuestionWithdrawn { .. } => {
+            ProviderEvent::ApprovalWithdrawn { .. }
+            | ProviderEvent::ApprovalNotDelivered { .. }
+            | ProviderEvent::QuestionWithdrawn { .. } => {
                 return;
             }
             ProviderEvent::Question {
@@ -1345,31 +1351,28 @@ fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_ask
             .all(|d| !d.patch.contains("what it holds now"))
     );
 
-    // No raw input and no content: the title, labelled.
-    let mut sink = RecordingSink::new();
-    sink.on_approval = Some(answer(ApprovalChoice::Deny));
-    provider.run_turn(
-        &h.request("t-title", "perm-title-only", None, AccessMode::Ask),
-        &sink,
-        &Stop::new(),
-    );
-    let (key, _, detail) = approval(&sink);
-    assert_eq!(detail, "title: Open the settings page");
-    assert!(sink.diffs_of(&key).is_empty());
-    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-deny"));
-
-    // Not even a title: nothing to show (the engine refuses it unasked with the deny option).
-    let mut sink = RecordingSink::new();
-    sink.on_approval = Some(answer(ApprovalChoice::Deny));
-    provider.run_turn(
-        &h.request("t-nothing", "perm-nothing", None, AccessMode::Ask),
-        &sink,
-        &Stop::new(),
-    );
-    let (key, _, detail) = approval(&sink);
-    assert_eq!(detail, "");
-    assert!(sink.diffs_of(&key).is_empty());
-    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-deny"));
+    // A title alone, or nothing at all, says nothing of what would be done: nothing to show (the
+    // engine refuses it unasked with the deny option).
+    for (thread, scenario) in [
+        ("t-title", "perm-title-only"),
+        ("t-nothing", "perm-nothing"),
+    ] {
+        let mut sink = RecordingSink::new();
+        sink.on_approval = Some(answer(ApprovalChoice::Deny));
+        provider.run_turn(
+            &h.request(thread, scenario, None, AccessMode::Ask),
+            &sink,
+            &Stop::new(),
+        );
+        let (key, _, detail) = approval(&sink);
+        assert_eq!(detail, "", "{scenario}");
+        assert!(sink.diffs_of(&key).is_empty(), "{scenario}");
+        assert_eq!(
+            outcome(&sink).as_deref(),
+            Some("Outcome: opt-deny"),
+            "{scenario}"
+        );
+    }
 
     provider.shutdown();
 }

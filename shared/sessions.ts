@@ -466,8 +466,11 @@ export interface SessionsMethods {
     result: Record<string, never>;
   };
   "thread.resume": {
-    /** `full`: the owner confirmed full access again for a waiting message that asks for it. */
-    params: { id: string; full?: boolean };
+    /** `full` with `messageId`: the owner confirmed full access again for that waiting message.
+     * The engine runs it only while it is still the first waiting message and asks for full
+     * access; otherwise it refuses with `invalid` ("The waiting message changed; look at it
+     * again."). Without `messageId`, `full` confirms nothing. */
+    params: { id: string; full?: boolean; messageId?: string };
     result: Record<string, never>;
   };
   "thread.remove": {

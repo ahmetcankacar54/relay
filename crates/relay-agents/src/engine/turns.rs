@@ -14,7 +14,9 @@ use crate::provider::{
 use crate::store::{EndedTurn, StartedTurn, Store, StoreError, TurnEnding};
 
 use super::events::LiveItem;
-use super::messages::take_next_allowed_queued_message;
+use super::messages::{
+    full_started, halt_full, needs_full_confirmation, take_next_allowed_queued_message,
+};
 use super::threads::load_visible_thread;
 use super::{
     Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT, map_store_err,
@@ -73,6 +75,7 @@ impl Engine {
                 wake = true;
             } else if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
                 core.wait_queue.remove(pos);
+                halt_full(&mut core, thread_id);
                 thread.state = ThreadState::Idle;
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
@@ -199,6 +202,11 @@ impl Engine {
             }
         }
         let completed_turn = matches!(end, TurnEnd::Completed);
+        // A turn that failed or was stopped halts its queue: a waiting message that asks for
+        // full access needs the owner's confirmation again before it runs.
+        if !completed_turn {
+            halt_full(core, thread_id);
+        }
         // A turn that hit a limit or found its account signed out says so beside the session
         // before the next reading does.
         if let TurnEnd::Failed(failure) = &end {
@@ -219,8 +227,11 @@ impl Engine {
             && !queued.is_empty()
         {
             if core.wait_queue.is_empty() && core.running.len() < MAX_RUNNING {
+                // A message that asks for full access and waited across a halt stays waiting
+                // for the owner's confirmation; the thread is idle with its queue.
                 if let Ok(Some(thread)) = core.store.as_ref().unwrap().thread(thread_id)
                     && let Ok(Some(next_msg)) = take_next_allowed_queued_message(core, &thread)
+                    && !needs_full_confirmation(core, &next_msg)
                     && let Ok((_, Some(launch))) =
                         start_turn_locked(core, &self.self_weak, thread, next_msg)
                 {
@@ -250,14 +261,18 @@ impl Engine {
                 continue;
             };
             match take_next_allowed_queued_message(core, &thread) {
-                Ok(Some(next_msg)) => {
+                Ok(Some(next_msg)) if !needs_full_confirmation(core, &next_msg) => {
                     if let Ok((_, Some(launch))) =
                         start_turn_locked(core, &self.self_weak, thread, next_msg)
                     {
                         launches.push(launch);
                     }
                 }
-                Ok(None) => {
+                // Nothing to run, or a message that asks for full access and needs the owner's
+                // confirmation again (the one confirmed was removed while it waited): the
+                // thread is idle with its queue.
+                Ok(_) => {
+                    halt_full(core, &next_tid);
                     if thread.state == ThreadState::Queued {
                         thread.state = ThreadState::Idle;
                         thread.updated_at = core.store.as_ref().unwrap().now();
@@ -519,6 +534,7 @@ fn fail_turn_start_locked(
     shown: bool,
 ) -> Option<Message> {
     core.limits_turn_failed(&thread, &failure);
+    halt_full(core, &thread.id);
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
     // A turn that failed before it reached its agent ended as failed, like any other.
@@ -568,6 +584,8 @@ pub(super) fn start_turn_locked(
         .get(&thread.agent)
         .cloned()
         .ok_or(EngineError::NoProvider)?;
+    // The message starts now: a confirmation of full access it had is used up.
+    full_started(core, &thread.id, &message.id);
 
     let (folder, files, native_record) = {
         let store = core.store()?;
