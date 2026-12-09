@@ -49,6 +49,9 @@ export function PhoneApp({
   const [phase, setPhase] = useState<Phase>(() =>
     client ? { kind: "ready", client } : { kind: "checking" },
   );
+  // The code the address brought fills the form once: after a pairing it is used up, and a
+  // device removed later starts from an empty form.
+  const [startCode, setStartCode] = useState(initialCode);
 
   const check = useCallback(async () => {
     setPhase({ kind: "checking" });
@@ -106,10 +109,13 @@ export function PhoneApp({
       ) : phase.kind === "pair" ? (
         <PairScreen
           icon={icon}
-          initialCode={initialCode}
+          initialCode={phase.gone ? undefined : startCode}
           gone={phase.gone}
           pair={pair}
-          onPaired={() => setPhase({ kind: "ready", client: makeClient() })}
+          onPaired={() => {
+            setStartCode(undefined);
+            setPhase({ kind: "ready", client: makeClient() });
+          }}
         />
       ) : phase.kind === "failed" ? (
         <main
