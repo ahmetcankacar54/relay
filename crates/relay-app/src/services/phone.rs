@@ -1102,12 +1102,12 @@ pub fn set_device_full_access(id: &str, on: bool) -> Result<Vec<PhoneDevice>, St
     Ok(devices())
 }
 
-/// The engine takes what the owner opened to phones now; every device's stream starts again, so
-/// a phone sees what it may see from now on and nothing more.
+/// The engine takes what the owner opened to phones now, and tells every device at once: a
+/// session or limits entry that left a phone's view is removed for it, one that entered arrives.
 fn opened_changed() {
     policy().set(&choices());
-    if let Some(server) = lock(&access().phone).server.as_ref() {
-        server.end_device_streams();
+    if let Some(engine) = crate::services::sessions::engine() {
+        engine.phone_policy_changed();
     }
     crate::events::changed();
 }
