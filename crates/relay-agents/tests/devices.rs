@@ -6,18 +6,22 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use relay_agents::api::ApiCode;
+use relay_agents::assets::{Assets, LIST_FILE, ListedAssets, NoAssets};
 use relay_agents::devices::{
     COOKIE, Device, DeviceFiles, DeviceGate, NEW_DEVICE_FULL_ACCESS, OLD_DEVICE_FULL_ACCESS,
     PAIR_TTL_MS, sha,
 };
 use relay_agents::engine::{Engine, NewThread};
-use relay_agents::http::{Admission, Gate, Head, MARKER_HEADER, PAIR_PATH, Paired, serve};
+use relay_agents::http::{
+    API_POLICY, Admission, Gate, Head, IMMUTABLE_CACHE, MARKER_HEADER, MAX_STREAMS,
+    MAX_STREAMS_PER_DEVICE, PAGE_POLICY, PAIR_PATH, Paired, Stopper, serve,
+};
 use relay_agents::model::{
     AccessMode, Agent, Caller, ItemKind, Message, MessageState, Op, ThreadState,
 };
@@ -619,19 +623,23 @@ fn two_writers_do_not_lose_each_other_s_change() {
 struct Server {
     rig: Rig,
     port: u16,
-    stop: Arc<AtomicBool>,
+    stop: Stopper,
     handle: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Server {
     fn start(tailnet: Option<&str>) -> Self {
+        Self::with_assets(tailnet, Arc::new(NoAssets))
+    }
+
+    fn with_assets(tailnet: Option<&str>, assets: Arc<dyn Assets>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let rig = Rig::new(port, tailnet);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stopper::new();
         let gate: Arc<dyn Gate> = rig.gate.clone();
-        let (engine, flag) = (Arc::clone(&rig.engine), Arc::clone(&stop));
-        let handle = std::thread::spawn(move || serve(engine, gate, listener, flag));
+        let (engine, flag) = (Arc::clone(&rig.engine), stop.clone());
+        let handle = std::thread::spawn(move || serve(engine, gate, assets, listener, flag));
         Self {
             rig,
             port,
@@ -651,7 +659,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -909,7 +917,7 @@ fn a_set_cookie_is_never_sent_on_any_other_answer() {
         ),
         send(srv.port, "POST", "/api/v2/call", &[("Host", &host)], "{}"),
         call_http(&srv, "relay_device=nope.nope", "state.get", json!({})),
-        // A page file (none is served yet), a wrong code, a body that is not a pairing.
+        // A page file (this server has none), a wrong code, a body that is not a pairing.
         send(srv.port, "GET", "/", &[("Host", &host)], ""),
         pair_http(srv.port, &host, &origin, "wrong-code-0000000000"),
         send(
@@ -1296,4 +1304,410 @@ fn a_request_that_came_through_funnel_is_refused_whatever_it_carries() {
             .map(|e| e.status),
         Some(403)
     );
+}
+
+// The phone page's files and the budget of streams.
+
+const ENTRY: &str = "<!doctype html><title>phone</title>";
+const SCRIPT: &str = "console.log('phone')";
+
+/// A built page in a made-up folder: the phone entry and its files on the list, and beside them
+/// what the build also holds but the list does not name (the desktop's entries and scripts, a
+/// source map, the list itself).
+fn built_page() -> (TempDir, Arc<dyn Assets>) {
+    let dir = tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("remote.html", ENTRY);
+    write("assets/remote-AbCd1234.js", SCRIPT);
+    write("assets/remote-EfGh5678.css", "body{}");
+    write("assets/icon.png", "png");
+    write("index.html", "desktop entry");
+    write("panel.html", "panel entry");
+    write("assets/main-XyZw9876.js", "desktop script");
+    write("assets/remote-AbCd1234.js.map", "{}");
+    write(
+        LIST_FILE,
+        r#"{"version":1,"entry":"remote.html","files":[
+            {"path":"assets/remote-AbCd1234.js","hashed":true},
+            {"path":"assets/remote-EfGh5678.css","hashed":true},
+            {"path":"assets/icon.png","hashed":false}
+        ]}"#,
+    );
+    let assets = ListedAssets::from_dir(dir.path()).unwrap();
+    (dir, Arc::new(assets))
+}
+
+/// A `GET` as a browser opens a page: no marker, no origin.
+fn browse(srv: &Server, path: &str, cookie: Option<&str>) -> Answer {
+    let host = srv.host();
+    let mut headers = vec![("Host", host.as_str())];
+    if let Some(cookie) = cookie {
+        headers.push(("Cookie", cookie));
+    }
+    send(srv.port, "GET", path, &headers, "")
+}
+
+/// A `GET` as the page's own script sends it: the marker and the device's cookie.
+fn fetch(srv: &Server, path: &str, cookie: &str) -> Answer {
+    let host = srv.host();
+    send(
+        srv.port,
+        "GET",
+        path,
+        &[("Host", &host), (MARKER_HEADER, "1"), ("Cookie", cookie)],
+        "",
+    )
+}
+
+/// Every answer: never sniffed, never framed, no referrer.
+fn assert_guarded(answer: &Answer, what: &str) {
+    assert_eq!(
+        answer.header("x-content-type-options"),
+        Some("nosniff"),
+        "{what}"
+    );
+    assert_eq!(
+        answer.header("referrer-policy"),
+        Some("no-referrer"),
+        "{what}"
+    );
+    assert_eq!(answer.header("x-frame-options"), Some("DENY"), "{what}");
+    assert!(
+        answer
+            .header("content-security-policy")
+            .is_some_and(|policy| policy.contains("frame-ancestors 'none'")),
+        "{what}"
+    );
+    assert!(!answer.headers.contains_key("set-cookie"), "{what}");
+}
+
+/// An answer that is not a page file: JSON, never stored, nothing loads from it.
+fn assert_api(answer: &Answer, what: &str) {
+    assert_guarded(answer, what);
+    assert_eq!(answer.header("cache-control"), Some("no-store"), "{what}");
+    assert_eq!(
+        answer.header("content-security-policy"),
+        Some(API_POLICY),
+        "{what}"
+    );
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/json"),
+        "{what}"
+    );
+}
+
+#[test]
+fn the_page_policy_allows_the_server_itself_and_nothing_else() {
+    let directives: Vec<&str> = PAGE_POLICY.split("; ").collect();
+    assert_eq!(
+        directives,
+        [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "font-src 'self'",
+            "img-src 'self' data:",
+            "connect-src 'self'",
+            "manifest-src 'self'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "object-src 'none'",
+        ]
+    );
+    assert_eq!(API_POLICY, "default-src 'none'; frame-ancestors 'none'");
+}
+
+#[test]
+fn the_phone_page_is_served_from_its_list_with_its_policy_and_nothing_else_is() {
+    let (_build, assets) = built_page();
+    let srv = Server::with_assets(None, assets);
+
+    // The entry at `/` and `/pair`, to anyone who reaches the name: never stored.
+    for path in ["/", "/pair", "/?from=home", "/pair?x=1"] {
+        let page = browse(&srv, path, None);
+        assert_eq!(page.status, 200, "{path}");
+        assert_eq!(page.body, ENTRY.as_bytes(), "{path}");
+        assert_eq!(
+            page.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(page.header("cache-control"), Some("no-store"), "{path}");
+        assert_eq!(page.header("content-security-policy"), Some(PAGE_POLICY));
+        assert_guarded(&page, path);
+    }
+    // A file whose name carries a content hash is kept long; one without is fetched each time.
+    let script = browse(&srv, "/assets/remote-AbCd1234.js", None);
+    assert_eq!(script.status, 200);
+    assert_eq!(script.body, SCRIPT.as_bytes());
+    assert_eq!(
+        script.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(script.header("cache-control"), Some(IMMUTABLE_CACHE));
+    assert_eq!(script.header("content-security-policy"), Some(PAGE_POLICY));
+    assert_guarded(&script, "script");
+    let style = browse(&srv, "/assets/remote-EfGh5678.css", None);
+    assert_eq!(
+        style.header("content-type"),
+        Some("text/css; charset=utf-8")
+    );
+    assert_eq!(style.header("cache-control"), Some(IMMUTABLE_CACHE));
+    let icon = browse(&srv, "/assets/icon.png", None);
+    assert_eq!(icon.status, 200);
+    assert_eq!(icon.header("content-type"), Some("image/png"));
+    assert_eq!(icon.header("cache-control"), Some("no-store"));
+    assert_eq!(icon.header("content-security-policy"), Some(PAGE_POLICY));
+    assert_guarded(&icon, "icon");
+
+    // In the build, but not on the list: 404, to anyone.
+    for path in [
+        "/assets/main-XyZw9876.js",
+        "/assets/remote-AbCd1234.js.map",
+        "/assets/remote.html",
+        "/assets/phone-assets.json",
+        "/assets/missing-AbCd1234.js",
+    ] {
+        let refused = browse(&srv, path, None);
+        assert_eq!(refused.status, 404, "{path}");
+        assert_api(&refused, path);
+    }
+
+    // Any other path is 404 also for a paired device's own request; without one the gate
+    // refuses it before (401 or 403). Never the file.
+    let (_, cookie) = srv.rig.pair_on(&srv.host());
+    let others = [
+        "/index.html",
+        "/panel.html",
+        "/remote.html",
+        "/phone-assets.json",
+        "/pair/",
+        "/assets",
+        "/assets/",
+        "/assets/../index.html",
+        "/assets/..%2Findex.html",
+        "/assets/a%2Fb.js",
+        "/assets/a%2fb.js",
+        "/assets/a%5Cb.js",
+        "/assets//etc/passwd",
+        "/assets/remote-AbCd1234.js/",
+        "/Assets/remote-AbCd1234.js",
+    ];
+    for path in others {
+        let paired = fetch(&srv, path, &cookie);
+        assert_eq!(paired.status, 404, "{path}");
+        assert_api(&paired, path);
+        let browsed = browse(&srv, path, Some(&cookie));
+        assert!(
+            matches!(browsed.status, 401 | 403 | 404),
+            "{path}: {}",
+            browsed.status
+        );
+        assert_api(&browsed, path);
+        let stranger = browse(&srv, path, None);
+        assert!(
+            matches!(stranger.status, 401 | 403 | 404),
+            "{path}: {}",
+            stranger.status
+        );
+        for answer in [&paired, &browsed, &stranger] {
+            let body = String::from_utf8_lossy(&answer.body);
+            assert!(!body.contains("entry") && !body.contains("phone"), "{path}");
+        }
+    }
+    // Neither a raw backslash nor a path that starts like an address is ever a file.
+    for path in ["/assets/a\\b.js", "//assets/remote-AbCd1234.js"] {
+        let answer = browse(&srv, path, Some(&cookie));
+        assert_ne!(answer.status, 200, "{path}");
+        assert!(
+            !String::from_utf8_lossy(&answer.body).contains("phone"),
+            "{path}"
+        );
+    }
+    // A page file is only answered to a GET.
+    let origin = srv.origin();
+    let posted = send(
+        srv.port,
+        "POST",
+        "/",
+        &[
+            ("Host", &srv.host()),
+            ("Origin", &origin),
+            (MARKER_HEADER, "1"),
+            ("Cookie", &cookie),
+        ],
+        "{}",
+    );
+    assert_eq!(posted.status, 404);
+    assert_api(&posted, "POST /");
+}
+
+#[test]
+fn every_kind_of_answer_carries_the_guard_headers_and_api_answers_are_never_stored() {
+    let (_build, assets) = built_page();
+    let srv = Server::with_assets(None, assets);
+    let (host, origin) = (srv.host(), srv.origin());
+    let (_, cookie) = srv.rig.pair_on(&host);
+    let answers = [
+        (
+            "another name",
+            send(srv.port, "GET", "/", &[("Host", "evil.example")], ""),
+        ),
+        (
+            "not paired",
+            call_http(&srv, "relay_device=nope.nope", "state.get", json!({})),
+        ),
+        (
+            "another site",
+            send(
+                srv.port,
+                "POST",
+                "/api/v2/call",
+                &[
+                    ("Host", &host),
+                    ("Origin", "https://evil.example"),
+                    (MARKER_HEADER, "1"),
+                ],
+                "{}",
+            ),
+        ),
+        ("a call", call_http(&srv, &cookie, "state.get", json!({}))),
+        (
+            "a refused call",
+            call_http(&srv, &cookie, "project.add", json!({ "path": "/tmp" })),
+        ),
+        (
+            "a wrong code",
+            pair_http(srv.port, &host, &origin, "wrong-code-0000000000"),
+        ),
+        ("not found", fetch(&srv, "/api/v2/nothing", &cookie)),
+    ];
+    let statuses: Vec<u16> = answers.iter().map(|(_, a)| a.status).collect();
+    assert_eq!(statuses, [403, 401, 403, 200, 403, 401, 404]);
+    for (what, answer) in &answers {
+        assert_api(answer, what);
+    }
+    // A pairing that works: the only answer with a cookie, otherwise guarded the same way.
+    let paired = pair_http(srv.port, &host, &origin, &srv.rig.code());
+    assert_eq!(paired.status, 200);
+    assert!(paired.headers.contains_key("set-cookie"));
+    assert_eq!(paired.header("cache-control"), Some("no-store"));
+    assert_eq!(paired.header("content-security-policy"), Some(API_POLICY));
+    assert_eq!(paired.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(paired.header("referrer-policy"), Some("no-referrer"));
+    // The event stream's head.
+    let mut stream = connect(srv.port);
+    stream
+        .write_all(
+            format!(
+                "GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\n{MARKER_HEADER}: 1\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let (status, headers) = read_head(&mut BufReader::new(stream));
+    assert_eq!(status, 200);
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.first())
+            .map(String::as_str)
+    };
+    assert_eq!(header("content-type"), Some("text/event-stream"));
+    assert_eq!(header("cache-control"), Some("no-store"));
+    assert_eq!(header("content-security-policy"), Some(API_POLICY));
+    assert_eq!(header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(header("referrer-policy"), Some("no-referrer"));
+}
+
+/// Opens one more event stream for `cookie` and answers its refusal (`None` when it opened).
+fn try_stream(srv: &Server, cookie: &str) -> Option<Answer> {
+    let answer = fetch(srv, "/api/v2/events", cookie);
+    (answer.status != 200).then_some(answer)
+}
+
+#[test]
+fn the_forty_ninth_stream_is_refused_while_pairing_and_calls_still_work() {
+    let srv = Server::start(None);
+    let host = srv.host();
+    let (_folder, project) = srv.rig.phone_project();
+    let thread = srv.rig.thread(&project, "Before");
+
+    // Twelve devices with four streams each: the whole budget of streams.
+    let devices: Vec<(String, String)> = (0..MAX_STREAMS / MAX_STREAMS_PER_DEVICE)
+        .map(|_| srv.rig.pair_on(&host))
+        .collect();
+    let mut streams: Vec<Vec<Stream>> = devices
+        .iter()
+        .map(|(_, cookie)| {
+            (0..MAX_STREAMS_PER_DEVICE)
+                .map(|_| Stream::open(&srv, cookie))
+                .collect()
+        })
+        .collect();
+
+    // One more stream, of a device with none open: 503, with a sentence.
+    let (_, late) = srv.rig.pair_on(&host);
+    let refused = try_stream(&srv, &late).expect("the 49th stream opened");
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.json()["error"]["code"], "busy");
+    let sentence = refused.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sentence.ends_with('.') && sentence.len() > 20, "{sentence}");
+    assert_api(&refused, "49th stream");
+
+    // Pairing and calls still find room.
+    let code = srv.rig.code();
+    assert_eq!(pair_http(srv.port, &host, &srv.origin(), &code).status, 200);
+    assert_eq!(call_http(&srv, &late, "state.get", json!({})).status, 200);
+    let (_, first_cookie) = &devices[0];
+    assert_eq!(
+        call_http(&srv, first_cookie, "state.get", json!({})).status,
+        200
+    );
+
+    // A fifth stream of a device opens, also with the budget full, and closes that device's
+    // first; its other streams stay.
+    let fifth = Stream::open(&srv, first_cookie);
+    let mut first_device = std::mem::take(&mut streams[0]);
+    let mut oldest = first_device.remove(0);
+    oldest.ends_without("never");
+    first_device.push(fifth);
+    srv.rig
+        .engine
+        .update_thread(
+            &thread,
+            relay_agents::engine::ThreadPatch {
+                title: Some("Still here".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for stream in &mut first_device {
+        stream.wait_for("Still here");
+    }
+    // The budget is still full for everyone else.
+    assert_eq!(try_stream(&srv, &late).map(|a| a.status), Some(503));
+
+    // When a device's streams end, their places come back.
+    drop(streams.pop());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match try_stream(&srv, &late) {
+            None => break,
+            Some(answer) => assert_eq!(answer.status, 503),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the closed streams' places never came back"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

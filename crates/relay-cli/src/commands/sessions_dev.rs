@@ -5,11 +5,11 @@ use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use relay_agents::assets::NoAssets;
 use relay_agents::engine::{Accounts, DefaultPolicy, Engine, NoAccounts, RelayAccounts};
-use relay_agents::http::{Gate, TokenGate, serve};
+use relay_agents::http::{Gate, Stopper, TokenGate, serve};
 use relay_agents::providers::{self, InstalledOptions};
 use relay_agents::store::Store as SessionsStore;
 use relay_core::process_lock::LockBy;
@@ -172,15 +172,21 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
 
     let token = random_token();
     let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(actual_port, token.clone()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
-    run.io
-        .signal(Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))));
+    let stop = Stopper::new();
+    let stopper = stop.clone();
+    run.io.signal(Some(Arc::new(move |_| stopper.stop())));
     run.io.out(&format!(
         "sessions-dev http://127.0.0.1:{actual_port} {token}"
     ));
 
-    let served = serve(Arc::clone(&engine), gate, listener, stop);
+    // The token gate never answers the phone page's files: there are none to serve.
+    let served = serve(
+        Arc::clone(&engine),
+        gate,
+        Arc::new(NoAssets),
+        listener,
+        stop,
+    );
     run.io.signal(None);
     engine.shutdown();
     served?;

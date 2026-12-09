@@ -6,12 +6,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use relay_agents::assets::NoAssets;
 use relay_agents::devices::{DeviceFiles, DeviceGate};
 use relay_agents::engine::{Engine, NewThread, ThreadPatch};
-use relay_agents::http::{Gate, MARKER_HEADER, PAIR_PATH, serve};
+use relay_agents::http::{Gate, MARKER_HEADER, PAIR_PATH, Stopper, serve};
 use relay_agents::model::{AccessMode, Agent};
 use relay_agents::providers;
 use relay_agents::store::Store;
@@ -105,10 +105,10 @@ fn a_code_the_command_makes_pairs_through_the_gate_and_its_revoke_reaches_a_runn
     let port = listener.local_addr().unwrap().port();
     let files = DeviceFiles::new(home.join("remote"), LockBy::App);
     let gate: Arc<dyn Gate> = Arc::new(DeviceGate::new(&engine, files, port, None).unwrap());
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Stopper::new();
     let server = {
-        let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
-        std::thread::spawn(move || serve(engine, gate, listener, stop))
+        let (engine, stop) = (Arc::clone(&engine), stop.clone());
+        std::thread::spawn(move || serve(engine, gate, Arc::new(NoAssets), listener, stop))
     };
 
     // `relay remote pair` makes the code; the gate pairs with it.
@@ -170,7 +170,7 @@ fn a_code_the_command_makes_pairs_through_the_gate_and_its_revoke_reaches_a_runn
     assert_eq!(status, 401);
     assert_eq!(set_cookie, None);
 
-    stop.store(true, Ordering::SeqCst);
+    stop.stop();
     server.join().unwrap().unwrap();
     engine.shutdown();
 }
