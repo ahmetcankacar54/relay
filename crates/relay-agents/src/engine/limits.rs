@@ -475,7 +475,8 @@ impl Core {
     /// A turn of `thread` failed as `failure`: a usage limit marks its entry as hit (with the
     /// renewal the failure names), a sign-out marks it signed out. The figures stay as read.
     /// `current`: the turn ran on the provider that runs the agent's turns now; one that ran on a
-    /// provider replaced since marks no CLI entry (that is the new CLI's).
+    /// provider replaced since marks no CLI entry (that is the new CLI's). A turn of a thread
+    /// devices may not see marks no entry devices see.
     pub(super) fn limits_turn_failed(&mut self, thread: &Thread, failure: &Failure, current: bool) {
         if !matches!(
             failure.class,
@@ -485,6 +486,11 @@ impl Core {
         }
         let key = LimitsKey::of_thread(thread);
         if !current && key.account_id.is_none() {
+            return;
+        }
+        // A turn of a thread devices may not see leaves an entry they see as it was: its hit's
+        // time would tell them when that turn ran. The next reading says what the source says.
+        if self.limits_on_phone(key.account_id.as_deref()) && !self.thread_on_phone(&thread.id) {
             return;
         }
         let Ok(now) = self.store().map(|store| store.now()) else {

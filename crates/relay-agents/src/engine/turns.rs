@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Instant;
@@ -615,23 +614,23 @@ pub(super) fn start_turn_locked(
 
     // The project's folder is resolved again: one that no longer leads where it led when the
     // project was added runs nothing, nor one that overlaps Relay's own data folder for a message
-    // a phone sent.
-    if let Err(why) = core.checked_folder(&thread.project_id, message.device.is_some())? {
-        let failure = Failure {
-            class: FailureClass::Validation,
-            text: why.to_owned(),
-            resets_at: None,
-        };
-        let ended = fail_turn_start_locked(core, thread, &message.id, failure, true);
-        return Ok((ended.unwrap_or(message), None));
-    }
+    // a phone sent. The provider runs in the folder as resolved and checked here, never in the
+    // stored path, which a link changed meanwhile could lead elsewhere.
+    let folder = match core.checked_folder(&thread.project_id, message.device.is_some())? {
+        Ok(folder) => folder,
+        Err(why) => {
+            let failure = Failure {
+                class: FailureClass::Validation,
+                text: why.to_owned(),
+                resets_at: None,
+            };
+            let ended = fail_turn_start_locked(core, thread, &message.id, failure, true);
+            return Ok((ended.unwrap_or(message), None));
+        }
+    };
 
-    let (folder, files, native_record) = {
+    let (files, native_record) = {
         let store = core.store()?;
-        let project = store
-            .project(&thread.project_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
         let native_record = store.native_record(&thread.id).map_err(map_store_err)?;
 
         let mut files = Vec::with_capacity(message.attachments.len());
@@ -647,7 +646,7 @@ pub(super) fn start_turn_locked(
                 mime: att.mime,
             });
         }
-        (PathBuf::from(project.path), files, native_record)
+        (files, native_record)
     };
 
     let now = core.store()?.now();

@@ -1795,7 +1795,8 @@ fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider
     );
 
     let req = captured.lock().unwrap().clone().expect("request captured");
-    assert_eq!(req.folder, folder);
+    // The folder as it was resolved and checked when the turn started.
+    assert_eq!(req.folder, std::fs::canonicalize(&folder).unwrap());
     assert_eq!(req.text, "look at this");
     assert_eq!(req.options, override_opts);
     assert_eq!(req.files.len(), 1);

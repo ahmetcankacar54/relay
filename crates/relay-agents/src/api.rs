@@ -842,7 +842,12 @@ impl Engine {
                     .map_err(map_engine_err)?;
                 // git runs outside the engine's lock: a slow repository must not hold up a turn.
                 let env: Env = std::env::vars().collect();
-                to_json(crate::changes::read(&folder, &env))
+                let changes = crate::changes::read(&folder, &env);
+                // A device asks again before the answer goes out: one that lost its right, or the
+                // thread, meanwhile gets what it would have got before git ran.
+                self.fence_thread_answer(caller, &p.thread_id)
+                    .map_err(map_engine_err)?;
+                to_json(changes)
             }
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }

@@ -124,7 +124,7 @@ impl Engine {
         if !self.device_allowed(caller) {
             return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
         }
-        let core = self.lock_core();
+        let mut core = self.lock_core();
         let store = core.store()?;
         let mut projects = store.projects().map_err(map_store_err)?;
         let mut threads = store.threads(include_archived).map_err(map_store_err)?;
@@ -140,6 +140,7 @@ impl Engine {
                 ) && !core.removing.contains(&t.id)
             });
         }
+        core.given_from_now(caller);
         let cursor = Cursor {
             epoch: core.epoch.clone(),
             seq: core.seq,
@@ -276,6 +277,7 @@ impl Engine {
             }
         }
 
+        core.given_from_now(caller);
         let cursor = Cursor {
             epoch: core.epoch.clone(),
             seq: core.seq,
@@ -313,9 +315,71 @@ impl Engine {
             };
             (core.store()?.searcher(), hidden, only)
         };
-        searcher
+        let mut hits = searcher
             .search(query, limit, only.as_deref(), &hidden)
-            .map_err(map_store_err)
+            .map_err(map_store_err)?;
+        // A device asks again before the answer goes out: what it may no longer see is left out.
+        let ids: HashSet<&str> = hits
+            .threads
+            .iter()
+            .map(String::as_str)
+            .chain(hits.messages.iter().map(|hit| hit.thread_id.as_str()))
+            .collect();
+        let seen: HashSet<String> = self
+            .fence_answer(caller, ids)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        hits.threads.retain(|id| seen.contains(id));
+        hits.messages.retain(|hit| seen.contains(&hit.thread_id));
+        Ok(hits)
+    }
+
+    /// Fences an answer built outside the engine's lock (`search`, `attachment.get`,
+    /// `changes.get`): after the work and before the answer goes out, a device asks again whether
+    /// it keeps its right to act and which of `thread_ids` it may still see. One that lost its
+    /// right is refused ([`super::DEVICE_GONE_TEXT`]); a thread it may no longer see is left out
+    /// of the answer, which then says what it says of a thread that does not exist. The desktop
+    /// keeps every one.
+    pub(crate) fn fence_answer<'a>(
+        &self,
+        caller: &Caller,
+        thread_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<&'a str>, EngineError> {
+        if matches!(caller, Caller::Desktop) {
+            return Ok(thread_ids.into_iter().collect());
+        }
+        let core = self.lock_core();
+        if !core.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
+        // As `load_visible_thread` sees each one, the device's right asked once for them all.
+        let mut seen = HashSet::new();
+        for id in thread_ids {
+            if core.removing.contains(id) {
+                continue;
+            }
+            let Some(thread) = core.store()?.thread(id).map_err(map_store_err)? else {
+                continue;
+            };
+            if core.device_may_see(&thread)? {
+                seen.insert(id);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// [`Engine::fence_answer`] for an answer about thread `thread_id` only: `NotFound` when
+    /// `caller` may no longer see it.
+    pub(crate) fn fence_thread_answer(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+    ) -> Result<(), EngineError> {
+        if self.fence_answer(caller, [thread_id])?.is_empty() {
+            return Err(EngineError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn update_thread(
@@ -389,6 +453,7 @@ impl Engine {
         let _activity = self.activity_scope();
         let mut launches = Vec::new();
         let forget;
+        let leftovers;
         {
             let mut core = self.lock_core();
             load_visible_thread(&core, caller, thread_id)?;
@@ -440,13 +505,18 @@ impl Engine {
                 .store()?
                 .remove_thread(thread_id)
                 .map_err(map_store_err);
-            if let Err(err) = remove_res {
-                drop(core);
-                for launch in launches {
-                    spawn_turn(launch);
+            // Once its rows are gone the removal stands, also when its folder of images could
+            // not be deleted: devices forget it and learn that it is gone all the same.
+            leftovers = match remove_res {
+                Ok(leftovers) => leftovers,
+                Err(err) => {
+                    drop(core);
+                    for launch in launches {
+                        spawn_turn(launch);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
             core.fallback_titles.remove(thread_id);
             core.held_said.remove(thread_id);
             let devices_saw_it = core.forget_on_phone(thread_id);
@@ -461,6 +531,7 @@ impl Engine {
         for launch in launches {
             spawn_turn(launch);
         }
+        super::attachments::report_leftovers(&leftovers);
         // Its turn has ended: the provider ends whatever it still runs for the thread.
         forget_threads(forget);
         Ok(())

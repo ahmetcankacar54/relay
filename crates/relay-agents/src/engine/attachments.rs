@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::images::{self, MAX_IMAGE_BYTES};
 use crate::model::{Attachment, Caller, new_id};
-use crate::store::{AttachmentBudgets, Budget, NewAttachment, Store, StoreError};
+use crate::store::{AttachmentBudgets, Budget, Leftover, NewAttachment, Store, StoreError};
 
 use super::threads::load_visible_thread;
 use super::{Engine, EngineError, map_store_err};
@@ -58,6 +58,18 @@ pub(super) fn remove_files(paths: &[PathBuf]) {
     for path in paths {
         // A file that cannot be removed now is an orphan the sweep at start removes.
         let _ = fs::remove_file(path);
+    }
+}
+
+/// Says which folders of images a removal left behind ([`Leftover`]): the removal stands, and the
+/// sweep at the next start removes what they hold. Called outside the engine's lock.
+pub(super) fn report_leftovers(leftovers: &[Leftover]) {
+    for leftover in leftovers {
+        eprintln!(
+            "Relay removed a session but not its folder of images {}: {}. The sweep at the next start removes what it holds.",
+            leftover.path.display(),
+            leftover.error
+        );
     }
 }
 
@@ -232,7 +244,11 @@ impl Engine {
         };
         // Read at most the image limit: a file replaced on disk since it was added (larger, or
         // of another size than was stored) is refused, never loaded whole.
-        match images::read_stored(&path, MAX_IMAGE_BYTES) {
+        let read = images::read_stored(&path, MAX_IMAGE_BYTES);
+        // A device asks again before any answer goes out: one that lost its right, or the thread,
+        // meanwhile gets what it would have got before the read.
+        self.fence_thread_answer(caller, &attachment.thread_id)?;
+        match read {
             Ok(bytes) if i64::try_from(bytes.len()).ok() == Some(attachment.bytes) => {
                 Ok((attachment, bytes))
             }

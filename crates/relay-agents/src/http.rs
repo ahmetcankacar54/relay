@@ -99,7 +99,8 @@ pub const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait after a failed accept (out of file descriptors, most likely) so the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// How long a stopped server waits for its connections to end.
+/// How long a stopped server waits for its connections to end, and then for blocking work still
+/// running.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
 const STREAMS_FULL_TEXT: &str =
@@ -1358,7 +1359,10 @@ fn serve_with(
             .await;
         Ok(())
     });
-    drop(runtime);
+    // Blocking work still running (a slow call, a pairing waiting for its lock) does not hold off
+    // the stop: it is waited for at most `STOP_GRACE`, then finishes or is dropped on its own
+    // thread. Dropping the runtime would wait for it however long it takes.
+    runtime.shutdown_timeout(STOP_GRACE);
     result
 }
 
@@ -1466,13 +1470,18 @@ mod tests {
 
     impl TestServer {
         fn start(ping_interval: Duration) -> Self {
+            Self::start_with(ping_interval, |port| Arc::new(TokenGate::new(port, "tok")))
+        }
+
+        /// A server behind the gate `gate` makes for its port.
+        fn start_with(ping_interval: Duration, gate: impl FnOnce(u16) -> Arc<dyn Gate>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(dir.path(), LockBy::Cli).unwrap();
             let engine =
                 Engine::new(store, crate::providers::fake(Duration::from_millis(5))).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(port, "tok"));
+            let gate = gate(port);
             let stop = Stopper::new();
             let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let options = ServeOptions {
@@ -1586,6 +1595,70 @@ mod tests {
         let took = srv.stop();
         assert!(took < Duration::from_secs(1), "stopping took {took:?}");
         assert_eq!(srv.turns.load(Ordering::SeqCst), 1);
+    }
+
+    /// Takes every request as a pairing, and holds each pairing (blocking work) until it is let go
+    /// or 30 s pass.
+    struct SlowPairing {
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Gate for SlowPairing {
+        fn caller(&self, _head: &Head<'_>) -> Result<Caller, Refusal> {
+            Err(Refusal {
+                status: 401,
+                message: "Not paired.",
+            })
+        }
+
+        fn admit(&self, _head: &Head<'_>) -> Result<Admission, Refusal> {
+            Ok(Admission::Pair)
+        }
+
+        fn pair(&self, _head: &Head<'_>, _code: &str, _name: &str) -> Result<Paired, Refusal> {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+            Err(Refusal {
+                status: 403,
+                message: "Not paired.",
+            })
+        }
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_blocking_work_still_running() {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let gate = Arc::new(SlowPairing {
+            entered: Mutex::new(entered),
+            release: Mutex::new(released),
+        });
+        let mut srv = TestServer::start_with(PING_INTERVAL, |_| gate);
+        let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        let body = r#"{"code":"made-up","name":"Phone"}"#;
+        write!(
+            stream,
+            "POST {PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            srv.port,
+            body.len()
+        )
+        .unwrap();
+        has_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the pairing started");
+
+        // The pairing still blocks: the stop waits for it at most the grace, not until it ends.
+        let took = srv.stop();
+        let _ = release.send(());
+        assert!(
+            took < STOP_GRACE * 2 + Duration::from_secs(1),
+            "stopping took {took:?}"
+        );
     }
 
     #[test]

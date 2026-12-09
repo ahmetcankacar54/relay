@@ -269,6 +269,10 @@ struct Core {
     /// The most bytes of items one running turn keeps ([`LIVE_ITEMS_BYTES`]).
     live_items_budget: usize,
     subscribers: Vec<SubscriberEntry>,
+    /// By paired device, the `seq` of the first snapshot or stream it was given in this epoch: a
+    /// replay never gives it anything older, and a device not here must take a snapshot
+    /// ([`Engine::since`]). Kept in memory only, as the epoch is.
+    device_floors: HashMap<String, u64>,
     /// The id the last subscription got.
     next_subscription: u64,
     running: HashMap<String, ActiveTurn>,
@@ -283,8 +287,11 @@ struct Core {
     /// By thread, the waiting messages that ask for full access and may start without a new
     /// confirmation: the owner chose full access for them when sending, or confirmed it again,
     /// and their queue has not halted since (`messages::halt_full`). Kept in memory only: after
-    /// a restart every waiting full-access message needs a new confirmation.
-    full_confirmed: HashMap<String, HashSet<String>>,
+    /// a restart every waiting full-access message needs a new confirmation. Each confirmation
+    /// names the paired device that made it (`None`: the desktop); a device's counts only while
+    /// that device keeps its right to act and may use full access, asked when the message would
+    /// start.
+    full_confirmed: HashMap<String, HashMap<String, Option<String>>>,
     removing: HashSet<String>,
     removing_projects: HashSet<String>,
     fallback_titles: HashSet<String>,
@@ -333,6 +340,7 @@ impl Core {
             subscription_budget: SUBSCRIPTION_BYTES,
             live_items_budget: LIVE_ITEMS_BYTES,
             subscribers: Vec::new(),
+            device_floors: HashMap::new(),
             next_subscription: 0,
             running: HashMap::new(),
             workers: HashMap::new(),

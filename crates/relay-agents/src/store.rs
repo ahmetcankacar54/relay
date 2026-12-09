@@ -179,6 +179,16 @@ pub struct SearchHits {
     pub messages: Vec<MessageHit>,
 }
 
+/// A thread's folder of images that a removal could not delete once the thread's rows were gone
+/// ([`Store::remove_thread`], [`Store::remove_project`]). The removal itself stands; the sweep
+/// as a store is opened by the engine ([`Store::sweep_orphans`]) removes the files the folder
+/// still holds, and the folder once it is empty.
+#[derive(Debug)]
+pub struct Leftover {
+    pub path: PathBuf,
+    pub error: io::Error,
+}
+
 struct LockGuard(ProcessLock);
 
 impl Drop for LockGuard {
@@ -491,7 +501,9 @@ impl Store {
         })
     }
 
-    pub fn remove_project(&self, id: &str) -> Result<(), StoreError> {
+    /// Removes a project with its threads. Once their rows are gone the removal stands: the
+    /// folders of images it could not delete then come back as [`Leftover`]s, not as an error.
+    pub fn remove_project(&self, id: &str) -> Result<Vec<Leftover>, StoreError> {
         self.check_write_failure()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -505,10 +517,10 @@ impl Store {
             return Err(StoreError::NotFound("project"));
         }
         tx.commit()?;
-        for thread_id in thread_ids {
-            remove_dir_if_present(&self.thread_attachments_dir(&thread_id))?;
-        }
-        Ok(())
+        Ok(thread_ids
+            .iter()
+            .filter_map(|thread_id| remove_dir_if_present(&self.thread_attachments_dir(thread_id)))
+            .collect())
     }
 
     pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
@@ -820,7 +832,9 @@ impl Store {
         })
     }
 
-    pub fn remove_thread(&self, id: &str) -> Result<(), StoreError> {
+    /// Removes a thread. Once its rows are gone the removal stands: a folder of images it could
+    /// not delete then comes back as a [`Leftover`], not as an error.
+    pub fn remove_thread(&self, id: &str) -> Result<Vec<Leftover>, StoreError> {
         self.check_write_failure()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -829,8 +843,9 @@ impl Store {
             return Err(StoreError::NotFound("thread"));
         }
         tx.commit()?;
-        remove_dir_if_present(&self.thread_attachments_dir(id))?;
-        Ok(())
+        Ok(remove_dir_if_present(&self.thread_attachments_dir(id))
+            .into_iter()
+            .collect())
     }
 
     pub fn append_item(
@@ -1858,11 +1873,16 @@ fn tighten_sqlite_sidecars(db_path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
+/// Removes `path` with all it holds; one already gone is fine. What could not be removed comes
+/// back.
+fn remove_dir_if_present(path: &Path) -> Option<Leftover> {
     match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(StoreError::Io(err)),
+        Ok(()) => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(Leftover {
+            path: path.to_path_buf(),
+            error,
+        }),
     }
 }
 

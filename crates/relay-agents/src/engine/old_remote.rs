@@ -32,6 +32,19 @@ pub struct OldRemoteImport {
     pub imported: usize,
     /// Sessions that could not be read (or whose folder may not be a project); left out.
     pub skipped: usize,
+    /// Sessions whose conversation a thread already carried: recorded against that thread,
+    /// nothing brought in.
+    pub already: usize,
+}
+
+/// What became of one old session.
+enum OldOutcome {
+    /// It became a new thread.
+    Imported,
+    /// A thread already carries its conversation: recorded against it.
+    Already,
+    /// It was brought in by an earlier run.
+    Before,
 }
 
 /// One session as the old server wrote it. What the new store has no place for (the images sent,
@@ -122,8 +135,9 @@ impl Engine {
                 continue;
             };
             match self.import_old_remote_session(session) {
-                Ok(true) => done.imported += 1,
-                Ok(false) => {}
+                Ok(OldOutcome::Imported) => done.imported += 1,
+                Ok(OldOutcome::Already) => done.already += 1,
+                Ok(OldOutcome::Before) => {}
                 // A folder that may not be a project, or one removed meanwhile.
                 Err(EngineError::Invalid(_) | EngineError::NotFound) => done.skipped += 1,
                 Err(error) => return Err(error),
@@ -132,9 +146,9 @@ impl Engine {
         Ok(done)
     }
 
-    /// One old session: whether it became a new thread (not when it was brought in before, or a
-    /// thread already carries its conversation).
-    fn import_old_remote_session(&self, old: OldSession) -> Result<bool, EngineError> {
+    /// One old session: whether it became a new thread, a thread already carries its
+    /// conversation, or it was brought in before.
+    fn import_old_remote_session(&self, old: OldSession) -> Result<OldOutcome, EngineError> {
         // Brought in before: its project is not added again (the owner may have removed it).
         let recorded = self
             .lock_core()
@@ -142,7 +156,7 @@ impl Engine {
             .old_remote_thread(&old.id)
             .map_err(map_store_err)?;
         if recorded.is_some() {
-            return Ok(false);
+            return Ok(OldOutcome::Before);
         }
         // The project of its folder, added closed to phones when it is not there; a folder that
         // is or lies inside Relay's own data folder is refused.
@@ -202,9 +216,11 @@ impl Engine {
                 for item in items {
                     core.emit_for_thread(Op::ItemUpsert { item });
                 }
-                Ok(true)
+                Ok(OldOutcome::Imported)
             }
-            Some(Imported::Exists(_)) | None => Ok(false),
+            Some(Imported::Exists(_)) => Ok(OldOutcome::Already),
+            // Recorded meanwhile by another run.
+            None => Ok(OldOutcome::Before),
         }
     }
 }

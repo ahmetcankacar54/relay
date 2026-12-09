@@ -385,6 +385,27 @@ pub(super) struct ReplayEntry {
 }
 
 impl Core {
+    /// `caller` is given a snapshot or a stream that starts at the current `seq`: for a device,
+    /// the first such `seq` of this epoch is what a replay never goes before.
+    pub(super) fn given_from_now(&mut self, caller: &Caller) {
+        if let Caller::Device { id } = caller {
+            let seq = self.seq;
+            self.device_floors.entry(id.clone()).or_insert(seq);
+        }
+    }
+
+    /// Whether a replay after `cursor` may be given to `caller`: a device only after the first
+    /// snapshot or stream it was given in this epoch; one given none must take a snapshot.
+    fn replay_allowed(&self, caller: &Caller, cursor: &Cursor) -> bool {
+        match caller {
+            Caller::Desktop => true,
+            Caller::Device { id } => self
+                .device_floors
+                .get(id)
+                .is_some_and(|floor| cursor.seq >= *floor),
+        }
+    }
+
     /// Whether a live subscriber has thread `thread_id` in view right now (`thread.focus`): a
     /// device's counts only while it may see the thread.
     pub(super) fn in_focus(&self, thread_id: &str) -> bool {
@@ -499,6 +520,7 @@ impl Engine {
         core.next_subscription += 1;
         let id = core.next_subscription;
         if !core.shutting_down {
+            core.given_from_now(&caller);
             core.subscribers.push(SubscriberEntry {
                 id,
                 caller,
@@ -546,7 +568,9 @@ impl Engine {
 
     /// Returns all buffered envelopes after `cursor` visible to `caller` now, or
     /// [`Replay::Resync`] if the epoch differs or any envelope after `cursor` has already left
-    /// the replay buffer. A device that lost its right to act gets nothing.
+    /// the replay buffer. A device that lost its right to act gets nothing. A device is replayed
+    /// nothing older than the first snapshot or stream it was given in this epoch: one given none
+    /// yet, or whose cursor lies before that, gets [`Replay::Resync`].
     pub fn since(&self, caller: &Caller, cursor: &Cursor) -> Replay {
         let Some((events, _)) = self.since_scoped(caller, cursor) else {
             return Replay::Resync;
@@ -575,6 +599,10 @@ impl Engine {
         let allowed = self.device_allowed(caller);
         let core = self.lock_core();
         if cursor.epoch != core.epoch || cursor.seq > core.seq {
+            return None;
+        }
+        // A removal must never name what a device never saw: nothing from before it came in.
+        if !core.replay_allowed(caller, cursor) {
             return None;
         }
         if cursor.seq == core.seq {

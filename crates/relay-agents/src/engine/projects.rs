@@ -8,7 +8,7 @@ use crate::provider::TurnEnd;
 use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT};
 use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
-use super::{Engine, EngineError, forget_of, forget_threads, map_store_err};
+use super::{Core, Engine, EngineError, forget_of, forget_threads, map_store_err};
 
 impl Engine {
     /// Adds the folder at `path` as a project, or answers the project it already is. A folder
@@ -50,6 +50,7 @@ impl Engine {
         let _activity = self.activity_scope();
         let mut launches = Vec::new();
         let forget;
+        let leftovers;
         {
             let mut core = self.lock_core();
             if core.removing_projects.contains(project_id) {
@@ -148,13 +149,18 @@ impl Engine {
                 .store()?
                 .remove_project(project_id)
                 .map_err(map_store_err);
-            if let Err(err) = remove_res {
-                drop(core);
-                for launch in launches {
-                    spawn_turn(launch);
+            // Once its rows are gone the removal stands, also when a folder of images could not
+            // be deleted: devices forget its threads and learn that they are gone all the same.
+            leftovers = match remove_res {
+                Ok(leftovers) => leftovers,
+                Err(err) => {
+                    drop(core);
+                    for launch in launches {
+                        spawn_turn(launch);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
 
             let was_phone = core.phone_projects.remove(project_id) || project.phone;
             for tid in thread_ids {
@@ -177,6 +183,7 @@ impl Engine {
         for launch in launches {
             spawn_turn(launch);
         }
+        super::attachments::report_leftovers(&leftovers);
         // Its threads' turns have ended: their providers end what they still run for them.
         forget_threads(forget);
         Ok(())
@@ -207,60 +214,72 @@ impl Engine {
             }
             return Ok(existing);
         }
+        if !on {
+            return core.close_to_phones(project_id);
+        }
 
-        let threads: Vec<Thread> = core
+        let threads = core.project_threads(project_id)?;
+        // Flush pre-existing coalesced text while `phone` is still off so devices do not
+        // receive partial chunks from before they saw the thread.
+        for thread in &threads {
+            core.flush_coalesced_for_thread(&thread.id);
+        }
+        let project = core
+            .store()?
+            .set_project_phone(project_id, true)
+            .map_err(map_store_err)?;
+        core.phone_projects.insert(project.id.clone());
+        core.emit_op(
+            Op::ProjectUpsert {
+                project: project.clone(),
+            },
+            Audience::project(&project.id),
+        );
+        // Each thread the rule lets devices see arrives for them as new.
+        for thread in threads {
+            core.show_on_phone(&thread);
+        }
+        Ok(project)
+    }
+}
+
+impl Core {
+    /// Every thread of project `project_id`, archived ones too.
+    fn project_threads(&self, project_id: &str) -> Result<Vec<Thread>, EngineError> {
+        Ok(self
             .store()?
             .threads(true)
             .map_err(map_store_err)?
             .into_iter()
             .filter(|t| t.project_id == project_id)
-            .collect();
+            .collect())
+    }
 
-        if on {
-            // Flush pre-existing coalesced text while `phone` is still off so devices do not
-            // receive partial chunks from before they saw the thread.
-            for thread in &threads {
-                core.flush_coalesced_for_thread(&thread.id);
-            }
-            let project = core
-                .store()?
-                .set_project_phone(project_id, true)
-                .map_err(map_store_err)?;
-            core.phone_projects.insert(project.id.clone());
-            core.emit_op(
-                Op::ProjectUpsert {
-                    project: project.clone(),
-                },
-                Audience::project(&project.id),
-            );
-            // Each thread the rule lets devices see arrives for them as new.
-            for thread in threads {
-                core.show_on_phone(&thread);
-            }
-            Ok(project)
-        } else {
-            let project = core
-                .store()?
-                .set_project_phone(project_id, false)
-                .map_err(map_store_err)?;
-            core.phone_projects.remove(project_id);
-            core.emit_op(
-                Op::ProjectUpsert {
-                    project: project.clone(),
-                },
-                Audience::desktop_only(),
-            );
-            // Each thread devices saw is removed for them.
-            for thread in threads {
-                core.show_on_phone(&thread);
-            }
-            core.emit_op(
-                Op::ProjectRemove {
-                    id: project.id.clone(),
-                },
-                Audience::devices_only(),
-            );
-            Ok(project)
+    /// Closes project `project_id` to phones: the desktop learns the change, and devices that saw
+    /// it and its threads learn that they are gone.
+    pub(super) fn close_to_phones(&mut self, project_id: &str) -> Result<Project, EngineError> {
+        let threads = self.project_threads(project_id)?;
+        let project = self
+            .store()?
+            .set_project_phone(project_id, false)
+            .map_err(map_store_err)?;
+        self.phone_projects.remove(project_id);
+        self.emit_op(
+            Op::ProjectUpsert {
+                project: project.clone(),
+            },
+            Audience::desktop_only(),
+        );
+        // Each thread devices saw is removed for them.
+        for thread in threads {
+            self.show_on_phone(&thread);
         }
+        self.emit_op(
+            Op::ProjectRemove {
+                id: project.id.clone(),
+            },
+            Audience::devices_only(),
+        );
+        Ok(project)
     }
 }

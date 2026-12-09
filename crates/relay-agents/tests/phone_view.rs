@@ -1099,15 +1099,46 @@ fn relays_data_folder_is_no_project_one_that_holds_it_never_opens_to_phones_and_
     link(&a, &via);
     w.turn(&thread, "say after it came back");
 
-    // A project opened to phones before its folder came to hold the data folder runs nothing a
-    // phone sends.
+    // A project opened to phones before its folder came to hold the data folder is closed to
+    // them as the data folder is named: devices learn that it and its thread are gone.
     let holder = w._tmp.path().join("holder");
     std::fs::create_dir_all(&holder).unwrap();
     let project = w.engine.add_project(&holder).unwrap().id;
     w.engine.set_project_phone(&project, true).unwrap();
     let thread = w.thread(&project, Agent::Codex, None, "Holder");
+    drain(&w.phone);
     std::fs::create_dir_all(holder.join("data")).unwrap();
     w.engine.set_data_folder(&holder.join("data"));
+    let stored = w
+        .engine
+        .with_store(|s| s.project(&project))
+        .unwrap()
+        .unwrap();
+    assert!(!stored.phone);
+    let told = drain(&w.phone);
+    assert!(
+        told.iter()
+            .any(|env| matches!(&env.op, Op::ProjectRemove { id } if *id == project)),
+        "{told:#?}"
+    );
+    assert!(
+        told.iter()
+            .any(|env| matches!(&env.op, Op::ThreadRemove { id } if *id == thread)),
+        "{told:#?}"
+    );
+    let err = w
+        .engine
+        .call(
+            &phone,
+            "thread.send",
+            json!({ "id": thread, "clientMsgId": "m-closed", "text": "say no" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::NotFound);
+    // Opened anyway through the store: still nothing a phone sends runs there.
+    w.engine
+        .with_store(|s| s.set_project_phone(&project, true))
+        .unwrap();
     let sent = w
         .engine
         .call(
@@ -1186,4 +1217,490 @@ fn a_queued_phone_message_waits_while_its_thread_is_closed_and_fails_when_its_ph
             .is_empty()
     );
     w.engine.shutdown();
+}
+
+fn thread_ids(list: &Value) -> HashSet<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn plain(id: &str, text: &str) -> NewMessage {
+    NewMessage {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        options: None,
+        device: None,
+    }
+}
+
+fn full(id: &str, text: &str) -> NewMessage {
+    NewMessage {
+        options: Some(relay_agents::model::TurnOptions {
+            model: None,
+            effort: None,
+            access: AccessMode::Full,
+        }),
+        ..plain(id, text)
+    }
+}
+
+fn running(env: &Envelope, thread: &str) -> bool {
+    matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Running)
+}
+
+/// A desktop full-access message waits for a slot after `PHONE` confirmed it, and `lose` takes
+/// that phone's full access away (or the phone itself) before a slot frees.
+fn a_phone_confirmed_full_launch(lose: impl Fn(&World)) {
+    let w = World::new();
+    w.policy.full.store(true, Ordering::SeqCst);
+    let phone = device(PHONE);
+    let thread = w.visible.clone();
+    // The desktop queues a full-access message behind a running turn, then the queue halts: it
+    // needs a new confirmation.
+    w.engine.send(&thread, plain("m-wait", "wait")).unwrap();
+    recv_until(&w.desk, |env| running(env, &thread));
+    assert!(
+        w.engine
+            .send(&thread, full("m-full", "say full"))
+            .unwrap()
+            .queued
+    );
+    w.engine.stop(&thread).unwrap();
+    recv_until(
+        &w.desk,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Idle),
+    );
+    // Every slot is taken.
+    let busy: Vec<String> = (0..relay_agents::engine::MAX_RUNNING)
+        .map(|n| {
+            let t = w.thread(&w.open_project, Agent::Codex, None, &format!("Busy {n}"));
+            w.engine
+                .send(&t, plain(&format!("m-busy-{n}"), "wait"))
+                .unwrap();
+            recv_until(&w.desk, |env| running(env, &t));
+            t
+        })
+        .collect();
+    // The phone, which may use full access, confirms it: it waits for a slot.
+    w.engine
+        .call(
+            &phone,
+            "thread.resume",
+            json!({ "id": thread, "full": true, "messageId": "m-full" }),
+        )
+        .unwrap();
+    let waiting = w.engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(waiting.state, ThreadState::Queued);
+
+    lose(&w);
+    w.engine.stop(&busy[0]).unwrap();
+    let seen = recv_until(&w.desk, |env| {
+        matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == thread
+            && matches!(&item.kind, ItemKind::Notice { code, text, .. }
+                if code == "held-full" && text == relay_agents::engine::HELD_FULL_TEXT))
+    });
+    assert!(
+        !seen.iter().any(|env| running(env, &thread)),
+        "the message started: {seen:#?}"
+    );
+    let held = w
+        .engine
+        .with_store(|s| s.message("m-full"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.state, MessageState::Queued);
+    let idle = w.engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(idle.state, ThreadState::Idle);
+    // It needs a new confirmation: a plain resume is refused, the desktop's confirmation runs it.
+    let err = w.engine.resume(&thread).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "The next message asks for full access. Confirm full access again to run it."
+    );
+    w.engine
+        .call(
+            &desktop(),
+            "thread.resume",
+            json!({ "id": thread, "full": true, "messageId": "m-full" }),
+        )
+        .unwrap();
+    recv_until(
+        &w.desk,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Idle && t.turn == 3),
+    );
+    let ran = w
+        .engine
+        .with_store(|s| s.message("m-full"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ran.state, MessageState::Completed);
+    w.engine.shutdown();
+}
+
+#[test]
+fn a_full_launch_a_phone_confirmed_waits_again_once_that_phone_may_not_use_full_access() {
+    a_phone_confirmed_full_launch(|w| w.policy.full.store(false, Ordering::SeqCst));
+}
+
+#[test]
+fn a_full_launch_a_phone_confirmed_waits_again_once_that_phone_is_removed() {
+    a_phone_confirmed_full_launch(|w| {
+        w.rights.gone.lock().unwrap().insert(PHONE.to_owned());
+    });
+}
+
+/// Answers yes `left` more times, then no; without a count, always yes.
+#[derive(Default)]
+struct Countdown(Mutex<Option<usize>>);
+
+impl Countdown {
+    fn set(&self, left: Option<usize>) {
+        *self.0.lock().unwrap() = left;
+    }
+
+    fn ask(&self) -> bool {
+        let mut left = self.0.lock().unwrap();
+        match left.as_mut() {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        }
+    }
+}
+
+/// `PHONE` keeps its right for as long as its countdown says.
+struct CountdownRights(Arc<Countdown>);
+
+impl DeviceRights for CountdownRights {
+    fn allowed(&self, device_id: &str) -> bool {
+        device_id != PHONE || self.0.ask()
+    }
+}
+
+/// `OPEN_ACCOUNT` is open to phones for as long as its countdown says.
+struct CountdownPolicy(Arc<Countdown>);
+
+impl Policy for CountdownPolicy {
+    fn account_on_phone(&self, account_id: &str) -> bool {
+        account_id == OPEN_ACCOUNT && self.0.ask()
+    }
+}
+
+#[test]
+fn search_an_image_and_changes_ask_again_before_their_answer_goes_out() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("sessions"), LockBy::Cli).unwrap();
+    let rights = Arc::new(Countdown::default());
+    let open = Arc::new(Countdown::default());
+    let engine = Engine::with_policy_and_accounts(
+        store,
+        providers(),
+        Arc::new(CountdownPolicy(open.clone())),
+        Arc::new(TwoAccounts {
+            profile: tmp.path().join("profile"),
+        }),
+    )
+    .unwrap();
+    engine.set_device_rights(Arc::new(CountdownRights(rights.clone())));
+    let folder = tmp.path().join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = engine.add_project(&folder).unwrap().id;
+    engine.set_project_phone(&project, true).unwrap();
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project,
+            agent: Agent::Claude,
+            account_id: Some(OPEN_ACCOUNT.to_owned()),
+            account_name: None,
+            native_id: None,
+            title: "A needle in the title".to_owned(),
+            model: None,
+            effort: None,
+            access: AccessMode::Edit,
+        })
+        .unwrap()
+        .id;
+    let phone = device(PHONE);
+    let png = base64::engine::general_purpose::STANDARD.encode(images::png(2, 2));
+    let image = engine
+        .call(
+            &phone,
+            "attachment.add",
+            json!({ "threadId": thread, "name": "mine.png", "data": png }),
+        )
+        .unwrap()["attachment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cases = [
+        ("search", json!({ "query": "needle" })),
+        ("attachment.get", json!({ "id": image })),
+        ("changes.get", json!({ "threadId": thread })),
+    ];
+    let found = |answer: &Value| {
+        answer["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &json!(thread))
+    };
+
+    for (method, params) in &cases {
+        // Each call asks the device's right twice before its work, and once more after it.
+        rights.set(Some(3));
+        let answer = engine.call(&phone, method, params.clone());
+        rights.set(None);
+        let answer = answer.unwrap_or_else(|err| panic!("{method}: {err:?}"));
+        if *method == "search" {
+            assert!(found(&answer), "{answer}");
+        }
+        // The device is removed while the answer is built: it gets nothing of it.
+        rights.set(Some(2));
+        let err = engine.call(&phone, method, params.clone());
+        rights.set(None);
+        let err = err.expect_err(method);
+        assert_eq!(err.code, ApiCode::Forbidden, "{method}");
+        assert_eq!(
+            err.message,
+            relay_agents::engine::DEVICE_GONE_TEXT,
+            "{method}"
+        );
+
+        // The thread's account is closed to phones while the answer is built: the answer is the
+        // one for a thread that does not exist. (Its visibility is asked once before the work.)
+        open.set(Some(2));
+        let answer = engine.call(&phone, method, params.clone());
+        open.set(None);
+        answer.unwrap_or_else(|err| panic!("{method}: {err:?}"));
+        open.set(Some(1));
+        let answer = engine.call(&phone, method, params.clone());
+        open.set(None);
+        if *method == "search" {
+            let answer = answer.unwrap();
+            assert!(!found(&answer), "{answer}");
+            assert_eq!(answer["messages"], json!([]), "{answer}");
+        } else {
+            let err = answer.expect_err(method);
+            assert_eq!(err.code, ApiCode::NotFound, "{method}");
+        }
+    }
+    engine.shutdown();
+}
+
+/// The fake Codex, remembering the folder each turn ran in.
+struct Folders {
+    inner: FakeProvider,
+    seen: Mutex<Vec<PathBuf>>,
+}
+
+impl Provider for Folders {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.seen.lock().unwrap().push(request.folder.clone());
+        self.inner.run_turn(request, sink, stop)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_turn_runs_in_the_folder_that_was_checked_not_in_the_path_as_stored() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("sessions"), LockBy::Cli).unwrap();
+    let folders = Arc::new(Folders {
+        inner: FakeProvider::for_agent(Agent::Codex, Duration::from_millis(2)),
+        seen: Mutex::default(),
+    });
+    let mut map: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    map.insert(Agent::Codex, folders.clone());
+    let engine = Engine::new(store, map).unwrap();
+    let real = tmp.path().join("work-a");
+    std::fs::create_dir_all(&real).unwrap();
+    let via = tmp.path().join("work");
+    link(&real, &via);
+    let project = engine.add_project(&via).unwrap();
+    assert_eq!(Path::new(&project.path), via);
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project.id,
+            agent: Agent::Codex,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: "Linked".to_owned(),
+            model: None,
+            effort: None,
+            access: AccessMode::Edit,
+        })
+        .unwrap()
+        .id;
+    let desk = engine.subscribe(desktop());
+    engine.send(&thread, plain("m-1", "say hi")).unwrap();
+    recv_until(
+        &desk,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Idle && t.turn == 1),
+    );
+    // The provider got the folder as it was resolved and checked, not the link: a link
+    // retargeted after the check cannot lead the turn elsewhere.
+    assert_eq!(
+        *folders.seen.lock().unwrap(),
+        vec![std::fs::canonicalize(&real).unwrap()]
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn a_replay_gives_a_device_nothing_from_before_it_came_in() {
+    let w = World::new();
+    let early = w.start.clone();
+    // A thread devices see is removed before a new phone comes in.
+    let gone = w.thread(&w.open_project, Agent::Codex, None, "Gone before");
+    w.engine.remove_thread(&gone).unwrap();
+    let newcomer = device("phone-new");
+
+    // Given nothing in this epoch yet: it takes a snapshot first, whatever its cursor.
+    assert_eq!(w.engine.since(&newcomer, &early), Replay::Resync);
+    let snapshot = w.engine.call(&newcomer, "state.get", json!({})).unwrap();
+    let cursor: Cursor = serde_json::from_value(snapshot["cursor"].clone()).unwrap();
+    // Nothing from before its snapshot, though the replay still holds it.
+    assert_eq!(w.engine.since(&newcomer, &early), Replay::Resync);
+    let later = w.thread(&w.open_project, Agent::Codex, None, "Later");
+    let Replay::Events(events) = w.engine.since(&newcomer, &cursor) else {
+        panic!("a replay after its snapshot");
+    };
+    assert!(events.iter().all(|env| env.seq > cursor.seq), "{events:#?}");
+    assert!(
+        names_any(&events, std::slice::from_ref(&gone)).is_none(),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == later))
+    );
+
+    // The phone that came in first still replays from its own start, removal included.
+    let Replay::Events(events) = w.engine.since(&device(PHONE), &early) else {
+        panic!("a replay for the first phone");
+    };
+    assert!(
+        events
+            .iter()
+            .any(|env| matches!(&env.op, Op::ThreadRemove { id } if *id == gone))
+    );
+    w.engine.shutdown();
+}
+
+#[test]
+fn a_hidden_threads_failed_turn_leaves_a_limits_entry_devices_see_as_it_was() {
+    let w = World::new();
+    w.policy.cli.store(true, Ordering::SeqCst);
+    w.engine.set_limits_every(Duration::ZERO);
+    let fail = |thread: &str, id: &str| {
+        w.engine
+            .send(thread, plain(id, "fail usage-limit"))
+            .unwrap();
+        recv_until(
+            &w.desk,
+            |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Failed),
+        );
+    };
+    let hit = |envs: &[Envelope]| {
+        envs.iter().any(|env| {
+            matches!(&env.op, Op::LimitsChanged { limits, .. }
+                if limits.account_id.is_none() && limits.hit.is_some())
+        })
+    };
+    drain(&w.phone);
+    // A thread in a project closed to phones hits the Codex CLI's limit, which devices see: the
+    // entry stays as it was, so nothing tells them when that turn ran.
+    fail(&w.in_closed_project, "m-hidden-limit");
+    let told = drain(&w.phone);
+    assert!(!hit(&told), "{told:#?}");
+    let seen = w
+        .engine
+        .call(&device(PHONE), "limits.get", json!({}))
+        .unwrap();
+    assert!(
+        seen["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|limits| limits["hit"].is_null()),
+        "{seen}"
+    );
+    // A thread devices see marks it as hit.
+    fail(&w.visible, "m-visible-limit");
+    recv_until(&w.phone, |env| hit(std::slice::from_ref(env)));
+    w.engine.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removal_whose_images_cannot_be_deleted_still_reaches_devices_and_the_next_start_sweeps_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let phone = device(PHONE);
+    let sessions = w._tmp.path().join("sessions");
+    let attachments = sessions.join("attachments");
+    let lock = |thread: &str, locked: bool| {
+        let mode = if locked { 0o500 } else { 0o700 };
+        std::fs::set_permissions(
+            attachments.join(thread),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+    };
+    drain(&w.phone);
+
+    // The visible thread's folder of images cannot be emptied as it is removed.
+    lock(&w.visible, true);
+    let removed = w.engine.remove_thread(&w.visible);
+    lock(&w.visible, false);
+    removed.unwrap();
+    recv_until(
+        &w.phone,
+        |env| matches!(&env.op, Op::ThreadRemove { id } if *id == w.visible),
+    );
+    let snapshot = w.engine.call(&phone, "state.get", json!({})).unwrap();
+    assert!(!thread_ids(&snapshot["threads"]).contains(&w.visible));
+    let err = w
+        .engine
+        .call(&phone, "thread.open", json!({ "id": w.visible }))
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::NotFound);
+    assert!(attachments.join(&w.visible).exists());
+
+    // Nor can one of the open project's threads' as the project is removed.
+    lock(&w.closed_account, true);
+    let removed = w.engine.remove_project(&w.open_project);
+    lock(&w.closed_account, false);
+    removed.unwrap();
+    recv_until(
+        &w.phone,
+        |env| matches!(&env.op, Op::ProjectRemove { id } if *id == w.open_project),
+    );
+    let snapshot = w.engine.call(&phone, "state.get", json!({})).unwrap();
+    assert_eq!(snapshot["projects"], json!([]));
+    assert_eq!(snapshot["threads"], json!([]));
+    assert!(attachments.join(&w.closed_account).exists());
+    w.engine.shutdown();
+
+    // The next start sweeps what they held, and them.
+    let store = Store::open(&sessions, LockBy::Cli).unwrap();
+    let engine = Engine::new(store, providers()).unwrap();
+    assert!(!attachments.join(&w.visible).exists());
+    assert!(!attachments.join(&w.closed_account).exists());
+    engine.shutdown();
 }
