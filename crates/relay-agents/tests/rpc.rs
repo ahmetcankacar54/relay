@@ -8,8 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use relay_agents::env::Env;
+use relay_agents::provider::Stop;
 use relay_agents::providers::rpc::{
     Dialect, INCOMING_QUEUE_CAPACITY, Incoming, RpcClient, RpcError, SKIPPED_LINE_MAX_CHARS,
+    stop_cuts_writes,
 };
 use serde_json::{Value, json};
 
@@ -523,4 +525,131 @@ fn close_ends_a_child_that_stopped_reading_while_a_write_to_it_blocks() {
 
     // The blocked write fails because the pipe is gone.
     assert!(writing.join().unwrap().is_err());
+}
+
+/// Starts a child that never reads its input, and waits until it runs. Returns the client and
+/// the child's PID (killed when the guard drops).
+fn deaf_child(temp: &Path) -> (Arc<RpcClient>, KillOnDrop, String) {
+    let pid_file = temp.join("deaf.pid");
+    let script = write_script(
+        temp,
+        "deaf.sh",
+        &format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+    let deadline = Instant::now() + WAIT;
+    // A process another test starts at the moment the script is written may hold it open for
+    // writing until it runs its own program ("text file busy"): try again until it can be run.
+    let client = loop {
+        match RpcClient::spawn(&script, &[], temp, base_env(), Dialect::Bare) {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            spawned => break Arc::new(spawned.unwrap()),
+        }
+    };
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_owned();
+        }
+        assert!(Instant::now() < deadline, "the child did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    (client, KillOnDrop(pid.clone()), pid)
+}
+
+#[test]
+fn a_request_the_child_never_reads_is_handed_over_at_once_and_closes_the_client_at_its_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    let (client, _kill, pid) = deaf_child(temp.path());
+    client.set_write_timeout(Duration::from_millis(500));
+
+    // Larger than the pipe holds: its write cannot finish, but starting it does not wait.
+    let started = Instant::now();
+    let mut pending = client
+        .start_request("big", json!({ "x": "y".repeat(4 << 20) }))
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // Waiting for its answer covers its write: past the deadline the client is closed.
+    let answer = pending.wait_timeout(WAIT);
+    assert!(
+        matches!(&answer, Some(Err(RpcError::Closed(reason))) if reason.contains("did not read its input")),
+        "{answer:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(client.is_closed());
+    assert!(!process_alive(&pid), "the child is still running");
+    assert!(matches!(
+        client.notify("after", json!({})),
+        Err(RpcError::Closed(_))
+    ));
+}
+
+#[test]
+fn a_notification_the_child_never_reads_fails_at_its_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    let (client, _kill, pid) = deaf_child(temp.path());
+    client.set_write_timeout(Duration::from_millis(500));
+
+    let started = Instant::now();
+    let written = client.notify("big", json!({ "x": "y".repeat(4 << 20) }));
+    assert!(matches!(written, Err(RpcError::Closed(_))), "{written:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(client.is_closed());
+    assert!(!process_alive(&pid), "the child is still running");
+}
+
+#[test]
+fn stop_cuts_short_the_wait_for_a_write_the_child_never_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let (client, _kill, pid) = deaf_child(temp.path());
+    let stop = Stop::new();
+
+    let writer = Arc::clone(&client);
+    let writer_stop = stop.clone();
+    let writing = thread::spawn(move || {
+        let _cut = stop_cuts_writes(&writer_stop);
+        writer.notify("big", json!({ "x": "y".repeat(4 << 20) }))
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(!writing.is_finished(), "the write did not block");
+
+    let started = Instant::now();
+    stop.set();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !writing.is_finished() {
+        assert!(Instant::now() < deadline, "Stop did not end the wait");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(writing.join().unwrap(), Err(RpcError::Stopped));
+
+    // A write made after Stop on such a thread is handed over without waiting.
+    let after = {
+        let _cut = stop_cuts_writes(&stop);
+        client.notify("after", json!({}))
+    };
+    assert_eq!(after, Err(RpcError::Stopped));
+    // Without the guard, the same thread waits again (until its deadline).
+    client.set_write_timeout(Duration::from_millis(200));
+    assert!(matches!(
+        client.notify("again", json!({})),
+        Err(RpcError::Closed(_))
+    ));
+    assert!(!process_alive(&pid), "the child is still running");
 }

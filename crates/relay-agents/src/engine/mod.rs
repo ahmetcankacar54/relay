@@ -45,6 +45,7 @@ pub(crate) use external::ImportRequest;
 
 use activity::ActivityHub;
 use coalesce::timer_loop;
+use external::Listings;
 use limits::{LimitsBook, LimitsWake};
 use subscriptions::{ReplayEntry, SubscriberEntry};
 use threads::CachedModels;
@@ -63,8 +64,18 @@ pub const FORGET_WAIT: Duration = Duration::from_secs(3);
 pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// Number of recent envelopes kept in memory for cursor replay via [`Engine::since`].
 pub const REPLAY: usize = 4096;
+/// The most bytes (as JSON) the envelopes kept for replay hold together; the oldest go past it.
+pub const REPLAY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum unread envelopes buffered per [`Subscription`] before it is ended for lagging.
 pub const SUBSCRIPTION_QUEUE: usize = 2048;
+/// The most bytes (as JSON) of unread envelopes one [`Subscription`] holds; past it, it is ended
+/// for lagging as past [`SUBSCRIPTION_QUEUE`].
+pub const SUBSCRIPTION_BYTES: usize = 64 * 1024 * 1024;
+/// The most bytes (as JSON) of items one running turn keeps in memory. Past it, the oldest items
+/// that are done (each already saved as it is) are let go of; when the items still in progress
+/// alone are past it, the turn fails with [`LIVE_ITEMS_TEXT`].
+pub const LIVE_ITEMS_BYTES: usize = 32 * 1024 * 1024;
+const LIVE_ITEMS_TEXT: &str = "The agent kept more unfinished output going at once than Relay holds, so the turn was stopped.";
 /// Window within which consecutive `ItemAppend` chunks for one item are merged.
 pub const COALESCE: Duration = Duration::from_millis(50);
 /// How long a non-empty model list is cached before asking the provider again.
@@ -208,6 +219,13 @@ struct Core {
     models_cache: HashMap<(Agent, Option<String>), CachedModels>,
     models_ttl: Duration,
     replay: VecDeque<ReplayEntry>,
+    /// The bytes of the envelopes in `replay`, and the most they may be ([`REPLAY_BYTES`]).
+    replay_bytes: usize,
+    replay_budget: usize,
+    /// The most bytes one subscriber holds unread ([`SUBSCRIPTION_BYTES`]).
+    subscription_budget: usize,
+    /// The most bytes of items one running turn keeps ([`LIVE_ITEMS_BYTES`]).
+    live_items_budget: usize,
     subscribers: Vec<SubscriberEntry>,
     /// The id the last subscription got.
     next_subscription: u64,
@@ -263,6 +281,10 @@ impl Core {
             models_cache: HashMap::new(),
             models_ttl: MODELS_CACHE_TTL,
             replay: VecDeque::new(),
+            replay_bytes: 0,
+            replay_budget: REPLAY_BYTES,
+            subscription_budget: SUBSCRIPTION_BYTES,
+            live_items_budget: LIVE_ITEMS_BYTES,
             subscribers: Vec::new(),
             next_subscription: 0,
             running: HashMap::new(),
@@ -306,6 +328,8 @@ pub struct Engine {
     limits_reads: Mutex<()>,
     /// The agents whose providers told that their limits changed, not read yet.
     limits_wake: Mutex<LimitsWake>,
+    /// The listing of sessions started elsewhere each agent runs, at most one at a time.
+    listings: Arc<Listings>,
 }
 
 impl Drop for Engine {
@@ -380,6 +404,7 @@ impl Engine {
             activity: Mutex::new(ActivityHub::default()),
             limits_reads: Mutex::new(()),
             limits_wake: Mutex::new(LimitsWake::default()),
+            listings: Arc::new(Listings::default()),
         });
         // Every provider may say that its capabilities changed; the page learns it as
         // `agents-changed`.
@@ -422,6 +447,17 @@ impl Engine {
             core.flush_every = every;
         }
         self.wake_timer();
+    }
+
+    /// Overrides the byte budgets of what the engine holds in memory: the envelopes kept for
+    /// replay, the unread envelopes of each subscriber and the items of each running turn
+    /// (defaults [`REPLAY_BYTES`], [`SUBSCRIPTION_BYTES`] and [`LIVE_ITEMS_BYTES`]). Intended for
+    /// tests.
+    pub fn set_memory_budgets(&self, replay: usize, subscription: usize, live_items: usize) {
+        let mut core = self.lock_core();
+        core.replay_budget = replay;
+        core.subscription_budget = subscription;
+        core.live_items_budget = live_items;
     }
 
     /// Overrides how long cached model lists are kept (defaults to [`MODELS_CACHE_TTL`]). Intended

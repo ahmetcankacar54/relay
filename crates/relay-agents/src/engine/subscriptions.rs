@@ -15,11 +15,44 @@ enum SubClose {
 }
 
 struct SubState {
-    queue: VecDeque<Envelope>,
+    /// Each envelope with its weight ([`json_weight`] of its operation).
+    queue: VecDeque<(Envelope, usize)>,
+    /// The weights in `queue` together.
+    bytes: usize,
     closed: Option<SubClose>,
     dropped: bool,
     last_seq: u64,
     waker: Option<std::task::Waker>,
+}
+
+impl SubState {
+    fn pop(&mut self) -> Option<Envelope> {
+        let (env, weight) = self.queue.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(weight);
+        Some(env)
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.bytes = 0;
+    }
+}
+
+/// About how many bytes `value` takes as JSON, counted without building the text.
+pub(super) fn json_weight(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 struct SubInner {
@@ -41,21 +74,26 @@ impl SubscriberEntry {
         st.dropped || st.closed.is_some()
     }
 
-    fn push(&self, mut env: Envelope) -> bool {
+    /// Queues `env` (of `weight` bytes, [`json_weight`]); a subscriber already holding
+    /// [`SUBSCRIPTION_QUEUE`] envelopes, or past `budget` bytes with this one, is ended for
+    /// lagging instead.
+    fn push(&self, mut env: Envelope, weight: usize, budget: usize) -> bool {
         let (pushed, waker) = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.dropped || st.closed.is_some() {
                 return false;
             }
-            if st.queue.len() >= SUBSCRIPTION_QUEUE {
-                st.queue.clear();
+            let over_budget = !st.queue.is_empty() && st.bytes + weight > budget;
+            if st.queue.len() >= SUBSCRIPTION_QUEUE || over_budget {
+                st.clear();
                 st.closed = Some(SubClose::Lagged);
                 self.inner.cv.notify_all();
                 (false, st.waker.take())
             } else {
                 env.prev = st.last_seq;
                 st.last_seq = env.seq;
-                st.queue.push_back(env);
+                st.bytes += weight;
+                st.queue.push_back((env, weight));
                 self.inner.cv.notify_one();
                 (true, st.waker.take())
             }
@@ -70,7 +108,7 @@ impl SubscriberEntry {
         let waker = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if clear_queue {
-                st.queue.clear();
+                st.clear();
             }
             if st.closed.is_none() {
                 st.closed = Some(SubClose::Stopped);
@@ -93,7 +131,7 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dropped = true;
-        st.queue.clear();
+        st.clear();
         st.waker = None;
     }
 }
@@ -109,7 +147,7 @@ impl Subscription {
     pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(env) = st.queue.pop_front() {
+            if let Some(env) = st.pop() {
                 return Ok(env);
             }
             if let Some(reason) = st.closed {
@@ -124,7 +162,7 @@ impl Subscription {
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(env) = st.queue.pop_front() {
+        if let Some(env) = st.pop() {
             return Ok(env);
         }
         if st.closed.is_some() {
@@ -141,7 +179,7 @@ impl Subscription {
                 .wait_timeout(st, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             st = guard;
-            if let Some(env) = st.queue.pop_front() {
+            if let Some(env) = st.pop() {
                 return Ok(env);
             }
             if st.closed.is_some() {
@@ -155,7 +193,7 @@ impl Subscription {
 
     pub fn try_recv(&self) -> Result<Envelope, TryRecvError> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(env) = st.queue.pop_front() {
+        if let Some(env) = st.pop() {
             return Ok(env);
         }
         if st.closed.is_some() {
@@ -181,7 +219,7 @@ impl Subscription {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.queue.is_empty() {
             let count = st.queue.len().min(max.max(1));
-            let batch: Vec<Envelope> = st.queue.drain(..count).collect();
+            let batch: Vec<Envelope> = (0..count).filter_map(|_| st.pop()).collect();
             return std::task::Poll::Ready(Ok(batch));
         }
         if let Some(reason) = st.closed {
@@ -246,6 +284,8 @@ impl Audience {
 pub(super) struct ReplayEntry {
     envelope: Envelope,
     audience: Audience,
+    /// [`json_weight`] of its operation.
+    weight: usize,
 }
 
 impl Core {
@@ -301,18 +341,28 @@ impl Core {
             prev: 0,
             op,
         };
+        let weight = json_weight(&env.op);
         self.replay.push_back(ReplayEntry {
             envelope: env.clone(),
             audience: audience.clone(),
+            weight,
         });
-        while self.replay.len() > REPLAY {
-            self.replay.pop_front();
+        self.replay_bytes += weight;
+        // The oldest go past either bound; a cursor before them asks for a resync.
+        while self.replay.len() > REPLAY
+            || (self.replay.len() > 1 && self.replay_bytes > self.replay_budget)
+        {
+            let Some(oldest) = self.replay.pop_front() else {
+                break;
+            };
+            self.replay_bytes = self.replay_bytes.saturating_sub(oldest.weight);
         }
+        let budget = self.subscription_budget;
         self.subscribers.retain(|sub| {
             if !audience.matches_live(&sub.caller) {
                 return !sub.is_dead();
             }
-            sub.push(env.clone())
+            sub.push(env.clone(), weight, budget)
         });
     }
 }
@@ -324,6 +374,7 @@ impl Engine {
         let inner = Arc::new(SubInner {
             state: Mutex::new(SubState {
                 queue: VecDeque::new(),
+                bytes: 0,
                 closed: if core.shutting_down {
                     Some(SubClose::Stopped)
                 } else {

@@ -462,6 +462,16 @@ fn samples() -> WireSamples {
         Op::AgentsChanged,
         Op::LimitsChanged {
             limits: limits_sample().limits[0].clone(),
+            removed: false,
+        },
+        // An entry that is gone: it is only named.
+        Op::LimitsChanged {
+            limits: Limits::empty(
+                Agent::Claude,
+                LimitSource::Account,
+                Some("acc-removed".to_string()),
+            ),
+            removed: true,
         },
     ];
 
@@ -772,6 +782,22 @@ fn wire_samples_match_fixture_and_round_trip() {
     // A limits entry: the operation carries it whole; what is unknown is left out.
     assert_eq!(tree["ops"][8]["op"], "limits-changed");
     assert_eq!(tree["ops"][8]["limits"], tree["limitsGet"]["limits"][0]);
+    assert!(!tree["ops"][8].as_object().unwrap().contains_key("removed"));
+    // An entry that is gone: `removed`, and the entry only named.
+    assert_eq!(
+        tree["ops"][9],
+        serde_json::json!({
+            "op": "limits-changed",
+            "limits": {
+                "agent": "claude",
+                "source": "account",
+                "accountId": "acc-removed",
+                "windows": [],
+                "stale": false
+            },
+            "removed": true
+        })
+    );
     assert_eq!(tree["limitsGet"]["limits"][0]["source"], "account");
     assert_eq!(
         tree["limitsGet"]["limits"][0]["hit"]["resetsAt"],

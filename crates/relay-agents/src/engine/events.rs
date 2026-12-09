@@ -1,14 +1,15 @@
 use std::time::Instant;
 
 use crate::model::{
-    AppendField, ApprovalChoice, ApprovalOption, FileDiff, Item, ItemKind, ItemStatus, MAX_DIFFS,
-    MAX_OUTPUT, MAX_TEXT, NoticeLevel, Op, ThreadState, TurnUsage, capped,
+    AppendField, ApprovalChoice, ApprovalOption, Failure, FailureClass, FileDiff, Item, ItemKind,
+    ItemStatus, MAX_DIFFS, MAX_OUTPUT, MAX_TEXT, NoticeLevel, Op, ThreadState, TurnUsage, capped,
 };
 use crate::provider::{ApprovalAnswer, ProviderEvent, Reply};
 
 use super::coalesce::CoalesceState;
-use super::turns::{TurnLaunch, active_thread_state, spawn_turn};
-use super::{APPROVAL_EMPTY_TEXT, APPROVAL_NOT_SHOWN_TEXT, Core, Engine};
+use super::subscriptions::json_weight;
+use super::turns::{ActiveTurn, TurnLaunch, active_thread_state, spawn_turn};
+use super::{APPROVAL_EMPTY_TEXT, APPROVAL_NOT_SHOWN_TEXT, Core, Engine, LIVE_ITEMS_TEXT};
 use crate::approval::Unshowable;
 
 /// Which kind of waiting item a provider withdrew.
@@ -24,6 +25,72 @@ pub(super) struct LiveItem {
     pub(super) item: Item,
     pub(super) dirty_since: Option<Instant>,
     pub(super) coalesce: CoalesceState,
+    /// About how many bytes the item holds ([`json_weight`] of its kind), counted in the turn's
+    /// [`ActiveTurn::live_bytes`].
+    pub(super) weight: usize,
+}
+
+impl LiveItem {
+    pub(super) fn new(item: Item) -> Self {
+        Self {
+            weight: json_weight(&item.kind),
+            item,
+            dirty_since: None,
+            coalesce: CoalesceState::default(),
+        }
+    }
+}
+
+impl ActiveTurn {
+    /// Keeps `live` as the turn's item `id`, counting its bytes.
+    pub(super) fn keep_item(&mut self, id: String, live: LiveItem) {
+        self.live_bytes += live.weight;
+        if let Some(before) = self.items.insert(id, live) {
+            self.live_bytes = self.live_bytes.saturating_sub(before.weight);
+        }
+    }
+
+    /// The item's bytes changed to `weight`.
+    fn reweigh(&mut self, id: &str, weight: usize) {
+        if let Some(live) = self.items.get_mut(id) {
+            self.live_bytes = self.live_bytes.saturating_sub(live.weight) + weight;
+            live.weight = weight;
+        }
+    }
+
+    /// Lets go of the oldest items that are done (no longer in progress, nothing of them unsaved
+    /// or waiting for the owner: each is in the store as it is) until the items kept are within
+    /// `budget` bytes. What the turn's summary needs of a tool call let go of is kept. Whether
+    /// they are within it then.
+    fn shed_done_items(&mut self, budget: usize) -> bool {
+        if self.live_bytes <= budget {
+            return true;
+        }
+        for id in &self.item_order {
+            if self.live_bytes <= budget {
+                break;
+            }
+            let done = self.items.get(id).is_some_and(|live| {
+                live.item.status != ItemStatus::InProgress
+                    && live.dirty_since.is_none()
+                    && live.coalesce.pending_chunk.is_empty()
+                    && !self.pending_approvals.contains_key(id)
+                    && !self.pending_questions.contains_key(id)
+            });
+            if !done {
+                continue;
+            }
+            let Some(live) = self.items.remove(id) else {
+                continue;
+            };
+            self.live_bytes = self.live_bytes.saturating_sub(live.weight);
+            if let ItemKind::ToolCall { diffs, .. } = &live.item.kind {
+                self.shed_tools
+                    .insert(id.clone(), diffs.iter().map(|d| d.path.clone()).collect());
+            }
+        }
+        self.live_bytes <= budget
+    }
 }
 
 impl Engine {
@@ -282,15 +349,38 @@ impl Engine {
         let active = core.running.get_mut(thread_id).unwrap();
         active.keys.insert(key, item.id.clone());
         active.item_order.push(item.id.clone());
-        active.items.insert(
-            item.id.clone(),
-            LiveItem {
-                item: item.clone(),
-                dirty_since: None,
-                coalesce: CoalesceState::default(),
-            },
-        );
+        active.keep_item(item.id.clone(), LiveItem::new(item.clone()));
         core.emit_for_project(&project_id, Op::ItemUpsert { item });
+        self.keep_live_budget(core, thread_id, token, launches);
+    }
+
+    /// Keeps the items of the turn within its byte budget ([`ActiveTurn::shed_done_items`]); when
+    /// the items still in progress alone are past it, the turn fails with the reason.
+    pub(super) fn keep_live_budget(
+        &self,
+        core: &mut Core,
+        thread_id: &str,
+        token: u64,
+        launches: &mut Vec<TurnLaunch>,
+    ) {
+        let budget = core.live_items_budget;
+        let within = core
+            .running
+            .get_mut(thread_id)
+            .filter(|active| active.token == token)
+            .is_none_or(|active| active.shed_done_items(budget));
+        if !within {
+            launches.extend(self.fail_turn_locked(
+                core,
+                thread_id,
+                token,
+                Failure {
+                    class: FailureClass::Provider,
+                    text: LIVE_ITEMS_TEXT.to_owned(),
+                    resets_at: None,
+                },
+            ));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,19 +395,30 @@ impl Engine {
         launches: &mut Vec<TurnLaunch>,
     ) {
         let kind = cap_item_kind(kind);
+        let Some(item_id) = core
+            .running
+            .get(thread_id)
+            .and_then(|active| active.keys.get(&key))
+            .cloned()
+        else {
+            return;
+        };
+        if !bring_back(core, thread_id, &item_id) {
+            return;
+        }
         let (updated_item, project_id) = {
             let active = core.running.get_mut(thread_id).unwrap();
             let project_id = active.project_id.clone();
-            let Some(item_id) = active.keys.get(&key).cloned() else {
-                return;
-            };
+            let weight = json_weight(&kind);
             let Some(live) = active.items.get_mut(&item_id) else {
                 return;
             };
             live.item.kind = kind;
             live.item.status = status;
             live.dirty_since = None;
-            (live.item.clone(), project_id)
+            let item = live.item.clone();
+            active.reweigh(&item_id, weight);
+            (item, project_id)
         };
         match core.store.as_ref().unwrap().save_item(&updated_item) {
             Ok(saved) => {
@@ -329,6 +430,7 @@ impl Engine {
                     live.item = saved.clone();
                 }
                 core.emit_for_project(&project_id, Op::ItemUpsert { item: saved });
+                self.keep_live_budget(core, thread_id, token, launches);
             }
             Err(_) => {
                 launches.extend(self.fail_turn_for_store_error_locked(core, thread_id, token));
@@ -363,6 +465,9 @@ impl Engine {
 
         // Keep order across items within the same thread.
         core.flush_coalesced_other_items(thread_id, &item_id);
+        if !bring_back(core, thread_id, &item_id) {
+            return;
+        }
 
         let (emitted, flush_item, project_id) = {
             let active = core.running.get_mut(thread_id).unwrap();
@@ -387,6 +492,12 @@ impl Engine {
                 }
                 _ => return,
             };
+            let grew = if changed {
+                emitted.as_ref().map_or(0, String::len)
+            } else {
+                0
+            };
+            live.weight += grew;
             let mut flush_item = None;
             if changed {
                 match live.dirty_since {
@@ -401,6 +512,7 @@ impl Engine {
                     Some(_) => {}
                 }
             }
+            active.live_bytes += grew;
             (emitted, flush_item, project_id)
         };
 
@@ -478,6 +590,7 @@ impl Engine {
                     audience.clone(),
                 );
             }
+            self.keep_live_budget(core, thread_id, token, launches);
         }
     }
 
@@ -561,14 +674,7 @@ impl Engine {
                 let active = core.running.get_mut(thread_id).unwrap();
                 active.keys.insert(key, item.id.clone());
                 active.item_order.push(item.id.clone());
-                active.items.insert(
-                    item.id.clone(),
-                    LiveItem {
-                        item: item.clone(),
-                        dirty_since: None,
-                        coalesce: CoalesceState::default(),
-                    },
-                );
+                active.keep_item(item.id.clone(), LiveItem::new(item.clone()));
                 if active.stop.is_set() {
                     true
                 } else {
@@ -734,14 +840,7 @@ impl Engine {
             let active = core.running.get_mut(thread_id).unwrap();
             active.keys.insert(key, item.id.clone());
             active.item_order.push(item.id.clone());
-            active.items.insert(
-                item.id.clone(),
-                LiveItem {
-                    item: item.clone(),
-                    dirty_since: None,
-                    coalesce: CoalesceState::default(),
-                },
-            );
+            active.keep_item(item.id.clone(), LiveItem::new(item.clone()));
             if active.stop.is_set() {
                 true
             } else {
@@ -786,6 +885,27 @@ impl Engine {
             active.usage = Some(usage);
         }
     }
+}
+
+/// Makes sure the running turn of `thread_id` keeps its item `item_id` in memory: one let go of
+/// ([`ActiveTurn::shed_done_items`]) is read back from the store, where it is as it was. Whether
+/// the turn has it now.
+fn bring_back(core: &mut Core, thread_id: &str, item_id: &str) -> bool {
+    let Some(active) = core.running.get(thread_id) else {
+        return false;
+    };
+    if active.items.contains_key(item_id) {
+        return true;
+    }
+    let Some(Ok(Some(item))) = core.store.as_ref().map(|store| store.item(item_id)) else {
+        return false;
+    };
+    let Some(active) = core.running.get_mut(thread_id) else {
+        return false;
+    };
+    active.shed_tools.remove(item_id);
+    active.keep_item(item_id.to_owned(), LiveItem::new(item));
+    true
 }
 
 fn append_capped(

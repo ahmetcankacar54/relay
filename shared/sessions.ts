@@ -296,8 +296,10 @@ export type Op =
       chunk: string;
     }
   | { op: "item-remove"; threadId: string; itemId: string }
-  /** An entry's numbers, sign-in state or `stale` flag changed (B5a). */
-  | { op: "limits-changed"; limits: Limits }
+  /** An entry's numbers, sign-in state or `stale` flag changed (B5a). With `removed`, the entry is
+   * gone (its account was removed, or its agent's CLI is no longer there): `limits` then only
+   * names it (`agent`, `source`, `accountId`) and the page drops it (G6b). */
+  | { op: "limits-changed"; limits: Limits; removed?: true }
   /** Which agents are there, or what one of them can do, changed: read `agents.get` again (B7). */
   | { op: "agents-changed" };
 

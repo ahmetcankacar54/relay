@@ -2739,6 +2739,67 @@ fn elsewhere(native_id: &str, title: &str, updated_at: i64) -> ExternalSession {
 }
 
 #[test]
+fn an_agent_runs_one_listing_at_a_time_and_a_call_again_is_answered_with_it() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("store"), LockBy::Cli).unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut codex =
+        ElsewhereProvider::new(Agent::Codex, Ok(vec![elsewhere("ext-1", "Listed", 1_000)]));
+    codex.hold = Some(Mutex::new(held));
+    let codex = Arc::new(codex);
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, Arc::clone(&codex) as Arc<dyn Provider>);
+    let engine = Engine::new(store, providers).unwrap();
+    engine.set_external_wait(Duration::from_millis(200));
+
+    let project = |name: &str| {
+        let folder = tmp.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        engine
+            .call(
+                &desktop(),
+                "project.add",
+                json!({ "path": folder.to_string_lossy() }),
+            )
+            .unwrap()["project"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (first, second) = (project("one"), project("two"));
+    let list = |project_id: &str| {
+        engine
+            .call(
+                &desktop(),
+                "external.list",
+                json!({ "projectId": project_id }),
+            )
+            .unwrap()
+    };
+    let asked = || codex.folders.lock().unwrap().len();
+
+    // The listing does not answer within the wait: the agent is named, and it goes on.
+    assert_eq!(list(&first)["failed"], json!(["codex"]));
+    assert_eq!(asked(), 1);
+    // Asked again meanwhile, for the same folder or another: no second listing starts.
+    assert_eq!(list(&first)["failed"], json!(["codex"]));
+    assert_eq!(list(&second)["failed"], json!(["codex"]));
+    assert_eq!(asked(), 1);
+
+    // Once it is over, the other folder's listing runs, and then a call answers at once.
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while asked() < 2 {
+        assert!(Instant::now() < deadline, "the second listing never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let listed = list(&first);
+    assert_eq!(listed["failed"], json!([]));
+    assert_eq!(listed["sessions"][0]["nativeId"], "ext-1");
+    engine.shutdown();
+}
+
+#[test]
 fn sessions_started_elsewhere_are_listed_and_imported_on_the_desktop_only() {
     let tmp = tempdir().unwrap();
     let store = Store::open(&tmp.path().join("store"), LockBy::Cli).unwrap();

@@ -35,7 +35,7 @@ pub use crate::providers::agy_usage::{USAGE_EVERY, USAGE_WAIT};
 pub use crate::providers::diff::build_file_diff;
 use crate::providers::diff::{REPLACES_FILE, TextKind, exact_file_diff, may_replace_file};
 use crate::providers::push_kept;
-use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
+use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError, stop_cuts_writes};
 
 /// ACP protocol version spoken by this provider.
 const PROTOCOL_VERSION: u64 = 1;
@@ -71,6 +71,13 @@ const SIGNED_OUT_TEXT: &str =
 const MODE_MISMATCH_TEXT: &str = "Antigravity did not switch to the access mode you chose.";
 const UNKNOWN_ASK_MODE_TEXT: &str =
     "Relay could not tell which Antigravity mode asks before acting, so the turn did not start.";
+const MODE_UNCONFIRMED_TEXT: &str = "Antigravity did not say that it switched to the access mode you chose, so the turn did not start.";
+/// How long the notice of the mode a successful `session/set_mode` switched to is waited for
+/// once more when it did not come with the answer.
+const MODE_NOTICE_WAIT: Duration = Duration::from_secs(2);
+/// The modes Relay sets for the other accesses (see [`target_mode_id`]): none of them asks before
+/// everything, so none is taken for `ask`.
+const NOT_ASKING_MODES: &[&str] = &["plan", "accept-edits", "auto"];
 
 /// Capabilities advertised by the agent in `initialize`.
 #[derive(Clone, Debug, Default)]
@@ -513,7 +520,9 @@ impl AntigravityProvider {
                 data.as_ref(),
                 fallback,
             )),
-            RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) => {
+            // A write the turn's Stop cut short leaves a message that may still be written: the
+            // process is not used again.
+            RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) | RpcError::Stopped => {
                 self.reset_process(thread_id, handle, guard);
                 TurnEnd::Failed(Failure {
                     class: FailureClass::Transport,
@@ -724,6 +733,8 @@ impl Provider for AntigravityProvider {
         if stop.is_set() {
             return TurnEnd::Interrupted;
         }
+        // Every write this turn makes to its `agy acp` stops waiting at Stop.
+        let _writes = stop_cuts_writes(stop);
 
         if request.options.access == AccessMode::Refuse {
             return TurnEnd::Failed(Failure {
@@ -889,8 +900,12 @@ impl Provider for AntigravityProvider {
                     let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.session_id = Some(id.clone());
                     update_modes_and_models(&mut st, &result, true);
-                    // The mode a new session starts in is the agent's default: that is `ask`.
-                    st.ask_mode = st.current_mode.clone().or_else(|| mode_seen.clone());
+                    // The mode a new session starts in stands for `ask` only when the agent's own
+                    // list says it is its asking mode ([`asking_mode`]); else the one it marks as
+                    // default is taken below, or none.
+                    let starting = st.current_mode.clone().or_else(|| mode_seen.clone());
+                    st.ask_mode =
+                        starting.filter(|mode| asking_mode(mode, st.default_mode.as_deref()));
                     if let Some(m) = mode_seen {
                         st.current_mode = Some(m);
                     }
@@ -909,10 +924,14 @@ impl Provider for AntigravityProvider {
         let recorded_ask = request.native_record.as_deref().and_then(parse_ask_mode);
         let ask_mode = {
             let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            let marked = st
+                .default_mode
+                .clone()
+                .filter(|mode| asking_mode(mode, Some(mode)));
             let ask = recorded_ask
                 .clone()
                 .or_else(|| st.ask_mode.clone())
-                .or_else(|| st.default_mode.clone());
+                .or(marked);
             st.ask_mode.clone_from(&ask);
             ask
         };
@@ -931,9 +950,16 @@ impl Provider for AntigravityProvider {
 
         // Before every prompt the session is put in the turn's mode, and what the agent reports
         // back must be that mode. Notifications left from before are read first so they are not
-        // taken for the answer.
+        // taken for the answer; what they say is still the mode the agent was last in.
         let mut stale_mode: Option<String> = None;
         drain_setup_queue(&handle.rpc, Some(&mut stale_mode));
+        let reported_before = {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = stale_mode {
+                st.current_mode = Some(m);
+            }
+            st.current_mode.clone()
+        };
         let mut mode_seen: Option<String> = None;
         let params = json!({
             "sessionId": session_id,
@@ -948,14 +974,45 @@ impl Provider for AntigravityProvider {
             Some(&mut mode_seen),
         ) {
             Ok(_) => {
+                let seen = match mode_seen {
+                    Some(seen) => Some(seen),
+                    // The agent last said it is in that mode, and may say nothing when it stays.
+                    None if reported_before.as_deref() == Some(mode_id.as_str()) => {
+                        Some(mode_id.clone())
+                    }
+                    // Otherwise its notice is waited for once more.
+                    None => match wait_for_mode_notice(&handle.rpc, MODE_NOTICE_WAIT, stop) {
+                        Ok(seen) => seen,
+                        Err(CallAbort::Stopped) => {
+                            self.reset_process(&request.thread.id, &handle, &mut slot_guard);
+                            return TurnEnd::Interrupted;
+                        }
+                        Err(CallAbort::Rpc(err)) => {
+                            return self.fail_rpc(
+                                &request.thread.id,
+                                &handle,
+                                &mut slot_guard,
+                                err,
+                                "Antigravity refused the requested access mode.",
+                            );
+                        }
+                    },
+                };
                 let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(seen) = mode_seen.as_deref()
-                    && seen != mode_id
-                {
-                    st.current_mode = Some(seen.to_owned());
-                    return TurnEnd::Failed(mode_mismatch());
+                match seen {
+                    Some(seen) if seen == mode_id => st.current_mode = Some(seen),
+                    Some(seen) => {
+                        st.current_mode = Some(seen);
+                        return TurnEnd::Failed(mode_mismatch());
+                    }
+                    None => {
+                        return TurnEnd::Failed(Failure {
+                            class: FailureClass::Provider,
+                            text: MODE_UNCONFIRMED_TEXT.to_owned(),
+                            resets_at: None,
+                        });
+                    }
                 }
-                st.current_mode = Some(mode_id.clone());
             }
             Err(CallAbort::Stopped) => {
                 self.reset_process(&request.thread.id, &handle, &mut slot_guard);
@@ -1067,6 +1124,10 @@ impl Provider for AntigravityProvider {
         });
         let mut prompt_pending = match handle.rpc.start_request("session/prompt", prompt_params) {
             Ok(pending) => pending,
+            Err(RpcError::Stopped) => {
+                self.reset_process(&request.thread.id, &handle, &mut slot_guard);
+                return TurnEnd::Interrupted;
+            }
             Err(err) => {
                 return self.fail_rpc(
                     &request.thread.id,
@@ -1335,7 +1396,10 @@ fn call_while_draining(
     stop: Option<&Stop>,
     mut latest_mode: Option<&mut Option<String>>,
 ) -> Result<Value, CallAbort> {
-    let mut pending = rpc.start_request(method, params).map_err(CallAbort::Rpc)?;
+    let mut pending = rpc.start_request(method, params).map_err(|err| match err {
+        RpcError::Stopped => CallAbort::Stopped,
+        other => CallAbort::Rpc(other),
+    })?;
     let deadline = Instant::now() + timeout;
 
     loop {
@@ -1552,6 +1616,48 @@ fn marked_default_mode(modes: &[Value]) -> Option<String> {
         .or_else(|| modes.iter().filter_map(id).find(|mode| mode == "default"))
 }
 
+/// Whether `mode` is the agent's asking mode by its own word: the mode it marks as its default
+/// (`default_mode`, as [`marked_default_mode`] reads it), and none Relay sets for another access.
+fn asking_mode(mode: &str, default_mode: Option<&str>) -> bool {
+    default_mode == Some(mode) && !NOT_ASKING_MODES.contains(&mode)
+}
+
+/// Waits up to `wait` for the agent to say which mode it is in (`current_mode_update`), answering
+/// any request of its own meanwhile as [`drain_setup_queue`] does. `None` when it said nothing.
+fn wait_for_mode_notice(
+    rpc: &RpcClient,
+    wait: Duration,
+    stop: &Stop,
+) -> Result<Option<String>, CallAbort> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if stop.is_set() {
+            return Err(CallAbort::Stopped);
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        match rpc.next(left.min(LOOP_POLL)) {
+            Incoming::Notification { method, params } => {
+                if method == "session/update"
+                    && let Some(mode) = extract_current_mode_update(&params["update"])
+                {
+                    return Ok(Some(mode));
+                }
+            }
+            Incoming::Request { id, method, .. } => {
+                let _ = rpc.respond_error(
+                    id,
+                    METHOD_NOT_FOUND,
+                    &format!("{method} is not supported by this client."),
+                );
+            }
+            Incoming::Closed(reason) => return Err(CallAbort::Rpc(RpcError::Closed(reason))),
+            Incoming::Timeout => {}
+        }
+    }
+}
+
 /// The provider's record kept with the thread: the mode that stands for `ask`.
 fn ask_mode_record(mode: &str) -> String {
     json!({ "askMode": mode }).to_string()
@@ -1631,11 +1737,14 @@ fn build_prompt_blocks(
             ),
             resets_at: None,
         })?;
-        let bytes = std::fs::read(&file.path).map_err(|err| Failure {
-            class: FailureClass::Validation,
-            text: format!("Could not read attachment `{}`: {err}", file.name),
-            resets_at: None,
-        })?;
+        let bytes =
+            crate::images::read_stored(&file.path, ANTIGRAVITY_IMAGE_MAX_BYTES).map_err(|err| {
+                Failure {
+                    class: FailureClass::Validation,
+                    text: format!("Could not read attachment `{}`: {err}", file.name),
+                    resets_at: None,
+                }
+            })?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         blocks.push(json!({
             "type": "image",
@@ -2672,6 +2781,8 @@ const PATH_FIELDS: &[&str] = &[
 
 /// The fields a diff stands for: the old and new texts of a change, under the names agents give
 /// them. One is left out of the shown raw input only when its value is a text a diff shows.
+/// `Target` and `Replacement` are the old and new text of an edit as agy 1.5.26 sends it
+/// (`{ "Path", "Replacement", "Target" }` beside the diff, seen live 2026-12-09).
 const DIFF_TEXT_FIELDS: &[&str] = &[
     "oldText",
     "old_text",
@@ -2680,6 +2791,10 @@ const DIFF_TEXT_FIELDS: &[&str] = &[
     "old_string",
     "OldString",
     "old_str",
+    "Target",
+    "target",
+    "Replacement",
+    "replacement",
     "TargetContent",
     "targetContent",
     "newText",
@@ -2990,11 +3105,13 @@ fn classify_rpc_error(err: RpcError, fallback: &str) -> Failure {
             message,
             data,
         } => classify_server_error(code, &message, data.as_ref(), fallback),
-        RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) => Failure {
-            class: FailureClass::Transport,
-            text: TRANSPORT_ENDED_TEXT.to_owned(),
-            resets_at: None,
-        },
+        RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) | RpcError::Stopped => {
+            Failure {
+                class: FailureClass::Transport,
+                text: TRANSPORT_ENDED_TEXT.to_owned(),
+                resets_at: None,
+            }
+        }
     }
 }
 
@@ -3307,6 +3424,41 @@ mod tests {
             })
         );
         assert_eq!(paths, vec!["src/a.rs"]);
+
+        // An edit as agy 1.5.26 sends it (seen live 2026-12-09): `Target` and `Replacement` are
+        // the diff's old and new text, so only the path is left of the raw input.
+        let edit = |target: &str| {
+            json!({
+                "toolCallId": "c2",
+                "kind": "edit",
+                "title": "Edit notes.txt",
+                "rawInput": {
+                    "Path": "/work/notes.txt",
+                    "Replacement": "The build is blue.",
+                    "Target": target,
+                },
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/notes.txt",
+                    "oldText": "The build is red.",
+                    "newText": "The build is blue.",
+                }],
+                "locations": [{ "path": "/work/notes.txt" }],
+            })
+        };
+        let (detail, paths) = shown(edit("The build is red."));
+        assert_eq!(
+            detail,
+            "{\n  \"Path\": \"/work/notes.txt\"\n}\n\n/work/notes.txt"
+        );
+        assert_eq!(paths, vec!["/work/notes.txt"]);
+        // A `Target` that is not the diff's text is shown.
+        let (detail, _) = shown(edit("The build is green."));
+        let raw: Value = serde_json::from_str(detail.split("\n\n").next().unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            json!({ "Path": "/work/notes.txt", "Target": "The build is green." })
+        );
 
         // Fields of a diff item beyond its path and texts are shown beside it.
         let (detail, _) = shown(json!({

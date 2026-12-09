@@ -305,6 +305,10 @@ while True:
                 "model": "gpt-5.4",
             },
         })
+        if os.path.exists(os.path.join(root, "deaf")):
+            # Stops reading its input: a large write to it blocks.
+            time.sleep(60)
+            sys.exit(0)
         continue
 
     if method == "thread/resume":
@@ -2956,6 +2960,161 @@ fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server
     );
     assert_eq!(h.pids().len(), 2);
     provider.shutdown();
+}
+
+#[test]
+fn a_server_taken_out_of_use_is_still_found_by_forget_and_by_shutdown() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.set_clean_mode("refuse");
+    let provider = Arc::new(h.provider());
+
+    // Another thread's turn is running on the same server.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let held_tx = Mutex::new(held_tx);
+    let mut other_sink = RecordingSink::new();
+    other_sink.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Append(_, AppendField::Text, c) if c == "holding") {
+            let _ = held_tx.lock().unwrap().send(());
+        }
+    }));
+    let other_req = h.request("hold", None, AccessMode::Read);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(&provider);
+    let other = thread::spawn(move || {
+        let end = prov.run_turn(&other_req, &other_sink, &Stop::new());
+        let _ = done_tx.send(end);
+    });
+    held_rx
+        .recv_timeout(WAIT)
+        .expect("the other turn never ran");
+
+    // A stopped turn whose clean is refused takes the server out of use, its command running.
+    let stop = Stop::new();
+    let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    assert_eq!(end, TurnEnd::Interrupted);
+    let native = native_of(&sink);
+    let server = h.pids()[0].clone();
+    let bg = h.bg_pids()[0].clone();
+    assert!(process_alive(&bg));
+
+    // Removing the stopped thread still asks that server to end what the thread left running.
+    h.set_clean_mode("");
+    let before = h.cleans().len();
+    provider.forget_thread(&native);
+    let cleans = h.cleans();
+    assert_eq!(cleans.len(), before + 1, "{cleans:?}");
+    assert_eq!(cleans[before]["params"]["threadId"], native.as_str());
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg)
+    });
+    assert!(process_alive(&server));
+    assert!(done_rx.try_recv().is_err(), "the other turn was ended");
+
+    // Shutting down ends that server too, with the turn that still ran on it.
+    provider.shutdown();
+    let end = done_rx
+        .recv_timeout(WAIT)
+        .expect("the other turn outlived the shutdown");
+    assert_ne!(end, TurnEnd::Completed);
+    other.join().unwrap();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
+}
+
+impl Harness {
+    /// After `thread/start` the stand-in reads nothing more.
+    fn make_deaf(&self) {
+        std::fs::write(self.root().join("deaf"), "").unwrap();
+    }
+
+    /// A request whose `turn/start` is larger than a pipe holds, so its write cannot finish on a
+    /// server that does not read.
+    fn large_request(&self) -> TurnRequest {
+        self.request(
+            &format!("large {}", "x".repeat(4 << 20)),
+            None,
+            AccessMode::Read,
+        )
+    }
+}
+
+/// Runs `request` on a thread of its own; its end arrives on the returned channel.
+fn run_in_background(
+    provider: &Arc<CodexProvider>,
+    request: TurnRequest,
+    stop: &Stop,
+) -> std::sync::mpsc::Receiver<TurnEnd> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(provider);
+    let stop = stop.clone();
+    thread::spawn(move || {
+        let _ = done_tx.send(prov.run_turn(&request, &RecordingSink::new(), &stop));
+    });
+    done_rx
+}
+
+#[test]
+fn stop_ends_a_turn_whose_turn_start_the_server_never_reads() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.make_deaf();
+    let provider = Arc::new(h.provider());
+    let stop = Stop::new();
+    let done_rx = run_in_background(&provider, h.large_request(), &stop);
+    wait_for("thread/start", WAIT, || {
+        h.sent().iter().any(|m| m["method"] == "thread/start")
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(done_rx.try_recv().is_err(), "the turn ended before Stop");
+
+    let started = Instant::now();
+    stop.set();
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Stop was held up by the write to the server");
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(started.elapsed() < STOP_GRACE, "{:?}", started.elapsed());
+    let pids = h.pids();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        pids.iter().all(|p| !process_alive(p))
+    });
+    provider.shutdown();
+}
+
+#[test]
+fn shutdown_ends_a_turn_whose_turn_start_the_server_never_reads() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    h.make_deaf();
+    let provider = Arc::new(h.provider());
+    let done_rx = run_in_background(&provider, h.large_request(), &Stop::new());
+    wait_for("thread/start", WAIT, || {
+        h.sent().iter().any(|m| m["method"] == "thread/start")
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "the turn ended before the shutdown"
+    );
+
+    let started = Instant::now();
+    provider.shutdown();
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the shutdown was held up by the write to the server");
+    assert_ne!(end, TurnEnd::Completed);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let pids = h.pids();
+    wait_for("the server to end", Duration::from_secs(5), || {
+        pids.iter().all(|p| !process_alive(p))
+    });
 }
 
 #[test]

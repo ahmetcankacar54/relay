@@ -3,6 +3,9 @@
 //!
 //! Nothing here resizes or re-encodes an image.
 
+use std::io::{self, Read};
+use std::path::Path;
+
 use crate::model::Agent;
 
 /// The largest image the engine takes, whatever the agent (10 MiB).
@@ -84,6 +87,24 @@ impl ImageRefusal {
             }
         }
     }
+}
+
+/// Reads an image kept on disk, at most `limit` bytes (never more than [`MAX_IMAGE_BYTES`]). A
+/// larger file, as one replaced on disk after it was taken, is refused once that much is read,
+/// never loaded whole.
+pub fn read_stored(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let limit = limit.min(MAX_IMAGE_BYTES);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("it is larger than {} MB", megabytes(limit)),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// The sentence for an image larger than `agent` takes (`limit` bytes).
@@ -347,8 +368,9 @@ fn skip_sub_blocks(b: &[u8], mut at: usize) -> Option<usize> {
 }
 
 /// GIF: the screen descriptor (the width and the height) and its colour table, then every block to
-/// the trailer: extensions (a label, then sub-blocks) and pictures (a descriptor, a colour table,
-/// an LZW code size of at most 11, then sub-blocks), each whole within the file. Anything else
+/// the trailer: extensions (a label, then sub-blocks) and pictures (a descriptor whose picture lies
+/// within the screen, a colour table, an LZW code size of at most 11, then sub-blocks), each whole
+/// within the file. The picture's data is not decoded, as no PNG's is (nor its checksums). Anything else
 /// where a block should start, a file that ends before the trailer, or bytes after it, and it is
 /// not read. Exactly one picture is a still image; more is an animation.
 fn gif_size(b: &[u8]) -> Option<Size> {
@@ -375,6 +397,17 @@ fn gif_size(b: &[u8]) -> Option<Size> {
                 at = skip_sub_blocks(b, at + 2)?;
             }
             0x2c => {
+                // The picture lies within the screen: its offset and its own size, from the
+                // descriptor, never reach past the width and height read above.
+                let (left, top) = (u16_le(b, at + 1)?, u16_le(b, at + 3)?);
+                let (own_width, own_height) = (u16_le(b, at + 5)?, u16_le(b, at + 7)?);
+                if own_width == 0
+                    || own_height == 0
+                    || left + own_width > width
+                    || top + own_height > height
+                {
+                    return None;
+                }
                 let local = *b.get(at + 9)?;
                 at += 10;
                 if local & 0x80 != 0 {

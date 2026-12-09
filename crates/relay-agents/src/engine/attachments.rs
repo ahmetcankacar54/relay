@@ -34,6 +34,8 @@ const BUDGETS: AttachmentBudgets = AttachmentBudgets {
 };
 
 const OWNED_TEXT: &str = "This image belongs to a sent message, so it cannot be removed.";
+const CHANGED_ON_DISK_TEXT: &str =
+    "This image's file was changed after it was added, so it is not read.";
 
 fn budget_text(budget: Budget) -> String {
     match budget {
@@ -206,9 +208,17 @@ impl Engine {
                 .attachment_file(&attachment.thread_id, &attachment.id);
             (attachment, path)
         };
-        match fs::read(&path) {
-            Ok(bytes) => Ok((attachment, bytes)),
+        // Read at most the image limit: a file replaced on disk since it was added (larger, or
+        // of another size than was stored) is refused, never loaded whole.
+        match images::read_stored(&path, MAX_IMAGE_BYTES) {
+            Ok(bytes) if i64::try_from(bytes.len()).ok() == Some(attachment.bytes) => {
+                Ok((attachment, bytes))
+            }
+            Ok(_) => Err(EngineError::Invalid(CHANGED_ON_DISK_TEXT.to_owned())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Err(EngineError::NotFound),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                Err(EngineError::Invalid(CHANGED_ON_DISK_TEXT.to_owned()))
+            }
             Err(err) => Err(EngineError::Io(err)),
         }
     }

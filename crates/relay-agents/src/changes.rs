@@ -60,7 +60,7 @@ pub struct Changes {
     /// nothing was read.
     pub hidden: bool,
     pub files: Vec<ChangedFile>,
-    /// Unified diff against `HEAD` (or of the work tree when there is no `HEAD`).
+    /// Unified diff against `HEAD` (or against the empty tree when there is no commit yet).
     pub diff: String,
     /// A cap or the time limit cut something.
     pub truncated: bool,
@@ -137,11 +137,13 @@ impl Git {
         else {
             return Run::Late;
         };
+        let deadline = Instant::now() + left;
         let mut git_dir = OsString::from("--git-dir=");
         git_dir.push(self.folder.join(".git"));
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.folder);
-        let spawned = Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        command
             .arg(git_dir)
             .arg(work_tree)
             .arg("--no-pager")
@@ -152,14 +154,18 @@ impl Git {
             .envs(&self.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = spawned else {
+            .stderr(Stdio::null());
+        // In a group of its own, so whatever git starts ends with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let Ok(mut child) = command.spawn() else {
             return Run::Failed;
         };
         let Some(pipe) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            end_group(&mut child);
             return Run::Failed;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -172,18 +178,51 @@ impl Git {
         let cut = read.as_ref().is_some_and(|bytes| bytes.len() > cap);
         // Whatever it still wanted to print is not wanted.
         if cut || read.is_none() {
-            let _ = child.kill();
+            end_group(&mut child);
         }
-        let done = child.wait();
+        // The deadline covers git's whole run: one that is still running once its output ended
+        // is ended at the deadline too.
+        let done = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    end_group(&mut child);
+                    break None;
+                }
+                Err(_) => {
+                    end_group(&mut child);
+                    break child.try_wait().ok().flatten();
+                }
+            }
+        };
         let Some(mut bytes) = read else {
             return Run::Late;
         };
-        if !cut && !done.is_ok_and(|status| status.success()) {
-            return Run::Failed;
+        if cut {
+            bytes.truncate(cap);
+            return Run::Done(bytes, true);
         }
-        bytes.truncate(cap);
-        Run::Done(bytes, cut)
+        match done {
+            Some(status) if status.success() => Run::Done(bytes, false),
+            Some(_) => Run::Failed,
+            None => Run::Late,
+        }
     }
+}
+
+/// Ends `child` and everything in its process group at once, and reaps it.
+fn end_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: killpg only sends a signal; the group is the one this child was started in.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Whether a folder may be read, and the git to read it with.
@@ -313,10 +352,27 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
         Run::Late => return late(out),
     }
 
-    let base: &[&str] = if has_head {
-        &["diff", "HEAD"]
+    // Without a commit yet, the work tree is compared with the empty tree, so what is staged
+    // shows as added, with its patch and counts (a plain `git diff` would compare it with the
+    // index and show nothing of it).
+    let empty_tree = if has_head {
+        None
     } else {
-        &["diff"]
+        match git.run(GUARDS, &["hash-object", "-t", "tree", "--stdin"], 256) {
+            Run::Done(bytes, false) => {
+                let id = String::from_utf8_lossy(&bytes).trim().to_owned();
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Changes::hidden();
+                }
+                Some(id)
+            }
+            Run::Late => return late(out),
+            _ => return Changes::hidden(),
+        }
+    };
+    let base: Vec<&str> = match &empty_tree {
+        None => vec!["diff", "HEAD"],
+        Some(tree) => vec!["diff", tree.as_str()],
     };
     let shape = || base.iter().chain(SHAPE).chain(&["--find-renames"]).copied();
     let numstat: Vec<&str> = shape().chain(["--numstat", "-z"]).collect();

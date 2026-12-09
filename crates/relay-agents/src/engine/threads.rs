@@ -291,10 +291,14 @@ impl Engine {
         query: &str,
         limit: usize,
     ) -> Result<SearchHits, EngineError> {
-        let core = self.lock_core();
-        let hidden: Vec<String> = core.removing.iter().cloned().collect();
+        // The query runs on the store's read-only connection, outside the engine's lock.
+        let (searcher, hidden) = {
+            let core = self.lock_core();
+            let hidden: Vec<String> = core.removing.iter().cloned().collect();
+            (core.store()?.searcher(), hidden)
+        };
         let phone_only = matches!(caller, Caller::Device { .. });
-        core.store()?
+        searcher
             .search(query, limit, phone_only, &hidden)
             .map_err(map_store_err)
     }

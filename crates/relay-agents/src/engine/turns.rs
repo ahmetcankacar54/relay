@@ -19,7 +19,8 @@ use super::messages::{
 };
 use super::threads::load_visible_thread;
 use super::{
-    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT, map_store_err,
+    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT,
+    map_store_err, same_provider,
 };
 
 pub(super) struct ActiveTurn {
@@ -35,8 +36,15 @@ pub(super) struct ActiveTurn {
     pub(super) stop_requested: bool,
     pub(super) stop_deadline: Option<Instant>,
     pub(super) keys: HashMap<String, String>,
+    /// The turn's items kept in memory, by id; one that is done may be let go of
+    /// ([`LIVE_ITEMS_BYTES`](super::LIVE_ITEMS_BYTES)) and is read back from the store if the
+    /// provider changes it again.
     pub(super) items: HashMap<String, LiveItem>,
     pub(super) item_order: Vec<String>,
+    /// The weights of `items` together.
+    pub(super) live_bytes: usize,
+    /// The tool calls let go of from `items`, with the paths of their diffs, for the summary.
+    pub(super) shed_tools: HashMap<String, Vec<String>>,
     pub(super) pending_approvals: HashMap<String, Reply<ApprovalAnswer>>,
     pub(super) pending_questions: HashMap<String, Reply<String>>,
     pub(super) usage: Option<TurnUsage>,
@@ -94,6 +102,27 @@ impl Engine {
         thread_id: &str,
         token: u64,
     ) -> Vec<TurnLaunch> {
+        self.fail_turn_locked(
+            core,
+            thread_id,
+            token,
+            Failure {
+                class: FailureClass::Unknown,
+                text: STORAGE_ERROR_TEXT.to_owned(),
+                resets_at: None,
+            },
+        )
+    }
+
+    /// Ends the running turn `token` of `thread_id` as failed with `failure`: its provider is
+    /// told to stop, and what waits for the owner is dropped.
+    pub(super) fn fail_turn_locked(
+        &self,
+        core: &mut Core,
+        thread_id: &str,
+        token: u64,
+        failure: Failure,
+    ) -> Vec<TurnLaunch> {
         if let Some(active) = core.running.get_mut(thread_id)
             && active.token == token
         {
@@ -101,16 +130,7 @@ impl Engine {
             active.pending_approvals.clear();
             active.pending_questions.clear();
         }
-        self.finish_turn_locked(
-            core,
-            thread_id,
-            token,
-            TurnEnd::Failed(Failure {
-                class: FailureClass::Unknown,
-                text: STORAGE_ERROR_TEXT.to_owned(),
-                resets_at: None,
-            }),
-        )
+        self.finish_turn_locked(core, thread_id, token, TurnEnd::Failed(failure))
     }
 
     fn finish_turn(&self, thread_id: &str, token: u64, end: TurnEnd) {
@@ -210,7 +230,14 @@ impl Engine {
         // A turn that hit a limit or found its account signed out says so beside the session
         // before the next reading does.
         if let TurnEnd::Failed(failure) = &end {
-            core.limits_turn_failed(&active.thread, failure);
+            // A turn of a provider replaced while it ran says nothing about the CLI that runs
+            // the agent's turns now.
+            let current = core.workers.get(&token).is_none_or(|worker| {
+                core.providers
+                    .get(&active.thread.agent)
+                    .is_some_and(|now| same_provider(now, worker))
+            });
+            core.limits_turn_failed(&active.thread, failure, current);
         }
 
         self.turn_done.notify_all();
@@ -439,14 +466,21 @@ fn save_turn_end(
     let mut files: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for item_id in &active.item_order {
-        if let Some(live) = active.items.get(item_id)
-            && let ItemKind::ToolCall { diffs, .. } = &live.item.kind
-        {
-            steps = steps.saturating_add(1);
-            for diff in diffs {
-                if seen_files.insert(diff.path.clone()) {
-                    files.push(diff.path.clone());
-                }
+        let paths: Vec<&String> = match active.items.get(item_id) {
+            Some(live) => match &live.item.kind {
+                ItemKind::ToolCall { diffs, .. } => diffs.iter().map(|d| &d.path).collect(),
+                _ => continue,
+            },
+            // A tool call let go of from memory still counts, with the files it changed.
+            None => match active.shed_tools.get(item_id) {
+                Some(paths) => paths.iter().collect(),
+                None => continue,
+            },
+        };
+        steps = steps.saturating_add(1);
+        for path in paths {
+            if seen_files.insert(path.clone()) {
+                files.push(path.clone());
             }
         }
     }
@@ -533,7 +567,7 @@ fn fail_turn_start_locked(
     failure: Failure,
     shown: bool,
 ) -> Option<Message> {
-    core.limits_turn_failed(&thread, &failure);
+    core.limits_turn_failed(&thread, &failure, true);
     halt_full(core, &thread.id);
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
@@ -721,6 +755,8 @@ pub(super) fn start_turn_locked(
             keys: HashMap::new(),
             items: HashMap::new(),
             item_order: Vec::new(),
+            live_bytes: 0,
+            shed_tools: HashMap::new(),
             pending_approvals: HashMap::new(),
             pending_questions: HashMap::new(),
             usage: None,
