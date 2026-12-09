@@ -791,13 +791,21 @@ fn an_unknown_thread_or_a_dead_server_gives_nothing() {
     assert_eq!(transcript(&shelf.exe, shelf.env("whole"), "missing"), None);
     assert!(!shelf.runs());
 
+    // A server that dies is seen as gone at once: neither call waits out the 20 s a listing or
+    // a reading may take in all (`BROWSE` in codex_app.rs), which a call that missed the death
+    // would. Each is held to half of that, so a slow machine is not mistaken for that fault.
+    let not_waited_out = Duration::from_secs(10);
     let shelf = Shelf::new();
     let started = Instant::now();
     assert_eq!(sessions(&shelf.exe, shelf.env("dies")), Vec::new());
+    let took = started.elapsed();
+    assert!(took < not_waited_out, "the listing took {took:?}");
     assert!(!shelf.runs());
+    let started = Instant::now();
     assert_eq!(transcript(&shelf.exe, shelf.env("dies"), "thread-1"), None);
+    let took = started.elapsed();
+    assert!(took < not_waited_out, "the reading took {took:?}");
     assert!(!shelf.runs());
-    assert!(started.elapsed() < Duration::from_secs(5));
 
     // A page that fails leaves no half list behind.
     let shelf = Shelf::new();

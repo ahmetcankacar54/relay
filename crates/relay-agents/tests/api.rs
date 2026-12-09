@@ -1559,8 +1559,11 @@ fn replay_since_events_resync_after_5000_ops_and_other_epoch_and_lagging_subscri
     };
     assert_eq!(engine.since(&desktop(), &other_epoch), Replay::Resync);
 
-    // Current cursor -> empty Events.
+    // Current cursor -> empty Events. A device comes in here too: a replay starts at its snapshot.
     let c0 = engine.cursor();
+    engine
+        .call(&device("dev-1"), "state.get", json!({}))
+        .unwrap();
     assert_eq!(engine.since(&desktop(), &c0), Replay::Events(vec![]));
 
     // A few ops -> since returns exact events; device sees nothing while phone=false.
@@ -2532,7 +2535,11 @@ fn replay_since_for_device_omits_hidden_project_updates_and_delivers_phone_off_r
         .unwrap()
         .to_owned();
 
-    let cursor_while_on = engine.cursor();
+    // The device's own snapshot: a replay starts no earlier.
+    let snapshot = engine
+        .call(&device("dev-1"), "state.get", json!({}))
+        .unwrap();
+    let cursor_while_on: Cursor = serde_json::from_value(snapshot["cursor"].clone()).unwrap();
 
     // Update thread while phone is on, then turn phone off.
     engine

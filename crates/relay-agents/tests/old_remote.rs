@@ -108,6 +108,13 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
             "id": "old-codex", "agent": "codex", "folder": open, "read_only": false,
             "title": "Again", "updated_at": 8, "messages": [],
         },
+        // Another old session of a conversation a thread already carries: nothing comes in, and
+        // it is counted as already here.
+        {
+            "id": "old-codex-copy", "agent": "codex", "folder": open, "read_only": false,
+            "title": "Copy", "native": "codex-native-1", "updated_at": 9,
+            "messages": [{ "role": "user", "text": "Not brought in", "at": 1 }],
+        },
     ])
     .to_string();
 
@@ -116,7 +123,8 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
         done,
         OldRemoteImport {
             imported: 2,
-            skipped: 2
+            skipped: 2,
+            already: 1,
         }
     );
 
@@ -191,6 +199,8 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
         .unwrap();
     let again = engine.import_old_remote_sessions(&old).unwrap();
     assert_eq!(again.imported, 0);
+    // The copy was recorded against the thread the first time: it is not counted again.
+    assert_eq!(again.already, 0);
     let desk = engine
         .call(&Caller::Desktop, "state.get", json!({}))
         .unwrap();
@@ -204,7 +214,8 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
         engine.import_old_remote_sessions("{ not json").unwrap(),
         OldRemoteImport {
             imported: 0,
-            skipped: 1
+            skipped: 1,
+            already: 0,
         }
     );
     assert_eq!(

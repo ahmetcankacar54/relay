@@ -21,7 +21,8 @@ const FULL_NOT_ON_DEVICE_TEXT: &str = "Full access is not allowed from this devi
 /// Why a message a phone queued waits and does not run: the session is not open to phones now.
 pub const HELD_HIDDEN_TEXT: &str = "A message sent from a phone waits here and does not run, because this session is not open to phones now. Remove it, or open the session to phones again.";
 /// Why a message a phone queued waits and does not run: it asks for full access, which that
-/// phone may not use now.
+/// phone may not use now. Also said for a message whose full access a phone confirmed that is
+/// not paired any more or may not use full access now.
 pub const HELD_FULL_TEXT: &str = "A message sent from a phone asks for full access, which that phone may not use now, so it waits here and does not run. Remove it, or let that phone use full access.";
 /// Why a message a phone queued failed without running: the phone is not paired any more.
 pub const SENDER_GONE_TEXT: &str =
@@ -213,7 +214,7 @@ impl Engine {
             // The owner chose full access for this very message just now: it starts without a
             // new confirmation, unless its queue halts before it runs.
             if stored_msg.options.access == AccessMode::Full {
-                confirm_full(&mut core, thread_id, &stored_msg.id);
+                confirm_full(&mut core, thread_id, &stored_msg.id, caller);
             }
 
             // From here on the message is stored, and the send has succeeded whatever follows: a
@@ -300,7 +301,7 @@ impl Engine {
                     Some(next)
                         if next.id == confirmed && next.options.access == AccessMode::Full =>
                     {
-                        confirm_full(&mut core, thread_id, confirmed);
+                        confirm_full(&mut core, thread_id, confirmed, caller);
                     }
                     _ => return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned())),
                 }
@@ -418,21 +419,56 @@ fn save_thread(core: &Core, thread: &Thread) -> Result<Thread, EngineError> {
 }
 
 /// Whether `message` may start only once the owner confirms full access for it again: it asks
-/// for full access and was not confirmed since its queue last halted.
+/// for full access and was not confirmed since its queue last halted, or the paired device that
+/// confirmed it is not paired any more or may not use full access now ([`confirmation_lost`]).
 pub(super) fn needs_full_confirmation(core: &Core, message: &Message) -> bool {
-    message.options.access == AccessMode::Full
-        && !core
-            .full_confirmed
-            .get(&message.thread_id)
-            .is_some_and(|ids| ids.contains(&message.id))
+    if message.options.access != AccessMode::Full {
+        return false;
+    }
+    match core
+        .full_confirmed
+        .get(&message.thread_id)
+        .and_then(|ids| ids.get(&message.id))
+    {
+        None => true,
+        Some(by) => !confirmation_counts(core, by.as_deref()),
+    }
 }
 
-/// The owner confirmed full access for this waiting message.
-fn confirm_full(core: &mut Core, thread_id: &str, message_id: &str) {
+/// Whether a confirmation of full access made by `by` (a paired device's id; `None`: the
+/// desktop) still counts now: the desktop's always, a device's while that device keeps its right
+/// to act and may use full access.
+fn confirmation_counts(core: &Core, by: Option<&str>) -> bool {
+    let Some(device_id) = by else {
+        return true;
+    };
+    core.device_allowed(&Caller::Device {
+        id: device_id.to_owned(),
+    }) && core.policy.full_on_phone(device_id)
+}
+
+/// Whether `message` was confirmed for full access by a paired device whose confirmation no
+/// longer counts ([`confirmation_counts`]).
+fn confirmation_lost(core: &Core, message: &Message) -> bool {
+    message.options.access == AccessMode::Full
+        && core
+            .full_confirmed
+            .get(&message.thread_id)
+            .and_then(|ids| ids.get(&message.id))
+            .is_some_and(|by| !confirmation_counts(core, by.as_deref()))
+}
+
+/// `caller` confirmed full access for this waiting message: the confirmation remembers which
+/// paired device made it, if any.
+fn confirm_full(core: &mut Core, thread_id: &str, message_id: &str, caller: &Caller) {
+    let by = match caller {
+        Caller::Desktop => None,
+        Caller::Device { id } => Some(id.clone()),
+    };
     core.full_confirmed
         .entry(thread_id.to_owned())
         .or_default()
-        .insert(message_id.to_owned());
+        .insert(message_id.to_owned(), by);
 }
 
 /// The thread's queue halted (a turn failed or was stopped, a start failed, a wait for a slot was
@@ -569,7 +605,8 @@ fn peek_next_allowed_queued_message(
 
 /// The waiting message that starts next. One whose phone is not paired any more fails on the way;
 /// one a phone queued that may not start now stops the queue there (`None`), and the thread says
-/// why.
+/// why. So does one whose full access was confirmed by a paired device that is not paired any
+/// more or may not use full access now: that confirmation is gone, and it needs a new one.
 pub(super) fn take_next_allowed_queued_message(
     core: &mut Core,
     thread: &Thread,
@@ -577,6 +614,11 @@ pub(super) fn take_next_allowed_queued_message(
     let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
     for msg in queued {
         match verdict(core, thread, &msg)? {
+            Verdict::Run if confirmation_lost(core, &msg) => {
+                full_started(core, &thread.id, &msg.id);
+                hold_queued_message(core, thread, &msg, HELD_FULL_TEXT)?;
+                return Ok(None);
+            }
             Verdict::Run => return Ok(Some(msg)),
             Verdict::Hold(why) => {
                 hold_queued_message(core, thread, &msg, why)?;

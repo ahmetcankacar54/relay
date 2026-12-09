@@ -57,9 +57,32 @@ fn overlaps(folder: &Path, data: &[PathBuf]) -> bool {
         .any(|data| folder.starts_with(data) || data.starts_with(folder))
 }
 
-/// A folder as it resolves now, every link followed; the path as given when it does not resolve.
+/// A folder as it resolves now, every link followed. One that does not exist (yet) resolves as its
+/// longest existing ancestor, every link followed, with the rest appended as given: a folder not
+/// made yet under a linked parent (`/var` is `/private/var`) is still seen where it would be.
 fn resolved(folder: &Path) -> PathBuf {
-    std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
+    if let Ok(real) = std::fs::canonicalize(folder) {
+        return real;
+    }
+    let mut rest = Vec::new();
+    let mut ancestor = folder;
+    loop {
+        let Some(name) = ancestor.file_name() else {
+            // Nothing of it exists (or it ends in `..`): the path as given.
+            return folder.to_path_buf();
+        };
+        rest.push(name.to_owned());
+        let Some(parent) = ancestor.parent() else {
+            return folder.to_path_buf();
+        };
+        ancestor = parent;
+        if let Ok(mut real) = std::fs::canonicalize(ancestor) {
+            for name in rest.iter().rev() {
+                real.push(name);
+            }
+            return real;
+        }
+    }
 }
 
 impl Core {
@@ -310,11 +333,40 @@ impl Engine {
     /// this store): no project may be it, hold it or lie inside it, for any caller, and a project
     /// whose folder comes to overlap it is not used. A host that serves paired devices names it
     /// before it serves them; it may name more than one.
+    ///
+    /// A project open to phones whose folder (resolved now) is, holds or lies inside it, opened
+    /// before this rule or before its folder came to overlap, is closed to phones here: devices
+    /// learn that it and its threads are gone.
     pub fn set_data_folder(&self, folder: &Path) {
         let folder = resolved(folder);
         let mut core = self.lock_core();
         if !core.data_folders.contains(&folder) {
             core.data_folders.push(folder);
+        }
+        let open: Vec<(String, String)> = match core
+            .store()
+            .and_then(|store| store.projects().map_err(map_store_err))
+        {
+            Ok(projects) => projects
+                .into_iter()
+                .filter(|project| project.phone)
+                .map(|project| (project.id, project.path))
+                .collect(),
+            Err(err) => {
+                eprintln!(
+                    "Relay could not check which projects open to phones overlap its data folder: {err}"
+                );
+                return;
+            }
+        };
+        for (id, path) in open {
+            if core.overlaps_data_folder(Path::new(&path))
+                && let Err(err) = core.close_to_phones(&id)
+            {
+                eprintln!(
+                    "Relay could not close a project whose folder overlaps its data folder to phones: {err}"
+                );
+            }
         }
     }
 }
@@ -333,5 +385,36 @@ impl Engine {
         let for_device = matches!(caller, Caller::Device { .. });
         core.checked_folder(&thread.project_id, for_device)?
             .map_err(|why| EngineError::Invalid(why.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_not_made_yet_under_a_linked_parent_resolves_where_it_would_be() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // It exists: every link followed.
+        assert_eq!(resolved(&link), real);
+        // It does not exist yet, one or more levels down: the linked parent is still followed.
+        assert_eq!(resolved(&link.join("data")), real.join("data"));
+        assert_eq!(
+            resolved(&link.join("data").join("sessions")),
+            real.join("data").join("sessions")
+        );
+        // So a folder made later inside it is seen inside it from the start.
+        let data = vec![resolved(&link.join("data"))];
+        std::fs::create_dir_all(real.join("data").join("work")).unwrap();
+        assert!(overlaps(&resolved(&link.join("data").join("work")), &data));
+        // A path that cannot be followed is taken as given.
+        let odd = link.join("missing").join("..");
+        assert_eq!(resolved(&odd), odd);
     }
 }
