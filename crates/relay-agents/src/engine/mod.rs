@@ -9,6 +9,7 @@ mod attachments;
 mod coalesce;
 mod events;
 mod external;
+mod limits;
 mod messages;
 mod projects;
 mod subscriptions;
@@ -37,12 +38,14 @@ pub use attachments::{
     ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
+pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
 pub use subscriptions::Subscription;
 
 pub(crate) use external::ImportRequest;
 
 use activity::ActivityHub;
 use coalesce::timer_loop;
+use limits::{LimitsBook, LimitsWake};
 use subscriptions::{ReplayEntry, SubscriberEntry};
 use threads::CachedModels;
 use turns::ActiveTurn;
@@ -103,6 +106,11 @@ pub trait Policy: Send + Sync {
     }
     fn full_on_phone(&self, _device_id: &str) -> bool {
         true
+    }
+    /// Whether a paired phone sees the limits of the accounts the Codex and Antigravity CLIs are
+    /// signed in with (they name those accounts).
+    fn cli_limits_on_phone(&self) -> bool {
+        false
     }
 }
 
@@ -206,6 +214,8 @@ struct Core {
     next_sweep: Instant,
     /// How long `external.list` waits for each agent.
     external_wait: Duration,
+    /// What is known of each limits entry, and what was last sent about it.
+    limits: LimitsBook,
 }
 
 impl Core {
@@ -215,6 +225,7 @@ impl Core {
         policy: Arc<dyn Policy>,
         accounts: Arc<dyn Accounts>,
         phone_projects: HashSet<String>,
+        timer: Arc<(Mutex<u64>, Condvar)>,
     ) -> Self {
         Self {
             epoch: new_id(),
@@ -244,6 +255,7 @@ impl Core {
             sweep_every: ATTACHMENT_SWEEP_EVERY,
             next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
             external_wait: crate::external::EXTERNAL_WAIT,
+            limits: LimitsBook::new(timer),
         }
     }
 
@@ -262,6 +274,11 @@ pub struct Engine {
     timer_notify: Arc<(Mutex<u64>, Condvar)>,
     /// What the host is told about running and waiting turns ([`Engine::set_activity_listener`]).
     activity: Mutex<ActivityHub>,
+    /// One read of the limits sources at a time, kept until what it read is in the book, so an
+    /// older reading never lands after a newer one. Taken before `core`, never while holding it.
+    limits_reads: Mutex<()>,
+    /// The agents whose providers told that their limits changed, not read yet.
+    limits_wake: Mutex<LimitsWake>,
 }
 
 impl Drop for Engine {
@@ -329,10 +346,13 @@ impl Engine {
                 policy,
                 accounts,
                 phone_projects,
+                Arc::clone(&timer_notify),
             )),
             turn_done: Condvar::new(),
             timer_notify: Arc::clone(&timer_notify),
             activity: Mutex::new(ActivityHub::default()),
+            limits_reads: Mutex::new(()),
+            limits_wake: Mutex::new(LimitsWake::default()),
         });
         // Every provider may say that its capabilities changed; the page learns it as
         // `agents-changed`.
@@ -340,6 +360,16 @@ impl Engine {
         let providers = unique_providers(&engine.lock_core().providers);
         for provider in providers {
             provider.on_capabilities_changed(Arc::clone(&notify));
+        }
+        // And that what its CLI says about limits changed: the page learns it as `limits-changed`.
+        let by_agent: Vec<(Agent, Arc<dyn Provider>)> = engine
+            .lock_core()
+            .providers
+            .iter()
+            .map(|(agent, provider)| (*agent, Arc::clone(provider)))
+            .collect();
+        for (agent, provider) in by_agent {
+            provider.on_limits_changed(engine.limits_notifier(agent));
         }
         let timer_engine = Arc::downgrade(&engine);
         let handle = thread::Builder::new()
@@ -467,11 +497,17 @@ impl Engine {
     }
 
     fn wake_timer(&self) {
-        let (lock, cv) = &*self.timer_notify;
-        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *generation = generation.wrapping_add(1);
-        cv.notify_all();
+        wake(&self.timer_notify);
     }
+}
+
+/// Wakes the engine's timer so it looks at its deadlines again. Safe to call with the engine's
+/// lock held: the timer never holds this one while it waits for that one.
+fn wake(timer: &(Mutex<u64>, Condvar)) {
+    let (lock, cv) = timer;
+    let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *generation = generation.wrapping_add(1);
+    cv.notify_all();
 }
 
 /// A removed thread's provider and native id, for [`forget_threads`].

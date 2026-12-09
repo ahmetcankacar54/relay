@@ -23,13 +23,15 @@ use crate::env::Env;
 use crate::external;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
-    ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
+    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, Limits, MAX_OUTPUT, MAX_TEXT,
+    Model, ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    ApprovalAnswer, CapabilitiesChanged, ExternalMessage, ExternalSession, Provider, ProviderEvent,
-    Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    ApprovalAnswer, CapabilitiesChanged, ExternalMessage, ExternalSession, LimitsChanged, Provider,
+    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
 };
+use crate::providers::agy_usage::UsageReader;
+pub use crate::providers::agy_usage::{USAGE_EVERY, USAGE_WAIT};
 pub use crate::providers::diff::build_file_diff;
 use crate::providers::diff::{REPLACES_FILE, TextKind, exact_file_diff, may_replace_file};
 use crate::providers::push_kept;
@@ -200,6 +202,8 @@ pub struct AntigravityProvider {
     prompt_image: AtomicU8,
     /// Told when a handshake changes what [`Provider::capabilities`] says about images.
     capabilities_changed: Mutex<Option<CapabilitiesChanged>>,
+    /// `agy usage`, run with this provider's CLI and child environment when asked.
+    usage: Arc<UsageReader>,
 }
 
 const IMAGES_UNKNOWN: u8 = 0;
@@ -224,6 +228,7 @@ impl AntigravityProvider {
         cancel_timeout: Duration,
         idle_timeout: Duration,
     ) -> Self {
+        let usage = UsageReader::new(exe.clone(), env.clone(), USAGE_EVERY, USAGE_WAIT);
         Self {
             exe,
             env,
@@ -239,7 +244,15 @@ impl AntigravityProvider {
             reaper: Mutex::new(None),
             prompt_image: AtomicU8::new(IMAGES_UNKNOWN),
             capabilities_changed: Mutex::new(None),
+            usage,
         }
+    }
+
+    /// The same provider, running `agy usage` at most every `every` and ending it after `wait`
+    /// (defaults [`USAGE_EVERY`] and [`USAGE_WAIT`]). Intended for tests.
+    pub fn with_usage_timing(mut self, every: Duration, wait: Duration) -> Self {
+        self.usage = UsageReader::new(self.exe.clone(), self.env.clone(), every, wait);
+        self
     }
 
     fn ensure_reaper_started(&self) {
@@ -524,6 +537,19 @@ impl Provider for AntigravityProvider {
             .capabilities_changed
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    /// What `agy usage` said last; nothing until it was asked to run ([`Provider::refresh_limits`]).
+    fn limits(&self) -> Option<Limits> {
+        Some(self.usage.entry())
+    }
+
+    fn refresh_limits(&self) {
+        self.usage.refresh();
+    }
+
+    fn on_limits_changed(&self, notify: LimitsChanged) {
+        self.usage.set_notify(notify);
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1176,6 +1202,7 @@ impl Provider for AntigravityProvider {
     }
 
     fn shutdown(&self) {
+        self.usage.shutdown();
         let handles: Vec<Arc<ProcessHandle>> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutting_down = true;

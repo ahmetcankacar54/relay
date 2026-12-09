@@ -79,6 +79,7 @@ impl TestAccounts {
                     .map(|(id, name)| AccountInfo {
                         id: id.to_owned(),
                         name: name.to_owned(),
+                        signed_in: None,
                     })
                     .collect(),
             ),
@@ -300,10 +301,12 @@ fn accounts_get_lists_all_for_desktop_and_filters_by_policy_for_device() {
             AccountInfo {
                 id: "acct-1".to_owned(),
                 name: "Personal".to_owned(),
+                signed_in: None,
             },
             AccountInfo {
                 id: "acct-2".to_owned(),
                 name: "Work".to_owned(),
+                signed_in: None,
             },
         ]
     );
@@ -325,6 +328,7 @@ fn accounts_get_lists_all_for_desktop_and_filters_by_policy_for_device() {
         vec![AccountInfo {
             id: "acct-2".to_owned(),
             name: "Work".to_owned(),
+            signed_in: None,
         }]
     );
 

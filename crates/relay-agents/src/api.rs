@@ -14,7 +14,7 @@ use crate::env::Env;
 use crate::images::{ImageRefusal, MAX_IMAGE_BYTES};
 use crate::model::{
     AccessMode, AccountInfo, Agent, ApprovalChoice, Attachment, Caller, Capabilities, Cursor, Item,
-    Message, Model, Project, Thread, TurnOptions,
+    Limits, Message, Model, Project, Thread, TurnOptions,
 };
 use crate::store::StoreError;
 
@@ -372,6 +372,20 @@ pub struct ThreadImportAnswer {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LimitsGetParams {
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// The answer to `limits.get`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LimitsGetAnswer {
+    pub limits: Vec<Limits>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QueueRemoveParams {
     thread_id: String,
     message_id: String,
@@ -634,6 +648,12 @@ impl Engine {
                     )
                     .map_err(map_engine_err)?;
                 to_json(ThreadImportAnswer { thread })
+            }
+            "limits.get" => {
+                let p: LimitsGetParams = parse_params(method, params)?;
+                // The host's and the providers' figures are read outside the engine's lock.
+                let limits = self.limits_get(caller, p.refresh).map_err(map_engine_err)?;
+                to_json(LimitsGetAnswer { limits })
             }
             "changes.get" => {
                 let p: ChangesGetParams = parse_params(method, params)?;

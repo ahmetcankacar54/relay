@@ -614,6 +614,7 @@ impl TestAccounts {
                     .map(|(id, name)| AccountInfo {
                         id: id.to_owned(),
                         name: name.to_owned(),
+                        signed_in: None,
                     })
                     .collect(),
             ),
@@ -2810,6 +2811,7 @@ fn live_claude_read_turn() {
                 vec![AccountInfo {
                     id: self.id.clone(),
                     name: self.name.clone(),
+                    signed_in: None,
                 }]
             } else {
                 Vec::new()

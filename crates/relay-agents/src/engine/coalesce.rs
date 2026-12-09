@@ -209,9 +209,15 @@ impl Engine {
             launches.extend(self.finish_turn_locked(&mut core, &tid, token, TurnEnd::Interrupted));
         }
 
-        // 4. Compute the earliest remaining deadline across dirty items, coalescing buffers,
-        //    and stopping turns.
+        // 4. Send the limits changes held back until now, and what time alone changed.
+        let limits_due = core.tick_limits(now);
+
+        // 5. Compute the earliest remaining deadline across dirty items, coalescing buffers,
+        //    stopping turns and limits entries.
         let mut next_deadline: Option<Instant> = Some(core.next_sweep);
+        if let Some(due) = limits_due {
+            next_deadline = min_deadline(next_deadline, due);
+        }
         for active in core.running.values() {
             if let Some(deadline) = active.stop_deadline {
                 next_deadline = min_deadline(next_deadline, deadline);

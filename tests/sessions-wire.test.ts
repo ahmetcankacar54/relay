@@ -605,6 +605,7 @@ const wireSamplesSchema = z.strictObject({
   attachmentGet: attachmentGetResultSchema,
   externalList: externalListResultSchema,
   threadImport: threadImportResultSchema,
+  limitsGet: limitsGetResultSchema,
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
@@ -784,8 +785,8 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
 
   assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 9);
   assert.equal(new Set(parsed.items.map((i) => i.type)).size, 9);
-  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 8);
-  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 8);
+  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 9);
+  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 9);
   // An operation without a payload is its tag alone.
   assert.deepEqual(
     parsed.ops.find((o) => o.op === "agents-changed"),

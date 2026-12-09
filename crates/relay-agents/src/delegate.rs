@@ -296,6 +296,35 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+/// One line of what `agy usage` prints (agy 1.5.27, tab-separated): a group of models, one of
+/// its windows, what is left of it ("30%", or "disabled") and when it renews (an ISO time, or
+/// nothing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyUsageRow {
+    pub group: String,
+    pub window: String,
+    pub remaining: String,
+    pub resets_at: Option<String>,
+}
+
+/// The rows of what `agy usage` printed; a line without three cells is not one.
+pub fn agy_usage_rows(stdout: &str) -> Vec<AgyUsageRow> {
+    stdout
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(|cells| cells.len() >= 3)
+        .map(|cells| AgyUsageRow {
+            group: cells[0].to_owned(),
+            window: cells[1].to_owned(),
+            remaining: cells[2].to_owned(),
+            resets_at: cells
+                .get(3)
+                .filter(|at| !at.is_empty())
+                .map(|at| (*at).to_owned()),
+        })
+        .collect()
+}
+
 /// Starts `exe` in its own process group with all three pipes, as a protocol client needs.
 pub fn spawn_piped(
     exe: &Path,
@@ -1241,17 +1270,14 @@ impl Delegates {
                 on_line: None,
             },
         );
-        let rows: Vec<Value> = done
-            .stdout
-            .lines()
-            .map(|line| line.split('\t').collect::<Vec<_>>())
-            .filter(|cells| cells.len() >= 3)
-            .map(|cells| {
+        let rows: Vec<Value> = agy_usage_rows(&done.stdout)
+            .into_iter()
+            .map(|usage| {
                 let mut row = Map::new();
-                row.insert("group".into(), json!(cells[0]));
-                row.insert("window".into(), json!(cells[1]));
-                row.insert("remaining".into(), json!(cells[2]));
-                if let Some(at) = cells.get(3).filter(|at| !at.is_empty()) {
+                row.insert("group".into(), json!(usage.group));
+                row.insert("window".into(), json!(usage.window));
+                row.insert("remaining".into(), json!(usage.remaining));
+                if let Some(at) = usage.resets_at {
                     row.insert("resetsAt".into(), json!(at));
                 }
                 Value::Object(row)
