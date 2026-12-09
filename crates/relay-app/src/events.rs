@@ -27,6 +27,8 @@ fn to_value(value: impl Serialize) -> Value {
 pub fn changed() {
     emit(MAIN, "relay:changed", Vec::new());
     emit(PANEL, "relay:changed", Vec::new());
+    // The Sessions page's Limits row reads the accounts it shows from the sessions engine.
+    crate::services::sessions::app_changed();
 }
 
 /// The main window goes to `target` (a page of src/app/routes.ts) with an optional intent.

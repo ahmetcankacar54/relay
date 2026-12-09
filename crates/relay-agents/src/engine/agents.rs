@@ -17,10 +17,12 @@ impl Engine {
     /// it started with. The provider replaced is shut down once its last such turn has ended, or
     /// at once when it has none, outside the engine's lock; until then a removed thread's session
     /// is also forgotten there. The agent's cached models are dropped, and every subscriber is
-    /// sent `agents-changed`.
+    /// sent `agents-changed`. The limits entry of the agent's CLI is read again from the new
+    /// provider, with nothing of the old one's kept.
     pub fn set_provider(&self, agent: Agent, provider: Option<Arc<dyn Provider>>) {
         if let Some(new) = &provider {
             new.on_capabilities_changed(self.capabilities_notifier());
+            new.on_limits_changed(self.limits_notifier(agent));
         }
         let shut_down: Vec<Arc<dyn Provider>> = {
             let mut core = self.lock_core();
@@ -57,6 +59,9 @@ impl Engine {
         for provider in shut_down {
             provider.shutdown();
         }
+        // The CLI's entry keeps nothing of the old CLI's sign-in: Codex starts empty again, and
+        // Antigravity shows what the new one reads.
+        self.limits_provider_replaced(agent);
     }
 
     /// What a provider calls when its capabilities changed by themselves.

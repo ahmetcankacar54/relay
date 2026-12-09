@@ -118,6 +118,7 @@ impl Accounts for OneAccount {
         vec![AccountInfo {
             id: "acct".to_owned(),
             name: "Work".to_owned(),
+            signed_in: None,
         }]
     }
 

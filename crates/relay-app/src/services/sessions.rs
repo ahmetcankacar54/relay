@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use relay_agents::accounts::AccountUsageView;
 use relay_agents::engine::{Accounts, DefaultPolicy, Engine, Subscription, SubscriptionEnded};
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller};
@@ -23,7 +25,9 @@ use relay_core::host::{AppPaths, FileDialog};
 use relay_core::process_lock::LockBy;
 use relay_core::relay_cli_path::bundled_relay_cli;
 use relay_core::shared::session_settings::session_settings;
-use relay_core::shared::types::{RelaySettings, SessionCliPaths, SessionSettings};
+use relay_core::shared::types::{
+    Account, AccountProvider, AccountUsage, RelaySettings, SessionCliPaths, SessionSettings,
+};
 use serde_json::{Map, Value, json};
 
 use crate::i18n::say;
@@ -127,6 +131,104 @@ fn build_providers(
 /// Accounts exposed to the sessions engine from Relay's saved account store.
 pub use relay_agents::engine::RelayAccounts as AppAccounts;
 
+/// What the app already keeps about its accounts' limits, as the Accounts page shows it: the
+/// usage manager's last reading of each account (read on the app's own schedule), and the
+/// Antigravity account the app sees signed in to the Antigravity app and `agy` (as the
+/// Accounts page's Antigravity card shows it). Nothing here asks a server or reads a sign-in.
+struct AppUsage;
+
+impl AccountUsageView for AppUsage {
+    fn usage(&self, account_id: &str) -> Option<AccountUsage> {
+        STATE.usage.get()?.snapshot().shift_remove(account_id)
+    }
+
+    fn cli_account(&self, agent: Agent) -> Option<String> {
+        match agent {
+            Agent::Antigravity => crate::services::antigravity::antigravity_app()?.account_id,
+            // The app knows which Codex account the CLI uses only when the owner asks it to look
+            // (it reads the CLI's sign-in file then): the engine keeps Codex's own figures.
+            Agent::Codex | Agent::Claude => None,
+        }
+    }
+}
+
+/// Whether an engine runs that can be told about the app's accounts.
+static ENGINE_UP: AtomicBool = AtomicBool::new(false);
+
+/// What the app told about its accounts and the engine has not read yet, read on one thread of its
+/// own: the engine then reads [`AppUsage`], which must never wait for a lock the caller holds.
+struct Pokes {
+    pending: Vec<(Agent, Option<String>)>,
+    running: bool,
+}
+
+static POKES: Mutex<Pokes> = Mutex::new(Pokes {
+    pending: Vec::new(),
+    running: false,
+});
+
+/// The app's figures or sign-in state of `agent`'s accounts changed (of `account_id`, or of any
+/// of them): the sessions engine reads them again and tells the page what changed.
+pub fn accounts_changed(agent: Agent, account_id: Option<&str>) {
+    if !ENGINE_UP.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let mut pokes = lock(&POKES);
+        let poke = (agent, account_id.map(str::to_owned));
+        let covered = pokes
+            .pending
+            .iter()
+            .any(|(known, id)| *known == agent && (id.is_none() || *id == poke.1));
+        if !covered {
+            pokes.pending.push(poke);
+        }
+        if pokes.running {
+            return;
+        }
+        pokes.running = true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("relay-sessions-limits".into())
+        .spawn(|| {
+            loop {
+                let next: Vec<(Agent, Option<String>)> = {
+                    let mut pokes = lock(&POKES);
+                    if pokes.pending.is_empty() {
+                        pokes.running = false;
+                        return;
+                    }
+                    std::mem::take(&mut pokes.pending)
+                };
+                let Some(engine) = engine() else {
+                    continue;
+                };
+                for (agent, account_id) in next {
+                    engine.accounts_changed(agent, account_id.as_deref());
+                }
+            }
+        });
+    if spawned.is_err() {
+        lock(&POKES).running = false;
+    }
+}
+
+/// A reading of `account`'s limits changed in the app (read, or failed).
+pub fn account_usage_changed(account: &Account) {
+    match account.provider.unwrap_or(AccountProvider::Claude) {
+        AccountProvider::Claude => accounts_changed(Agent::Claude, Some(&account.id)),
+        AccountProvider::Antigravity => accounts_changed(Agent::Antigravity, None),
+        AccountProvider::Codex | AccountProvider::Gemini => {}
+    }
+}
+
+/// The app told its pages that something changed (an account added, removed, signed in or out,
+/// the Antigravity app switched): the sessions' Limits row reads the accounts again.
+pub fn app_changed() {
+    accounts_changed(Agent::Claude, None);
+    accounts_changed(Agent::Antigravity, None);
+}
+
 #[cfg(test)]
 fn open_engine(
     dir: &Path,
@@ -207,10 +309,10 @@ pub fn start() {
         return;
     }
     let dir = STATE.paths().data_dir().join("sessions");
-    let accounts: Arc<dyn Accounts> = Arc::new(AppAccounts::new(
-        Arc::clone(&STATE.service().store),
-        profile_locks(),
-    ));
+    let accounts: Arc<dyn Accounts> = Arc::new(
+        AppAccounts::new(Arc::clone(&STATE.service().store), profile_locks())
+            .with_usage(Arc::new(AppUsage)),
+    );
     let approver = resolve_approver(STATE.paths().as_ref());
     let (claude_executable, choices) = STATE.service().store.with_state(|state| {
         (
@@ -253,6 +355,7 @@ pub fn start() {
         forwarder,
         source: (!fake).then_some(source),
     });
+    ENGINE_UP.store(true, Ordering::Release);
 }
 
 /// The running sessions engine, or `None` if it was not opened or has shut down.
@@ -262,6 +365,7 @@ pub fn engine() -> Option<Arc<Engine>> {
 
 /// Ends the sessions engine and joins its forwarder thread; safe to call more than once.
 pub fn shutdown() {
+    ENGINE_UP.store(false, Ordering::Release);
     let Some(running) = lock(&SESSIONS).take() else {
         return;
     };
@@ -726,10 +830,12 @@ mod tests {
             AccountInfo {
                 id: claude.id.clone(),
                 name: "Claude Primary".to_owned(),
+                signed_in: None,
             },
             AccountInfo {
                 id: legacy_claude.id.clone(),
                 name: "Claude Legacy".to_owned(),
+                signed_in: None,
             },
         ];
         assert_eq!(accounts.list(Agent::Claude), expected);
@@ -756,6 +862,194 @@ mod tests {
             )
             .unwrap();
         assert_eq!(codex_res["accounts"], json!([]));
+        engine.shutdown();
+    }
+
+    /// Figures as the app's usage manager keeps them, made up.
+    struct KeptUsage {
+        usage: HashMap<String, AccountUsage>,
+        antigravity_cli: Option<String>,
+    }
+
+    impl AccountUsageView for KeptUsage {
+        fn usage(&self, account_id: &str) -> Option<AccountUsage> {
+            self.usage.get(account_id).cloned()
+        }
+
+        fn cli_account(&self, agent: Agent) -> Option<String> {
+            if agent == Agent::Antigravity {
+                self.antigravity_cli.clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn app_accounts_pass_the_figures_the_app_keeps_through_unchanged() {
+        use relay_agents::model::{LimitSource, LimitWindow, Limits};
+        use relay_core::shared::types::{
+            AccountAuth, ModelWindow, ModelWindowPeriod, UsageStatus, UsageWindow,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(home.path(), StoreOptions::default()).unwrap());
+        let create = |name: &str, provider| {
+            store
+                .create(&CreateAccount {
+                    name: name.to_owned(),
+                    kind: AccountKind::Personal,
+                    group: None,
+                    provider: Some(provider),
+                })
+                .unwrap()
+        };
+        let primary = create("Claude Primary", AccountProvider::Claude);
+        let spare = create("Claude Spare", AccountProvider::Claude);
+        let google = create("Google Work", AccountProvider::Antigravity);
+        let codex = create("Codex Account", AccountProvider::Codex);
+        store
+            .update(|state| {
+                for account in state.accounts.iter_mut() {
+                    if account.id == primary.id || account.id == google.id {
+                        account.auth = Some(AccountAuth {
+                            logged_in: true,
+                            ..AccountAuth::default()
+                        });
+                    }
+                }
+            })
+            .unwrap();
+
+        let mut kept = AccountUsage::new(&primary.id, UsageStatus::Ready);
+        kept.five_hour = Some(UsageWindow::new(86.0, Some("2026-12-09T14:00:00.000Z")));
+        kept.seven_day = Some(UsageWindow::new(41.5, None));
+        kept.model_windows = Some(vec![ModelWindow {
+            key: "seven_day_opus".to_owned(),
+            label: "Opus".to_owned(),
+            used_percent: 12.0,
+            ..ModelWindow::default()
+        }]);
+        kept.checked_at = Some("2026-12-09T12:00:00.000Z".to_owned());
+        let mut pools = AccountUsage::new(&google.id, UsageStatus::Ready);
+        // The roomiest pool's window, which the Accounts page does not list for Antigravity.
+        pools.five_hour = Some(UsageWindow::new(21.0, None));
+        pools.model_windows = Some(vec![
+            ModelWindow {
+                key: "antigravity_gemini_5h".to_owned(),
+                label: "Gemini".to_owned(),
+                used_percent: 21.0,
+                resets_at: Some("2026-12-09T14:00:00.000Z".to_owned()),
+                period: Some(ModelWindowPeriod::FiveHour),
+                ..ModelWindow::default()
+            },
+            ModelWindow {
+                key: "antigravity_gemini_weekly".to_owned(),
+                label: "Gemini".to_owned(),
+                used_percent: 70.0,
+                period: Some(ModelWindowPeriod::SevenDay),
+                ..ModelWindow::default()
+            },
+        ]);
+        pools.checked_at = Some("2026-12-09T12:00:00.000Z".to_owned());
+        pools.stale = true;
+        let view = Arc::new(KeptUsage {
+            usage: HashMap::from([(primary.id.clone(), kept), (google.id.clone(), pools)]),
+            antigravity_cli: Some(google.id.clone()),
+        });
+        let locks = home.path().join("profiles").join(".locks");
+        let accounts = AppAccounts::new(Arc::clone(&store), locks.clone()).with_usage(view);
+
+        // The sign-in state the app keeps comes with the list.
+        let listed = accounts.list(Agent::Claude);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|a| (a.name.as_str(), a.signed_in))
+                .collect::<Vec<_>>(),
+            vec![("Claude Primary", Some(true)), ("Claude Spare", None)]
+        );
+
+        let window = |id: &str, label: &str, used: f64, resets_at: Option<i64>| LimitWindow {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            used_percent: used,
+            resets_at,
+        };
+        let mut expected = Limits::empty(
+            Agent::Claude,
+            LimitSource::Account,
+            Some(primary.id.clone()),
+        );
+        expected.name = Some("Claude Primary".to_owned());
+        expected.signed_in = Some(true);
+        expected.windows = vec![
+            window("five-hour", "five_hour", 86.0, Some(1_796_824_800_000)),
+            window("weekly", "seven_day", 41.5, None),
+            window("seven_day_opus", "Opus (weekly)", 12.0, None),
+        ];
+        expected.as_of = Some(1_796_817_600_000);
+        assert_eq!(
+            accounts.limits(Agent::Claude, Some(&primary.id)),
+            Some(expected.clone())
+        );
+        // An account the app has no figures for: no windows, nothing read.
+        let mut none_read =
+            Limits::empty(Agent::Claude, LimitSource::Account, Some(spare.id.clone()));
+        none_read.name = Some("Claude Spare".to_owned());
+        assert_eq!(
+            accounts.limits(Agent::Claude, Some(&spare.id)),
+            Some(none_read)
+        );
+        // Not a Claude account, or not an account at all.
+        assert_eq!(accounts.limits(Agent::Claude, Some(&codex.id)), None);
+        assert_eq!(accounts.limits(Agent::Claude, Some("missing")), None);
+
+        // The account the Antigravity CLI is signed in with: its pools, as the CLI's entry.
+        let mut cli = Limits::empty(Agent::Antigravity, LimitSource::Cli, None);
+        cli.name = Some("Google Work".to_owned());
+        cli.signed_in = Some(true);
+        cli.windows = vec![
+            window(
+                "antigravity_gemini_5h",
+                "Gemini (5h)",
+                21.0,
+                Some(1_796_824_800_000),
+            ),
+            window("antigravity_gemini_weekly", "Gemini (weekly)", 70.0, None),
+        ];
+        cli.as_of = Some(1_796_817_600_000);
+        cli.stale = true;
+        assert_eq!(accounts.limits(Agent::Antigravity, None), Some(cli.clone()));
+        // The app does not know which Codex account the CLI uses.
+        assert_eq!(accounts.limits(Agent::Codex, None), None);
+        // Without the app's figures (`relay __sessions-dev`) the host keeps none.
+        let bare = AppAccounts::new(Arc::clone(&store), locks);
+        assert_eq!(bare.limits(Agent::Claude, Some(&primary.id)), None);
+        assert_eq!(bare.limits(Agent::Antigravity, None), None);
+
+        // Through the engine, as the page reads it.
+        let dir = home.path().join("sessions");
+        let engine = open_engine(&dir, true, Arc::new(accounts), None, None).unwrap();
+        let answer = engine
+            .call(&Caller::Desktop, "limits.get", json!({}))
+            .unwrap();
+        let got: Vec<Limits> = serde_json::from_value(answer["limits"].clone()).unwrap();
+        assert_eq!(got.len(), 4);
+        // The engine marks figures read more than fifteen minutes ago as stale; the rest is the
+        // app's.
+        assert_eq!(
+            Limits {
+                stale: false,
+                ..got[0].clone()
+            },
+            expected
+        );
+        assert_eq!(got[1].account_id.as_deref(), Some(spare.id.as_str()));
+        assert!(got[1].windows.is_empty());
+        assert_eq!(got[2].agent, Agent::Codex);
+        assert!(got[2].windows.is_empty());
+        assert_eq!(got[3], cli);
         engine.shutdown();
     }
 

@@ -11,6 +11,7 @@ use crate::delegate::{Agent, child_env, fallback_dirs, find_executable};
 use crate::env::{Env, cli_environment, env_get};
 use crate::provider::{Accounts, NoAccounts, Provider};
 
+mod agy_usage;
 pub mod antigravity;
 pub mod claude;
 pub mod cli;

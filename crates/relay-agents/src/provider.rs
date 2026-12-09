@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, FileDiff, ItemKind,
-    ItemStatus, Model, Thread, TurnOptions, TurnUsage,
+    ItemStatus, Limits, Model, Thread, TurnOptions, TurnUsage,
 };
 
 pub use crate::model::AccountInfo;
@@ -35,6 +35,14 @@ pub trait Accounts: Send + Sync {
     fn list(&self, agent: Agent) -> Vec<AccountInfo>;
     /// Opens `account_id` for a turn of `agent`. The error is a plain sentence for the owner.
     fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String>;
+    /// What the host already knows about the limits of `account_id` (an account of
+    /// [`Accounts::list`]), or, with `None`, of the account `agent`'s own CLI is signed in with.
+    /// `None` when the host keeps nothing for it: the engine then shows the account with no
+    /// figures, or asks the agent's provider ([`Provider::limits`]) for the CLI. Called outside
+    /// the engine's lock; it reads only what the host keeps, and must not call into the engine.
+    fn limits(&self, _agent: Agent, _account_id: Option<&str>) -> Option<Limits> {
+        None
+    }
 }
 
 /// Default [`Accounts`] implementation: no accounts exist and opening always fails.
@@ -360,12 +368,29 @@ pub struct ExternalMessage {
 /// lock of its own.
 pub type CapabilitiesChanged = Arc<dyn Fn() + Send + Sync>;
 
+/// Told when what a provider's [`Provider::limits`] says changed (its CLI reported new figures, or
+/// a read of them ended). A provider calls it outside any lock of its own.
+pub type LimitsChanged = Arc<dyn Fn() + Send + Sync>;
+
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Keeps `notify`, to be called whenever [`Provider::capabilities`] comes to say something else
     /// by itself (a handshake that tells what the CLI takes). Called by the engine before the
     /// provider runs anything; a provider whose capabilities never change ignores it.
     fn on_capabilities_changed(&self, _notify: CapabilitiesChanged) {}
+    /// What the agent's CLI last reported about the limits of the account it is signed in with
+    /// (`source` is [`crate::model::LimitSource::Cli`]). `None` when the provider has no such
+    /// source. It never starts anything to find out.
+    fn limits(&self) -> Option<Limits> {
+        None
+    }
+    /// Lets the provider read its CLI's limits again, in the background, when its own rules allow
+    /// (for Antigravity: at most once every five minutes, one read at a time). Returns at once;
+    /// the new figures are told through the [`Provider::on_limits_changed`] notifier.
+    fn refresh_limits(&self) {}
+    /// Keeps `notify`, to be called whenever [`Provider::limits`] comes to say something else.
+    /// Called by the engine before the provider runs anything.
+    fn on_limits_changed(&self, _notify: LimitsChanged) {}
     fn models(&self, account_id: Option<&str>) -> Vec<Model>;
     /// Conversations this agent keeps for `folder` (compared as canonical paths), newest first,
     /// at most `limit`. Called outside the engine's lock. The error is a plain sentence.

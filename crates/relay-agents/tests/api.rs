@@ -921,6 +921,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
                 vec![AccountInfo {
                     id: "acct-secret".to_owned(),
                     name: "Secret".to_owned(),
+                    signed_in: None,
                 }]
             } else {
                 Vec::new()

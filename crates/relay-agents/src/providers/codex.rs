@@ -19,12 +19,12 @@ use crate::env::Env;
 use crate::external;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
-    NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
+    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, LimitSource, LimitWindow,
+    Limits, MAX_OUTPUT, MAX_TEXT, Model, NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
 };
 use crate::provider::{
-    ApprovalAnswer, ExternalMessage, ExternalSession, Provider, ProviderEvent, Reply,
-    ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
+    ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider, ProviderEvent,
+    Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{TextKind, exact_file_diff};
 use crate::providers::push_kept;
@@ -229,9 +229,220 @@ struct ProviderShared {
     state: Mutex<ProviderState>,
     cv: Condvar,
     idle_timeout: Duration,
+    /// What the app server last said about the limits of the account Codex is signed in with.
+    limits: Mutex<CodexLimits>,
+    /// Told when `limits` changed.
+    limits_changed: Mutex<Option<LimitsChanged>>,
+}
+
+/// One limit as the app server reported it (`RateLimitSnapshot`, codex-cli 0.167.0): its two
+/// windows, each kept until a later update names it again (updates are sparse).
+#[derive(Clone, Debug, Default)]
+struct CodexLimit {
+    /// `limitId`; `None` (or `codex`) is Codex's own limit.
+    id: Option<String>,
+    name: Option<String>,
+    primary: Option<LimitWindow>,
+    secondary: Option<LimitWindow>,
+}
+
+/// The rate limits and sign-in the app server reported, as last seen. Nothing before the first
+/// turn: the app server is never started only to ask.
+#[derive(Clone, Debug, Default)]
+struct CodexLimits {
+    limits: Vec<CodexLimit>,
+    /// `planType`, the CLI's own label of the account.
+    plan: Option<String>,
+    /// `authMode` of the last `account/updated`.
+    auth_mode: Option<String>,
+    signed_in: Option<bool>,
+    as_of: Option<i64>,
+}
+
+impl CodexLimits {
+    /// The account may have changed: its figures are dropped.
+    fn drop_figures(&mut self) {
+        self.limits.clear();
+        self.as_of = None;
+    }
+
+    /// Takes one notification from the app server; whether what it says changed.
+    fn take(&mut self, method: &str, params: &Value, now: i64) -> bool {
+        let before = self.entry();
+        match method {
+            "account/rateLimits/updated" => {
+                let Some(snapshot) = params.get("rateLimits").filter(|s| s.is_object()) else {
+                    return false;
+                };
+                let plan = snapshot
+                    .get("planType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if plan.is_some() && self.plan.is_some() && plan != self.plan {
+                    self.drop_figures();
+                }
+                if plan.is_some() {
+                    self.plan = plan;
+                }
+                let id = snapshot
+                    .get("limitId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty() && *id != "codex")
+                    .map(str::to_owned);
+                let name = snapshot
+                    .get("limitName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| one_line(name.trim()));
+                let index = match self.limits.iter().position(|limit| limit.id == id) {
+                    Some(index) => index,
+                    None => {
+                        self.limits.push(CodexLimit {
+                            id: id.clone(),
+                            ..CodexLimit::default()
+                        });
+                        self.limits.len() - 1
+                    }
+                };
+                let limit = &mut self.limits[index];
+                if name.is_some() {
+                    limit.name = name;
+                }
+                for (slot, kept) in [
+                    ("primary", &mut limit.primary),
+                    ("secondary", &mut limit.secondary),
+                ] {
+                    if let Some(window) = snapshot.get(slot).and_then(|w| {
+                        rate_window(w, id.as_deref(), limit_name(&limit.name, &id), slot)
+                    }) {
+                        *kept = Some(window);
+                    }
+                }
+                // Codex's own limit first, then the others in the order they came.
+                self.limits.sort_by_key(|limit| limit.id.is_some());
+                self.signed_in = Some(true);
+                self.as_of = Some(now);
+            }
+            "account/updated" => {
+                let auth_mode = params
+                    .get("authMode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let plan = params
+                    .get("planType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let other_mode = self.auth_mode.is_some() && auth_mode != self.auth_mode;
+                let other_plan = plan.is_some() && self.plan.is_some() && plan != self.plan;
+                if auth_mode.is_none() || other_mode || other_plan {
+                    self.drop_figures();
+                }
+                self.signed_in = Some(auth_mode.is_some());
+                self.auth_mode = auth_mode;
+                if plan.is_some() || self.signed_in == Some(false) {
+                    self.plan = plan;
+                }
+            }
+            // A new sign-in: whoever it is, the old figures are not theirs.
+            "account/login/completed" => {
+                if params.get("success").and_then(Value::as_bool) == Some(false) {
+                    return false;
+                }
+                self.drop_figures();
+                self.plan = None;
+            }
+            _ => return false,
+        }
+        self.entry() != before
+    }
+
+    fn entry(&self) -> Limits {
+        let mut entry = Limits::empty(Agent::Codex, LimitSource::Cli, None);
+        entry.name = self.plan.clone();
+        entry.signed_in = self.signed_in;
+        entry.as_of = self.as_of;
+        entry.windows = self
+            .limits
+            .iter()
+            .flat_map(|limit| [limit.primary.clone(), limit.secondary.clone()])
+            .flatten()
+            .collect();
+        entry
+    }
+}
+
+/// The words a limit other than Codex's own goes by: its name, else its id.
+fn limit_name(name: &Option<String>, id: &Option<String>) -> Option<String> {
+    name.clone().or_else(|| id.clone())
+}
+
+/// One `RateLimitWindow` (`usedPercent`, `windowDurationMins`, `resetsAt` in Unix seconds) as a
+/// limit window: Codex's own five-hour and weekly windows by their known ids, any other under
+/// the limit's own id and words.
+fn rate_window(
+    raw: &Value,
+    limit_id: Option<&str>,
+    limit_name: Option<String>,
+    slot: &str,
+) -> Option<LimitWindow> {
+    let used = raw.get("usedPercent").and_then(Value::as_f64)?;
+    let minutes = raw.get("windowDurationMins").and_then(Value::as_i64);
+    let resets_at = raw
+        .get("resetsAt")
+        .and_then(Value::as_i64)
+        .filter(|at| *at > 0)
+        .map(|seconds| seconds.saturating_mul(1000));
+    let known = match minutes {
+        Some(300) => Some(("five-hour", "5h")),
+        Some(10_080) => Some(("weekly", "weekly")),
+        _ => None,
+    };
+    let (id, label) = match (limit_id, known) {
+        (None, Some((id, label))) => (id.to_owned(), label.to_owned()),
+        (None, None) => (
+            format!("codex-{slot}"),
+            minutes.map_or_else(|| slot.to_owned(), |m| format!("{m} min")),
+        ),
+        (Some(limit), known) => {
+            let words = limit_name.unwrap_or_else(|| limit.to_owned());
+            match known {
+                Some((id, label)) => (format!("{limit}-{id}"), format!("{words} ({label})")),
+                None => (
+                    format!("{limit}-{slot}"),
+                    minutes.map_or_else(|| words.clone(), |m| format!("{words} ({m} min)")),
+                ),
+            }
+        }
+    };
+    Some(LimitWindow {
+        id,
+        label,
+        used_percent: used.clamp(0.0, 100.0),
+        resets_at,
+    })
 }
 
 impl ProviderShared {
+    /// Takes an account notification of the app server, and tells the engine when it changed
+    /// what [`Provider::limits`] says.
+    fn take_account_note(&self, method: &str, params: &Value) {
+        let changed =
+            self.limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(method, params, now_ms());
+        if !changed {
+            return;
+        }
+        let notify = self
+            .limits_changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
     fn clear_server_if_same(&self, target: &Arc<SessionInner>) {
         let removed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,6 +549,8 @@ impl CodexProvider {
                 }),
                 cv: Condvar::new(),
                 idle_timeout,
+                limits: Mutex::new(CodexLimits::default()),
+                limits_changed: Mutex::new(None),
             }),
             reaper: Mutex::new(None),
         }
@@ -790,6 +1003,27 @@ impl Drop for CodexProvider {
 }
 
 impl Provider for CodexProvider {
+    /// What the app server last said about the rate limits of the account Codex is signed in
+    /// with (`account/rateLimits/updated`, which it sends while turns run): nothing before the
+    /// first turn.
+    fn limits(&self) -> Option<Limits> {
+        Some(
+            self.shared
+                .limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(),
+        )
+    }
+
+    fn on_limits_changed(&self, notify: LimitsChanged) {
+        *self
+            .shared
+            .limits_changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             agent: Agent::Codex,
@@ -1230,6 +1464,12 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                 return;
             }
             Incoming::Notification { method, params } => {
+                // The account's rate limits and sign-in come with no thread id: they are the
+                // provider's, not a turn's.
+                if method.starts_with("account/") {
+                    shared.take_account_note(&method, &params);
+                    continue;
+                }
                 if method == "thread/closed"
                     && let Some(tid) = params.get("threadId").and_then(Value::as_str)
                 {

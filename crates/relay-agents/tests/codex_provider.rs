@@ -483,6 +483,20 @@ while True:
             send({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": turn_id, "explanation": "Step 2", "plan": [{"step": "Read code", "status": "completed"}, {"step": "Write fix", "status": "completed"}]}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
+        elif scenario == "rate-limits":
+            # As the app server reports them: no thread id, reset times in Unix seconds, and a
+            # later update that names only some of the fields (the others stay as they were).
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "codex", "limitName": None, "normalModelSlug": None, "primary": {"usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1800000000}, "secondary": {"usedPercent": 7.5, "windowDurationMins": 10080, "resetsAt": 1800500000}, "credits": None, "individualLimit": None, "spendControlReached": None, "planType": "plus", "rateLimitReachedType": None}}})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "codex", "limitName": None, "normalModelSlug": None, "primary": {"usedPercent": 50, "windowDurationMins": 300, "resetsAt": 1800000100}, "secondary": None, "credits": None, "individualLimit": None, "spendControlReached": None, "planType": None, "rateLimitReachedType": None}}})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "codex_other", "limitName": "Other models", "normalModelSlug": None, "primary": {"usedPercent": 3, "windowDurationMins": 300, "resetsAt": None}, "secondary": None, "credits": None, "individualLimit": None, "spendControlReached": None, "planType": None, "rateLimitReachedType": None}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 1, "item": {"type": "agentMessage", "id": "m-rl", "text": "ok"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "account-change":
+            # Signed in again with another plan: the old figures are not this account's.
+            send({"method": "account/updated", "params": {"authMode": "chatgpt", "planType": "pro"}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
         elif scenario == "usage-limit":
             send({
                 "method": "turn/completed",
@@ -3145,4 +3159,86 @@ fn an_imported_codex_session_continues_in_place_on_the_next_message() {
     let turn = sent.iter().find(|m| m["method"] == "turn/start").unwrap();
     assert_eq!(turn["params"]["threadId"], "t-import");
     engine.shutdown();
+}
+
+#[test]
+fn rate_limit_notifications_of_the_app_server_become_the_cli_entry() {
+    use relay_agents::model::{LimitSource, LimitWindow};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::new();
+    let _reaper = Reaper(&h);
+    let provider = h.provider();
+    let told = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&told);
+    provider.on_limits_changed(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // Before any turn: an entry with no figures, and no app server started to ask.
+    let before = provider.limits().unwrap();
+    assert_eq!(before.agent, Agent::Codex);
+    assert_eq!(before.source, LimitSource::Cli);
+    assert!(before.windows.is_empty());
+    assert_eq!(before.as_of, None);
+    assert_eq!(before.name, None);
+    assert!(h.pids().is_empty());
+
+    let end = provider.run_turn(
+        &h.request("rate-limits", None, AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    wait_for("the third notification", WAIT, || {
+        told.load(Ordering::SeqCst) >= 3
+    });
+    let entry = provider.limits().unwrap();
+    assert_eq!(entry.name.as_deref(), Some("plus"));
+    assert_eq!(entry.signed_in, Some(true));
+    assert!(entry.as_of.is_some());
+    assert!(!entry.stale);
+    assert_eq!(
+        entry.windows,
+        vec![
+            // The second update named only the five-hour window: the weekly one stays.
+            LimitWindow {
+                id: "five-hour".to_owned(),
+                label: "5h".to_owned(),
+                used_percent: 50.0,
+                resets_at: Some(1_800_000_100_000),
+            },
+            LimitWindow {
+                id: "weekly".to_owned(),
+                label: "weekly".to_owned(),
+                used_percent: 7.5,
+                resets_at: Some(1_800_500_000_000),
+            },
+            LimitWindow {
+                id: "codex_other-five-hour".to_owned(),
+                label: "Other models (5h)".to_owned(),
+                used_percent: 3.0,
+                resets_at: None,
+            },
+        ]
+    );
+
+    // Another account (another plan) signed in: the old figures go.
+    let told_before = told.load(Ordering::SeqCst);
+    let end = provider.run_turn(
+        &h.request("account-change", None, AccessMode::Read),
+        &RecordingSink::new(),
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    wait_for("the account change", WAIT, || {
+        told.load(Ordering::SeqCst) > told_before
+    });
+    let entry = provider.limits().unwrap();
+    assert_eq!(entry.name.as_deref(), Some("pro"));
+    assert_eq!(entry.signed_in, Some(true));
+    assert!(entry.windows.is_empty());
+    assert_eq!(entry.as_of, None);
+
+    provider.shutdown();
 }

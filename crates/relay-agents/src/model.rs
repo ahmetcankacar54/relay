@@ -465,6 +465,88 @@ pub struct Capabilities {
 pub struct AccountInfo {
     pub id: String,
     pub name: String,
+    /// Whether the account is signed in, as the host knows it; `None` when it does not know. Not
+    /// sent with `accounts.get`: the page reads it from `limits.get`.
+    #[serde(skip)]
+    pub signed_in: Option<bool>,
+}
+
+/// Where a limits entry's account comes from: a Relay account a session runs as, or whoever the
+/// agent's own CLI is signed in as (Relay does not choose that account).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LimitSource {
+    Account,
+    Cli,
+}
+
+/// One limit window of an entry, worded neutrally: the page decides the words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitWindow {
+    /// `five-hour`, `weekly`, or the vendor's own key.
+    pub id: String,
+    /// The vendor's own words, for a window with no known id.
+    pub label: String,
+    /// 0 to 100.
+    pub used_percent: f64,
+    /// Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+/// The last turn on an entry failed because a limit was reached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitHit {
+    /// Unix ms the turn failed.
+    pub at: i64,
+    /// Unix ms, when the failure named its renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+/// How much of each limit one account (or a CLI's sign-in) has used, and whether it is signed in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub agent: Agent,
+    pub source: LimitSource,
+    /// The Relay account; `account` entries only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// The account's name; for `cli` the CLI's own label when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
+    pub windows: Vec<LimitWindow>,
+    /// Unix ms the numbers were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<i64>,
+    /// Older than 15 minutes, or the last read failed.
+    pub stale: bool,
+    /// The last turn on this entry failed because a limit was reached. It never changes `windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit: Option<LimitHit>,
+}
+
+impl Limits {
+    /// An entry with nothing read yet.
+    pub fn empty(agent: Agent, source: LimitSource, account_id: Option<String>) -> Self {
+        Self {
+            agent,
+            source,
+            account_id,
+            name: None,
+            signed_in: None,
+            windows: Vec::new(),
+            as_of: None,
+            stale: false,
+            hit: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -530,6 +612,10 @@ pub enum Op {
     ItemRemove {
         thread_id: String,
         item_id: String,
+    },
+    /// An entry's numbers, sign-in state or `stale` flag changed.
+    LimitsChanged {
+        limits: Limits,
     },
     /// Which agents are there, or what one of them can do, changed: read `agents.get` again.
     AgentsChanged,

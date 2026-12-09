@@ -2,14 +2,16 @@ use std::fs;
 use std::path::PathBuf;
 
 use relay_agents::api::{
-    AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, ThreadImportAnswer,
+    AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, LimitsGetAnswer,
+    ThreadImportAnswer,
 };
 use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
     Capabilities, Cursor, Enforcer, Envelope, Failure, FailureClass, FileDiff, Item, ItemKind,
-    ItemStatus, Message, MessageState, Model, ModelVariant, NoticeLevel, Op, PlanEntry, PlanStatus,
-    Project, Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
+    ItemStatus, LimitHit, LimitSource, LimitWindow, Limits, Message, MessageState, Model,
+    ModelVariant, NoticeLevel, Op, PlanEntry, PlanStatus, Project, Thread, ThreadState, ToolKind,
+    TurnOptions, TurnUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +61,74 @@ struct WireSamples {
     attachment_get: AttachmentDataAnswer,
     external_list: ExternalListAnswer,
     thread_import: ThreadImportAnswer,
+    limits_get: LimitsGetAnswer,
+}
+
+/// A `limits.get` answer: a Claude account with both windows and a hit naming its renewal, a
+/// signed-out one, Codex before any turn, and Antigravity's own groups read long ago.
+fn limits_sample() -> LimitsGetAnswer {
+    LimitsGetAnswer {
+        limits: vec![
+            Limits {
+                agent: Agent::Claude,
+                source: LimitSource::Account,
+                account_id: Some("acct-1".to_string()),
+                name: Some("Personal".to_string()),
+                signed_in: Some(true),
+                windows: vec![
+                    LimitWindow {
+                        id: "five-hour".to_string(),
+                        label: "five_hour".to_string(),
+                        used_percent: 62.5,
+                        resets_at: Some(1_765_200_000_000),
+                    },
+                    LimitWindow {
+                        id: "weekly".to_string(),
+                        label: "seven_day".to_string(),
+                        used_percent: 0.0,
+                        resets_at: None,
+                    },
+                ],
+                as_of: Some(1_765_190_000_000),
+                stale: false,
+                hit: Some(LimitHit {
+                    at: 1_765_195_000_000,
+                    resets_at: Some(1_765_200_000_000),
+                }),
+            },
+            Limits {
+                agent: Agent::Claude,
+                source: LimitSource::Account,
+                account_id: Some("acct-2".to_string()),
+                name: Some("Work".to_string()),
+                signed_in: Some(false),
+                windows: vec![],
+                as_of: Some(1_765_000_000_000),
+                stale: true,
+                hit: None,
+            },
+            Limits::empty(Agent::Codex, LimitSource::Cli, None),
+            Limits {
+                agent: Agent::Antigravity,
+                source: LimitSource::Cli,
+                account_id: None,
+                name: None,
+                signed_in: Some(true),
+                windows: vec![LimitWindow {
+                    id: "agy-gemini-models-weekly".to_string(),
+                    label: "Gemini Models (weekly)".to_string(),
+                    used_percent: 70.0,
+                    resets_at: Some(1_765_582_302_000),
+                }],
+                as_of: Some(1_765_100_000_000),
+                stale: true,
+                hit: Some(LimitHit {
+                    at: 1_765_150_000_000,
+                    resets_at: None,
+                }),
+            },
+        ],
+    }
 }
 
 fn samples() -> WireSamples {
@@ -388,6 +458,9 @@ fn samples() -> WireSamples {
             item_id: items[1].id.clone(),
         },
         Op::AgentsChanged,
+        Op::LimitsChanged {
+            limits: limits_sample().limits[0].clone(),
+        },
     ];
 
     let envelopes: Vec<Envelope> = ops
@@ -554,6 +627,7 @@ fn samples() -> WireSamples {
                 updated_at: 1_750_000_030_000,
             },
         },
+        limits_get: limits_sample(),
     }
 }
 
@@ -663,6 +737,24 @@ fn wire_samples_match_fixture_and_round_trip() {
             "op": "agents-changed"
         })
     );
+    // A limits entry: the operation carries it whole; what is unknown is left out.
+    assert_eq!(tree["ops"][8]["op"], "limits-changed");
+    assert_eq!(tree["ops"][8]["limits"], tree["limitsGet"]["limits"][0]);
+    assert_eq!(tree["limitsGet"]["limits"][0]["source"], "account");
+    assert_eq!(
+        tree["limitsGet"]["limits"][0]["hit"]["resetsAt"],
+        1_765_200_000_000i64
+    );
+    let codex = tree["limitsGet"]["limits"][2].as_object().unwrap();
+    assert_eq!(
+        codex.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["agent", "source", "windows", "stale"]
+    );
+    assert_eq!(tree["limitsGet"]["limits"][2]["source"], "cli");
+    let weekly = tree["limitsGet"]["limits"][0]["windows"][1]
+        .as_object()
+        .unwrap();
+    assert!(!weekly.contains_key("resetsAt"));
 }
 
 #[test]

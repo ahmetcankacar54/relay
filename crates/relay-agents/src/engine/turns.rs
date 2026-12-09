@@ -195,6 +195,11 @@ impl Engine {
             }
         }
         let completed_turn = matches!(end, TurnEnd::Completed);
+        // A turn that hit a limit or found its account signed out says so beside the session
+        // before the next reading does.
+        if let TurnEnd::Failed(failure) = &end {
+            core.limits_turn_failed(&active.thread, failure);
+        }
 
         self.turn_done.notify_all();
 
@@ -487,6 +492,7 @@ fn fail_turn_start_locked(
     failure: Failure,
     shown: bool,
 ) -> Option<Message> {
+    core.limits_turn_failed(&thread, &failure);
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
     let project_id = thread.project_id.clone();

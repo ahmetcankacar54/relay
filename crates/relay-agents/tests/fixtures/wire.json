@@ -725,6 +725,35 @@
     },
     {
       "op": "agents-changed"
+    },
+    {
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      }
     }
   ],
   "envelopes": [
@@ -838,6 +867,38 @@
       "seq": 8,
       "prev": 7,
       "op": "agents-changed"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 9,
+      "prev": 8,
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      }
     }
   ],
   "changes": {
@@ -936,5 +997,69 @@
       "createdAt": 1750000030000,
       "updatedAt": 1750000030000
     }
+  },
+  "limitsGet": {
+    "limits": [
+      {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      },
+      {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-2",
+        "name": "Work",
+        "signedIn": false,
+        "windows": [],
+        "asOf": 1765000000000,
+        "stale": true
+      },
+      {
+        "agent": "codex",
+        "source": "cli",
+        "windows": [],
+        "stale": false
+      },
+      {
+        "agent": "antigravity",
+        "source": "cli",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "agy-gemini-models-weekly",
+            "label": "Gemini Models (weekly)",
+            "usedPercent": 70.0,
+            "resetsAt": 1765582302000
+          }
+        ],
+        "asOf": 1765100000000,
+        "stale": true,
+        "hit": {
+          "at": 1765150000000
+        }
+      }
+    ]
   }
 }

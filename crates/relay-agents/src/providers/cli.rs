@@ -1,4 +1,5 @@
-//! A CLI path the owner chose, checked before it is kept, and the version a CLI reports.
+//! A CLI path the owner chose, checked before it is kept, the version a CLI reports, and what a
+//! short command of a CLI prints.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -8,9 +9,12 @@ use std::time::{Duration, Instant};
 
 use crate::delegate::end;
 use crate::env::Env;
+use crate::provider::Stop;
 
 /// How long `<cli> --version` may take before it is ended.
 pub const VERSION_WAIT: Duration = Duration::from_secs(5);
+/// How often a running command looks at its stop flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
 /// The most of a version line that is kept, in characters.
 pub const VERSION_MAX_CHARS: usize = 80;
 /// The most of a version command's output that is read.
@@ -74,7 +78,7 @@ fn runnable(path: &Path) -> bool {
         })
 }
 
-/// Ends the version command and everything it started unless it has finished on its own.
+/// Ends the command and everything it started unless it has finished on its own.
 struct VersionChild {
     child: Child,
     finished: bool,
@@ -93,15 +97,43 @@ impl Drop for VersionChild {
 /// every character that could hide or reorder text written out ([`crate::approval::visible`]).
 /// `None` when it cannot be started, fails, prints nothing or does not end in time.
 pub fn cli_version(exe: &Path, env: &Env, wait: Duration) -> Option<String> {
+    let output = cli_output(
+        exe,
+        &["--version"],
+        None,
+        env,
+        wait,
+        VERSION_MAX_BYTES,
+        None,
+    )?;
+    version_line(&output)
+}
+
+/// What `<exe> <args>` prints, run in `cwd` (else Relay's own) with `env` and nothing on its
+/// input: at most `max_bytes` of its output, once it has ended well. It is ended, with everything
+/// it started, after `wait`, or as soon as `stop` is set. `None` when it cannot be started, fails
+/// or does not end in time.
+pub fn cli_output(
+    exe: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &Env,
+    wait: Duration,
+    max_bytes: u64,
+    stop: Option<&Stop>,
+) -> Option<String> {
     let deadline = Instant::now() + wait;
     let mut command = Command::new(exe);
     command
-        .arg("--version")
+        .args(args)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -114,22 +146,31 @@ pub fn cli_version(exe: &Path, env: &Env, wait: Duration) -> Option<String> {
     let stdout = child.child.stdout.take()?;
     let (sent, output) = mpsc::channel::<Vec<u8>>();
     let reader = std::thread::Builder::new()
-        .name("relay-cli-version".to_owned())
+        .name("relay-cli-output".to_owned())
         .spawn(move || {
             let mut bytes = Vec::new();
-            let _ = stdout.take(VERSION_MAX_BYTES).read_to_end(&mut bytes);
+            let _ = stdout.take(max_bytes).read_to_end(&mut bytes);
             let _ = sent.send(bytes);
         })
         .ok()?;
+    let stopped = || stop.is_some_and(Stop::is_set);
     // Its output ends when it and everything it started closed the pipe; it must also exit.
-    let bytes = output
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok();
+    let bytes = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stopped() {
+            break None;
+        }
+        match output.recv_timeout(left.min(STOP_POLL)) {
+            Ok(bytes) => break Some(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
     let status = bytes.as_ref().and_then(|_| {
         loop {
             match child.child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if Instant::now() < deadline && !stopped() => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
                 _ => break None,
@@ -142,7 +183,7 @@ pub fn cli_version(exe: &Path, env: &Env, wait: Duration) -> Option<String> {
     if !status?.success() {
         return None;
     }
-    version_line(&String::from_utf8_lossy(&bytes?))
+    Some(String::from_utf8_lossy(&bytes?).into_owned())
 }
 
 /// The first non-empty line of `text`, cut to [`VERSION_MAX_CHARS`] characters, made visible.

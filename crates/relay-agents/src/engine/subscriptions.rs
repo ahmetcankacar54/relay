@@ -384,7 +384,10 @@ fn op_thread_id(op: &Op) -> Option<&str> {
         Op::ItemAppend { thread_id, .. } | Op::ItemRemove { thread_id, .. } => {
             Some(thread_id.as_str())
         }
-        Op::ProjectUpsert { .. } | Op::ProjectRemove { .. } | Op::AgentsChanged => None,
+        Op::ProjectUpsert { .. }
+        | Op::ProjectRemove { .. }
+        | Op::LimitsChanged { .. }
+        | Op::AgentsChanged => None,
     }
 }
 
