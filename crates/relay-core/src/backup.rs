@@ -484,13 +484,14 @@ fn vault_of(host: &BackupHost<'_>) -> PathBuf {
 }
 
 /// Every setting but the gateway (it travels apart), the accepted risk notes (each computer asks
-/// once) and the login item (the system's, set on each computer).
+/// once), the login item (the system's, set on each computer) and phone access (this computer's
+/// paired phones and what the owner opened to them here).
 fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     let mut rest = match serde_json::to_value(settings) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    for key in ["proxy", "riskAcknowledged", "launchAtLogin"] {
+    for key in ["proxy", "riskAcknowledged", "launchAtLogin", "phone"] {
         rest.shift_remove(key);
     }
     rest
@@ -752,8 +753,9 @@ fn restore_sign_ins(
 
 /// Parses settings a backup carries over this computer's, so a field an older Relay never wrote
 /// keeps its value here; a field a newer Relay wrote and this one does not know is dropped. The
-/// gateway, the accepted risk notes and the login item stay this computer's, and early start
-/// comes over off until its risk was accepted here.
+/// gateway, the accepted risk notes, the login item and phone access stay this computer's (a
+/// backup never turns phone access on or opens anything to a phone), and early start comes over
+/// off until its risk was accepted here.
 pub fn imported_settings(
     saved: &Map<String, Value>,
     current: &RelaySettings,
@@ -789,6 +791,14 @@ pub fn imported_settings(
     own(
         "launchAtLogin",
         current.launch_at_login.map(Value::Bool),
+        &mut value,
+    );
+    own(
+        "phone",
+        current
+            .phone
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok()),
         &mut value,
     );
     let schema = settings_schema();

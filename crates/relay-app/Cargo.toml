@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 chrono = "0.4.45"
 indexmap = { version = "2.14.2", features = ["serde"] }
-relay-agents = { path = "../relay-agents" }
+relay-agents = { path = "../relay-agents", features = ["http"] }
 relay-core = { path = "../relay-core" }
 relay-gateway = { path = "../relay-gateway" }
 relay-i18n = { path = "../relay-i18n" }

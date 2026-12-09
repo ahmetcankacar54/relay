@@ -30,6 +30,7 @@ pub mod notifications;
 pub mod number_format;
 pub mod overflow;
 pub mod percent;
+pub mod phone_settings;
 pub mod plan_prices;
 pub mod planning;
 pub mod proxy_types;

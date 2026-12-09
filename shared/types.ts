@@ -861,6 +861,34 @@ export interface RelayAPI {
     agent: SessionCliAgent,
     path: string | null,
   ): Promise<SessionCliPathAnswer>;
+  /**
+   * Phone access as Settings shows it, with Tailscale read now (each command ends after 5 seconds):
+   * on or off, listening or why not, the address a phone opens, the tailnet name or what is
+   * missing, and whether `tailscale serve` forwards to Relay, with the command that would.
+   */
+  phoneStatus(): Promise<PhoneStatus>;
+  /** Turns phone access on (listening on 127.0.0.1 only) or off (ending every stream). */
+  phoneSetEnabled(on: boolean): Promise<PhoneStatus>;
+  /** A new one-time pairing code (it replaces any other); refused while phone access does not listen. */
+  phonePair(): Promise<PhonePairing>;
+  /** The paired devices. */
+  phoneDevices(): Promise<PhoneDevice[]>;
+  /** Removes a device: it is refused at once and its open streams end. */
+  phoneRemoveDevice(id: string): Promise<PhoneDevice[]>;
+  /** Whether a device may use Full access (off for every device until the owner turns it on). */
+  phoneSetDeviceFullAccess(id: string, on: boolean): Promise<PhoneDevice[]>;
+  /**
+   * Opens a Claude account to phones, or closes it. A work account opens only with
+   * `confirmWork: true`, given after the page asked the owner; without it the answer is
+   * `refused: "work-account"` and nothing changes.
+   */
+  phoneSetAccount(
+    accountId: string,
+    open: boolean,
+    confirmWork?: boolean,
+  ): Promise<PhoneAccountAnswer>;
+  /** Whether phones see the limits of the accounts the Codex and Antigravity CLIs are signed in with. */
+  phoneSetCliLimits(on: boolean): Promise<RelaySettings>;
   /** Subscribes to live batches of operations pushed from the sessions engine. */
   onSessions(listener: (batch: unknown) => void): () => void;
 }
@@ -973,6 +1001,11 @@ export interface RelaySettings {
    */
   sessions?: SessionSettings;
   /**
+   * Phone access (shared/phone-settings.ts); missing, or a missing key, means its default, which
+   * opens nothing.
+   */
+  phone?: PhoneSettings;
+  /**
    * The risk text version the user accepted, by risky feature (shared/feature-risk.ts). Changed only
    * through acknowledgeRisk; a feature missing here, or at an older version, asks again.
    */
@@ -1032,8 +1065,81 @@ export interface SessionSettings {
 export type SessionSettingsPatch = Omit<SessionSettings, "cliPaths">;
 /** The `updateSettings` patch. */
 export type SettingsPatch = Partial<
-  Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions">
-> & { sessions?: SessionSettingsPatch };
+  Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions" | "phone">
+> & { sessions?: SessionSettingsPatch; phone?: PhoneSettingsPatch };
+/**
+ * Phone access, each missing key meaning its default. What opens something to a phone (`enabled`,
+ * `accounts`, `cliLimits`) changes only through its own `phone*` call; a backup carries none of it.
+ */
+export interface PhoneSettings {
+  /** Relay serves paired phones (on loopback; `tailscale serve` brings them in). Missing means off. */
+  enabled?: boolean;
+  /** The loopback port, 1024 to 65535; missing means 8318. */
+  port?: number;
+  /** The Claude accounts open to phones, by id; missing means none. */
+  accounts?: string[];
+  /** Phones see the limits of the accounts the Codex and Antigravity CLIs use; missing means off. */
+  cliLimits?: boolean;
+}
+/** What `updateSettings` may change of phone access: its port only. */
+export type PhoneSettingsPatch = Pick<PhoneSettings, "port">;
+/** What Tailscale on this Mac allows, read when asked. */
+export type PhoneTailscaleState =
+  /** No `tailscale` CLI on the path nor in the Tailscale app. */
+  | "missing"
+  /** Tailscale is not connected (stopped, signed out or not answering). */
+  | "not-running"
+  /** Tailscale gives this Mac no `*.ts.net` name. */
+  | "no-name"
+  /** The tailnet gives this Mac's name no HTTPS certificate. */
+  | "no-https"
+  | "ready";
+/** Why phone access does not listen while it is on. */
+export type PhoneProblem = "port-in-use" | "cannot-listen" | "no-sessions";
+export interface PhoneStatus {
+  enabled: boolean;
+  listening: boolean;
+  /** Set while it is on and not listening. */
+  problem: PhoneProblem | null;
+  port: number;
+  /** This Mac's own address, `http://127.0.0.1:<port>/`. */
+  localAddress: string;
+  /**
+   * The address a phone opens, `https://<tailnet name>/`: only when Tailscale runs, the name has
+   * HTTPS certificates and Funnel is off for it.
+   */
+  address: string | null;
+  tailscale: { state: PhoneTailscaleState; name: string | null };
+  serve: {
+    /** `tailscale serve` forwards HTTPS on the name to Relay; `null` when it could not be read. */
+    forwarding: boolean | null;
+    /** Funnel is on for the name (it would be on the internet): the name is then not answered. */
+    funnel: boolean | null;
+    /** The one command that makes `tailscale serve` forward to Relay. */
+    command: string;
+  };
+}
+export interface PhonePairing {
+  /** The one-time code. */
+  code: string;
+  /** The address with the code in its fragment (`…/pair#<code>`). */
+  address: string;
+  /** When the code ends (epoch ms): five minutes after it was made. */
+  expiresAt: number;
+}
+export interface PhoneDevice {
+  id: string;
+  name: string;
+  /** When it was paired (epoch ms). */
+  pairedAt: number;
+  /** When it was last let in since Relay started (epoch ms); `null` when not since then. */
+  lastSeen: number | null;
+  /** It may use Full access. */
+  fullAccess: boolean;
+}
+export type PhoneAccountAnswer =
+  | { saved: true; settings: RelaySettings }
+  | { saved: false; refused: "work-account" };
 /** One choice per item a switch keeps the same across the accounts' Claude Code profiles. */
 export interface ConfigSyncSettings {
   /** User MCP servers (`mcpServers` in the profile's `.claude.json`), merged by name. */

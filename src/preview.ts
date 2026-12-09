@@ -1592,5 +1592,14 @@ export const previewApi: RelayAPI = {
     return path === null ? null : previewSetCliPath(agent, path.trim());
   },
   sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
+  // Phone access runs a server on this Mac: the preview has none (Settings → Phone access, C1b-2).
+  phoneStatus: desktopOnly,
+  phoneSetEnabled: desktopOnly,
+  phonePair: desktopOnly,
+  phoneDevices: desktopOnly,
+  phoneRemoveDevice: desktopOnly,
+  phoneSetDeviceFullAccess: desktopOnly,
+  phoneSetAccount: desktopOnly,
+  phoneSetCliLimits: desktopOnly,
   onSessions: (listener) => previewSessions.subscribe(listener),
 };

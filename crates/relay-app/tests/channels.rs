@@ -138,6 +138,48 @@ fn the_panel_cannot_set_a_cli_path_by_any_call() {
     );
 }
 
+/// Settings → Phone access's calls are the main window's alone, and the panel's one settings
+/// call (`update-settings`) cannot turn phone access on, open an account to phones or show the
+/// CLIs' limits on them.
+#[test]
+fn only_the_main_window_opens_anything_to_a_phone() {
+    const ACCOUNT: &str = "7b0f1c8e-1111-4c3a-9a55-000000000001";
+    for (channel, args) in [
+        ("relay:phone-status", vec![]),
+        ("relay:phone-set-enabled", vec![json!(true)]),
+        ("relay:phone-pair", vec![]),
+        ("relay:phone-devices", vec![]),
+        ("relay:phone-remove-device", vec![json!("abcd1234")]),
+        (
+            "relay:phone-set-device-full-access",
+            vec![json!("abcd1234"), json!(true)],
+        ),
+        (
+            "relay:phone-set-account",
+            vec![json!(ACCOUNT), json!(true), json!(true)],
+        ),
+        ("relay:phone-set-cli-limits", vec![json!(true)]),
+    ] {
+        assert!(registered_invoke().contains(channel), "{channel}");
+        for sender in [Sender::Panel, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{channel}"
+            );
+        }
+    }
+    let patch = relay_core::store::settings_patch_schema();
+    for phone in [
+        json!({ "enabled": true }),
+        json!({ "accounts": [ACCOUNT] }),
+        json!({ "cliLimits": true }),
+    ] {
+        assert!(patch.parse(&json!({ "phone": phone })).is_err(), "{phone}");
+    }
+    assert!(patch.parse(&json!({ "phone": { "port": 9000 } })).is_ok());
+}
+
 #[test]
 fn an_unknown_channel_is_refused_as_electron_refused_it() {
     let call = Call::new(Sender::Main, Vec::new());

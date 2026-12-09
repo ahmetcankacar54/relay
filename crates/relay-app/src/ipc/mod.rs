@@ -11,6 +11,7 @@ mod app;
 mod continuation;
 mod desktop;
 mod diagnostics_backup;
+mod phone;
 mod proxy;
 mod sessions;
 mod settings;
@@ -327,6 +328,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     desktop::register(&mut registry);
     proxy::register(&mut registry);
     sessions::register(&mut registry);
+    phone::register(&mut registry);
     antigravity::register(&mut registry);
     settings::register(&mut registry);
     snapshots::register(&mut registry);

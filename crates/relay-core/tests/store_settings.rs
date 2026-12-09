@@ -536,6 +536,147 @@ mod session_settings {
     }
 }
 
+/// Phone access (C1b): off for a registry from before it, and nothing that opens something to a
+/// phone travels in a settings patch.
+mod phone_settings {
+    use super::*;
+    use relay_core::shared::phone_settings::{
+        DEFAULT_PHONE_PORT, default_phone_settings, keep_phone_choices, phone_settings,
+    };
+    use relay_core::shared::types::PhoneSettings;
+
+    const ACCOUNT: &str = "7b0f1c8e-1111-4c3a-9a55-000000000001";
+
+    #[test]
+    fn a_registry_from_before_reads_as_off_and_is_left_as_it_was() {
+        let root = folder("relay-phone-");
+        write_state(root.path(), Some(Value::Object(defaults())));
+        let store = open(root.path());
+        assert_eq!(store.state().settings.phone, None);
+        assert_eq!(store.state().settings, default_settings());
+        let choices = phone_settings(store.state().settings.phone.as_ref());
+        assert_eq!(choices, default_phone_settings());
+        assert!(!choices.enabled);
+        assert_eq!(choices.port, DEFAULT_PHONE_PORT);
+        assert_eq!(choices.port, 8318);
+        assert!(choices.accounts.is_empty());
+        assert!(!choices.cli_limits);
+        assert_eq!(
+            parse_settings(&Value::Object(defaults())).get("phone"),
+            None
+        );
+        // A missing key is its default.
+        let partial = PhoneSettings {
+            port: Some(9000),
+            ..PhoneSettings::default()
+        };
+        let choices = phone_settings(Some(&partial));
+        assert!(!choices.enabled);
+        assert_eq!(choices.port, 9000);
+    }
+
+    #[test]
+    fn the_registry_keeps_phone_access_as_written() {
+        let phone = json!({
+            "enabled": true,
+            "port": 9000,
+            "accounts": [ACCOUNT],
+            "cliLimits": true,
+        });
+        let parsed = parse_settings(&defaults_with("phone", phone.clone()));
+        assert_eq!(parsed["phone"], phone);
+        let root = folder("relay-phone-");
+        write_state(root.path(), Some(defaults_with("phone", phone)));
+        let choices = phone_settings(open(root.path()).state().settings.phone.as_ref());
+        assert!(choices.enabled);
+        assert_eq!(choices.port, 9000);
+        assert_eq!(choices.accounts, vec![ACCOUNT.to_owned()]);
+        assert!(choices.cli_limits);
+    }
+
+    #[test]
+    fn the_registry_refuses_a_port_out_of_range_an_account_twice_or_an_unknown_key() {
+        let schema = relay_core::store::settings_schema();
+        for phone in [
+            json!({ "port": 80 }),
+            json!({ "port": 1023 }),
+            json!({ "port": 65_536 }),
+            json!({ "port": "8318" }),
+            json!({ "accounts": ["not-an-id"] }),
+            json!({ "accounts": [ACCOUNT, ACCOUNT] }),
+            json!({ "enabled": "yes" }),
+            json!({ "host": "0.0.0.0" }),
+        ] {
+            assert!(
+                schema
+                    .parse(&defaults_with("phone", phone.clone()))
+                    .is_err(),
+                "{phone}"
+            );
+        }
+        for port in [1024, 8318, 65_535] {
+            assert!(
+                schema
+                    .parse(&defaults_with("phone", json!({ "port": port })))
+                    .is_ok()
+            );
+        }
+    }
+
+    /// One door for what opens something to a phone: phone access's own calls.
+    #[test]
+    fn a_patch_carries_the_port_only_and_keeps_the_rest_as_stored() {
+        for phone in [
+            json!({ "enabled": true }),
+            json!({ "accounts": [ACCOUNT] }),
+            json!({ "cliLimits": true }),
+            json!({ "port": 9000, "enabled": true }),
+            json!({ "port": 80 }),
+        ] {
+            assert!(patch(json!({ "phone": phone })).is_err(), "{phone}");
+        }
+        for phone in [json!({ "enabled": true }), json!({ "accounts": [ACCOUNT] })] {
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "phone": phone })
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            patch(json!({ "phone": { "port": 9000 } })).unwrap(),
+            json!({ "phone": { "port": 9000 } })
+        );
+
+        let stored = json!({ "enabled": true, "accounts": [ACCOUNT], "cliLimits": true });
+        let before: RelaySettings = serde_json::from_value(defaults_with("phone", stored)).unwrap();
+        for (group, port) in [(json!({ "port": 9000 }), Some(9000)), (json!({}), None)] {
+            let mut next = before.clone();
+            next.phone =
+                serde_json::from_value(patch(json!({ "phone": group })).unwrap()["phone"].clone())
+                    .unwrap();
+            keep_phone_choices(&before, &mut next);
+            let phone = next.phone.unwrap();
+            assert_eq!(phone.enabled, Some(true), "{group}");
+            assert_eq!(phone.accounts, Some(vec![ACCOUNT.to_owned()]), "{group}");
+            assert_eq!(phone.cli_limits, Some(true), "{group}");
+            assert_eq!(phone.port, port, "{group}");
+        }
+        // A patch that names none of it cannot turn it on: what was stored stays.
+        let mut next = default_settings();
+        next.phone = Some(PhoneSettings {
+            enabled: Some(true),
+            accounts: Some(vec![ACCOUNT.to_owned()]),
+            ..PhoneSettings::default()
+        });
+        keep_phone_choices(&default_settings(), &mut next);
+        assert_eq!(next.phone, None);
+        let mut untouched = before.clone();
+        keep_phone_choices(&before, &mut untouched);
+        assert_eq!(untouched, before);
+    }
+}
+
 /// tests/planning-settings.test.ts; the DST case is in shared_planning_settings.rs.
 mod planning_settings {
     use super::*;

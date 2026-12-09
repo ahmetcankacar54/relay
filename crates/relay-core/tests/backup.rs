@@ -525,3 +525,59 @@ fn a_replace_first_saves_what_was_here_with_the_same_passphrase_a_merge_skips_ac
     );
     assert!(kept.payload.accounts.iter().any(|x| x.id == vertex));
 }
+
+/// Phone access is this computer's: a backup carries none of it, and a backup that carries it
+/// anyway (an older or a changed one) neither turns it on nor opens an account to phones here.
+#[test]
+fn phone_access_stays_this_computers_both_ways() {
+    use relay_core::shared::types::PhoneSettings;
+    let Seeded { a, vertex, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.phone = Some(PhoneSettings {
+                enabled: Some(true),
+                port: Some(9000),
+                accounts: Some(vec![vertex.clone()]),
+                cli_limits: Some(true),
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings.get("phone"), None);
+
+    // A file that carries it anyway.
+    payload.settings.insert(
+        "phone".into(),
+        json!({ "enabled": true, "accounts": [vertex.clone()], "cliLimits": true }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for (mode, here) in [
+        (BackupImportMode::Replace, None),
+        (
+            BackupImportMode::Merge,
+            Some(PhoneSettings {
+                port: Some(9100),
+                ..PhoneSettings::default()
+            }),
+        ),
+    ] {
+        let b = machine("b");
+        b.store
+            .update(|state| state.settings.phone = here.clone())
+            .unwrap();
+        import_backup(
+            &opened,
+            mode,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        assert_eq!(b.store.state().settings.phone, here);
+        if mode == BackupImportMode::Replace {
+            // The other settings came over.
+            assert_eq!(b.store.state().settings.usage_warning_percent, 95);
+        }
+    }
+}

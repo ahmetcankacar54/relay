@@ -31,6 +31,7 @@ use crate::shared::browser_extension::{
 };
 use crate::shared::feature_risk::FEATURE_RISK_IDS;
 use crate::shared::meters::METER_PROVIDERS;
+use crate::shared::phone_settings::MIN_PHONE_PORT;
 use crate::shared::planning::{default_planning, is_clock, system_time_zone};
 use crate::shared::proxy_types::DEFAULT_AFFINITY_TTL_SECONDS;
 use crate::shared::remote_notify::{REMOTE_NOTIFY_URL_MAX, remote_notify_url};
@@ -418,6 +419,7 @@ pub fn settings_schema() -> Schema {
             .optional(),
         ),
         ("sessions", session_settings_schema().optional()),
+        ("phone", phone_settings_schema().optional()),
         // A registry from before the risk notes has accepted none of them.
         (
             "riskAcknowledged",
@@ -484,6 +486,34 @@ fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema 
     strict(fields)
 }
 
+/// The loopback port phone access listens on: 1024 to 65535.
+fn phone_port() -> Schema {
+    int(f64::from(MIN_PHONE_PORT), 65_535.0)
+}
+
+/// Phone access as a registry keeps it: on or off, its port, the Claude accounts open to phones
+/// (each once) and whether phones see the CLIs' limits.
+fn phone_settings_schema() -> Schema {
+    strict(vec![
+        ("enabled", boolean().optional()),
+        ("port", phone_port().optional()),
+        (
+            "accounts",
+            array(uuid(), Some(MAX_ACCOUNTS))
+                .refine(|list| unique_by(list, Value::clone), "Each account once.")
+                .optional(),
+        ),
+        ("cliLimits", boolean().optional()),
+    ])
+}
+
+/// What `updateSettings` may change of phone access: its port only. Turning it on, opening an
+/// account to phones and showing the CLIs' limits on them are phone access's own calls from the
+/// main window (`relay:phone-*`); a patch of the group keeps them as stored.
+fn phone_settings_patch_schema() -> Schema {
+    strict(vec![("port", phone_port().optional())])
+}
+
 fn accelerator_choice() -> Schema {
     any_string().refine(
         |v| {
@@ -522,6 +552,7 @@ pub fn settings_patch_schema() -> Schema {
             .optional(),
         ),
         ("sessions", session_settings_patch_schema().optional()),
+        ("phone", phone_settings_patch_schema().optional()),
     ];
     settings_schema()
         .extend_omit(replaced, &["proxy", "planning", "riskAcknowledged"])

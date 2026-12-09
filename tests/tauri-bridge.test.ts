@@ -73,7 +73,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test("every bridge method has one channel and one kind of call, and the built APIs have exactly those methods", () => {
   const tables = [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].map(Object.keys);
   const methods = tables.flat();
-  assert.equal(methods.length, 134);
+  assert.equal(methods.length, 142);
   assert.equal(new Set(methods).size, methods.length, "a method in two tables");
   for (const channel of [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].flatMap(
     Object.values,

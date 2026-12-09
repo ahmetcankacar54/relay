@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use relay_agents::accounts::AccountUsageView;
-use relay_agents::engine::{Accounts, DefaultPolicy, Engine, Subscription, SubscriptionEnded};
+use relay_agents::engine::{Accounts, Engine, Policy, Subscription, SubscriptionEnded};
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller, Envelope, Thread};
 use relay_agents::provider::Provider;
@@ -258,24 +258,27 @@ fn open_engine_with_env(
         approver,
         claude_executable,
     };
-    open_engine_from(dir, fake, &source, &SessionCliPaths::default())
+    open_engine_from(
+        dir,
+        fake,
+        &source,
+        &SessionCliPaths::default(),
+        Arc::new(relay_agents::engine::DefaultPolicy),
+    )
 }
 
+/// Opens the engine; `policy` decides what a paired phone may do (phone access's, in the app).
 fn open_engine_from(
     dir: &Path,
     fake: bool,
     source: &ProviderSource,
     paths: &SessionCliPaths,
+    policy: Arc<dyn Policy>,
 ) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
     let providers = build_providers(fake, source, paths);
-    Engine::with_policy_and_accounts(
-        store,
-        providers,
-        Arc::new(DefaultPolicy),
-        Arc::clone(&source.accounts),
-    )
-    .map_err(|error| error.to_string())
+    Engine::with_policy_and_accounts(store, providers, policy, Arc::clone(&source.accounts))
+        .map_err(|error| error.to_string())
 }
 
 /// The subscription the forwarder reads, which the main window's page is: its `thread.focus`
@@ -418,7 +421,8 @@ pub fn start() {
         claude_executable,
     };
     let fake = fake_enabled();
-    let engine = match open_engine_from(&dir, fake, &source, &choices.cli_paths) {
+    let policy: Arc<dyn Policy> = crate::services::phone::policy();
+    let engine = match open_engine_from(&dir, fake, &source, &choices.cli_paths, policy) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
@@ -1714,6 +1718,7 @@ mod tests {
             false,
             &source,
             &SessionCliPaths::default(),
+            Arc::new(relay_agents::engine::DefaultPolicy),
         )
         .unwrap();
         let sub = engine.subscribe(Caller::Desktop);

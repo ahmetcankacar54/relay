@@ -16,6 +16,7 @@ pub mod links;
 pub mod login_item;
 pub mod logs;
 pub mod notifications;
+pub mod phone;
 pub mod session_notices;
 pub mod sessions;
 pub mod sign_in_renewal;

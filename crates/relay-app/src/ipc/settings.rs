@@ -11,6 +11,7 @@ use relay_core::relay_cli_path::{FindRelayCliOptions, find_relay_cli};
 use relay_core::relay_paths::{Platform, home_dir};
 use relay_core::shared::feature_risk::{meter_risks, planning_risks};
 use relay_core::shared::meters::MeterProvider;
+use relay_core::shared::phone_settings::keep_phone_choices;
 use relay_core::shared::session_settings::keep_cli_paths;
 use relay_core::shared::types::{PlanningSettings, RelaySettings, UpdateChannel, UsageIssue};
 use relay_core::store::schema::boolean;
@@ -55,11 +56,13 @@ fn assign<T: serde::Serialize + serde::de::DeserializeOwned>(
 }
 
 /// `settings` with an `updateSettings` patch (already parsed by `settingsPatchSchema`) applied.
-/// The Sessions CLI paths stay as stored: the patch cannot carry them, and a patch of the group
+/// The Sessions CLI paths, and what phone access opens (on or off, the accounts open to phones,
+/// the CLIs' limits), stay as stored: the patch cannot carry them, and a patch of the group
 /// replaces the rest of it only.
 fn patched(settings: &RelaySettings, patch: &Value) -> Result<RelaySettings, String> {
     let mut next = assign(settings, patch)?;
     keep_cli_paths(settings, &mut next);
+    keep_phone_choices(settings, &mut next);
     Ok(next)
 }
 
@@ -110,6 +113,8 @@ fn update_settings(call: &Call) -> IpcResult {
     let settings = STATE.settings();
     // "Keep this Mac awake while an agent works" takes effect at once.
     crate::services::sessions::settings_changed(&current, &settings);
+    // A new phone access port takes effect at once.
+    crate::services::phone::settings_changed(&current, &settings);
     crate::boot::vault::apply_theme(&settings);
     if settings.launch_at_login != launch_at_login {
         std::thread::spawn(crate::services::login_item::apply_launch_at_login);
@@ -352,5 +357,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.sessions, None);
+    }
+
+    /// A patch never turns phone access on, opens an account to phones or shows the CLIs' limits
+    /// on them; its port is the one thing of the group it may change.
+    #[test]
+    fn a_settings_patch_keeps_what_phone_access_opens_and_changes_only_its_port() {
+        use relay_core::shared::types::PhoneSettings;
+        const ACCOUNT: &str = "7b0f1c8e-1111-4c3a-9a55-000000000001";
+        for phone in [
+            json!({ "enabled": true }),
+            json!({ "accounts": [ACCOUNT] }),
+            json!({ "cliLimits": true }),
+        ] {
+            assert!(patch(json!({ "phone": phone })).is_err(), "{phone}");
+        }
+        let next = patched(
+            &default_settings(),
+            &patch(json!({ "phone": { "port": 9000 } })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            next.phone,
+            Some(PhoneSettings {
+                port: Some(9000),
+                ..PhoneSettings::default()
+            })
+        );
+
+        let on = RelaySettings {
+            phone: Some(PhoneSettings {
+                enabled: Some(true),
+                port: Some(9000),
+                accounts: Some(vec![ACCOUNT.to_owned()]),
+                cli_limits: Some(true),
+            }),
+            ..default_settings()
+        };
+        for (body, port) in [
+            (json!({ "phone": { "port": 9100 } }), Some(9100)),
+            (json!({ "phone": {} }), None),
+            (json!({ "usageWarnings": false }), Some(9000)),
+        ] {
+            let next = patched(&on, &patch(body.clone()).unwrap()).unwrap();
+            let phone = next.phone.expect("the group stays");
+            assert_eq!(phone.enabled, Some(true), "{body}");
+            assert_eq!(phone.accounts, Some(vec![ACCOUNT.to_owned()]), "{body}");
+            assert_eq!(phone.cli_limits, Some(true), "{body}");
+            assert_eq!(phone.port, port, "{body}");
+        }
     }
 }

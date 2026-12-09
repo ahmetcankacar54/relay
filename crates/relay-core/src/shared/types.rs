@@ -1061,6 +1061,11 @@ pub struct RelaySettings {
     /// ([`crate::shared::session_settings::session_settings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionSettings>,
+    /// Phone access: whether Relay serves the owner's paired phones and what they may reach;
+    /// missing, or a missing key, means its default, which opens nothing
+    /// ([`crate::shared::phone_settings::phone_settings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<PhoneSettings>,
     /// The risk text version the user accepted, by risky feature.
     #[serde(default)]
     pub risk_acknowledged: RiskAcknowledgements,
@@ -1170,6 +1175,35 @@ pub struct SessionSettingsPatch {
     pub notify: Option<SessionNotifySettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+}
+
+/// Phone access, each missing key meaning its default. Everything here that opens something to
+/// a phone (`enabled`, `accounts`, `cliLimits`) changes only through its own call from the main
+/// window, never through `updateSettings`; a backup carries none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneSettings {
+    /// Relay serves paired phones (on loopback; `tailscale serve` brings them in). Missing: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The loopback port it listens on. Missing: 8318.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// The Claude accounts open to phones, by id. Missing: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<String>>,
+    /// A phone sees the limits of the accounts the Codex and Antigravity CLIs are signed in with.
+    /// Missing: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_limits: Option<bool>,
+}
+
+/// What `updateSettings` may change of [`PhoneSettings`]: the port only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// One choice per item a switch keeps the same across the accounts' Claude Code profiles.
@@ -1537,6 +1571,7 @@ pub fn default_settings() -> RelaySettings {
         remote_notify: None,
         meters: None,
         sessions: None,
+        phone: None,
         risk_acknowledged: RiskAcknowledgements::default(),
     }
 }
@@ -1603,6 +1638,8 @@ pub struct SettingsPatch {
     pub meters: Option<Vec<MeterProvider>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionSettingsPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<PhoneSettingsPatch>,
 }
 
 literal_enum!(AutoSwitchReason {

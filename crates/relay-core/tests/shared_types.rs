@@ -8,7 +8,7 @@ use relay_core::shared::types::{
 use serde_json::json;
 
 /// `JSON.stringify(settingsSchema.parse({...DEFAULT_SETTINGS, …every optional setting}))`.
-const ZOD_SETTINGS: &str = r#"{"appearance":"system","proxy":{"enabled":false,"port":8317,"host":"127.0.0.1","affinityTtlSeconds":3600,"routingStrategy":"soonest-reset"},"planning":{"autoStart":false,"timeZone":"Europe/Istanbul","weekday":{"enabled":true,"start":"09:00","end":"18:00"},"weekend":{"enabled":false,"start":"11:00","end":"17:00"},"accounts":[],"tempo":"auto"},"usageRefreshMinutes":5,"usageWarningPercent":90,"usageWarnings":true,"suggestAccounts":true,"desktopHistoryTransfer":"same-group","desktopHistoryAccounts":[],"autoSwitchMode":"off","autoSwitchAccounts":[],"historyPolicyVersion":2,"menuBarAnimation":false,"switchWindow":true,"pranks":"rarely","draftRetype":true,"claudeExtension":{"mode":"restart"},"terminalCli":"follow","notifications":{"limitFiveHour":true,"limitReset":"all","updates":false},"launchAtLogin":false,"updateChannel":"stable","shortcuts":{"openPanel":"CommandOrControl+Shift+R"},"configSync":{"mcpServers":false,"skills":false,"settings":false,"claudeMd":false},"autoSwitchStrategy":"best","remoteNotify":{"url":"https://ntfy.sh/x","kind":"ntfy","events":{"limit":true,"reset":false,"autoSwitch":true,"signIn":false}},"meters":[],"sessions":{"defaultAccess":"edit","notify":{"approval":false,"finished":true},"keepAwake":false,"cliPaths":{"codex":"/opt/homebrew/bin/codex"}},"riskAcknowledged":{}}"#;
+const ZOD_SETTINGS: &str = r#"{"appearance":"system","proxy":{"enabled":false,"port":8317,"host":"127.0.0.1","affinityTtlSeconds":3600,"routingStrategy":"soonest-reset"},"planning":{"autoStart":false,"timeZone":"Europe/Istanbul","weekday":{"enabled":true,"start":"09:00","end":"18:00"},"weekend":{"enabled":false,"start":"11:00","end":"17:00"},"accounts":[],"tempo":"auto"},"usageRefreshMinutes":5,"usageWarningPercent":90,"usageWarnings":true,"suggestAccounts":true,"desktopHistoryTransfer":"same-group","desktopHistoryAccounts":[],"autoSwitchMode":"off","autoSwitchAccounts":[],"historyPolicyVersion":2,"menuBarAnimation":false,"switchWindow":true,"pranks":"rarely","draftRetype":true,"claudeExtension":{"mode":"restart"},"terminalCli":"follow","notifications":{"limitFiveHour":true,"limitReset":"all","updates":false},"launchAtLogin":false,"updateChannel":"stable","shortcuts":{"openPanel":"CommandOrControl+Shift+R"},"configSync":{"mcpServers":false,"skills":false,"settings":false,"claudeMd":false},"autoSwitchStrategy":"best","remoteNotify":{"url":"https://ntfy.sh/x","kind":"ntfy","events":{"limit":true,"reset":false,"autoSwitch":true,"signIn":false}},"meters":[],"sessions":{"defaultAccess":"edit","notify":{"approval":false,"finished":true},"keepAwake":false,"cliPaths":{"codex":"/opt/homebrew/bin/codex"}},"phone":{"enabled":true,"port":8319,"accounts":["7b0f1c8e-1111-4c3a-9a55-000000000001"],"cliLimits":false},"riskAcknowledged":{}}"#;
 
 /// `JSON.stringify(DEFAULT_SETTINGS)` (its literal's key order, not the schema's).
 const DEFAULT_SETTINGS_JSON: &str = r#"{"appearance":"system","proxy":{"enabled":false,"port":8317,"host":"127.0.0.1","affinityTtlSeconds":3600,"routingStrategy":"soonest-reset"},"planning":{"autoStart":false,"timeZone":"Europe/Istanbul","weekday":{"enabled":true,"start":"09:00","end":"18:00"},"weekend":{"enabled":false,"start":"11:00","end":"17:00"},"accounts":[],"tempo":"auto"},"usageRefreshMinutes":5,"usageWarningPercent":90,"usageWarnings":true,"suggestAccounts":true,"desktopHistoryTransfer":"same-group","desktopHistoryAccounts":[],"autoSwitchMode":"off","autoSwitchAccounts":[],"historyPolicyVersion":2,"launchAtLogin":false,"updateChannel":"stable","autoSwitchStrategy":"best","configSync":{"mcpServers":false,"skills":false,"settings":false,"claudeMd":false},"riskAcknowledged":{}}"#;
@@ -43,6 +43,24 @@ fn session_settings_match_the_ts_defaults() {
         serde_json::from_str(DEFAULT_SESSION_SETTINGS_JSON).unwrap()
     );
     assert_eq!(session_settings(None), default_session_settings());
+}
+
+/// `JSON.stringify(phoneSettings(DEFAULT_SETTINGS))` (shared/phone-settings.ts).
+const DEFAULT_PHONE_SETTINGS_JSON: &str =
+    r#"{"enabled":false,"port":8318,"accounts":[],"cliLimits":false}"#;
+
+#[test]
+fn phone_settings_match_the_ts_defaults() {
+    use relay_core::shared::phone_settings::{default_phone_settings, phone_settings};
+    assert_eq!(
+        serde_json::to_string(&phone_settings(default_settings().phone.as_ref())).unwrap(),
+        DEFAULT_PHONE_SETTINGS_JSON
+    );
+    assert_eq!(
+        phone_settings(None),
+        serde_json::from_str(DEFAULT_PHONE_SETTINGS_JSON).unwrap()
+    );
+    assert_eq!(phone_settings(None), default_phone_settings());
 }
 
 #[test]

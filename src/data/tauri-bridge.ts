@@ -151,6 +151,14 @@ export const CHANNELS = {
   sessionsCliInfo: "relay:sessions-cli-info",
   sessionsPickCli: "relay:sessions-pick-cli",
   sessionsSetCliPath: "relay:sessions-set-cli-path",
+  phoneStatus: "relay:phone-status",
+  phoneSetEnabled: "relay:phone-set-enabled",
+  phonePair: "relay:phone-pair",
+  phoneDevices: "relay:phone-devices",
+  phoneRemoveDevice: "relay:phone-remove-device",
+  phoneSetDeviceFullAccess: "relay:phone-set-device-full-access",
+  phoneSetAccount: "relay:phone-set-account",
+  phoneSetCliLimits: "relay:phone-set-cli-limits",
 } as const satisfies Record<InvokeMethod, string>;
 
 /** Fire-and-forget calls, through `relay_send`. */

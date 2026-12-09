@@ -23,6 +23,7 @@ pub fn boot_core() -> Result<(), String> {
     let evidence = continuation::boot_continuation()?;
     fleet_keeper::boot_fleet_keeper(evidence)?;
     crate::services::sessions::start();
+    crate::services::phone::start();
     Ok(())
 }
 
