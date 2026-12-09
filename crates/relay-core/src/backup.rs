@@ -484,8 +484,10 @@ fn vault_of(host: &BackupHost<'_>) -> PathBuf {
 }
 
 /// Every setting but the gateway (it travels apart), the accepted risk notes (each computer asks
-/// once), the login item (the system's, set on each computer) and phone access (this computer's
-/// paired phones and what the owner opened to them here).
+/// once), the login item (the system's, set on each computer), phone access (this computer's
+/// paired phones and what the owner opened to them here) and the Sessions CLI paths (files on this
+/// computer, kept only through the main window's checked call); the rest of the Sessions settings
+/// travels.
 fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     let mut rest = match serde_json::to_value(settings) {
         Ok(Value::Object(map)) => map,
@@ -494,7 +496,46 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     for key in ["proxy", "riskAcknowledged", "launchAtLogin", "phone"] {
         rest.shift_remove(key);
     }
+    let sessions_left = match rest.get_mut("sessions") {
+        Some(Value::Object(sessions)) => {
+            sessions.shift_remove("cliPaths");
+            !sessions.is_empty()
+        }
+        _ => true,
+    };
+    if !sessions_left {
+        rest.shift_remove("sessions");
+    }
     rest
+}
+
+/// `value` (settings as JSON) with the Sessions CLI paths `current` keeps, whatever `value` had:
+/// set where `current` has them, gone where it has none.
+fn keep_own_cli_paths(value: &mut Map<String, Value>, current: &RelaySettings) {
+    let own = current
+        .sessions
+        .as_ref()
+        .and_then(|sessions| sessions.cli_paths.as_ref())
+        .and_then(|paths| serde_json::to_value(paths).ok());
+    match value.get_mut("sessions") {
+        Some(Value::Object(sessions)) => match own {
+            Some(paths) => {
+                sessions.insert("cliPaths".into(), paths);
+            }
+            None => {
+                sessions.shift_remove("cliPaths");
+            }
+        },
+        // A file with something else than an object here is refused by the schema below.
+        Some(_) => {}
+        None => {
+            if let Some(paths) = own {
+                let mut sessions = Map::new();
+                sessions.insert("cliPaths".into(), paths);
+                value.insert("sessions".into(), Value::Object(sessions));
+            }
+        }
+    }
 }
 
 fn portable_gateway(config: &ProxyConfig, with_key: bool) -> Result<BackupGateway, SchemaError> {
@@ -753,9 +794,9 @@ fn restore_sign_ins(
 
 /// Parses settings a backup carries over this computer's, so a field an older Relay never wrote
 /// keeps its value here; a field a newer Relay wrote and this one does not know is dropped. The
-/// gateway, the accepted risk notes, the login item and phone access stay this computer's (a
-/// backup never turns phone access on or opens anything to a phone), and early start comes over
-/// off until its risk was accepted here.
+/// gateway, the accepted risk notes, the login item, phone access and the Sessions CLI paths stay
+/// this computer's (a backup never turns phone access on, opens anything to a phone or points an
+/// agent's CLI at a file), and early start comes over off until its risk was accepted here.
 pub fn imported_settings(
     saved: &Map<String, Value>,
     current: &RelaySettings,
@@ -801,6 +842,7 @@ pub fn imported_settings(
             .and_then(|p| serde_json::to_value(p).ok()),
         &mut value,
     );
+    keep_own_cli_paths(&mut value, current);
     let schema = settings_schema();
     let mut value = Value::Object(value);
     for _ in 0..20 {

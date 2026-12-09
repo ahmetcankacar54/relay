@@ -477,7 +477,7 @@ mod session_settings {
                 .is_err()
             );
         }
-        // The registry still keeps them, as restore and import write it.
+        // The registry still keeps them, as the Sessions settings' checked calls write it (a backup never carries them).
         let stored =
             json!({ "keepAwake": false, "cliPaths": { "codex": "/opt/homebrew/bin/codex" } });
         assert_eq!(

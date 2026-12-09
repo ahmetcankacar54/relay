@@ -1640,18 +1640,37 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let log = dir.path().join("runs");
         let pids = PidsGuard(dir.path().join("pids"));
+        // Each stand-in is written once and told what to do by files beside it: macOS checks a
+        // newly written program before its first run, which can take seconds while many tests
+        // run, so both are run once before anything below is timed.
+        let hang = dir.path().join("hang");
         stand_in(
             &bin,
             "agy",
             &log,
-            &format!("sleep 60 &\necho $$ $! > '{}'\nwait", pids.0.display()),
+            &format!(
+                "if [ -f '{hang}' ]; then\n  sleep 60 &\n  echo $$ $! > '{pids}'\n  wait\nfi\necho 'agy 1'",
+                hang = hang.display(),
+                pids = pids.0.display()
+            ),
         );
-        stand_in(&bin, "codex", &log, "sleep 0.3\necho 'codex-cli 1'");
+        let codex_log = dir.path().join("codex-runs");
+        stand_in(
+            &bin,
+            "codex",
+            &log,
+            &format!(
+                "if [ -f '{0}' ]; then echo start >> '{0}'; fi\nsleep 0.3\nif [ -f '{0}' ]; then echo end >> '{0}'; fi\necho 'codex-cli 1'",
+                codex_log.display()
+            ),
+        );
         let env = Env::from([(
             "PATH".to_owned(),
             format!("{}:/bin:/usr/bin", bin.display()),
         )]);
         let none = SessionCliPaths::default();
+        let _ = cli_info_for(&env, &none, Duration::from_secs(60));
+        std::fs::write(&hang, "").unwrap();
 
         let started = std::time::Instant::now();
         let info = cli_info_for(&env, &none, VERSION_WAIT);
@@ -1674,16 +1693,8 @@ mod tests {
             "PATH".to_owned(),
             format!("{}:/bin:/usr/bin", bin.display()),
         )]);
-        let codex_log = dir.path().join("codex-runs");
-        stand_in(
-            &bin,
-            "codex",
-            &codex_log,
-            &format!(
-                "echo start >> '{0}'\nsleep 0.3\necho end >> '{0}'\necho 'codex-cli 1'",
-                codex_log.display()
-            ),
-        );
+        // The same codex stand-in, now noting when each read starts and ends.
+        std::fs::write(&codex_log, "").unwrap();
         std::fs::remove_file(bin.join("agy")).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..2 {

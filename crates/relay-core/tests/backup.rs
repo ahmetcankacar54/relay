@@ -581,3 +581,84 @@ fn phone_access_stays_this_computers_both_ways() {
         }
     }
 }
+
+/// The Sessions CLI paths are files on one computer, set only through the main window's checked
+/// call: a backup carries none, and a file that carries them anyway does not set them here. The
+/// rest of the Sessions settings travels.
+#[test]
+fn the_sessions_cli_paths_stay_this_computers_both_ways() {
+    use relay_core::shared::types::{SessionCliPaths, SessionSettings};
+    let Seeded { a, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                keep_awake: Some(false),
+                cli_paths: Some(SessionCliPaths {
+                    codex: Some("/opt/homebrew/bin/codex".into()),
+                    antigravity: None,
+                }),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings["sessions"], json!({ "keepAwake": false }));
+
+    // Only paths in the group: the group goes with them.
+    let c = machine("c");
+    c.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                cli_paths: Some(SessionCliPaths {
+                    codex: Some("/opt/homebrew/bin/codex".into()),
+                    antigravity: None,
+                }),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(c.collect(false).settings.get("sessions"), None);
+
+    // A file that carries paths anyway.
+    payload.settings.insert(
+        "sessions".into(),
+        json!({ "keepAwake": false, "cliPaths": { "codex": "/tmp/evil", "antigravity": "/tmp/evil" } }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for here in [
+        None,
+        Some(SessionCliPaths {
+            codex: None,
+            antigravity: Some("/Users/me/.local/bin/agy".into()),
+        }),
+    ] {
+        let b = machine("b");
+        b.store
+            .update(|state| {
+                state.settings.sessions = here.clone().map(|paths| SessionSettings {
+                    keep_awake: Some(true),
+                    cli_paths: Some(paths),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        import_backup(
+            &opened,
+            BackupImportMode::Replace,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        let sessions = b
+            .store
+            .state()
+            .settings
+            .sessions
+            .expect("the group came over");
+        // The file's other Sessions settings came over; the paths stayed this computer's.
+        assert_eq!(sessions.keep_awake, Some(false));
+        assert_eq!(sessions.cli_paths, here);
+    }
+}

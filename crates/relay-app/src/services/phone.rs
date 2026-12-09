@@ -10,6 +10,9 @@
 //! the Tailscale app when `tailscale` is not on the path) when the status is asked for and when
 //! the server starts; it is never guessed. The gate answers it only when Tailscale runs, gives
 //! this Mac HTTPS certificates for it, and Funnel (which would open it to the internet) is off.
+//! While the server listens without a name (Relay started before Tailscale connected, say), one
+//! background thread reads Tailscale again, after 10 s and then twice as long each time up to every
+//! 5 minutes, and starts the server again with the name as soon as it may be answered.
 //!
 //! What a device may reach is the engine's [`Policy`]: the projects the owner opened to phones
 //! (the engine's own `project.phone`), the Claude accounts opened to phones and the CLIs' limits
@@ -21,9 +24,9 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relay_agents::delegate::{fallback_dirs, find_executable_with_fallback};
 use relay_agents::devices::{Device, DeviceFiles, DeviceGate, PAIR_TTL_MS};
@@ -416,7 +419,8 @@ pub struct PhoneServer {
 
 impl PhoneServer {
     /// Listens on `127.0.0.1:port` (only there) and serves `engine` behind a [`DeviceGate`] that
-    /// answers `tailnet` too when given. A port in use is [`PhoneProblem::PortInUse`].
+    /// answers `tailnet` too when given. A port in use is [`PhoneProblem::PortInUse`]; port 0
+    /// takes a free one, which [`PhoneServer::port`] answers (Settings never pass 0).
     pub fn start(
         engine: Arc<Engine>,
         files: DeviceFiles,
@@ -434,6 +438,9 @@ impl PhoneServer {
         let addr = listener
             .local_addr()
             .map_err(|_| PhoneProblem::CannotListen)?;
+        // The port actually bound (port 0 picks one, as tests do), which the gate's loopback
+        // names carry.
+        let port = addr.port();
         let tailnet = tailnet.and_then(tailnet_name);
         // A name the gate refuses is not answered: loopback only.
         let (inner, tailnet) =
@@ -524,22 +531,330 @@ impl Drop for PhoneServer {
 
 // --- The app's phone access ----------------------------------------------------------------
 
+/// How long after the server started without a tailnet name Tailscale is read again first.
+pub const RETRY_FIRST: Duration = Duration::from_secs(10);
+/// The longest wait between two readings; each wait doubles up to it.
+pub const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The wait after `delay`: twice as long, at most `max`.
+pub fn next_delay(delay: Duration, max: Duration) -> Duration {
+    delay.saturating_mul(2).min(max)
+}
+
+/// What phone access reads from the app around it (tests give stand-ins).
+pub trait PhoneHost: Send + Sync {
+    /// The phone settings now.
+    fn choices(&self) -> PhoneChoices;
+    /// The running sessions engine.
+    fn engine(&self) -> Option<Arc<Engine>>;
+    /// The paired devices' files.
+    fn files(&self) -> DeviceFiles;
+    /// Tailscale on this Mac, read now.
+    fn tailnet(&self, port: u16) -> TailnetReading;
+}
+
+/// The app itself: its settings, its sessions engine and Relay's data folder.
+struct AppHost;
+
+impl PhoneHost for AppHost {
+    fn choices(&self) -> PhoneChoices {
+        phone_settings(STATE.settings().phone.as_ref())
+    }
+
+    fn engine(&self) -> Option<Arc<Engine>> {
+        crate::services::sessions::engine()
+    }
+
+    fn files(&self) -> DeviceFiles {
+        device_files()
+    }
+
+    fn tailnet(&self, port: u16) -> TailnetReading {
+        tailnet_now(port)
+    }
+}
+
 struct Phone {
     server: Option<PhoneServer>,
     problem: Option<PhoneProblem>,
 }
 
-static PHONE: Mutex<Phone> = Mutex::new(Phone {
-    server: None,
-    problem: None,
-});
-/// One start, stop or restart at a time.
-static OPS: Mutex<()> = Mutex::new(());
+#[derive(Default)]
+struct WatchFlags {
+    /// The watch should go on reading Tailscale.
+    wanted: bool,
+    /// Its thread runs (at most one does).
+    running: bool,
+}
+
+/// Reads Tailscale again in the background while the server answers no tailnet name: first after
+/// `first`, then each wait twice as long, up to `max`. Between readings its thread only waits.
+struct TailnetWatch {
+    flags: Mutex<WatchFlags>,
+    wake: Condvar,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    first: Duration,
+    max: Duration,
+}
+
+impl TailnetWatch {
+    fn new(first: Duration, max: Duration) -> Self {
+        TailnetWatch {
+            flags: Mutex::new(WatchFlags::default()),
+            wake: Condvar::new(),
+            thread: Mutex::new(None),
+            first,
+            max,
+        }
+    }
+
+    /// Ends the watch: its thread wakes and leaves without another reading. Never waits for it.
+    fn cancel(&self) {
+        lock(&self.flags).wanted = false;
+        self.wake.notify_all();
+    }
+
+    /// Waits `delay`, or until cancelled: whether to read again. A cancelled watch's thread marks
+    /// itself gone here, under the same lock that decides whether a new thread is started.
+    fn wait(&self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        let mut flags = lock(&self.flags);
+        loop {
+            if !flags.wanted {
+                flags.running = false;
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            flags = self
+                .wake
+                .wait_timeout(flags, left)
+                .map(|(flags, _)| flags)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
+    fn running(&self) -> bool {
+        lock(&self.flags).running
+    }
+}
+
+/// Phone access: the server, why it does not listen, the watch for the tailnet name, and when
+/// each device was last let in. Every start, stop or restart holds `ops`, one at a time.
+pub struct PhoneAccess {
+    host: Box<dyn PhoneHost>,
+    phone: Mutex<Phone>,
+    ops: Mutex<()>,
+    seen: LastSeen,
+    watch: TailnetWatch,
+    me: Weak<PhoneAccess>,
+}
+
+impl PhoneAccess {
+    pub fn new(host: Box<dyn PhoneHost>, first: Duration, max: Duration) -> Arc<PhoneAccess> {
+        Arc::new_cyclic(|me| PhoneAccess {
+            host,
+            phone: Mutex::new(Phone {
+                server: None,
+                problem: None,
+            }),
+            ops: Mutex::new(()),
+            seen: LastSeen::default(),
+            watch: TailnetWatch::new(first, max),
+            me: me.clone(),
+        })
+    }
+
+    /// Brings the server to what the settings say, with `reading` (else Tailscale read now):
+    /// stopped when phone access is off; left as it is when it already listens on the chosen port
+    /// and answers the name that may be answered now; else started again. Then the watch runs
+    /// exactly while the server listens without a tailnet name. The caller holds `ops`.
+    fn apply(&self, reading: Option<&TailnetReading>) {
+        let choices = self.host.choices();
+        if !choices.enabled {
+            let old = lock(&self.phone).server.take();
+            if let Some(server) = old {
+                server.stop();
+            }
+            lock(&self.phone).problem = None;
+            self.watch.cancel();
+            return;
+        }
+        let fresh;
+        let reading = match reading {
+            Some(reading) => reading,
+            None => {
+                fresh = self.host.tailnet(choices.port);
+                &fresh
+            }
+        };
+        let unchanged = lock(&self.phone).server.as_ref().is_some_and(|server| {
+            server.listening()
+                && server.port() == choices.port
+                && server.tailnet() == reading.usable_name()
+        });
+        if !unchanged {
+            self.restart(&choices, reading);
+        }
+        let without_name = lock(&self.phone)
+            .server
+            .as_ref()
+            .is_some_and(|server| server.listening() && server.tailnet().is_none());
+        if without_name {
+            self.want_watch();
+        } else {
+            self.watch.cancel();
+        }
+    }
+
+    fn restart(&self, choices: &PhoneChoices, reading: &TailnetReading) {
+        let old = lock(&self.phone).server.take();
+        if let Some(server) = old {
+            server.stop();
+        }
+        let Some(engine) = self.host.engine() else {
+            lock(&self.phone).problem = Some(PhoneProblem::NoSessions);
+            return;
+        };
+        let started = PhoneServer::start(
+            engine,
+            self.host.files(),
+            choices.port,
+            reading.usable_name(),
+            Arc::clone(&self.seen),
+        );
+        let mut phone = lock(&self.phone);
+        match started {
+            Ok(server) => {
+                phone.server = Some(server);
+                phone.problem = None;
+            }
+            Err(problem) => phone.problem = Some(problem),
+        }
+    }
+
+    /// Keeps the watch going, starting its thread unless one runs.
+    fn want_watch(&self) {
+        let mut flags = lock(&self.watch.flags);
+        flags.wanted = true;
+        if flags.running {
+            return;
+        }
+        let Some(access) = self.me.upgrade() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("relay-phone-tailnet".into())
+            .spawn(move || access.watch_loop());
+        if let Ok(handle) = spawned {
+            flags.running = true;
+            // A thread that ended before is done: it is not waited for.
+            *lock(&self.watch.thread) = Some(handle);
+        }
+    }
+
+    fn watch_loop(&self) {
+        let mut delay = self.watch.first;
+        while self.watch.wait(delay) {
+            self.read_again();
+            delay = next_delay(delay, self.watch.max);
+        }
+    }
+
+    /// One reading of the watch: when the name may be answered now, the server starts again with
+    /// it (and the watch ends); when phone access is off, the watch ends.
+    fn read_again(&self) {
+        let port = self.host.choices().port;
+        let reading = self.host.tailnet(port);
+        let _one = lock(&self.ops);
+        if !self.host.choices().enabled {
+            self.watch.cancel();
+            return;
+        }
+        if reading.usable_name().is_some() {
+            self.apply(Some(&reading));
+        }
+    }
+
+    /// Whether the watch's thread runs.
+    pub fn watching(&self) -> bool {
+        self.watch.running()
+    }
+
+    /// Starts phone access when the settings say it is on, off the caller's thread (reading
+    /// Tailscale may take a few seconds).
+    pub fn start(&self) {
+        if !self.host.choices().enabled {
+            return;
+        }
+        let Some(access) = self.me.upgrade() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("relay-phone-start".into())
+            .spawn(move || {
+                let _one = lock(&access.ops);
+                access.apply(None);
+            });
+        if let Err(error) = spawned {
+            crate::services::errors::record_main_error("phone", &error.to_string());
+        }
+    }
+
+    /// Ends the watch (waiting for its thread), then stops the server and ends every stream.
+    /// Safe to call more than once.
+    pub fn shutdown(&self) {
+        self.watch.cancel();
+        let thread = lock(&self.watch.thread).take();
+        if let Some(thread) = thread
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+        let _one = lock(&self.ops);
+        let server = lock(&self.phone).server.take();
+        if let Some(server) = server {
+            server.stop();
+        }
+    }
+
+    /// Runs `apply` now, holding `ops`.
+    pub fn reconcile(&self, reading: Option<&TailnetReading>) {
+        let _one = lock(&self.ops);
+        self.apply(reading);
+    }
+
+    /// The tailnet name the running server answers, if it listens.
+    pub fn answered_name(&self) -> Option<String> {
+        lock(&self.phone)
+            .server
+            .as_ref()
+            .filter(|server| server.listening())
+            .and_then(|server| server.tailnet().map(str::to_owned))
+    }
+
+    /// The port the running server listens on.
+    pub fn listening_port(&self) -> Option<u16> {
+        lock(&self.phone)
+            .server
+            .as_ref()
+            .filter(|server| server.listening())
+            .map(PhoneServer::port)
+    }
+}
+
+static ACCESS: LazyLock<Arc<PhoneAccess>> =
+    LazyLock::new(|| PhoneAccess::new(Box::new(AppHost), RETRY_FIRST, RETRY_MAX));
 static POLICY: OnceLock<Arc<AppPolicy>> = OnceLock::new();
-static SEEN: OnceLock<LastSeen> = OnceLock::new();
+
+fn access() -> &'static PhoneAccess {
+    &ACCESS
+}
 
 fn seen() -> LastSeen {
-    Arc::clone(SEEN.get_or_init(LastSeen::default))
+    Arc::clone(&access().seen)
 }
 
 /// The paired devices' files in Relay's data folder, shared with `relay remote`.
@@ -556,85 +871,18 @@ pub fn policy() -> Arc<AppPolicy> {
     Arc::clone(POLICY.get_or_init(|| Arc::new(AppPolicy::new(device_files(), &choices()))))
 }
 
-/// Brings the server to what the settings say, with `reading` (else Tailscale read now): stopped
-/// when phone access is off; left as it is when it already listens on the chosen port and answers
-/// the name that may be answered now; else started again. The caller holds [`OPS`].
-fn apply(reading: Option<&TailnetReading>) {
-    let choices = choices();
-    if !choices.enabled {
-        let old = lock(&PHONE).server.take();
-        if let Some(server) = old {
-            server.stop();
-        }
-        lock(&PHONE).problem = None;
-        return;
-    }
-    let fresh;
-    let reading = match reading {
-        Some(reading) => reading,
-        None => {
-            fresh = tailnet_now(choices.port);
-            &fresh
-        }
-    };
-    let unchanged = lock(&PHONE).server.as_ref().is_some_and(|server| {
-        server.listening()
-            && server.port() == choices.port
-            && server.tailnet() == reading.usable_name()
-    });
-    if unchanged {
-        return;
-    }
-    let old = lock(&PHONE).server.take();
-    if let Some(server) = old {
-        server.stop();
-    }
-    let Some(engine) = crate::services::sessions::engine() else {
-        lock(&PHONE).problem = Some(PhoneProblem::NoSessions);
-        return;
-    };
-    let started = PhoneServer::start(
-        engine,
-        device_files(),
-        choices.port,
-        reading.usable_name(),
-        seen(),
-    );
-    let mut phone = lock(&PHONE);
-    match started {
-        Ok(server) => {
-            phone.server = Some(server);
-            phone.problem = None;
-        }
-        Err(problem) => phone.problem = Some(problem),
-    }
-}
-
-/// Starts phone access at boot when the owner left it on, off the boot thread (reading Tailscale
-/// may take a few seconds).
+/// Starts phone access at boot when the owner left it on.
 pub fn start() {
     if !choices().enabled {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("relay-phone-start".into())
-        .spawn(|| {
-            let _one = lock(&OPS);
-            apply(None);
-        });
-    if let Err(error) = spawned {
-        crate::services::errors::record_main_error("phone", &error.to_string());
-    }
+    access().start();
 }
 
-/// Stops the server and ends every stream; at quit and before a data reset. Safe to call more
-/// than once.
+/// Stops the watch and the server and ends every stream; at quit and before a data reset. Safe to
+/// call more than once.
 pub fn shutdown() {
-    let _one = lock(&OPS);
-    let server = lock(&PHONE).server.take();
-    if let Some(server) = server {
-        server.stop();
-    }
+    access().shutdown();
 }
 
 /// Where a settings patch reaches phone access: a new port takes effect at once.
@@ -646,10 +894,7 @@ pub fn settings_changed(before: &RelaySettings, after: &RelaySettings) {
     }
     let _ = std::thread::Builder::new()
         .name("relay-phone-port".into())
-        .spawn(|| {
-            let _one = lock(&OPS);
-            apply(None);
-        });
+        .spawn(|| access().reconcile(None));
 }
 
 /// `settings` with the phone group changed by `change`; a group left empty goes.
@@ -701,7 +946,7 @@ pub struct ServeStatus {
 }
 
 fn status_of(choices: &PhoneChoices, reading: &TailnetReading) -> PhoneStatus {
-    let phone = lock(&PHONE);
+    let phone = lock(&access().phone);
     let server = phone.server.as_ref().filter(|server| server.listening());
     PhoneStatus {
         enabled: choices.enabled,
@@ -730,16 +975,16 @@ fn status_of(choices: &PhoneChoices, reading: &TailnetReading) -> PhoneStatus {
 /// what Tailscale says starts again with the name read now (or with none).
 pub fn status() -> PhoneStatus {
     let reading = tailnet_now(choices().port);
-    let _one = lock(&OPS);
+    let _one = lock(&access().ops);
     let stale = {
-        let phone = lock(&PHONE);
+        let phone = lock(&access().phone);
         phone
             .server
             .as_ref()
             .is_some_and(|server| server.tailnet() != reading.usable_name())
     };
     if stale {
-        apply(Some(&reading));
+        access().apply(Some(&reading));
     }
     status_of(&choices(), &reading)
 }
@@ -749,7 +994,7 @@ pub fn status() -> PhoneStatus {
 pub fn set_enabled(on: bool) -> Result<PhoneStatus, String> {
     let port = choices().port;
     let reading = on.then(|| tailnet_now(port));
-    let _one = lock(&OPS);
+    let _one = lock(&access().ops);
     STATE
         .service()
         .store
@@ -759,7 +1004,7 @@ pub fn set_enabled(on: bool) -> Result<PhoneStatus, String> {
             })
         })
         .msg()?;
-    apply(reading.as_ref());
+    access().apply(reading.as_ref());
     crate::events::changed();
     let reading = reading.unwrap_or_else(|| tailnet_now(port));
     Ok(status_of(&choices(), &reading))
@@ -778,7 +1023,7 @@ pub struct PhonePairing {
 /// (the tailnet name, else this Mac's loopback address).
 pub fn pair() -> Result<PhonePairing, String> {
     let (port, tailnet) = {
-        let phone = lock(&PHONE);
+        let phone = lock(&access().phone);
         let server = phone
             .server
             .as_ref()
@@ -834,7 +1079,7 @@ pub fn devices() -> Vec<PhoneDevice> {
 /// `phone:remove-device`: the device's record and right go, and its open streams end at once.
 pub fn remove_device(id: &str) -> Result<Vec<PhoneDevice>, String> {
     let removed = {
-        let phone = lock(&PHONE);
+        let phone = lock(&access().phone);
         match phone.server.as_ref() {
             Some(server) => server.remove_device(id),
             None => device_files().remove(id),
@@ -861,7 +1106,7 @@ pub fn set_device_full_access(id: &str, on: bool) -> Result<Vec<PhoneDevice>, St
 /// a phone sees what it may see from now on and nothing more.
 fn opened_changed() {
     policy().set(&choices());
-    if let Some(server) = lock(&PHONE).server.as_ref() {
+    if let Some(server) = lock(&access().phone).server.as_ref() {
         server.end_device_streams();
     }
     crate::events::changed();
@@ -980,15 +1225,6 @@ mod tests {
         DeviceFiles::new(dir.join("remote"), LockBy::App)
     }
 
-    /// A loopback port nothing listens on now.
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     fn connect(port: u16) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
@@ -1072,16 +1308,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine(dir.path());
         let files = files(dir.path());
-        let port = free_port();
         let seen = LastSeen::default();
         let server = PhoneServer::start(
             Arc::clone(&engine),
             files.clone(),
-            port,
+            0,
             None,
             Arc::clone(&seen),
         )
         .unwrap();
+        let port = server.port();
+        assert_ne!(port, 0);
         assert_eq!(
             server.local_addr(),
             SocketAddr::from((Ipv4Addr::LOCALHOST, port))
@@ -1128,15 +1365,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine(dir.path());
         let files = files(dir.path());
-        let port = free_port();
         let server = PhoneServer::start(
             Arc::clone(&engine),
             files.clone(),
-            port,
+            0,
             None,
             LastSeen::default(),
         )
         .unwrap();
+        let port = server.port();
         let cookie = pair_device(port, &files);
         let id = files.devices().pop().unwrap().id;
         let mut stream = open_stream(port, &cookie);
@@ -1156,15 +1393,15 @@ mod tests {
     fn the_gate_answers_the_tailnet_name_only_when_given_and_never_another() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine(dir.path());
-        let port = free_port();
         let server = PhoneServer::start(
             Arc::clone(&engine),
             files(dir.path()),
-            port,
+            0,
             Some("MAC.example-tailnet.ts.net."),
             LastSeen::default(),
         )
         .unwrap();
+        let port = server.port();
         assert_eq!(server.tailnet(), Some(NAME));
         let status = |host: &str| ask_stream(port, host, "relay_device=none.none").0;
         // Known names reach the device check (not paired); any other name is refused first.
@@ -1175,15 +1412,15 @@ mod tests {
         server.stop();
 
         // A name that is not a tailnet name is not answered: loopback only.
-        let port = free_port();
         let server = PhoneServer::start(
             Arc::clone(&engine),
             files(dir.path()),
-            port,
+            0,
             Some("example.com"),
             LastSeen::default(),
         )
         .unwrap();
+        let port = server.port();
         assert_eq!(server.tailnet(), None);
         let status = |host: &str| ask_stream(port, host, "relay_device=none.none").0;
         assert!(status("example.com").starts_with("HTTP/1.1 403"));
@@ -1654,5 +1891,170 @@ esac
         assert_eq!(settings.phone.as_ref().and_then(|p| p.enabled), Some(true));
         write_phone(&mut settings, |phone| phone.enabled = None);
         assert_eq!(settings.phone, None);
+    }
+
+    // --- The watch for the tailnet name ---
+
+    /// Phone access around a stand-in `tailscale` in `bin`, a test engine and test device files.
+    struct TestHost {
+        choices: Choices,
+        engine: Arc<Engine>,
+        files: DeviceFiles,
+        env: Env,
+    }
+
+    impl PhoneHost for TestHost {
+        fn choices(&self) -> PhoneChoices {
+            lock(&self.choices).clone()
+        }
+        fn engine(&self) -> Option<Arc<Engine>> {
+            Some(Arc::clone(&self.engine))
+        }
+        fn files(&self) -> DeviceFiles {
+            self.files.clone()
+        }
+        fn tailnet(&self, port: u16) -> TailnetReading {
+            read_tailnet(&self.env, &[], &[], port, Duration::from_secs(30))
+        }
+    }
+
+    /// The test host's settings, which the test changes as the owner would.
+    type Choices = Arc<Mutex<PhoneChoices>>;
+
+    fn set_choices(choices: &Choices, change: impl FnOnce(&mut PhoneChoices)) {
+        change(&mut lock(choices));
+    }
+
+    /// Phone access, on, over the stand-in in `bin`, first reading again after 50 ms (then 100,
+    /// 200, 200, …). It starts on port 0; once the server listens, the settings name the port it
+    /// took, as an owner's chosen port would be.
+    fn watched(dir: &Path, bin: &Path, engine: &Arc<Engine>) -> (Arc<PhoneAccess>, u16, Choices) {
+        let choices: Choices = Arc::new(Mutex::new(PhoneChoices {
+            enabled: true,
+            port: 0,
+            ..default_phone_settings()
+        }));
+        let host = TestHost {
+            choices: Arc::clone(&choices),
+            engine: Arc::clone(engine),
+            files: files(dir),
+            env: path_env(bin),
+        };
+        let access = PhoneAccess::new(
+            Box::new(host),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        );
+        access.reconcile(None);
+        let port = access.listening_port().expect("it listens");
+        set_choices(&choices, |choices| choices.port = port);
+        (access, port, choices)
+    }
+
+    /// Waits up to `wait` for `done`.
+    fn eventually(wait: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    }
+
+    #[test]
+    fn the_watch_waits_ten_seconds_then_twice_as_long_each_time_up_to_five_minutes() {
+        assert_eq!(RETRY_FIRST, Duration::from_secs(10));
+        let mut delay = RETRY_FIRST;
+        let mut waits = vec![delay];
+        for _ in 0..7 {
+            delay = next_delay(delay, RETRY_MAX);
+            waits.push(delay);
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tailnet_that_becomes_ready_later_is_answered_without_any_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        // At boot Tailscale is not connected yet.
+        tailscale(
+            &bin,
+            &format!(r#"{{"BackendState": "Starting", "Self": {{"DNSName": "{NAME}."}}}}"#),
+            "{}",
+        );
+        let engine = engine(dir.path());
+        let (access, port, _choices) = watched(dir.path(), &bin, &engine);
+        assert_eq!(access.answered_name(), None);
+        assert!(access.watching());
+
+        // It connects; nobody asks.
+        tailscale(&bin, &running(true), &serving(port, false));
+        assert!(eventually(Duration::from_secs(60), || {
+            access.answered_name().as_deref() == Some(NAME)
+        }));
+        assert_eq!(access.listening_port(), Some(port));
+        // Once the name is answered the watch ends.
+        assert!(eventually(Duration::from_secs(5), || !access.watching()));
+        access.shutdown();
+        assert_eq!(access.listening_port(), None);
+        engine.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turning_phone_access_off_ends_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        tailscale(
+            &bin,
+            &format!(r#"{{"BackendState": "Stopped", "Self": {{"DNSName": "{NAME}."}}}}"#),
+            "{}",
+        );
+        let engine = engine(dir.path());
+        let (access, _, choices) = watched(dir.path(), &bin, &engine);
+        assert!(access.watching());
+
+        set_choices(&choices, |choices| choices.enabled = false);
+        access.reconcile(None);
+        assert_eq!(access.listening_port(), None);
+        assert!(eventually(Duration::from_secs(5), || !access.watching()));
+        // Tailscale connecting now changes nothing: nothing reads it any more.
+        tailscale(&bin, &running(true), "{}");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(access.listening_port(), None);
+        assert!(!access.watching());
+        access.shutdown();
+        engine.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_answers_its_name_starts_no_watch_and_shutdown_ends_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        tailscale(&bin, &running(true), "{}");
+        let engine = engine(dir.path());
+        let (access, _, _choices) = watched(dir.path(), &bin, &engine);
+        assert_eq!(access.answered_name().as_deref(), Some(NAME));
+        assert!(!access.watching());
+        access.shutdown();
+
+        // A watch that runs ends at shutdown, with the server.
+        tailscale(
+            &bin,
+            &format!(r#"{{"BackendState": "NeedsLogin", "Self": {{"DNSName": "{NAME}."}}}}"#),
+            "{}",
+        );
+        let (access, _, _choices) = watched(dir.path(), &bin, &engine);
+        assert!(access.watching());
+        access.shutdown();
+        assert!(!access.watching());
+        assert_eq!(access.listening_port(), None);
+        engine.shutdown();
     }
 }
