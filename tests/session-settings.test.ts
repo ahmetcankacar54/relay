@@ -1,0 +1,55 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_SESSION_SETTINGS,
+  sessionSettings,
+} from "../shared/session-settings";
+import {
+  DEFAULT_SETTINGS,
+  type RelaySettings,
+  type SettingsPatch,
+} from "../shared/types";
+
+test("a settings patch has no way to carry the CLI paths", () => {
+  const patch: SettingsPatch = {
+    sessions: { keepAwake: false, notify: { finished: true } },
+  };
+  const carried: SettingsPatch = {
+    // @ts-expect-error The paths change only through sessionsSetCliPath and sessionsPickCli.
+    sessions: { cliPaths: { codex: "/tmp/codex" } },
+  };
+  assert.ok(patch.sessions && carried.sessions);
+});
+
+/**
+ * `default_session_settings()` as crates/relay-core writes it
+ * (`session_settings_match_the_ts_defaults` in crates/relay-core/tests/shared_types.rs).
+ */
+const RUST_DEFAULT_SESSION_SETTINGS =
+  '{"defaultAccess":"ask","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"keepAwake":true,"cliPaths":{}}';
+
+test("a registry from before the Sessions settings reads as their defaults", () => {
+  assert.equal("sessions" in DEFAULT_SETTINGS, false);
+  assert.deepEqual(sessionSettings(DEFAULT_SETTINGS), DEFAULT_SESSION_SETTINGS);
+  assert.equal(
+    JSON.stringify(sessionSettings(DEFAULT_SETTINGS)),
+    RUST_DEFAULT_SESSION_SETTINGS,
+  );
+});
+
+test("a saved choice wins over its default, a missing key or an empty path does not", () => {
+  const settings: RelaySettings = {
+    ...DEFAULT_SETTINGS,
+    sessions: {
+      defaultAccess: "edit",
+      notify: { finished: true },
+      cliPaths: { codex: "", antigravity: "/opt/agy/bin/agy" },
+    },
+  };
+  assert.deepEqual(sessionSettings(settings), {
+    defaultAccess: "edit",
+    notify: { approval: true, answer: true, failure: true, finished: true },
+    keepAwake: true,
+    cliPaths: { antigravity: "/opt/agy/bin/agy" },
+  });
+});

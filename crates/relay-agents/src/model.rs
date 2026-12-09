@@ -531,6 +531,8 @@ pub enum Op {
         thread_id: String,
         item_id: String,
     },
+    /// Which agents are there, or what one of them can do, changed: read `agents.get` again.
+    AgentsChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

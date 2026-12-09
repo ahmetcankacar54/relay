@@ -40,7 +40,8 @@ use crate::shared::time_zones::valid_time_zone;
 use crate::shared::types::js::{JsMap, Num};
 use crate::shared::types::{
     Account, AccountKind, AccountProvider, CreateAccount, DesktopHistoryTransfer, PlanningAccount,
-    PlanningHours, PlanningSettings, RelaySettings, default_planning_settings, default_settings,
+    PlanningHours, PlanningSettings, RelaySettings, SessionAccess, default_planning_settings,
+    default_settings,
 };
 
 /// The registry layout this build writes (see the TS for each bump). A file without the field
@@ -416,6 +417,7 @@ pub fn settings_schema() -> Schema {
             .refine(|list| unique_by(list, Value::clone), "Each meter once.")
             .optional(),
         ),
+        ("sessions", session_settings_schema().optional()),
         // A registry from before the risk notes has accepted none of them.
         (
             "riskAcknowledged",
@@ -430,6 +432,56 @@ pub fn settings_schema() -> Schema {
             .default_to(|| json!({})),
         ),
     ])
+}
+
+/// The longest CLI path a session setting keeps, in UTF-16 code units.
+pub const SESSION_CLI_PATH_MAX: usize = 4096;
+
+/// A stored default access that is not one of the four choices (`full` included) reads as `ask`.
+fn known_session_access(value: &Value) -> Value {
+    json!(SessionAccess::read(value.as_str().unwrap_or_default()).as_str())
+}
+
+/// The Sessions page's settings as a registry keeps them: a default access Relay does not offer
+/// reads as `ask`.
+fn session_settings_schema() -> Schema {
+    let path = || text(Some(1), Some(SESSION_CLI_PATH_MAX)).optional();
+    session_settings_fields(
+        enumeration(SessionAccess::ALL.map(SessionAccess::as_str)).preprocess(known_session_access),
+        Some(strict(vec![("codex", path()), ("antigravity", path())]).optional()),
+    )
+}
+
+/// What `updateSettings` may change of them: a default access Relay does not offer is refused,
+/// and the CLI paths are not there at all. They change only through the Sessions settings' own
+/// calls, which check the file (`relay:sessions-set-cli-path`, `relay:sessions-pick-cli`); a patch
+/// of the group keeps them as stored.
+fn session_settings_patch_schema() -> Schema {
+    session_settings_fields(
+        enumeration(SessionAccess::ALL.map(SessionAccess::as_str)),
+        None,
+    )
+}
+
+fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema {
+    let mut fields = vec![
+        ("defaultAccess", access.optional()),
+        (
+            "notify",
+            strict(vec![
+                ("approval", boolean().optional()),
+                ("answer", boolean().optional()),
+                ("failure", boolean().optional()),
+                ("finished", boolean().optional()),
+            ])
+            .optional(),
+        ),
+        ("keepAwake", boolean().optional()),
+    ];
+    if let Some(cli_paths) = cli_paths {
+        fields.push(("cliPaths", cli_paths));
+    }
+    strict(fields)
 }
 
 fn accelerator_choice() -> Schema {
@@ -469,6 +521,7 @@ pub fn settings_patch_schema() -> Schema {
             ])
             .optional(),
         ),
+        ("sessions", session_settings_patch_schema().optional()),
     ];
     settings_schema()
         .extend_omit(replaced, &["proxy", "planning", "riskAcknowledged"])

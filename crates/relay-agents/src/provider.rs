@@ -355,8 +355,17 @@ pub struct ExternalMessage {
     pub at: Option<i64>,
 }
 
+/// Told when what a provider's [`Provider::capabilities`] says changed by itself (not because a
+/// turn asked). The engine hands one to every provider it holds; a provider calls it outside any
+/// lock of its own.
+pub type CapabilitiesChanged = Arc<dyn Fn() + Send + Sync>;
+
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
+    /// Keeps `notify`, to be called whenever [`Provider::capabilities`] comes to say something else
+    /// by itself (a handshake that tells what the CLI takes). Called by the engine before the
+    /// provider runs anything; a provider whose capabilities never change ignores it.
+    fn on_capabilities_changed(&self, _notify: CapabilitiesChanged) {}
     fn models(&self, account_id: Option<&str>) -> Vec<Model>;
     /// Conversations this agent keeps for `folder` (compared as canonical paths), newest first,
     /// at most `limit`. Called outside the engine's lock. The error is a plain sentence.

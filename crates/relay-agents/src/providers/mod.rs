@@ -13,6 +13,7 @@ use crate::provider::{Accounts, NoAccounts, Provider};
 
 pub mod antigravity;
 pub mod claude;
+pub mod cli;
 pub mod codex;
 pub mod diff;
 pub mod fake;
@@ -188,6 +189,10 @@ pub struct InstalledOptions {
     pub approver: Option<PathBuf>,
     /// The owner's explicitly chosen `claude` executable path, checked first.
     pub claude_executable: Option<String>,
+    /// The owner's chosen `codex` executable: when set, the only one tried.
+    pub codex_executable: Option<String>,
+    /// The owner's chosen `agy` executable: when set, the only one tried.
+    pub antigravity_executable: Option<String>,
 }
 
 impl Default for InstalledOptions {
@@ -196,8 +201,65 @@ impl Default for InstalledOptions {
             accounts: Arc::new(NoAccounts),
             approver: None,
             claude_executable: None,
+            codex_executable: None,
+            antigravity_executable: None,
         }
     }
+}
+
+impl InstalledOptions {
+    /// The owner's chosen executable for `agent`, if any (an empty one counts as none).
+    pub fn chosen(&self, agent: Agent) -> Option<&str> {
+        match agent {
+            Agent::Claude => self.claude_executable.as_deref(),
+            Agent::Codex => self.codex_executable.as_deref(),
+            Agent::Antigravity => self.antigravity_executable.as_deref(),
+        }
+        .filter(|path| !path.is_empty())
+    }
+}
+
+/// Finds `agent`'s CLI. Claude Code as [`find_claude_executable`] finds it. For Codex and
+/// Antigravity the owner's chosen path, when there is one, is the only candidate: when it is not a
+/// file that can be run ([`cli::check_cli_path`]) the agent has none, and no other copy is tried.
+/// Without one, `PATH` in `env`, then the usual install folders. Checks the filesystem only.
+pub fn find_agent_executable(env: &Env, agent: Agent, chosen: Option<&str>) -> Option<PathBuf> {
+    let chosen = chosen.filter(|path| !path.is_empty());
+    match agent {
+        Agent::Claude => find_claude_executable(env, chosen),
+        Agent::Codex | Agent::Antigravity => match chosen {
+            Some(path) => cli::check_cli_path(Path::new(path)).ok(),
+            None => find_executable(env, agent.binary()),
+        },
+    }
+}
+
+/// The provider for `agent` when its CLI is found on this computer (see
+/// [`find_agent_executable`]), its child environment built from the found file's folder.
+/// Starts no child process.
+pub fn installed_agent(
+    env: &Env,
+    agent: Agent,
+    options: &InstalledOptions,
+) -> Option<Arc<dyn Provider>> {
+    let exe = find_agent_executable(env, agent, options.chosen(agent))?;
+    let provider: Arc<dyn Provider> = match agent {
+        Agent::Claude => Arc::new(claude::ClaudeProvider::new(
+            exe,
+            env.clone(),
+            options.approver.clone(),
+            Arc::clone(&options.accounts),
+        )),
+        Agent::Codex => {
+            let child = provider_env(env, &exe);
+            Arc::new(codex::CodexProvider::new(exe, child))
+        }
+        Agent::Antigravity => {
+            let child = provider_env(env, &exe);
+            Arc::new(antigravity::AntigravityProvider::new(exe, child))
+        }
+    };
+    Some(provider)
 }
 
 /// Returns the scripted fake provider for all three agents with `step` delay between steps.
@@ -212,33 +274,10 @@ pub fn fake(step: Duration) -> HashMap<Agent, Arc<dyn Provider>> {
 /// Returns a provider for every agent whose CLI is found on this computer.
 /// Finding a CLI only checks the filesystem and starts no child processes.
 pub fn installed(env: &Env, options: InstalledOptions) -> HashMap<Agent, Arc<dyn Provider>> {
-    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
-    if let Some(exe) = find_claude_executable(env, options.claude_executable.as_deref()) {
-        providers.insert(
-            Agent::Claude,
-            Arc::new(claude::ClaudeProvider::new(
-                exe,
-                env.clone(),
-                options.approver,
-                options.accounts,
-            )),
-        );
-    }
-    if let Some(exe) = find_executable(env, Agent::Codex.binary()) {
-        let child = provider_env(env, &exe);
-        providers.insert(
-            Agent::Codex,
-            Arc::new(codex::CodexProvider::new(exe, child)),
-        );
-    }
-    if let Some(exe) = find_executable(env, Agent::Antigravity.binary()) {
-        let child = provider_env(env, &exe);
-        providers.insert(
-            Agent::Antigravity,
-            Arc::new(antigravity::AntigravityProvider::new(exe, child)),
-        );
-    }
-    providers
+    [Agent::Claude, Agent::Codex, Agent::Antigravity]
+        .into_iter()
+        .filter_map(|agent| Some((agent, installed_agent(env, agent, &options)?)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -366,5 +405,96 @@ mod tests {
         let in_local = local_bin.join("claude");
         make_exec(&in_local);
         assert_eq!(find_claude_executable(&env, None), Some(in_local));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_codex_or_agy_is_the_only_candidate_and_its_folder_leads_the_child_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let path_bin = dir.path().join("path-bin");
+        let chosen_bin = dir.path().join("chosen bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&chosen_bin).unwrap();
+        let make_exec = |p: &Path| {
+            // Never run: finding a CLI only looks at the filesystem.
+            std::fs::write(p, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for name in ["codex", "agy"] {
+            make_exec(&path_bin.join(name));
+            make_exec(&chosen_bin.join(name));
+        }
+        let env = Env::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            ("PATH".to_owned(), path_bin.to_string_lossy().into_owned()),
+        ]);
+        let chosen = |name: &str| Some(chosen_bin.join(name).to_string_lossy().into_owned());
+
+        for (agent, name) in [(Agent::Codex, "codex"), (Agent::Antigravity, "agy")] {
+            // Without a choice, the one on PATH.
+            assert_eq!(
+                find_agent_executable(&env, agent, None),
+                Some(path_bin.join(name))
+            );
+            assert_eq!(
+                find_agent_executable(&env, agent, Some("")),
+                Some(path_bin.join(name))
+            );
+            // A good choice is used.
+            assert_eq!(
+                find_agent_executable(&env, agent, chosen(name).as_deref()),
+                Some(chosen_bin.join(name))
+            );
+            // A choice that is not there, not a file or not runnable gives none: no fall back.
+            let missing = chosen_bin.join("gone").to_string_lossy().into_owned();
+            assert_eq!(find_agent_executable(&env, agent, Some(&missing)), None);
+            let folder = chosen_bin.to_string_lossy().into_owned();
+            assert_eq!(find_agent_executable(&env, agent, Some(&folder)), None);
+            assert_eq!(find_agent_executable(&env, agent, Some(name)), None);
+        }
+
+        let plain = chosen_bin.join("plain");
+        std::fs::write(&plain, "not a program").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let plain = plain.to_string_lossy().into_owned();
+        assert_eq!(
+            find_agent_executable(&env, Agent::Codex, Some(&plain)),
+            None
+        );
+
+        // installed(): the chosen ones register, a missing choice leaves its agent out.
+        let found = installed(
+            &env,
+            InstalledOptions {
+                codex_executable: chosen("codex"),
+                antigravity_executable: Some(
+                    chosen_bin
+                        .join("missing-agy")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ..InstalledOptions::default()
+            },
+        );
+        assert!(found.contains_key(&Agent::Codex));
+        assert!(!found.contains_key(&Agent::Antigravity));
+        assert!(!found.contains_key(&Agent::Claude));
+        let options = InstalledOptions {
+            antigravity_executable: chosen("agy"),
+            ..InstalledOptions::default()
+        };
+        assert_eq!(options.chosen(Agent::Antigravity), chosen("agy").as_deref());
+        assert_eq!(options.chosen(Agent::Codex), None);
+        assert!(installed_agent(&env, Agent::Antigravity, &options).is_some());
+
+        // The child environment starts with the chosen file's folder.
+        let exe = find_agent_executable(&env, Agent::Codex, chosen("codex").as_deref()).unwrap();
+        let child = provider_env(&env, &exe);
+        let first = std::env::split_paths(child.get("PATH").unwrap()).next();
+        assert_eq!(first, Some(chosen_bin.clone()));
     }
 }

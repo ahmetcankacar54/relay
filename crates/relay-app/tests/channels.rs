@@ -81,6 +81,61 @@ fn only_the_main_window_and_the_panel_may_invoke() {
         dispatch("relay:sessions-open-link", &switch_link),
         Err("Invalid IPC source.".to_owned())
     );
+    // Settings → Sessions' CLI calls are the main window's alone.
+    for (channel, args) in [
+        ("relay:sessions-cli-info", vec![]),
+        ("relay:sessions-pick-cli", vec![json!("codex")]),
+        (
+            "relay:sessions-set-cli-path",
+            vec![json!("antigravity"), Value::Null],
+        ),
+    ] {
+        assert!(registered_invoke().contains(channel), "{channel}");
+        for sender in [Sender::Panel, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{channel}"
+            );
+        }
+    }
+}
+
+/// The panel may call `update-settings`, but no call it may make carries a CLI path: the settings
+/// patch has no `sessions.cliPaths`, and the two calls that set one are the main window's.
+#[test]
+fn the_panel_cannot_set_a_cli_path_by_any_call() {
+    let patch = relay_core::store::settings_patch_schema();
+    for paths in [
+        json!({ "codex": "/tmp/codex" }),
+        json!({ "antigravity": "/tmp/agy" }),
+    ] {
+        assert!(
+            patch
+                .parse(&json!({ "sessions": { "cliPaths": paths } }))
+                .is_err()
+        );
+    }
+    assert!(
+        patch
+            .parse(&json!({ "sessions": { "keepAwake": false } }))
+            .is_ok()
+    );
+    let panel = |args: Vec<Value>| Call::new(Sender::Panel, args);
+    assert_eq!(
+        dispatch(
+            "relay:sessions-set-cli-path",
+            &panel(vec![json!("codex"), json!("/tmp/codex")])
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
+    assert_eq!(
+        dispatch(
+            "relay:sessions-pick-cli",
+            &panel(vec![json!("antigravity")])
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
 }
 
 #[test]

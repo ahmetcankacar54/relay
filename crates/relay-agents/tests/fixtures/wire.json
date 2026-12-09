@@ -722,6 +722,9 @@
       "op": "item-remove",
       "threadId": "11111111222222223333333344444444",
       "itemId": "aaaa0000bbbb0000cccc0000dddd0002"
+    },
+    {
+      "op": "agents-changed"
     }
   ],
   "envelopes": [
@@ -829,6 +832,12 @@
       "op": "item-remove",
       "threadId": "11111111222222223333333344444444",
       "itemId": "aaaa0000bbbb0000cccc0000dddd0002"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 8,
+      "prev": 7,
+      "op": "agents-changed"
     }
   ],
   "changes": {

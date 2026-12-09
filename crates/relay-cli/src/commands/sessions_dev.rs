@@ -13,6 +13,7 @@ use relay_agents::http::{Gate, TokenGate, serve};
 use relay_agents::providers::{self, InstalledOptions};
 use relay_agents::store::Store as SessionsStore;
 use relay_core::process_lock::LockBy;
+use relay_core::shared::session_settings::session_settings;
 
 use crate::CommandRun;
 use crate::context::{Needs, cli_paths, open_context};
@@ -142,13 +143,20 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
         ));
         let approver =
             (!run.deps.self_exe.as_os_str().is_empty()).then(|| run.deps.self_exe.clone());
-        let claude_executable = ctx.store.with_state(|state| state.executable.clone());
+        let (claude_executable, chosen) = ctx.store.with_state(|state| {
+            (
+                state.executable.clone(),
+                session_settings(state.settings.sessions.as_ref()).cli_paths,
+            )
+        });
         let found = providers::installed(
             &run.io.env,
             InstalledOptions {
                 accounts: Arc::clone(&accounts),
                 approver,
                 claude_executable,
+                codex_executable: chosen.codex,
+                antigravity_executable: chosen.antigravity,
             },
         );
         (found, accounts)

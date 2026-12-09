@@ -27,8 +27,8 @@ use crate::model::{
     ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    ApprovalAnswer, ExternalMessage, ExternalSession, Provider, ProviderEvent, Reply,
-    ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    ApprovalAnswer, CapabilitiesChanged, ExternalMessage, ExternalSession, Provider, ProviderEvent,
+    Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
 };
 pub use crate::providers::diff::build_file_diff;
 use crate::providers::diff::{REPLACES_FILE, TextKind, exact_file_diff, may_replace_file};
@@ -198,6 +198,8 @@ pub struct AntigravityProvider {
     /// What the last `initialize` said about images in prompts: [`IMAGES_UNKNOWN`] until an
     /// `agy acp` process has answered, then [`IMAGES_YES`] or [`IMAGES_NO`].
     prompt_image: AtomicU8,
+    /// Told when a handshake changes what [`Provider::capabilities`] says about images.
+    capabilities_changed: Mutex<Option<CapabilitiesChanged>>,
 }
 
 const IMAGES_UNKNOWN: u8 = 0;
@@ -236,6 +238,7 @@ impl AntigravityProvider {
             }),
             reaper: Mutex::new(None),
             prompt_image: AtomicU8::new(IMAGES_UNKNOWN),
+            capabilities_changed: Mutex::new(None),
         }
     }
 
@@ -413,17 +416,24 @@ impl AntigravityProvider {
         }
 
         let handshake = parse_handshake(&init_result);
-        // TODO(B7-engine): this is where the handshake's answer changes what `capabilities()`
-        // says (`images`, `imageMaxBytes`); send `agents-changed` here when the stored state
-        // changes, so the page learns it without reading `agents.get` again.
-        self.prompt_image.store(
-            if handshake.prompt_image {
-                IMAGES_YES
-            } else {
-                IMAGES_NO
-            },
-            Ordering::Release,
-        );
+        // The handshake's answer is what `capabilities()` says about images from now on; when
+        // that changes, whoever holds this provider is told (no lock of the provider is held).
+        let said = if handshake.prompt_image {
+            IMAGES_YES
+        } else {
+            IMAGES_NO
+        };
+        let before = self.prompt_image.swap(said, Ordering::AcqRel);
+        if (before == IMAGES_NO) != (said == IMAGES_NO) {
+            let notify = self
+                .capabilities_changed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
         let mut session_state = SessionState {
             handshake,
             ..SessionState::default()
@@ -509,6 +519,13 @@ impl Drop for AntigravityProvider {
 }
 
 impl Provider for AntigravityProvider {
+    fn on_capabilities_changed(&self, notify: CapabilitiesChanged) {
+        *self
+            .capabilities_changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
     fn capabilities(&self) -> Capabilities {
         // Offered until a handshake says prompts take no images (and again once a later one says
         // they do): a turn that carries images on a process that said no fails with a sentence.

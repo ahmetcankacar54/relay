@@ -297,7 +297,9 @@ export type Op =
     }
   | { op: "item-remove"; threadId: string; itemId: string }
   /** An entry's numbers, sign-in state or `stale` flag changed (B5a). */
-  | { op: "limits-changed"; limits: Limits };
+  | { op: "limits-changed"; limits: Limits }
+  /** Which agents are there, or what one of them can do, changed: read `agents.get` again (B7). */
+  | { op: "agents-changed" };
 
 export interface EnvelopeBase {
   epoch: string;

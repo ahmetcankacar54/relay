@@ -1,5 +1,7 @@
 //! The local sessions engine (`relay-agents`): started once from boot, pushed to the main
-//! window in batches, and ended cleanly at quit or data reset.
+//! window in batches, and ended cleanly at quit or data reset. It also keeps the Mac awake while
+//! an agent works ([`crate::services::keep_awake`]) and runs the Codex and Antigravity CLIs the
+//! owner chose in Settings.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,14 +14,22 @@ use relay_agents::engine::{Accounts, DefaultPolicy, Engine, Subscription, Subscr
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller};
 use relay_agents::provider::Provider;
-use relay_agents::providers::InstalledOptions;
+use relay_agents::providers::cli::{CliPathRefusal, VERSION_WAIT, check_cli_path, cli_version};
+use relay_agents::providers::{
+    InstalledOptions, find_agent_executable, installed_agent, provider_env,
+};
 use relay_agents::store::Store;
-use relay_core::host::AppPaths;
+use relay_core::host::{AppPaths, FileDialog};
 use relay_core::process_lock::LockBy;
 use relay_core::relay_cli_path::bundled_relay_cli;
-use serde_json::{Value, json};
+use relay_core::shared::session_settings::session_settings;
+use relay_core::shared::types::{RelaySettings, SessionCliPaths, SessionSettings};
+use serde_json::{Map, Value, json};
 
+use crate::i18n::say;
+use crate::ipc::OrMessage;
 use crate::services::desktop_lock::profile_locks;
+use crate::services::keep_awake;
 use crate::state::{STATE, lock};
 
 /// Step delay for `FakeProvider` when `RELAY_SESSIONS_FAKE` is enabled.
@@ -30,9 +40,44 @@ const MAX_BATCH: usize = 256;
 struct Running {
     engine: Arc<Engine>,
     forwarder: Option<JoinHandle<()>>,
+    /// How a provider is built again when its CLI path changes; `None` with
+    /// `RELAY_SESSIONS_FAKE`, whose fake providers stay.
+    source: Option<ProviderSource>,
 }
 
 static SESSIONS: Mutex<Option<Running>> = Mutex::new(None);
+/// One provider swap at a time, each from the settings as they are then.
+static SWAPS: Mutex<()> = Mutex::new(());
+
+/// The agents whose CLI the owner may choose here; Claude Code's is `executable`.
+pub const CLI_AGENTS: [Agent; 2] = [Agent::Codex, Agent::Antigravity];
+/// At most one `--version` read per CLI at a time (in [`CLI_AGENTS`] order).
+static VERSION_READS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
+/// What the engine's providers are built from, besides the chosen Codex and Antigravity paths.
+#[derive(Clone)]
+struct ProviderSource {
+    env: Env,
+    accounts: Arc<dyn Accounts>,
+    approver: Option<PathBuf>,
+    claude_executable: Option<String>,
+}
+
+impl ProviderSource {
+    fn options(&self, paths: &SessionCliPaths) -> InstalledOptions {
+        InstalledOptions {
+            accounts: Arc::clone(&self.accounts),
+            approver: self.approver.clone(),
+            claude_executable: self.claude_executable.clone(),
+            codex_executable: paths.codex.clone(),
+            antigravity_executable: paths.antigravity.clone(),
+        }
+    }
+
+    fn provider(&self, agent: Agent, paths: &SessionCliPaths) -> Option<Arc<dyn Provider>> {
+        installed_agent(&self.env, agent, &self.options(paths))
+    }
+}
 
 fn fake_enabled() -> bool {
     std::env::var_os("RELAY_SESSIONS_FAKE").is_some_and(|v| !v.is_empty())
@@ -70,27 +115,19 @@ fn dev_approver_beside(exe_path: &Path) -> Option<PathBuf> {
 
 fn build_providers(
     fake: bool,
-    env: &Env,
-    accounts: Arc<dyn Accounts>,
-    approver: Option<PathBuf>,
-    claude_executable: Option<String>,
+    source: &ProviderSource,
+    paths: &SessionCliPaths,
 ) -> HashMap<Agent, Arc<dyn Provider>> {
     if fake {
         return relay_agents::providers::fake(FAKE_STEP);
     }
-    relay_agents::providers::installed(
-        env,
-        InstalledOptions {
-            accounts,
-            approver,
-            claude_executable,
-        },
-    )
+    relay_agents::providers::installed(&source.env, source.options(paths))
 }
 
 /// Accounts exposed to the sessions engine from Relay's saved account store.
 pub use relay_agents::engine::RelayAccounts as AppAccounts;
 
+#[cfg(test)]
 fn open_engine(
     dir: &Path,
     fake: bool,
@@ -102,6 +139,7 @@ fn open_engine(
     open_engine_with_env(dir, fake, &env, accounts, approver, claude_executable)
 }
 
+#[cfg(test)]
 fn open_engine_with_env(
     dir: &Path,
     fake: bool,
@@ -110,16 +148,30 @@ fn open_engine_with_env(
     approver: Option<PathBuf>,
     claude_executable: Option<String>,
 ) -> Result<Arc<Engine>, String> {
-    let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
-    let providers = build_providers(
-        fake,
-        env,
-        Arc::clone(&accounts),
+    let source = ProviderSource {
+        env: env.clone(),
+        accounts,
         approver,
         claude_executable,
-    );
-    Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
-        .map_err(|error| error.to_string())
+    };
+    open_engine_from(dir, fake, &source, &SessionCliPaths::default())
+}
+
+fn open_engine_from(
+    dir: &Path,
+    fake: bool,
+    source: &ProviderSource,
+    paths: &SessionCliPaths,
+) -> Result<Arc<Engine>, String> {
+    let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
+    let providers = build_providers(fake, source, paths);
+    Engine::with_policy_and_accounts(
+        store,
+        providers,
+        Arc::new(DefaultPolicy),
+        Arc::clone(&source.accounts),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn forward_loop(engine: &Engine, mut sub: Subscription, mut emit: impl FnMut(Value)) {
@@ -160,17 +212,29 @@ pub fn start() {
         profile_locks(),
     ));
     let approver = resolve_approver(STATE.paths().as_ref());
-    let claude_executable = STATE
-        .service()
-        .store
-        .with_state(|state| state.executable.clone());
-    let engine = match open_engine(&dir, fake_enabled(), accounts, approver, claude_executable) {
+    let (claude_executable, choices) = STATE.service().store.with_state(|state| {
+        (
+            state.executable.clone(),
+            session_settings(state.settings.sessions.as_ref()),
+        )
+    });
+    let source = ProviderSource {
+        env: std::env::vars().collect(),
+        accounts,
+        approver,
+        claude_executable,
+    };
+    let fake = fake_enabled();
+    let engine = match open_engine_from(&dir, fake, &source, &choices.cli_paths) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
             return;
         }
     };
+    // The engine tells running and waiting turns directly, not through the stream below.
+    keep_awake::set_enabled(choices.keep_awake);
+    engine.set_activity_listener(Arc::new(keep_awake::activity));
     let sub = engine.subscribe(Caller::Desktop);
     let thread_engine = Arc::clone(&engine);
     let forwarder = match std::thread::Builder::new()
@@ -184,7 +248,11 @@ pub fn start() {
             None
         }
     };
-    *slot = Some(Running { engine, forwarder });
+    *slot = Some(Running {
+        engine,
+        forwarder,
+        source: (!fake).then_some(source),
+    });
 }
 
 /// The running sessions engine, or `None` if it was not opened or has shut down.
@@ -198,11 +266,200 @@ pub fn shutdown() {
         return;
     };
     running.engine.shutdown();
+    keep_awake::release();
     if let Some(handle) = running.forwarder
         && handle.thread().id() != std::thread::current().id()
     {
         let _ = handle.join();
     }
+}
+
+/// Where a settings patch reaches the sessions: "Keep this Mac awake while an agent works" takes
+/// effect at once. (A patch never changes a CLI path: only [`set_cli_path`] does, and it swaps the
+/// provider itself.)
+pub fn settings_changed(before: &RelaySettings, after: &RelaySettings) {
+    let was = session_settings(before.sessions.as_ref());
+    let now = session_settings(after.sessions.as_ref());
+    if was.keep_awake != now.keep_awake {
+        keep_awake::set_enabled(now.keep_awake);
+    }
+}
+
+fn chosen_path(paths: &SessionCliPaths, agent: Agent) -> Option<&str> {
+    match agent {
+        Agent::Codex => paths.codex.as_deref(),
+        Agent::Antigravity => paths.antigravity.as_deref(),
+        Agent::Claude => None,
+    }
+    .filter(|path| !path.is_empty())
+}
+
+/// Gives `agent` the provider `paths` choose for it, for its future turns (a running turn ends on
+/// the one it started with). Without a source (the fake providers of `RELAY_SESSIONS_FAKE`)
+/// nothing is touched.
+fn swap_provider(
+    engine: &Engine,
+    source: Option<&ProviderSource>,
+    agent: Agent,
+    paths: &SessionCliPaths,
+) {
+    if let Some(source) = source {
+        engine.set_provider(agent, source.provider(agent, paths));
+    }
+}
+
+/// Swaps the running engine's provider for `agent` to the path saved now (a later choice may
+/// have been saved before this one got here), one swap at a time.
+fn swap_running(agent: Agent) {
+    let Some((engine, source)) = lock(&SESSIONS)
+        .as_ref()
+        .map(|running| (Arc::clone(&running.engine), running.source.clone()))
+    else {
+        return;
+    };
+    let _one_at_a_time = lock(&SWAPS);
+    let paths = session_settings(STATE.settings().sessions.as_ref()).cli_paths;
+    swap_provider(&engine, source.as_ref(), agent, &paths);
+}
+
+fn wire_name(agent: Agent) -> String {
+    serde_json::to_value(agent)
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// One CLI as the Settings page shows it: the path in use (the chosen one, even when it is not
+/// there, else the one found), whether the owner chose it, whether it is there, and what its
+/// `--version` says (read now, with the provider's child environment, at most `wait`).
+fn cli_entry(env: &Env, agent: Agent, paths: &SessionCliPaths, wait: Duration) -> Value {
+    let chosen = chosen_path(paths, agent);
+    let found = find_agent_executable(env, agent, chosen);
+    let mut entry = Map::new();
+    if let Some(path) = chosen
+        .map(str::to_owned)
+        .or_else(|| found.as_ref().map(|exe| exe.to_string_lossy().into_owned()))
+    {
+        entry.insert("path".into(), json!(path));
+    }
+    entry.insert("chosen".into(), json!(chosen.is_some()));
+    entry.insert("found".into(), json!(found.is_some()));
+    let slot = CLI_AGENTS.iter().position(|a| *a == agent).unwrap_or(0);
+    if let Some(exe) = found {
+        let _one_read = lock(&VERSION_READS[slot]);
+        if let Some(version) = cli_version(&exe, &provider_env(env, &exe), wait) {
+            entry.insert("version".into(), json!(version));
+        }
+    }
+    Value::Object(entry)
+}
+
+/// `sessions:cli-info` for `paths`: both CLIs, their versions read side by side.
+fn cli_info_for(env: &Env, paths: &SessionCliPaths, wait: Duration) -> Value {
+    let entries: Vec<(Agent, Value)> = std::thread::scope(|scope| {
+        let reads: Vec<_> = CLI_AGENTS
+            .into_iter()
+            .map(|agent| scope.spawn(move || (agent, cli_entry(env, agent, paths, wait))))
+            .collect();
+        reads
+            .into_iter()
+            .filter_map(|read| read.join().ok())
+            .collect()
+    });
+    let mut answer = Map::new();
+    for (agent, entry) in entries {
+        answer.insert(wire_name(agent), entry);
+    }
+    Value::Object(answer)
+}
+
+/// `sessions:cli-info`: Codex and Antigravity as they are now. Their versions are read only
+/// here, never when Relay starts.
+pub fn cli_info() -> Value {
+    let env: Env = std::env::vars().collect();
+    let paths = session_settings(STATE.settings().sessions.as_ref()).cli_paths;
+    cli_info_for(&env, &paths, VERSION_WAIT)
+}
+
+/// `settings` with `agent`'s chosen CLI set to `path`, or gone (`None`); a group left empty goes.
+fn write_cli_path(settings: &mut RelaySettings, agent: Agent, path: Option<String>) {
+    let sessions = settings
+        .sessions
+        .get_or_insert_with(SessionSettings::default);
+    let paths = sessions
+        .cli_paths
+        .get_or_insert_with(SessionCliPaths::default);
+    match agent {
+        Agent::Codex => paths.codex = path,
+        Agent::Antigravity => paths.antigravity = path,
+        Agent::Claude => {}
+    }
+    if *paths == SessionCliPaths::default() {
+        sessions.cli_paths = None;
+    }
+    if *sessions == SessionSettings::default() {
+        settings.sessions = None;
+    }
+}
+
+/// What `sessions:set-cli-path` and `sessions:pick-cli` answer: saved, or the code of the refusal.
+fn cli_path_answer(refused: Option<CliPathRefusal>) -> Value {
+    match refused {
+        None => json!({ "saved": true }),
+        Some(refusal) => json!({ "saved": false, "refused": refusal.code() }),
+    }
+}
+
+/// `sessions:set-cli-path`: checks `path` (absolute, there, a regular file, runnable), keeps it
+/// as `agent`'s CLI and swaps the agent's provider; `None` goes back to the CLI Relay finds.
+/// With `RELAY_SESSIONS_FAKE` the fake providers stay.
+pub fn set_cli_path(agent: Agent, path: Option<String>) -> Result<Value, String> {
+    if let Some(path) = &path
+        && let Err(refusal) = check_cli_path(Path::new(path))
+    {
+        return Ok(cli_path_answer(Some(refusal)));
+    }
+    let chosen = |settings: &RelaySettings| {
+        chosen_path(
+            &session_settings(settings.sessions.as_ref()).cli_paths,
+            agent,
+        )
+        .map(str::to_owned)
+    };
+    let before = chosen(&STATE.settings());
+    STATE
+        .service()
+        .store
+        .update(|state| write_cli_path(&mut state.settings, agent, path))
+        .msg()?;
+    if chosen(&STATE.settings()) != before {
+        swap_running(agent);
+    }
+    Ok(cli_path_answer(None))
+}
+
+/// `sessions:pick-cli`: the app's file dialog, opening where the CLI is found (else
+/// `~/.local/bin`); a choice goes on as [`set_cli_path`]. `null` when nothing was chosen.
+pub fn pick_cli(agent: Agent) -> Result<Value, String> {
+    let env: Env = std::env::vars().collect();
+    let found = find_agent_executable(&env, agent, None)
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let local_bin = relay_core::relay_paths::home_dir()
+        .join(".local")
+        .join("bin");
+    let folder = found.or_else(|| local_bin.is_dir().then_some(local_bin));
+    let title = match agent {
+        Agent::Antigravity => "electronMain.selectTheAntigravityCliFile",
+        _ => "electronMain.selectTheCodexCliFile",
+    };
+    let Some(path) = STATE.shell().open_dialog(&FileDialog {
+        title: say(title),
+        default_path: folder,
+        ..FileDialog::default()
+    }) else {
+        return Ok(Value::Null);
+    };
+    set_cli_path(agent, Some(path.to_string_lossy().into_owned()))
 }
 
 #[cfg(test)]
@@ -774,6 +1031,358 @@ mod tests {
             !marker.exists(),
             "claude must never run silently without an approver"
         );
+        engine.shutdown();
+    }
+
+    /// A stand-in CLI: a shell script that writes each run's arguments to `runs`, then `script`.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, name: &str, runs: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", runs.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn runs(file: &Path) -> Vec<String> {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Ends what a stand-in wrote to its pid file if a test fails before Relay ended it.
+    #[cfg(unix)]
+    struct PidsGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl PidsGuard {
+        fn pids(&self) -> Vec<i32> {
+            std::fs::read_to_string(&self.0)
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PidsGuard {
+        fn drop(&mut self) {
+            for pid in self.pids() {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-9", &pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn source(env: Env) -> ProviderSource {
+        ProviderSource {
+            env,
+            accounts: no_accounts(),
+            approver: None,
+            claude_executable: None,
+        }
+    }
+
+    fn available(engine: &Engine, agent: &str) -> bool {
+        engine
+            .call(&Caller::Desktop, "agents.get", json!({}))
+            .unwrap()["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == agent)
+            .unwrap()["available"]
+            == true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_info_tells_found_chosen_and_missing_clis_with_their_versions_read_per_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let chosen_bin = dir.path().join("chosen");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&chosen_bin).unwrap();
+        let log = dir.path().join("runs");
+        let codex = stand_in(&bin, "codex", &log, "echo 'codex-cli 0.63.0'");
+        let env = Env::from([
+            ("HOME".to_owned(), dir.path().to_string_lossy().into_owned()),
+            (
+                "PATH".to_owned(),
+                format!("{}:/bin:/usr/bin", bin.display()),
+            ),
+        ]);
+
+        // Starting the engine runs nothing: no version, no app-server.
+        let engine = open_engine_with_env(
+            &dir.path().join("sessions"),
+            false,
+            &env,
+            no_accounts(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(available(&engine, "codex"));
+        assert!(runs(&log).is_empty(), "{:?}", runs(&log));
+
+        let none = SessionCliPaths::default();
+        let info = cli_info_for(&env, &none, VERSION_WAIT);
+        assert_eq!(
+            info,
+            json!({
+                "codex": {
+                    "path": codex.to_string_lossy(),
+                    "chosen": false,
+                    "found": true,
+                    "version": "codex-cli 0.63.0",
+                },
+                "antigravity": { "chosen": false, "found": false },
+            })
+        );
+        assert_eq!(runs(&log), vec!["--version".to_owned()]);
+        // Read again on every call, once each.
+        cli_info_for(&env, &none, VERSION_WAIT);
+        assert_eq!(runs(&log).len(), 2);
+
+        // A chosen CLI is the one read; a chosen one that is not there is shown, not run.
+        let agy = stand_in(&chosen_bin, "agy", &log, "echo 'agy 1.5.26'");
+        let missing = chosen_bin.join("codex-gone").to_string_lossy().into_owned();
+        let paths = SessionCliPaths {
+            codex: Some(missing.clone()),
+            antigravity: Some(agy.to_string_lossy().into_owned()),
+        };
+        let info = cli_info_for(&env, &paths, VERSION_WAIT);
+        assert_eq!(
+            info["codex"],
+            json!({ "path": missing, "chosen": true, "found": false })
+        );
+        assert_eq!(
+            info["antigravity"],
+            json!({
+                "path": agy.to_string_lossy(),
+                "chosen": true,
+                "found": true,
+                "version": "agy 1.5.26",
+            })
+        );
+        assert_eq!(runs(&log).len(), 3);
+        engine.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_read_that_hangs_ends_at_five_seconds_and_one_read_per_cli_runs_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.path().join("runs");
+        let pids = PidsGuard(dir.path().join("pids"));
+        stand_in(
+            &bin,
+            "agy",
+            &log,
+            &format!("sleep 60 &\necho $$ $! > '{}'\nwait", pids.0.display()),
+        );
+        stand_in(&bin, "codex", &log, "sleep 0.3\necho 'codex-cli 1'");
+        let env = Env::from([(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        )]);
+        let none = SessionCliPaths::default();
+
+        let started = std::time::Instant::now();
+        let info = cli_info_for(&env, &none, VERSION_WAIT);
+        let took = started.elapsed();
+        assert_eq!(VERSION_WAIT, Duration::from_secs(5));
+        assert!(took >= VERSION_WAIT, "{took:?}");
+        assert!(took < VERSION_WAIT + Duration::from_secs(4), "{took:?}");
+        assert_eq!(info["antigravity"]["found"], true);
+        assert_eq!(info["antigravity"].get("version"), None);
+        // Codex was read meanwhile, not after.
+        assert_eq!(info["codex"]["version"], "codex-cli 1");
+        let started_pids = pids.pids();
+        assert_eq!(started_pids.len(), 2, "{started_pids:?}");
+        for pid in started_pids {
+            assert!(!alive(pid), "process {pid} outlived the version read");
+        }
+
+        // Two calls at once: their reads of the same CLI run one after the other.
+        let codex_only = Env::from([(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        )]);
+        let codex_log = dir.path().join("codex-runs");
+        stand_in(
+            &bin,
+            "codex",
+            &codex_log,
+            &format!(
+                "echo start >> '{0}'\nsleep 0.3\necho end >> '{0}'\necho 'codex-cli 1'",
+                codex_log.display()
+            ),
+        );
+        std::fs::remove_file(bin.join("agy")).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| cli_info_for(&codex_only, &none, VERSION_WAIT));
+            }
+        });
+        let order: Vec<String> = runs(&codex_log)
+            .into_iter()
+            .filter(|line| line == "start" || line == "end")
+            .collect();
+        assert_eq!(order, vec!["start", "end", "start", "end"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_path_is_checked_kept_and_swaps_the_provider_and_null_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let chosen_bin = dir.path().join("chosen");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&chosen_bin).unwrap();
+        let log = dir.path().join("runs");
+        stand_in(&bin, "codex", &log, "exit 0");
+        let chosen = stand_in(&chosen_bin, "codex", &log, "exit 0");
+        let env = Env::from([(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        )]);
+        let source = source(env);
+        let engine = open_engine_from(
+            &dir.path().join("sessions"),
+            false,
+            &source,
+            &SessionCliPaths::default(),
+        )
+        .unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+        assert!(available(&engine, "codex"));
+
+        // Each refusal has its code, never a sentence.
+        let refused = |path: &Path| cli_path_answer(check_cli_path(path).err());
+        assert_eq!(
+            refused(&chosen_bin.join("gone")),
+            json!({ "saved": false, "refused": "not-found" })
+        );
+        assert_eq!(
+            refused(Path::new("codex")),
+            json!({ "saved": false, "refused": "not-found" })
+        );
+        assert_eq!(
+            refused(&chosen_bin),
+            json!({ "saved": false, "refused": "not-a-file" })
+        );
+        let plain = chosen_bin.join("notes");
+        std::fs::write(&plain, "text").unwrap();
+        assert_eq!(
+            refused(&plain),
+            json!({ "saved": false, "refused": "not-runnable" })
+        );
+        assert_eq!(refused(&chosen), json!({ "saved": true }));
+
+        // Kept in the settings, and the agent's provider is built again from it.
+        let before = relay_core::shared::types::default_settings();
+        let mut after = before.clone();
+        write_cli_path(
+            &mut after,
+            Agent::Codex,
+            Some(chosen.to_string_lossy().into_owned()),
+        );
+        assert_eq!(
+            after.sessions.as_ref().and_then(|s| s.cli_paths.clone()),
+            Some(SessionCliPaths {
+                codex: Some(chosen.to_string_lossy().into_owned()),
+                antigravity: None,
+            })
+        );
+        // As `set_cli_path` swaps once it has saved.
+        let swap = |settings: &RelaySettings| {
+            let paths = session_settings(settings.sessions.as_ref()).cli_paths;
+            swap_provider(&engine, Some(&source), Agent::Codex, &paths);
+        };
+        swap(&after);
+        assert!(available(&engine, "codex"));
+        let agents_changed = |sub: &Subscription| {
+            std::iter::from_fn(|| sub.try_recv().ok())
+                .any(|env| env.op == relay_agents::model::Op::AgentsChanged)
+        };
+        assert!(agents_changed(&sub));
+
+        // A chosen file that is no longer there when the provider is built (deleted after it was
+        // checked): the agent has no provider, and no other copy is tried.
+        std::fs::rename(&chosen, chosen_bin.join("moved")).unwrap();
+        swap(&after);
+        assert!(!available(&engine, "codex"));
+
+        // `null` goes back to the one Relay finds, and leaves no empty group behind.
+        let mut back = after.clone();
+        write_cli_path(&mut back, Agent::Codex, None);
+        assert_eq!(back.sessions, None);
+        swap(&back);
+        assert!(available(&engine, "codex"));
+        assert!(runs(&log).is_empty(), "nothing was run: {:?}", runs(&log));
+        // A patch of the group from the panel or the page keeps the stored path.
+        let mut patched = after.clone();
+        patched.sessions = Some(SessionSettings {
+            keep_awake: Some(false),
+            ..SessionSettings::default()
+        });
+        relay_core::shared::session_settings::keep_cli_paths(&after, &mut patched);
+        assert_eq!(
+            patched.sessions.and_then(|s| s.cli_paths),
+            after.sessions.and_then(|s| s.cli_paths)
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn with_the_fake_providers_a_path_change_leaves_them_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_engine(dir.path(), true, no_accounts(), None, None).unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+        let paths = SessionCliPaths {
+            codex: Some("/nowhere/codex".to_owned()),
+            antigravity: Some("/nowhere/agy".to_owned()),
+        };
+        for agent in CLI_AGENTS {
+            swap_provider(&engine, None, agent, &paths);
+        }
+        assert!(available(&engine, "codex"));
+        assert!(available(&engine, "antigravity"));
+        assert!(sub.try_recv().is_err(), "no agents-changed");
+        // The answers still come: the path is checked and the CLIs are looked at.
+        assert_eq!(
+            cli_path_answer(check_cli_path(Path::new("/nowhere/codex")).err()),
+            json!({ "saved": false, "refused": "not-found" })
+        );
+        let info = cli_info_for(
+            &Env::from([("PATH".to_owned(), "/nowhere".to_owned())]),
+            &paths,
+            VERSION_WAIT,
+        );
+        assert_eq!(info["codex"]["found"], false);
         engine.shutdown();
     }
 }

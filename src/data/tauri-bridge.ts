@@ -148,6 +148,9 @@ export const CHANNELS = {
   stop: "relay:stop",
   sessionsCall: "relay:sessions-call",
   sessionsOpenLink: "relay:sessions-open-link",
+  sessionsCliInfo: "relay:sessions-cli-info",
+  sessionsPickCli: "relay:sessions-pick-cli",
+  sessionsSetCliPath: "relay:sessions-set-cli-path",
 } as const satisfies Record<InvokeMethod, string>;
 
 /** Fire-and-forget calls, through `relay_send`. */

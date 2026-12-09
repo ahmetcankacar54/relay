@@ -1023,6 +1023,7 @@ fn capabilities_models_and_installed_discovery_match_spec() {
             accounts: Arc::clone(&h.accounts) as Arc<dyn Accounts>,
             approver: Some(h.approver.clone()),
             claude_executable: Some(custom_claude.to_string_lossy().into_owned()),
+            ..InstalledOptions::default()
         },
     );
     assert!(found.contains_key(&Agent::Claude));

@@ -698,7 +698,7 @@ export interface RelayAPI {
   /** Menu bar panel only: main reports each time the panel is shown or hidden. */
   onPanelVisibility(callback: (shown: boolean) => void): () => void;
   quit(): Promise<void>;
-  updateSettings(input: Partial<Omit<RelaySettings, "proxy" | "riskAcknowledged">>): Promise<RelaySettings>;
+  updateSettings(input: SettingsPatch): Promise<RelaySettings>;
   /** Records that the user read and accepted these features' risk texts; main refuses them until then. */
   acknowledgeRisk(ids: FeatureRiskId[]): Promise<RelaySettings>;
   /** The Proxy Gateway's live state: whether it runs, its client key, counters and routing. */
@@ -846,6 +846,21 @@ export interface RelayAPI {
   ): Promise<unknown>;
   /** Opens a validated http or https link from a session in the default browser. */
   sessionsOpenLink(url: string): Promise<void>;
+  /**
+   * Codex and Antigravity as Settings → Sessions shows them; each version is read now (at most
+   * 5 seconds), never when Relay starts.
+   */
+  sessionsCliInfo(): Promise<SessionCliInfoAnswer>;
+  /** Asks for an agent's CLI with the file dialog and keeps it as `sessionsSetCliPath` does; `null` when nothing was chosen. */
+  sessionsPickCli(agent: SessionCliAgent): Promise<SessionCliPathAnswer | null>;
+  /**
+   * Keeps `path` as the agent's CLI once it is checked (absolute, there, a file, runnable), for its
+   * next turn; `null` goes back to the one Relay finds.
+   */
+  sessionsSetCliPath(
+    agent: SessionCliAgent,
+    path: string | null,
+  ): Promise<SessionCliPathAnswer>;
   /** Subscribes to live batches of operations pushed from the sessions engine. */
   onSessions(listener: (batch: unknown) => void): () => void;
 }
@@ -953,11 +968,72 @@ export interface RelaySettings {
    */
   meters?: MeterProvider[];
   /**
+   * The Sessions page's settings (shared/session-settings.ts); missing, or a missing key, means
+   * its default.
+   */
+  sessions?: SessionSettings;
+  /**
    * The risk text version the user accepted, by risky feature (shared/feature-risk.ts). Changed only
    * through acknowledgeRisk; a feature missing here, or at an older version, asks again.
    */
   riskAcknowledged: RiskAcknowledgements;
 }
+/**
+ * The access a new session starts with in a project that has no remembered choice. Never full
+ * access: Relay reads a stored word that is not one of these as "ask".
+ */
+export type SessionAccess = "read" | "ask" | "edit" | "auto";
+/** Which session events Relay tells with a notification; a missing key means its default. */
+export interface SessionNotifySettings {
+  /** An agent asks for approval. */
+  approval?: boolean;
+  /** An agent asks a question. */
+  answer?: boolean;
+  /** A turn fails. */
+  failure?: boolean;
+  /** A turn finishes. */
+  finished?: boolean;
+}
+/** The CLI the owner chose for an agent; missing means the one Relay finds. Claude Code's is `executable`. */
+export interface SessionCliPaths {
+  codex?: string;
+  antigravity?: string;
+}
+/** The agents whose CLI Settings → Sessions may set (Claude Code's is `pickExecutable`). */
+export type SessionCliAgent = "codex" | "antigravity";
+/** Why a CLI path was refused; the page words it. */
+export type SessionCliPathRefusal = "not-found" | "not-a-file" | "not-runnable";
+export interface SessionCliInfo {
+  /** The path in use: the chosen one (even when it is not there), else the one found. */
+  path?: string;
+  /** The owner chose it. */
+  chosen: boolean;
+  /** It is there and can be run. */
+  found: boolean;
+  /** Its `--version`, first line, at most 80 characters; missing when it said none in 5 seconds. */
+  version?: string;
+}
+export type SessionCliInfoAnswer = Record<SessionCliAgent, SessionCliInfo>;
+export type SessionCliPathAnswer =
+  { saved: true } | { saved: false; refused: SessionCliPathRefusal };
+export interface SessionSettings {
+  /** Missing means "ask". */
+  defaultAccess?: SessionAccess;
+  notify?: SessionNotifySettings;
+  /** Keep this Mac awake while an agent works (never the display); missing means on. */
+  keepAwake?: boolean;
+  /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
+  cliPaths?: SessionCliPaths;
+}
+/**
+ * What `updateSettings` may change of the Sessions settings: everything but the CLI paths, which
+ * the patch refuses and keeps as stored.
+ */
+export type SessionSettingsPatch = Omit<SessionSettings, "cliPaths">;
+/** The `updateSettings` patch. */
+export type SettingsPatch = Partial<
+  Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions">
+> & { sessions?: SessionSettingsPatch };
 /** One choice per item a switch keeps the same across the accounts' Claude Code profiles. */
 export interface ConfigSyncSettings {
   /** User MCP servers (`mcpServers` in the profile's `.claude.json`), merged by name. */

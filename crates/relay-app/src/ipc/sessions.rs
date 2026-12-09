@@ -1,10 +1,12 @@
 //! The sessions engine RPC bridge: main-window-only channels `relay:sessions-call` (forwarding
 //! `[method, params]` to `relay_agents::engine::Engine::call`) and `relay:sessions-open-link`
-//! (opening a validated `http` or `https` URL in the default browser).
+//! (opening a validated `http` or `https` URL in the default browser), plus the Settings page's
+//! calls for the Codex and Antigravity CLIs: `relay:sessions-cli-info`, `relay:sessions-pick-cli`
+//! and `relay:sessions-set-cli-path`.
 
 use relay_agents::api::ApiError;
-use relay_agents::model::Caller;
-use relay_core::store::schema;
+use relay_agents::model::{Agent, Caller};
+use relay_core::store::{SESSION_CLI_PATH_MAX, schema};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -18,6 +20,45 @@ const NO_ENGINE_MESSAGE: &str = "Sessions are not available in this Relay proces
 pub fn register(registry: &mut Registry) {
     registry.handle_for("sessions-call", Callers::Main, sessions_call);
     registry.handle_for("sessions-open-link", Callers::Main, sessions_open_link);
+    registry.handle_for("sessions-cli-info", Callers::Main, sessions_cli_info);
+    registry.handle_for("sessions-pick-cli", Callers::Main, sessions_pick_cli);
+    registry.handle_for(
+        "sessions-set-cli-path",
+        Callers::Main,
+        sessions_set_cli_path,
+    );
+}
+
+/// The agent whose CLI a call names: `codex` or `antigravity`.
+fn cli_agent(call: &Call) -> Result<Agent, String> {
+    match call.one_of(0, &["codex", "antigravity"])?.as_str() {
+        "codex" => Ok(Agent::Codex),
+        _ => Ok(Agent::Antigravity),
+    }
+}
+
+/// `[agent, path | null]`: a path of 1 to [`SESSION_CLI_PATH_MAX`] characters, or none.
+fn cli_path_args(call: &Call) -> Result<(Agent, Option<String>), String> {
+    let agent = cli_agent(call)?;
+    let path = if call.absent(1) {
+        None
+    } else {
+        Some(call.string(1, 1, SESSION_CLI_PATH_MAX)?)
+    };
+    Ok((agent, path))
+}
+
+fn sessions_cli_info(_call: &Call) -> IpcResult {
+    Ok(crate::services::sessions::cli_info())
+}
+
+fn sessions_pick_cli(call: &Call) -> IpcResult {
+    crate::services::sessions::pick_cli(cli_agent(call)?)
+}
+
+fn sessions_set_cli_path(call: &Call) -> IpcResult {
+    let (agent, path) = cli_path_args(call)?;
+    crate::services::sessions::set_cli_path(agent, path)
 }
 
 /// Formats an [`ApiError`] as the JSON error string `{"code":"…","message":"…"}` returned over IPC.
@@ -161,6 +202,29 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_path_args_take_codex_or_antigravity_and_a_path_or_null() {
+        let args = |values: Vec<Value>| cli_path_args(&Call::new(Sender::Main, values));
+        assert_eq!(
+            args(vec![json!("codex"), json!("/opt/homebrew/bin/codex")]),
+            Ok((Agent::Codex, Some("/opt/homebrew/bin/codex".to_owned())))
+        );
+        assert_eq!(
+            args(vec![json!("antigravity"), Value::Null]),
+            Ok((Agent::Antigravity, None))
+        );
+        assert_eq!(
+            args(vec![json!("antigravity")]),
+            Ok((Agent::Antigravity, None))
+        );
+        assert!(args(vec![json!("claude"), json!("/usr/local/bin/claude")]).is_err());
+        assert!(args(vec![json!("agy"), Value::Null]).is_err());
+        assert!(args(vec![json!("codex"), json!("")]).is_err());
+        assert!(args(vec![json!("codex"), json!(42)]).is_err());
+        let long = format!("/{}", "a".repeat(SESSION_CLI_PATH_MAX));
+        assert!(args(vec![json!("codex"), json!(long)]).is_err());
     }
 
     #[test]
