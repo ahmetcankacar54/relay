@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
 use crate::model::{AppendField, Item, Op};
 use crate::provider::TurnEnd;
 
+use super::attachments::{remove_files, unsent_cutoff};
 use super::turns::{TurnLaunch, spawn_turn};
 use super::{Core, Engine};
 
@@ -131,10 +133,23 @@ impl Core {
 }
 
 impl Engine {
-    fn tick_maintenance(&self) -> (bool, Option<Instant>, Vec<TurnLaunch>) {
+    /// One pass of the timer: whether it should end, when it is due again, the turns to start and
+    /// the files of swept unsent images to remove (outside the engine's lock).
+    fn tick_maintenance(&self) -> (bool, Option<Instant>, Vec<TurnLaunch>, Vec<PathBuf>) {
         let mut core = self.lock_core();
         if core.shutting_down || core.store.is_none() {
-            return (true, None, Vec::new());
+            return (true, None, Vec::new(), Vec::new());
+        }
+
+        // 0. Sweep unsent images older than a day, once every `sweep_every`. Only rows go here;
+        //    their files are removed by the caller after the lock is released.
+        let mut swept = Vec::new();
+        if Instant::now() >= core.next_sweep {
+            let store = core.store.as_ref().unwrap();
+            if let Ok(paths) = store.sweep_unsent(unsent_cutoff(store)) {
+                swept = paths;
+            }
+            core.next_sweep = Instant::now() + core.sweep_every;
         }
 
         let now = Instant::now();
@@ -196,7 +211,7 @@ impl Engine {
 
         // 4. Compute the earliest remaining deadline across dirty items, coalescing buffers,
         //    and stopping turns.
-        let mut next_deadline: Option<Instant> = None;
+        let mut next_deadline: Option<Instant> = Some(core.next_sweep);
         for active in core.running.values() {
             if let Some(deadline) = active.stop_deadline {
                 next_deadline = min_deadline(next_deadline, deadline);
@@ -211,7 +226,7 @@ impl Engine {
             }
         }
 
-        (false, next_deadline, launches)
+        (false, next_deadline, launches, swept)
     }
 }
 
@@ -240,11 +255,12 @@ pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Con
         let Some(engine) = engine_weak.upgrade() else {
             return;
         };
-        let (stop_loop, deadline, launches) = engine.tick_maintenance();
+        let (stop_loop, deadline, launches, swept) = engine.tick_maintenance();
         // Drop the strong Engine reference BEFORE sleeping so dropping the caller's Arc<Engine>
         // can immediately tear down the engine without being kept alive by this timer thread.
         drop(engine);
 
+        remove_files(&swept);
         for launch in launches {
             spawn_turn(launch);
         }

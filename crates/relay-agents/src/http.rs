@@ -4,13 +4,13 @@
 //! (`GET /api/v2/events`) that the desktop window uses, behind a pluggable [`Gate`] so later
 //! stages can layer paired-device identity on top without changing the server core.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -35,6 +35,19 @@ pub const MARKER_HEADER: &str = "x-relay-sessions";
 pub const MAX_CALL_BODY: usize = 1024 * 1024;
 /// Maximum time allowed for a `POST /api/v2/call` body to arrive.
 pub const CALL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Header of `POST /api/v2/attachments` naming the thread the image is for.
+pub const THREAD_HEADER: &str = "x-relay-thread";
+/// Header of `POST /api/v2/attachments` carrying the image's name, percent-encoded UTF-8.
+pub const NAME_HEADER: &str = "x-relay-name";
+/// The longest thread header accepted, in bytes as sent.
+const MAX_THREAD_HEADER: usize = 128;
+/// The longest name header accepted, in bytes as sent (a name is cut to 120 characters later;
+/// percent-encoded, one character takes up to 12 bytes).
+const MAX_NAME_HEADER: usize = 4096;
+/// The most uploads one caller runs at the same time.
+pub const MAX_UPLOADS_PER_CALLER: usize = 2;
+/// Maximum time allowed for an image's body to arrive.
+pub const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time allowed for a client to send its HTTP request head.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of concurrent HTTP connections served at once.
@@ -538,12 +551,168 @@ async fn handle_call(engine: Arc<Engine>, caller: Caller, body: Incoming) -> Res
             return api_error_response(ApiError::invalid(format!("Invalid request body: {err}.")));
         }
     };
+    // An image is the body of its own route, so `/call` keeps its small limit for every method.
+    if req.method == "attachment.add" {
+        return api_error_response(ApiError::invalid("Images are sent to /api/v2/attachments."));
+    }
 
     let result =
         tokio::task::spawn_blocking(move || engine.call(&caller, &req.method, req.params)).await;
     match result {
         Ok(Ok(value)) => json_response(200, &json!({ "result": value })),
         Ok(Err(err)) => api_error_response(err),
+        Err(_) => api_error_response(ApiError::internal("Internal server error.")),
+    }
+}
+
+/// Uploads running now, per caller.
+#[derive(Default)]
+struct UploadSlots {
+    running: Mutex<HashMap<String, usize>>,
+}
+
+/// One running upload; frees its slot when dropped.
+struct UploadSlot {
+    slots: Arc<UploadSlots>,
+    key: String,
+}
+
+impl UploadSlots {
+    fn take(self: &Arc<Self>, caller: &Caller) -> Option<UploadSlot> {
+        let key = match caller {
+            Caller::Desktop => "desktop".to_owned(),
+            Caller::Device { id } => format!("device:{id}"),
+        };
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let count = running.entry(key.clone()).or_insert(0);
+        if *count >= MAX_UPLOADS_PER_CALLER {
+            return None;
+        }
+        *count += 1;
+        Some(UploadSlot {
+            slots: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        let mut running = self.slots.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = running.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A required upload header, at most `max` bytes as sent, percent-decoded as UTF-8.
+fn upload_header(
+    headers: &hyper::HeaderMap,
+    name: &str,
+    max: usize,
+    what: &str,
+) -> Result<String, ApiError> {
+    let invalid = || ApiError::invalid(format!("The header {name} must carry {what}."));
+    let raw = headers.get(name).ok_or_else(invalid)?;
+    if raw.len() > max {
+        return Err(invalid());
+    }
+    let text = raw.to_str().map_err(|_| invalid())?;
+    percent_decode(text).ok_or_else(invalid)
+}
+
+fn too_large_response(message: String) -> Response<HttpBody> {
+    json_response(
+        413,
+        &json!({ "error": { "code": ApiCode::Invalid, "message": message } }),
+    )
+}
+
+/// `POST /api/v2/attachments`: the image is the body; the thread and the name come in headers,
+/// read before the body. The largest body the thread's agent takes is known before the body is
+/// read: a `content-length` over it is refused at once, and a body longer than it (whatever the
+/// header said) is cut off there.
+async fn handle_upload(
+    engine: Arc<Engine>,
+    caller: Caller,
+    headers: hyper::HeaderMap,
+    body: Incoming,
+    uploads: Arc<UploadSlots>,
+) -> Response<HttpBody> {
+    let thread_id = match upload_header(&headers, THREAD_HEADER, MAX_THREAD_HEADER, "a thread id") {
+        Ok(id) if !id.is_empty() => id,
+        Ok(_) => {
+            return api_error_response(ApiError::invalid(format!(
+                "The header {THREAD_HEADER} must carry a thread id."
+            )));
+        }
+        Err(err) => return api_error_response(err),
+    };
+    let name = match upload_header(&headers, NAME_HEADER, MAX_NAME_HEADER, "the image's name") {
+        Ok(name) => name,
+        Err(err) => return api_error_response(err),
+    };
+    let Some(_slot) = uploads.take(&caller) else {
+        return api_error_response(ApiError::busy(
+            "Two images are being added already. Try again when one is added.",
+        ));
+    };
+
+    let limit = {
+        let engine = Arc::clone(&engine);
+        let caller = caller.clone();
+        let thread_id = thread_id.clone();
+        tokio::task::spawn_blocking(move || engine.attachment_limit_for(&caller, &thread_id)).await
+    };
+    let limit = match limit {
+        Ok(Ok(limit)) => limit,
+        Ok(Err(err)) => return api_error_response(crate::api::engine_error(err)),
+        Err(_) => return api_error_response(ApiError::internal("Internal server error.")),
+    };
+    let size_text = |len: u64| {
+        let engine = Arc::clone(&engine);
+        let thread_id = thread_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || engine.attachment_size_text(&thread_id, len, limit))
+                .await
+                .unwrap_or_else(|_| crate::images::ImageRefusal::Size.text())
+        }
+    };
+    let declared = headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(declared) = declared
+        && declared > limit
+    {
+        return too_large_response(size_text(declared).await);
+    }
+
+    let max = usize::try_from(limit).unwrap_or(usize::MAX);
+    let read = tokio::time::timeout(UPLOAD_BODY_TIMEOUT, Limited::new(body, max).collect()).await;
+    let bytes = match read {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) if err.is::<http_body_util::LengthLimitError>() => {
+            return too_large_response(size_text(limit.saturating_add(1)).await);
+        }
+        _ => {
+            return api_error_response(ApiError::invalid("The image did not arrive whole."));
+        }
+    };
+
+    let result = tokio::task::spawn_blocking(move || {
+        engine.add_attachment_for(&caller, &thread_id, &name, &bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(attachment)) => json_response(
+            200,
+            &json!({ "result": crate::api::AttachmentAnswer { attachment } }),
+        ),
+        Ok(Err(err)) => api_error_response(crate::api::engine_error(err)),
         Err(_) => api_error_response(ApiError::internal("Internal server error.")),
     }
 }
@@ -594,6 +763,7 @@ async fn handle_request(
     gate: Arc<dyn Gate>,
     request: Request<Incoming>,
     ping_interval: Duration,
+    uploads: Arc<UploadSlots>,
 ) -> Result<Response<HttpBody>, Infallible> {
     let (parts, body) = request.into_parts();
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
@@ -613,6 +783,9 @@ async fn handle_request(
 
     let response = match (parts.method.as_str(), parts.uri.path()) {
         ("POST", "/api/v2/call") => handle_call(engine, caller, body).await,
+        ("POST", "/api/v2/attachments") => {
+            handle_upload(engine, caller, parts.headers.clone(), body, uploads).await
+        }
         ("GET", "/api/v2/events") => {
             handle_events(engine, caller, parts.uri.query(), ping_interval)
         }
@@ -647,6 +820,7 @@ fn serve_with_ping(
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let shutdown = Arc::new(tokio::sync::Notify::new());
+        let uploads = Arc::new(UploadSlots::default());
 
         while !stop.load(Ordering::SeqCst) {
             let accepted = tokio::time::timeout(ACCEPT_POLL, listener.accept()).await;
@@ -668,6 +842,7 @@ fn serve_with_ping(
             let gate = Arc::clone(&gate);
             let stop = Arc::clone(&stop);
             let shutdown = Arc::clone(&shutdown);
+            let uploads = Arc::clone(&uploads);
             tokio::spawn(async move {
                 let io = TokioIo::new(StallGuard::new(stream, WRITE_TIMEOUT));
                 let service = service_fn(move |request| {
@@ -676,6 +851,7 @@ fn serve_with_ping(
                         Arc::clone(&gate),
                         request,
                         ping_interval,
+                        Arc::clone(&uploads),
                     )
                 });
                 let conn = http1::Builder::new()

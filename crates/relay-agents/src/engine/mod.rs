@@ -3,6 +3,7 @@
 //! replay, coalescing and shutdown.
 
 mod answers;
+mod attachments;
 mod coalesce;
 mod events;
 mod messages;
@@ -27,6 +28,10 @@ pub use crate::accounts::RelayAccounts;
 pub use crate::model::AccountInfo;
 pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
 pub use crate::store::NewThread;
+pub use attachments::{
+    ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
+    MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
+};
 pub use subscriptions::Subscription;
 
 use coalesce::timer_loop;
@@ -181,6 +186,9 @@ struct Core {
     coalesce: Duration,
     shutting_down: bool,
     timer_thread: Option<JoinHandle<()>>,
+    /// How often old unsent images are swept, and when next.
+    sweep_every: Duration,
+    next_sweep: Instant,
 }
 
 impl Core {
@@ -214,6 +222,8 @@ impl Core {
             coalesce: COALESCE,
             shutting_down: false,
             timer_thread: None,
+            sweep_every: ATTACHMENT_SWEEP_EVERY,
+            next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
         }
     }
 
@@ -256,7 +266,7 @@ impl Drop for Engine {
 
 impl Engine {
     /// Creates a new engine with the default [`Policy`] and no [`Accounts`], calling
-    /// `store.recover()` once first.
+    /// `store.recover()` once first and sweeping the images left unsent.
     pub fn new(
         store: Store,
         providers: HashMap<Agent, Arc<dyn Provider>>,
@@ -278,6 +288,9 @@ impl Engine {
         accounts: Arc<dyn Accounts>,
     ) -> Result<Arc<Engine>, EngineError> {
         store.recover().map_err(map_store_err)?;
+        // Images left unsent for a day, and files and rows that lost each other, go before
+        // anyone is served.
+        attachments::sweep_at_start(&store);
         let phone_projects: HashSet<String> = store
             .projects()
             .map_err(map_store_err)?

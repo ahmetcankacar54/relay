@@ -474,6 +474,7 @@ fn empty_capabilities(agent: Agent) -> Capabilities {
         agent,
         access: Vec::new(),
         images: false,
+        image_max_bytes: 0,
         questions: false,
         interrupt: false,
         steer: false,

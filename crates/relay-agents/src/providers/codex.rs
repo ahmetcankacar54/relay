@@ -29,6 +29,11 @@ use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
 
 /// How long `initialize` may take on a newly started app-server.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest image a Codex turn takes. The app server's schema (`LocalImageUserInput`, codex
+/// 0.167.0) names no limit, so this is the engine's own; the largest size it takes is still to be
+/// checked live. Seen live (codex-cli 0.167.0, 2026-12-09): a red PNG kept under its attachment
+/// id, with no extension, was read as an image ("Red"), so Codex takes the type from the bytes.
+const CODEX_IMAGE_MAX_BYTES: u64 = crate::images::MAX_IMAGE_BYTES;
 /// How long `thread/start` or `thread/resume` may take.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `turn/start` may take to acknowledge the turn.
@@ -769,6 +774,9 @@ impl Provider for CodexProvider {
                 },
             ],
             images: true,
+            // `turn/start` takes an image as a `localImage` input item (a path the app server
+            // reads); its schema names no size limit, so this is the engine's own.
+            image_max_bytes: CODEX_IMAGE_MAX_BYTES,
             questions: true,
             interrupt: true,
             steer: false,

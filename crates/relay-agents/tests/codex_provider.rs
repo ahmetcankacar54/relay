@@ -905,6 +905,7 @@ fn capabilities_and_models_match_spec() {
         ]
     );
     assert!(caps.images);
+    assert_eq!(caps.image_max_bytes, 10 * 1024 * 1024);
     assert!(caps.questions);
     assert!(caps.interrupt);
     assert!(!caps.steer);
@@ -1035,6 +1036,26 @@ fn streamed_text_reasoning_usage_title_and_compaction_and_images_and_access_over
         }
         other => panic!("expected Failed on server refusal, got {other:?}"),
     }
+
+    // The image goes beside the text as the schema's `LocalImageUserInput` (a path), and a turn
+    // without images sends the text item alone, exactly as before.
+    let sent = h.sent();
+    let inputs: Vec<&Value> = sent
+        .iter()
+        .filter(|m| m["method"] == "turn/start")
+        .map(|m| &m["params"]["input"])
+        .collect();
+    assert_eq!(
+        *inputs[0],
+        json!([
+            { "type": "text", "text": "stream", "text_elements": [] },
+            { "type": "localImage", "path": h.work.join("shot.png").to_string_lossy() },
+        ])
+    );
+    assert_eq!(
+        *inputs[1],
+        json!([{ "type": "text", "text": "refuse-setting", "text_elements": [] }])
+    );
 
     provider.shutdown();
 }

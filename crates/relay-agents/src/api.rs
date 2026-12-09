@@ -7,11 +7,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use base64::Engine as _;
+
 use crate::engine::{Engine, EngineError, NewMessage, NewThread, ThreadPatch};
 use crate::env::Env;
+use crate::images::{ImageRefusal, MAX_IMAGE_BYTES};
 use crate::model::{
-    AccessMode, AccountInfo, Agent, ApprovalChoice, Caller, Capabilities, Cursor, Item, Message,
-    Model, Project, Thread, TurnOptions,
+    AccessMode, AccountInfo, Agent, ApprovalChoice, Attachment, Caller, Capabilities, Cursor, Item,
+    Message, Model, Project, Thread, TurnOptions,
 };
 use crate::store::StoreError;
 
@@ -291,6 +294,30 @@ struct QuestionAnswerParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttachmentAddParams {
+    thread_id: String,
+    name: String,
+    /// The image, base64.
+    data: String,
+}
+
+/// The answer to `attachment.add` (and to `POST /api/v2/attachments`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentAnswer {
+    pub attachment: Attachment,
+}
+
+/// The answer to `attachment.get`: the image and its bytes, base64.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentDataAnswer {
+    pub attachment: Attachment,
+    pub data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QueueRemoveParams {
     thread_id: String,
     message_id: String,
@@ -486,6 +513,35 @@ impl Engine {
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
             }
+            "attachment.add" => {
+                let p: AttachmentAddParams = parse_params(method, params)?;
+                // Refused before decoding when even the base64 is larger than any image may be.
+                if p.data.len() as u64 > MAX_IMAGE_BYTES.div_ceil(3) * 4 + 4 {
+                    return Err(ApiError::invalid(ImageRefusal::Size.text()));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(p.data.as_bytes())
+                    .map_err(|_| ApiError::invalid("The image data is not valid base64."))?;
+                let attachment = self
+                    .add_attachment_for(caller, &p.thread_id, &p.name, &bytes)
+                    .map_err(map_engine_err)?;
+                to_json(AttachmentAnswer { attachment })
+            }
+            "attachment.get" => {
+                let p: IdParams = parse_params(method, params)?;
+                let (attachment, bytes) =
+                    self.attachment_for(caller, &p.id).map_err(map_engine_err)?;
+                to_json(AttachmentDataAnswer {
+                    attachment,
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+            }
+            "attachment.remove" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.remove_attachment_for(caller, &p.id)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
             "changes.get" => {
                 let p: ChangesGetParams = parse_params(method, params)?;
                 let folder = self.project_folder_for(caller, &p.thread_id)?;
@@ -532,6 +588,11 @@ fn parse_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, A
 fn to_json<T: Serialize>(value: T) -> Result<Value, ApiError> {
     serde_json::to_value(value)
         .map_err(|err| ApiError::internal(format!("Failed to serialize response: {err}.")))
+}
+
+/// The answer a host gives for an engine error, as every method gives it.
+pub fn engine_error(err: EngineError) -> ApiError {
+    map_engine_err(err)
 }
 
 fn map_engine_err(err: EngineError) -> ApiError {
