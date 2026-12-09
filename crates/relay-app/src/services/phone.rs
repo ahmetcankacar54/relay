@@ -23,16 +23,16 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use relay_agents::assets::NoAssets;
 use relay_agents::delegate::{fallback_dirs, find_executable_with_fallback};
-use relay_agents::devices::{Device, DeviceFiles, DeviceGate, PAIR_TTL_MS};
+use relay_agents::devices::{Device, DeviceFiles, DeviceGate, PAIR_TTL_MS, tailnet_name};
 use relay_agents::engine::{Engine, Policy};
 use relay_agents::env::Env;
-use relay_agents::http::{Admission, Gate, Head, Paired, Refusal};
+use relay_agents::http::{Admission, Gate, Head, Paired, Refusal, Stopper};
 use relay_agents::model::Caller;
 use relay_agents::providers::cli::cli_output;
 use relay_core::process_lock::LockBy;
@@ -159,24 +159,6 @@ fn tailscale_apps() -> Vec<PathBuf> {
     {
         Vec::new()
     }
-}
-
-/// A tailnet name in its plain form (`machine.tailnet.ts.net`, lower case, no trailing dot), as
-/// [`DeviceGate`] takes it; anything else is no name.
-pub fn tailnet_name(name: &str) -> Option<String> {
-    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = name.split('.').collect();
-    let fits = labels.len() >= 4
-        && name.ends_with(".ts.net")
-        && labels.iter().all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        });
-    fits.then_some(name)
 }
 
 /// What `tailscale status --json` says: running or not, this Mac's name (`Self.DNSName`), and
@@ -413,7 +395,7 @@ pub struct PhoneServer {
     gate: Arc<AppGate>,
     addr: SocketAddr,
     tailnet: Option<String>,
-    stop: Arc<AtomicBool>,
+    stop: Stopper,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -453,16 +435,19 @@ impl PhoneServer {
                 ),
             };
         let gate = Arc::new(AppGate { inner, seen });
-        let stop = Arc::new(AtomicBool::new(false));
-        // C1a-3 seam: once `serve` takes the phone page's `Assets`, the phone entry's built files
-        // are passed here. Until then `GET /`, `/pair` and `/assets/*` answer 404.
+        let stop = Stopper::new();
+        // The phone page is not built yet (package C2): no files, so `GET /`, `/pair` and
+        // `/assets/*` answer 404. Then the list the build writes (`relay_agents::assets::
+        // ListedAssets`, read from the app's own built page) is passed here instead.
         let thread = {
             let engine = Arc::clone(&engine);
             let gate: Arc<dyn Gate> = Arc::clone(&gate) as Arc<dyn Gate>;
-            let stop = Arc::clone(&stop);
+            let stop = stop.clone();
             std::thread::Builder::new()
                 .name("relay-phone".into())
-                .spawn(move || relay_agents::http::serve(engine, gate, listener, stop))
+                .spawn(move || {
+                    relay_agents::http::serve(engine, gate, Arc::new(NoAssets), listener, stop)
+                })
                 .map_err(|_| PhoneProblem::CannotListen)?
         };
         Ok(PhoneServer {
@@ -515,7 +500,7 @@ impl PhoneServer {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.end_device_streams();
         if thread.thread().id() != std::thread::current().id() {
             let _ = thread.join();

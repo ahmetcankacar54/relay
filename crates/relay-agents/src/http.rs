@@ -2,7 +2,12 @@
 //!
 //! Exposes the same typed JSON door (`POST /api/v2/call`) and live operation stream
 //! (`GET /api/v2/events`) that the desktop window uses, behind a pluggable [`Gate`] so later
-//! stages can layer paired-device identity on top without changing the server core.
+//! stages can layer paired-device identity on top without changing the server core. The phone
+//! page's own files are answered from [`Assets`], an exact list made when the page is built.
+//!
+//! Event streams, calls and the bytes of images being uploaded each have a budget of their own,
+//! so a phone that opens many streams or sends many images cannot take the room pairing and calls
+//! need.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -23,8 +28,10 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::api::{ApiCode, ApiError, PairAnswer};
+use crate::assets::{Assets, page_path};
 use crate::engine::{Devices, Engine, Subscription, SubscriptionEnded};
 use crate::model::{Caller, Cursor, Envelope};
 
@@ -53,24 +60,99 @@ const MAX_THREAD_HEADER: usize = 128;
 const MAX_NAME_HEADER: usize = 4096;
 /// The most uploads one caller runs at the same time.
 pub const MAX_UPLOADS_PER_CALLER: usize = 2;
+/// The most bytes of images all uploads together may hold at once (four of the largest image the
+/// engine takes): an upload reserves its declared length, or its agent's limit when it declares
+/// none, before its body is read, and keeps it until the image is stored or refused.
+pub const MAX_UPLOAD_BYTES: u64 = 4 * crate::images::MAX_IMAGE_BYTES;
 /// Maximum time allowed for an image's body to arrive.
 pub const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time allowed for a client to send its HTTP request head.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of concurrent HTTP connections served at once.
 pub const MAX_CONNECTIONS: usize = 64;
+/// The most event streams open at once, of [`MAX_CONNECTIONS`]: the rest is kept for pairing,
+/// calls and the page's files. A stream beyond it is refused with 503.
+pub const MAX_STREAMS: usize = 48;
+/// The most event streams one device keeps open; when it opens one more, its oldest is closed.
+pub const MAX_STREAMS_PER_DEVICE: usize = 4;
+/// The most calls carried out at once; a call beyond it waits for one to end.
+pub const MAX_CALLS: usize = 16;
+/// How long a call waits for its turn before it is answered 503.
+pub const CALL_WAIT: Duration = Duration::from_secs(10);
 /// Maximum number of live envelopes batched into a single SSE `data:` frame.
 pub const MAX_BATCH: usize = 256;
 /// Interval between SSE keep-alive comment pings (`: ping`).
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
+/// The content security policy of the phone page's files: everything from the server itself
+/// only (images also as `data:`), connections to itself only, never framed, no `<base>`, no
+/// form submissions, no plugins.
+pub const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+/// The content security policy of every other answer (JSON and the event stream): nothing loads
+/// and nothing frames it.
+pub const API_POLICY: &str = "default-src 'none'; frame-ancestors 'none'";
+/// `cache-control` of a page file whose name carries a content hash.
+pub const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 
 /// Maximum time a TCP write may stay stalled before a wedged client connection is closed.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Poll period for noticing `stop` in the accept loop.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// Wait after a failed accept (out of file descriptors, most likely) so the loop does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// How long a stopped server waits for its connections to end.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+const STREAMS_FULL_TEXT: &str =
+    "Too many live views of Relay are open. Close one on another device or tab and try again.";
+const CALLS_FULL_TEXT: &str = "Relay is busy with other requests. Try again in a moment.";
+const UPLOAD_BYTES_FULL_TEXT: &str =
+    "Too many images are being added right now. Try again when one is added.";
 
 const RESYNC_EVENT: &[u8] = b"event: resync\ndata: {}\n\n";
 const PING_COMMENT: &[u8] = b": ping\n\n";
+
+/// Ends a running [`serve`]: [`Stopper::stop`] sets its flag and wakes the server at once; the
+/// server does not look at the flag on a timer.
+#[derive(Clone, Default)]
+pub struct Stopper {
+    inner: Arc<StopperInner>,
+}
+
+#[derive(Default)]
+struct StopperInner {
+    stopped: AtomicBool,
+    wake: Notify,
+}
+
+impl Stopper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stops the server: it stops accepting at once and ends every connection within two seconds.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_waiters();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Ready once [`Stopper::stop`] was called, also when that was before this was first polled.
+    async fn stopped(&self) {
+        loop {
+            let woken = self.inner.wake.notified();
+            tokio::pin!(woken);
+            // Registered before the flag is read, so a stop between the two is not missed.
+            woken.as_mut().enable();
+            if self.is_stopped() {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
 
 /// Selected fields of an incoming HTTP request head passed to [`Gate::caller`].
 pub struct Head<'a> {
@@ -219,7 +301,7 @@ fn empty_object() -> Value {
 
 enum HttpBody {
     Full(Full<Bytes>),
-    Stream(SseBody),
+    Stream(Box<SseBody>),
 }
 
 impl Body for HttpBody {
@@ -232,7 +314,7 @@ impl Body for HttpBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
             HttpBody::Full(full) => Pin::new(full).poll_frame(cx),
-            HttpBody::Stream(stream) => Pin::new(stream).poll_frame(cx),
+            HttpBody::Stream(stream) => Pin::new(stream.as_mut()).poll_frame(cx),
         }
     }
 
@@ -263,33 +345,15 @@ struct SseBody {
     skip_up_to: u64,
     ping_interval: Duration,
     ping: Pin<Box<tokio::time::Sleep>>,
+    /// This stream's place in the budget of streams, given back when the stream ends.
+    _ticket: StreamTicket,
+    /// A device's stream: ready when the device opened one stream too many and this, its oldest,
+    /// is closed.
+    closed: Option<oneshot::Receiver<()>>,
     done: bool,
 }
 
 impl SseBody {
-    fn new(
-        engine: Arc<Engine>,
-        caller: Caller,
-        sub: Subscription,
-        pending_frames: VecDeque<Bytes>,
-        replay: (VecDeque<Vec<(Envelope, Devices)>>, u64),
-        skip_up_to: u64,
-        ping_interval: Duration,
-    ) -> Self {
-        Self {
-            engine,
-            caller,
-            sub,
-            pending_frames,
-            replay: replay.0,
-            replay_prev: replay.1,
-            skip_up_to,
-            ping_interval,
-            ping: Box::pin(tokio::time::sleep(ping_interval)),
-            done: false,
-        }
-    }
-
     fn reset_ping(&mut self) {
         self.ping
             .as_mut()
@@ -320,6 +384,13 @@ impl Body for SseBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         if this.done {
+            return Poll::Ready(None);
+        }
+        // Closed to make room for a newer stream of the same device: nothing more goes out.
+        if let Some(closed) = this.closed.as_mut()
+            && Pin::new(closed).poll(cx).is_ready()
+        {
+            this.done = true;
             return Poll::Ready(None);
         }
         if this.sub.is_stopped_empty() {
@@ -410,6 +481,98 @@ impl Body for SseBody {
     }
 }
 
+/// The event streams open now, within [`MAX_STREAMS`] in all and [`MAX_STREAMS_PER_DEVICE`] per
+/// device.
+#[derive(Default)]
+struct Streams {
+    state: Mutex<OpenStreams>,
+}
+
+#[derive(Default)]
+struct OpenStreams {
+    next: u64,
+    count: usize,
+    /// Each device's streams, oldest first, with the sender whose drop closes that stream.
+    devices: HashMap<String, VecDeque<(u64, oneshot::Sender<()>)>>,
+}
+
+/// One open stream's place in [`Streams`]; given back when the stream ends.
+struct StreamTicket {
+    streams: Arc<Streams>,
+    device: Option<String>,
+    id: u64,
+}
+
+impl Streams {
+    /// A place for one more stream of `caller`, and for a device the signal that closes it; `None`
+    /// when [`MAX_STREAMS`] are open. A device that already has [`MAX_STREAMS_PER_DEVICE`]
+    /// streams gets its place by closing its oldest, also when the budget is otherwise full.
+    fn open(
+        self: &Arc<Self>,
+        caller: &Caller,
+    ) -> Option<(StreamTicket, Option<oneshot::Receiver<()>>)> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let open = &mut *guard;
+        open.next += 1;
+        let id = open.next;
+        let ticket = |device| StreamTicket {
+            streams: Arc::clone(self),
+            device,
+            id,
+        };
+        match caller {
+            Caller::Desktop => {
+                if open.count >= MAX_STREAMS {
+                    return None;
+                }
+                open.count += 1;
+                Some((ticket(None), None))
+            }
+            Caller::Device { id: device } => {
+                let full = open
+                    .devices
+                    .get(device)
+                    .is_some_and(|streams| streams.len() >= MAX_STREAMS_PER_DEVICE);
+                if !full && open.count >= MAX_STREAMS {
+                    return None;
+                }
+                let streams = open.devices.entry(device.clone()).or_default();
+                if full {
+                    // Dropping its sender wakes the oldest stream, which then ends.
+                    streams.pop_front();
+                    open.count -= 1;
+                }
+                let (close, closed) = oneshot::channel();
+                streams.push_back((id, close));
+                open.count += 1;
+                Some((ticket(Some(device.clone())), Some(closed)))
+            }
+        }
+    }
+}
+
+impl Drop for StreamTicket {
+    fn drop(&mut self) {
+        let mut guard = self.streams.state.lock().unwrap_or_else(|e| e.into_inner());
+        let open = &mut *guard;
+        let Some(device) = &self.device else {
+            open.count = open.count.saturating_sub(1);
+            return;
+        };
+        // A stream closed for a newer one already gave its place back.
+        let Some(streams) = open.devices.get_mut(device) else {
+            return;
+        };
+        if let Some(at) = streams.iter().position(|(id, _)| *id == self.id) {
+            streams.remove(at);
+            open.count = open.count.saturating_sub(1);
+        }
+        if streams.is_empty() {
+            open.devices.remove(device);
+        }
+    }
+}
+
 /// Closes a TCP connection whose write side remains stalled past `write_timeout` (e.g. a client
 /// that stopped reading and filled the kernel send buffer).
 struct StallGuard {
@@ -492,14 +655,23 @@ fn format_data_batch(batch: &[Envelope]) -> Bytes {
     Bytes::from(format!("data: {json}\n\n"))
 }
 
-fn response_builder(status: u16, content_type: &'static str) -> hyper::http::response::Builder {
-    Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .header("cache-control", "no-store")
+/// The headers every answer carries: never sniffed, never framed, no referrer.
+fn guarded(builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+    builder
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
+}
+
+/// An API answer (JSON or the event stream): never stored, and [`API_POLICY`].
+fn response_builder(status: u16, content_type: &'static str) -> hyper::http::response::Builder {
+    guarded(
+        Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .header("cache-control", "no-store"),
+    )
+    .header("content-security-policy", API_POLICY)
 }
 
 fn json_response(status: u16, body: &Value) -> Response<HttpBody> {
@@ -517,6 +689,7 @@ fn fallback_error_response() -> Response<HttpBody> {
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
+        .header("content-security-policy", API_POLICY)
         .body(HttpBody::Full(Full::new(Bytes::from_static(
             br#"{"error":{"code":"internal","message":"Internal server error."}}"#,
         ))))
@@ -558,6 +731,35 @@ fn refusal_response(refusal: Refusal) -> Response<HttpBody> {
 
 fn not_found_response() -> Response<HttpBody> {
     api_error_response(ApiError::not_found("Not found."))
+}
+
+/// A `GET` of one of the phone page's files: the entry at `/` and `/pair`, a listed file at
+/// `/assets/<name>`, from `assets` only; any other path, and any file `assets` does not have, is
+/// 404. The entry is never stored; a file whose name carries a content hash is kept long.
+fn page_response(assets: &dyn Assets, method: &hyper::Method, path: &str) -> Response<HttpBody> {
+    if method != hyper::Method::GET {
+        return not_found_response();
+    }
+    let Some(path) = page_path(path) else {
+        return not_found_response();
+    };
+    let Some((bytes, content_type)) = assets.get(path) else {
+        return not_found_response();
+    };
+    let cache = if path != "/" && assets.immutable(path) {
+        IMMUTABLE_CACHE
+    } else {
+        "no-store"
+    };
+    guarded(
+        Response::builder()
+            .status(200)
+            .header("content-type", content_type)
+            .header("cache-control", cache),
+    )
+    .header("content-security-policy", PAGE_POLICY)
+    .body(HttpBody::Full(Full::new(bytes)))
+    .unwrap_or_else(|_| fallback_error_response())
 }
 
 fn percent_decode(raw: &str) -> Option<String> {
@@ -627,7 +829,12 @@ fn parse_events_cursor(query: Option<&str>) -> Result<Option<Cursor>, ApiError> 
     }
 }
 
-async fn handle_call(engine: Arc<Engine>, caller: Caller, body: Incoming) -> Response<HttpBody> {
+async fn handle_call(
+    engine: Arc<Engine>,
+    caller: Caller,
+    body: Incoming,
+    calls: Arc<Semaphore>,
+) -> Response<HttpBody> {
     let read = tokio::time::timeout(
         CALL_BODY_TIMEOUT,
         Limited::new(body, MAX_CALL_BODY).collect(),
@@ -656,13 +863,34 @@ async fn handle_call(engine: Arc<Engine>, caller: Caller, body: Incoming) -> Res
         return api_error_response(ApiError::invalid("Images are sent to /api/v2/attachments."));
     }
 
-    let result =
-        tokio::task::spawn_blocking(move || engine.call(&caller, &req.method, req.params)).await;
+    // The call's turn is taken once its body is here, so a slow sender holds no turn.
+    let Ok(Ok(turn)) = tokio::time::timeout(CALL_WAIT, calls.acquire_owned()).await else {
+        return api_error_response(ApiError::busy(CALLS_FULL_TEXT));
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        // Held until the work is done, also when the client went away meanwhile.
+        let _turn = turn;
+        engine.call(&caller, &req.method, req.params)
+    })
+    .await;
     match result {
         Ok(Ok(value)) => json_response(200, &json!({ "result": value })),
         Ok(Err(err)) => api_error_response(err),
         Err(_) => api_error_response(ApiError::internal("Internal server error.")),
     }
+}
+
+/// What the server holds for all its connections: the page's files and the budgets of streams,
+/// calls and uploads.
+struct Shared {
+    engine: Arc<Engine>,
+    gate: Arc<dyn Gate>,
+    assets: Arc<dyn Assets>,
+    ping_interval: Duration,
+    streams: Arc<Streams>,
+    calls: Arc<Semaphore>,
+    uploads: Arc<UploadSlots>,
+    upload_bytes: Arc<Semaphore>,
 }
 
 /// Uploads running now, per caller.
@@ -735,13 +963,18 @@ fn too_large_response(message: String) -> Response<HttpBody> {
 /// read before the body. The largest body the thread's agent takes is known before the body is
 /// read: a `content-length` over it is refused at once, and a body longer than it (whatever the
 /// header said) is cut off there.
+///
+/// Before its body is read an upload reserves its bytes in the budget of all uploads
+/// ([`MAX_UPLOAD_BYTES`]): its `content-length`, or its agent's limit when it declares none. Its
+/// slot and its bytes are held until the image is stored or refused, also when the client went
+/// away while that work ran.
 async fn handle_upload(
-    engine: Arc<Engine>,
+    shared: &Shared,
     caller: Caller,
     headers: hyper::HeaderMap,
     body: Incoming,
-    uploads: Arc<UploadSlots>,
 ) -> Response<HttpBody> {
+    let engine = Arc::clone(&shared.engine);
     let thread_id = match upload_header(&headers, THREAD_HEADER, MAX_THREAD_HEADER, "a thread id") {
         Ok(id) if !id.is_empty() => id,
         Ok(_) => {
@@ -755,7 +988,7 @@ async fn handle_upload(
         Ok(name) => name,
         Err(err) => return api_error_response(err),
     };
-    let Some(_slot) = uploads.take(&caller) else {
+    let Some(slot) = shared.uploads.take(&caller) else {
         return api_error_response(ApiError::busy(
             "Two images are being added already. Try again when one is added.",
         ));
@@ -765,11 +998,14 @@ async fn handle_upload(
         let engine = Arc::clone(&engine);
         let caller = caller.clone();
         let thread_id = thread_id.clone();
-        tokio::task::spawn_blocking(move || engine.attachment_limit_for(&caller, &thread_id)).await
+        tokio::task::spawn_blocking(move || {
+            (engine.attachment_limit_for(&caller, &thread_id), slot)
+        })
+        .await
     };
-    let limit = match limit {
-        Ok(Ok(limit)) => limit,
-        Ok(Err(err)) => return api_error_response(crate::api::engine_error(err)),
+    let (limit, slot) = match limit {
+        Ok((Ok(limit), slot)) => (limit, slot),
+        Ok((Err(err), _)) => return api_error_response(crate::api::engine_error(err)),
         Err(_) => return api_error_response(ApiError::internal("Internal server error.")),
     };
     let size_text = |len: u64| {
@@ -791,7 +1027,18 @@ async fn handle_upload(
         return too_large_response(size_text(declared).await);
     }
 
-    let max = usize::try_from(limit).unwrap_or(usize::MAX);
+    // A body with a `content-length` is exactly that long; one without may be as long as the
+    // limit. That much is reserved, and the body is cut off beyond it.
+    let reserve = declared.map_or(limit, |declared| declared.min(limit));
+    let reserve = reserve.min(MAX_UPLOAD_BYTES);
+    let Some(bytes_held) = u32::try_from(reserve).ok().and_then(|n| {
+        Arc::clone(&shared.upload_bytes)
+            .try_acquire_many_owned(n)
+            .ok()
+    }) else {
+        return api_error_response(ApiError::busy(UPLOAD_BYTES_FULL_TEXT));
+    };
+    let max = usize::try_from(reserve).unwrap_or(usize::MAX);
     let read = tokio::time::timeout(UPLOAD_BODY_TIMEOUT, Limited::new(body, max).collect()).await;
     let bytes = match read {
         Ok(Ok(collected)) => collected.to_bytes(),
@@ -804,6 +1051,8 @@ async fn handle_upload(
     };
 
     let result = tokio::task::spawn_blocking(move || {
+        // Held until the image is stored or refused, also when the client went away meanwhile.
+        let _held = (slot, bytes_held);
         engine.add_attachment_for(&caller, &thread_id, &name, &bytes)
     })
     .await;
@@ -817,12 +1066,10 @@ async fn handle_upload(
     }
 }
 
-fn handle_events(
-    engine: Arc<Engine>,
-    caller: Caller,
-    query: Option<&str>,
-    ping_interval: Duration,
-) -> Response<HttpBody> {
+/// `GET /api/v2/events`: within [`MAX_STREAMS`] streams in all (a stream beyond is 503) and
+/// [`MAX_STREAMS_PER_DEVICE`] per device (the device's oldest is closed for a new one).
+fn handle_events(shared: &Shared, caller: Caller, query: Option<&str>) -> Response<HttpBody> {
+    let engine = Arc::clone(&shared.engine);
     let cursor = match parse_events_cursor(query) {
         Ok(cursor) => cursor,
         Err(err) => return api_error_response(err),
@@ -830,6 +1077,9 @@ fn handle_events(
     if !engine.device_allowed(&caller) {
         return api_error_response(ApiError::forbidden(crate::engine::DEVICE_GONE_TEXT));
     }
+    let Some((ticket, closed)) = shared.streams.open(&caller) else {
+        return api_error_response(ApiError::busy(STREAMS_FULL_TEXT));
+    };
     // Subscribe before returning the response head so any snapshot fetched once the head
     // arrives cannot miss a live operation.
     let sub = engine.subscribe(caller.clone());
@@ -852,17 +1102,23 @@ fn handle_events(
             }
         }
     }
-    let body = SseBody::new(
+    let ping_interval = shared.ping_interval;
+    let body = SseBody {
         engine,
         caller,
         sub,
         pending_frames,
-        (replay, replay_prev),
+        replay,
+        replay_prev,
         skip_up_to,
         ping_interval,
-    );
+        ping: Box::pin(tokio::time::sleep(ping_interval)),
+        _ticket: ticket,
+        closed,
+        done: false,
+    };
     response_builder(200, "text/event-stream")
-        .body(HttpBody::Stream(body))
+        .body(HttpBody::Stream(Box::new(body)))
         .unwrap_or_else(|_| fallback_error_response())
 }
 
@@ -950,11 +1206,8 @@ async fn handle_pair(gate: Arc<dyn Gate>, head: OwnedHead, body: Incoming) -> Re
 }
 
 async fn handle_request(
-    engine: Arc<Engine>,
-    gate: Arc<dyn Gate>,
+    shared: Arc<Shared>,
     request: Request<Incoming>,
-    ping_interval: Duration,
-    uploads: Arc<UploadSlots>,
 ) -> Result<Response<HttpBody>, Infallible> {
     let (parts, body) = request.into_parts();
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
@@ -968,46 +1221,74 @@ async fn handle_request(
         marker: parts.headers.contains_key(MARKER_HEADER),
         funnel: parts.headers.contains_key(FUNNEL_HEADER),
     };
-    let caller = match gate.admit(&head) {
+    let caller = match shared.gate.admit(&head) {
         Ok(Admission::Caller(caller)) => caller,
-        // The page's files are answered by a later stage; until then there are none.
-        Ok(Admission::PageFile) => return Ok(not_found_response()),
+        // Only the files on the list of the phone page; anything else is 404.
+        Ok(Admission::PageFile) => {
+            return Ok(page_response(
+                shared.assets.as_ref(),
+                &parts.method,
+                parts.uri.path(),
+            ));
+        }
         Ok(Admission::Pair) => {
             let head = OwnedHead::of(&head);
-            return Ok(handle_pair(gate, head, body).await);
+            return Ok(handle_pair(Arc::clone(&shared.gate), head, body).await);
         }
         Err(refusal) => return Ok(refusal_response(refusal)),
     };
 
     let response = match (parts.method.as_str(), parts.uri.path()) {
-        ("POST", "/api/v2/call") => handle_call(engine, caller, body).await,
+        ("POST", "/api/v2/call") => {
+            handle_call(
+                Arc::clone(&shared.engine),
+                caller,
+                body,
+                Arc::clone(&shared.calls),
+            )
+            .await
+        }
         ("POST", "/api/v2/attachments") => {
-            handle_upload(engine, caller, parts.headers.clone(), body, uploads).await
+            handle_upload(&shared, caller, parts.headers.clone(), body).await
         }
-        ("GET", "/api/v2/events") => {
-            handle_events(engine, caller, parts.uri.query(), ping_interval)
-        }
+        ("GET", "/api/v2/events") => handle_events(&shared, caller, parts.uri.query()),
         _ => not_found_response(),
     };
     Ok(response)
 }
 
-/// Serves the sessions engine over HTTP/1 on `listener` until `stop` is set.
+/// Serves the sessions engine over HTTP/1 on `listener` until `stop` is stopped: the API behind
+/// `gate`, and the phone page's files from `assets` (`GET /`, `/pair` and `/assets/<name>`, as
+/// far as `gate` lets them through).
 pub fn serve(
     engine: Arc<Engine>,
     gate: Arc<dyn Gate>,
+    assets: Arc<dyn Assets>,
     listener: std::net::TcpListener,
-    stop: Arc<AtomicBool>,
+    stop: Stopper,
 ) -> io::Result<()> {
-    serve_with_ping(engine, gate, listener, stop, PING_INTERVAL)
+    let options = ServeOptions {
+        ping_interval: PING_INTERVAL,
+        #[cfg(test)]
+        turns: Arc::default(),
+    };
+    serve_with(engine, gate, assets, listener, stop, options)
 }
 
-fn serve_with_ping(
+struct ServeOptions {
+    ping_interval: Duration,
+    /// How often the accept loop woke up (tests: it never wakes on a timer).
+    #[cfg(test)]
+    turns: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn serve_with(
     engine: Arc<Engine>,
     gate: Arc<dyn Gate>,
+    assets: Arc<dyn Assets>,
     listener: std::net::TcpListener,
-    stop: Arc<AtomicBool>,
-    ping_interval: Duration,
+    stop: Stopper,
+    options: ServeOptions,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1016,66 +1297,65 @@ fn serve_with_ping(
         .build()?;
     let result = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        let shutdown = Arc::new(tokio::sync::Notify::new());
-        let uploads = Arc::new(UploadSlots::default());
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let shared = Arc::new(Shared {
+            engine,
+            gate,
+            assets,
+            ping_interval: options.ping_interval,
+            streams: Arc::default(),
+            calls: Arc::new(Semaphore::new(MAX_CALLS)),
+            uploads: Arc::default(),
+            upload_bytes: Arc::new(Semaphore::new(MAX_UPLOAD_BYTES as usize)),
+        });
 
-        while !stop.load(Ordering::SeqCst) {
-            let accepted = tokio::time::timeout(ACCEPT_POLL, listener.accept()).await;
-            let stream = match accepted {
-                Ok(Ok((stream, _))) => stream,
-                Ok(Err(_)) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-                Err(_) => continue,
+        // Wakes for a connection or a stop, never on a timer.
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                () = stop.stopped() => break,
+                accepted = listener.accept() => accepted,
             };
-            let Ok(permit) = connections.clone().try_acquire_owned() else {
+            #[cfg(test)]
+            options.turns.fetch_add(1, Ordering::SeqCst);
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    // Out of file descriptors, most likely: do not spin on it.
+                    tokio::select! {
+                        biased;
+                        () = stop.stopped() => break,
+                        () = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+                    }
+                }
+            };
+            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                 drop(stream);
                 continue;
             };
             let _ = stream.set_nodelay(true);
 
-            let engine = Arc::clone(&engine);
-            let gate = Arc::clone(&gate);
-            let stop = Arc::clone(&stop);
-            let shutdown = Arc::clone(&shutdown);
-            let uploads = Arc::clone(&uploads);
+            let shared = Arc::clone(&shared);
+            let stop = stop.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(StallGuard::new(stream, WRITE_TIMEOUT));
-                let service = service_fn(move |request| {
-                    handle_request(
-                        Arc::clone(&engine),
-                        Arc::clone(&gate),
-                        request,
-                        ping_interval,
-                        Arc::clone(&uploads),
-                    )
-                });
+                let service =
+                    service_fn(move |request| handle_request(Arc::clone(&shared), request));
                 let conn = http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(READ_TIMEOUT)
                     .serve_connection(io, service);
-                let notified = shutdown.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !stop.load(Ordering::SeqCst) {
-                    tokio::select! {
-                        _ = conn => {}
-                        _ = notified => {}
-                    }
+                tokio::select! {
+                    _ = conn => {}
+                    () = stop.stopped() => {}
                 }
                 drop(permit);
             });
         }
 
         drop(listener);
-        shutdown.notify_waiters();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            connections.acquire_many(MAX_CONNECTIONS as u32),
-        )
-        .await;
+        let _ = tokio::time::timeout(STOP_GRACE, connections.acquire_many(MAX_CONNECTIONS as u32))
+            .await;
         Ok(())
     });
     drop(runtime);
@@ -1174,30 +1454,74 @@ mod tests {
         );
     }
 
+    /// A token-gated server on a made-up folder, on its own thread.
+    struct TestServer {
+        _dir: tempfile::TempDir,
+        engine: Arc<Engine>,
+        port: u16,
+        stop: Stopper,
+        turns: Arc<std::sync::atomic::AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+    }
+
+    impl TestServer {
+        fn start(ping_interval: Duration) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path(), LockBy::Cli).unwrap();
+            let engine =
+                Engine::new(store, crate::providers::fake(Duration::from_millis(5))).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(port, "tok"));
+            let stop = Stopper::new();
+            let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let options = ServeOptions {
+                ping_interval,
+                turns: Arc::clone(&turns),
+            };
+            let (srv_engine, srv_stop) = (Arc::clone(&engine), stop.clone());
+            let handle = std::thread::spawn(move || {
+                serve_with(
+                    srv_engine,
+                    gate,
+                    Arc::new(crate::assets::NoAssets),
+                    listener,
+                    srv_stop,
+                    options,
+                )
+            });
+            Self {
+                _dir: dir,
+                engine,
+                port,
+                stop,
+                turns,
+                handle: Some(handle),
+            }
+        }
+
+        /// Stops the server and answers how long it took to return.
+        fn stop(&mut self) -> Duration {
+            let started = std::time::Instant::now();
+            self.stop.stop();
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap().unwrap();
+            }
+            started.elapsed()
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop();
+            self.engine.shutdown();
+        }
+    }
+
     #[test]
     fn sse_emits_keepalive_ping_comment() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
-        let engine = Engine::new(store, crate::providers::fake(Duration::from_millis(5))).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(port, "tok"));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let srv_engine = Arc::clone(&engine);
-        let srv_gate = Arc::clone(&gate);
-        let srv_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            serve_with_ping(
-                srv_engine,
-                srv_gate,
-                listener,
-                srv_stop,
-                Duration::from_millis(60),
-            )
-            .unwrap();
-        });
-
+        let srv = TestServer::start(Duration::from_millis(60));
+        let port = srv.port;
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1232,10 +1556,116 @@ mod tests {
             }
         }
         assert!(saw_ping, "expected `: ping` keep-alive comment on idle SSE");
+    }
 
-        drop(reader);
-        stop.store(true, Ordering::SeqCst);
-        handle.join().unwrap();
-        engine.shutdown();
+    #[test]
+    fn the_accept_loop_wakes_only_for_a_connection_or_a_stop() {
+        let mut srv = TestServer::start(PING_INTERVAL);
+        // Idle: the loop does not wake at all (it used to look at the flag every 50 ms).
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(srv.turns.load(Ordering::SeqCst), 0);
+
+        // One connection wakes it once.
+        let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /nothing HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            srv.port
+        )
+        .unwrap();
+        let mut status_line = String::new();
+        BufReader::new(&stream).read_line(&mut status_line).unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 403"), "{status_line}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(srv.turns.load(Ordering::SeqCst), 1);
+
+        // A stop is seen at once: no interval to wait out, and no other turn of the loop.
+        let took = srv.stop();
+        assert!(took < Duration::from_secs(1), "stopping took {took:?}");
+        assert_eq!(srv.turns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_stopper_wakes_a_waiter_and_one_that_comes_after_the_stop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stop = Stopper::new();
+            let waiter = {
+                let stop = stop.clone();
+                tokio::spawn(async move { stop.stopped().await })
+            };
+            tokio::task::yield_now().await;
+            assert!(!waiter.is_finished());
+            stop.stop();
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            // A waiter that starts after the stop is ready at once.
+            tokio::time::timeout(Duration::from_millis(1), stop.stopped())
+                .await
+                .unwrap();
+            assert!(stop.is_stopped());
+        });
+    }
+
+    #[test]
+    fn streams_stay_within_the_budget_and_a_device_s_fifth_closes_its_first() {
+        let streams = Arc::new(Streams::default());
+        let count = || streams.state.lock().unwrap().count;
+        let device = |id: &str| Caller::Device { id: id.to_owned() };
+
+        // One device: a fifth stream closes its first, and the count stays at four.
+        let mut first = streams.open(&device("a")).unwrap();
+        let mut held: Vec<_> = (0..3)
+            .map(|_| streams.open(&device("a")).unwrap())
+            .collect();
+        assert_eq!(count(), MAX_STREAMS_PER_DEVICE);
+        let closed = first.1.as_mut().unwrap();
+        assert_eq!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        held.push(streams.open(&device("a")).unwrap());
+        assert_eq!(count(), MAX_STREAMS_PER_DEVICE);
+        assert_eq!(
+            first.1.as_mut().unwrap().try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        for (_, closed) in &mut held {
+            assert_eq!(
+                closed.as_mut().unwrap().try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+        // The closed stream ending does not give back a place twice.
+        drop(first);
+        assert_eq!(count(), MAX_STREAMS_PER_DEVICE);
+
+        // Up to the budget with the desktop and other devices; the next one is refused.
+        let mut more = Vec::new();
+        while count() < MAX_STREAMS - 1 {
+            more.push(streams.open(&Caller::Desktop).unwrap());
+        }
+        more.push(streams.open(&device("b")).unwrap());
+        assert_eq!(count(), MAX_STREAMS);
+        assert!(streams.open(&Caller::Desktop).is_none());
+        assert!(streams.open(&device("b")).is_none());
+        assert!(streams.open(&device("c")).is_none());
+        // A device at its own limit still gets a new stream: its oldest makes room.
+        let newest = streams.open(&device("a")).unwrap();
+        assert_eq!(count(), MAX_STREAMS);
+        assert_eq!(
+            held[0].1.as_mut().unwrap().try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+
+        // Every place comes back when the streams end.
+        drop((held, more, newest));
+        assert_eq!(count(), 0);
+        assert!(streams.state.lock().unwrap().devices.is_empty());
     }
 }

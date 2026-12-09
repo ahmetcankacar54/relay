@@ -5,6 +5,8 @@ pub mod accounts;
 pub mod agy_acp;
 pub mod api;
 pub mod approval;
+#[cfg(feature = "http")]
+pub mod assets;
 pub mod changes;
 pub mod codex_app;
 pub mod delegate;

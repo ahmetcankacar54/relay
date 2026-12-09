@@ -7,15 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use relay_agents::assets::NoAssets;
 use relay_agents::engine::{Engine, NewThread, REPLAY, SUBSCRIPTION_QUEUE, ThreadPatch};
 use relay_agents::http::{
-    Gate, Head, MARKER_HEADER, MAX_CALL_BODY, MAX_CONNECTIONS, NAME_HEADER, Refusal, THREAD_HEADER,
-    TokenGate, serve,
+    API_POLICY, Gate, Head, MARKER_HEADER, MAX_CALL_BODY, MAX_CONNECTIONS, MAX_STREAMS,
+    NAME_HEADER, Refusal, Stopper, THREAD_HEADER, TokenGate, serve,
 };
 use relay_agents::model::{
     AccessMode, Agent, Caller, Envelope, ItemKind, ItemStatus, Op, ThreadState,
@@ -36,7 +36,7 @@ struct ServerHarness {
     engine: Arc<Engine>,
     gate: Arc<dyn Gate>,
     port: u16,
-    stop: Arc<AtomicBool>,
+    stop: Stopper,
     handle: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -93,11 +93,13 @@ impl ServerHarness {
         listener: TcpListener,
         port: u16,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stopper::new();
         let srv_engine = Arc::clone(&engine);
         let srv_gate = Arc::clone(&gate);
-        let srv_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || serve(srv_engine, srv_gate, listener, srv_stop));
+        let srv_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            serve(srv_engine, srv_gate, Arc::new(NoAssets), listener, srv_stop)
+        });
         Self {
             _dir: dir,
             engine,
@@ -109,7 +111,7 @@ impl ServerHarness {
     }
 
     fn stop_server(&mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         if let Some(handle) = self.handle.take() {
             handle.join().expect("server thread panicked")
         } else {
@@ -160,6 +162,14 @@ impl HttpResponse {
             self.headers.get("referrer-policy").map(String::as_str),
             Some("no-referrer")
         );
+        // Never framed: `frame-ancestors 'none'`, and nothing loads from an answer.
+        assert_eq!(
+            self.headers
+                .get("content-security-policy")
+                .map(String::as_str),
+            Some(API_POLICY)
+        );
+        assert!(API_POLICY.contains("frame-ancestors 'none'"));
         for key in self.headers.keys() {
             assert!(
                 !key.starts_with("access-control-"),
@@ -395,6 +405,12 @@ impl SseClient {
         assert_eq!(
             resp_headers.get("referrer-policy").map(String::as_str),
             Some("no-referrer")
+        );
+        assert_eq!(
+            resp_headers
+                .get("content-security-policy")
+                .map(String::as_str),
+            Some(API_POLICY)
         );
         for key in resp_headers.keys() {
             assert!(!key.starts_with("access-control-"), "unexpected CORS {key}");
@@ -1098,11 +1114,15 @@ fn state_get_status(port: u16) -> Option<u16> {
 fn sixty_fifth_connection_is_closed_immediately() {
     let srv = ServerHarness::with_token_gate();
 
-    // Hold all 64 permits deterministically by completing the SSE handshake on each.
-    let mut held: Vec<SseClient> = Vec::with_capacity(MAX_CONNECTIONS);
-    for _ in 0..MAX_CONNECTIONS {
+    // Hold all 64 permits deterministically: the SSE handshake on as many streams as the budget
+    // takes, then connections kept open after their stream was refused.
+    let mut held: Vec<SseClient> = Vec::with_capacity(MAX_STREAMS);
+    for _ in 0..MAX_STREAMS {
         held.push(SseClient::connect_authed(srv.port, "/api/v2/events"));
     }
+    let refused: Vec<TcpStream> = (MAX_STREAMS..MAX_CONNECTIONS)
+        .map(|_| refused_stream_kept_open(srv.port))
+        .collect();
 
     // The 65th connection must be closed at once without serving an HTTP response.
     let mut extra = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
@@ -1141,7 +1161,28 @@ fn sixty_fifth_connection_is_closed_immediately() {
         assert!(Instant::now() < deadline, "server did not free slot");
         std::thread::sleep(Duration::from_millis(20));
     }
-    drop(held);
+    drop((held, refused));
+}
+
+/// Asks for one more event stream while the budget of streams is full, reads the refusal and
+/// keeps the connection open (it holds one of the connections, no stream).
+fn refused_stream_kept_open(port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET /api/v2/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\n{MARKER_HEADER}: 1\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let (status, headers) = read_response_head(&mut reader);
+    assert_eq!(status, 503);
+    let length: usize = headers["content-length"].parse().unwrap();
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "busy");
+    stream
 }
 
 #[test]
@@ -1571,6 +1612,92 @@ fn a_device_uploads_only_to_threads_it_may_see() {
     assert_eq!(refused.status, 404);
     let ok = upload(srv.port, Some(&t_open), Some("a.png"), &[], &png);
     assert_eq!(ok.status, 200);
+}
+
+/// A gate whose caller is the device named by the request's cookie.
+struct CookieDevices;
+
+impl Gate for CookieDevices {
+    fn caller(&self, head: &Head<'_>) -> Result<Caller, Refusal> {
+        Ok(Caller::Device {
+            id: head.cookie.unwrap_or("none").to_owned(),
+        })
+    }
+}
+
+#[test]
+fn uploads_share_one_budget_of_bytes_and_a_full_one_leaves_calls_their_room() {
+    let srv = ServerHarness::with_images(Some(Arc::new(CookieDevices)));
+    let folder = tempdir().unwrap();
+    let project = srv.engine.add_project(folder.path()).unwrap();
+    srv.engine.set_project_phone(&project.id, true).unwrap();
+    let codex = image_thread(&srv.engine, &project.id, Agent::Codex);
+    let host = format!("127.0.0.1:{}", srv.port);
+    let largest = relay_agents::images::MAX_IMAGE_BYTES;
+
+    // Two devices, two of the largest images each, whose bodies never finish: when each has heard
+    // "100 Continue" (said once the route reads the body, after it reserved the bytes), all the
+    // budget is held.
+    let held: Vec<TcpStream> = ["a", "a", "b", "b"]
+        .iter()
+        .enumerate()
+        .map(|(i, device)| {
+            let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            write!(
+                stream,
+                "POST /api/v2/attachments HTTP/1.1\r\nHost: {host}\r\nCookie: {device}\r\n{MARKER_HEADER}: 1\r\n{THREAD_HEADER}: {codex}\r\n{NAME_HEADER}: held-{i}.png\r\nContent-Length: {largest}\r\nExpect: 100-continue\r\n\r\n"
+            )
+            .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            assert!(
+                status_line.starts_with("HTTP/1.1 100"),
+                "held upload {i} was not taken: {status_line:?}"
+            );
+            stream
+        })
+        .collect();
+
+    // A third device's small image finds no room; its call does.
+    let png = images::png(10, 10);
+    let as_c = |path: &str, extra: &[(&str, &str)], body: &[u8]| {
+        let mut headers: Vec<(&str, &str)> =
+            vec![("Host", &host), ("Cookie", "c"), (MARKER_HEADER, "1")];
+        headers.extend_from_slice(extra);
+        send_http(srv.port, "POST", path, &headers, body)
+    };
+    let image = |name: &str| {
+        as_c(
+            "/api/v2/attachments",
+            &[(THREAD_HEADER, &codex), (NAME_HEADER, name)],
+            &png,
+        )
+    };
+    let busy = image("small.png");
+    assert_eq!(busy.status, 503);
+    assert_eq!(error_of(&busy).0, "busy");
+    busy.assert_security_headers();
+    let state = json!({ "method": "state.get", "params": {} }).to_string();
+    let call = as_c("/api/v2/call", &[], state.as_bytes());
+    assert_eq!(call.status, 200);
+
+    // The bytes come back when those uploads end.
+    drop(held);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let answer = image("again.png");
+        if answer.status == 200 {
+            break;
+        }
+        assert_eq!(answer.status, 503);
+        assert!(
+            Instant::now() < deadline,
+            "the upload bytes never came back"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The thread's state and turn as `state.get` over HTTP reads them.

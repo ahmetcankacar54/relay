@@ -543,9 +543,10 @@ enum Place {
     Loopback,
 }
 
-/// The configured tailnet name in its plain form: `<machine>.<tailnet>.ts.net`, lower case,
-/// without a trailing dot.
-fn tailnet_name(name: &str) -> Option<String> {
+/// A tailnet name in its plain form: `<machine>.<tailnet>.ts.net`, lower case, without a
+/// trailing dot; anything else is no name. The one rule for what a tailnet name is, for the gate
+/// and for the app that reads it from Tailscale.
+pub fn tailnet_name(name: &str) -> Option<String> {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     let labels: Vec<&str> = name.split('.').collect();
     let fits = labels.len() >= 4

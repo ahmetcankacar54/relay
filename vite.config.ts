@@ -2,6 +2,7 @@ import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type ProxyOptions } from "vite";
 import tailwindcss from "@tailwindcss/vite";
 import { contentSecurityPolicyPlugin } from "./scripts/csp";
+import { phoneAssetsPlugin } from "./scripts/phone-assets";
 
 const DEV_SERVER_HOST = "127.0.0.1";
 const DEV_SERVER_PORT = 5173;
@@ -57,8 +58,13 @@ export default defineConfig(({ command }) => {
   const proxy = sessionsDevProxy(command);
   return {
     base: "./",
-    // The built app's CSP has no dev-server socket (scripts/csp.ts).
-    plugins: [tailwindcss(), contentSecurityPolicyPlugin()],
+    // The built app's CSP has no dev-server socket (scripts/csp.ts). The phone's files are listed
+    // for the engine's server once the build has the phone's entry (scripts/phone-assets.ts).
+    plugins: [
+      tailwindcss(),
+      contentSecurityPolicyPlugin(),
+      phoneAssetsPlugin({ entry: "phone.html" }),
+    ],
     resolve: {
       alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
     },
