@@ -1,0 +1,416 @@
+// The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
+// `ask`, `question`, `title`, `limit`, `search stress`, `fail`, `big`, `wait`), as the engine's
+// FakeProvider reads them.
+
+import type {
+  ApprovalChoice,
+  Failure,
+  Limits,
+  Thread,
+} from "../../../shared/sessions";
+import { demoEditApproval, demoEditsApproval } from "./demo-approvals";
+import {
+  clone,
+  newId,
+  type ActiveTurn,
+  type DemoState,
+  type TurnEnd,
+} from "./demo-engine";
+import { limitWord, stressLimits } from "./demo-limits";
+import type { DemoRecords } from "./demo-records";
+import { stressSessions } from "./demo-search";
+
+function buildFailure(className: string): Failure {
+  switch (className) {
+    case "usage-limit":
+      return {
+        class: "usage-limit",
+        text: "Usage limit reached",
+        resetsAt: Date.now() + 3_600_000,
+      };
+    case "signed-out":
+      return { class: "signed-out", text: "Signed out" };
+    case "provider":
+      return { class: "provider", text: "Provider error" };
+    case "transport":
+      return { class: "transport", text: "Transport error" };
+    case "permission":
+      return { class: "permission", text: "Permission denied" };
+    case "validation":
+      return { class: "validation", text: "Validation error" };
+    default:
+      return { class: "unknown", text: `Failed: ${className}` };
+  }
+}
+
+/** The parts of the turn machine a script plays through. */
+export interface DemoScriptTurns {
+  waitStep(active: ActiveTurn): Promise<boolean>;
+  waitUntilStopped(active: ActiveTurn): Promise<void>;
+  streamText(active: ActiveTurn, text: string, reasoning: boolean): boolean;
+  finishTurn(
+    threadId: string,
+    token: number,
+    end: TurnEnd,
+    suppressAutoStart?: boolean,
+  ): void;
+}
+
+export function createDemoScript(
+  s: DemoState,
+  records: DemoRecords,
+  turns: DemoScriptTurns,
+) {
+  const {
+    projects,
+    threads,
+    itemsByThread,
+    queuedByThread,
+    autoTitled,
+    limitsList,
+  } = s;
+  const { unreadUnlessInView, emit, appendItem, updateItem, appendChunk } =
+    records;
+  const { waitStep, waitUntilStopped, streamText, finishTurn } = turns;
+
+  async function runScriptedTurn(
+    active: ActiveTurn,
+    text: string,
+  ): Promise<void> {
+    if (active.stopped || s.shutDown) {
+      finishTurn(active.threadId, active.token, { kind: "interrupted" });
+      return;
+    }
+
+    const thread = threads.get(active.threadId);
+    if (!thread) return;
+    if (!thread.nativeId) {
+      s.nextNative += 1;
+      const withNative: Thread = {
+        ...thread,
+        nativeId: `fake-${s.nextNative}`,
+        updatedAt: Date.now(),
+      };
+      threads.set(active.threadId, withNative);
+      emit({ op: "thread-upsert", thread: withNative });
+    }
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (await waitStep(active)) {
+        finishTurn(active.threadId, active.token, { kind: "interrupted" });
+        return;
+      }
+
+      if (line === "wait") {
+        await waitUntilStopped(active);
+        finishTurn(active.threadId, active.token, { kind: "interrupted" });
+        return;
+      } else if (line.startsWith("say ")) {
+        if (streamText(active, line.slice(4), false)) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+      } else if (line.startsWith("think ")) {
+        if (streamText(active, line.slice(6), true)) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+      } else if (line.startsWith("run ")) {
+        const cmd = line.slice(4).trim();
+        const item = appendItem(
+          active.threadId,
+          active.turn,
+          {
+            type: "tool-call",
+            tool: "command",
+            title: cmd,
+            input: cmd,
+            truncated: false,
+            diffs: [],
+          },
+          "in-progress",
+        );
+        active.itemIds.push(item.id);
+        const chunks = [`$ ${cmd}\n`, "running...\n", "done\n"];
+        let fullOutput = "";
+        for (const chunk of chunks) {
+          if (active.stopped || s.shutDown) {
+            finishTurn(active.threadId, active.token, { kind: "interrupted" });
+            return;
+          }
+          fullOutput += chunk;
+          appendChunk(active.threadId, item.id, "output", chunk);
+        }
+        updateItem(active.threadId, item.id, (prev) => ({
+          ...prev,
+          status: "completed",
+          type: "tool-call",
+          tool: "command",
+          title: cmd,
+          input: cmd,
+          output: fullOutput,
+          truncated: false,
+          exitCode: 0,
+          diffs: [],
+        }));
+      } else if (line.startsWith("edit ")) {
+        const path = line.slice(5).trim();
+        const item = appendItem(
+          active.threadId,
+          active.turn,
+          {
+            type: "tool-call",
+            tool: "edit",
+            title: `edit ${path}`,
+            input: path,
+            truncated: false,
+            diffs: [],
+          },
+          "in-progress",
+        );
+        active.itemIds.push(item.id);
+        updateItem(active.threadId, item.id, (prev) => ({
+          ...prev,
+          status: "completed",
+          type: "tool-call",
+          tool: "edit",
+          title: `edit ${path}`,
+          input: path,
+          truncated: false,
+          diffs: [
+            {
+              path,
+              patch: `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`,
+              added: 1,
+              removed: 1,
+            },
+          ],
+        }));
+      } else if (line.startsWith("ask ")) {
+        const arg = line.slice(4).trim();
+        // `ask edit` and `ask edits` ask for a file change, with its diffs.
+        const root =
+          projects.get(threads.get(active.threadId)?.projectId ?? "")?.path ??
+          "/tmp/demo";
+        const change =
+          arg === "edit"
+            ? demoEditApproval(root)
+            : arg === "edits"
+              ? demoEditsApproval(root)
+              : undefined;
+        const tool = change?.tool ?? arg;
+        const item = appendItem(
+          active.threadId,
+          active.turn,
+          {
+            type: "approval",
+            tool,
+            detail: change?.detail ?? `Allow ${tool}?`,
+            ...(change ? { diffs: change.diffs } : {}),
+            options: [
+              { id: "allow-once", choice: "allow-once" },
+              { id: "allow-session", choice: "allow-session" },
+              { id: "deny", choice: "deny" },
+            ],
+          },
+          "in-progress",
+        );
+        active.itemIds.push(item.id);
+        const choice = await new Promise<ApprovalChoice | null>((resolve) => {
+          if (active.stopped || s.shutDown) {
+            resolve(null);
+            return;
+          }
+          active.pendingApprovals.set(item.id, resolve);
+          const current = threads.get(active.threadId);
+          if (current) {
+            const waiting: Thread = unreadUnlessInView({
+              ...current,
+              state: "waiting-approval",
+              updatedAt: Date.now(),
+            });
+            threads.set(active.threadId, waiting);
+            emit({ op: "thread-upsert", thread: waiting });
+          }
+        });
+        if (choice === null) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+        if (choice === "deny") {
+          finishTurn(active.threadId, active.token, {
+            kind: "failed",
+            failure: {
+              class: "permission",
+              text: `Permission denied for ${tool}`,
+            },
+          });
+          return;
+        }
+      } else if (line.startsWith("question ")) {
+        const prompt = line.slice(9).trim();
+        const item = appendItem(
+          active.threadId,
+          active.turn,
+          {
+            type: "question",
+            prompt,
+            choices: ["yes", "no"],
+          },
+          "in-progress",
+        );
+        active.itemIds.push(item.id);
+        const answer = await new Promise<string | null>((resolve) => {
+          if (active.stopped || s.shutDown) {
+            resolve(null);
+            return;
+          }
+          active.pendingQuestions.set(item.id, resolve);
+          const current = threads.get(active.threadId);
+          if (current) {
+            const waiting: Thread = unreadUnlessInView({
+              ...current,
+              state: "waiting-input",
+              updatedAt: Date.now(),
+            });
+            threads.set(active.threadId, waiting);
+            emit({ op: "thread-upsert", thread: waiting });
+          }
+        });
+        if (answer === null) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+        if (streamText(active, answer, false)) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+      } else if (line.startsWith("title ")) {
+        const nextTitle = line.slice(6).trim();
+        const current = threads.get(active.threadId);
+        if (
+          nextTitle &&
+          current &&
+          (!current.title.trim() || autoTitled.has(active.threadId))
+        ) {
+          autoTitled.delete(active.threadId);
+          const renamed: Thread = {
+            ...current,
+            title: nextTitle,
+            updatedAt: Date.now(),
+          };
+          threads.set(active.threadId, renamed);
+          emit({ op: "thread-upsert", thread: renamed });
+        }
+      } else if (line === "limit" || line.startsWith("limit ")) {
+        // As the engine's `limits-changed`: the thread's entry changes and is sent to every
+        // subscriber. `limit stress` adds twelve accounts at the edges and puts Codex and
+        // Antigravity at theirs; the sample accounts stay.
+        const argument = line.slice(5).trim();
+        const current = threads.get(active.threadId);
+        const changed =
+          argument === "stress"
+            ? stressLimits(Date.now())
+            : current
+              ? [
+                  limitWord(
+                    limitsList,
+                    current.agent,
+                    current.accountId,
+                    argument,
+                    Date.now(),
+                  ),
+                ].filter((entry): entry is Limits => entry !== undefined)
+              : [];
+        for (const entry of changed) {
+          const key = (e: Limits) =>
+            `${e.agent}:${e.source}:${e.accountId ?? ""}`;
+          const index = limitsList.findIndex((e) => key(e) === key(entry));
+          if (index < 0) limitsList.push(entry);
+          else limitsList[index] = entry;
+          emit({ op: "limits-changed", limits: clone(entry) });
+        }
+      } else if (line === "search stress") {
+        // Sixty sessions to search through, in this thread's project; the fifth one long enough
+        // that its match is pages back from its end.
+        const current = threads.get(active.threadId);
+        if (current) {
+          const made = stressSessions(current.projectId, Date.now(), newId);
+          for (const [n, thread] of made.threads.entries()) {
+            threads.set(thread.id, thread);
+            itemsByThread.set(thread.id, []);
+            queuedByThread.set(thread.id, []);
+            const message = made.messages[n];
+            const item = appendItem(
+              thread.id,
+              1,
+              { type: "user-message", text: message.text, attachments: [] },
+              "completed",
+              false,
+            );
+            item.createdAt = message.at;
+            item.updatedAt = message.at;
+            if (n === 4) {
+              for (let k = 1; k <= 450; k += 1) {
+                appendItem(
+                  thread.id,
+                  1,
+                  {
+                    type: "assistant-message",
+                    text: `Line ${k}.`,
+                    truncated: false,
+                  },
+                  "completed",
+                  false,
+                );
+              }
+            }
+            emit({ op: "thread-upsert", thread: clone(thread) });
+          }
+        }
+      } else if (line.startsWith("fail ")) {
+        finishTurn(active.threadId, active.token, {
+          kind: "failed",
+          failure: buildFailure(line.slice(5).trim()),
+        });
+        return;
+      } else if (
+        line.startsWith("big ") &&
+        /^\d+$/.test(line.slice(4).trim())
+      ) {
+        const kib = Number.parseInt(line.slice(4).trim(), 10);
+        const item = appendItem(
+          active.threadId,
+          active.turn,
+          {
+            type: "tool-call",
+            tool: "command",
+            title: `big ${kib}`,
+            input: `big ${kib}`,
+            truncated: false,
+            diffs: [],
+          },
+          "in-progress",
+        );
+        active.itemIds.push(item.id);
+        const block = "x".repeat(1024);
+        for (let i = 0; i < kib; i++) {
+          if (active.stopped || s.shutDown) {
+            finishTurn(active.threadId, active.token, { kind: "interrupted" });
+            return;
+          }
+          appendChunk(active.threadId, item.id, "output", block);
+        }
+      } else if (streamText(active, line, false)) {
+        finishTurn(active.threadId, active.token, { kind: "interrupted" });
+        return;
+      }
+    }
+
+    finishTurn(active.threadId, active.token, { kind: "completed" });
+  }
+
+  return { runScriptedTurn };
+}

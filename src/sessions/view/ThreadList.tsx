@@ -6,42 +6,25 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import { Folder, MoreHorizontal, Pin } from "lucide-react";
 import type { Project, Thread } from "../../../shared/sessions";
-import { PlusIcon, SearchIcon } from "@/components/icons";
-import { ProviderLogo } from "@/components/ProviderLogo";
+import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
-import { SEARCH_MAX_CHARS, useSessions, useSessionsStore } from "../store";
+import { useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
-import { LimitsRow } from "./LimitsRow";
+import { ProjectSections } from "./ProjectSections";
+import { RemoveProjectDialog } from "./RemoveProjectDialog";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
 import { SearchResults, type MessageResult } from "./SearchResults";
-import { ThreadStateMark } from "./StateMark";
+import { ThreadListFooter } from "./ThreadListFooter";
+import { ThreadRow } from "./ThreadRow";
 import { ThreadRowMenu } from "./ThreadRowMenu";
+import { ThreadSearchField } from "./ThreadSearchField";
 import { useListSearch } from "./useListSearch";
 import { useRowActions } from "./useRowActions";
 
@@ -292,50 +275,21 @@ export function ThreadList({
   }
 
   function renderThreadRow(thread: Thread) {
-    const selected = thread.id === openThreadId;
     return (
-      <li key={thread.id}>
-        <a
-          href="#/oturumlar"
-          ref={(el) => registerRow(thread.id, el)}
-          data-slot="thread-row"
-          data-thread-id={thread.id}
-          aria-current={selected ? "true" : undefined}
-          aria-keyshortcuts={onRenameThread ? "Shift+F10 F2" : "Shift+F10"}
-          onClick={(event) => {
-            event.preventDefault();
-            openThread(thread);
-          }}
-          onContextMenu={rows.rowProps(thread).onContextMenu}
-          onKeyDown={(event) => handleRowKeyDown(event, thread)}
-          className={cn(
-            "flex h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
-            selected && "bg-accent text-accent-foreground",
-          )}
-        >
-          <ProviderLogo provider={thread.agent} size="lg" />
-          <span
-            data-slot="thread-row-title"
-            className={cn(
-              "min-w-0 flex-1 truncate",
-              thread.unread && "font-medium",
-            )}
-          >
-            {thread.title || untitled}
-          </span>
-          {thread.archived && (
-            <Badge variant="secondary" data-slot="archived-tag">
-              {t("sessions.archived")}
-            </Badge>
-          )}
-          <ThreadStateMark
-            thread={thread}
-            hasDraft={draftKeys.has(threadDraftKey(thread.id))}
-            nowMs={nowMs}
-            t={t}
-          />
-        </a>
-      </li>
+      <ThreadRow
+        key={thread.id}
+        thread={thread}
+        openThreadId={openThreadId}
+        untitled={untitled}
+        hasDraft={draftKeys.has(threadDraftKey(thread.id))}
+        nowMs={nowMs}
+        t={t}
+        canRename={Boolean(onRenameThread)}
+        registerRow={registerRow}
+        onOpen={openThread}
+        onContextMenu={rows.rowProps(thread).onContextMenu}
+        onKeyDown={handleRowKeyDown}
+      />
     );
   }
 
@@ -366,24 +320,13 @@ export function ThreadList({
           <PlusIcon className="size-3.5" />
           <span>{t("sessions.newSession")}</span>
         </Button>
-        <div data-tauri-drag-region="false" className="relative min-w-0 flex-1">
-          <SearchIcon
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
-          />
-          <Input
-            ref={setFieldRef}
-            type="search"
-            data-slot="thread-search"
-            value={query}
-            maxLength={SEARCH_MAX_CHARS}
-            onChange={(event) => setQuery(event.target.value)}
-            {...found.fieldProps}
-            placeholder={t("sessions.searchPlaceholder")}
-            aria-label={t("sessions.searchPlaceholder")}
-            className="h-7 pl-7 pr-2 text-xs shadow-none"
-          />
-        </div>
+        <ThreadSearchField
+          setFieldRef={setFieldRef}
+          query={query}
+          setQuery={setQuery}
+          fieldProps={found.fieldProps}
+          t={t}
+        />
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
@@ -437,103 +380,18 @@ export function ThreadList({
           </p>
         )}
 
-        {grouped.pinned.length > 0 && (
-          <section
-            aria-label={t("sessions.pinned")}
-            data-slot="pinned-section"
-            className="mb-3 flex flex-col gap-0.5"
-          >
-            <h2 className="flex h-7 items-center gap-1.5 px-2 text-xs font-semibold text-muted-foreground">
-              <Pin aria-hidden="true" className="size-3.5 shrink-0" />
-              <span className="truncate">{t("sessions.pinned")}</span>
-            </h2>
-            <ul className="flex flex-col gap-0.5">
-              {grouped.pinned.map(renderThreadRow)}
-            </ul>
-          </section>
-        )}
-
-        {grouped.groups.map(({ project, threads: projectThreads }) => (
-          <section
-            key={project.id}
-            aria-label={project.name}
-            data-slot="project-group"
-            data-project-id={project.id}
-            className="mb-3 flex flex-col gap-0.5 last:mb-0"
-          >
-            <div className="group/project flex h-7 items-center gap-1 px-2">
-              <Folder
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-              <h2
-                title={project.path}
-                className="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground"
-              >
-                {project.name}
-              </h2>
-              <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 [@media(hover:none)]:opacity-100">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={t("sessions.newSessionInProject", {
-                    project: project.name,
-                  })}
-                  onClick={() => startNewSession(project.id)}
-                >
-                  <PlusIcon className="size-3.5" />
-                </Button>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={t("sessions.projectActions", {
-                        project: project.name,
-                      })}
-                    >
-                      <MoreHorizontal className="size-3.5" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    {canContinue && (
-                      <>
-                        <DropdownMenuItem
-                          data-slot="continue-session-item"
-                          onSelect={() => {
-                            setActionError(undefined);
-                            setContinuing(project);
-                          }}
-                        >
-                          {t("sessions.elsewhere.menu")}
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                      </>
-                    )}
-                    <DropdownMenuItem
-                      variant="destructive"
-                      onSelect={() => setRemovingProject(project)}
-                    >
-                      {t("sessions.removeProject")}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
-            </div>
-
-            {projectThreads.length === 0 ? (
-              <p className="px-2 py-1 text-2xs text-muted-foreground">
-                {t("sessions.noThreads")}
-              </p>
-            ) : (
-              <ul className="flex flex-col gap-0.5">
-                {projectThreads.map(renderThreadRow)}
-              </ul>
-            )}
-          </section>
-        ))}
+        <ProjectSections
+          grouped={grouped}
+          canContinue={canContinue}
+          t={t}
+          renderThreadRow={renderThreadRow}
+          startNewSession={startNewSession}
+          onContinue={(project) => {
+            setActionError(undefined);
+            setContinuing(project);
+          }}
+          onRemoveProject={setRemovingProject}
+        />
 
         {found.searching && (
           <SearchResults
@@ -557,85 +415,23 @@ export function ThreadList({
         )}
       </div>
 
-      <LimitsRow />
+      <ThreadListFooter
+        store={store}
+        projects={projects}
+        canPickFolder={canPickFolder}
+        busy={busy}
+        includeArchived={includeArchived}
+        t={t}
+        handleAddProject={handleAddProject}
+      />
 
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-border px-2">
-        <div>
-          {canPickFolder && projects.length > 0 && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={() => void handleAddProject()}
-              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-            >
-              <PlusIcon className="size-3.5" />
-              <span>{t("sessions.addProject")}</span>
-            </Button>
-          )}
-        </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={t("sessions.listOptions")}
-            >
-              <MoreHorizontal className="size-3.5" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" side="top">
-            <DropdownMenuCheckboxItem
-              checked={includeArchived}
-              onCheckedChange={(checked) =>
-                void store.setIncludeArchived(checked === true)
-              }
-            >
-              {t("sessions.showArchived")}
-            </DropdownMenuCheckboxItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-
-      <Dialog
-        open={Boolean(removingProject)}
-        onOpenChange={(open) => {
-          if (!open) setRemovingProject(undefined);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("sessions.removeProject")}</DialogTitle>
-            <DialogDescription>
-              {removingProject
-                ? t("sessions.removeProjectConfirm", {
-                    project: removingProject.name,
-                  })
-                : ""}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={() => setRemovingProject(undefined)}
-            >
-              {t("sessions.cancel")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={busy}
-              onClick={() => void confirmRemoveProject()}
-            >
-              {t("sessions.remove")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RemoveProjectDialog
+        removingProject={removingProject}
+        busy={busy}
+        t={t}
+        onClose={() => setRemovingProject(undefined)}
+        confirmRemoveProject={confirmRemoveProject}
+      />
 
       <ThreadRowMenu
         target={rows.target}

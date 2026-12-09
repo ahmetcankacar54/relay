@@ -1,0 +1,115 @@
+// The actions that are single calls to the engine: projects, a thread's settings and removal,
+// stop and resume, the answers to approvals and questions, and taking a message off the queue.
+
+import type {
+  ApprovalChoice,
+  Project,
+  SessionsMethods,
+  Thread,
+} from "../../../shared/sessions";
+import type { SessionsClient } from "../client/types";
+import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
+import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
+import type { StateView } from "./run";
+import type { SessionsState } from "./store";
+
+export function createThreadActions({
+  client,
+  view,
+  setState,
+}: {
+  client: SessionsClient;
+  view: StateView;
+  setState: (next: SessionsState) => void;
+}) {
+  async function addProject(path: string): Promise<Project> {
+    const { project } = await client.call("project.add", { path });
+    return project;
+  }
+
+  async function removeProject(id: string): Promise<void> {
+    await client.call("project.remove", { id });
+    deleteDraft(newSessionDraftKey(id));
+  }
+
+  async function createThread(
+    params: SessionsMethods["thread.create"]["params"],
+  ): Promise<Thread> {
+    const { thread } = await client.call("thread.create", params);
+    return thread;
+  }
+
+  async function updateThread(
+    params: SessionsMethods["thread.update"]["params"],
+  ): Promise<Thread> {
+    const { thread } = await client.call("thread.update", params);
+    return thread;
+  }
+
+  async function removeThread(id: string): Promise<void> {
+    await client.call("thread.remove", { id });
+    deleteDraft(threadDraftKey(id));
+    if (loadLastThreadId() === id) clearLastThreadId();
+  }
+
+  async function stop(threadId: string): Promise<void> {
+    await client.call("thread.stop", { id: threadId });
+  }
+
+  async function resume(
+    threadId: string,
+    options: { full?: boolean } = {},
+  ): Promise<void> {
+    await client.call("thread.resume", {
+      id: threadId,
+      ...(options.full ? { full: true } : {}),
+    });
+  }
+
+  async function answerApproval(
+    threadId: string,
+    itemId: string,
+    choice: ApprovalChoice,
+  ): Promise<void> {
+    await client.call("approval.answer", { threadId, itemId, choice });
+  }
+
+  async function answerQuestion(
+    threadId: string,
+    itemId: string,
+    answer: string,
+  ): Promise<void> {
+    await client.call("question.answer", { threadId, itemId, answer });
+  }
+
+  async function removeQueued(
+    threadId: string,
+    messageId: string,
+  ): Promise<void> {
+    await client.call("queue.remove", { threadId, messageId });
+    if (view.state.openThread?.id === threadId) {
+      setState({
+        ...view.state,
+        openThread: {
+          ...view.state.openThread,
+          queued: view.state.openThread.queued.filter(
+            (m) => m.id !== messageId,
+          ),
+        },
+      });
+    }
+  }
+
+  return {
+    addProject,
+    removeProject,
+    createThread,
+    updateThread,
+    removeThread,
+    stop,
+    resume,
+    answerApproval,
+    answerQuestion,
+    removeQueued,
+  };
+}

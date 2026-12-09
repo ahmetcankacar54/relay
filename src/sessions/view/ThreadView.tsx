@@ -1,47 +1,35 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type RefObject,
 } from "react";
-import type { Item, Thread } from "../../../shared/sessions";
+import type { Thread } from "../../../shared/sessions";
 import { SidebarIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
-import { threadHistory } from "../lib/history";
 import { isActiveThreadState } from "../lib/threads";
 import { useMediaQuery } from "../lib/use-media-query";
-import {
-  modelsCacheKey,
-  useSessions,
-  useSessionsStore,
-  type PendingMessage,
-} from "../store";
-import { AccessPicker, FullAccessDialog } from "./AccessPicker";
-import { AccountReadOnlyChip } from "./AccountPicker";
-import { Composer, type ComposerAttach } from "./Composer";
+import { useSessions, useSessionsStore, type PendingMessage } from "../store";
+import { FullAccessDialog } from "./AccessPicker";
+import type { ComposerAttach } from "./Composer";
 import { ComposerDock } from "./ComposerDock";
 import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
-import { ThreadLimitLine } from "./ComposerLimitLine";
-import { EffortPicker } from "./EffortPicker";
-import { ModelPicker } from "./ModelPicker";
 import { NewSessionView } from "./NewSessionView";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { ThreadComposer } from "./ThreadComposer";
 import { OpenLinkDialog } from "./ThreadDialogs";
 import { ThreadHeader } from "./ThreadHeader";
 import { Timeline } from "./Timeline";
-import {
-  useComposerOptions,
-  type ThreadDraftOptions,
-} from "./useComposerOptions";
+import { useComposerOptions } from "./useComposerOptions";
 import { useComposerImages } from "./useComposerImages";
 import { useRenameInPlace } from "./useRenameInPlace";
 import { useThreadActions } from "./useThreadActions";
 import { useThreadDraft } from "./useThreadDraft";
+import { useThreadItems } from "./useThreadItems";
 import { useThreadResponses } from "./useThreadResponses";
 import { useThreadScroll } from "./useThreadScroll";
 import { useThreadStatus } from "./useThreadStatus";
@@ -150,57 +138,19 @@ export function ThreadView({
   });
 
   const threadId = thread?.id;
-  const items = useMemo(
-    () => (threadId && openThread?.id === threadId ? openThread.items : []),
-    [threadId, openThread],
-  );
-  const queued = useMemo(
-    () => (threadId && openThread?.id === threadId ? openThread.queued : []),
-    [threadId, openThread],
-  );
-  const history = useMemo(() => threadHistory(items), [items]);
+  const {
+    items,
+    queued,
+    history,
+    waitingApprovals,
+    waitingQuestions,
+    lastTurnUserMessage,
+  } = useThreadItems({ thread, threadId, openThread });
 
   const running = thread ? isActiveThreadState(thread.state) : false;
   const showWorkingRow =
     thread?.state === "running" || thread?.state === "queued";
-  const waitingApprovals = useMemo(
-    () =>
-      items
-        .filter(
-          (item): item is Extract<Item, { type: "approval" }> =>
-            item.type === "approval" && item.status === "in-progress",
-        )
-        .sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt),
-    [items],
-  );
-  const waitingQuestions = useMemo(
-    () =>
-      items
-        .filter(
-          (item): item is Extract<Item, { type: "question" }> =>
-            item.type === "question" && item.status === "in-progress",
-        )
-        .sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt),
-    [items],
-  );
   const hasWaitingApproval = waitingApprovals.length > 0;
-
-  const lastTurnUserMessage = useMemo(() => {
-    if (!thread) return undefined;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item.type === "user-message" && item.turn === thread.turn) {
-        return item;
-      }
-    }
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item.type === "user-message") {
-        return item;
-      }
-    }
-    return undefined;
-  }, [items, thread]);
 
   const responses = useThreadResponses({ store, threadId, items, t });
 
@@ -403,17 +353,6 @@ export function ThreadView({
   }
 
   const activeThreadId = thread.id;
-  const currentThreadDraft: ThreadDraftOptions =
-    composerOptions.currentThreadDraft ?? {
-      threadId: thread.id,
-      model: thread.model,
-      effort: thread.effort,
-      effortExplicit: false,
-      access:
-        thread.access === "full"
-          ? composerOptions.fallbackThreadNonFullAccess
-          : thread.access,
-    };
 
   return (
     <section
@@ -501,73 +440,22 @@ export function ThreadView({
         homeDir={store.client.homeDir}
       />
 
-      <div className="shrink-0 bg-background px-4 pt-2 pb-4 min-[720px]:px-6">
-        <div className="mx-auto w-full max-w-[760px]">
-          <Composer
-            id="sessions-composer"
-            value={draftState.draft}
-            onChange={draftState.handleComposerEdit}
-            onHistoryChange={draftState.handleComposerHistoryChange}
-            onSend={() => void actions.handleSendOpenThread()}
-            onStop={() => void actions.handleStop()}
-            placeholder={t("sessions.messagePlaceholder")}
-            running={running}
-            sendVariant={hasWaitingApproval ? "outline" : "default"}
-            textareaRef={activeComposerRef}
-            history={history}
-            historyKey={activeThreadId}
-            error={draftState.composerError}
-            attach={attach}
-            limitLine={<ThreadLimitLine thread={thread} />}
-            chips={
-              <>
-                <ModelPicker
-                  agents={agents}
-                  selectedAgent={thread.agent}
-                  selectedModelId={currentThreadDraft.model}
-                  allowAgentSwitch={false}
-                  isNarrow={isNarrow}
-                  modelsEntryFor={(agent) =>
-                    models[modelsCacheKey(agent, thread.accountId)]
-                  }
-                  accountNameFor={() => thread.accountName ?? thread.accountId}
-                  onRequestModels={composerOptions.requestOpenThreadModels}
-                  onSelect={composerOptions.handleSelectThreadModel}
-                />
-
-                {composerOptions.threadModelState.showEffortChip && (
-                  <EffortPicker
-                    efforts={composerOptions.threadModelState.availableEfforts}
-                    value={composerOptions.threadModelState.effectiveEffort}
-                    isNarrow={isNarrow}
-                    onSelect={composerOptions.handleSelectThreadEffort}
-                  />
-                )}
-
-                {composerOptions.threadAccessOffers.length > 0 && (
-                  <AccessPicker
-                    agent={thread.agent}
-                    offers={composerOptions.threadAccessOffers}
-                    value={currentThreadDraft.access}
-                    returnMode={composerOptions.threadReturnMode}
-                    isNarrow={isNarrow}
-                    onSelect={composerOptions.handleSelectThreadAccess}
-                  />
-                )}
-
-                {(composerOptions.threadSupportsAccounts ||
-                  thread.agent === "claude") && (
-                  <AccountReadOnlyChip
-                    accountId={thread.accountId}
-                    accountName={thread.accountName}
-                    accounts={accounts[thread.agent]?.accounts}
-                  />
-                )}
-              </>
-            }
-          />
-        </div>
-      </div>
+      <ThreadComposer
+        thread={thread}
+        agents={agents}
+        models={models}
+        accounts={accounts}
+        isNarrow={isNarrow}
+        running={running}
+        hasWaitingApproval={hasWaitingApproval}
+        history={history}
+        draftState={draftState}
+        activeComposerRef={activeComposerRef}
+        attach={attach}
+        composerOptions={composerOptions}
+        onSend={() => void actions.handleSendOpenThread()}
+        onStop={() => void actions.handleStop()}
+      />
 
       <RemoveThreadDialog
         thread={removing}

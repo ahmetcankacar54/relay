@@ -330,6 +330,8 @@ export function mountRadixDom(
     storage,
     dispatch,
     pressKey,
+    /** The element that has focus, or null (where `document.activeElement` would say body). */
+    activeElement: () => activeEl,
     uninstall() {
       for (const [key, value] of Object.entries(prevGlobal)) {
         if (value === undefined) Reflect.deleteProperty(globalThis, key);
