@@ -23,6 +23,8 @@ export interface ApprovalDialogProps {
   onOpenChange: (open: boolean) => void;
   locked: boolean;
   error?: string;
+  /** The owner's answer never reached the agent (`SessionsState.notPassedOn`). */
+  notPassedOn?: boolean;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
 }
 
@@ -61,6 +63,7 @@ function ApprovalDialogBody({
   onClose,
   locked,
   error,
+  notPassedOn,
   onDecide,
 }: Omit<ApprovalDialogProps, "open" | "onOpenChange"> & {
   onClose: () => void;
@@ -108,7 +111,7 @@ function ApprovalDialogBody({
           onChoose={choose}
         />
       ) : (
-        <ApprovalResult item={item} />
+        <ApprovalResult item={item} notPassedOn={notPassedOn} />
       )}
       {error && (
         <p

@@ -12,7 +12,7 @@ import type {
 import { clockLocative } from "../../../shared/tr-dative";
 import type { Locale, MessageId, T } from "@/data/i18n";
 import { formatClock } from "@/lib/time";
-import { engineText } from "../lib/engine-text";
+import { engineText, knownEngineText } from "../lib/engine-text";
 
 export function accessModeLabel(mode: AccessMode, t: T): string {
   switch (mode) {
@@ -214,7 +214,12 @@ export function failureBannerText(
     return t("sessions.permissionDeniedBanner");
   }
   if (failure.class === "transport") {
-    return t("sessions.transportErrorBanner");
+    // A sentence the page knows says more than "the agent stopped" (an answer that never reached
+    // the agent ended the turn on purpose).
+    return (
+      knownEngineText(failure.text, t, language) ??
+      t("sessions.transportErrorBanner")
+    );
   }
   return failure.text.trim()
     ? engineText(failure.text, t, language)

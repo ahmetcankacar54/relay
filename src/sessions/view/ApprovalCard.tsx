@@ -32,6 +32,9 @@ export interface ApprovalCardProps {
   locked?: boolean;
   /** Quiet error line shown under the card when answering failed. */
   error?: string;
+  /** The owner's answer never reached the agent: the engine took it back (cancelled, no
+   * decision). Said instead of a plain cancelled state. */
+  notPassedOn?: boolean;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
 }
 
@@ -42,6 +45,7 @@ export function ApprovalCard({
   pendingPosition,
   locked = false,
   error,
+  notPassedOn = false,
   onDecide,
 }: ApprovalCardProps) {
   const { t, language } = useI18n();
@@ -197,7 +201,7 @@ export function ApprovalCard({
               onChoose={handleOptionClick}
             />
           ) : (
-            <ApprovalResult item={item} />
+            <ApprovalResult item={item} notPassedOn={notPassedOn} />
           )}
         </div>
       </div>
@@ -219,6 +223,7 @@ export function ApprovalCard({
           onOpenChange={setDialogOpen}
           locked={locked}
           error={error}
+          notPassedOn={notPassedOn}
           onDecide={onDecide}
         />
       )}

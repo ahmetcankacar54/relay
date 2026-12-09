@@ -6,7 +6,13 @@ import { SessionsError, type SessionsClient } from "../client/types";
 import { deleteDraft, threadDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import { withoutThreadChanges, type ChangesController } from "./changes";
-import { applyOpenOp, classifyEnvelope, upsertById } from "./envelopes";
+import {
+  applyOpenOp,
+  classifyEnvelope,
+  noteNotPassedOn,
+  notPassedOnKey,
+  upsertById,
+} from "./envelopes";
 import type { ImageCache } from "./images";
 import { reconcilePendingWithItems } from "./pending";
 import { errorText, type StateView, type StoreRun } from "./run";
@@ -20,8 +26,8 @@ export type ClearThreadState = (
 ) => SessionsState;
 
 /**
- * What the store does when a thread is removed: its draft, changes and pending messages go, and
- * it leaves the search results.
+ * What the store does when a thread is removed: its draft, changes, pending messages and the
+ * answers it knows were not passed on go, and it leaves the search results.
  */
 export function createThreadClearer({
   changes,
@@ -55,11 +61,22 @@ export function createThreadClearer({
       pending = { ...pending };
       delete pending[id];
     }
+    const prefix = notPassedOnKey(id, "");
+    const notPassedOn = Object.keys(current.notPassedOn).some((key) =>
+      key.startsWith(prefix),
+    )
+      ? Object.fromEntries(
+          Object.entries(current.notPassedOn).filter(
+            ([key]) => !key.startsWith(prefix),
+          ),
+        )
+      : current.notPassedOn;
     return {
       ...current,
       ...(cursor ? { cursor } : {}),
       threads,
       pending,
+      notPassedOn,
       search: withoutSearchThread(current.search, id),
       ...(removingOpen
         ? { openThreadId: undefined, openThread: undefined }
@@ -143,6 +160,7 @@ export function createOpenController({
       };
 
       let needResync = false;
+      let notPassedOn = view.state.notPassedOn;
       for (const env of buffered) {
         const action = classifyEnvelope(open.cursor, env);
         if (action === "resync") {
@@ -154,6 +172,7 @@ export function createOpenController({
             setState(clearThreadState(view.state, id));
             return;
           }
+          notPassedOn = noteNotPassedOn(notPassedOn, open, env);
           open = applyOpenOp(open, env);
         }
       }
@@ -179,6 +198,7 @@ export function createOpenController({
         openThreadId: id,
         openThread: open,
         pending,
+        notPassedOn,
       });
 
       if (needResync) {

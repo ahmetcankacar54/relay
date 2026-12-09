@@ -107,6 +107,13 @@ export interface SessionsState {
   limitsRead: boolean;
   /** The search field's words and what the engine found inside messages. */
   search: SearchState;
+  /**
+   * Approvals the owner answered whose answer never reached the agent, by `threadId:itemId`: the
+   * engine took the answer back (the card came back cancelled with no decision). The stored item
+   * reads like a withdrawn approval, so only a page that saw it happen knows; kept while the page
+   * lives, never stored.
+   */
+  notPassedOn: Record<string, true>;
 }
 
 export interface SessionsStoreOptions {
@@ -214,6 +221,7 @@ export function createSessionsStore(
     limits: [],
     limitsRead: false,
     search: EMPTY_SEARCH,
+    notPassedOn: {},
   };
 
   const listeners = new Set<() => void>();

@@ -8,7 +8,12 @@ import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import { MarkdownContent } from "../lib/markdown";
 import { groupTimelineItems, isImageOnly } from "../lib/timeline";
-import type { OpenThreadState, PendingMessage } from "../store";
+import {
+  notPassedOnKey,
+  useSessions,
+  type OpenThreadState,
+  type PendingMessage,
+} from "../store";
 import { ApprovalCard } from "./ApprovalCard";
 import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
@@ -54,6 +59,7 @@ export function Timeline({
   onRetryPending,
 }: TimelineProps) {
   const { t, language } = useI18n();
+  const notPassedOn = useSessions((s) => s.notPassedOn);
   const imageOnlyText = t("sessions.images.imageOnly");
   const activeThreadId = thread.id;
   const entries = useMemo(
@@ -205,6 +211,9 @@ export function Timeline({
                     primaryAction={false}
                     locked={Boolean(responses.approvalLockedIds[key])}
                     error={responses.approvalErrors[key]}
+                    notPassedOn={Boolean(
+                      notPassedOn[notPassedOnKey(activeThreadId, item.id)],
+                    )}
                     onDecide={(itemId, choice) =>
                       void responses.handleDecideApproval(itemId, choice)
                     }

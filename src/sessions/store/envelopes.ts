@@ -71,6 +71,44 @@ export function applyAppendToItems(
   return undefined;
 }
 
+/** The key of an approval in `SessionsState.notPassedOn`. */
+export function notPassedOnKey(threadId: string, itemId: string): string {
+  return `${threadId}:${itemId}`;
+}
+
+/**
+ * Whether `next` takes back the answer of `previous`: an approval the engine held as answered
+ * comes back cancelled with no decision. The engine does that only when the agent never got the
+ * answer (a withdrawn approval was still waiting).
+ */
+export function answerTakenBack(
+  previous: Item | undefined,
+  next: Item,
+): boolean {
+  return (
+    previous?.type === "approval" &&
+    previous.status === "completed" &&
+    previous.decision !== undefined &&
+    next.type === "approval" &&
+    next.status === "cancelled" &&
+    next.decision === undefined
+  );
+}
+
+/** `notPassedOn` with the approval whose answer an upsert to the open thread took back. */
+export function noteNotPassedOn(
+  notPassedOn: Record<string, true>,
+  open: OpenThreadState,
+  env: Envelope,
+): Record<string, true> {
+  if (env.op !== "item-upsert" || env.item.threadId !== open.id) {
+    return notPassedOn;
+  }
+  const previous = open.items.find((item) => item.id === env.item.id);
+  if (!answerTakenBack(previous, env.item)) return notPassedOn;
+  return { ...notPassedOn, [notPassedOnKey(open.id, env.item.id)]: true };
+}
+
 export function applyOpenOp(
   open: OpenThreadState,
   env: Envelope,

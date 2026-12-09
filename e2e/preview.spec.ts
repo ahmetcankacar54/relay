@@ -1846,6 +1846,64 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
+  test(`sessions approvals: an allow the agent never got says so in the card and its dialog, and the turn's failure says why, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Add sessions client and store/);
+    await sendMessage(page, "undelivered deploy");
+
+    const card = page
+      .locator('[data-slot="approval-card"][data-status="in-progress"]')
+      .last();
+    await expect(card).toBeVisible();
+    const id = await card.getAttribute("data-item-id");
+    const answered = page.locator(
+      `[data-slot="approval-card"][data-item-id="${id}"]`,
+    );
+    // The page clock is fixed, so let the click guard of the card run out.
+    await page.clock.runFor(1000);
+    await card
+      .locator('[data-slot="approval-option"][data-choice="allow-once"]')
+      .click();
+
+    // The engine took the answer back: cancelled, no decision, and said so.
+    await expect(answered).toHaveAttribute("data-status", "cancelled");
+    const result = answered.locator('[data-slot="approval-result"]');
+    await expect(result).toHaveAttribute("data-decision", "not-passed-on");
+    await expect(result).toHaveText("Not passed on to the agent");
+    await result.scrollIntoViewIfNeeded();
+    expect(inside(await settledBox(result), window)).toBe(true);
+    await expectNothingCut(answered, "not passed on card");
+
+    // The turn's failure says why, in the page's words, not "The agent stopped unexpectedly."
+    const banner = page.locator('[data-slot="failure-banner"]');
+    await expect(banner).toHaveAttribute("data-failure-class", "transport");
+    await expect(banner).toContainText(
+      "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.",
+    );
+    await expect(banner).not.toContainText("The agent stopped unexpectedly.");
+    expect(inside(await settledBox(banner), window)).toBe(true);
+    await expectNothingCut(banner, "not passed on banner");
+
+    // The larger form says the same.
+    await answered.locator('[data-slot="approval-open-larger"]').click();
+    const dialog = page.locator('[data-slot="approval-dialog"]');
+    await expect(dialog).toBeVisible();
+    const inDialog = dialog.locator('[data-slot="approval-result"]');
+    await expect(inDialog).toHaveAttribute("data-decision", "not-passed-on");
+    await expect(inDialog).toHaveText("Not passed on to the agent");
+    expect(inside(await settledBox(inDialog), window)).toBe(true);
+    await expectNothingCut(dialog, "not passed on dialog");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
   test(`sessions empty: no project and a project with no session each say what to do, with the action that fills them, at ${viewport.width} px`, async ({
     page,
   }) => {

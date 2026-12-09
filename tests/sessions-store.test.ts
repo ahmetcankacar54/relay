@@ -2892,3 +2892,120 @@ test("open at an item: the page around it; an engine that refuses `around` gets 
     store.dispose();
   }
 });
+
+// G6-page2: an approval whose answer the engine took back because the agent never got it.
+function approvalItem(
+  id: string,
+  threadId: string,
+  seq: number,
+  overrides: Partial<Extract<Item, { type: "approval" }>> = {},
+): Extract<Item, { type: "approval" }> {
+  return {
+    id,
+    threadId,
+    seq,
+    turn: 1,
+    status: "in-progress",
+    type: "approval",
+    tool: "bash",
+    detail: "ls",
+    diffs: [],
+    options: [
+      { id: "allow-once", choice: "allow-once" },
+      { id: "deny", choice: "deny" },
+    ],
+    createdAt: 1000,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+test("an answered approval that comes back cancelled with no decision is noted as not passed on, also while its thread opens; a withdrawn one is not; the note stays through a reopen and goes with the thread", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { state: "waiting-approval" });
+  const t2 = makeThread("t2", "p1", { state: "running" });
+  const items: Record<string, Item[]> = {
+    t1: [approvalItem("ap1", "t1", 1), approvalItem("ap2", "t1", 2)],
+    t2: [
+      approvalItem("ap3", "t2", 1, {
+        status: "completed",
+        decision: "allow-once",
+      }),
+    ],
+  };
+  let seq = 10;
+  let answerT2!: () => void;
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1, t2],
+    cursor: { epoch: "e1", seq },
+  }));
+  script.on("thread.focus", () => ({}));
+  script.on("thread.open", (params) => {
+    const answer = {
+      thread: params.id === "t1" ? t1 : t2,
+      items: [...items[params.id]],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq },
+    };
+    if (params.id === "t1") return answer;
+    // t2 answers late, from before the envelope that takes its answer back.
+    return new Promise((resolve) => {
+      answerT2 = () => resolve(answer);
+    });
+  });
+  const upsert = (item: Item): Batch => {
+    seq += 1;
+    return [{ epoch: "e1", seq, prev: seq - 1, op: "item-upsert", item }];
+  };
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    await store.openThread("t1");
+    // ap1: answered, then taken back. ap2: withdrawn while it waited.
+    script.push(
+      upsert(
+        approvalItem("ap1", "t1", 1, {
+          status: "completed",
+          decision: "allow-once",
+        }),
+      ),
+    );
+    assert.deepEqual(store.getSnapshot().notPassedOn, {});
+    const ap1Taken = approvalItem("ap1", "t1", 1, { status: "cancelled" });
+    const ap2Withdrawn = approvalItem("ap2", "t1", 2, { status: "cancelled" });
+    script.push(upsert(ap1Taken));
+    script.push(upsert(ap2Withdrawn));
+    assert.deepEqual(store.getSnapshot().notPassedOn, { "t1:ap1": true });
+    items.t1 = [ap1Taken, ap2Withdrawn];
+
+    // While t2 opens, its answered approval is taken back: noted from the buffered envelope.
+    const opening = store.openThread("t2");
+    script.push(upsert(approvalItem("ap3", "t2", 1, { status: "cancelled" })));
+    answerT2();
+    await opening;
+    assert.deepEqual(
+      store.getSnapshot().openThread?.items.map((i) => i.status),
+      ["cancelled"],
+    );
+    assert.deepEqual(store.getSnapshot().notPassedOn, {
+      "t1:ap1": true,
+      "t2:ap3": true,
+    });
+
+    // Opened again, t1's stored items cannot tell; the note the page took stays.
+    await store.openThread("t1");
+    assert.equal(store.getSnapshot().notPassedOn["t1:ap1"], true);
+
+    // Removed, the thread's notes go; the other thread's stay.
+    seq += 1;
+    script.push([
+      { epoch: "e1", seq, prev: seq - 1, op: "thread-remove", id: "t1" },
+    ]);
+    assert.deepEqual(store.getSnapshot().notPassedOn, { "t2:ap3": true });
+  } finally {
+    store.dispose();
+  }
+});

@@ -82,6 +82,8 @@ const APPROVAL_EMPTY =
   "The agent asked for permission without saying what for, so Relay refused it without asking.";
 const APPROVAL_NO_ALLOW =
   "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
+const APPROVAL_FILE_CHANGE =
+  "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking.";
 
 /**
  * A notice in the page's words, by its code. `agent` is the thread's: the engine names it in an
@@ -114,6 +116,8 @@ export function noticeText(
           return t("sessions.noticeApprovalEmpty");
         case APPROVAL_NO_ALLOW:
           return t("sessions.noticeApprovalNoAllow");
+        case APPROVAL_FILE_CHANGE:
+          return t("sessions.noticeApprovalFileChange");
         default:
           return t("sessions.noticeApprovalNotShown");
       }
@@ -187,6 +191,13 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^The waiting message changed; look at it again\.$/,
     (_, t) => t("sessions.engine.waitingMessageChanged"),
+  ],
+  [
+    /^A session can hold at most (\d+) waiting messages\. Wait for some of them to run, or remove some\.$/,
+    (m, t, language) =>
+      t("sessions.engine.queueFull", {
+        max: wholeNumber(Number(m[1]), language),
+      }),
   ],
   [
     /^No provider is registered for this agent\.$/,
@@ -335,6 +346,16 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Antigravity stopped without a stop reason\.$/,
     (_, t) => t("sessions.engine.stopNoReason"),
   ],
+  // Failed turns of class `transport` whose answer never reached the agent (providers/codex.rs,
+  // providers/claude.rs): the page's general words for that class would say the agent stopped.
+  [
+    /^Relay could not pass your answer to Codex, so nothing was allowed and the turn ended\.$/,
+    (_, t) => t("sessions.engine.answerNotPassedCodex"),
+  ],
+  [
+    /^Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended\.$/,
+    (_, t) => t("sessions.engine.permissionNotPassedClaude"),
+  ],
 ];
 
 /**
@@ -342,10 +363,19 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
  * the page knows it; otherwise the sentence as it came.
  */
 export function engineText(message: string, t: T, language: string): string {
+  return knownEngineText(message, t, language) ?? message;
+}
+
+/** An engine sentence in the page's words, or undefined when the page does not know it. */
+export function knownEngineText(
+  message: string,
+  t: T,
+  language: string,
+): string | undefined {
   const text = message.trim();
   for (const [pattern, wording] of SENTENCES) {
     const match = pattern.exec(text);
     if (match) return wording(match, t, language);
   }
-  return message;
+  return undefined;
 }

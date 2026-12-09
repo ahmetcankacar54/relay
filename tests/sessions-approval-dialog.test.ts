@@ -382,3 +382,53 @@ test("an approval shows each path exactly as the engine sent it, in its card, it
     await view.unmount();
   }
 });
+
+test("an allow the agent never got reads 'Not passed on to the agent' in the card and its dialog; a withdrawn approval still reads 'No longer needed'", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const waiting = makeApproval();
+  const other = makeApproval({ id: "ap2", seq: 2, diffs: [] });
+  const view = await mount([waiting, other]);
+  try {
+    // As the engine does: the answer is saved, then taken back when the CLI never got it.
+    await act(async () => {
+      view.script.emit({
+        op: "item-upsert",
+        item: { ...waiting, status: "completed", decision: "allow-once" },
+      });
+      view.script.emit({
+        op: "item-upsert",
+        item: { ...waiting, status: "cancelled" },
+      });
+      view.script.emit({
+        op: "item-upsert",
+        item: { ...other, status: "cancelled" },
+      });
+    });
+    const card = (id: string) =>
+      find(
+        view.env.rootEl,
+        (n) =>
+          attr(n, "data-slot") === "approval-card" &&
+          attr(n, "data-item-id") === id,
+      )!;
+    const taken = view.slot("approval-result", card("ap1"))!;
+    assert.equal(attr(card("ap1"), "data-status"), "cancelled");
+    assert.equal(attr(taken, "data-decision"), "not-passed-on");
+    assert.equal(textOf(taken), "Not passed on to the agent");
+    const withdrawn = view.slot("approval-result", card("ap2"))!;
+    assert.equal(attr(withdrawn, "data-decision"), "cancelled");
+    assert.equal(textOf(withdrawn), "No longer needed");
+
+    await view.click(view.slot("approval-open-larger", card("ap1")));
+    const inDialog = view.slot("approval-result", view.dialog())!;
+    assert.equal(attr(inDialog, "data-decision"), "not-passed-on");
+    assert.equal(textOf(inDialog), "Not passed on to the agent");
+    assert.equal(
+      view.slot("approval-actions", view.dialog()),
+      undefined,
+      "nothing to answer",
+    );
+  } finally {
+    await view.unmount();
+  }
+});

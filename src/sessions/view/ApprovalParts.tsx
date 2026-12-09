@@ -4,7 +4,7 @@
 // a button that allows the action is on screen.
 
 import { useMemo, type ReactNode } from "react";
-import { Check, X } from "lucide-react";
+import { AlertTriangle, Check, X } from "lucide-react";
 import type { ApprovalChoice, FileDiff, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
@@ -219,8 +219,17 @@ export function ApprovalActions({
   );
 }
 
-/** What became of an approval that no longer waits. */
-export function ApprovalResult({ item }: { item: ApprovalItem }) {
+/**
+ * What became of an approval that no longer waits. `notPassedOn`: the owner answered, the agent
+ * never got the answer and the engine took it back, so nothing was decided.
+ */
+export function ApprovalResult({
+  item,
+  notPassedOn = false,
+}: {
+  item: ApprovalItem;
+  notPassedOn?: boolean;
+}) {
   const { t } = useI18n();
   if (item.decision) {
     return (
@@ -238,6 +247,18 @@ export function ApprovalResult({ item }: { item: ApprovalItem }) {
           />
         )}
         <span>{approvalDecisionLabel(item.decision, t)}</span>
+      </p>
+    );
+  }
+  if (item.status === "cancelled" && notPassedOn) {
+    return (
+      <p
+        data-slot="approval-result"
+        data-decision="not-passed-on"
+        className="flex items-center gap-1.5 text-xs text-warn-foreground"
+      >
+        <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" />
+        <span>{t("sessions.approvalNotPassedOn")}</span>
       </p>
     );
   }

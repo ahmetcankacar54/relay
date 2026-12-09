@@ -11,7 +11,12 @@ import {
 import { deleteDraft, newSessionDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import type { ChangesController } from "./changes";
-import { applyOpenOp, classifyEnvelope, upsertById } from "./envelopes";
+import {
+  applyOpenOp,
+  classifyEnvelope,
+  noteNotPassedOn,
+  upsertById,
+} from "./envelopes";
 import type { FocusController } from "./focus";
 import type { ImageCache } from "./images";
 import { upsertLimits, type LimitsController } from "./limits";
@@ -164,6 +169,11 @@ export function createSyncController({
           } else {
             next = {
               ...next,
+              notPassedOn: noteNotPassedOn(
+                next.notPassedOn,
+                next.openThread,
+                env,
+              ),
               openThread: applyOpenOp(next.openThread, env),
             };
           }

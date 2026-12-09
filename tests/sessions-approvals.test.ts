@@ -996,6 +996,29 @@ test("every failure class shows its banner and exact action, and clears when the
       expectActionLabel: "Try again",
     },
     {
+      // A transport failure whose sentence the page knows says why, not "stopped unexpectedly".
+      name: "transport, Codex never got the answer",
+      error: {
+        class: "transport",
+        text: "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.",
+      },
+      expectText:
+        /^Relay could not pass your answer to Codex, so nothing was allowed and the turn ended\.$/,
+      expectActionSlot: "failure-action-retry",
+      expectActionLabel: "Try again",
+    },
+    {
+      name: "transport, Claude Code never got the permission",
+      error: {
+        class: "transport",
+        text: "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.",
+      },
+      expectText:
+        /^Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended\.$/,
+      expectActionSlot: "failure-action-retry",
+      expectActionLabel: "Try again",
+    },
+    {
       name: "provider",
       error: { class: "provider", text: "Upstream 503 overloaded" },
       expectText: /Upstream 503 overloaded/,
@@ -1857,4 +1880,40 @@ test("B1c: an answered card keeps what was chosen and folds its diffs to their h
   assert.doesNotMatch(html, /folded-away-line/);
   assert.doesNotMatch(html, /also-folded/);
   assert.doesNotMatch(html, /data-slot="approval-option"/);
+});
+
+test("G6-page2: a cancelled card whose answer never reached the agent says so in the page's words; without that it stays 'No longer needed'", () => {
+  const item = makeApproval("ap1", "t1", 1, { status: "cancelled" });
+  const render = (locale: "en" | "tr", notPassedOn: boolean) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue(locale) },
+        createElement(ApprovalCard, { item, notPassedOn, onDecide: () => {} }),
+      ),
+    );
+  assert.match(
+    render("en", true),
+    /data-decision="not-passed-on"[^>]*>.*Not passed on to the agent/,
+  );
+  assert.match(render("tr", true), /Ajana iletilmedi/);
+  assert.doesNotMatch(render("en", true), /No longer needed/);
+  assert.match(
+    render("en", false),
+    /data-decision="cancelled"[^>]*>No longer needed/,
+  );
+  // An answered card is what it says, whatever the flag.
+  const answered = renderToStaticMarkup(
+    createElement(
+      I18nContext.Provider,
+      { value: i18nValue("en") },
+      createElement(ApprovalCard, {
+        item: { ...item, status: "completed", decision: "deny" },
+        notPassedOn: true,
+        onDecide: () => {},
+      }),
+    ),
+  );
+  assert.match(answered, /data-decision="deny"/);
+  assert.doesNotMatch(answered, /Not passed on/);
 });

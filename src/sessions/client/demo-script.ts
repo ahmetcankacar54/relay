@@ -1,7 +1,8 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
-// `ask`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `fail`, `big`, `wait`),
-// as the engine's FakeProvider reads them (`long` and `images` are the demo's own: one to measure
-// a long session, one to change an agent's capabilities as a real agent's can change by itself).
+// `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `fail`,
+// `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images` and `undelivered` are
+// the demo's own: one to measure a long session, one to change an agent's capabilities as a real
+// agent's can change by itself, one for an allow the agent never gets).
 
 import type {
   Agent,
@@ -195,8 +196,12 @@ export function createDemoScript(
             },
           ],
         }));
-      } else if (line.startsWith("ask ")) {
-        const arg = line.slice(4).trim();
+      } else if (line.startsWith("ask ") || line.startsWith("undelivered ")) {
+        // `undelivered <tool>` asks as `ask` does, and an allow never reaches the agent: as the
+        // engine does then, the answered card comes back cancelled with no decision and the turn
+        // fails with the sentence of the thread's agent (providers/claude.rs, codex.rs).
+        const lost = line.startsWith("undelivered ");
+        const arg = line.slice(lost ? 12 : 4).trim();
         // `ask edit` and `ask edits` ask for a file change, with its diffs; `ask codex-edit`,
         // `codex-new`, `write`, `part`, `agy-edit` and `cut` for one shaped as real agents send;
         // `ask paths` for one whose paths must be shown exactly as sent.
@@ -254,6 +259,25 @@ export function createDemoScript(
             failure: {
               class: "permission",
               text: `Permission denied for ${tool}`,
+            },
+          });
+          return;
+        }
+        if (lost) {
+          updateItem(active.threadId, item.id, (prev) => {
+            if (prev.type !== "approval") return prev;
+            const taken = { ...prev, status: "cancelled" as const };
+            delete taken.decision;
+            return taken;
+          });
+          finishTurn(active.threadId, active.token, {
+            kind: "failed",
+            failure: {
+              class: "transport",
+              text:
+                threads.get(active.threadId)?.agent === "claude"
+                  ? "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended."
+                  : "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.",
             },
           });
           return;

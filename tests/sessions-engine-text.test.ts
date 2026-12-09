@@ -92,6 +92,11 @@ test("every notice code the engine sends is worded by the page, in English and i
       "Codex, izin vermenin hiçbir yolunu sunmayan bir onay istedi; bu yüzden Relay reddetti.",
     ],
     [
+      notice("approval-not-shown", codex.FILE_CHANGE_NOT_SHOWN_TEXT),
+      codex.FILE_CHANGE_NOT_SHOWN_TEXT,
+      "Codex, dosyaları Relay’in tam olarak gösteremeyeceği bir şekilde değiştirmek istedi; bu yüzden Relay sormadan reddetti.",
+    ],
+    [
       notice("approval-not-shown", "A sentence the page has not seen."),
       "The agent asked for something Relay could not show you in full, so Relay refused it without asking.",
       "Ajan, Relay’in sana tam olarak gösteremediği bir şey istedi; bu yüzden Relay sormadan reddetti.",
@@ -172,6 +177,18 @@ test("refused calls and failed turns the page knows are in its words; the rest s
       "Antigravity stopped because it reached the token limit (max_tokens).",
       "Antigravity token sınırına ulaştığı için durdu.",
     ],
+    [
+      "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.",
+      "Bir oturumda en fazla 50 bekleyen mesaj olabilir. Bazılarının çalışmasını bekle ya da bazılarını kaldır.",
+    ],
+    [
+      "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.",
+      "Relay yanıtını Codex’e iletemedi; bu yüzden hiçbir şeye izin verilmedi ve tur sona erdi.",
+    ],
+    [
+      "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.",
+      "Relay verdiğin izni Claude Code’a iletemedi; bu yüzden hiçbir şeye izin verilmedi ve tur sona erdi.",
+    ],
   ];
   for (const [engine, turkish] of cases) {
     assert.equal(engineText(engine, tr, "tr"), turkish, engine);
@@ -195,7 +212,11 @@ test("refused calls and failed turns the page knows are in its words; the rest s
 test("the engine's own constants are the sentences the page words", () => {
   const sources = {
     "engine/mod.rs": ["STORAGE_ERROR_TEXT"],
-    "engine/messages.rs": ["RESUME_FULL_TEXT"],
+    "engine/messages.rs": [
+      "RESUME_FULL_TEXT",
+      "RESUME_CHANGED_TEXT",
+      "QUEUE_FULL_TEXT",
+    ],
     "engine/answers.rs": ["NO_LONGER_OPEN_TEXT"],
     "engine/external.rs": [
       "DESKTOP_ONLY_TEXT",
@@ -203,7 +224,12 @@ test("the engine's own constants are the sentences the page words", () => {
       "NOT_A_SESSION_TEXT",
     ],
     "engine/attachments.rs": ["OWNED_TEXT"],
-    "providers/claude.rs": ["MISSING_APPROVER_TEXT", "MISSING_ACCOUNT_TEXT"],
+    "providers/claude.rs": [
+      "MISSING_APPROVER_TEXT",
+      "MISSING_ACCOUNT_TEXT",
+      "ALLOW_NOT_DELIVERED_TEXT",
+    ],
+    "providers/codex.rs": ["ANSWER_NOT_DELIVERED_TEXT"],
     "providers/antigravity.rs": ["MODE_MISMATCH_TEXT", "UNKNOWN_ASK_MODE_TEXT"],
   } as const;
   for (const [file, names] of Object.entries(sources)) {

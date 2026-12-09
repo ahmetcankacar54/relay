@@ -26,6 +26,7 @@ export {
   searchWords,
   type SearchState,
 } from "./search";
+export { notPassedOnKey } from "./envelopes";
 export { LIMITS_REFRESH_MS, limitsKey } from "./limits";
 export {
   IMAGE_CACHE_BYTES,
