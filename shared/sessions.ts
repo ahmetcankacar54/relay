@@ -55,6 +55,10 @@ export interface Thread {
   turn: number;
   createdAt: number;
   updatedAt: number;
+  /** Kept from paired phones although its project is open to them (C1a-2): an imported session
+   * starts so, and the desktop sets and clears it with `thread.update`. Present only when set,
+   * and only on the desktop: a phone never receives a thread that has it. */
+  notForPhones?: boolean;
 }
 
 export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
@@ -301,7 +305,12 @@ export type Op =
    * names it (`agent`, `source`, `accountId`) and the page drops it (G6b). */
   | { op: "limits-changed"; limits: Limits; removed?: true }
   /** Which agents are there, or what one of them can do, changed: read `agents.get` again (B7). */
-  | { op: "agents-changed" };
+  | { op: "agents-changed" }
+  /** A message waits in its thread's queue, sent from this page or another (C1a-2). */
+  | { op: "queue-upsert"; message: Message }
+  /** A message left its thread's queue: it started, was removed, or failed before it ran
+   * (C1a-2). */
+  | { op: "queue-remove"; threadId: string; messageId: string };
 
 export interface EnvelopeBase {
   epoch: string;
@@ -518,6 +527,8 @@ export interface SessionsMethods {
       pinned?: boolean;
       archived?: boolean;
       unread?: boolean;
+      /** The desktop's only: keep the thread from paired phones (a phone is refused). */
+      notForPhones?: boolean;
     };
     result: { thread: Thread };
   };

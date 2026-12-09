@@ -1,5 +1,7 @@
 //! Swapping an agent's provider while Relay runs (`Engine::set_provider`), `agents-changed`, and
 //! what the host learns about running and waiting turns (`Engine::set_activity_listener`).
+#[path = "support/rights.rs"]
+mod rights;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -107,7 +109,7 @@ fn engine_with(dir: &Path, codex: Option<Arc<dyn Provider>>) -> Arc<Engine> {
     if let Some(codex) = codex {
         providers.insert(Agent::Codex, codex);
     }
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 fn codex_thread(engine: &Engine, root: &Path) -> String {

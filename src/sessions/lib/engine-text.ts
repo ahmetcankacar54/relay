@@ -100,6 +100,13 @@ export function noticeText(
       return t("sessions.noticeStopped");
     case "not-allowed":
       return t("sessions.noticeNotAllowed");
+    // A message a phone queued that may not run now, or whose phone is gone (C1a-2).
+    case "held-hidden":
+      return t("sessions.noticeHeldHidden");
+    case "held-full":
+      return t("sessions.noticeHeldFull");
+    case "sender-gone":
+      return t("sessions.noticeSenderGone");
     case "compacted":
       return t("sessions.noticeCompacted");
     case "stop-left-running":
@@ -183,6 +190,32 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^Full access is not allowed from this device\.$/,
     (_, t) => t("sessions.engine.fullNotOnDevice"),
+  ],
+  // A project's folder Relay does not use (engine/phone.rs), and why Continue starts nothing
+  // (engine/messages.rs).
+  [
+    /^This folder is Relay's own data folder, holds it or lies inside it, so Relay does not run sessions in it\.$/,
+    (_, t) => t("sessions.engine.dataFolder"),
+  ],
+  [
+    /^This project's folder no longer leads where it led when the project was added, so Relay does not use it\. Remove the project and add it again\.$/,
+    (_, t) => t("sessions.engine.folderMoved"),
+  ],
+  [
+    /^This folder is Relay's own data folder or lies inside it, so it cannot be a project\.$/,
+    (_, t) => t("sessions.engine.insideDataFolder"),
+  ],
+  [
+    /^This project's folder is Relay's own data folder, holds it or lies inside it, so it cannot be opened to phones\.$/,
+    (_, t) => t("sessions.engine.phoneDataFolder"),
+  ],
+  [
+    /^A message sent from a phone waits here and does not run, because this session is not open to phones now\. Remove it, or open the session to phones again\.$/,
+    (_, t) => t("sessions.noticeHeldHidden"),
+  ],
+  [
+    /^A message sent from a phone asks for full access, which that phone may not use now, so it waits here and does not run\. Remove it, or let that phone use full access\.$/,
+    (_, t) => t("sessions.noticeHeldFull"),
   ],
   [
     /^The next message asks for full access\. Confirm full access again to run it\.$/,

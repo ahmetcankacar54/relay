@@ -5,6 +5,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/rights.rs"]
+mod rights;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,7 +76,7 @@ impl Setup {
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
         let store = Store::open(&store_dir, LockBy::Cli).unwrap();
-        let engine = Engine::new(store, providers).unwrap();
+        let engine = rights::allowing(Engine::new(store, providers).unwrap());
         Self { dir, empty, engine }
     }
 

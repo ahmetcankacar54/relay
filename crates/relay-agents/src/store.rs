@@ -24,7 +24,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -34,6 +34,7 @@ const MIGRATIONS: &[Migration] = &[
     (2, migrate_v2),
     (3, migrate_v3),
     (4, migrate_v4),
+    (5, migrate_v5),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -263,12 +264,12 @@ impl Searcher {
         &self,
         query: &str,
         limit: usize,
-        phone_only: bool,
+        only: Option<&[String]>,
         hidden: &[String],
     ) -> Result<SearchHits, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let hits = search_in(&tx, query, limit, phone_only, hidden)?;
+        let hits = search_in(&tx, query, limit, only, hidden)?;
         tx.commit()?;
         Ok(hits)
     }
@@ -394,6 +395,8 @@ impl Store {
             {
                 return Ok(existing);
             }
+            // Where the path leads now: a turn refuses a folder that later leads elsewhere.
+            let real_path = real_folder(Path::new(&clean_path));
             let project = Project {
                 id: new_id(),
                 path: clean_path,
@@ -402,14 +405,15 @@ impl Store {
                 created_at: (self.clock)(),
             };
             tx.execute(
-                "INSERT INTO projects (id, path, name, phone, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO projects (id, path, name, phone, created_at, real_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     project.id,
                     project.path,
                     project.name,
                     project.phone,
-                    project.created_at
+                    project.created_at,
+                    real_path
                 ],
             )?;
             Ok(project)
@@ -437,6 +441,34 @@ impl Store {
             )?;
             let rows = stmt.query_map([], row_to_project)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
+        })
+    }
+
+    /// The folder project `id`'s path led to when it was added (resolved, every link followed);
+    /// `None` when it could not be resolved then.
+    pub fn project_real_path(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT real_path FROM projects WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("project"))
+        })
+    }
+
+    /// Records where project `id`'s path leads, for a project that had nothing recorded.
+    pub fn set_project_real_path(&self, id: &str, real_path: &str) -> Result<(), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE projects SET real_path = ?2 WHERE id = ?1 AND real_path IS NULL",
+                params![id, real_path],
+            )?;
+            if changed == 0 {
+                ensure_project_exists(tx, id)?;
+            }
+            Ok(())
         })
     }
 
@@ -480,7 +512,7 @@ impl Store {
 
     pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            insert_thread_tx(tx, (self.clock)(), new_thread)
+            insert_thread_tx(tx, (self.clock)(), new_thread, false)
         })
     }
 
@@ -501,7 +533,7 @@ impl Store {
     /// notice as completed items of turn 0, in one transaction. Unless a thread already carries
     /// that conversation (its agent, native id and account, as [`Store::thread_for_native`]
     /// reads them in the same transaction): then nothing is written and that thread's id comes
-    /// back.
+    /// back. The new thread starts "not for phones" ([`Thread::not_for_phones`]).
     pub fn import_thread(
         &self,
         new_thread: NewThread,
@@ -522,7 +554,9 @@ impl Store {
                 return Ok(Imported::Exists(existing));
             }
             let now = (self.clock)();
-            let thread = insert_thread_tx(tx, now, new_thread)?;
+            // A conversation brought in from elsewhere is not shared with phones because its
+            // project is: the owner opens it to them.
+            let thread = insert_thread_tx(tx, now, new_thread, true)?;
             let mut saved = Vec::with_capacity(items.len());
             for kind in items {
                 saved.push(append_item_tx(
@@ -550,7 +584,7 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, agent, account_id, account_name, native_id,
                         title, model, effort, access, state, unread, pinned, archived,
-                        error_json, turn, created_at, updated_at
+                        error_json, turn, created_at, updated_at, not_for_phones
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -595,6 +629,7 @@ fn insert_thread_tx(
     tx: &Transaction<'_>,
     now: i64,
     new_thread: NewThread,
+    not_for_phones: bool,
 ) -> Result<Thread, StoreError> {
     ensure_project_exists(tx, &new_thread.project_id)?;
     let thread = Thread {
@@ -616,16 +651,17 @@ fn insert_thread_tx(
         turn: 0,
         created_at: now,
         updated_at: now,
+        not_for_phones,
     };
     tx.execute(
         "INSERT INTO threads (
             id, project_id, agent, account_id, account_name, native_id,
             title, model, effort, access, state, unread, pinned, archived,
-            error_json, turn, created_at, updated_at, title_search
+            error_json, turn, created_at, updated_at, title_search, not_for_phones
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18, ?19
+            ?15, ?16, ?17, ?18, ?19, ?20
          )",
         params![
             thread.id,
@@ -647,6 +683,7 @@ fn insert_thread_tx(
             thread.created_at,
             thread.updated_at,
             searchable(&thread.title),
+            thread.not_for_phones,
         ],
     )?;
     Ok(thread)
@@ -983,6 +1020,24 @@ impl Store {
             name: name.to_owned(),
             mime: mime.to_owned(),
             bytes: byte_len,
+        })
+    }
+
+    /// Who added attachment `id` (the paired device, `None` for the desktop) and whether a
+    /// message carries it; `None` when there is no such attachment.
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<(Option<String>, bool)>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let device = tx
+                .query_row(
+                    "SELECT device FROM attachments WHERE id = ?1",
+                    [id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            match device {
+                Some(device) => Ok(Some((device, !attachment_unsent_tx(tx, id)?))),
+                None => Ok(None),
+            }
         })
     }
 
@@ -1323,16 +1378,17 @@ impl Store {
 
     /// The titles and the user and assistant messages that hold `query` (see [`crate::search`]),
     /// newest first, at most `limit` of each. What the asker may not see is left out in the query
-    /// itself, before the limit: with `phone_only`, threads of projects not open to phones, and
-    /// always the threads in `hidden`. A query under three characters searches titles only.
+    /// itself, before the order, the limit and the snippets: with `only`, every thread it does
+    /// not name, and always the threads in `hidden`. A query under three characters searches
+    /// titles only.
     pub fn search(
         &self,
         query: &str,
         limit: usize,
-        phone_only: bool,
+        only: Option<&[String]>,
         hidden: &[String],
     ) -> Result<SearchHits, StoreError> {
-        self.searcher.search(query, limit, phone_only, hidden)
+        self.searcher.search(query, limit, only, hidden)
     }
 
     /// The read-only connection `search` runs on, to search without holding the store: a
@@ -1351,7 +1407,7 @@ fn search_in(
     tx: &Transaction<'_>,
     query: &str,
     limit: usize,
-    phone_only: bool,
+    only: Option<&[String]>,
     hidden: &[String],
 ) -> Result<SearchHits, StoreError> {
     let needle = searchable(query);
@@ -1360,18 +1416,19 @@ fn search_in(
     }
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let hidden = serde_json::to_string(hidden)?;
+    // `NULL`: every thread; otherwise the JSON list of the only threads the asker may see.
+    let only = only.map(serde_json::to_string).transpose()?;
     let threads = {
         let mut stmt = tx.prepare(
             "SELECT t.id
              FROM threads t
-             JOIN projects p ON p.id = t.project_id
              WHERE instr(t.title_search, ?1) > 0
-               AND (?2 = 0 OR p.phone = 1)
+               AND (?2 IS NULL OR t.id IN (SELECT value FROM json_each(?2)))
                AND t.id NOT IN (SELECT value FROM json_each(?3))
              ORDER BY t.updated_at DESC, t.rowid DESC
              LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![needle, phone_only, hidden, limit], |row| {
+        let rows = stmt.query_map(params![needle, only, hidden, limit], |row| {
             row.get::<_, String>(0)
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -1393,14 +1450,13 @@ fn search_in(
            AND m.thread_id IN (
                SELECT t.id
                FROM threads t
-               JOIN projects p ON p.id = t.project_id
-               WHERE (?2 = 0 OR p.phone = 1)
+               WHERE (?2 IS NULL OR t.id IN (SELECT value FROM json_each(?2)))
                  AND t.id NOT IN (SELECT value FROM json_each(?3))
            )
          ORDER BY s.rowid DESC
          LIMIT ?4",
     )?;
-    let mut rows = stmt.query(params![fts_phrase(&needle), phone_only, hidden, limit])?;
+    let mut rows = stmt.query(params![fts_phrase(&needle), only, hidden, limit])?;
     let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
         let kind_json: String = row.get(2)?;
@@ -1635,6 +1691,38 @@ fn migrate_v4(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 5: a thread may be kept from paired phones (`not_for_phones`, off for every earlier
+/// thread), and a project keeps the folder its path led to when it was added (`real_path`), so a
+/// turn can tell when a link in it was moved. An earlier project gets it now when its folder
+/// resolves; one that does not resolve gets it the first time it is used.
+fn migrate_v5(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE threads ADD COLUMN not_for_phones INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE projects ADD COLUMN real_path TEXT;",
+    )?;
+    let projects: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, path FROM projects")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, path) in projects {
+        if let Some(real) = real_folder(Path::new(&path)) {
+            tx.execute(
+                "UPDATE projects SET real_path = ?2 WHERE id = ?1",
+                params![id, real],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
+/// folder.
+pub fn real_folder(path: &Path) -> Option<String> {
+    let real = fs::canonicalize(path).ok()?;
+    real.is_dir().then(|| real.to_string_lossy().into_owned())
+}
+
 /// Keeps the message index in step with item `item_id` of thread `thread_id`: its lower-cased
 /// text when it is a user or assistant message with text. `replace`: the item may be indexed
 /// already (its text changed); it keeps its row number.
@@ -1781,7 +1869,8 @@ fn save_thread_tx(tx: &Transaction<'_>, thread: &Thread) -> Result<Thread, Store
             error_json = ?15,
             turn = ?16,
             updated_at = ?17,
-            title_search = ?18
+            title_search = ?18,
+            not_for_phones = ?19
          WHERE id = ?1",
         params![
             thread.id,
@@ -1802,6 +1891,7 @@ fn save_thread_tx(tx: &Transaction<'_>, thread: &Thread) -> Result<Thread, Store
             thread.turn,
             thread.updated_at,
             searchable(&thread.title),
+            thread.not_for_phones,
         ],
     )?;
     if changed == 0 {
@@ -1951,7 +2041,7 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
     let mut stmt = tx.prepare(
         "SELECT id, project_id, agent, account_id, account_name, native_id,
                 title, model, effort, access, state, unread, pinned, archived,
-                error_json, turn, created_at, updated_at
+                error_json, turn, created_at, updated_at, not_for_phones
          FROM threads
          WHERE id = ?1",
     )?;
@@ -1997,6 +2087,7 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         turn: row.get(15)?,
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
+        not_for_phones: row.get(18)?,
     })
 }
 

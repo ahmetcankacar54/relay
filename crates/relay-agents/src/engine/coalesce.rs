@@ -6,6 +6,7 @@ use crate::model::{AppendField, Item, Op};
 use crate::provider::TurnEnd;
 
 use super::attachments::{remove_files, unsent_cutoff};
+use super::subscriptions::Audience;
 use super::turns::{TurnLaunch, spawn_turn};
 use super::{Core, Engine};
 
@@ -20,7 +21,7 @@ pub(super) struct CoalesceState {
 impl Core {
     pub(super) fn flush_coalesced_for_thread(&mut self, thread_id: &str) {
         let now = Instant::now();
-        let (project_id, pending): (String, Vec<(String, AppendField, String)>) = {
+        let pending: Vec<(String, AppendField, String)> = {
             let Some(active) = self.running.get_mut(thread_id) else {
                 return;
             };
@@ -39,9 +40,9 @@ impl Core {
             if out.is_empty() {
                 return;
             }
-            (active.project_id.clone(), out)
+            out
         };
-        let audience = self.project_audience(&project_id);
+        let audience = Audience::thread(thread_id);
         for (item_id, field, chunk) in pending {
             self.emit_raw(
                 Op::ItemAppend {
@@ -57,7 +58,7 @@ impl Core {
 
     pub(super) fn flush_coalesced_other_items(&mut self, thread_id: &str, keep_item_id: &str) {
         let now = Instant::now();
-        let (project_id, pending): (String, Vec<(String, AppendField, String)>) = {
+        let pending: Vec<(String, AppendField, String)> = {
             let Some(active) = self.running.get_mut(thread_id) else {
                 return;
             };
@@ -79,9 +80,9 @@ impl Core {
             if out.is_empty() {
                 return;
             }
-            (active.project_id.clone(), out)
+            out
         };
-        let audience = self.project_audience(&project_id);
+        let audience = Audience::thread(thread_id);
         for (item_id, field, chunk) in pending {
             self.emit_raw(
                 Op::ItemAppend {
@@ -96,7 +97,7 @@ impl Core {
     }
 
     fn flush_due_coalesced(&mut self, now: Instant) {
-        let mut to_emit: Vec<(String, String, String, AppendField, String)> = Vec::new();
+        let mut to_emit: Vec<(String, String, AppendField, String)> = Vec::new();
         for (tid, active) in self.running.iter_mut() {
             for item_id in &active.item_order {
                 if let Some(live) = active.items.get_mut(item_id)
@@ -107,18 +108,12 @@ impl Core {
                     let chunk = std::mem::take(&mut live.coalesce.pending_chunk);
                     live.coalesce.flush_at = None;
                     live.coalesce.last_emit = Some(now);
-                    to_emit.push((
-                        active.project_id.clone(),
-                        tid.clone(),
-                        item_id.clone(),
-                        field,
-                        chunk,
-                    ));
+                    to_emit.push((tid.clone(), item_id.clone(), field, chunk));
                 }
             }
         }
-        for (project_id, thread_id, item_id, field, chunk) in to_emit {
-            let audience = self.project_audience(&project_id);
+        for (thread_id, item_id, field, chunk) in to_emit {
+            let audience = Audience::thread(&thread_id);
             self.emit_raw(
                 Op::ItemAppend {
                     thread_id,

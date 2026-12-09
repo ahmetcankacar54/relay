@@ -82,6 +82,8 @@ struct BookEntry {
     last_emit: Option<Instant>,
     /// A change held back by [`LIMITS_EVERY`] goes out then.
     due: Option<Instant>,
+    /// Devices were last sent the entry (the policy showed it to them then).
+    phone_shown: bool,
 }
 
 impl BookEntry {
@@ -234,6 +236,27 @@ enum Sources {
     Claude(Option<String>),
     /// One agent's CLI.
     Cli(Agent),
+    /// What a paired device may see, decided before anything is read: these Claude accounts,
+    /// and the installed CLIs when `cli`.
+    Phone { accounts: Vec<String>, cli: bool },
+}
+
+impl Sources {
+    /// Whether this read asks the entry `key`: one it asked and did not find is gone.
+    fn asks(&self, key: &LimitsKey) -> bool {
+        match self {
+            Sources::All => true,
+            Sources::Claude(None) => key.agent == Agent::Claude && key.account_id.is_some(),
+            Sources::Claude(Some(id)) => {
+                key.agent == Agent::Claude && key.account_id.as_deref() == Some(id)
+            }
+            Sources::Cli(agent) => key.agent == *agent && key.account_id.is_none(),
+            Sources::Phone { accounts, cli } => match key.account_id.as_deref() {
+                Some(id) => key.agent == Agent::Claude && accounts.iter().any(|a| a == id),
+                None => *cli,
+            },
+        }
+    }
 }
 
 fn read_sources(
@@ -242,13 +265,9 @@ fn read_sources(
     sources: &Sources,
 ) -> Vec<Reading> {
     let mut out = Vec::new();
-    if let Sources::All | Sources::Claude(_) = sources {
-        let only = match sources {
-            Sources::Claude(Some(id)) => Some(id.as_str()),
-            _ => None,
-        };
+    if let Sources::All | Sources::Claude(_) | Sources::Phone { .. } = sources {
         for info in accounts.list(Agent::Claude) {
-            if only.is_some_and(|id| id != info.id) {
+            if !sources.asks(&LimitsKey::account(Agent::Claude, &info.id)) {
                 continue;
             }
             let key = LimitsKey::account(Agent::Claude, &info.id);
@@ -273,7 +292,7 @@ fn read_sources(
         }
     }
     let cli: Vec<Agent> = match sources {
-        Sources::All => CLI_AGENTS.to_vec(),
+        Sources::All | Sources::Phone { cli: true, .. } => CLI_AGENTS.to_vec(),
         Sources::Cli(agent) if CLI_AGENTS.contains(agent) => vec![*agent],
         _ => Vec::new(),
     };
@@ -315,15 +334,33 @@ fn visible(policy: &dyn Policy, caller: &Caller, key: &LimitsKey) -> bool {
 }
 
 impl Core {
-    fn limits_audience(&self, key: &LimitsKey) -> Audience {
-        let phones = match key.account_id.as_deref() {
-            Some(account_id) => self.policy.account_on_phone(account_id),
-            None => self.policy.cli_limits_on_phone(),
-        };
-        if phones {
-            Audience::All { project_id: None }
-        } else {
-            Audience::DesktopOnly
+    /// The policy may have changed: each entry devices were sent that the policy no longer shows
+    /// them is removed for them, and each it shows them now that they were not sent arrives.
+    pub(super) fn refresh_phone_limits(&mut self) {
+        let changed: Vec<(LimitsKey, Option<Limits>, bool)> = self
+            .limits
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let sent = entry.sent.clone()?;
+                let now = self.limits_on_phone(key.account_id.as_deref());
+                (now != entry.phone_shown).then(|| (key.clone(), Some(sent), now))
+            })
+            .collect();
+        for (key, sent, now) in changed {
+            if let Some(entry) = self.limits.entries.get_mut(&key) {
+                entry.phone_shown = now;
+            }
+            let (limits, removed, audience) = if now {
+                (
+                    sent.unwrap_or_else(|| key.empty()),
+                    false,
+                    Audience::devices_limits(key.account_id.as_deref()),
+                )
+            } else {
+                (key.empty(), true, Audience::devices_only())
+            };
+            self.emit_op(Op::LimitsChanged { limits, removed }, audience);
         }
     }
 
@@ -360,18 +397,19 @@ impl Core {
             }
             return;
         }
-        let audience = self.limits_audience(key);
+        let phone_shown = self.limits_on_phone(key.account_id.as_deref());
         self.emit_op(
             Op::LimitsChanged {
                 limits: output.clone(),
                 removed: false,
             },
-            audience,
+            Audience::limits(key.account_id.as_deref()),
         );
         if let Some(entry) = self.limits.entries.get_mut(key) {
             entry.sent = Some(output);
             entry.last_emit = Some(instant);
             entry.due = None;
+            entry.phone_shown = phone_shown;
         }
     }
 
@@ -388,27 +426,22 @@ impl Core {
         };
         let instant = Instant::now();
         let read: HashSet<&LimitsKey> = readings.iter().map(|reading| &reading.key).collect();
-        let gone: Vec<(LimitsKey, bool)> = self
+        let gone: Vec<(LimitsKey, bool, bool)> = self
             .limits
             .entries
             .iter()
-            .filter(|(key, _)| {
-                let asked = match sources {
-                    Sources::All => true,
-                    Sources::Claude(None) => key.agent == Agent::Claude && key.account_id.is_some(),
-                    Sources::Claude(Some(id)) => {
-                        key.agent == Agent::Claude && key.account_id.as_deref() == Some(id)
-                    }
-                    Sources::Cli(agent) => key.agent == *agent && key.account_id.is_none(),
-                };
-                asked && !read.contains(key)
-            })
-            .map(|(key, entry)| (key.clone(), entry.sent.is_some()))
+            .filter(|(key, _)| sources.asks(key) && !read.contains(key))
+            .map(|(key, entry)| (key.clone(), entry.sent.is_some(), entry.phone_shown))
             .collect();
-        for (key, was_sent) in gone {
+        for (key, was_sent, phone_shown) in gone {
             self.limits.entries.remove(&key);
             if was_sent {
-                let audience = self.limits_audience(&key);
+                // Devices learn it is gone when they were sent it.
+                let audience = if phone_shown {
+                    Audience::all()
+                } else {
+                    Audience::desktop_only()
+                };
                 self.emit_op(
                     Op::LimitsChanged {
                         limits: key.empty(),
@@ -571,10 +604,27 @@ impl Engine {
         caller: &Caller,
         refresh: bool,
     ) -> Result<Vec<Limits>, EngineError> {
+        if !self.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
         let (answer, policy, refresh_by) = {
             let _one = self.limits_reads.lock().unwrap_or_else(|e| e.into_inner());
             let inputs = self.limits_inputs()?;
-            let readings = read_sources(&inputs.accounts, &inputs.providers, &Sources::All);
+            // A device's policy is asked before any source is read: only what it may see is read.
+            let sources = match caller {
+                Caller::Desktop => Sources::All,
+                Caller::Device { .. } => Sources::Phone {
+                    accounts: inputs
+                        .accounts
+                        .list(Agent::Claude)
+                        .into_iter()
+                        .filter(|info| inputs.policy.account_on_phone(&info.id))
+                        .map(|info| info.id)
+                        .collect(),
+                    cli: inputs.policy.cli_limits_on_phone(),
+                },
+            };
+            let readings = read_sources(&inputs.accounts, &inputs.providers, &sources);
             let refresh_by: Vec<(LimitsKey, Arc<dyn Provider>)> = readings
                 .iter()
                 .filter_map(|reading| {
@@ -585,7 +635,7 @@ impl Engine {
             let answer = {
                 let mut core = self.lock_core();
                 let _ = core.store()?;
-                core.take_readings(&Sources::All, &readings)
+                core.take_readings(&sources, &readings)
             };
             (answer, inputs.policy, refresh_by)
         };

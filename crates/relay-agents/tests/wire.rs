@@ -171,6 +171,7 @@ fn samples() -> WireSamples {
         turn: 3,
         created_at: 1_750_000_001_000,
         updated_at: 1_750_000_009_000,
+        not_for_phones: true,
     };
     let thread_minimal = Thread {
         id: "55555555666666667777777788888888".to_string(),
@@ -191,6 +192,7 @@ fn samples() -> WireSamples {
         turn: 0,
         created_at: 1_750_000_002_000,
         updated_at: 1_750_000_002_000,
+        not_for_phones: false,
     };
     let file_diff = FileDiff {
         path: "src/lib.rs".to_string(),
@@ -474,6 +476,14 @@ fn samples() -> WireSamples {
             ),
             removed: true,
         },
+        // A message waits in its thread's queue, then leaves it.
+        Op::QueueUpsert {
+            message: message_full.clone(),
+        },
+        Op::QueueRemove {
+            thread_id: message_full.thread_id.clone(),
+            message_id: message_full.id.clone(),
+        },
     ];
 
     let envelopes: Vec<Envelope> = ops
@@ -666,6 +676,7 @@ fn samples() -> WireSamples {
                 turn: 0,
                 created_at: 1_750_000_030_000,
                 updated_at: 1_750_000_030_000,
+                not_for_phones: false,
             },
         },
         limits_get: limits_sample(),
@@ -751,12 +762,15 @@ fn wire_samples_match_fixture_and_round_trip() {
         "model",
         "effort",
         "error",
+        "notForPhones",
     ] {
         assert!(
             !minimal_thread.contains_key(absent),
             "threadMinimal unexpectedly included {absent}"
         );
     }
+    // A thread kept from phones says so; one that is not leaves the flag out.
+    assert_eq!(tree["threadFull"]["notForPhones"], true);
     let minimal_usage = tree["turnUsageMinimal"].as_object().unwrap();
     assert!(minimal_usage.is_empty());
     // A conversation with no account and no thread leaves both out.

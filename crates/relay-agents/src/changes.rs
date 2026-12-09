@@ -232,14 +232,36 @@ enum Gate {
     Open(Git),
 }
 
+/// The only inherited variables git gets: where it runs, who for, and how it prints. Nothing
+/// else reaches it: no credential or token (`GH_TOKEN`, `AWS_SESSION_TOKEN`), no agent socket
+/// (`SSH_AUTH_SOCK`), no helper (`GIT_ASKPASS`, `SSH_ASKPASS`).
+const GIT_KEEP: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+];
+
 /// The environment git runs with: the providers' child rule (the usual folders before the
-/// inherited `PATH`, keys meant for agents left behind), no inherited `GIT_*` variable, and no
-/// system or global configuration, so no filter, alias or helper of the owner's runs either.
+/// inherited `PATH`), of that only [`GIT_KEEP`] and the `LC_*` settings, and no system or global
+/// configuration, so no filter, alias, credential or other helper of the owner's runs either.
 /// `HOME` is left as it is.
 fn git_env(env: &Env, exe: &Path) -> Env {
     let mut out: Env = provider_env(env, exe)
         .into_iter()
-        .filter(|(key, _)| !key.to_ascii_uppercase().starts_with("GIT_"))
+        .filter(|(key, _)| {
+            let key = key.to_ascii_uppercase();
+            GIT_KEEP.contains(&key.as_str()) || key.starts_with("LC_")
+        })
         .collect();
     for (key, value) in [
         ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -609,8 +631,24 @@ mod tests {
             ("GIT_EXTERNAL_DIFF".to_owned(), "/bin/evil".to_owned()),
             ("Git_Config_Parameters".to_owned(), "'x.y=z'".to_owned()),
             ("ANTHROPIC_API_KEY".to_owned(), "secret".to_owned()),
+            ("GH_TOKEN".to_owned(), "made-up".to_owned()),
+            ("AWS_SESSION_TOKEN".to_owned(), "made-up".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
+            ("SSH_ASKPASS".to_owned(), "/bin/askpass".to_owned()),
+            ("GIT_ASKPASS".to_owned(), "/bin/askpass".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
         ]);
         let built = git_env(&env, Path::new("/usr/bin/git"));
+        for gone in [
+            "GH_TOKEN",
+            "AWS_SESSION_TOKEN",
+            "SSH_AUTH_SOCK",
+            "SSH_ASKPASS",
+            "GIT_ASKPASS",
+        ] {
+            assert!(!built.contains_key(gone), "{gone}");
+        }
+        assert_eq!(built["LC_ALL"], "C");
         assert!(!built.contains_key("GIT_DIR"));
         assert!(!built.contains_key("GIT_EXTERNAL_DIFF"));
         assert!(!built.contains_key("Git_Config_Parameters"));

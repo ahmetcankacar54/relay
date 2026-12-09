@@ -50,7 +50,23 @@ test("every notice code the engine sends is worded by the page, in English and i
   const engine = engineConstants("engine/mod.rs");
   const codex = engineConstants("providers/codex.rs");
   const claude = engineConstants("providers/claude.rs");
+  const messages = engineConstants("engine/messages.rs");
   const cases: Array<[Extract<Item, { type: "notice" }>, string, string]> = [
+    [
+      notice("held-hidden", messages.HELD_HIDDEN_TEXT),
+      messages.HELD_HIDDEN_TEXT,
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü bu oturum şu an telefonlara açık değil. Mesajı kaldır ya da oturumu telefonlara yeniden aç.",
+    ],
+    [
+      notice("held-full", messages.HELD_FULL_TEXT),
+      messages.HELD_FULL_TEXT,
+      "Telefondan gönderilen bir mesaj tam erişim istiyor, ama o telefon şu an tam erişim kullanamıyor; bu yüzden mesaj burada bekliyor ve çalışmıyor. Mesajı kaldır ya da o telefonun tam erişim kullanmasına izin ver.",
+    ],
+    [
+      notice("sender-gone", messages.SENDER_GONE_TEXT),
+      messages.SENDER_GONE_TEXT,
+      "Bekleyen bir mesajı gönderen telefon artık eşli değil, bu yüzden mesaj çalışmadı.",
+    ],
     [
       notice("stopped", "Turn stopped.", "info"),
       "Turn stopped.",
@@ -228,6 +244,15 @@ test("the engine's own constants are the sentences the page words", () => {
       "RESUME_FULL_TEXT",
       "RESUME_CHANGED_TEXT",
       "QUEUE_FULL_TEXT",
+      "FULL_NOT_ON_DEVICE_TEXT",
+      "HELD_HIDDEN_TEXT",
+      "HELD_FULL_TEXT",
+    ],
+    "engine/phone.rs": [
+      "DATA_FOLDER_TEXT",
+      "FOLDER_MOVED_TEXT",
+      "INSIDE_DATA_FOLDER_TEXT",
+      "PHONE_DATA_FOLDER_TEXT",
     ],
     "engine/answers.rs": ["NO_LONGER_OPEN_TEXT"],
     "engine/external.rs": [

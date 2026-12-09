@@ -5,13 +5,21 @@ use std::time::{Duration, Instant};
 use crate::model::{Op, Project, Thread};
 use crate::provider::TurnEnd;
 
+use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT};
 use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{Engine, EngineError, forget_of, forget_threads, map_store_err};
 
 impl Engine {
+    /// Adds the folder at `path` as a project, or answers the project it already is. A folder
+    /// that is Relay's own data folder or lies inside it is refused: an agent working there could
+    /// break Relay's own files. One that holds it is added (the owner's agents may run there); it
+    /// is never opened to phones ([`Engine::set_project_phone`]).
     pub fn add_project(&self, path: &Path) -> Result<Project, EngineError> {
         let mut core = self.lock_core();
+        if core.inside_data_folder(path) {
+            return Err(EngineError::Invalid(INSIDE_DATA_FOLDER_TEXT.to_owned()));
+        }
         let (project, existed) = {
             let store = core.store()?;
             let existing_ids: HashSet<String> = store
@@ -28,11 +36,11 @@ impl Engine {
             core.phone_projects.insert(project.id.clone());
         }
         if !existed {
-            core.emit_for_project(
-                &project.id,
+            core.emit_op(
                 Op::ProjectUpsert {
                     project: project.clone(),
                 },
+                Audience::project(&project.id),
             );
         }
         Ok(project)
@@ -149,16 +157,20 @@ impl Engine {
             }
 
             let was_phone = core.phone_projects.remove(project_id) || project.phone;
-            let audience = removal_audience(was_phone);
             for tid in thread_ids {
                 core.fallback_titles.remove(&tid);
-                core.emit_op(Op::ThreadRemove { id: tid }, audience.clone());
+                core.held_said.remove(&tid);
+                let devices_saw_it = core.forget_on_phone(&tid);
+                core.emit_op(
+                    Op::ThreadRemove { id: tid },
+                    removal_audience(devices_saw_it),
+                );
             }
             core.emit_op(
                 Op::ProjectRemove {
                     id: project_id.to_owned(),
                 },
-                audience,
+                removal_audience(was_phone),
             );
         }
 
@@ -170,6 +182,9 @@ impl Engine {
         Ok(())
     }
 
+    /// Opens a project to phones, or closes it. A project whose folder (resolved now) is, holds
+    /// or lies inside Relay's own data folder is never opened: phones must not reach Relay's
+    /// files.
     pub fn set_project_phone(&self, project_id: &str, on: bool) -> Result<Project, EngineError> {
         let mut core = self.lock_core();
         if core.removing_projects.contains(project_id) {
@@ -180,6 +195,9 @@ impl Engine {
             .project(project_id)
             .map_err(map_store_err)?
             .ok_or(EngineError::NotFound)?;
+        if on && core.overlaps_data_folder(Path::new(&existing.path)) {
+            return Err(EngineError::Invalid(PHONE_DATA_FOLDER_TEXT.to_owned()));
+        }
 
         if existing.phone == on {
             if on {
@@ -209,17 +227,15 @@ impl Engine {
                 .set_project_phone(project_id, true)
                 .map_err(map_store_err)?;
             core.phone_projects.insert(project.id.clone());
-            let audience = Audience::All {
-                project_id: Some(project.id.clone()),
-            };
             core.emit_op(
                 Op::ProjectUpsert {
                     project: project.clone(),
                 },
-                audience.clone(),
+                Audience::project(&project.id),
             );
+            // Each thread the rule lets devices see arrives for them as new.
             for thread in threads {
-                core.emit_op(Op::ThreadUpsert { thread }, audience.clone());
+                core.show_on_phone(&thread);
             }
             Ok(project)
         } else {
@@ -232,16 +248,17 @@ impl Engine {
                 Op::ProjectUpsert {
                     project: project.clone(),
                 },
-                Audience::DesktopOnly,
+                Audience::desktop_only(),
             );
+            // Each thread devices saw is removed for them.
             for thread in threads {
-                core.emit_op(Op::ThreadRemove { id: thread.id }, Audience::DevicesOnly);
+                core.show_on_phone(&thread);
             }
             core.emit_op(
                 Op::ProjectRemove {
                     id: project.id.clone(),
                 },
-                Audience::DevicesOnly,
+                Audience::devices_only(),
             );
             Ok(project)
         }

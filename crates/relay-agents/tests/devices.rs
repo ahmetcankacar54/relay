@@ -86,6 +86,7 @@ impl Rig {
             authorization: None,
             cookie: None,
             marker: true,
+            funnel: false,
         };
         assert_eq!(self.gate.admit(&head), Ok(Admission::Pair));
         let paired = self.gate.pair(&head, &self.code(), "Phone").unwrap();
@@ -103,6 +104,7 @@ impl Rig {
                 authorization: None,
                 cookie,
                 marker: true,
+                funnel: false,
             })
             .map_err(|refusal| refusal.status)
     }
@@ -118,6 +120,7 @@ impl Rig {
                 authorization: None,
                 cookie,
                 marker: true,
+                funnel: false,
             })
             .map_err(|refusal| refusal.status)
     }
@@ -206,6 +209,7 @@ fn only_the_tailnet_name_and_the_loopback_names_are_answered() {
         authorization: None,
         cookie: None,
         marker: false,
+        funnel: false,
     });
     assert_eq!(no_host.unwrap_err().status, 403);
 
@@ -250,6 +254,7 @@ fn nothing_but_the_page_files_and_pairing_is_served_to_a_device_that_is_not_pair
         authorization: None,
         cookie: None,
         marker: false,
+        funnel: false,
     });
     assert_eq!(bare, Ok(Admission::PageFile));
     for path in [
@@ -274,6 +279,7 @@ fn nothing_but_the_page_files_and_pairing_is_served_to_a_device_that_is_not_pair
         authorization: None,
         cookie: None,
         marker: true,
+        funnel: false,
     });
     assert_eq!(posted.unwrap_err().status, 401);
 }
@@ -292,6 +298,7 @@ fn a_pairing_code_works_once_for_five_minutes_and_gives_up_after_five_wrong_trie
         authorization: None,
         cookie: None,
         marker: true,
+        funnel: false,
     };
     let pair = |code: &str| r.gate.pair(&head, code, "Phone").map_err(|e| e.status);
 
@@ -354,6 +361,7 @@ fn a_request_from_another_site_or_without_the_page_s_header_is_refused() {
                 authorization: None,
                 cookie: Some(&cookie),
                 marker,
+                funnel: false,
             })
             .map_err(|e| e.status)
     };
@@ -1089,4 +1097,203 @@ fn a_message_a_removed_device_queued_does_not_start() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Makes `file` one that can be neither replaced nor removed (`uchg`), or lifts that.
+#[cfg(target_os = "macos")]
+fn set_immutable(file: &Path, on: bool) {
+    let status = std::process::Command::new("/usr/bin/chflags")
+        .arg(if on { "uchg" } else { "nouchg" })
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_wrong_try_that_cannot_be_counted_and_a_used_code_that_cannot_be_removed_pair_nothing() {
+    let r = Rig::new(PORT, None);
+    let dir = r.files.dir().to_path_buf();
+    let code = r.code();
+    let host = loopback();
+    let origin = own_origin(&host);
+    let head = Head {
+        method: "POST",
+        path: PAIR_PATH,
+        host: Some(&host),
+        origin: Some(&origin),
+        authorization: None,
+        cookie: None,
+        marker: true,
+        funnel: false,
+    };
+    // The pairing file can be neither replaced nor removed now: no try can be counted, the code
+    // cannot be taken away.
+    let pairing = dir.join("pairing.json");
+    set_immutable(&pairing, true);
+    let wrong = r.files.pair("wrong-guess", "Phone", 1_000_000, None, None);
+    let right = r.files.pair(&code, "Phone", 1_000_000, None, None);
+    let through_gate = r.gate.pair(&head, &code, "Phone").err().map(|e| e.status);
+    set_immutable(&pairing, false);
+    // The wrong try is refused; the right code, whose pairing could not be taken away, pairs
+    // nothing and says so (the gate answers it as busy).
+    assert!(matches!(wrong, Ok(None)));
+    assert!(right.is_err());
+    assert_eq!(through_gate, Some(503));
+    assert!(r.files.devices().is_empty());
+}
+
+#[test]
+fn a_device_name_keeps_no_control_or_direction_characters_and_an_empty_one_is_refused() {
+    let r = Rig::new(PORT, None);
+    let host = loopback();
+    let origin = own_origin(&host);
+    let head = Head {
+        method: "POST",
+        path: PAIR_PATH,
+        host: Some(&host),
+        origin: Some(&origin),
+        authorization: None,
+        cookie: None,
+        marker: true,
+        funnel: false,
+    };
+    let named = r
+        .gate
+        .pair(
+            &head,
+            &r.code(),
+            "  \u{202E}Pho\u{0007}ne\u{200F}\u{2066}\u{001B}[31m ",
+        )
+        .unwrap()
+        .answer
+        .device
+        .name;
+    assert_eq!(named, "Phone[31m");
+
+    // Nothing left once cleaned: an invalid request, and the code is not looked at.
+    let code = r.code();
+    for empty in ["", "   ", "\u{202E}\u{200E}\n\t", "\u{0000}\u{061C}"] {
+        let refused = r.gate.pair(&head, &code, empty).err().unwrap();
+        assert_eq!(refused.status, 400, "{empty:?}");
+        assert_eq!(
+            refused.message,
+            "The request must carry a pairing code and a name."
+        );
+    }
+    assert!(r.files.dir().join("pairing.json").exists());
+    assert!(
+        r.files
+            .pair(&code, "\u{2069}", 1_000_000, None, None)
+            .is_err()
+    );
+    assert!(
+        r.files
+            .pair(&code, "Pocket", 1_000_000, None, None)
+            .unwrap()
+            .is_some()
+    );
+    // A rename is cleaned the same way.
+    let (id, _) = r.pair_on(&host);
+    assert_eq!(
+        r.files
+            .rename(&id, "\u{202A}Desk\u{202C}")
+            .unwrap()
+            .unwrap()
+            .name,
+        "Desk"
+    );
+    assert!(r.files.rename(&id, "\u{200E}").is_err());
+}
+
+#[test]
+fn a_stray_device_cookie_set_for_the_parent_domain_does_not_shadow_the_real_one() {
+    let r = Rig::new(PORT, Some(TAILNET));
+    let (id, cookie) = r.pair_on(TAILNET);
+    let me = Ok(Admission::Caller(Caller::Device { id }));
+    // Another name in the tailnet set a `relay_device` for `.ts.net`: it comes first.
+    let stray = format!("{COOKIE}=deadbeef.not-a-secret; {cookie}");
+    assert_eq!(r.post(TAILNET, Some(&stray)), me);
+    let mixed = format!("{COOKIE}=; theme=dark; {cookie}; {COOKIE}=x.y");
+    assert_eq!(r.post(TAILNET, Some(&mixed)), me);
+    // Strays alone name no device.
+    let alone = format!("{COOKIE}=deadbeef.not-a-secret");
+    assert_eq!(r.post(TAILNET, Some(&alone)).err(), Some(401));
+}
+
+#[test]
+fn a_request_that_came_through_funnel_is_refused_whatever_it_carries() {
+    let srv = Server::start(None);
+    let (host, origin) = (srv.host(), srv.origin());
+    let (_, cookie) = srv.rig.pair_on(&host);
+    let body = json!({ "method": "state.get", "params": {} }).to_string();
+    let call = |funnel: Option<&str>| {
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Origin", origin.as_str()),
+            (MARKER_HEADER, "1"),
+            ("Cookie", cookie.as_str()),
+        ];
+        if let Some(value) = funnel {
+            headers.push(("Tailscale-Funnel-Request", value));
+        }
+        send(srv.port, "POST", "/api/v2/call", &headers, &body)
+    };
+    // The paired device's own cookie is answered without it, refused with it, whatever its value.
+    assert_eq!(call(None).status, 200);
+    for value in ["?1", "", "0", "false"] {
+        let answer = call(Some(value));
+        assert_eq!(answer.status, 403, "{value:?}");
+        assert!(!answer.headers.contains_key("set-cookie"));
+    }
+
+    // A right pairing code is refused too, and stays unused.
+    let code = srv.rig.code();
+    let pair = json!({ "code": code, "name": "Phone" }).to_string();
+    let refused = send(
+        srv.port,
+        "POST",
+        PAIR_PATH,
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            (MARKER_HEADER, "1"),
+            ("Tailscale-Funnel-Request", "?1"),
+        ],
+        &pair,
+    );
+    assert_eq!(refused.status, 403);
+    assert!(!refused.headers.contains_key("set-cookie"));
+    assert_eq!(srv.rig.files.devices().len(), 1);
+    assert_eq!(pair_http(srv.port, &host, &origin, &code).status, 200);
+
+    // A page file and the event stream are refused the same way, before anything else is read.
+    let page = send(
+        srv.port,
+        "GET",
+        "/",
+        &[("Host", &host), ("Tailscale-Funnel-Request", "?1")],
+        "",
+    );
+    assert_eq!(page.status, 403);
+    let head = Head {
+        method: "GET",
+        path: "/api/v2/events",
+        host: Some(&host),
+        origin: None,
+        authorization: None,
+        cookie: Some(&cookie),
+        marker: true,
+        funnel: true,
+    };
+    assert_eq!(srv.rig.gate.admit(&head).unwrap_err().status, 403);
+    assert_eq!(
+        srv.rig
+            .gate
+            .pair(&head, "any", "Phone")
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
 }

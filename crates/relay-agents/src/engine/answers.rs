@@ -189,7 +189,7 @@ fn save_answered(
     {
         live.item = saved_item.clone();
     }
-    core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: saved_item });
+    core.emit_for_thread(Op::ItemUpsert { item: saved_item });
 
     thread.state = next_state;
     thread.updated_at = core.store()?.now();

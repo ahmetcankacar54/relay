@@ -1,3 +1,5 @@
+#[path = "support/rights.rs"]
+mod rights;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -287,7 +289,9 @@ fn accounts_get_lists_all_for_desktop_and_filters_by_policy_for_device() {
             Arc::clone(&accounts),
         )),
     );
-    let engine = Engine::with_policy_and_accounts(store, providers, policy, accounts).unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(store, providers, policy, accounts).unwrap(),
+    );
 
     // Desktop gets all accounts for Claude, empty for Codex.
     let desktop_claude = engine
@@ -373,7 +377,7 @@ fn engine_new_has_no_accounts() {
         Agent::Claude,
         Arc::new(FakeProvider::for_agent(Agent::Claude, Duration::ZERO)),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     for agent in ["claude", "codex", "antigravity"] {
         let answer = engine
@@ -410,9 +414,10 @@ fn thread_create_validates_account_rules_for_agents_with_and_without_accounts() 
             Arc::clone(&accounts),
         )),
     );
-    let engine =
+    let engine = rights::allowing(
         Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
-            .unwrap();
+            .unwrap(),
+    );
     let project_id = add_project(&engine, &tmp.path().join("repo"));
 
     // Agent with accounts: missing accountId -> Invalid.
@@ -550,13 +555,15 @@ fn turn_gets_opened_account_and_drops_guard_on_complete_fail_stop_and_panic() {
         Agent::Codex,
         Arc::clone(&codex_provider) as Arc<dyn Provider>,
     );
-    let engine = Engine::with_policy_and_accounts(
-        store,
-        providers,
-        Arc::new(DefaultPolicy),
-        Arc::clone(&accounts) as Arc<dyn Accounts>,
-    )
-    .unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(
+            store,
+            providers,
+            Arc::new(DefaultPolicy),
+            Arc::clone(&accounts) as Arc<dyn Accounts>,
+        )
+        .unwrap(),
+    );
     let project_id = add_project(&engine, &tmp.path().join("repo"));
     let sub = engine.subscribe(desktop());
 
@@ -713,13 +720,15 @@ fn account_open_failure_ends_turn_failed_without_calling_provider_and_detects_re
         Agent::Claude,
         Arc::clone(&claude_provider) as Arc<dyn Provider>,
     );
-    let engine = Engine::with_policy_and_accounts(
-        store,
-        providers,
-        Arc::new(DefaultPolicy),
-        Arc::clone(&accounts) as Arc<dyn Accounts>,
-    )
-    .unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(
+            store,
+            providers,
+            Arc::new(DefaultPolicy),
+            Arc::clone(&accounts) as Arc<dyn Accounts>,
+        )
+        .unwrap(),
+    );
     let project_id = add_project(&engine, &tmp.path().join("repo"));
     let sub = engine.subscribe(desktop());
 
@@ -884,7 +893,9 @@ fn models_get_enforces_phone_account_policy_even_when_cached() {
         Agent::Codex,
         Arc::new(FakeProvider::for_agent(Agent::Codex, Duration::ZERO)),
     );
-    let engine = Engine::with_policy_and_accounts(store, providers, policy, accounts).unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(store, providers, policy, accounts).unwrap(),
+    );
 
     // Desktop can fetch models for any account (warms the cache for acct-1).
     let desktop_m1 = engine
@@ -896,7 +907,8 @@ fn models_get_enforces_phone_account_policy_even_when_cached() {
         .unwrap();
     assert_eq!(desktop_m1["models"][0]["id"], "model-for-acct-1");
 
-    // Device asking for a disallowed account receives Forbidden, even though it is cached.
+    // To a device asking for a disallowed account, the account is not there, even though its
+    // models are cached.
     let phone = device("iphone-1");
     let err = engine
         .call(
@@ -905,7 +917,7 @@ fn models_get_enforces_phone_account_policy_even_when_cached() {
             json!({ "agent": "claude", "accountId": "acct-1" }),
         )
         .unwrap_err();
-    assert_eq!(err.code, ApiCode::Forbidden);
+    assert_eq!(err.code, ApiCode::NotFound);
 
     // Device asking for an allowed account succeeds.
     let phone_m2 = engine

@@ -167,6 +167,8 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
     let engine =
         Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
             .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
+    // No project may be, hold or lie inside Relay's own data folder.
+    engine.set_data_folder(&relay_data);
 
     let token = random_token();
     let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(actual_port, token.clone()));

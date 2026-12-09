@@ -39,7 +39,7 @@ impl Engine {
                     None => core.providers.remove(&agent),
                 };
                 core.models_cache.retain(|(cached, _), _| *cached != agent);
-                core.emit_op(Op::AgentsChanged, Audience::All { project_id: None });
+                core.emit_op(Op::AgentsChanged, Audience::all());
                 match old {
                     Some(old)
                         if !core.providers.values().any(|p| same_provider(p, &old))
@@ -79,6 +79,6 @@ impl Engine {
         if core.shutting_down || core.store.is_none() {
             return;
         }
-        core.emit_op(Op::AgentsChanged, Audience::All { project_id: None });
+        core.emit_op(Op::AgentsChanged, Audience::all());
     }
 }

@@ -25,12 +25,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::api::{ApiCode, ApiError, PairAnswer};
-use crate::engine::{Engine, Replay, Subscription, SubscriptionEnded};
+use crate::engine::{Devices, Engine, Subscription, SubscriptionEnded};
 use crate::model::{Caller, Cursor, Envelope};
 
 /// Marker header required on requests so cross-site browsers cannot issue them without a CORS
 /// preflight this server refuses.
 pub const MARKER_HEADER: &str = "x-relay-sessions";
+/// Header `tailscale serve` adds to a request that came in from the internet through Funnel; the
+/// device gate refuses any request that carries it, whatever its value.
+pub const FUNNEL_HEADER: &str = "tailscale-funnel-request";
 /// Maximum accepted request body size for `POST /api/v2/call` (1 MiB).
 pub const MAX_CALL_BODY: usize = 1024 * 1024;
 /// Maximum time allowed for a `POST /api/v2/call` body to arrive.
@@ -79,6 +82,9 @@ pub struct Head<'a> {
     pub cookie: Option<&'a str>,
     /// Whether the header `x-relay-sessions` is present.
     pub marker: bool,
+    /// Whether the header `Tailscale-Funnel-Request` is present ([`FUNNEL_HEADER`]): the request
+    /// came from the internet.
+    pub funnel: bool,
 }
 
 /// Refusal returned by a [`Gate`] before any request body is read.
@@ -250,6 +256,10 @@ struct SseBody {
     caller: Caller,
     sub: Subscription,
     pending_frames: VecDeque<Bytes>,
+    /// The replay after the client's cursor, in batches, each checked again as it goes out.
+    replay: VecDeque<Vec<(Envelope, Devices)>>,
+    /// The `seq` of the last replayed envelope sent, the next one's `prev`.
+    replay_prev: u64,
     skip_up_to: u64,
     ping_interval: Duration,
     ping: Pin<Box<tokio::time::Sleep>>,
@@ -262,6 +272,7 @@ impl SseBody {
         caller: Caller,
         sub: Subscription,
         pending_frames: VecDeque<Bytes>,
+        replay: (VecDeque<Vec<(Envelope, Devices)>>, u64),
         skip_up_to: u64,
         ping_interval: Duration,
     ) -> Self {
@@ -270,6 +281,8 @@ impl SseBody {
             caller,
             sub,
             pending_frames,
+            replay: replay.0,
+            replay_prev: replay.1,
             skip_up_to,
             ping_interval,
             ping: Box::pin(tokio::time::sleep(ping_interval)),
@@ -322,6 +335,26 @@ impl Body for SseBody {
                 this.reset_ping();
                 return Poll::Ready(Some(Ok(Frame::data(frame))));
             }
+        }
+        // The replay goes out only while the caller keeps its right, and of it only what the
+        // caller may get at this moment.
+        while let Some(chunk) = this.replay.pop_front() {
+            if this.revoked() {
+                return Poll::Ready(None);
+            }
+            let mut batch = match this.caller {
+                Caller::Desktop => chunk.into_iter().map(|(env, _)| env).collect(),
+                Caller::Device { .. } => this.engine.deliverable(&this.caller, chunk),
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            for env in &mut batch {
+                env.prev = this.replay_prev;
+                this.replay_prev = env.seq;
+            }
+            this.reset_ping();
+            return Poll::Ready(Some(Ok(Frame::data(format_data_batch(&batch)))));
         }
 
         loop {
@@ -801,16 +834,20 @@ fn handle_events(
     // arrives cannot miss a live operation.
     let sub = engine.subscribe(caller.clone());
     let mut pending_frames = VecDeque::new();
+    let mut replay = VecDeque::new();
+    let mut replay_prev = 0u64;
     let mut skip_up_to = 0u64;
     if let Some(cursor) = cursor {
-        match engine.since(&caller, &cursor) {
-            Replay::Events(events) => {
-                skip_up_to = events.last().map_or(cursor.seq, |env| env.seq);
+        match engine.since_scoped(&caller, &cursor) {
+            Some((events, covered)) => {
+                // Everything up to `covered` came with the replay (or was not for this caller).
+                skip_up_to = covered;
+                replay_prev = cursor.seq;
                 for chunk in events.chunks(MAX_BATCH) {
-                    pending_frames.push_back(format_data_batch(chunk));
+                    replay.push_back(chunk.to_vec());
                 }
             }
-            Replay::Resync => {
+            None => {
                 pending_frames.push_back(Bytes::from_static(RESYNC_EVENT));
             }
         }
@@ -820,6 +857,7 @@ fn handle_events(
         caller,
         sub,
         pending_frames,
+        (replay, replay_prev),
         skip_up_to,
         ping_interval,
     );
@@ -844,6 +882,7 @@ struct OwnedHead {
     origin: Option<String>,
     cookie: Option<String>,
     marker: bool,
+    funnel: bool,
 }
 
 impl OwnedHead {
@@ -855,6 +894,7 @@ impl OwnedHead {
             origin: head.origin.map(str::to_owned),
             cookie: head.cookie.map(str::to_owned),
             marker: head.marker,
+            funnel: head.funnel,
         }
     }
 
@@ -867,6 +907,7 @@ impl OwnedHead {
             authorization: None,
             cookie: self.cookie.as_deref(),
             marker: self.marker,
+            funnel: self.funnel,
         }
     }
 }
@@ -925,6 +966,7 @@ async fn handle_request(
         authorization: header("authorization"),
         cookie: header("cookie"),
         marker: parts.headers.contains_key(MARKER_HEADER),
+        funnel: parts.headers.contains_key(FUNNEL_HEADER),
     };
     let caller = match gate.admit(&head) {
         Ok(Admission::Caller(caller)) => caller,
@@ -1061,6 +1103,7 @@ mod tests {
             authorization: Some("Bearer secret-token"),
             cookie: None,
             marker: true,
+            funnel: false,
         };
         assert_eq!(gate.caller(&base), Ok(Caller::Desktop));
         assert_eq!(
@@ -1104,6 +1147,7 @@ mod tests {
         assert_eq!(
             gate.caller(&Head {
                 marker: false,
+                funnel: false,
                 ..base
             })
             .unwrap_err()

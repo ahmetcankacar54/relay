@@ -15,7 +15,7 @@ use crate::store::{EndedTurn, StartedTurn, Store, StoreError, TurnEnding};
 
 use super::events::LiveItem;
 use super::messages::{
-    full_started, halt_full, needs_full_confirmation, take_next_allowed_queued_message,
+    full_started, halt_full, left_queue, needs_full_confirmation, take_next_allowed_queued_message,
 };
 use super::threads::load_visible_thread;
 use super::{
@@ -26,7 +26,6 @@ use super::{
 pub(super) struct ActiveTurn {
     pub(super) token: u64,
     pub(super) turn: i64,
-    pub(super) project_id: String,
     pub(super) thread: Thread,
     message_id: String,
     started_at: Instant,
@@ -183,8 +182,6 @@ impl Engine {
             return Vec::new();
         }
 
-        let project_id = active.project_id.clone();
-
         // The items still in progress, the turn summary, the message's end and the thread are
         // saved in one step, and published only once saved. When that fails, the turn fails with
         // the store sentence instead.
@@ -208,7 +205,7 @@ impl Engine {
             match saved {
                 Ok(ended) => {
                     for item in ended.items.into_iter().chain(ended.appended) {
-                        core.emit_for_project(&project_id, Op::ItemUpsert { item });
+                        core.emit_for_thread(Op::ItemUpsert { item });
                     }
                     core.emit_thread_upsert(ended.thread);
                 }
@@ -217,7 +214,7 @@ impl Engine {
                     // Nothing of the end could be saved: the page still learns that the turn is
                     // over; the store ends it as interrupted when Relay starts again.
                     let thread = ended_thread(&base_thread, &end, store.now(), mark);
-                    core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
+                    core.emit_thread_upsert(thread);
                 }
             }
         }
@@ -575,7 +572,6 @@ fn fail_turn_start_locked(
     if !core.keeps_read(&thread.id) {
         thread.unread = true;
     }
-    let project_id = thread.project_id.clone();
     let Ok(store) = core.store() else {
         return None;
     };
@@ -590,17 +586,13 @@ fn fail_turn_start_locked(
         appended: Vec::new(),
     }) {
         Ok(ended) => {
-            core.emit_for_project(
-                &project_id,
-                Op::ThreadUpsert {
-                    thread: ended.thread,
-                },
-            );
+            left_queue(core, &thread.id, message_id);
+            core.emit_thread_upsert(ended.thread);
             Some(ended.message)
         }
         Err(_) => {
             if shown {
-                core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
+                core.emit_thread_upsert(thread);
             }
             None
         }
@@ -620,6 +612,19 @@ pub(super) fn start_turn_locked(
         .ok_or(EngineError::NoProvider)?;
     // The message starts now: a confirmation of full access it had is used up.
     full_started(core, &thread.id, &message.id);
+
+    // The project's folder is resolved again: one that no longer leads where it led when the
+    // project was added runs nothing, nor one that overlaps Relay's own data folder for a message
+    // a phone sent.
+    if let Err(why) = core.checked_folder(&thread.project_id, message.device.is_some())? {
+        let failure = Failure {
+            class: FailureClass::Validation,
+            text: why.to_owned(),
+            resets_at: None,
+        };
+        let ended = fail_turn_start_locked(core, thread, &message.id, failure, true);
+        return Ok((ended.unwrap_or(message), None));
+    }
 
     let (folder, files, native_record) = {
         let store = core.store()?;
@@ -701,13 +706,9 @@ pub(super) fn start_turn_locked(
     if fallback_titled {
         core.fallback_titles.insert(saved_thread.id.clone());
     }
-    core.emit_for_project(
-        &saved_thread.project_id,
-        Op::ThreadUpsert {
-            thread: saved_thread.clone(),
-        },
-    );
-    core.emit_for_project(&saved_thread.project_id, Op::ItemUpsert { item: user_item });
+    left_queue(core, &saved_thread.id, &started_msg.id);
+    core.emit_thread_upsert(saved_thread.clone());
+    core.emit_for_thread(Op::ItemUpsert { item: user_item });
 
     let open_account = match saved_thread.account_id.as_deref() {
         Some(account_id) => match core.accounts.open(saved_thread.agent, account_id) {
@@ -745,7 +746,7 @@ pub(super) fn start_turn_locked(
         ActiveTurn {
             token,
             turn: saved_thread.turn,
-            project_id: saved_thread.project_id.clone(),
+
             thread: saved_thread.clone(),
             message_id: started_msg.id.clone(),
             started_at: Instant::now(),

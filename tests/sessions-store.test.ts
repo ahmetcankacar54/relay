@@ -1193,6 +1193,109 @@ test("send while running lands in the queue, leaves it when its turn starts, and
   }
 });
 
+test("the queue is shared: a message queued, started or removed on another page reaches this one as it happens", async () => {
+  const script = scriptedClient();
+  const t1 = makeThread("t1", "p1", { state: "running", turn: 1 });
+  script.on("state.get", () => ({
+    projects: [makeProject("p1")],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  script.on("thread.open", () => ({
+    thread: t1,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 1 },
+  }));
+  const waiting = (id: string, createdAt: number): Message => ({
+    id,
+    threadId: "t1",
+    text: `from elsewhere ${id}`,
+    attachments: [],
+    options: { access: "edit" },
+    state: "queued",
+    device: "phone-1",
+    createdAt,
+  });
+
+  const store = createSessionsStore(script.client);
+  await store.start();
+  await store.openThread("t1");
+  try {
+    script.push([
+      {
+        epoch: "e1",
+        seq: 2,
+        prev: 1,
+        op: "queue-upsert",
+        message: waiting("m1", 2000),
+      },
+      {
+        epoch: "e1",
+        seq: 3,
+        prev: 2,
+        op: "queue-upsert",
+        message: waiting("m2", 2100),
+      },
+      // Another thread's queue is not this one's.
+      {
+        epoch: "e1",
+        seq: 4,
+        prev: 3,
+        op: "queue-upsert",
+        message: { ...waiting("m3", 2200), threadId: "t2" },
+      },
+    ]);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      ["m1", "m2"],
+    );
+    // The same message again changes nothing.
+    script.push([
+      {
+        epoch: "e1",
+        seq: 5,
+        prev: 4,
+        op: "queue-upsert",
+        message: waiting("m1", 2000),
+      },
+    ]);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      ["m1", "m2"],
+    );
+    // Removed (or started) elsewhere: it leaves this page's queue too.
+    script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        prev: 5,
+        op: "queue-remove",
+        threadId: "t1",
+        messageId: "m1",
+      },
+    ]);
+    assert.deepEqual(
+      store.getSnapshot().openThread?.queued.map((m) => m.id),
+      ["m2"],
+    );
+    script.push([
+      {
+        epoch: "e1",
+        seq: 7,
+        prev: 6,
+        op: "queue-remove",
+        threadId: "t1",
+        messageId: "m2",
+      },
+    ]);
+    assert.deepEqual(store.getSnapshot().openThread?.queued, []);
+  } finally {
+    store.dispose();
+  }
+});
+
 test("a refused send while running keeps nothing in the queue or pending", async () => {
   const script = scriptedClient();
   const t1 = makeThread("t1", "p1", { state: "running", turn: 1 });

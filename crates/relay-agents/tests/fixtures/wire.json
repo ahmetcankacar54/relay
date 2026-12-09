@@ -119,7 +119,8 @@
     },
     "turn": 3,
     "createdAt": 1750000001000,
-    "updatedAt": 1750000009000
+    "updatedAt": 1750000009000,
+    "notForPhones": true
   },
   "threadMinimal": {
     "id": "55555555666666667777777788888888",
@@ -663,7 +664,8 @@
         },
         "turn": 3,
         "createdAt": 1750000001000,
-        "updatedAt": 1750000009000
+        "updatedAt": 1750000009000,
+        "notForPhones": true
       }
     },
     {
@@ -765,6 +767,33 @@
         "stale": false
       },
       "removed": true
+    },
+    {
+      "op": "queue-upsert",
+      "message": {
+        "id": "msg00000000000000000000000000001",
+        "threadId": "11111111222222223333333344444444",
+        "text": "Ship it",
+        "attachments": [
+          "att00000000000000000000000000001"
+        ],
+        "options": {
+          "model": "gpt-5-codex",
+          "effort": "medium",
+          "access": "auto"
+        },
+        "state": "completed",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0001",
+        "device": "iphone-16",
+        "createdAt": 1750000020000,
+        "startedAt": 1750000020500,
+        "endedAt": 1750000025000
+      }
+    },
+    {
+      "op": "queue-remove",
+      "threadId": "11111111222222223333333344444444",
+      "messageId": "msg00000000000000000000000000001"
     }
   ],
   "envelopes": [
@@ -795,7 +824,8 @@
         },
         "turn": 3,
         "createdAt": 1750000001000,
-        "updatedAt": 1750000009000
+        "updatedAt": 1750000009000,
+        "notForPhones": true
       }
     },
     {
@@ -924,6 +954,39 @@
         "stale": false
       },
       "removed": true
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 11,
+      "prev": 10,
+      "op": "queue-upsert",
+      "message": {
+        "id": "msg00000000000000000000000000001",
+        "threadId": "11111111222222223333333344444444",
+        "text": "Ship it",
+        "attachments": [
+          "att00000000000000000000000000001"
+        ],
+        "options": {
+          "model": "gpt-5-codex",
+          "effort": "medium",
+          "access": "auto"
+        },
+        "state": "completed",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0001",
+        "device": "iphone-16",
+        "createdAt": 1750000020000,
+        "startedAt": 1750000020500,
+        "endedAt": 1750000025000
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 12,
+      "prev": 11,
+      "op": "queue-remove",
+      "threadId": "11111111222222223333333344444444",
+      "messageId": "msg00000000000000000000000000001"
     }
   ],
   "changes": {
@@ -1129,7 +1192,8 @@
       },
       "turn": 3,
       "createdAt": 1750000001000,
-      "updatedAt": 1750000009000
+      "updatedAt": 1750000009000,
+      "notForPhones": true
     },
     "items": [
       {

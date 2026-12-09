@@ -8,7 +8,7 @@ use crate::model::{
 use crate::provider::TurnEnd;
 use crate::store::{NewThread, SearchHits, Store, StoreError};
 
-use super::subscriptions::removal_audience;
+use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{
     ALL_AGENTS, AgentAvailability, Core, Engine, EngineError, ItemsPage, StateSnapshot,
@@ -50,15 +50,17 @@ impl Engine {
             .ok_or(EngineError::NotFound)?;
 
         if let Caller::Device { id: device_id } = caller {
+            if !core.device_allowed(caller) {
+                return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+            }
+            // A project or an account closed to phones is to a device as one that is not there.
             if !project.phone {
                 return Err(EngineError::NotFound);
             }
             if let Some(account_id) = new.account_id.as_deref()
                 && !core.policy.account_on_phone(account_id)
             {
-                return Err(EngineError::Forbidden(
-                    "This account is not allowed on a phone.".to_owned(),
-                ));
+                return Err(EngineError::NotFound);
             }
             if new.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
                 return Err(EngineError::Forbidden(
@@ -109,12 +111,8 @@ impl Engine {
         }
 
         let thread = core.store()?.create_thread(new).map_err(map_store_err)?;
-        core.emit_for_project(
-            &thread.project_id,
-            Op::ThreadUpsert {
-                thread: thread.clone(),
-            },
-        );
+        core.place_on_phone(&thread);
+        core.emit_thread_upsert(thread.clone());
         Ok(thread)
     }
 
@@ -123,14 +121,24 @@ impl Engine {
         caller: &Caller,
         include_archived: bool,
     ) -> Result<StateSnapshot, EngineError> {
+        if !self.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
         let core = self.lock_core();
         let store = core.store()?;
         let mut projects = store.projects().map_err(map_store_err)?;
         let mut threads = store.threads(include_archived).map_err(map_store_err)?;
         if matches!(caller, Caller::Device { .. }) {
             projects.retain(|p| p.phone);
-            let allowed_projects: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-            threads.retain(|t| allowed_projects.contains(t.project_id.as_str()));
+            let open: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            threads.retain(|t| {
+                super::phone::phone_rule(
+                    core.policy.as_ref(),
+                    open.contains(t.project_id.as_str()),
+                    t.not_for_phones,
+                    t.account_id.as_deref(),
+                ) && !core.removing.contains(&t.id)
+            });
         }
         let cursor = Cursor {
             epoch: core.epoch.clone(),
@@ -192,13 +200,13 @@ impl Engine {
         let provider = {
             let core = self.lock_core();
             let _ = core.store()?;
+            // An account closed to phones is to a device as one that is not there.
             if matches!(caller, Caller::Device { .. })
                 && let Some(id) = account_id.as_deref()
-                && !core.policy.account_on_phone(id)
+                && (!core.policy.account_on_phone(id)
+                    || !core.accounts.list(agent).iter().any(|a| a.id == id))
             {
-                return Err(EngineError::Forbidden(
-                    "This account is not allowed on a phone.".to_owned(),
-                ));
+                return Err(EngineError::NotFound);
             }
             if let Some(cached) = core.models_cache.get(&cache_key)
                 && now.saturating_duration_since(cached.fetched_at) < core.models_ttl
@@ -283,23 +291,30 @@ impl Engine {
     }
 
     /// `search`: the titles and messages holding `query` that `caller` may see (a device only
-    /// threads in projects open to phones; nobody a thread being removed), newest first, at most
-    /// `limit` of each. Archived threads are searched too.
+    /// the threads the rule lets it see, left out inside the query before the order, the limit
+    /// and the snippets; nobody a thread being removed), newest first, at most `limit` of each.
+    /// Archived threads are searched too.
     pub(crate) fn search_for(
         &self,
         caller: &Caller,
         query: &str,
         limit: usize,
     ) -> Result<SearchHits, EngineError> {
+        if !self.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
         // The query runs on the store's read-only connection, outside the engine's lock.
-        let (searcher, hidden) = {
+        let (searcher, hidden, only) = {
             let core = self.lock_core();
             let hidden: Vec<String> = core.removing.iter().cloned().collect();
-            (core.store()?.searcher(), hidden)
+            let only = match caller {
+                Caller::Desktop => None,
+                Caller::Device { .. } => Some(core.phone_thread_ids()),
+            };
+            (core.store()?.searcher(), hidden, only)
         };
-        let phone_only = matches!(caller, Caller::Device { .. });
         searcher
-            .search(query, limit, phone_only, &hidden)
+            .search(query, limit, only.as_deref(), &hidden)
             .map_err(map_store_err)
     }
 
@@ -319,7 +334,16 @@ impl Engine {
     ) -> Result<Thread, EngineError> {
         let mut core = self.lock_core();
         let mut thread = load_visible_thread(&core, caller, thread_id)?;
+        // Whether phones may see a thread is the owner's to say, on this computer.
+        if patch.not_for_phones.is_some() && !matches!(caller, Caller::Desktop) {
+            return Err(EngineError::Forbidden(
+                "Only the desktop app may change phone access for sessions.".to_owned(),
+            ));
+        }
 
+        if let Some(not_for_phones) = patch.not_for_phones {
+            thread.not_for_phones = not_for_phones;
+        }
         if let Some(title) = patch.title {
             thread.title = title;
             core.fallback_titles.remove(thread_id);
@@ -338,23 +362,19 @@ impl Engine {
         if let Some(active) = core.running.get_mut(thread_id) {
             active.thread = saved.clone();
         }
-        core.emit_for_project(
-            &saved.project_id,
-            Op::ThreadUpsert {
-                thread: saved.clone(),
-            },
-        );
+        // A thread that left the devices' view is removed for them after the desktop learns of
+        // the change; one that entered it arrives with the change itself.
+        let (was, now) = core.place_on_phone(&saved);
+        core.emit_thread_upsert(saved.clone());
+        if was && !now {
+            core.emit_op(
+                Op::ThreadRemove {
+                    id: saved.id.clone(),
+                },
+                Audience::devices_only(),
+            );
+        }
         Ok(saved)
-    }
-
-    /// The thread `caller` may see: not one being removed, and for a device only one in a project
-    /// open to phones.
-    pub(crate) fn visible_thread(
-        &self,
-        caller: &Caller,
-        thread_id: &str,
-    ) -> Result<Thread, EngineError> {
-        load_visible_thread(&self.lock_core(), caller, thread_id)
     }
 
     pub fn remove_thread(&self, thread_id: &str) -> Result<(), EngineError> {
@@ -371,8 +391,7 @@ impl Engine {
         let forget;
         {
             let mut core = self.lock_core();
-            let thread = load_visible_thread(&core, caller, thread_id)?;
-            let project_id = thread.project_id;
+            load_visible_thread(&core, caller, thread_id)?;
 
             core.removing.insert(thread_id.to_owned());
             if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
@@ -429,12 +448,13 @@ impl Engine {
                 return Err(err);
             }
             core.fallback_titles.remove(thread_id);
-            let was_phone = core.phone_projects.contains(&project_id);
+            core.held_said.remove(thread_id);
+            let devices_saw_it = core.forget_on_phone(thread_id);
             core.emit_op(
                 Op::ThreadRemove {
                     id: thread_id.to_owned(),
                 },
-                removal_audience(was_phone),
+                removal_audience(devices_saw_it),
             );
         }
 
@@ -500,6 +520,9 @@ fn items_page(
     }
 }
 
+/// The thread `caller` may see at this moment: not one being removed, and for a device one the
+/// rule lets it see ([`super::phone`]). A thread a device may not see is not found, exactly as
+/// one that does not exist; a device that lost its right to act is refused.
 pub(super) fn load_visible_thread(
     core: &Core,
     caller: &Caller,
@@ -516,15 +539,8 @@ pub(super) fn load_visible_thread(
         .thread(thread_id)
         .map_err(map_store_err)?
         .ok_or(EngineError::NotFound)?;
-    if matches!(caller, Caller::Device { .. }) {
-        let visible = core
-            .store()?
-            .project(&thread.project_id)
-            .map_err(map_store_err)?
-            .is_some_and(|p| p.phone);
-        if !visible {
-            return Err(EngineError::NotFound);
-        }
+    if matches!(caller, Caller::Device { .. }) && !core.device_may_see(&thread)? {
+        return Err(EngineError::NotFound);
     }
     Ok(thread)
 }

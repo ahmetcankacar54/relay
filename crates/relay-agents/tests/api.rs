@@ -1,3 +1,5 @@
+#[path = "support/rights.rs"]
+mod rights;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,7 +47,7 @@ fn claude_fake_providers() -> HashMap<Agent, Arc<dyn Provider>> {
 
 fn new_engine(dir: &Path) -> Arc<Engine> {
     let store = Store::open(dir, LockBy::Cli).unwrap();
-    Engine::new(store, claude_fake_providers()).unwrap()
+    rights::allowing(Engine::new(store, claude_fake_providers()).unwrap())
 }
 
 fn recv_until(
@@ -194,7 +196,7 @@ fn all_methods_happy_path_and_caching_through_call() {
             offered: vec![AccessMode::Read, AccessMode::Ask, AccessMode::Edit],
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let sub = engine.subscribe(desktop());
 
     // 1. agents.get
@@ -961,8 +963,9 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
     let accounts = Arc::new(StaticAccounts {
         profile: tmp.path().join("profile-secret"),
     });
-    let engine =
-        Engine::with_policy_and_accounts(store, providers, policy.clone(), accounts).unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(store, providers, policy.clone(), accounts).unwrap(),
+    );
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -986,7 +989,8 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
 
     let phone = device("phone-1");
 
-    // 1. account_on_phone defaults false (not in allow list) -> Forbidden on create and send.
+    // 1. account_on_phone defaults false (not in allow list): to the phone the account and its
+    // threads are not there, on create, open and send.
     assert_eq!(
         engine
             .call(
@@ -1001,7 +1005,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
             )
             .unwrap_err()
             .code,
-        ApiCode::Forbidden
+        ApiCode::NotFound
     );
     let acct_tid = engine
         .call(
@@ -1018,10 +1022,13 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
         .as_str()
         .unwrap()
         .to_owned();
-    // Device can still open a thread in a phone-on project, but cannot send to it.
-    engine
-        .call(&phone, "thread.open", json!({ "id": acct_tid }))
-        .unwrap();
+    assert_eq!(
+        engine
+            .call(&phone, "thread.open", json!({ "id": acct_tid }))
+            .unwrap_err()
+            .code,
+        ApiCode::NotFound
+    );
     assert_eq!(
         engine
             .call(
@@ -1031,7 +1038,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
             )
             .unwrap_err()
             .code,
-        ApiCode::Forbidden
+        ApiCode::NotFound
     );
 
     // 2. full_on_phone is false -> Forbidden for full access on create & send.
@@ -1073,7 +1080,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
         ApiCode::Forbidden
     );
 
-    // 3. Queued device message refused after `project.phone` turns off!
+    // 3. A queued device message is held, never started, after `project.phone` turns off.
     let desktop_sub = engine.subscribe(desktop());
     let send1 = engine
         .call(
@@ -1121,7 +1128,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
         )
         .unwrap();
 
-    // Desktop finishes turn 1 -> queued phone message must be ended as Failed with Notice("not-allowed").
+    // Desktop finishes turn 1 -> the queued phone message stays waiting, and the thread says why.
     engine
         .call(
             &desktop(),
@@ -1132,25 +1139,25 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
     recv_until(
         &desktop_sub,
         WAIT,
-        |e| matches!(&e.op, Op::ItemUpsert { item } if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "not-allowed")),
+        |e| matches!(&e.op, Op::ItemUpsert { item } if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "held-hidden")),
     );
 
-    let revoked_msg = engine
+    let held_msg = engine
         .with_store(|s| s.message("m-revoked-phone"))
         .unwrap()
         .unwrap();
-    assert_eq!(revoked_msg.state, MessageState::Failed);
+    assert_eq!(held_msg.state, MessageState::Queued);
     let stored_thread = engine.with_store(|s| s.thread(&edit_tid)).unwrap().unwrap();
     assert_eq!(stored_thread.turn, 1);
     assert_eq!(stored_thread.state, ThreadState::Idle);
-    assert!(
-        engine
-            .with_store(|s| s.queued(&edit_tid))
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(engine.with_store(|s| s.queued(&edit_tid)).unwrap().len(), 1);
+    // The desktop's Continue is told why and starts nothing.
+    let err = engine
+        .call(&desktop(), "thread.resume", json!({ "id": edit_tid }))
+        .unwrap_err();
+    assert_eq!(err.message, relay_agents::engine::HELD_HIDDEN_TEXT);
 
-    // 4. Queued device message refused when `full_on_phone` flips to false before it starts!
+    // 4. A queued device message is held when `full_on_phone` flips to false before it starts.
     engine
         .call(
             &desktop(),
@@ -1213,7 +1220,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
     recv_until(
         &desktop_sub,
         WAIT,
-        |e| matches!(&e.op, Op::ItemUpsert { item } if item.thread_id == acct_tid && matches!(&item.kind, ItemKind::Notice { code, .. } if code == "not-allowed")),
+        |e| matches!(&e.op, Op::ItemUpsert { item } if item.thread_id == acct_tid && matches!(&item.kind, ItemKind::Notice { code, .. } if code == "held-full")),
     );
     assert_eq!(
         engine
@@ -1221,7 +1228,7 @@ fn policy_rules_account_and_full_on_phone_and_queued_device_message_refusals() {
             .unwrap()
             .unwrap()
             .state,
-        MessageState::Failed
+        MessageState::Queued
     );
     assert_eq!(
         engine
@@ -1416,7 +1423,7 @@ fn mid_turn_snapshot_with_cursor_matches_later_snapshot_exactly() {
             proceed: Arc::clone(&proceed),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -1689,7 +1696,7 @@ fn coalescing_merges_200_chunks_and_preserves_thread_order() {
             hold_after_burst: None,
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -1797,7 +1804,7 @@ fn coalescing_flushes_pending_chunks_after_coalesce_window_without_other_events(
             hold_after_burst: Some(Arc::clone(&gate)),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -1950,7 +1957,7 @@ fn mid_turn_store_error_fails_turn_stops_provider_and_leaves_thread_failed() {
             observed_stop: Arc::clone(&observed_stop),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -2190,7 +2197,7 @@ fn periodic_flush_store_error_mid_turn_fails_and_stops_provider() {
             appended: Arc::clone(&appended),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_flush_every(Duration::from_millis(60));
 
     let proj_dir = tmp.path().join("proj");
@@ -2309,7 +2316,7 @@ fn thread_send_accepts_20000_multibyte_chars_and_rejects_20001() {
 }
 
 #[test]
-fn default_policy_blocks_accounts_and_allows_full_on_phone() {
+fn default_policy_blocks_accounts_and_full_access_on_phone() {
     let tmp = tempdir().unwrap();
     let engine = new_engine(tmp.path());
 
@@ -2334,18 +2341,38 @@ fn default_policy_blocks_accounts_and_allows_full_on_phone() {
         .unwrap();
 
     let phone = device("iphone-default");
-    // Default Policy::full_on_phone is true -> full access allowed from phone; the thread keeps
-    // the agent's ask mode, since full lasts one message only.
-    let full_thread = engine
+    // Default Policy::full_on_phone is false: a phone never uses full access unless the host
+    // says so.
+    let err = engine
         .call(
             &phone,
             "thread.create",
             json!({ "projectId": proj_id, "agent": "claude", "access": "full" }),
         )
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Forbidden);
+    let thread = engine
+        .call(
+            &phone,
+            "thread.create",
+            json!({ "projectId": proj_id, "agent": "claude", "access": "edit" }),
+        )
         .unwrap();
-    assert_eq!(full_thread["thread"]["access"], "ask");
+    let err = engine
+        .call(
+            &phone,
+            "thread.send",
+            json!({
+                "id": thread["thread"]["id"],
+                "clientMsgId": "m-full",
+                "text": "hi",
+                "options": { "access": "full" }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Forbidden);
 
-    // Default Policy::account_on_phone is false -> account thread forbidden from phone.
+    // Default Policy::account_on_phone is false: to a phone, the account is not there.
     let err = engine
         .call(
             &phone,
@@ -2358,7 +2385,7 @@ fn default_policy_blocks_accounts_and_allows_full_on_phone() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, ApiCode::Forbidden);
+    assert_eq!(err.code, ApiCode::NotFound);
 
     engine.shutdown();
 }
@@ -2749,7 +2776,7 @@ fn an_agent_runs_one_listing_at_a_time_and_a_call_again_is_answered_with_it() {
     let codex = Arc::new(codex);
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Codex, Arc::clone(&codex) as Arc<dyn Provider>);
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_external_wait(Duration::from_millis(200));
 
     let project = |name: &str| {
@@ -2852,7 +2879,7 @@ fn sessions_started_elsewhere_are_listed_and_imported_on_the_desktop_only() {
     providers.insert(Agent::Codex, Arc::clone(&codex) as Arc<dyn Provider>);
     providers.insert(Agent::Antigravity, Arc::clone(&agy) as Arc<dyn Provider>);
     providers.insert(Agent::Claude, Arc::clone(&claude) as Arc<dyn Provider>);
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_external_wait(Duration::from_millis(300));
     let sub = engine.subscribe(desktop());
 

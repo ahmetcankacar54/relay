@@ -17,6 +17,15 @@ const RESUME_FULL_TEXT: &str =
 const RESUME_CHANGED_TEXT: &str = "The waiting message changed; look at it again.";
 const QUEUE_FULL_TEXT: &str =
     "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.";
+const FULL_NOT_ON_DEVICE_TEXT: &str = "Full access is not allowed from this device.";
+/// Why a message a phone queued waits and does not run: the session is not open to phones now.
+pub const HELD_HIDDEN_TEXT: &str = "A message sent from a phone waits here and does not run, because this session is not open to phones now. Remove it, or open the session to phones again.";
+/// Why a message a phone queued waits and does not run: it asks for full access, which that
+/// phone may not use now.
+pub const HELD_FULL_TEXT: &str = "A message sent from a phone asks for full access, which that phone may not use now, so it waits here and does not run. Remove it, or let that phone use full access.";
+/// Why a message a phone queued failed without running: the phone is not paired any more.
+pub const SENDER_GONE_TEXT: &str =
+    "The phone that sent a waiting message is not paired any more, so the message did not run.";
 
 impl Engine {
     pub fn send(&self, thread_id: &str, message: NewMessage) -> Result<Sent, EngineError> {
@@ -48,24 +57,16 @@ impl Engine {
 
         let (sent, launch) = {
             let mut core = self.lock_core();
+            // For a device: the rule, which covers the thread's project and account.
             let thread = load_visible_thread(&core, caller, thread_id)?;
 
             if let Caller::Device { id: device_id } = caller {
-                if let Some(account_id) = thread.account_id.as_deref()
-                    && !core.policy.account_on_phone(account_id)
-                {
-                    return Err(EngineError::Forbidden(
-                        "This account is not allowed on a phone.".to_owned(),
-                    ));
-                }
                 let effective_access = message
                     .options
                     .as_ref()
                     .map_or(thread.access, |opts| opts.access);
                 if effective_access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
-                    return Err(EngineError::Forbidden(
-                        "Full access is not allowed from this device.".to_owned(),
-                    ));
+                    return Err(EngineError::Forbidden(FULL_NOT_ON_DEVICE_TEXT.to_owned()));
                 }
                 if set_device_from_caller {
                     message.device = Some(device_id.clone());
@@ -137,6 +138,12 @@ impl Engine {
                             "Attachment {att_id} does not belong to thread {thread_id}."
                         )));
                     }
+                    // Another caller's unsent image is to a device as one that is not there.
+                    if super::attachments::device_may_touch(store, caller, att_id).is_err() {
+                        return Err(EngineError::Invalid(format!(
+                            "Unknown attachment: {att_id}."
+                        )));
+                    }
                 }
             }
 
@@ -156,12 +163,21 @@ impl Engine {
             // an older one that asks for full access, it needs the owner's confirmation again
             // (`thread.resume` with `full` and its id), so the send is refused and nothing is
             // queued.
+            // A device that may not use full access never starts a waiting message that asks for
+            // it, also one the desktop queued.
             if !core.running.contains_key(thread_id)
                 && !core.wait_queue.iter().any(|id| id == thread_id)
-                && peek_next_allowed_queued_message(&core, &thread)?
-                    .is_some_and(|next| needs_full_confirmation(&core, &next))
+                && let Some((next, None)) = peek_next_allowed_queued_message(&core, &thread)?
             {
-                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+                if needs_full_confirmation(&core, &next) {
+                    return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+                }
+                if let Caller::Device { id: device_id } = caller
+                    && next.options.access == AccessMode::Full
+                    && !core.policy.full_on_phone(device_id)
+                {
+                    return Err(EngineError::Forbidden(FULL_NOT_ON_DEVICE_TEXT.to_owned()));
+                }
             }
 
             // A message without options takes the thread's settings, which never include full
@@ -203,13 +219,23 @@ impl Engine {
             // From here on the message is stored, and the send has succeeded whatever follows: a
             // later step that fails leaves the message waiting (or failed, when its start
             // failed). The answer says which, so the page never sends it again as new.
+            // A message that starts (or fails to) at once was never seen waiting: nobody is told
+            // that it left the queue.
+            core.quiet_start = Some(stored_msg.id.clone());
             let launch = after_enqueue(&mut core, &self.self_weak, thread, now);
+            core.quiet_start = None;
             let current = core
                 .store()
                 .ok()
                 .and_then(|store| store.message(&stored_msg.id).ok().flatten())
                 .unwrap_or(stored_msg);
             let queued = current.state == MessageState::Queued;
+            // Every page with the thread learns that it waits, whoever sent it.
+            if queued {
+                core.emit_for_thread(Op::QueueUpsert {
+                    message: current.clone(),
+                });
+            }
             (
                 Sent {
                     message: current,
@@ -253,7 +279,22 @@ impl Engine {
                 return Err(EngineError::NoProvider);
             }
 
-            let next = peek_next_allowed_queued_message(&core, &thread)?;
+            let next = match peek_next_allowed_queued_message(&core, &thread)? {
+                // A message a phone queued that may not run now: the caller learns why.
+                Some((_, Some(held))) => return Err(EngineError::Invalid(held.to_owned())),
+                Some((next, None)) => Some(next),
+                None => None,
+            };
+            // Seeing a thread is not leave to start what it holds: a device that may not use full
+            // access never starts a message that asks for it, also one the desktop queued.
+            if let Caller::Device { id: device_id } = caller
+                && next
+                    .as_ref()
+                    .is_some_and(|next| next.options.access == AccessMode::Full)
+                && !core.policy.full_on_phone(device_id)
+            {
+                return Err(EngineError::Forbidden(FULL_NOT_ON_DEVICE_TEXT.to_owned()));
+            }
             if let Some(confirmed) = full_for {
                 match next.as_ref() {
                     Some(next)
@@ -313,6 +354,7 @@ impl Engine {
             .remove_queued(thread_id, message_id)
             .map_err(map_store_err)?;
         full_started(&mut core, thread_id, message_id);
+        left_queue(&mut core, thread_id, message_id);
 
         if thread.state == ThreadState::Queued
             && core
@@ -410,39 +452,72 @@ pub(super) fn full_started(core: &mut Core, thread_id: &str, message_id: &str) {
     }
 }
 
-fn is_queued_message_allowed(
-    core: &Core,
-    thread: &Thread,
-    message: &Message,
-) -> Result<bool, EngineError> {
+/// A message left its thread's queue (it started, was removed, or failed before it ran): every
+/// page with the thread learns it, and the thread no longer holds it back.
+pub(super) fn left_queue(core: &mut Core, thread_id: &str, message_id: &str) {
+    if core.held_said.get(thread_id).map(String::as_str) == Some(message_id) {
+        core.held_said.remove(thread_id);
+    }
+    if core.quiet_start.as_deref() == Some(message_id) {
+        return;
+    }
+    core.emit_for_thread(Op::QueueRemove {
+        thread_id: thread_id.to_owned(),
+        message_id: message_id.to_owned(),
+    });
+}
+
+/// What may become of a waiting message now.
+enum Verdict {
+    /// It may start.
+    Run,
+    /// A phone queued it and may not start it now: it stays waiting, and the queue with it.
+    Hold(&'static str),
+    /// The phone that queued it is not paired any more: it fails without running.
+    Fail,
+}
+
+/// A waiting message of the desktop may start; one a phone queued is checked again against the
+/// rule and that phone's rights and policy at the moment it would start.
+fn verdict(core: &Core, thread: &Thread, message: &Message) -> Result<Verdict, EngineError> {
     let Some(device_id) = message.device.as_deref() else {
-        return Ok(true);
+        return Ok(Verdict::Run);
     };
-    // A device removed since it queued the message does not start it.
+    // A phone removed since it queued the message will never come back to it.
     if !core.device_allowed(&Caller::Device {
         id: device_id.to_owned(),
     }) {
-        return Ok(false);
+        return Ok(Verdict::Fail);
     }
-    let phone_on = core
-        .store()?
-        .project(&thread.project_id)
-        .map_err(map_store_err)?
-        .is_some_and(|p| p.phone);
-    if !phone_on {
-        return Ok(false);
-    }
-    if let Some(account_id) = thread.account_id.as_deref()
-        && !core.policy.account_on_phone(account_id)
-    {
-        return Ok(false);
+    if !core.device_may_see(thread)? {
+        return Ok(Verdict::Hold(HELD_HIDDEN_TEXT));
     }
     if message.options.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
-        return Ok(false);
+        return Ok(Verdict::Hold(HELD_FULL_TEXT));
     }
-    Ok(true)
+    Ok(Verdict::Run)
 }
 
+/// Adds a notice to `thread` and sends it.
+fn notice(core: &mut Core, thread: &Thread, code: &str, text: &str) -> Result<(), EngineError> {
+    let notice = core
+        .store()?
+        .append_item(
+            &thread.id,
+            thread.turn,
+            ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                code: code.to_owned(),
+                text: text.to_owned(),
+            },
+            ItemStatus::Completed,
+        )
+        .map_err(map_store_err)?;
+    core.emit_for_thread(Op::ItemUpsert { item: notice });
+    Ok(())
+}
+
+/// A message whose phone is not paired any more fails without running, and the thread says why.
 fn reject_queued_message(
     core: &mut Core,
     thread: &Thread,
@@ -452,47 +527,63 @@ fn reject_queued_message(
         .mark_ended(&message.id, MessageState::Failed)
         .map_err(map_store_err)?;
     full_started(core, &thread.id, &message.id);
-    let notice = core
-        .store()?
-        .append_item(
-            &thread.id,
-            thread.turn,
-            ItemKind::Notice {
-                level: NoticeLevel::Warning,
-                code: "not-allowed".to_owned(),
-                text: "Queued message was not allowed to run.".to_owned(),
-            },
-            ItemStatus::Completed,
-        )
-        .map_err(map_store_err)?;
-    core.emit_for_project(&thread.project_id, Op::ItemUpsert { item: notice });
-    Ok(())
+    left_queue(core, &thread.id, &message.id);
+    notice(core, thread, "sender-gone", SENDER_GONE_TEXT)
 }
 
-/// The waiting message that would start next, without refusing the ones that may not run.
+/// The thread holds back `message`, which a phone queued, for `why`: it says so once.
+fn hold_queued_message(
+    core: &mut Core,
+    thread: &Thread,
+    message: &Message,
+    why: &'static str,
+) -> Result<(), EngineError> {
+    if core.held_said.get(&thread.id) == Some(&message.id) {
+        return Ok(());
+    }
+    core.held_said.insert(thread.id.clone(), message.id.clone());
+    let code = if why == HELD_FULL_TEXT {
+        "held-full"
+    } else {
+        "held-hidden"
+    };
+    notice(core, thread, code, why)
+}
+
+/// The waiting message that would start next, and why it may not when a phone queued it and may
+/// not start it now; without failing the ones that will never run.
 fn peek_next_allowed_queued_message(
     core: &Core,
     thread: &Thread,
-) -> Result<Option<Message>, EngineError> {
+) -> Result<Option<(Message, Option<&'static str>)>, EngineError> {
     let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
     for msg in queued {
-        if is_queued_message_allowed(core, thread, &msg)? {
-            return Ok(Some(msg));
+        match verdict(core, thread, &msg)? {
+            Verdict::Run => return Ok(Some((msg, None))),
+            Verdict::Hold(why) => return Ok(Some((msg, Some(why)))),
+            Verdict::Fail => {}
         }
     }
     Ok(None)
 }
 
+/// The waiting message that starts next. One whose phone is not paired any more fails on the way;
+/// one a phone queued that may not start now stops the queue there (`None`), and the thread says
+/// why.
 pub(super) fn take_next_allowed_queued_message(
     core: &mut Core,
     thread: &Thread,
 ) -> Result<Option<Message>, EngineError> {
     let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
     for msg in queued {
-        if is_queued_message_allowed(core, thread, &msg)? {
-            return Ok(Some(msg));
+        match verdict(core, thread, &msg)? {
+            Verdict::Run => return Ok(Some(msg)),
+            Verdict::Hold(why) => {
+                hold_queued_message(core, thread, &msg, why)?;
+                return Ok(None);
+            }
+            Verdict::Fail => reject_queued_message(core, thread, &msg)?,
         }
-        reject_queued_message(core, thread, &msg)?;
     }
     Ok(None)
 }

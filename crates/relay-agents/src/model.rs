@@ -141,6 +141,11 @@ pub struct Thread {
     pub turn: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Kept from paired phones even when its project is open to them: an imported session starts
+    /// so, and the desktop sets and clears it (`thread.update`). Sent only when set, and only to
+    /// the desktop: a device never receives a thread that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_for_phones: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +628,15 @@ pub enum Op {
     },
     /// Which agents are there, or what one of them can do, changed: read `agents.get` again.
     AgentsChanged,
+    /// A message waits in its thread's queue: it was queued, from this page or another.
+    QueueUpsert {
+        message: Message,
+    },
+    /// A message left its thread's queue: it started, was removed, or failed before it ran.
+    QueueRemove {
+        thread_id: String,
+        message_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

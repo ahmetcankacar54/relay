@@ -2,6 +2,8 @@
 //! `limits-changed` (sent on change, held to once per entry per interval, not to a phone that
 //! may not see the entry), what failed turns mark, a replaced CLI, and the Antigravity provider's
 //! `agy usage` reads with a stand-in CLI. Every figure is made up.
+#[path = "support/rights.rs"]
+mod rights;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -303,13 +305,15 @@ fn setup(clock: fn() -> i64) -> Setup {
     providers.insert(Agent::Claude, claude.clone());
     providers.insert(Agent::Codex, codex.clone());
     providers.insert(Agent::Antigravity, agy.clone());
-    let engine = Engine::with_policy_and_accounts(
-        store,
-        providers,
-        policy.clone(),
-        host.clone() as Arc<dyn Accounts>,
-    )
-    .unwrap();
+    let engine = rights::allowing(
+        Engine::with_policy_and_accounts(
+            store,
+            providers,
+            policy.clone(),
+            host.clone() as Arc<dyn Accounts>,
+        )
+        .unwrap(),
+    );
     Setup {
         engine,
         host,
@@ -985,7 +989,7 @@ printf 'Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n'
         let store = Store::open(dir.path(), LockBy::Cli).unwrap();
         let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
         providers.insert(Agent::Antigravity, provider.clone());
-        let engine = Engine::new(store, providers).unwrap();
+        let engine = rights::allowing(Engine::new(store, providers).unwrap());
         engine.set_limits_every(Duration::ZERO);
         let desk = engine.subscribe(Caller::Desktop);
 

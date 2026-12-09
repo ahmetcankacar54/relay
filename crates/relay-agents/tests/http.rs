@@ -1,5 +1,7 @@
 #[path = "support/images.rs"]
 mod images;
+#[path = "support/rights.rs"]
+mod rights;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -42,7 +44,9 @@ impl ServerHarness {
     fn with_token_gate() -> Self {
         let dir = tempdir().unwrap();
         let store = Store::open(dir.path(), LockBy::Cli).unwrap();
-        let engine = Engine::new(store, providers::fake(Duration::from_millis(5))).unwrap();
+        let engine = rights::allowing(
+            Engine::new(store, providers::fake(Duration::from_millis(5))).unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(port, TOKEN));
@@ -64,7 +68,7 @@ impl ServerHarness {
             Agent::Codex,
             Arc::new(FakeProvider::for_agent(Agent::Codex, step).with_images(10 * 1024 * 1024)),
         );
-        let engine = Engine::new(store, map).unwrap();
+        let engine = rights::allowing(Engine::new(store, map).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let gate = gate.unwrap_or_else(|| Arc::new(TokenGate::new(port, TOKEN)));
@@ -74,7 +78,9 @@ impl ServerHarness {
     fn with_gate(gate: Arc<dyn Gate>) -> Self {
         let dir = tempdir().unwrap();
         let store = Store::open(dir.path(), LockBy::Cli).unwrap();
-        let engine = Engine::new(store, providers::fake(Duration::from_millis(5))).unwrap();
+        let engine = rights::allowing(
+            Engine::new(store, providers::fake(Duration::from_millis(5))).unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         Self::start(dir, engine, gate, listener, port)

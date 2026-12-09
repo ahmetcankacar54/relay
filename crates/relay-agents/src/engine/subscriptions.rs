@@ -1,6 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::model::{Caller, Cursor, Envelope, Op, Thread};
@@ -15,21 +16,21 @@ enum SubClose {
 }
 
 struct SubState {
-    /// Each envelope with its weight ([`json_weight`] of its operation).
-    queue: VecDeque<(Envelope, usize)>,
+    /// Each envelope with its weight ([`json_weight`] of its operation) and whom among devices it
+    /// is for, checked again as it goes out.
+    queue: VecDeque<(Envelope, usize, Devices)>,
     /// The weights in `queue` together.
     bytes: usize,
     closed: Option<SubClose>,
     dropped: bool,
-    last_seq: u64,
     waker: Option<std::task::Waker>,
 }
 
 impl SubState {
-    fn pop(&mut self) -> Option<Envelope> {
-        let (env, weight) = self.queue.pop_front()?;
+    fn pop(&mut self) -> Option<(Envelope, Devices)> {
+        let (env, weight, devices) = self.queue.pop_front()?;
         self.bytes = self.bytes.saturating_sub(weight);
-        Some(env)
+        Some((env, devices))
     }
 
     fn clear(&mut self) {
@@ -58,6 +59,8 @@ pub(super) fn json_weight(value: &impl serde::Serialize) -> usize {
 struct SubInner {
     state: Mutex<SubState>,
     cv: Condvar,
+    /// The `seq` of the last envelope handed out, the next one's `prev`.
+    delivered: AtomicU64,
 }
 
 pub(super) struct SubscriberEntry {
@@ -77,7 +80,7 @@ impl SubscriberEntry {
     /// Queues `env` (of `weight` bytes, [`json_weight`]); a subscriber already holding
     /// [`SUBSCRIPTION_QUEUE`] envelopes, or past `budget` bytes with this one, is ended for
     /// lagging instead.
-    fn push(&self, mut env: Envelope, weight: usize, budget: usize) -> bool {
+    fn push(&self, env: Envelope, weight: usize, devices: Devices, budget: usize) -> bool {
         let (pushed, waker) = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.dropped || st.closed.is_some() {
@@ -90,10 +93,8 @@ impl SubscriberEntry {
                 self.inner.cv.notify_all();
                 (false, st.waker.take())
             } else {
-                env.prev = st.last_seq;
-                st.last_seq = env.seq;
                 st.bytes += weight;
-                st.queue.push_back((env, weight));
+                st.queue.push_back((env, weight, devices));
                 self.inner.cv.notify_one();
                 (true, st.waker.take())
             }
@@ -125,6 +126,8 @@ impl SubscriberEntry {
 pub struct Subscription {
     id: u64,
     inner: Arc<SubInner>,
+    /// A device's: the engine and the device every envelope is checked against as it goes out.
+    check: Option<(Weak<Engine>, Caller)>,
 }
 
 impl Drop for Subscription {
@@ -143,63 +146,99 @@ impl Subscription {
         self.id
     }
 
-    /// Blocks until the next envelope arrives or the subscription ends.
-    pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    /// What of `popped` goes out now, each with its `prev`: for a device only what it may get at
+    /// this moment, and nothing once it lost its right to act. The engine's lock is taken here,
+    /// never while this subscription's own is held.
+    fn deliver(&self, popped: Vec<(Envelope, Devices)>) -> Vec<Envelope> {
+        let mut out = match &self.check {
+            None => popped.into_iter().map(|(env, _)| env).collect(),
+            Some((engine, caller)) => match engine.upgrade() {
+                Some(engine) => engine.deliverable(caller, popped),
+                None => Vec::new(),
+            },
+        };
+        for env in &mut out {
+            env.prev = self.inner.delivered.swap(env.seq, Ordering::SeqCst);
+        }
+        out
+    }
+
+    /// Takes the next envelope that goes out, waiting at most until `deadline` (forever with
+    /// `None`) for one. `Err(true)` when the subscription ended, `Err(false)` at the deadline.
+    fn next_until(&self, deadline: Option<Instant>) -> Result<Envelope, bool> {
         loop {
-            if let Some(env) = st.pop() {
+            let popped = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(entry) = st.pop() {
+                        break entry;
+                    }
+                    if st.closed.is_some() {
+                        return Err(true);
+                    }
+                    match deadline {
+                        None => st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                        Some(deadline) => {
+                            let Some(left) = deadline
+                                .checked_duration_since(Instant::now())
+                                .filter(|left| !left.is_zero())
+                            else {
+                                return Err(false);
+                            };
+                            st = self
+                                .inner
+                                .cv
+                                .wait_timeout(st, left)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    }
+                }
+            };
+            if let Some(env) = self.deliver(vec![popped]).pop() {
                 return Ok(env);
             }
-            if let Some(reason) = st.closed {
-                return Err(match reason {
-                    SubClose::Lagged => SubscriptionEnded::Lagged,
-                    SubClose::Stopped => SubscriptionEnded::Closed,
-                });
-            }
-            st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    fn ended(&self) -> SubscriptionEnded {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.closed {
+            Some(SubClose::Lagged) => SubscriptionEnded::Lagged,
+            _ => SubscriptionEnded::Closed,
+        }
+    }
+
+    /// Blocks until the next envelope arrives or the subscription ends.
+    pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
+        self.next_until(None).map_err(|_| self.ended())
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(env) = st.pop() {
-            return Ok(env);
-        }
-        if st.closed.is_some() {
-            return Err(RecvTimeoutError::Disconnected);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(RecvTimeoutError::Timeout);
-            };
-            let (guard, wait_res) = self
-                .inner
-                .cv
-                .wait_timeout(st, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if let Some(env) = st.pop() {
-                return Ok(env);
-            }
-            if st.closed.is_some() {
-                return Err(RecvTimeoutError::Disconnected);
-            }
-            if wait_res.timed_out() {
-                return Err(RecvTimeoutError::Timeout);
-            }
-        }
+        self.next_until(Some(Instant::now() + timeout))
+            .map_err(|ended| {
+                if ended {
+                    RecvTimeoutError::Disconnected
+                } else {
+                    RecvTimeoutError::Timeout
+                }
+            })
     }
 
     pub fn try_recv(&self) -> Result<Envelope, TryRecvError> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(env) = st.pop() {
-            return Ok(env);
+        loop {
+            let popped = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.pop() {
+                    Some(entry) => entry,
+                    None if st.closed.is_some() => return Err(TryRecvError::Disconnected),
+                    None => return Err(TryRecvError::Empty),
+                }
+            };
+            if let Some(env) = self.deliver(vec![popped]).pop() {
+                return Ok(env);
+            }
         }
-        if st.closed.is_some() {
-            return Err(TryRecvError::Disconnected);
-        }
-        Err(TryRecvError::Empty)
     }
 
     /// Returns `true` if this subscription was ended because it fell behind [`SUBSCRIPTION_QUEUE`].
@@ -216,20 +255,27 @@ impl Subscription {
         cx: &mut std::task::Context<'_>,
         max: usize,
     ) -> std::task::Poll<Result<Vec<Envelope>, SubscriptionEnded>> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.queue.is_empty() {
-            let count = st.queue.len().min(max.max(1));
-            let batch: Vec<Envelope> = (0..count).filter_map(|_| st.pop()).collect();
-            return std::task::Poll::Ready(Ok(batch));
+        loop {
+            let popped: Vec<(Envelope, Devices)> = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.queue.is_empty() {
+                    if let Some(reason) = st.closed {
+                        return std::task::Poll::Ready(Err(match reason {
+                            SubClose::Lagged => SubscriptionEnded::Lagged,
+                            SubClose::Stopped => SubscriptionEnded::Closed,
+                        }));
+                    }
+                    st.waker = Some(cx.waker().clone());
+                    return std::task::Poll::Pending;
+                }
+                let count = st.queue.len().min(max.max(1));
+                (0..count).filter_map(|_| st.pop()).collect()
+            };
+            let batch = self.deliver(popped);
+            if !batch.is_empty() {
+                return std::task::Poll::Ready(Ok(batch));
+            }
         }
-        if let Some(reason) = st.closed {
-            return std::task::Poll::Ready(Err(match reason {
-                SubClose::Lagged => SubscriptionEnded::Lagged,
-                SubClose::Stopped => SubscriptionEnded::Closed,
-            }));
-        }
-        st.waker = Some(cx.waker().clone());
-        std::task::Poll::Pending
     }
 
     /// Returns `true` when the subscription was closed by shutdown or `drop_device` and has no
@@ -241,42 +287,92 @@ impl Subscription {
     }
 }
 
+/// Whom among paired devices an operation is for. Checked as the operation is sent and again as
+/// it goes out (live or replayed): it reaches a device only when both say yes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Audience {
-    /// Visible to desktop only.
-    DesktopOnly,
-    /// Visible to devices only (e.g. removals when a project's `phone` flag turns off).
-    DevicesOnly,
-    /// Visible to desktop and devices. When `project_id` is `Some`, replay for a device only
-    /// includes it while that project still has `phone` on.
-    All { project_id: Option<String> },
+pub(crate) enum Devices {
+    /// No device.
+    None,
+    /// Every device that keeps its right to act: what carries nothing devices may not see (the
+    /// removal of what they saw, `agents-changed`).
+    Always,
+    /// About this thread: while devices may see it.
+    Thread(String),
+    /// About this project: while it is open to phones.
+    Project(String),
+    /// About the limits entry of this Claude account, or of a CLI (`None`): while the policy
+    /// shows it to phones.
+    Limits(Option<String>),
+}
+
+/// Who an operation is for: the desktop, and whom among devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Audience {
+    pub(super) desktop: bool,
+    pub(super) devices: Devices,
 }
 
 impl Audience {
-    fn matches_live(&self, caller: &Caller) -> bool {
-        match (self, caller) {
-            (Audience::DesktopOnly, Caller::Desktop) => true,
-            (Audience::DesktopOnly, Caller::Device { .. }) => false,
-            (Audience::DevicesOnly, Caller::Desktop) => false,
-            (Audience::DevicesOnly, Caller::Device { .. }) => true,
-            (Audience::All { .. }, _) => true,
+    pub(super) fn desktop_only() -> Self {
+        Self {
+            desktop: true,
+            devices: Devices::None,
         }
     }
 
-    fn matches_replay(&self, caller: &Caller, phone_projects: &HashSet<String>) -> bool {
-        match (self, caller) {
-            (Audience::DesktopOnly, Caller::Desktop) => true,
-            (Audience::DesktopOnly, Caller::Device { .. }) => false,
-            (Audience::DevicesOnly, Caller::Desktop) => false,
-            (Audience::DevicesOnly, Caller::Device { .. }) => true,
-            (Audience::All { .. }, Caller::Desktop) => true,
-            (Audience::All { project_id: None }, Caller::Device { .. }) => true,
-            (
-                Audience::All {
-                    project_id: Some(pid),
-                },
-                Caller::Device { .. },
-            ) => phone_projects.contains(pid),
+    /// The desktop and every device: what carries nothing devices may not see.
+    pub(super) fn all() -> Self {
+        Self {
+            desktop: true,
+            devices: Devices::Always,
+        }
+    }
+
+    /// Devices only: the removal of what just left their view.
+    pub(super) fn devices_only() -> Self {
+        Self {
+            desktop: false,
+            devices: Devices::Always,
+        }
+    }
+
+    /// About thread `id`: the desktop, and devices while they may see it.
+    pub(super) fn thread(id: &str) -> Self {
+        Self {
+            desktop: true,
+            devices: Devices::Thread(id.to_owned()),
+        }
+    }
+
+    /// Devices only, while they may see thread `id`: its arrival in their view.
+    pub(super) fn devices_thread(id: &str) -> Self {
+        Self {
+            desktop: false,
+            devices: Devices::Thread(id.to_owned()),
+        }
+    }
+
+    /// About project `id`: the desktop, and devices while it is open to phones.
+    pub(super) fn project(id: &str) -> Self {
+        Self {
+            desktop: true,
+            devices: Devices::Project(id.to_owned()),
+        }
+    }
+
+    /// About a limits entry: the desktop, and devices while the policy shows it to them.
+    pub(super) fn limits(account_id: Option<&str>) -> Self {
+        Self {
+            desktop: true,
+            devices: Devices::Limits(account_id.map(str::to_owned)),
+        }
+    }
+
+    /// Devices only, while the policy shows them the entry.
+    pub(super) fn devices_limits(account_id: Option<&str>) -> Self {
+        Self {
+            desktop: false,
+            devices: Devices::Limits(account_id.map(str::to_owned)),
         }
     }
 }
@@ -289,11 +385,15 @@ pub(super) struct ReplayEntry {
 }
 
 impl Core {
-    /// Whether a live subscriber has thread `thread_id` in view right now (`thread.focus`).
+    /// Whether a live subscriber has thread `thread_id` in view right now (`thread.focus`): a
+    /// device's counts only while it may see the thread.
     pub(super) fn in_focus(&self, thread_id: &str) -> bool {
-        self.subscribers
-            .iter()
-            .any(|sub| sub.focus.as_deref() == Some(thread_id) && !sub.is_dead())
+        self.subscribers.iter().any(|sub| {
+            sub.focus.as_deref() == Some(thread_id)
+                && !sub.is_dead()
+                && (sub.caller == Caller::Desktop
+                    || (self.device_allowed(&sub.caller) && self.thread_on_phone(thread_id)))
+        })
     }
 
     /// Whether the end of a turn of `thread_id`, or its waiting, leaves the thread as it was
@@ -302,28 +402,22 @@ impl Core {
         self.shutting_down || self.removing.contains(thread_id) || self.in_focus(thread_id)
     }
 
-    pub(super) fn project_audience(&self, project_id: &str) -> Audience {
-        if self.phone_projects.contains(project_id) {
-            Audience::All {
-                project_id: Some(project_id.to_owned()),
-            }
-        } else {
-            Audience::DesktopOnly
-        }
-    }
-
-    pub(super) fn emit_for_project(&mut self, project_id: &str, op: Op) {
-        let audience = self.project_audience(project_id);
+    /// Sends `op`, which is about one thread (its thread, an item, an append, a queued message):
+    /// to the desktop, and to devices while they may see that thread.
+    pub(super) fn emit_for_thread(&mut self, op: Op) {
+        let audience = match op_thread_id(&op) {
+            Some(id) => Audience::thread(id),
+            None => Audience::desktop_only(),
+        };
         self.emit_op(op, audience);
     }
 
     pub(super) fn emit_thread_upsert(&mut self, thread: Thread) {
-        let audience = self.project_audience(&thread.project_id);
-        self.emit_op(Op::ThreadUpsert { thread }, audience);
+        self.emit_for_thread(Op::ThreadUpsert { thread });
     }
 
     pub(super) fn emit_op(&mut self, op: Op, audience: Audience) {
-        if audience != Audience::DevicesOnly
+        if audience.desktop
             && let Some(tid) = op_thread_id(&op)
             && !matches!(op, Op::ItemAppend { .. })
         {
@@ -333,7 +427,15 @@ impl Core {
         self.emit_raw(op, audience);
     }
 
-    pub(super) fn emit_raw(&mut self, op: Op, audience: Audience) {
+    /// Sends `op` to `audience`: devices get it only when they may at this moment, and nothing
+    /// is sent when nobody may get it.
+    pub(super) fn emit_raw(&mut self, op: Op, mut audience: Audience) {
+        if !self.devices_may_get(&audience.devices) {
+            audience.devices = Devices::None;
+        }
+        if !audience.desktop && audience.devices == Devices::None {
+            return;
+        }
         self.seq += 1;
         let env = Envelope {
             epoch: self.epoch.clone(),
@@ -359,10 +461,14 @@ impl Core {
         }
         let budget = self.subscription_budget;
         self.subscribers.retain(|sub| {
-            if !audience.matches_live(&sub.caller) {
+            let for_it = match sub.caller {
+                Caller::Desktop => audience.desktop,
+                Caller::Device { .. } => audience.devices != Devices::None,
+            };
+            if !for_it {
                 return !sub.is_dead();
             }
-            sub.push(env.clone(), weight, budget)
+            sub.push(env.clone(), weight, audience.devices.clone(), budget)
         });
     }
 }
@@ -381,11 +487,15 @@ impl Engine {
                     None
                 },
                 dropped: false,
-                last_seq: 0,
                 waker: None,
             }),
             cv: Condvar::new(),
+            delivered: AtomicU64::new(0),
         });
+        let check = match &caller {
+            Caller::Desktop => None,
+            Caller::Device { .. } => Some((self.self_weak.clone(), caller.clone())),
+        };
         core.next_subscription += 1;
         let id = core.next_subscription;
         if !core.shutting_down {
@@ -396,7 +506,29 @@ impl Engine {
                 focus: None,
             });
         }
-        Subscription { id, inner }
+        Subscription { id, inner, check }
+    }
+
+    /// What of `popped` device `caller` may get now: nothing once it lost its right to act
+    /// (asked once for the whole batch), and of the rest only what the rule lets it see now.
+    pub(crate) fn deliverable(
+        &self,
+        caller: &Caller,
+        popped: Vec<(Envelope, Devices)>,
+    ) -> Vec<Envelope> {
+        if !self.device_allowed(caller) {
+            // Its streams end at once, this one with them.
+            if let Caller::Device { id } = caller {
+                self.drop_device(id);
+            }
+            return Vec::new();
+        }
+        let core = self.lock_core();
+        popped
+            .into_iter()
+            .filter(|(_, devices)| core.devices_may_get(devices))
+            .map(|(env, _)| env)
+            .collect()
     }
 
     /// Ends every active subscription belonging to device `id` at once.
@@ -412,38 +544,55 @@ impl Engine {
         });
     }
 
-    /// Returns all buffered envelopes after `cursor` visible to `caller`, or [`Replay::Resync`]
-    /// if the epoch differs or any envelope after `cursor` has already left the replay buffer.
+    /// Returns all buffered envelopes after `cursor` visible to `caller` now, or
+    /// [`Replay::Resync`] if the epoch differs or any envelope after `cursor` has already left
+    /// the replay buffer. A device that lost its right to act gets nothing.
     pub fn since(&self, caller: &Caller, cursor: &Cursor) -> Replay {
-        let core = self.lock_core();
-        if cursor.epoch != core.epoch || cursor.seq > core.seq {
-            return Replay::Resync;
-        }
-        if cursor.seq == core.seq {
-            return Replay::Events(Vec::new());
-        }
-        let Some(oldest) = core.replay.front() else {
+        let Some((events, _)) = self.since_scoped(caller, cursor) else {
             return Replay::Resync;
         };
-        if oldest.envelope.seq > cursor.seq.saturating_add(1) {
-            return Replay::Resync;
-        }
         let mut prev = cursor.seq;
+        Replay::Events(
+            events
+                .into_iter()
+                .map(|(mut env, _)| {
+                    env.prev = prev;
+                    prev = env.seq;
+                    env
+                })
+                .collect(),
+        )
+    }
+
+    /// [`Engine::since`] before it is sent: each envelope `caller` may get now with whom among
+    /// devices it is for (to be checked again as it goes out, [`Engine::deliverable`]), and the
+    /// `seq` the replay covers up to; `None` when the caller must take a new snapshot.
+    pub(crate) fn since_scoped(
+        &self,
+        caller: &Caller,
+        cursor: &Cursor,
+    ) -> Option<(Vec<(Envelope, Devices)>, u64)> {
+        let allowed = self.device_allowed(caller);
+        let core = self.lock_core();
+        if cursor.epoch != core.epoch || cursor.seq > core.seq {
+            return None;
+        }
+        if cursor.seq == core.seq {
+            return Some((Vec::new(), core.seq));
+        }
+        let oldest = core.replay.front()?;
+        if oldest.envelope.seq > cursor.seq.saturating_add(1) {
+            return None;
+        }
         let events = core
             .replay
             .iter()
             .filter(|entry| {
-                entry.envelope.seq > cursor.seq
-                    && entry.audience.matches_replay(caller, &core.phone_projects)
+                allowed && entry.envelope.seq > cursor.seq && core.may_get(caller, &entry.audience)
             })
-            .map(|entry| {
-                let mut env = entry.envelope.clone();
-                env.prev = prev;
-                prev = env.seq;
-                env
-            })
+            .map(|entry| (entry.envelope.clone(), entry.audience.devices.clone()))
             .collect();
-        Replay::Events(events)
+        Some((events, core.seq))
     }
 
     /// `thread.focus`: the thread subscription `subscription` of `caller` has in view now, or
@@ -491,9 +640,10 @@ fn op_thread_id(op: &Op) -> Option<&str> {
         Op::ThreadUpsert { thread } => Some(thread.id.as_str()),
         Op::ThreadRemove { id } => Some(id.as_str()),
         Op::ItemUpsert { item } => Some(item.thread_id.as_str()),
-        Op::ItemAppend { thread_id, .. } | Op::ItemRemove { thread_id, .. } => {
-            Some(thread_id.as_str())
-        }
+        Op::ItemAppend { thread_id, .. }
+        | Op::ItemRemove { thread_id, .. }
+        | Op::QueueRemove { thread_id, .. } => Some(thread_id.as_str()),
+        Op::QueueUpsert { message } => Some(message.thread_id.as_str()),
         Op::ProjectUpsert { .. }
         | Op::ProjectRemove { .. }
         | Op::LimitsChanged { .. }
@@ -501,10 +651,11 @@ fn op_thread_id(op: &Op) -> Option<&str> {
     }
 }
 
-pub(super) fn removal_audience(was_phone: bool) -> Audience {
-    if was_phone {
-        Audience::All { project_id: None }
+/// Who the removal of something is for: the desktop, and devices when they saw it.
+pub(super) fn removal_audience(devices_saw_it: bool) -> Audience {
+    if devices_saw_it {
+        Audience::all()
     } else {
-        Audience::DesktopOnly
+        Audience::desktop_only()
     }
 }

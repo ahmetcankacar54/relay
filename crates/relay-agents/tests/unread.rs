@@ -1,6 +1,8 @@
 //! The unread mark (B6a): the engine sets it when a turn ends (completed, failed, or stopped by
 //! itself) or starts waiting for the owner, unless a subscriber has the thread in focus
 //! (`thread.focus`); `thread.update` clears it.
+#[path = "support/rights.rs"]
+mod rights;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -46,7 +48,7 @@ fn new_engine(dir: &Path) -> Arc<Engine> {
         Arc::new(FakeProvider::new(Duration::from_millis(2))),
     );
     providers.insert(Agent::Codex, Arc::new(GoneProvider));
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 struct Setup {

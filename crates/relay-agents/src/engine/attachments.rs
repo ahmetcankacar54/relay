@@ -77,6 +77,27 @@ pub(super) fn unsent_cutoff(store: &Store) -> i64 {
     store.now().saturating_sub(age)
 }
 
+/// An image a message carries is its thread's; one not sent yet is only its adder's. A device
+/// reads, removes or sends another caller's unsent image as one that does not exist.
+pub(super) fn device_may_touch(
+    store: &Store,
+    caller: &Caller,
+    id: &str,
+) -> Result<(), EngineError> {
+    let Caller::Device { id: device_id } = caller else {
+        return Ok(());
+    };
+    let (added_by, carried) = store
+        .attachment_owner(id)
+        .map_err(map_store_err)?
+        .ok_or(EngineError::NotFound)?;
+    if carried || added_by.as_deref() == Some(device_id.as_str()) {
+        Ok(())
+    } else {
+        Err(EngineError::NotFound)
+    }
+}
+
 impl Engine {
     /// The largest image `caller` may add to `thread_id`: its agent's own limit, never above
     /// [`MAX_IMAGE_BYTES`]. Refused like the add itself: `NotFound` for a thread the caller may not
@@ -203,6 +224,7 @@ impl Engine {
                 .map_err(map_store_err)?
                 .ok_or(EngineError::NotFound)?;
             load_visible_thread(&core, caller, &attachment.thread_id)?;
+            device_may_touch(store, caller, id)?;
             let path = core
                 .store()?
                 .attachment_file(&attachment.thread_id, &attachment.id);
@@ -233,6 +255,7 @@ impl Engine {
                 .map_err(map_store_err)?
                 .ok_or(EngineError::NotFound)?;
             load_visible_thread(&core, caller, &attachment.thread_id)?;
+            device_may_touch(store, caller, id)?;
             core.store()?
                 .remove_attachment(id)
                 .map_err(|err| match err {
