@@ -679,7 +679,7 @@ pub(super) fn active_thread_state(active: &ActiveTurn) -> ThreadState {
 
 /// First non-empty line of a turn's message, trimmed and cut to at most 80 characters on a word
 /// boundary where possible.
-fn fallback_title(text: &str) -> String {
+pub(super) fn fallback_title(text: &str) -> String {
     let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return String::new();
     };

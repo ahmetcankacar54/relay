@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use relay_agents::api::{AttachmentAnswer, AttachmentDataAnswer};
+use relay_agents::api::{
+    AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, ThreadImportAnswer,
+};
 use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
@@ -55,6 +57,8 @@ struct WireSamples {
     changes: Changes,
     attachment_add: AttachmentAnswer,
     attachment_get: AttachmentDataAnswer,
+    external_list: ExternalListAnswer,
+    thread_import: ThreadImportAnswer,
 }
 
 fn samples() -> WireSamples {
@@ -502,6 +506,53 @@ fn samples() -> WireSamples {
         ops,
         envelopes,
         changes: changes_sample(),
+        external_list: ExternalListAnswer {
+            sessions: vec![
+                ExternalEntry {
+                    agent: Agent::Codex,
+                    native_id: "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b".to_string(),
+                    title: "Fix the flaky test on Windows".to_string(),
+                    updated_at: 1_750_000_020_000,
+                    account_id: None,
+                    account_name: None,
+                    live: true,
+                    thread_id: None,
+                },
+                ExternalEntry {
+                    agent: Agent::Claude,
+                    native_id: "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5".to_string(),
+                    title: "Tidy the release notes".to_string(),
+                    updated_at: 1_750_000_010_000,
+                    account_id: Some("acct-1".to_string()),
+                    account_name: Some("Personal".to_string()),
+                    live: false,
+                    thread_id: Some("99999999aaaaaaaabbbbbbbbcccccccc".to_string()),
+                },
+            ],
+            failed: vec![Agent::Antigravity],
+        },
+        thread_import: ThreadImportAnswer {
+            thread: Thread {
+                id: "99999999aaaaaaaabbbbbbbbcccccccc".to_string(),
+                project_id: "proj-wire".to_string(),
+                agent: Agent::Claude,
+                account_id: Some("acct-1".to_string()),
+                account_name: Some("Personal".to_string()),
+                native_id: Some("6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5".to_string()),
+                title: "Tidy the release notes".to_string(),
+                model: None,
+                effort: None,
+                access: AccessMode::Ask,
+                state: ThreadState::Idle,
+                unread: false,
+                pinned: false,
+                archived: false,
+                error: None,
+                turn: 0,
+                created_at: 1_750_000_030_000,
+                updated_at: 1_750_000_030_000,
+            },
+        },
     }
 }
 
@@ -583,6 +634,15 @@ fn wire_samples_match_fixture_and_round_trip() {
     }
     let minimal_usage = tree["turnUsageMinimal"].as_object().unwrap();
     assert!(minimal_usage.is_empty());
+    // A conversation with no account and no thread leaves both out.
+    let external = tree["externalList"]["sessions"][0].as_object().unwrap();
+    for absent in ["accountId", "accountName", "threadId"] {
+        assert!(
+            !external.contains_key(absent),
+            "unexpectedly included {absent}"
+        );
+    }
+    assert_eq!(tree["externalList"]["failed"][0], "antigravity");
 
     // Flattened Item and Envelope keep their tags at top level.
     assert_eq!(tree["items"][0]["type"], "user-message");

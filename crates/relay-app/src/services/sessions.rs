@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(codex["capabilities"]["interrupt"], true);
         assert_eq!(codex["capabilities"]["steer"], false);
         assert_eq!(codex["capabilities"]["resume"], true);
-        assert_eq!(codex["capabilities"]["import"], false);
+        assert_eq!(codex["capabilities"]["import"], true);
         assert_eq!(codex["capabilities"]["accounts"], false);
 
         for other in ["claude", "antigravity"] {

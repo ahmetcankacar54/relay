@@ -7,7 +7,7 @@ use relay_agents::model::{
     AccessMode, Agent, Failure, FailureClass, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
     Message, MessageState, NoticeLevel, Thread, ThreadState, TurnOptions, capped,
 };
-use relay_agents::store::{NewThread, Store, StoreError, TurnEnding};
+use relay_agents::store::{Imported, NewThread, Store, StoreError, TurnEnding};
 use relay_core::process_lock::LockBy;
 use tempfile::tempdir;
 
@@ -1104,4 +1104,107 @@ fn a_turn_s_start_and_end_are_each_saved_whole_or_not_at_all() {
     assert_eq!(ended.appended, items[2..].to_vec());
     assert!(matches!(items[2].kind, ItemKind::TurnSummary { .. }));
     assert!(matches!(items[3].kind, ItemKind::Notice { .. }));
+}
+
+#[test]
+fn an_imported_conversation_is_one_thread_for_its_agent_native_id_and_account() {
+    let tmp = tempdir().unwrap();
+    let store = open_test_store(tmp.path());
+    let project = store.add_project(tmp.path().join("p")).unwrap();
+    let imported = |agent: Agent, native: &str, account: Option<&str>| NewThread {
+        account_id: account.map(str::to_owned),
+        account_name: account.map(str::to_owned),
+        native_id: Some(native.to_owned()),
+        model: None,
+        effort: None,
+        access: AccessMode::Ask,
+        ..new_thread(&project.id, agent, "Imported")
+    };
+    let history = || {
+        vec![
+            ItemKind::UserMessage {
+                text: "hi".to_owned(),
+                attachments: vec![],
+                client_msg_id: None,
+            },
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                code: "imported".to_owned(),
+                text: "Earlier steps are elsewhere.".to_owned(),
+            },
+        ]
+    };
+
+    // A thread of Relay's own that came to carry the conversation counts too.
+    let own = store
+        .create_thread(NewThread {
+            native_id: Some("codex-1".to_owned()),
+            ..new_thread(&project.id, Agent::Codex, "Own")
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .thread_for_native(Agent::Codex, "codex-1", None)
+            .unwrap(),
+        Some(own.id.clone())
+    );
+    assert_eq!(
+        store
+            .import_thread(imported(Agent::Codex, "codex-1", None), history())
+            .unwrap(),
+        Imported::Exists(own.id.clone())
+    );
+
+    // Created whole: the thread at turn 0 and its items, completed, in order.
+    let Imported::Created { thread, items } = store
+        .import_thread(imported(Agent::Claude, "c-1", Some("acct-1")), history())
+        .unwrap()
+    else {
+        panic!("expected a new thread");
+    };
+    assert_eq!((thread.turn, thread.state), (0, ThreadState::Idle));
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|i| i.turn == 0 && i.status == ItemStatus::Completed && i.thread_id == thread.id)
+    );
+    assert_eq!(store.items(&thread.id, None, 10).unwrap(), items);
+
+    // For Claude the account is part of the key; the same agent and id under it is refused.
+    assert_eq!(
+        store
+            .import_thread(imported(Agent::Claude, "c-1", Some("acct-1")), history())
+            .unwrap(),
+        Imported::Exists(thread.id.clone())
+    );
+    assert!(matches!(
+        store
+            .import_thread(imported(Agent::Claude, "c-1", Some("acct-2")), history())
+            .unwrap(),
+        Imported::Created { .. }
+    ));
+    // Another agent's conversation with the same id is another conversation.
+    assert!(matches!(
+        store
+            .import_thread(imported(Agent::Antigravity, "c-1", None), history())
+            .unwrap(),
+        Imported::Created { .. }
+    ));
+    assert_eq!(store.threads(true).unwrap().len(), 4);
+
+    // A failed write leaves nothing behind.
+    store.fail_writes_after(0, 1);
+    assert!(
+        store
+            .import_thread(imported(Agent::Codex, "codex-2", None), history())
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .thread_for_native(Agent::Codex, "codex-2", None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.threads(true).unwrap().len(), 4);
 }

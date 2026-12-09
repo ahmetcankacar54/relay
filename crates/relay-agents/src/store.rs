@@ -105,6 +105,18 @@ pub struct NewThread {
     pub access: AccessMode,
 }
 
+/// What [`Store::import_thread`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Imported {
+    /// The new thread and its items, in order.
+    Created {
+        thread: Box<Thread>,
+        items: Vec<Item>,
+    },
+    /// A thread already carries that conversation: its id. Nothing was written.
+    Exists(String),
+}
+
 /// What [`Store::start_turn`] saved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartedTurn {
@@ -407,60 +419,64 @@ impl Store {
 
     pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            ensure_project_exists(tx, &new_thread.project_id)?;
+            insert_thread_tx(tx, (self.clock)(), new_thread)
+        })
+    }
+
+    /// The thread that carries the conversation `native_id` of `agent` (of `account_id` for an
+    /// agent with accounts), if one does.
+    pub fn thread_for_native(
+        &self,
+        agent: Agent,
+        native_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            thread_for_native_tx(tx, agent, native_id, account_id)
+        })
+    }
+
+    /// Creates a thread for a conversation started elsewhere, with its earlier messages and a
+    /// notice as completed items of turn 0, in one transaction. Unless a thread already carries
+    /// that conversation (its agent, native id and account, as [`Store::thread_for_native`]
+    /// reads them in the same transaction): then nothing is written and that thread's id comes
+    /// back.
+    pub fn import_thread(
+        &self,
+        new_thread: NewThread,
+        items: Vec<ItemKind>,
+    ) -> Result<Imported, StoreError> {
+        let Some(native_id) = new_thread.native_id.clone().filter(|id| !id.is_empty()) else {
+            return Err(StoreError::Corrupt(
+                "an imported thread needs its native id".to_owned(),
+            ));
+        };
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if let Some(existing) = thread_for_native_tx(
+                tx,
+                new_thread.agent,
+                &native_id,
+                new_thread.account_id.as_deref(),
+            )? {
+                return Ok(Imported::Exists(existing));
+            }
             let now = (self.clock)();
-            let thread = Thread {
-                id: new_id(),
-                project_id: new_thread.project_id,
-                agent: new_thread.agent,
-                account_id: new_thread.account_id,
-                account_name: new_thread.account_name,
-                native_id: new_thread.native_id,
-                title: new_thread.title,
-                model: new_thread.model,
-                effort: new_thread.effort,
-                access: new_thread.access,
-                state: ThreadState::Idle,
-                unread: false,
-                pinned: false,
-                archived: false,
-                error: None,
-                turn: 0,
-                created_at: now,
-                updated_at: now,
-            };
-            tx.execute(
-                "INSERT INTO threads (
-                    id, project_id, agent, account_id, account_name, native_id,
-                    title, model, effort, access, state, unread, pinned, archived,
-                    error_json, turn, created_at, updated_at
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17, ?18
-                 )",
-                params![
-                    thread.id,
-                    thread.project_id,
-                    thread.agent.as_str(),
-                    thread.account_id,
-                    thread.account_name,
-                    thread.native_id,
-                    thread.title,
-                    thread.model,
-                    thread.effort,
-                    thread.access.as_str(),
-                    thread.state.as_str(),
-                    thread.unread,
-                    thread.pinned,
-                    thread.archived,
-                    Option::<String>::None,
-                    thread.turn,
-                    thread.created_at,
-                    thread.updated_at,
-                ],
-            )?;
-            Ok(thread)
+            let thread = insert_thread_tx(tx, now, new_thread)?;
+            let mut saved = Vec::with_capacity(items.len());
+            for kind in items {
+                saved.push(append_item_tx(
+                    tx,
+                    now,
+                    &thread.id,
+                    0,
+                    kind,
+                    ItemStatus::Completed,
+                )?);
+            }
+            Ok(Imported::Created {
+                thread: Box::new(thread),
+                items: saved,
+            })
         })
     }
 
@@ -492,7 +508,89 @@ impl Store {
             save_thread_tx(tx, thread)
         })
     }
+}
 
+/// See [`Store::thread_for_native`].
+fn thread_for_native_tx(
+    tx: &Transaction<'_>,
+    agent: Agent,
+    native_id: &str,
+    account_id: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    tx.query_row(
+        "SELECT id FROM threads
+         WHERE agent = ?1 AND native_id = ?2 AND account_id IS ?3
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1",
+        params![agent.as_str(), native_id, account_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(StoreError::Sql)
+}
+
+/// Inserts a new idle thread at turn 0.
+fn insert_thread_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    new_thread: NewThread,
+) -> Result<Thread, StoreError> {
+    ensure_project_exists(tx, &new_thread.project_id)?;
+    let thread = Thread {
+        id: new_id(),
+        project_id: new_thread.project_id,
+        agent: new_thread.agent,
+        account_id: new_thread.account_id,
+        account_name: new_thread.account_name,
+        native_id: new_thread.native_id,
+        title: new_thread.title,
+        model: new_thread.model,
+        effort: new_thread.effort,
+        access: new_thread.access,
+        state: ThreadState::Idle,
+        unread: false,
+        pinned: false,
+        archived: false,
+        error: None,
+        turn: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO threads (
+            id, project_id, agent, account_id, account_name, native_id,
+            title, model, effort, access, state, unread, pinned, archived,
+            error_json, turn, created_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18
+         )",
+        params![
+            thread.id,
+            thread.project_id,
+            thread.agent.as_str(),
+            thread.account_id,
+            thread.account_name,
+            thread.native_id,
+            thread.title,
+            thread.model,
+            thread.effort,
+            thread.access.as_str(),
+            thread.state.as_str(),
+            thread.unread,
+            thread.pinned,
+            thread.archived,
+            Option::<String>::None,
+            thread.turn,
+            thread.created_at,
+            thread.updated_at,
+        ],
+    )?;
+    Ok(thread)
+}
+
+impl Store {
     /// Starts the turn of a waiting message, in one transaction: the thread as given (running,
     /// with its new turn number and settings), the owner's message as a completed item of that
     /// turn, and the message as started with that item. Either all of it is saved or nothing.

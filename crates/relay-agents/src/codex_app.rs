@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::approval;
 use crate::delegate::{
-    Access, Listed, Live, Outcome, Request, end, is_effort, is_model, spawn_piped,
+    Access, Listed, Live, Outcome, Request, end, is_effort, is_model, is_session_id, spawn_piped,
 };
 use crate::env::Env;
 
@@ -604,7 +604,12 @@ pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
     let Some(mut reader) = Reader::open(exe, env) else {
         return Vec::new();
     };
-    let listed = list(&mut reader).unwrap_or_default();
+    let listed = list_threads(
+        &mut |method, params| reader.ask(method, params),
+        None,
+        LISTED,
+    )
+    .unwrap_or_default();
     reader.close();
     listed
 }
@@ -663,9 +668,37 @@ fn listed_model(model: &Value) -> Option<Value> {
 /// what they said. `None` when it cannot be read.
 pub fn transcript(exe: &Path, env: Env, id: &str) -> Option<Vec<(String, String)>> {
     let mut reader = Reader::open(exe, env)?;
-    let messages = read(&mut reader, id);
+    let messages = read_messages(
+        &mut |method, params| reader.ask(method, params),
+        id,
+        MESSAGES,
+        MESSAGE,
+    );
     reader.close();
-    messages
+    let role = |owner: bool| if owner { "user" } else { "assistant" };
+    messages.map(|all| {
+        all.into_iter()
+            .map(|said| (role(said.owner).to_string(), said.text))
+            .collect()
+    })
+}
+
+/// How one request of the readers below ended.
+pub(crate) enum Asked {
+    Answer(Value),
+    /// The server answered with an error.
+    Refused,
+    /// No answer: the server is gone, or it took too long.
+    Failed,
+}
+
+/// One message read back from a thread: the owner's or the agent's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub owner: bool,
+    pub text: String,
+    /// When its turn started, in Unix ms, when the server says.
+    pub at: Option<i64>,
 }
 
 /// How long listing the conversations, or reading one, may take in all.
@@ -712,35 +745,89 @@ impl Reader {
         self.server.call(&|| false, method, params, left)
     }
 
+    /// The same, as the readers take it.
+    fn ask(&mut self, method: &str, params: Value) -> Asked {
+        match self.call(method, params) {
+            Reply::Result(result) => Asked::Answer(result),
+            Reply::Refused(_) => Asked::Refused,
+            _ => Asked::Failed,
+        }
+    }
+
     fn close(mut self) {
         end(&mut self.server.child);
     }
 }
 
-/// Codex's threads, the last changed first. `None` when a page of them could not be had.
-fn list(reader: &mut Reader) -> Option<Vec<Listed>> {
+/// Codex's threads, the last changed first, at most `limit`; with `folder`, only the ones whose
+/// folder is that one (as canonical paths), kept before any is left out for the limit. `None`
+/// when a page of them could not be had.
+pub(crate) fn list_threads(
+    call: &mut dyn FnMut(&str, Value) -> Asked,
+    folder: Option<&Path>,
+    limit: usize,
+) -> Option<Vec<Listed>> {
     let mut listed = Vec::new();
     let mut cursor = Value::Null;
     for _ in 0..PAGES {
         let mut params = json!({
             "limit": LISTED, "sortKey": "updated_at", "sourceKinds": SOURCES,
         });
+        if let Some(folder) = folder {
+            // The server keeps the threads whose folder is written exactly so: the folder as the
+            // project has it and as the system resolves it. What it answers is checked again.
+            let mut names = vec![folder.to_string_lossy().into_owned()];
+            if let Ok(real) = relay_core::fs_util::real_path(folder) {
+                let real = real.to_string_lossy().into_owned();
+                if !names.contains(&real) {
+                    names.push(real);
+                }
+            }
+            params["cwd"] = json!(names);
+        }
         if !cursor.is_null() {
             params["cursor"] = cursor;
         }
-        let Reply::Result(result) = reader.call("thread/list", params) else {
+        let Asked::Answer(result) = call("thread/list", params) else {
             return None;
         };
         let threads = result["data"].as_array().into_iter().flatten();
-        listed.extend(threads.filter_map(listed_thread));
+        // A thread kept is one the CLI can be given back on its command line, of the folder.
+        listed.extend(threads.filter_map(listed_thread).filter(|thread| {
+            folder.is_none_or(|folder| {
+                is_session_id(&thread.id) && crate::external::same_folder(&thread.folder, folder)
+            })
+        }));
         // The cursor is the server's own: it is handed back as it came.
         cursor = result["nextCursor"].clone();
-        if listed.len() >= LISTED || cursor.is_null() {
+        if listed.len() >= limit || cursor.is_null() {
             break;
         }
     }
-    listed.truncate(LISTED);
+    listed.truncate(limit);
     Some(listed)
+}
+
+/// The thread `id` as the server keeps it, when its folder is `folder`. `Some(None)` when the
+/// server has no such thread there; `None` when it could not be asked.
+pub(crate) fn find_thread(
+    call: &mut dyn FnMut(&str, Value) -> Asked,
+    id: &str,
+    folder: &Path,
+) -> Option<Option<Listed>> {
+    let in_folder =
+        |thread: &Listed| thread.id == id && crate::external::same_folder(&thread.folder, folder);
+    let params = json!({ "threadId": id, "includeTurns": false });
+    match call("thread/read", params) {
+        Asked::Answer(result) => Some(listed_thread(&result["thread"]).filter(in_folder)),
+        // A server without the request, or one that does not have the thread: the folder's
+        // listing says which.
+        Asked::Refused => {
+            let listed = list_threads(call, Some(folder), LISTED * PAGES)?;
+            Some(listed.into_iter().find(in_folder))
+        }
+        Asked::Failed => None,
+    }
 }
 
 /// One thread of the listing. `None` for a thread without a folder: the caller shows a
@@ -810,12 +897,17 @@ fn when(time: &Value) -> String {
     )
 }
 
-/// The last messages of the thread `id`, oldest first. Its turns are asked for from the
-/// newest back, a page at a time, until there are messages enough: reading a turn's items
-/// neither loads the thread nor changes it.
-fn read(reader: &mut Reader, id: &str) -> Option<Vec<(String, String)>> {
+/// The last `most` messages of the thread `id`, oldest first, each at most `chars` characters
+/// long. Its turns are asked for from the newest back, a page at a time, until there are
+/// messages enough: reading a turn's items neither loads the thread nor changes it.
+pub(crate) fn read_messages(
+    call: &mut dyn FnMut(&str, Value) -> Asked,
+    id: &str,
+    most: usize,
+    chars: usize,
+) -> Option<Vec<Said>> {
     // Each turn's messages, the newest turn first.
-    let mut turns: Vec<Vec<(String, String)>> = Vec::new();
+    let mut turns: Vec<Vec<Said>> = Vec::new();
     let mut count = 0;
     let mut cursor = Value::Null;
     for _ in 0..PAGES {
@@ -825,48 +917,64 @@ fn read(reader: &mut Reader, id: &str) -> Option<Vec<(String, String)>> {
         if !cursor.is_null() {
             params["cursor"] = cursor;
         }
-        let result = match reader.call("thread/turns/list", params) {
-            Reply::Result(result) => result,
+        let result = match call("thread/turns/list", params) {
+            Asked::Answer(result) => result,
             // A server from before turns came in pages, or a thread it does not have.
-            Reply::Refused(_) if turns.is_empty() => return read_whole(reader, id),
+            Asked::Refused if turns.is_empty() => return read_whole(call, id, most, chars),
             _ => return None,
         };
         for turn in result["data"].as_array().into_iter().flatten() {
-            let said = messages(turn);
+            let said = messages(turn, chars);
             count += said.len();
             turns.push(said);
         }
         cursor = result["nextCursor"].clone();
-        if count >= MESSAGES || cursor.is_null() {
+        if count >= most || cursor.is_null() {
             break;
         }
     }
-    Some(last(turns.into_iter().rev().flatten().collect()))
+    Some(last(turns.into_iter().rev().flatten().collect(), most))
 }
 
 /// The same from the request that returns the whole thread at once, oldest turn first.
-fn read_whole(reader: &mut Reader, id: &str) -> Option<Vec<(String, String)>> {
+fn read_whole(
+    call: &mut dyn FnMut(&str, Value) -> Asked,
+    id: &str,
+    most: usize,
+    chars: usize,
+) -> Option<Vec<Said>> {
     let params = json!({ "threadId": id, "includeTurns": true });
-    let Reply::Result(result) = reader.call("thread/read", params) else {
+    let Asked::Answer(result) = call("thread/read", params) else {
         return None;
     };
     let turns = result.pointer("/thread/turns")?.as_array()?;
-    Some(last(turns.iter().flat_map(messages).collect()))
+    Some(last(
+        turns
+            .iter()
+            .flat_map(|turn| messages(turn, chars))
+            .collect(),
+        most,
+    ))
 }
 
-/// The last [`MESSAGES`] of `all`.
-fn last(mut all: Vec<(String, String)>) -> Vec<(String, String)> {
-    let skip = all.len().saturating_sub(MESSAGES);
+/// The last `most` of `all`.
+fn last(mut all: Vec<Said>, most: usize) -> Vec<Said> {
+    let skip = all.len().saturating_sub(most);
     all.drain(..skip);
     all
 }
 
-/// What the user and the agent said in one turn, in order. The commands, file changes,
-/// reasoning and the rest of a turn's items are not messages and are left out.
-fn messages(turn: &Value) -> Vec<(String, String)> {
+/// What the user and the agent said in one turn, in order, each cut to `chars` characters.
+/// The commands, file changes, reasoning and the rest of a turn's items are not messages and
+/// are left out.
+fn messages(turn: &Value, chars: usize) -> Vec<Said> {
+    let at = turn["startedAt"]
+        .as_i64()
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| seconds.saturating_mul(1000));
     let mut said = Vec::new();
     for item in turn["items"].as_array().into_iter().flatten() {
-        let (role, text) = match item["type"].as_str().unwrap_or_default() {
+        let (owner, text) = match item["type"].as_str().unwrap_or_default() {
             // The user's words are the text parts of what was sent; images are not shown.
             "userMessage" => {
                 let parts: Vec<&str> = item["content"]
@@ -876,17 +984,18 @@ fn messages(turn: &Value) -> Vec<(String, String)> {
                     .filter(|part| part["type"] == "text")
                     .filter_map(|part| part["text"].as_str())
                     .collect();
-                ("user", parts.join("\n"))
+                (true, parts.join("\n"))
             }
-            "agentMessage" => (
-                "assistant",
-                item["text"].as_str().unwrap_or_default().to_string(),
-            ),
+            "agentMessage" => (false, item["text"].as_str().unwrap_or_default().to_string()),
             _ => continue,
         };
         let text = text.trim();
         if !text.is_empty() {
-            said.push((role.to_string(), text.chars().take(MESSAGE).collect()));
+            said.push(Said {
+                owner,
+                text: text.chars().take(chars).collect(),
+                at,
+            });
         }
     }
     said

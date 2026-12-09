@@ -599,6 +599,8 @@ const wireSamplesSchema = z.strictObject({
   changes: changesSchema,
   attachmentAdd: attachmentAddResultSchema,
   attachmentGet: attachmentGetResultSchema,
+  externalList: externalListResultSchema,
+  threadImport: threadImportResultSchema,
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type

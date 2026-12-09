@@ -440,6 +440,17 @@ fn truthy(row: &Value, key: &str) -> bool {
 
 /// The last 60 messages of a session, each cut to 12 000 characters.
 pub fn read_transcript(session: &IndexedSession) -> Result<Vec<TranscriptMessage>, SessionError> {
+    read_transcript_last(session, 60, 12_000)
+}
+
+/// The last `limit` messages of a session, oldest first, each cut to `max_chars` characters (as
+/// UTF-16 units count them). The transcript must still lie inside its profile, with no link on
+/// the way to it.
+pub fn read_transcript_last(
+    session: &IndexedSession,
+    limit: usize,
+    max_chars: usize,
+) -> Result<Vec<TranscriptMessage>, SessionError> {
     assert_contained(&session.root, &session.file)?;
     if fs::metadata(&session.file)?.len() > MAX_TRANSCRIPT {
         return Err(SessionError::PreviewLimit);
@@ -455,12 +466,12 @@ pub fn read_transcript(session: &IndexedSession) -> Result<Vec<TranscriptMessage
             return;
         }
         let text = message_text(row);
-        if !text.is_empty() {
+        if !text.is_empty() && limit > 0 {
             messages.push_back(TranscriptMessage {
                 role,
-                text: js_slice(&text, 12_000),
+                text: js_slice(&text, max_chars),
             });
-            if messages.len() > 60 {
+            if messages.len() > limit {
                 messages.pop_front();
             }
         }

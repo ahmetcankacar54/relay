@@ -13,19 +13,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use relay_core::clock::now_ms;
 use serde_json::{Map, Value, json};
 
+use crate::agy_acp;
 use crate::codex_app::one_line;
-use crate::delegate::{end, is_model, spawn_piped};
+use crate::delegate::{Listed, end, is_model, is_session_id, spawn_piped};
 use crate::env::Env;
+use crate::external;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
     Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
     ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile,
-    TurnRequest,
+    ApprovalAnswer, ExternalMessage, ExternalSession, Provider, ProviderEvent, Reply,
+    ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
 };
 pub use crate::providers::diff::build_file_diff;
 use crate::providers::diff::{REPLACES_FILE, TextKind, exact_file_diff, may_replace_file};
@@ -57,6 +60,9 @@ const SHORT_INPUT_MAX_CHARS: usize = 1024;
 /// Effort suffixes recognized when grouping `agy models` entries, in canonical display order.
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+const LIST_FAILED_TEXT: &str = "Antigravity could not list its sessions.";
+const READ_FAILED_TEXT: &str = "Antigravity could not read this session.";
+const NOT_IN_FOLDER_TEXT: &str = "Antigravity keeps no such session for this folder.";
 const TRANSPORT_ENDED_TEXT: &str = "Antigravity stopped unexpectedly before the turn finished.";
 const SIGNED_OUT_TEXT: &str =
     "Antigravity is not signed in. Sign in with `agy` on this computer and try again.";
@@ -432,6 +438,25 @@ impl AntigravityProvider {
         }))
     }
 
+    /// The agent's conversations whose folder is `folder`, newest first, at most `limit`.
+    fn listed_in(&self, folder: &Path, limit: usize) -> Option<Vec<Listed>> {
+        if self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutting_down
+        {
+            return None;
+        }
+        agy_acp::list(
+            &self.exe,
+            self.env.clone(),
+            &|row| is_session_id(&row.id) && external::same_folder(&row.folder, folder),
+            limit,
+        )
+    }
+
     fn reset_process(
         &self,
         thread_id: &str,
@@ -522,9 +547,75 @@ impl Provider for AntigravityProvider {
             interrupt: true,
             steer: false,
             resume: true,
-            import: false,
+            import: true,
             accounts: false,
         }
+    }
+
+    /// Read with an `agy acp` of its own, started in an empty folder and ended at once: the
+    /// processes holding threads are not asked.
+    fn external_sessions(
+        &self,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<Vec<ExternalSession>, String> {
+        let listed = self
+            .listed_in(folder, limit)
+            .ok_or_else(|| LIST_FAILED_TEXT.to_owned())?;
+        let mut sessions = external::of_folder(listed, folder, now_ms());
+        external::newest_first(&mut sessions, limit);
+        Ok(sessions)
+    }
+
+    fn external_session(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<ExternalSession>, String> {
+        if account_id.is_some() || !is_session_id(native_id) {
+            return Ok(None);
+        }
+        let listed = self
+            .listed_in(folder, usize::MAX)
+            .ok_or_else(|| LIST_FAILED_TEXT.to_owned())?;
+        let found = listed
+            .into_iter()
+            .filter(|row| row.id == native_id)
+            .collect();
+        Ok(external::of_folder(found, folder, now_ms()).pop())
+    }
+
+    fn external_messages(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExternalMessage>, String> {
+        // Read only when the agent's own list puts it in this folder.
+        if self
+            .external_session(folder, native_id, account_id)?
+            .is_none()
+        {
+            return Err(NOT_IN_FOLDER_TEXT.to_owned());
+        }
+        let said = agy_acp::transcript_last(
+            &self.exe,
+            self.env.clone(),
+            native_id,
+            limit,
+            external::IMPORT_MESSAGE_CHARS,
+        )
+        .ok_or_else(|| READ_FAILED_TEXT.to_owned())?;
+        Ok(said
+            .into_iter()
+            .map(|(role, text)| ExternalMessage {
+                from_owner: role == "user",
+                text,
+                at: None,
+            })
+            .collect())
     }
 
     fn models(&self, _account_id: Option<&str>) -> Vec<Model> {

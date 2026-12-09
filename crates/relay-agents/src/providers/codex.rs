@@ -4,24 +4,27 @@
 //! `generate-json-schema --experimental` for the experimental API this client opts into).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use relay_core::clock::now_ms;
 use serde_json::{Map, Value, json};
 
-use crate::codex_app::{error_text, one_line};
-use crate::delegate::{is_effort, is_model};
+use crate::codex_app::{self, Asked, error_text, one_line};
+use crate::delegate::{is_effort, is_model, is_session_id};
 use crate::env::Env;
+use crate::external;
 use crate::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
     Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
     NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
 };
 use crate::provider::{
-    ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
+    ApprovalAnswer, ExternalMessage, ExternalSession, Provider, ProviderEvent, Reply,
+    ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{TextKind, exact_file_diff};
 use crate::providers::push_kept;
@@ -62,6 +65,12 @@ const DISPATCH_POLL: Duration = Duration::from_millis(100);
 /// Server messages routed to one turn and not yet handled. A dispatcher that is this far ahead
 /// waits, which holds the app-server back through its pipe.
 const TURN_QUEUE: usize = 256;
+
+/// How long listing Codex's sessions, or reading one back, may take in all.
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
+const LIST_FAILED_TEXT: &str = "Codex could not list its sessions.";
+const READ_FAILED_TEXT: &str = "Codex could not read this session.";
+const NOT_IN_FOLDER_TEXT: &str = "Codex keeps no such session for this folder.";
 
 const TRANSPORT_ENDED_TEXT: &str = "Codex stopped unexpectedly before the turn finished.";
 const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.";
@@ -719,6 +728,39 @@ impl CodexProvider {
         }
     }
 
+    /// Runs `read` with requests to the running app server (one is started when there is none),
+    /// all of them within [`BROWSE_TIMEOUT`]. A server whose output ended is let go, as after a
+    /// turn; one that is only slow is kept, since turns may be running on it.
+    fn browse<T>(
+        &self,
+        unreadable: &str,
+        read: impl FnOnce(&mut dyn FnMut(&str, Value) -> Asked) -> Option<T>,
+    ) -> Result<T, String> {
+        let (server, _guard) = self.acquire_server(None, false)?;
+        let deadline = Instant::now() + BROWSE_TIMEOUT;
+        let mut gone = false;
+        let mut call = |method: &str, params: Value| {
+            if gone {
+                return Asked::Failed;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.call(&server.inner.rpc, method, params, left, None) {
+                Ok(result) => Asked::Answer(result),
+                Err(Unanswered::Rpc(RpcError::Server { .. })) => Asked::Refused,
+                Err(Unanswered::Rpc(RpcError::Closed(_) | RpcError::Io(_))) => {
+                    gone = true;
+                    Asked::Failed
+                }
+                Err(_) => Asked::Failed,
+            }
+        };
+        let read = read(&mut call);
+        if gone {
+            self.reset_server(&server);
+        }
+        read.ok_or_else(|| unreadable.to_owned())
+    }
+
     fn fail_rpc(&self, server: &Arc<ServerSession>, err: RpcError, fallback: &str) -> TurnEnd {
         match err {
             RpcError::Server { message, data, .. } => {
@@ -781,9 +823,68 @@ impl Provider for CodexProvider {
             interrupt: true,
             steer: false,
             resume: true,
-            import: false,
+            import: true,
             accounts: false,
         }
+    }
+
+    fn external_sessions(
+        &self,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<Vec<ExternalSession>, String> {
+        let listed = self.browse(LIST_FAILED_TEXT, |call| {
+            codex_app::list_threads(call, Some(folder), limit)
+        })?;
+        let mut sessions = external::of_folder(listed, folder, now_ms());
+        external::newest_first(&mut sessions, limit);
+        Ok(sessions)
+    }
+
+    fn external_session(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<ExternalSession>, String> {
+        if account_id.is_some() || !is_session_id(native_id) {
+            return Ok(None);
+        }
+        let found = self.browse(LIST_FAILED_TEXT, |call| {
+            codex_app::find_thread(call, native_id, folder)
+        })?;
+        Ok(external::of_folder(found.into_iter().collect(), folder, now_ms()).pop())
+    }
+
+    fn external_messages(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExternalMessage>, String> {
+        if account_id.is_some() || !is_session_id(native_id) {
+            return Err(NOT_IN_FOLDER_TEXT.to_owned());
+        }
+        let said = self.browse(READ_FAILED_TEXT, |call| {
+            // Read only when the server's own record puts it in this folder.
+            match codex_app::find_thread(call, native_id, folder)? {
+                Some(_) => {
+                    codex_app::read_messages(call, native_id, limit, external::IMPORT_MESSAGE_CHARS)
+                        .map(Some)
+                }
+                None => Some(None),
+            }
+        })?;
+        let said = said.ok_or_else(|| NOT_IN_FOLDER_TEXT.to_owned())?;
+        Ok(said
+            .into_iter()
+            .map(|said| ExternalMessage {
+                from_owner: said.owner,
+                text: said.text,
+                at: said.at,
+            })
+            .collect())
     }
 
     fn models(&self, _account_id: Option<&str>) -> Vec<Model> {

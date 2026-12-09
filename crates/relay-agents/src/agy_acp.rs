@@ -688,7 +688,7 @@ fn stamp(seconds: i64) -> String {
 
 /// The seconds since 1970 of a written time: a date and a time of day, with or without
 /// fractions of a second, in UTC unless it ends in an offset.
-fn written_time(text: &str) -> Option<i64> {
+pub(crate) fn written_time(text: &str) -> Option<i64> {
     let text = text.trim();
     let bytes = text.as_bytes();
     if !text.is_ascii() || bytes.len() < 19 {
@@ -778,16 +778,25 @@ fn listed(row: &Value, own: &Path) -> Option<Listed> {
 /// The agent's own conversations on this computer, newest first, for `relay remote` to list.
 /// Empty when they cannot be read.
 pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
-    let Some(mut reader) = Reader::open(exe, env) else {
-        return Vec::new();
-    };
+    list(exe, env, &|_| true, LISTED).unwrap_or_default()
+}
+
+/// The conversations `keep` takes, newest first, at most `limit`: `keep` is asked before any
+/// is left out for the limit. `None` when the list cannot be read whole.
+pub(crate) fn list(
+    exe: &Path,
+    env: Env,
+    keep: &dyn Fn(&Listed) -> bool,
+    limit: usize,
+) -> Option<Vec<Listed>> {
+    let mut reader = Reader::open(exe, env)?;
     if reader
         .can
         .pointer("/sessionCapabilities/list")
         .is_none_or(Value::is_null)
     {
         reader.close(true);
-        return Vec::new();
+        return None;
     }
     let mut rows: Vec<Listed> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -803,6 +812,7 @@ pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
         };
         for row in page["sessions"].as_array().into_iter().flatten() {
             if let Some(row) = listed(row, &reader.dir)
+                && keep(&row)
                 && !rows.iter().any(|known| known.id == row.id)
             {
                 rows.push(row);
@@ -821,18 +831,21 @@ pub fn sessions(exe: &Path, env: Env) -> Vec<Listed> {
     // The agent's order is not by time, so a part of the list could lack the newest ones
     // and still look whole: it is not shown.
     if !whole {
-        return Vec::new();
+        return None;
     }
     // One format, so the order of the text is the order in time; no time sorts last.
     rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    rows.truncate(LISTED);
-    rows
+    rows.truncate(limit);
+    Some(rows)
 }
 
 /// The messages of a conversation, put together from the updates the agent sends again
 /// when it is loaded. Only the last ones are kept.
-#[derive(Default)]
 struct Replay {
+    /// How many messages are kept: the last ones.
+    most: usize,
+    /// How many characters of each are kept.
+    chars: usize,
     messages: VecDeque<(&'static str, String)>,
     /// How many characters the last message has.
     length: usize,
@@ -843,6 +856,17 @@ struct Replay {
 }
 
 impl Replay {
+    fn new(most: usize, chars: usize) -> Self {
+        Self {
+            most,
+            chars,
+            messages: VecDeque::new(),
+            length: 0,
+            piece_of: None,
+            closed: false,
+        }
+    }
+
     /// Takes one `session/update`. Text of the user and of the agent is kept; the agent's
     /// thoughts and tool calls only end the message before them.
     fn take(&mut self, update: &Value) {
@@ -869,14 +893,14 @@ impl Replay {
                 return;
             }
             self.messages.push_back((role, String::new()));
-            if self.messages.len() > MESSAGES {
+            if self.messages.len() > self.most {
                 self.messages.pop_front();
             }
             self.length = 0;
             self.closed = false;
         }
         self.piece_of = piece_of;
-        let room = MESSAGE - self.length;
+        let room = self.chars.saturating_sub(self.length);
         if let Some((_, message)) = self.messages.back_mut() {
             message.extend(text.chars().take(room));
             self.length += text.chars().take(room).count();
@@ -898,6 +922,17 @@ impl Replay {
 /// The conversation is loaded, not resumed with a prompt: the agent sends its history and
 /// answers, and nothing is asked of the model or written to the conversation.
 pub fn transcript(exe: &Path, env: Env, id: &str) -> Option<Vec<(String, String)>> {
+    transcript_last(exe, env, id, MESSAGES, MESSAGE)
+}
+
+/// The same, at most the last `most` messages, each at most `chars` characters long.
+pub(crate) fn transcript_last(
+    exe: &Path,
+    env: Env,
+    id: &str,
+    most: usize,
+    chars: usize,
+) -> Option<Vec<(String, String)>> {
     if !is_session_id(id) {
         return None;
     }
@@ -906,7 +941,7 @@ pub fn transcript(exe: &Path, env: Env, id: &str) -> Option<Vec<(String, String)
         reader.close(true);
         return None;
     }
-    let mut replay = Replay::default();
+    let mut replay = Replay::new(most, chars);
     // A folder must be named. The agent's own one is: the conversation keeps its folder,
     // and no turn runs here that would work in this one.
     let params = json!({

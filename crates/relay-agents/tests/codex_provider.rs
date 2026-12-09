@@ -18,7 +18,8 @@ use relay_agents::model::{
     ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
-    ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    ApprovalAnswer, ExternalMessage, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile,
+    TurnRequest,
 };
 use relay_agents::providers::codex::CodexProvider;
 use relay_agents::providers::provider_env;
@@ -152,6 +153,28 @@ thread_counter = 0
 turn_counter = 0
 server_req_counter = 0
 
+# The conversations Codex keeps on this computer: `threads.json` in the log's folder, each with
+# its `turns` (newest last). `thread/list` pages them newest first and ignores the `cwd` filter,
+# so the client's own check of the folder is what is tested.
+def stored_threads():
+    try:
+        with open(os.path.join(root, "threads.json")) as f:
+            return json.load(f)
+    except OSError:
+        return []
+
+def page_of(rows, params, default_limit):
+    limit = params.get("limit") or default_limit
+    start = int(params.get("cursor") or 0)
+    nxt = str(start + limit) if start + limit < len(rows) else None
+    return rows[start:start + limit], nxt
+
+def stored_thread(tid):
+    for t in stored_threads():
+        if t["id"] == tid:
+            return t
+    return None
+
 def next_req_id(prefix=None):
     global server_req_counter
     server_req_counter += 1
@@ -246,6 +269,30 @@ while True:
                 "nextCursor": None,
             },
         })
+        continue
+
+    if method == "thread/list":
+        rows = sorted(stored_threads(), key=lambda t: -t.get("updatedAt", 0))
+        page, nxt = page_of(rows, params, 50)
+        send({"id": req_id, "result": {"data": [{**t, "turns": []} for t in page], "nextCursor": nxt}})
+        continue
+
+    if method == "thread/read":
+        t = stored_thread(params.get("threadId"))
+        if t is None:
+            send({"id": req_id, "error": {"code": -32600, "message": "thread not found"}})
+        else:
+            send({"id": req_id, "result": {"thread": t if params.get("includeTurns") else {**t, "turns": []}}})
+        continue
+
+    if method == "thread/turns/list":
+        t = stored_thread(params.get("threadId"))
+        if t is None:
+            send({"id": req_id, "error": {"code": -32600, "message": "thread not found"}})
+            continue
+        turns = list(reversed(t.get("turns", []))) if params.get("sortDirection") == "desc" else t.get("turns", [])
+        page, nxt = page_of(turns, params, 10)
+        send({"id": req_id, "result": {"data": page, "nextCursor": nxt, "backwardsCursor": None}})
         continue
 
     if method == "thread/start":
@@ -910,7 +957,7 @@ fn capabilities_and_models_match_spec() {
     assert!(caps.interrupt);
     assert!(!caps.steer);
     assert!(caps.resume);
-    assert!(!caps.import);
+    assert!(caps.import);
     assert!(!caps.accounts);
 
     // Constructing the provider must not have started the server yet.
@@ -2787,4 +2834,315 @@ fn a_command_approval_shows_the_extra_permissions_it_asks_for() {
         "curl example.com\nFolder: /tmp\n\nAlso asks for these permissions:\n{\n  \"network\": {\n    \"enabled\": true\n  }\n}\n\nnetworkApprovalContext: {\"host\":\"example.com\",\"protocol\":\"https\"}\nenvironmentId: env-1\nreason: fetch the page"
     );
     provider.shutdown();
+}
+
+// ---- Sessions started elsewhere (B4a) ----
+
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A stored Codex thread with `turns` turns of one owner message and one answer each.
+fn stored_thread(
+    id: &str,
+    cwd: &str,
+    name: Option<&str>,
+    preview: &str,
+    updated: i64,
+    turns: usize,
+) -> Value {
+    let turns: Vec<Value> = (0..turns)
+        .map(|n| {
+            json!({
+                "id": format!("{id}-turn-{n}"),
+                "status": "completed",
+                "startedAt": 1_000 + n as i64,
+                "items": [
+                    {"type": "userMessage", "id": format!("u{n}"), "content": [
+                        {"type": "text", "text": format!("ask {n}"), "text_elements": []},
+                        {"type": "localImage", "path": "/tmp/x.png"},
+                    ]},
+                    {"type": "commandExecution", "id": format!("c{n}"), "command": "ls"},
+                    {"type": "agentMessage", "id": format!("a{n}"), "text": format!("  answer {n}  ")},
+                ],
+            })
+        })
+        .collect();
+    json!({
+        "id": id, "cwd": cwd, "name": name, "preview": preview, "updatedAt": updated,
+        "createdAt": 1, "turns": turns,
+    })
+}
+
+impl Harness {
+    fn write_threads(&self, threads: &[Value]) {
+        std::fs::write(
+            self.root().join("threads.json"),
+            serde_json::to_string(threads).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn sessions_started_elsewhere_are_listed_for_the_folder_only_and_read_back_in_order() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let work = h.work.to_string_lossy().into_owned();
+    let other = h.root().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let link = h.root().join("work-link");
+    std::os::unix::fs::symlink(&h.work, &link).unwrap();
+    let now = unix_seconds();
+
+    // 120 newer threads of another folder come first: the folder is kept before the limit.
+    let mut threads: Vec<Value> = (0..120)
+        .map(|n| {
+            stored_thread(
+                &format!("other-{n}"),
+                &other.to_string_lossy(),
+                None,
+                "elsewhere",
+                now - n,
+                0,
+            )
+        })
+        .collect();
+    threads.push(stored_thread(
+        "t-live",
+        &work,
+        None,
+        "  First words\n of it ",
+        now - 200,
+        12,
+    ));
+    threads.push(stored_thread(
+        "t-linked",
+        &link.to_string_lossy(),
+        Some("Through a link"),
+        "ignored",
+        now - 400,
+        1,
+    ));
+    threads.push(stored_thread(
+        "t-named",
+        &work,
+        Some("Named"),
+        "x",
+        now - 9_000,
+        1,
+    ));
+    threads.push(stored_thread(
+        "t-relative",
+        "work",
+        None,
+        "rel",
+        now - 300,
+        1,
+    ));
+    threads.push(stored_thread("bad id!", &work, None, "bad", now - 300, 1));
+    h.write_threads(&threads);
+
+    let provider = h.provider();
+    assert!(provider.capabilities().import);
+
+    let all = provider.external_sessions(&h.work, 50).unwrap();
+    let ids: Vec<&str> = all.iter().map(|s| s.native_id.as_str()).collect();
+    assert_eq!(ids, ["t-live", "t-linked", "t-named"]);
+    assert_eq!(all[0].title, "First words of it");
+    assert_eq!(all[0].updated_at, (now - 200) * 1000);
+    assert!(all.iter().all(|s| s.account_id.is_none() && !s.live));
+    assert_eq!(all[1].title, "Through a link");
+    assert_eq!(all[2].title, "Named");
+
+    let two = provider.external_sessions(&h.work, 2).unwrap();
+    assert_eq!(
+        two.iter().map(|s| s.native_id.as_str()).collect::<Vec<_>>(),
+        ["t-live", "t-linked"]
+    );
+    // The folder went to the server as its filter.
+    let lists: Vec<Value> = h
+        .sent()
+        .into_iter()
+        .filter(|m| m["method"] == "thread/list")
+        .collect();
+    assert!(lists.len() >= 2, "the client must page past other folders");
+    assert_eq!(lists[0]["params"]["cwd"], json!([work]));
+    assert_eq!(lists[0]["params"]["sortKey"], "updated_at");
+
+    // Found again only for its own folder.
+    assert_eq!(
+        provider
+            .external_session(&h.work, "t-named", None)
+            .unwrap()
+            .map(|s| s.title),
+        Some("Named".to_owned())
+    );
+    assert_eq!(
+        provider.external_session(&h.work, "other-3", None).unwrap(),
+        None
+    );
+    assert_eq!(
+        provider
+            .external_session(&h.work, "t-missing", None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        provider
+            .external_session(&h.work, "t-named", Some("acct"))
+            .unwrap(),
+        None
+    );
+
+    // The last messages, oldest first, across pages of turns; only the words, trimmed.
+    let said = provider
+        .external_messages(&h.work, "t-live", None, 3)
+        .unwrap();
+    assert_eq!(
+        said,
+        vec![
+            ExternalMessage {
+                from_owner: false,
+                text: "answer 10".to_owned(),
+                at: Some(1_010_000),
+            },
+            ExternalMessage {
+                from_owner: true,
+                text: "ask 11".to_owned(),
+                at: Some(1_011_000),
+            },
+            ExternalMessage {
+                from_owner: false,
+                text: "answer 11".to_owned(),
+                at: Some(1_011_000),
+            },
+        ]
+    );
+    assert_eq!(
+        provider
+            .external_messages(&h.work, "t-live", None, 500)
+            .unwrap()
+            .len(),
+        24
+    );
+    // Another folder's conversation is not read.
+    assert!(
+        provider
+            .external_messages(&h.work, "other-1", None, 10)
+            .is_err()
+    );
+
+    // A conversation written to a moment ago looks open elsewhere.
+    h.write_threads(&[stored_thread("t-now", &work, None, "now", now, 0)]);
+    let live = provider.external_sessions(&h.work, 50).unwrap();
+    assert!(live[0].live);
+    provider.shutdown();
+}
+
+#[test]
+fn an_imported_codex_session_continues_in_place_on_the_next_message() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let now = unix_seconds();
+    h.write_threads(&[stored_thread(
+        "t-import",
+        &h.work.to_string_lossy(),
+        Some("Started in a terminal"),
+        "x",
+        now - 3_600,
+        2,
+    )]);
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(store_dir.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, Arc::new(h.provider()));
+    let engine = Engine::new(store, providers).unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let project = engine.add_project(&h.work).unwrap();
+
+    let listed = engine
+        .call(
+            &Caller::Desktop,
+            "external.list",
+            json!({ "projectId": project.id }),
+        )
+        .unwrap();
+    assert_eq!(listed["failed"], json!([]));
+    assert_eq!(listed["sessions"][0]["nativeId"], "t-import");
+    assert_eq!(listed["sessions"][0]["title"], "Started in a terminal");
+
+    let thread = engine
+        .call(
+            &Caller::Desktop,
+            "thread.import",
+            json!({ "projectId": project.id, "agent": "codex", "nativeId": "t-import" }),
+        )
+        .unwrap()["thread"]
+        .clone();
+    let thread: Thread = serde_json::from_value(thread).unwrap();
+    assert_eq!(thread.title, "Started in a terminal");
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 50))
+        .unwrap();
+    let texts: Vec<String> = items
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::UserMessage { text, .. } => format!("owner: {text}"),
+            ItemKind::AssistantMessage { text, .. } => format!("agent: {text}"),
+            ItemKind::Notice { code, .. } => format!("notice: {code}"),
+            other => panic!("unexpected item {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "owner: ask 0",
+            "agent: answer 0",
+            "owner: ask 1",
+            "agent: answer 1",
+            "notice: imported"
+        ]
+    );
+
+    engine
+        .send(
+            &thread.id,
+            NewMessage {
+                id: "after-import".to_owned(),
+                text: "carry on".to_owned(),
+                attachments: Vec::new(),
+                options: None,
+                device: None,
+            },
+        )
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("the turn after the import did not end");
+        let env = sub.recv_timeout(left).unwrap();
+        if let relay_agents::model::Op::ThreadUpsert { thread: t } = &env.op
+            && t.id == thread.id
+            && t.turn == 1
+            && t.state == ThreadState::Idle
+        {
+            break;
+        }
+    }
+    let sent = h.sent();
+    assert!(sent.iter().all(|m| m["method"] != "thread/start"));
+    let resumes: Vec<&Value> = sent
+        .iter()
+        .filter(|m| m["method"] == "thread/resume")
+        .collect();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0]["params"]["threadId"], "t-import");
+    let turn = sent.iter().find(|m| m["method"] == "turn/start").unwrap();
+    assert_eq!(turn["params"]["threadId"], "t-import");
+    engine.shutdown();
 }
