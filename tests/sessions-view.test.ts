@@ -23,6 +23,7 @@ import { sortThreads } from "../src/sessions/lib/threads";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
 import { demoSwatch } from "../src/sessions/client/demo-images";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
+import { png } from "./image-bytes";
 import { i18nValue } from "./i18n";
 import { makeStorage, mountRadixDom } from "./radix-dom";
 import { PROJECT_DEFAULTS_STORAGE_KEY } from "../src/sessions/lib/pickers";
@@ -108,6 +109,7 @@ function makeAgent(agent: AgentInfo["agent"]): AgentInfo {
         { mode: "edit", by: "none" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,
@@ -877,7 +879,8 @@ test("Enter sends, Shift+Enter does not, Send stays enabled while a turn runs to
     assert.equal(textarea()!.value, "Too big message");
     assert.equal(
       textOf(find(container, (n) => attr(n, "data-slot") === "composer-error")),
-      "Message text must be between 1 and 20000 characters.",
+      // The engine's sentence, in the page's words.
+      "A message can have 1 to 20,000 characters.",
     );
     // Nothing new added to the queue.
     assert.equal(
@@ -986,6 +989,7 @@ test("scrolling keeps bottom in view when at bottom, and stays put with Jump to 
         type: "approval",
         tool: "bash",
         detail: "echo hi",
+        diffs: [],
         options: [{ id: "o1", choice: "allow-once" }],
         createdAt: NOW,
         updatedAt: NOW,
@@ -1015,6 +1019,7 @@ test("scrolling keeps bottom in view when at bottom, and stays put with Jump to 
         type: "approval",
         tool: "bash",
         detail: "rm -rf /tmp/demo",
+        diffs: [],
         options: [{ id: "o2", choice: "allow-once" }],
         createdAt: NOW,
         updatedAt: NOW,
@@ -1265,6 +1270,7 @@ test("queued row renders under the approval bar as three chips plus '+n more' op
     type: "approval",
     tool: "bash",
     detail: "npm test",
+    diffs: [],
     options: [
       { id: "allow-once", choice: "allow-once" },
       { id: "deny", choice: "deny" },
@@ -2269,17 +2275,9 @@ const pngFile = (name: string, index = 0) =>
   });
 const bytesFile = (name: string, bytes: Uint8Array, type = "image/png") =>
   new File([new Uint8Array(bytes)], name, { type });
-/** A PNG whose header says `width` × `height`, without the picture. */
-function pngHeader(width: number, height: number) {
-  const bytes = new Uint8Array(33);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
-  bytes.set([0x49, 0x48, 0x44, 0x52], 12);
-  new DataView(bytes.buffer).setUint32(16, width);
-  new DataView(bytes.buffer).setUint32(20, height);
-  return bytes;
-}
-const pngHeaderFile = (name: string, width: number, height: number) =>
-  bytesFile(name, pngHeader(width, height));
+/** A PNG of `width` × `height`, whole as the engine reads it, its picture data filler. */
+const pngSizedFile = (name: string, width: number, height: number) =>
+  bytesFile(name, png(width, height));
 const animatedGif = () => {
   const frame = [
     0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44,
@@ -2911,7 +2909,8 @@ test("continue a session: Up, Down and Enter choose; Already here opens that thr
     await h.key("Enter");
     assert.equal(
       textOf(h.slot("continue-refusal")!),
-      "This session is already a thread here (t-9).",
+      // The engine's sentence, in the page's words.
+      "This session is already here.",
     );
     assert.equal(attr(h.slot("continue-refusal")!, "role"), "status");
     assert.ok(h.dialog());
@@ -3105,11 +3104,11 @@ test("images: each refusal has its own line, the engine's included, and more tha
         new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'),
       ),
       bytesFile("moving.gif", animatedGif(), "image/gif"),
-      pngHeaderFile("wide.png", 9_000, 10),
+      pngSizedFile("wide.png", 9_000, 10),
     ]);
     await h.pick([
-      pngHeaderFile("huge.png", 7_000, 7_000),
-      bytesFile("cut.png", pngHeader(1, 1).slice(0, 20)),
+      pngSizedFile("huge.png", 7_000, 7_000),
+      bytesFile("cut.png", png(1, 1).slice(0, 20)),
     ]);
     const sixMb = new Uint8Array(6 * 1024 * 1024);
     sixMb.set(demoSwatch(0, 4));

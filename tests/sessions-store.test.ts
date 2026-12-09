@@ -78,6 +78,7 @@ function makeAgent(agent: AgentInfo["agent"]): AgentInfo {
         { mode: "edit", by: "none" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,
@@ -181,12 +182,14 @@ test("applies live operations in order and ignores envelopes at or below the cur
     {
       epoch: "e1",
       seq: 4,
+      prev: 3,
       op: "thread-upsert",
       thread: makeThread("t1", "p1", { title: "Stale 4" }),
     },
     {
       epoch: "e1",
       seq: 5,
+      prev: 4,
       op: "thread-upsert",
       thread: makeThread("t1", "p1", { title: "Stale 5" }),
     },
@@ -199,12 +202,14 @@ test("applies live operations in order and ignores envelopes at or below the cur
     {
       epoch: "e1",
       seq: 6,
+      prev: 5,
       op: "thread-upsert",
       thread: makeThread("t1", "p1", { title: "Updated 6" }),
     },
     {
       epoch: "e1",
       seq: 7,
+      prev: 6,
       op: "project-upsert",
       project: makeProject("p2", "beta"),
     },
@@ -219,6 +224,7 @@ test("applies live operations in order and ignores envelopes at or below the cur
     {
       epoch: "e1",
       seq: 7,
+      prev: 6,
       op: "item-append",
       threadId: "t1",
       itemId: "i1",
@@ -228,6 +234,7 @@ test("applies live operations in order and ignores envelopes at or below the cur
     {
       epoch: "e1",
       seq: 8,
+      prev: 7,
       op: "item-append",
       threadId: "t1",
       itemId: "i1",
@@ -244,7 +251,7 @@ test("applies live operations in order and ignores envelopes at or below the cur
   store.dispose();
 });
 
-test("a jump in seq without prev is applied and does not resync", async () => {
+test("a jump in seq whose prev is the cursor is applied and does not resync", async () => {
   const script = scriptedClient();
   let stateGets = 0;
   let threadOpens = 0;
@@ -290,12 +297,14 @@ test("a jump in seq without prev is applied and does not resync", async () => {
     {
       epoch: "e1",
       seq: 25,
+      prev: 10,
       op: "thread-upsert",
       thread: makeThread("t1", "p1", { title: "jumped-25" }),
     },
     {
       epoch: "e1",
       seq: 40,
+      prev: 25,
       op: "item-append",
       threadId: "t1",
       itemId: "i1",
@@ -731,6 +740,7 @@ test("ignores item.append for an unknown item without crashing or resyncing", as
     {
       epoch: "e1",
       seq: 2,
+      prev: 1,
       op: "item-append",
       threadId: "t1",
       itemId: "does-not-exist",
@@ -749,6 +759,7 @@ test("ignores item.append for an unknown item without crashing or resyncing", as
     {
       epoch: "e1",
       seq: 3,
+      prev: 2,
       op: "item-upsert",
       item: {
         id: "does-not-exist",
@@ -838,6 +849,7 @@ test("send shows a pending message with a UUID and replaces it when the stored u
     {
       epoch: "e1",
       seq: 2,
+      prev: 1,
       op: "item-upsert",
       item: {
         id: "user-item-1",
@@ -889,6 +901,7 @@ test("failed send records the error on the pending entry and retry reuses the ex
       {
         epoch: "e1",
         seq: 2,
+        prev: 1,
         op: "item-upsert",
         item: {
           id: "u1",
@@ -1592,6 +1605,7 @@ function changesScript(initialState: Thread["state"]) {
         {
           epoch: "e1",
           seq,
+          prev: seq - 1,
           op: "thread-upsert",
           thread: makeThread("t1", "p1", { state, turn: 1 }),
         },
@@ -1603,6 +1617,7 @@ function changesScript(initialState: Thread["state"]) {
         {
           epoch: "e1",
           seq,
+          prev: seq - 1,
           op: "item-upsert",
           item: editStep(id, "t1", seq),
         },
@@ -1830,8 +1845,8 @@ test("images: the open thread's cache never drops a held image, drops the ones l
       data: png(id.charCodeAt(0)),
     };
   });
-  // Room for two images' data addresses, not three.
-  const one = `data:image/png;base64,${png(1)}`.length;
+  // Room for two images' bytes, not three.
+  const one = 3_000;
   const store = createSessionsStore(script.client, {
     imageCacheBytes: one * 2 + 10,
   });
@@ -2084,12 +2099,14 @@ test("limits: the page loads what is known without a refresh, a limits-changed o
       {
         epoch: "e1",
         seq: 6,
+        prev: 5,
         op: "limits-changed",
         limits: limitsEntry("a2", 91, { stale: true }),
       },
       {
         epoch: "e1",
         seq: 7,
+        prev: 6,
         op: "limits-changed",
         limits: { agent: "codex", source: "cli", windows: [], stale: false },
       },
@@ -2114,6 +2131,7 @@ test("limits: the page loads what is known without a refresh, a limits-changed o
       {
         epoch: "e1",
         seq: 7,
+        prev: 6,
         op: "limits-changed",
         limits: limitsEntry("a2", 5),
       },
@@ -2188,6 +2206,7 @@ test("limits: an operation that arrives while a request is on its way is not und
       {
         epoch: "e1",
         seq: 6,
+        prev: 5,
         op: "limits-changed",
         limits: limitsEntry("a2", 77),
       },
@@ -2475,6 +2494,7 @@ test("unread: the thread in view is marked read after a second, not before; leav
       {
         epoch: "e1",
         seq: 6,
+        prev: 5,
         op: "thread-upsert",
         thread: makeThread("t2", "p1", { unread: false }),
       },
@@ -2485,6 +2505,7 @@ test("unread: the thread in view is marked read after a second, not before; leav
       {
         epoch: "e1",
         seq: 7,
+        prev: 6,
         op: "thread-upsert",
         thread: makeThread("t2", "p1", { unread: true }),
       },
@@ -2568,7 +2589,7 @@ test("open at an item: the page around it; an engine that refuses `around` gets 
 
     // A live item newer than the window is not drawn after it (it comes with Show later).
     script.push([
-      { epoch: "e1", seq: 6, op: "item-upsert", item: message(51) },
+      { epoch: "e1", seq: 6, prev: 5, op: "item-upsert", item: message(51) },
     ]);
     assert.equal(store.getSnapshot().openThread!.items.length, 4);
 

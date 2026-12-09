@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, Info } from "lucide-react";
-import type { Item } from "../../../shared/sessions";
+import type { Agent, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
-import type { T } from "@/data/i18n";
-import { formatDuration, isImageOnly, noticeText } from "../lib/timeline";
+import { useI18n, type T } from "@/data/i18n";
+import { engineText, noticeText } from "../lib/engine-text";
+import { formatDuration, isImageOnly } from "../lib/timeline";
 import type { PendingMessage } from "../store";
 import { SessionSpinner } from "./StateMark";
 
 export function NoticeRow({
   item,
+  agent,
   t,
 }: {
   item: Extract<Item, { type: "notice" }>;
+  /** The thread's agent, which an import's notice names. */
+  agent: Agent;
   t: T;
 }) {
-  const text = noticeText(item, t);
+  const text = noticeText(item, t, agent);
   if (item.level === "error") {
     return (
       <div
@@ -61,6 +65,7 @@ export function PendingRow({
   onRetry: () => void;
   t: T;
 }) {
+  const { language } = useI18n();
   return (
     <div className="flex justify-end">
       <div className="max-w-[85%] rounded-lg border border-dashed border-border bg-muted/60 px-3.5 py-2.5">
@@ -77,7 +82,7 @@ export function PendingRow({
         {entry.status === "failed" && (
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <span role="alert" className="text-xs text-crit">
-              {entry.error}
+              {entry.error && engineText(entry.error, t, language)}
             </span>
             <Button type="button" variant="outline" size="xs" onClick={onRetry}>
               {t("sessions.retry")}

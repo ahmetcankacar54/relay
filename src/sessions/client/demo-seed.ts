@@ -218,6 +218,7 @@ export function seedDemoData(
       type: "approval",
       tool: "read",
       detail: "migrations/004.sql",
+      diffs: [],
       options: [
         { id: "allow-once", choice: "allow-once" },
         { id: "deny", choice: "deny" },
@@ -253,6 +254,7 @@ export function seedDemoData(
       type: "approval",
       tool: "bash",
       detail: "sqlite3 relay.db < migrations/004.sql",
+      diffs: [],
       options: [
         { id: "allow-once", choice: "allow-once" },
         { id: "allow-session", choice: "allow-session" },

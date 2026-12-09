@@ -15,6 +15,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { useI18n, type T } from "@/data/i18n";
+import { engineText } from "../lib/engine-text";
 import { ApprovalCard } from "./ApprovalCard";
 import { accessModeLabel, failureBannerText } from "./labels";
 import { QuestionCard } from "./QuestionCard";
@@ -223,7 +224,7 @@ export function ComposerDock({
                 className="size-4 shrink-0 text-crit"
               />
               <span className="min-w-0 break-words text-xs text-crit">
-                {actionError.message}
+                {engineText(actionError.message, t, language)}
               </span>
             </Banner>
           </div>

@@ -172,23 +172,3 @@ export function formatWorkSummary(
   }
   return t("sessions.roleThinking");
 }
-
-/**
- * Localizes known notice codes in the page's own words; only an unknown code falls back
- * to the engine's English text.
- */
-export function noticeText(
-  item: Extract<Item, { type: "notice" }>,
-  t: T,
-): string {
-  switch (item.code) {
-    case "stopped":
-      return t("sessions.noticeStopped");
-    case "not-allowed":
-      return t("sessions.noticeNotAllowed");
-    case "compacted":
-      return t("sessions.noticeCompacted");
-    default:
-      return item.text;
-  }
-}

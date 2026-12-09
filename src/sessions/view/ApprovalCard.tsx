@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { engineText } from "../lib/engine-text";
 import { ApprovalDialog } from "./ApprovalDialog";
 import {
   ApprovalActions,
@@ -48,7 +49,7 @@ export function ApprovalCard({
   projectPath,
   homeDir,
 }: ApprovalCardProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const isWaiting = item.status === "in-progress";
   const guard = useClickGuard(item.id, isWaiting);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -222,7 +223,7 @@ export function ApprovalCard({
           data-slot="approval-error"
           className="mt-1 px-1 text-2xs text-muted-foreground"
         >
-          {error}
+          {engineText(error, t, language)}
         </p>
       )}
 

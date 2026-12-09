@@ -85,6 +85,7 @@ function makeAgent(): AgentInfo {
         { mode: "full", by: "none" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,

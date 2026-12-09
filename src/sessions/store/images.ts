@@ -2,19 +2,57 @@
 // the view and kept in memory for that thread only. A tile holds its image while it is near the
 // view; an image someone holds is never dropped. Past the byte budget, the images nobody holds go,
 // the one used longest ago first, and load again when they are needed.
+//
+// A tile draws a thumbnail: a copy scaled once per image to the tile's size, on a canvas, made
+// from the bytes off the page's main thread. The full picture (a `data:` address) is drawn only by
+// the larger view: a photo of 8 megapixels decoded and drawn at full size in every tile is what
+// made a thread of such photos stall as it scrolled.
 
-import { base64ToBytes, imageDataUrl } from "../lib/images";
+import {
+  IMAGE_MIME,
+  base64ToBytes,
+  detectImageType,
+  imageDataUrl,
+} from "../lib/images";
 import type { SessionsClient } from "../client/types";
 
-/** What the open thread's images may hold in memory, counted as the `data:` addresses' length. */
+/** What the open thread's images may hold in memory: their bytes and their thumbnails' pixels. */
 export const IMAGE_CACHE_BYTES = 30 * 1024 * 1024;
 
 /** At most this many `attachment.get` calls on their way at once (an answer can be 14 MB). */
 export const IMAGE_LOADS_AT_ONCE = 2;
 
+/** The longest side of a tile's picture, in CSS pixels. */
+export const THUMBNAIL_SIDE = 120;
+
+/** An image's picture scaled to its tile: `canvas` in device pixels, drawn at `width` × `height`. */
+export interface ImageThumbnail {
+  canvas: HTMLCanvasElement;
+  /** In CSS pixels. */
+  width: number;
+  height: number;
+}
+
+/** Makes an image's thumbnail from its bytes; nothing when the picture cannot be decoded. */
+export type ThumbnailMaker = (
+  bytes: Uint8Array,
+) => Promise<ImageThumbnail | undefined>;
+
 export type MessageImage =
   | { status: "loading" }
-  | { status: "ready"; name: string; url: string }
+  | {
+      status: "ready";
+      name: string;
+      /**
+       * The full picture as a `data:` address, made the first time it is asked for: by the larger
+       * view, or by a tile where there is no thumbnail.
+       */
+      picture: () => string;
+      /** What a tile draws; absent where none could be made (the tile draws `picture`). */
+      thumbnail?: ImageThumbnail;
+      /** How many bytes the image has. */
+      bytes: number;
+    }
   | { status: "failed"; name?: string };
 
 export interface DrawnSize {
@@ -42,14 +80,64 @@ export interface ImageCache {
   loading(): number;
 }
 
+/**
+ * A thumbnail from an image's bytes: decoded and scaled by the browser away from the main thread
+ * (`createImageBitmap` from a `Blob`, which has no address), then drawn once on a canvas of the
+ * tile's size in device pixels.
+ */
+export async function makeImageThumbnail(
+  bytes: Uint8Array,
+): Promise<ImageThumbnail | undefined> {
+  const type = detectImageType(bytes);
+  if (!type) return undefined;
+  const full = await createImageBitmap(
+    new Blob([bytes as Uint8Array<ArrayBuffer>], { type: IMAGE_MIME[type] }),
+  );
+  try {
+    const fit = Math.min(1, THUMBNAIL_SIDE / Math.max(full.width, full.height));
+    const width = Math.max(1, Math.round(full.width * fit));
+    const height = Math.max(1, Math.round(full.height * fit));
+    const scale = Math.min(3, Math.max(1, globalThis.devicePixelRatio || 1));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(full.width, Math.round(width * scale));
+    canvas.height = Math.min(full.height, Math.round(height * scale));
+    const small = await createImageBitmap(full, {
+      resizeWidth: canvas.width,
+      resizeHeight: canvas.height,
+      resizeQuality: "medium",
+    });
+    try {
+      const context = canvas.getContext("2d");
+      if (!context) return undefined;
+      context.drawImage(small, 0, 0, canvas.width, canvas.height);
+    } finally {
+      small.close();
+    }
+    return { canvas, width, height };
+  } finally {
+    full.close();
+  }
+}
+
+/** Thumbnails where the page can make them: a browser with `createImageBitmap` and a canvas. */
+function defaultThumbnailMaker(): ThumbnailMaker | undefined {
+  return typeof createImageBitmap === "function" &&
+    typeof document !== "undefined"
+    ? makeImageThumbnail
+    : undefined;
+}
+
 export function createImageCache({
   client,
   maxBytes = IMAGE_CACHE_BYTES,
   loadsAtOnce = IMAGE_LOADS_AT_ONCE,
+  makeThumbnail = defaultThumbnailMaker(),
 }: {
   client: SessionsClient;
   maxBytes?: number;
   loadsAtOnce?: number;
+  /** Where none is given and none can be made, a tile draws the full picture. */
+  makeThumbnail?: ThumbnailMaker;
 }): ImageCache {
   /** In the order they were last used, oldest first. */
   const entries = new Map<string, MessageImage>();
@@ -68,7 +156,11 @@ export function createImageCache({
   }
 
   function sizeOf(entry: MessageImage | undefined): number {
-    return entry?.status === "ready" ? entry.url.length : 0;
+    if (entry?.status !== "ready") return 0;
+    const thumbnail = entry.thumbnail?.canvas;
+    return (
+      entry.bytes + (thumbnail ? thumbnail.width * thumbnail.height * 4 : 0)
+    );
   }
 
   function isHeld(id: string): boolean {
@@ -103,6 +195,35 @@ export function createImageCache({
     return dropped;
   }
 
+  /** What an answer of `attachment.get` makes of an image: its picture, and its thumbnail. */
+  async function settle(
+    attachment: { name?: unknown } | undefined,
+    data: unknown,
+  ): Promise<MessageImage> {
+    const name =
+      typeof attachment?.name === "string" ? attachment.name : undefined;
+    const decoded = typeof data === "string" ? base64ToBytes(data) : undefined;
+    const failed: MessageImage = {
+      status: "failed",
+      ...(name !== undefined ? { name } : {}),
+    };
+    // Drawn only from bytes the page holds, with the type they say they are.
+    if (!decoded || !detectImageType(decoded) || name === undefined) {
+      return failed;
+    }
+    let url: string | undefined;
+    const ready = {
+      status: "ready" as const,
+      name,
+      bytes: decoded.length,
+      picture: () => (url ??= imageDataUrl(decoded) ?? ""),
+    };
+    if (!makeThumbnail) return ready;
+    // Where the browser could not make one, the tile draws the full picture, as it would without.
+    const thumbnail = await makeThumbnail(decoded).catch(() => undefined);
+    return thumbnail ? { ...ready, thumbnail } : ready;
+  }
+
   function pump(): void {
     while (inFlight < loadsAtOnce && waiting.length > 0) {
       const id = waiting.shift()!;
@@ -116,40 +237,24 @@ export function createImageCache({
       }
       inFlight += 1;
       const startedIn = generation;
-      client.call("attachment.get", { id }).then(
-        ({ attachment, data }) => {
+      // The thumbnail is made within the load's turn: at most `loadsAtOnce` pictures are decoded
+      // at once.
+      client
+        .call("attachment.get", { id })
+        .then(
+          ({ attachment, data }) => settle(attachment, data),
+          (): MessageImage => ({ status: "failed" }),
+        )
+        .then((entry) => {
           if (generation !== startedIn) return;
           inFlight -= 1;
           if (entries.has(id)) {
-            const name =
-              typeof attachment?.name === "string"
-                ? attachment.name
-                : undefined;
-            const decoded =
-              typeof data === "string" ? base64ToBytes(data) : undefined;
-            // Drawn only from bytes the page holds, with the type they say they are.
-            const url = decoded ? imageDataUrl(decoded) : undefined;
-            put(
-              id,
-              url && name !== undefined
-                ? { status: "ready", name, url }
-                : { status: "failed", ...(name !== undefined ? { name } : {}) },
-            );
+            put(id, entry);
             trim();
             notify();
           }
           pump();
-        },
-        () => {
-          if (generation !== startedIn) return;
-          inFlight -= 1;
-          if (entries.has(id)) {
-            put(id, { status: "failed" });
-            notify();
-          }
-          pump();
-        },
-      );
+        });
     }
   }
 

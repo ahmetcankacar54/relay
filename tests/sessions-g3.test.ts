@@ -95,6 +95,7 @@ function makeAgent(agent: AgentInfo["agent"] = "claude"): AgentInfo {
         { mode: "full", by: "none" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,

@@ -15,10 +15,9 @@ import {
   checkImageSize,
   imageDataUrl,
   imageLabel,
-  megabytes,
-  wholeNumber,
   type ImageRefusal,
 } from "../lib/images";
+import { engineText, imageRefusalText } from "../lib/engine-text";
 import type { SessionsStore } from "../store";
 
 /** At most this many images go up at once (the engine answers a third with `busy`). */
@@ -71,43 +70,6 @@ export interface ThreadImagesBridge {
   sent(ids: readonly string[]): void;
   /** A new session's thread exists: its held images are added to it. */
   uploadInto(threadId: string): Promise<{ ids: string[]; failed: boolean }>;
-}
-
-export function imageRefusalText(
-  refusal: ImageRefusal,
-  t: T,
-  language: string,
-): string {
-  switch (refusal.kind) {
-    case "type":
-      return t("sessions.images.refusedType");
-    case "header":
-      return t("sessions.images.refusedHeader");
-    case "size":
-      return t("sessions.images.refusedSize", {
-        size: megabytes(refusal.limit, language),
-      });
-    case "agent-size":
-      return t("sessions.images.refusedAgentSize", {
-        size: megabytes(refusal.limit, language),
-      });
-    case "side":
-      return t("sessions.images.refusedSide", {
-        max: wholeNumber(refusal.limit, language),
-      });
-    case "pixels":
-      return t("sessions.images.refusedPixels", {
-        max: wholeNumber(refusal.limit, language),
-      });
-    case "animated":
-      return t("sessions.images.refusedAnimated");
-    case "count":
-      return t("sessions.images.refusedCount", {
-        max: wholeNumber(refusal.limit, language),
-      });
-    case "no-images":
-      return t("sessions.images.noImages");
-  }
 }
 
 const errorText = (error: unknown) =>
@@ -227,7 +189,11 @@ export function useComposerImages({
             const message = errorText(error);
             patch(job.key, {
               status: "failed",
-              error: describeRef.current?.(message) ?? message,
+              error: engineText(
+                describeRef.current?.(message) ?? message,
+                tRef.current.t,
+                tRef.current.language,
+              ),
             });
           },
         )

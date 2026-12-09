@@ -135,9 +135,8 @@ export type ItemKind =
       type: "approval";
       tool: string;
       detail: string;
-      /** The file changes the action makes, as exact diffs. Optional until the engine's side of
-       * B1c lands; from then on the engine always sends it (empty when no file text changes). */
-      diffs?: FileDiff[];
+      /** The file changes the action makes, as exact diffs (empty when no file text changes). */
+      diffs: FileDiff[];
       options: ApprovalOption[];
       decision?: ApprovalChoice;
     }
@@ -216,9 +215,8 @@ export interface Capabilities {
   agent: Agent;
   access: AccessOffer[];
   images: boolean;
-  /** The largest single image this agent takes, in bytes (0 when `images` is false). Optional
-   * until the engine's side of B2 lands; from then on the engine always sends it. */
-  imageMaxBytes?: number;
+  /** The largest single image this agent takes, in bytes (0 when `images` is false). */
+  imageMaxBytes: number;
   questions: boolean;
   interrupt: boolean;
   steer: boolean;
@@ -305,7 +303,7 @@ export interface EnvelopeBase {
   epoch: string;
   seq: number;
   /** The `seq` of the envelope this subscriber was sent just before this one (`0` when there was none). */
-  prev?: number;
+  prev: number;
 }
 
 export type Envelope = EnvelopeBase & Op;

@@ -1031,7 +1031,7 @@ test("ask edit and ask edits wait with approvals that carry diffs, plain ask car
       lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length,
     );
     assert.equal(edits.diffs?.length, 3);
-    assert.equal(bash.diffs, undefined, "a missing field means no diffs");
+    assert.deepEqual(bash.diffs, [], "an action that changes no file's text");
     assert.equal(bash.detail, "Allow bash?");
   } finally {
     sub.stop();

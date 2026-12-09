@@ -80,6 +80,7 @@ export function ModelPickerContent({
           agent: selectedAgent,
           access: [],
           images: false,
+          imageMaxBytes: 0,
           questions: false,
           interrupt: false,
           steer: false,

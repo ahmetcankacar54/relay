@@ -13,6 +13,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useI18n } from "@/data/i18n";
+import { engineText } from "../lib/engine-text";
 import {
   modelsCacheKey,
   type AccountsCacheEntry,
@@ -79,7 +80,7 @@ export function NewSessionView({
   onLoadAccounts,
   onOpenAccounts,
 }: NewSessionViewProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const {
     newOptions,
     selectedAccountByAgent,
@@ -141,7 +142,7 @@ export function NewSessionView({
                   className="size-4 shrink-0 text-crit"
                 />
                 <span className="min-w-0 break-words text-xs text-crit">
-                  {actionError.message}
+                  {engineText(actionError.message, t, language)}
                 </span>
               </Banner>
             </div>

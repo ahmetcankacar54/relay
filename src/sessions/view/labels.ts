@@ -12,6 +12,7 @@ import type {
 import { clockLocative } from "../../../shared/tr-dative";
 import type { Locale, MessageId, T } from "@/data/i18n";
 import { formatClock } from "@/lib/time";
+import { engineText } from "../lib/engine-text";
 
 export function accessModeLabel(mode: AccessMode, t: T): string {
   switch (mode) {
@@ -215,5 +216,7 @@ export function failureBannerText(
   if (failure.class === "transport") {
     return t("sessions.transportErrorBanner");
   }
-  return failure.text.trim() ? failure.text : t("sessions.stateFailed");
+  return failure.text.trim()
+    ? engineText(failure.text, t, language)
+    : t("sessions.stateFailed");
 }

@@ -108,6 +108,7 @@ function makeAgent(agent: AgentInfo["agent"]): AgentInfo {
         { mode: "edit", by: "none" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,

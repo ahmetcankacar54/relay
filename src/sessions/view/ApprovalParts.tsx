@@ -17,9 +17,9 @@ import { approvalChoiceLabel, approvalDecisionLabel } from "./labels";
 
 export type ApprovalItem = Extract<Item, { type: "approval" }>;
 
-/** The diffs an approval carries; none when the engine did not send the field. */
+/** The diffs an approval carries (empty when the action changes no file's text). */
 export function approvalDiffs(item: ApprovalItem): readonly FileDiff[] {
-  return item.diffs ?? [];
+  return item.diffs;
 }
 
 /** Whether there is anything to draw in the approval's scroller. */

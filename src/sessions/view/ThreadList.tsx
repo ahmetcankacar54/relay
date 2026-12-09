@@ -13,6 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
+import { engineText } from "../lib/engine-text";
 import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
@@ -88,9 +89,24 @@ export function ThreadList({
   const canPickFolder = Boolean(store.client.pickFolder);
   const draftKeys = useDraftKeys();
 
+  // The rows' ages move on while the page can be seen; hidden, nothing ticks (a timer for nothing
+  // on screen is a defect), and they are brought up to date when it is seen again.
   useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), RELATIVE_TICK_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const sync = (seenAgain: boolean) => {
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+      if (document.visibilityState === "hidden") return;
+      if (seenAgain) setNowMs(Date.now());
+      timer = setInterval(() => setNowMs(Date.now()), RELATIVE_TICK_MS);
+    };
+    const onVisibility = () => sync(true);
+    sync(false);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== undefined) clearInterval(timer);
+    };
   }, []);
 
   const fieldRef = useRef<HTMLInputElement | null>(null);
@@ -336,7 +352,7 @@ export function ThreadList({
             role="alert"
             className="mb-2 rounded-sm border border-destructive/30 bg-destructive/8 px-2.5 py-2 text-xs text-crit"
           >
-            {errorBanner}
+            {engineText(errorBanner, t, language)}
           </div>
         )}
 
@@ -349,26 +365,15 @@ export function ThreadList({
           </div>
         )}
 
+        {/* The new-session view beside the list says what to do, with the button that does it;
+            the list only says it is empty, so the page says it once. */}
         {ready && projects.length === 0 && (
-          <EmptyState
-            slot="thread-list-empty"
-            action={
-              canPickFolder && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void handleAddProject()}
-                >
-                  <PlusIcon className="size-3.5" />
-                  <span>{t("sessions.addProject")}</span>
-                </Button>
-              )
-            }
+          <p
+            data-slot="thread-list-empty"
+            className="px-1 py-1 text-xs text-muted-foreground"
           >
-            {t("sessions.noProjects")}
-          </EmptyState>
+            {t("sessions.noProjectsShort")}
+          </p>
         )}
 
         {ready && projects.length > 0 && nothingFound && (

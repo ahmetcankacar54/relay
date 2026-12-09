@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { engineText } from "../lib/engine-text";
 import { MarkdownContent } from "../lib/markdown";
 import { groupTimelineItems, isImageOnly } from "../lib/timeline";
 import type { OpenThreadState, PendingMessage } from "../store";
@@ -52,7 +53,7 @@ export function Timeline({
   onOpenLink,
   onRetryPending,
 }: TimelineProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const imageOnlyText = t("sessions.images.imageOnly");
   const activeThreadId = thread.id;
   const entries = useMemo(
@@ -88,7 +89,7 @@ export function Timeline({
               role="alert"
               className="rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-crit"
             >
-              {openThread.error}
+              {engineText(openThread.error, t, language)}
             </div>
           )}
 
@@ -185,7 +186,14 @@ export function Timeline({
                 );
 
               case "notice":
-                return <NoticeRow key={item.id} item={item} t={t} />;
+                return (
+                  <NoticeRow
+                    key={item.id}
+                    item={item}
+                    agent={thread.agent}
+                    t={t}
+                  />
+                );
 
               case "approval": {
                 const key = `${activeThreadId}:${item.id}`;

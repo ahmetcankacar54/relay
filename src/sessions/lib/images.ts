@@ -2,7 +2,8 @@
 // again; these only spare the owner a round trip and say why in their own sentence.
 //
 // The type is read from the file's first bytes and the size from its own header, never from a
-// name or a declared type, and nothing is decoded.
+// name or a declared type, and nothing is decoded. A file is taken only when its whole structure
+// reads the way the engine walks it, so the page refuses exactly what the engine would.
 
 export type ImageType = "png" | "jpeg" | "gif" | "webp";
 
@@ -82,23 +83,82 @@ export function detectImageType(bytes: Uint8Array): ImageType | undefined {
   return undefined;
 }
 
-const u16be = (b: Uint8Array, at: number) => (b[at] << 8) | b[at + 1];
-const u16le = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8);
-const u24le = (b: Uint8Array, at: number) =>
-  b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
-const u32be = (b: Uint8Array, at: number) =>
-  b[at] * 0x1000000 + ((b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]);
+// Reads of a whole number at an offset: nothing when the file ends before it.
+function u16be(b: Uint8Array, at: number): number | undefined {
+  if (at < 0 || at + 2 > b.length) return undefined;
+  return (b[at] << 8) | b[at + 1];
+}
+function u16le(b: Uint8Array, at: number): number | undefined {
+  if (at < 0 || at + 2 > b.length) return undefined;
+  return b[at] | (b[at + 1] << 8);
+}
+function u24le(b: Uint8Array, at: number): number | undefined {
+  if (at < 0 || at + 3 > b.length) return undefined;
+  return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
+}
+function u32be(b: Uint8Array, at: number): number | undefined {
+  if (at < 0 || at + 4 > b.length) return undefined;
+  return b[at] * 0x1000000 + ((b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]);
+}
+function u32le(b: Uint8Array, at: number): number | undefined {
+  if (at < 0 || at + 4 > b.length) return undefined;
+  return b[at + 3] * 0x1000000 + ((b[at + 2] << 16) | (b[at + 1] << 8) | b[at]);
+}
 
 type Size = { width: number; height: number; animated: boolean };
 
+// Each reader walks the file's own structure (its chunks, segments or blocks, by their lengths,
+// never decoding the picture) all the way to where every decoder stops, and answers nothing when
+// that walk breaks, ends early or leaves something it cannot place: the same walk as the engine's
+// (`crates/relay-agents/src/images.rs`), so the page takes exactly the files the engine takes.
+
+const isAsciiLetter = (byte: number) =>
+  (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+
+/**
+ * PNG: the signature, then a chain of chunks (length, type, data, CRC), each whole within the
+ * file: IHDR first (13 bytes, the width and the height), at least one IDAT, and IEND last with
+ * nothing after it. An `acTL` chunk anywhere makes it an animated PNG. CRCs are not checked.
+ */
 function pngSize(b: Uint8Array): Size | undefined {
-  // Signature, then the IHDR chunk: length, "IHDR", width, height.
-  if (b.length < 24 || !startsWith(b, 12, "IHDR")) return undefined;
-  return { width: u32be(b, 16), height: u32be(b, 20), animated: false };
+  let at = PNG_SIGNATURE.length;
+  let size: { width: number; height: number } | undefined;
+  let animated = false;
+  let dataChunks = 0;
+  for (;;) {
+    const length = u32be(b, at);
+    if (length === undefined || length > 0x7fffffff) return undefined;
+    if (at + 8 > b.length) return undefined;
+    for (let i = at + 4; i < at + 8; i++) {
+      if (!isAsciiLetter(b[i])) return undefined;
+    }
+    const end = at + 12 + length;
+    if (end > b.length) return undefined;
+    const first = at === PNG_SIGNATURE.length;
+    if (startsWith(b, at + 4, "IHDR")) {
+      if (!first || length !== 13) return undefined;
+      const width = u32be(b, at + 8);
+      const height = u32be(b, at + 12);
+      if (width === undefined || height === undefined) return undefined;
+      size = { width, height };
+    } else if (first) {
+      return undefined;
+    } else if (startsWith(b, at + 4, "acTL")) {
+      animated = true;
+    } else if (startsWith(b, at + 4, "IDAT")) {
+      dataChunks += 1;
+    } else if (startsWith(b, at + 4, "IEND")) {
+      if (length !== 0 || end !== b.length || dataChunks === 0 || !size) {
+        return undefined;
+      }
+      return { ...size, animated };
+    }
+    at = end;
+  }
 }
 
+/** SOF0 to SOF15, except DHT (C4), JPG (C8) and DAC (CC). */
 function isFrameMarker(marker: number): boolean {
-  // SOF0 to SOF15, except DHT (C4), JPG (C8) and DAC (CC).
   return (
     marker >= 0xc0 &&
     marker <= 0xcf &&
@@ -108,117 +168,200 @@ function isFrameMarker(marker: number): boolean {
   );
 }
 
+/**
+ * JPEG: from the start of image, every marker segment by its length, each whole within the file;
+ * exactly one frame header (SOF, the width and the height); after each start of scan, its
+ * entropy-coded data up to the next marker that is not a stuffed byte or a restart; at least one
+ * scan; then the end of image. Bytes after the end of image are not read: every decoder stops
+ * there, and phones append data of their own (a motion photo's video) after it.
+ */
 function jpegSize(b: Uint8Array): Size | undefined {
   let at = 2;
-  while (at < b.length) {
-    if (b[at] !== 0xff) return undefined;
+  let frame: { width: number; height: number } | undefined;
+  let scans = 0;
+  for (;;) {
+    if (at >= b.length || b[at] !== 0xff) return undefined;
     while (at < b.length && b[at] === 0xff) at += 1;
     if (at >= b.length) return undefined;
     const marker = b[at];
     at += 1;
+    // A second start of image.
+    if (marker === 0xd8) return undefined;
     // Markers that stand alone, without a length.
-    if (
-      marker === 0xd8 ||
-      marker === 0x01 ||
-      (marker >= 0xd0 && marker <= 0xd7)
-    )
-      continue;
-    // The end of the image, or its data, before any frame header.
-    if (marker === 0xd9 || marker === 0xda) return undefined;
-    if (at + 2 > b.length) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd9) {
+      if (!frame || scans === 0) return undefined;
+      return { ...frame, animated: false };
+    }
     const length = u16be(b, at);
-    if (length < 2) return undefined;
+    if (length === undefined || length < 2 || at + length > b.length) {
+      return undefined;
+    }
     if (isFrameMarker(marker)) {
-      if (length < 7 || at + 7 > b.length) return undefined;
-      return {
-        height: u16be(b, at + 3),
-        width: u16be(b, at + 5),
-        animated: false,
-      };
+      if (frame || length < 8) return undefined;
+      const height = u16be(b, at + 3);
+      const width = u16be(b, at + 5);
+      if (width === undefined || height === undefined) return undefined;
+      frame = { width, height };
     }
     at += length;
+    if (marker === 0xda) {
+      // A scan before the frame header.
+      if (!frame) return undefined;
+      scans += 1;
+      for (;;) {
+        const next = b.indexOf(0xff, at);
+        if (next < 0 || next + 1 >= b.length) return undefined;
+        const after = b[next + 1];
+        if (after === 0x00 || (after >= 0xd0 && after <= 0xd7)) {
+          // A stuffed byte or a restart marker belongs to the data.
+          at = next + 2;
+        } else if (after === 0xff) {
+          // A fill byte before a marker.
+          at = next + 1;
+        } else {
+          at = next;
+          break;
+        }
+      }
+    }
   }
-  return undefined;
 }
 
-/** Skips a chain of GIF data sub-blocks; the offset after its terminator, or undefined. */
+/**
+ * Skips a chain of GIF data sub-blocks; the offset after its terminator, or nothing when the
+ * chain runs past the end of the file.
+ */
 function skipSubBlocks(b: Uint8Array, at: number): number | undefined {
-  while (at < b.length) {
+  for (;;) {
+    if (at >= b.length) return undefined;
     const size = b[at];
     at += 1;
     if (size === 0) return at;
     at += size;
   }
-  return undefined;
 }
 
+/**
+ * GIF: the screen descriptor (the width and the height) and its colour table, then every block to
+ * the trailer: extensions (a label, then sub-blocks) and pictures (a descriptor, a colour table,
+ * an LZW code size of at most 11, then sub-blocks), each whole within the file. Anything else
+ * where a block should start, a file that ends before the trailer, or bytes after it, and it is
+ * not read. Exactly one picture is a still image; more is an animation.
+ */
 function gifSize(b: Uint8Array): Size | undefined {
+  // The signature (6 bytes) and the screen descriptor (7 bytes).
   if (b.length < 13) return undefined;
-  const width = u16le(b, 6);
-  const height = u16le(b, 8);
+  const width = b[6] | (b[7] << 8);
+  const height = b[8] | (b[9] << 8);
   const flags = b[10];
   let at = 13;
   if (flags & 0x80) at += 3 * (1 << ((flags & 0x07) + 1));
-  let frames = 0;
-  while (at < b.length) {
+  let pictures = 0;
+  for (;;) {
+    if (at >= b.length) return undefined;
     const block = b[at];
-    if (block === 0x3b) break; // trailer
-    if (block === 0x21) {
-      // An extension: its label, then data sub-blocks.
-      const next = skipSubBlocks(b, at + 2);
-      if (next === undefined) break;
-      at = next;
-      continue;
-    }
-    if (block !== 0x2c) {
-      if (frames === 0) return undefined;
+    if (block === 0x3b) {
+      if (at + 1 !== b.length) return undefined;
       break;
     }
-    // An image descriptor: 9 bytes, a local colour table, the LZW code size, data sub-blocks.
-    if (at + 10 > b.length) break;
-    frames += 1;
-    if (frames > 1) break;
-    const local = b[at + 9];
-    at += 10;
-    if (local & 0x80) at += 3 * (1 << ((local & 0x07) + 1));
-    const next = skipSubBlocks(b, at + 1);
-    if (next === undefined) break;
-    at = next;
-  }
-  if (frames === 0) return undefined;
-  return { width, height, animated: frames > 1 };
-}
-
-function webpSize(b: Uint8Array): Size | undefined {
-  if (startsWith(b, 12, "VP8 ")) {
-    // Frame tag (3 bytes), start code 9D 01 2A, then 14-bit width and height.
-    if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) {
+    if (block === 0x21) {
+      if (at + 1 >= b.length) return undefined;
+      const next = skipSubBlocks(b, at + 2);
+      if (next === undefined) return undefined;
+      at = next;
+    } else if (block === 0x2c) {
+      if (at + 9 >= b.length) return undefined;
+      const local = b[at + 9];
+      at += 10;
+      if (local & 0x80) at += 3 * (1 << ((local & 0x07) + 1));
+      if (at >= b.length || b[at] > 11) return undefined;
+      const next = skipSubBlocks(b, at + 1);
+      if (next === undefined) return undefined;
+      at = next;
+      pictures += 1;
+    } else {
       return undefined;
     }
-    return {
-      width: u16le(b, 26) & 0x3fff,
-      height: u16le(b, 28) & 0x3fff,
-      animated: false,
-    };
   }
-  if (startsWith(b, 12, "VP8L")) {
-    if (b.length < 25 || b[20] !== 0x2f) return undefined;
-    const bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
-    return {
-      width: (bits & 0x3fff) + 1,
-      height: ((bits >>> 14) & 0x3fff) + 1,
-      animated: false,
-    };
+  if (pictures === 0) return undefined;
+  return { width, height, animated: pictures > 1 };
+}
+
+/** A lossy `VP8 ` bitstream: a key frame, the start code 9D 01 2A, then 14-bit width and height. */
+function vp8Size(b: Uint8Array, data: number, length: number) {
+  if (length < 10) return undefined;
+  if (b[data] & 0x01 || b[data + 3] !== 0x9d || b[data + 4] !== 0x01) {
+    return undefined;
   }
-  if (startsWith(b, 12, "VP8X")) {
-    if (b.length < 30) return undefined;
-    return {
-      width: u24le(b, 24) + 1,
-      height: u24le(b, 27) + 1,
-      animated: (b[20] & 0x02) !== 0,
-    };
+  if (b[data + 5] !== 0x2a) return undefined;
+  const width = u16le(b, data + 6);
+  const height = u16le(b, data + 8);
+  if (width === undefined || height === undefined) return undefined;
+  return { width: width & 0x3fff, height: height & 0x3fff };
+}
+
+/** A lossless `VP8L` bitstream: the signature 2F, 14-bit width and height less one, version 0. */
+function vp8lSize(b: Uint8Array, data: number, length: number) {
+  if (length < 5 || b[data] !== 0x2f) return undefined;
+  const bits = u32le(b, data + 1);
+  if (bits === undefined || bits >>> 29 !== 0) return undefined;
+  return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+}
+
+/**
+ * WebP: the RIFF size must cover the file exactly; then every chunk (type, length, data, a pad
+ * byte when the length is odd), each whole within it. The first chunk is `VP8 `, `VP8L` or
+ * `VP8X`; there is exactly one picture (`VP8 ` or `VP8L`, read as above), and with `VP8X` its
+ * size must be the canvas's. The animation flag of `VP8X`, or an `ANIM` or `ANMF` chunk, makes it
+ * an animation.
+ */
+function webpSize(b: Uint8Array): Size | undefined {
+  const riff = u32le(b, 4);
+  if (riff === undefined || riff < 4 || riff + 8 !== b.length) return undefined;
+  let at = 12;
+  let canvas: { width: number; height: number } | undefined;
+  let picture: { width: number; height: number } | undefined;
+  let animated = false;
+  while (at < b.length) {
+    const length = u32le(b, at + 4);
+    if (length === undefined) return undefined;
+    const data = at + 8;
+    const end = data + length + (length & 1);
+    if (end > b.length) return undefined;
+    const first = at === 12;
+    if (startsWith(b, at, "VP8X")) {
+      if (!first || length < 10) return undefined;
+      animated ||= (b[data] & 0x02) !== 0;
+      const width = u24le(b, data + 4);
+      const height = u24le(b, data + 7);
+      if (width === undefined || height === undefined) return undefined;
+      canvas = { width: width + 1, height: height + 1 };
+    } else if (startsWith(b, at, "VP8 ") || startsWith(b, at, "VP8L")) {
+      if (picture) return undefined;
+      picture = startsWith(b, at, "VP8 ")
+        ? vp8Size(b, data, length)
+        : vp8lSize(b, data, length);
+      if (!picture) return undefined;
+    } else if (first) {
+      return undefined;
+    } else if (startsWith(b, at, "ANIM") || startsWith(b, at, "ANMF")) {
+      animated = true;
+    }
+    at = end;
   }
-  return undefined;
+  if (animated) {
+    if (!canvas) return undefined;
+    return { ...canvas, animated: true };
+  }
+  if (!picture) return undefined;
+  if (
+    canvas &&
+    (canvas.width !== picture.width || canvas.height !== picture.height)
+  ) {
+    return undefined;
+  }
+  return { ...picture, animated: false };
 }
 
 /** The type, width and height from the file's own header; nothing when it cannot be read. */
@@ -237,13 +380,16 @@ export function readImageHeader(bytes: Uint8Array): ImageInfo | undefined {
   return { type, mime: IMAGE_MIME[type], ...size };
 }
 
-/** The largest image an agent takes: 0 when it takes none, never above the engine's limit. */
+/**
+ * The largest image an agent takes: 0 when it takes none, never above the engine's limit (an agent
+ * that takes images with no figure of its own takes the engine's).
+ */
 export function agentImageLimit(
-  capabilities: { images: boolean; imageMaxBytes?: number } | undefined,
+  capabilities: { images: boolean; imageMaxBytes: number } | undefined,
 ): number {
   if (!capabilities?.images) return 0;
   const own = capabilities.imageMaxBytes;
-  if (own === undefined || own <= 0) return IMAGE_MAX_BYTES;
+  if (own <= 0) return IMAGE_MAX_BYTES;
   return Math.min(own, IMAGE_MAX_BYTES);
 }
 

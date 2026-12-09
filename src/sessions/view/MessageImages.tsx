@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ImageOff } from "lucide-react";
 import {
   Dialog,
@@ -11,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { useSessionsStore, type MessageImage as Loaded } from "../store";
+import type { ImageThumbnail } from "../store/images";
 import { useReturnFocus } from "./useReturnFocus";
 
 /** How far outside the view a message's images start loading, and are let go of beyond. */
@@ -126,6 +133,17 @@ function MessageImageTile({
     return store.images.hold(id);
   }, [near, store, id]);
 
+  /** The size the tile was drawn at, which its placeholder keeps when the picture is let go of. */
+  const keepDrawnSize = useCallback(() => {
+    const box = ref.current?.getBoundingClientRect();
+    if (box) {
+      store.images.setDrawnSize(id, {
+        width: Math.round(box.width),
+        height: Math.round(box.height),
+      });
+    }
+  }, [store, id]);
+
   // Not drawn now: the placeholder keeps the size it was drawn at, so nothing moves.
   const drawn = store.images.drawnSize(id);
   const placeholderSize = drawn
@@ -144,24 +162,21 @@ function MessageImageTile({
           data-slot="message-image-open"
           aria-label={t("sessions.images.open", { name: entry.name })}
           title={entry.name}
-          onClick={() => onOpen({ id, name: entry.name, url: entry.url })}
+          onClick={() => onOpen({ id, name: entry.name, url: entry.picture() })}
           className="block overflow-hidden rounded-md border border-border bg-muted outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         >
-          <img
-            src={entry.url}
-            alt={entry.name}
-            draggable={false}
-            onLoad={() => {
-              const box = ref.current?.getBoundingClientRect();
-              if (box) {
-                store.images.setDrawnSize(id, {
-                  width: Math.round(box.width),
-                  height: Math.round(box.height),
-                });
-              }
-            }}
-            className="block max-h-[120px] max-w-[120px] object-contain"
-          />
+          {entry.thumbnail ? (
+            <Thumbnail thumbnail={entry.thumbnail} onDrawn={keepDrawnSize} />
+          ) : (
+            <img
+              src={entry.picture()}
+              alt={entry.name}
+              draggable={false}
+              data-slot="message-image-picture"
+              onLoad={keepDrawnSize}
+              className="block max-h-[120px] max-w-[120px] object-contain"
+            />
+          )}
         </button>
       ) : entry?.status === "failed" ? (
         <div
@@ -196,5 +211,38 @@ function MessageImageTile({
         />
       )}
     </li>
+  );
+}
+
+/**
+ * A tile's picture: the image's thumbnail, made once and copied onto this canvas, drawn at its
+ * size in CSS pixels. The button around it carries the image's name.
+ */
+function Thumbnail({
+  thumbnail,
+  onDrawn,
+}: {
+  thumbnail: ImageThumbnail;
+  onDrawn: () => void;
+}) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(thumbnail.canvas, 0, 0);
+    onDrawn();
+  }, [thumbnail, onDrawn]);
+  return (
+    <canvas
+      ref={ref}
+      aria-hidden="true"
+      data-slot="message-image-picture"
+      width={thumbnail.canvas.width}
+      height={thumbnail.canvas.height}
+      style={{ width: thumbnail.width, height: thumbnail.height }}
+      className="block"
+    />
   );
 }

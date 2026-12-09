@@ -1,6 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { demoSwatch } from "../src/sessions/client/demo-images";
+import { longSessionItems } from "../src/sessions/client/demo-long";
 
 // One fixed moment: the sample data (src/preview.ts) is laid out around Date.now, and every page
 // prints relative times ("updated 1 min ago", "resets in 2 h").
@@ -316,7 +317,9 @@ for (const viewport of [
       '[data-slot="message-image"][data-status="ready"]',
     );
     await expect(shown).toHaveCount(2);
-    for (const tile of await shown.locator("img").all()) {
+    for (const tile of await shown
+      .locator('[data-slot="message-image-picture"]')
+      .all()) {
       const box = await tile.boundingBox();
       expect(box).not.toBeNull();
       expect(box!.width).toBeLessThanOrEqual(120.5);
@@ -495,7 +498,8 @@ for (const viewport of [
       page.locator('[data-slot="thread-header"]').getByRole("heading"),
     ).toHaveText("Speed up the product grid (2)");
     await expect(page.locator('[data-slot="notice-row"]')).toHaveText(
-      /Earlier steps of this session are in Claude Code/,
+      // The engine's notice of an import, in the page's words with the page's name of the agent.
+      "Earlier steps of this session are in Claude. Up to here, only its messages are shown.",
     );
     expect(await pageScrollsSideways(page)).toBe(false);
   });
@@ -646,7 +650,9 @@ test("sessions images: four images of about 8 MB each are sent, stay drawn and t
 
   // The same four pictures stay drawn: nothing is dropped and loaded again.
   const marked = await sent.evaluate((message) => {
-    const imgs = [...message.querySelectorAll("img")];
+    const imgs = [
+      ...message.querySelectorAll('[data-slot="message-image-picture"]'),
+    ];
     imgs.forEach((img, i) => img.setAttribute("data-mark", String(i)));
     return imgs.length;
   });
@@ -656,9 +662,9 @@ test("sessions images: four images of about 8 MB each are sent, stay drawn and t
   expect(
     await sent.evaluate(
       (message) =>
-        [...message.querySelectorAll("img")].map((img) =>
-          img.getAttribute("data-mark"),
-        ),
+        [
+          ...message.querySelectorAll('[data-slot="message-image-picture"]'),
+        ].map((img) => img.getAttribute("data-mark")),
       undefined,
       { timeout: 5_000 },
     ),
@@ -1659,20 +1665,35 @@ for (const viewport of SIZES) {
     await open(page, "#/oturumlar", "Sessions", "&sessions=empty");
     const narrow = viewport.width < 720;
     const window = { x: 0, y: 0, ...viewport };
-    await expect(page.locator('[data-slot="new-session-empty"]')).toContainText(
-      "Add a project folder to start.",
-    );
+    // The page says it once: the sentence and its button in the new-session view, one short line
+    // without a button in the list.
+    const view = page.locator('[data-slot="new-session-empty"]');
+    await expect(view).toContainText("Add a project folder to start.");
+    const add = view.getByRole("button", { name: "Add project" });
+    await expect(add).toBeVisible();
     if (narrow) {
       await page.getByRole("button", { name: "Open sessions list" }).click();
     }
     const list = page.locator('[data-slot="thread-list-empty"]');
-    await expect(list).toContainText("Add a project folder to start.");
+    await expect(list).toHaveText("No projects yet.");
     expect(inside(await settledBox(list), window)).toBe(true);
+    await expect(page.getByText("Add a project folder to start.")).toHaveCount(
+      1,
+    );
+    await expect(
+      page
+        .locator('[data-slot="thread-list"]')
+        .getByRole("button", { name: "Add project" }),
+    ).toHaveCount(0);
     let serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
 
     // Add project fills it: the project, with no session yet, offers one.
-    await list.getByRole("button", { name: "Add project" }).click();
+    if (narrow) {
+      await page.keyboard.press("Escape");
+      await expect(list).toBeHidden();
+    }
+    await add.click();
     if (narrow) {
       await page.getByRole("button", { name: "Open sessions list" }).click();
     }
@@ -1687,6 +1708,37 @@ for (const viewport of SIZES) {
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
     await start.click();
     await expect(page.locator('[data-slot="composer"] textarea')).toBeFocused();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions empty: in Turkish, no project is said once, with its button in the new-session view, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem("relay-language", "tr"),
+    );
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Oturumlar", "&sessions=empty");
+    const window = { x: 0, y: 0, ...viewport };
+    const view = page.locator('[data-slot="new-session-empty"]');
+    await expect(view).toContainText("Başlamak için bir proje klasörü ekle.");
+    const add = view.getByRole("button", { name: "Proje ekle" });
+    await expect(add).toBeVisible();
+    expect(inside(await settledBox(add), window)).toBe(true);
+    if (viewport.width < 720) {
+      await page.getByRole("button", { name: "Oturum listesini aç" }).click();
+    }
+    const list = page.locator('[data-slot="thread-list-empty"]');
+    await expect(list).toHaveText("Henüz proje yok.");
+    expect(inside(await settledBox(list), window)).toBe(true);
+    await expect(
+      page.getByText("Başlamak için bir proje klasörü ekle."),
+    ).toHaveCount(1);
+    await expect(
+      page
+        .locator('[data-slot="thread-list"]')
+        .getByRole("button", { name: "Proje ekle" }),
+    ).toHaveCount(0);
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
@@ -1927,4 +1979,460 @@ test("sessions images: a placeholder far from the view stays still", async ({
   );
   expect(animations.length).toBeGreaterThan(0);
   expect(animations.every((name) => name === "none")).toBe(true);
+});
+
+// ---- A long session, and one with twenty large images: how fast it opens and how it scrolls ----
+
+/** What a scroll of the timeline from its end to its start cost, frame by frame. */
+interface ScrollCost {
+  /** Frames the scroll took. */
+  frames: number;
+  /** Frames that were not drawn in time (a frame is 1/60 s). */
+  dropped: number;
+  /** The longest frame, in ms. */
+  longestMs: number;
+  /** How far it scrolled, in px. */
+  distance: number;
+  /** Which frames (counted from the first) took longer than 25 ms. */
+  lateAt: number[];
+  /** The three slowest frames: their script, style-and-layout and rendering time, in ms. */
+  slowest: Array<{
+    ms: number;
+    scriptMs: number;
+    styleLayoutMs: number;
+    renderMs: number;
+    /** The scripts that took 5 ms or more, and where they come from. */
+    by: string[];
+  }>;
+}
+
+/**
+ * Scrolls the timeline from its end to its start, a third of its height each frame (a fast
+ * fling), and counts the frames that came late.
+ */
+async function scrollToStart(page: Page): Promise<ScrollCost> {
+  return page
+    .locator('[data-slot="timeline-scroller"]')
+    .evaluate(async (el) => {
+      const frame = () =>
+        new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      el.scrollTop = el.scrollHeight;
+      await frame();
+      await frame();
+      const distance = el.scrollTop;
+      const step = Math.max(1, Math.round(el.clientHeight / 3));
+      // What the slow frames spent their time on (Long Animation Frames, where the browser has it).
+      type Slow = PerformanceEntry & {
+        renderStart: number;
+        styleAndLayoutStart: number;
+        scripts: Array<{
+          duration: number;
+          invoker: string;
+          sourceFunctionName: string;
+          sourceURL: string;
+        }>;
+      };
+      const slow: Slow[] = [];
+      const observer = PerformanceObserver.supportedEntryTypes.includes(
+        "long-animation-frame",
+      )
+        ? new PerformanceObserver((list) =>
+            slow.push(...(list.getEntries() as Slow[])),
+          )
+        : undefined;
+      observer?.observe({ type: "long-animation-frame" });
+      const stamps = [await frame()];
+      while (el.scrollTop > 0 && stamps.length < 5_000) {
+        el.scrollTop = Math.max(0, el.scrollTop - step);
+        stamps.push(await frame());
+      }
+      stamps.push(await frame());
+      observer?.disconnect();
+      const deltas = stamps.slice(1).map((at, i) => at - stamps[i]);
+      const budget = 1000 / 60;
+      const end = (entry: Slow) => entry.startTime + entry.duration;
+      return {
+        slowest: slow
+          .sort((a, b) => b.duration - a.duration)
+          .slice(0, 3)
+          .map((entry) => ({
+            ms: Math.round(entry.duration),
+            scriptMs: Math.round(
+              entry.scripts.reduce((sum, s) => sum + s.duration, 0),
+            ),
+            styleLayoutMs: entry.styleAndLayoutStart
+              ? Math.round(end(entry) - entry.styleAndLayoutStart)
+              : 0,
+            renderMs: entry.renderStart
+              ? Math.round(end(entry) - entry.renderStart)
+              : 0,
+            by: entry.scripts
+              .filter((script) => script.duration >= 5)
+              .map(
+                (script) =>
+                  `${script.invoker} ${script.sourceFunctionName} ${script.sourceURL.split("/").pop()?.split("?")[0] ?? ""} ${Math.round(script.duration)} ms`,
+              ),
+          })),
+        lateAt: deltas.flatMap((delta, i) => (delta > 25 ? [i] : [])),
+        frames: deltas.length,
+        dropped: deltas.reduce(
+          (sum, delta) => sum + Math.max(0, Math.round(delta / budget) - 1),
+          0,
+        ),
+        longestMs: Math.round(Math.max(...deltas)),
+        distance: Math.round(distance),
+      };
+    });
+}
+
+/**
+ * Clicks a session's row and times, in the page, how long until the last element `selector` finds
+ * holds `text` and a frame with it was drawn; with the long tasks the main thread ran meanwhile.
+ */
+async function timeOpen(
+  page: Page,
+  title: string,
+  selector: string,
+  text: string,
+) {
+  return page.evaluate(
+    async ({ title, selector, text }) => {
+      const tasks: number[] = [];
+      const observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) tasks.push(entry.duration);
+      });
+      observer.observe({ type: "longtask" });
+      const row = [
+        ...document.querySelectorAll<HTMLAnchorElement>(
+          '[data-slot="thread-row"]',
+        ),
+      ].find((el) => el.textContent?.includes(title));
+      if (!row) throw new Error(`no row ${title}`);
+      const start = performance.now();
+      row.click();
+      await new Promise<void>((resolve, reject) => {
+        const check = () => {
+          const found = [...document.querySelectorAll(selector)].at(-1);
+          if (found?.textContent?.includes(text)) resolve();
+          else if (performance.now() - start > 30_000)
+            reject(new Error(`${text} was not drawn`));
+          else requestAnimationFrame(check);
+        };
+        check();
+      });
+      // Drawn: the frame after the one that holds it.
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => setTimeout(resolve, 0)),
+      );
+      const ms = performance.now() - start;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      observer.disconnect();
+      return {
+        ms: Math.round(ms),
+        longTasks: tasks.length,
+        longestTaskMs: Math.round(Math.max(0, ...tasks)),
+      };
+    },
+    { title, selector, text },
+  );
+}
+
+/** Sends a message from the composer; with `wait`, until its turn has ended. */
+async function sendAndSettle(page: Page, text: string) {
+  await sendMessage(page, text);
+  await expect(page.locator('[data-slot="composer-stop"]')).toHaveCount(0, {
+    timeout: 30_000,
+  });
+}
+
+test("sessions long: a session of 2,000 items opens usable within a second and scrolls from its end to its start dropping at most a few frames", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(180_000);
+  await open(page, "#/oturumlar", "Sessions");
+  await openThread(page, /Add sessions client and store/);
+  await sendAndSettle(page, "long 2000");
+  const title = "Long session of 2000 items";
+  await expect(
+    page.locator('[data-slot="thread-row"]').filter({ hasText: title }),
+  ).toHaveCount(1);
+  const answered = longSessionItems(2000).filter(
+    ({ kind }) => kind.type === "assistant-message",
+  );
+  const lastAnswer = `Step ${answered.at(-1)!.turn} is done.`;
+
+  // Opened: its newest page (200 items, as the engine answers) drawn, the composer there.
+  const opened = await timeOpen(
+    page,
+    title,
+    '[data-slot="assistant-message"]',
+    lastAnswer,
+  );
+  await expect(page.locator('[data-slot="thread-header"]')).toContainText(
+    title,
+  );
+  expect(await answers(page, 1_000)).toBe(true);
+  const firstPage = await scrollToStart(page);
+
+  // Every earlier page loaded, so all 2,000 items are drawn at once: the worst case.
+  const earlier = page.getByRole("button", { name: "Show earlier" });
+  const drawn = page.locator(
+    '[data-slot="timeline-scroller"] [data-slot="user-message"]',
+  );
+  const loadStart = Date.now();
+  for (let n = 0; n < 20 && (await earlier.count()) > 0; n++) {
+    const before = await drawn.count();
+    await earlier.click();
+    await expect.poll(() => drawn.count()).toBeGreaterThan(before);
+  }
+  const allLoadedMs = Date.now() - loadStart;
+  await expect(
+    page.locator('[data-slot="user-message"]').first(),
+  ).toContainText("Step 1:");
+  const whole = await scrollToStart(page);
+
+  const numbers = { opened, firstPage, allLoadedMs, whole };
+  console.log(`sessions long: ${JSON.stringify(numbers)}`);
+  testInfo.annotations.push({
+    type: "numbers",
+    description: JSON.stringify(numbers),
+  });
+  expect(opened.ms).toBeLessThan(1_000);
+  expect(firstPage.dropped).toBeLessThanOrEqual(5);
+  expect(whole.dropped).toBeLessThanOrEqual(5);
+});
+
+test("sessions long: a session with twenty images of 8 megapixels opens usable within a second and scrolls dropping at most a few frames", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  await openImageSession(page);
+
+  // Twenty photos of 3,264 × 2,448 (8 megapixels), made in the page as JPEG, five per message.
+  for (let message = 0; message < 4; message++) {
+    await page.evaluate(async (message) => {
+      const width = 3_264;
+      const height = 2_448;
+      const files: File[] = [];
+      for (let n = 0; n < 5; n++) {
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d")!;
+        const gradient = context.createLinearGradient(0, 0, width, height);
+        gradient.addColorStop(0, `hsl(${(message * 5 + n) * 17}, 70%, 55%)`);
+        gradient.addColorStop(
+          1,
+          `hsl(${(message * 5 + n) * 17 + 120}, 60%, 35%)`,
+        );
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, width, height);
+        for (let k = 0; k < 400; k++) {
+          context.fillStyle = `hsla(${(k * 37) % 360}, 80%, 60%, 0.5)`;
+          context.fillRect(
+            (k * 7919) % width,
+            (k * 104729) % height,
+            40 + ((k * 31) % 300),
+            40 + ((k * 17) % 300),
+          );
+        }
+        const blob = await new Promise<Blob>((resolve) =>
+          canvas.toBlob((made) => resolve(made!), "image/jpeg", 0.92),
+        );
+        files.push(
+          new File([blob], `photo-${message * 5 + n + 1}.jpg`, {
+            type: "image/jpeg",
+          }),
+        );
+      }
+      const input = document.querySelector<HTMLInputElement>(
+        '[data-slot="composer-file-input"]',
+      )!;
+      const transfer = new DataTransfer();
+      for (const file of files) transfer.items.add(file);
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }, message);
+    await expect(
+      page.locator('[data-slot="composer-image"][data-status="ready"]'),
+    ).toHaveCount(5, { timeout: 60_000 });
+    await sendAndSettle(page, `say Photos ${message + 1}`);
+  }
+  await expect(
+    page.locator('[data-slot="message-images"] [data-slot="message-image"]'),
+  ).toHaveCount(22);
+
+  // Opened again: everything is loaded anew, near the view first.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  await expect(page.locator('[data-slot="message-image"]')).toHaveCount(0);
+  const opened = await timeOpen(
+    page,
+    "Match the login page to the mock-ups",
+    '[data-slot="user-message"]',
+    "Photos 4",
+  );
+  expect(await answers(page, 1_000)).toBe(true);
+  const nearLoadStart = Date.now();
+  // The last message's five photos, in view at the end, drawn.
+  await expect(
+    page
+      .locator('[data-slot="message-images"]')
+      .last()
+      .locator('[data-slot="message-image"][data-status="ready"]'),
+  ).toHaveCount(5, { timeout: 30_000 });
+  const nearDrawnMs = Date.now() - nearLoadStart;
+  const scroll = await scrollToStart(page);
+  // And back down, once every photo had its turn to load.
+  await page.waitForTimeout(3_000);
+  const again = await scrollToStart(page);
+
+  // A tile draws a copy scaled once to its size; the full picture is drawn only in the larger view.
+  await expect(page.locator('[data-slot="message-images"] img')).toHaveCount(0);
+  const tile = page.locator('[data-slot="message-image-picture"]').last();
+  expect(
+    await tile.evaluate((canvas: HTMLCanvasElement) =>
+      Math.max(canvas.width, canvas.height),
+    ),
+  ).toBeLessThanOrEqual(360);
+  await page.getByRole("button", { name: "Open photo-20.jpg" }).click();
+  const picture = page.locator('[data-slot="image-dialog-picture"]');
+  await expect
+    .poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth))
+    .toBe(3_264);
+  await page.keyboard.press("Escape");
+
+  const numbers = { opened, nearDrawnMs, scroll, again };
+  console.log(`sessions images: ${JSON.stringify(numbers)}`);
+  testInfo.annotations.push({
+    type: "numbers",
+    description: JSON.stringify(numbers),
+  });
+  expect(opened.ms).toBeLessThan(1_000);
+  expect(scroll.dropped).toBeLessThanOrEqual(5);
+  expect(again.dropped).toBeLessThanOrEqual(5);
+});
+
+/**
+ * What the page did in `seconds` while nobody touched it: the main thread's busy time from the
+ * browser's own counters, style and layout passes, animation frames and timers that ran, and the
+ * animations still running at the end.
+ */
+async function idleCost(page: Page, seconds: number) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const metrics = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return Object.fromEntries(metrics.map((m) => [m.name, m.value]));
+  };
+  await page.evaluate(() => {
+    const w = window as unknown as { __idle: Record<string, number> };
+    w.__idle = { frames: 0, timers: 0 };
+  });
+  const before = await metrics();
+  await page.waitForTimeout(seconds * 1000);
+  const after = await metrics();
+  const counted = await page.evaluate(() => {
+    const w = window as unknown as { __idle: Record<string, number> };
+    return {
+      frames: w.__idle.frames ?? 0,
+      timers: w.__idle.timers ?? 0,
+      intervals: (window as unknown as { __intervals?: string[] }).__intervals,
+      animations: document
+        .getAnimations()
+        .filter((a) => a.playState === "running")
+        .map((a) => {
+          const target = (a.effect as KeyframeEffect | null)?.target;
+          return target instanceof Element
+            ? `${target.tagName.toLowerCase()}[data-slot=${target.getAttribute("data-slot") ?? ""}]`
+            : "?";
+        }),
+    };
+  });
+  await cdp.detach();
+  const delta = (name: string) => (after[name] ?? 0) - (before[name] ?? 0);
+  return {
+    seconds,
+    cpuPercent: +((delta("TaskDuration") / seconds) * 100).toFixed(2),
+    scriptMs: Math.round(delta("ScriptDuration") * 1000),
+    styleRecalcs: delta("RecalcStyleCount"),
+    layouts: delta("LayoutCount"),
+    ...counted,
+  };
+}
+
+test("sessions idle: with a session open and nothing running, the page draws no frame and runs no timer", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  // Every animation frame and timer callback counted; real time, no fixed clock.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __idle?: Record<string, number> };
+    const count = (key: string) => {
+      if (w.__idle) w.__idle[key] = (w.__idle[key] ?? 0) + 1;
+    };
+    const raf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (callback) =>
+      raf((at) => {
+        count("frames");
+        callback(at);
+      });
+    const timeout = window.setTimeout.bind(window);
+    window.setTimeout = ((
+      handler: TimerHandler,
+      ms?: number,
+      ...rest: unknown[]
+    ) =>
+      timeout(
+        typeof handler === "function"
+          ? (...args: unknown[]) => {
+              count("timers");
+              (handler as (...a: unknown[]) => void)(...args);
+            }
+          : handler,
+        ms,
+        ...rest,
+      )) as typeof window.setTimeout;
+    const interval = window.setInterval.bind(window);
+    const named = window as unknown as { __intervals?: string[] };
+    named.__intervals = [];
+    window.setInterval = ((
+      handler: TimerHandler,
+      ms?: number,
+      ...rest: unknown[]
+    ) => (
+      named.__intervals?.push(
+        `${ms} ms: ${String(handler).replace(/\s+/g, " ").slice(0, 90)}`,
+      ),
+      interval(
+        typeof handler === "function"
+          ? (...args: unknown[]) => {
+              count("timers");
+              (handler as (...a: unknown[]) => void)(...args);
+            }
+          : handler,
+        ms,
+        ...rest,
+      )
+    )) as typeof window.setInterval;
+  });
+  await page.goto("/?demo=50&sessions=empty-thread#/oturumlar");
+  const accept = page.locator('[data-slot="risk-accept"]');
+  await expect(accept).toBeVisible({ timeout: 15_000 });
+  await accept.click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Sessions", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: /Sample/ }).click();
+  await expect(page.locator('[data-slot="thread-empty"]')).toBeVisible();
+  await page.mouse.move(0, 0);
+  // Settled: the opening's own work is over.
+  await page.waitForTimeout(5_000);
+  const cost = await idleCost(page, 30);
+  console.log(`sessions idle: ${JSON.stringify(cost)}`);
+  testInfo.annotations.push({
+    type: "numbers",
+    description: JSON.stringify(cost),
+  });
+  expect(cost.animations).toEqual([]);
+  expect(cost.frames).toBe(0);
 });

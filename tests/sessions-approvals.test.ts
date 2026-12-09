@@ -88,6 +88,7 @@ function makeAgent(agent: AgentInfo["agent"], accounts = false): AgentInfo {
         { mode: "edit", by: "prompts" },
       ],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,
@@ -113,6 +114,7 @@ function makeApproval(
     type: "approval",
     tool: "bash",
     detail: `echo step-${seq}`,
+    diffs: [],
     options: [
       { id: "allow-once", choice: "allow-once" },
       { id: "allow-session", choice: "allow-session" },

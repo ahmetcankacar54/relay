@@ -15,7 +15,7 @@ export function classifyEnvelope(
 ): "apply" | "ignore" | "resync" {
   if (env.epoch !== cursor.epoch) return "resync";
   if (env.seq <= cursor.seq) return "ignore";
-  if (env.prev !== undefined && env.prev > cursor.seq) return "resync";
+  if (env.prev > cursor.seq) return "resync";
   return "apply";
 }
 

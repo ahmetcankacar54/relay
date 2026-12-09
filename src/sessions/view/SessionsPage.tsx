@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Sheet,
   SheetContent,
@@ -357,7 +357,11 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   );
 }
 
-export function SessionsPage({
+/**
+ * The page draws again only when its own props or state change: the app around it draws again
+ * each time it polls its snapshot (every few seconds), and a long session must not follow it.
+ */
+export const SessionsPage = memo(function SessionsPage({
   client,
   initialThreadId,
   threadRequest,
@@ -379,7 +383,7 @@ export function SessionsPage({
       <SessionsLayout threadRequest={request} />
     </SessionsProvider>
   );
-}
+});
 
 /** Opens the thread that was open when the page was last left, if it still exists. */
 function restoreLastThread(store: SessionsStore): void {

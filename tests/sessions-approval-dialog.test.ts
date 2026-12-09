@@ -92,6 +92,7 @@ function makeAgent(): AgentInfo {
       agent: "claude",
       access: [{ mode: "ask", by: "prompts" }],
       images: false,
+      imageMaxBytes: 0,
       questions: true,
       interrupt: true,
       steer: false,

@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/data/i18n";
+import { engineText } from "../lib/engine-text";
 import { ChangesButton } from "./ChangesButton";
 import { agentLabel } from "./labels";
 import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
@@ -37,7 +38,7 @@ export function ThreadHeader({
   onMarkUnread,
   onRemove,
 }: ThreadHeaderProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const actionsRef = useRef<HTMLButtonElement | null>(null);
   const fieldRef = useRef<HTMLInputElement | null>(null);
   // Choosing Rename hands focus to the field, not back to the menu's button.
@@ -108,7 +109,7 @@ export function ThreadHeader({
               data-slot="rename-error"
               className="truncate text-xs text-crit"
             >
-              {rename.error}
+              {engineText(rename.error, t, language)}
             </p>
           ) : (
             <p className="truncate text-xs text-muted-foreground">

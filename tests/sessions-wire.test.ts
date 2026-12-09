@@ -197,7 +197,7 @@ const itemKindSchema = z.discriminatedUnion("type", [
     type: z.literal("approval"),
     tool: z.string(),
     detail: z.string(),
-    diffs: z.array(fileDiffSchema).optional(),
+    diffs: z.array(fileDiffSchema),
     options: z.array(approvalOptionSchema),
     decision: approvalChoiceSchema.optional(),
   }),
@@ -273,7 +273,7 @@ const itemSchema = z.discriminatedUnion("type", [
     type: z.literal("approval"),
     tool: z.string(),
     detail: z.string(),
-    diffs: z.array(fileDiffSchema).optional(),
+    diffs: z.array(fileDiffSchema),
     options: z.array(approvalOptionSchema),
     decision: approvalChoiceSchema.optional(),
   }),
@@ -355,8 +355,7 @@ const capabilitiesSchema = z.strictObject({
   agent: agentSchema,
   access: z.array(accessOfferSchema),
   images: z.boolean(),
-  // Optional until the engine's side of B2 writes it into wire.json.
-  imageMaxBytes: z.number().int().nonnegative().optional(),
+  imageMaxBytes: z.number().int().nonnegative(),
   questions: z.boolean(),
   interrupt: z.boolean(),
   steer: z.boolean(),
@@ -443,7 +442,7 @@ const opSchema = z.discriminatedUnion("op", [
 const envelopeBaseSchema = z.strictObject({
   epoch: z.string(),
   seq: z.number().int().nonnegative(),
-  prev: z.number().int().nonnegative().optional(),
+  prev: z.number().int().nonnegative(),
 });
 
 const envelopeSchema = z.discriminatedUnion("op", [

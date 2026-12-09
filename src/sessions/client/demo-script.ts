@@ -1,6 +1,6 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
-// `ask`, `question`, `title`, `limit`, `search stress`, `fail`, `big`, `wait`), as the engine's
-// FakeProvider reads them.
+// `ask`, `question`, `title`, `limit`, `search stress`, `long`, `fail`, `big`, `wait`), as the
+// engine's FakeProvider reads them (`long` is the demo's own, to measure a long session).
 
 import type {
   ApprovalChoice,
@@ -21,6 +21,7 @@ import {
   type TurnEnd,
 } from "./demo-engine";
 import { limitWord, stressLimits } from "./demo-limits";
+import { longSessionItems } from "./demo-long";
 import type { DemoRecords } from "./demo-records";
 import { stressSessions } from "./demo-search";
 
@@ -213,7 +214,7 @@ export function createDemoScript(
             type: "approval",
             tool,
             detail: change?.detail ?? `Allow ${tool}?`,
-            ...(change ? { diffs: change.diffs } : {}),
+            diffs: change?.diffs ?? [],
             options: [
               { id: "allow-once", choice: "allow-once" },
               { id: "allow-session", choice: "allow-session" },
@@ -374,6 +375,35 @@ export function createDemoScript(
             }
             emit({ op: "thread-upsert", thread: clone(thread) });
           }
+        }
+      } else if (/^long \d+$/.test(line)) {
+        // A new session of that many items in this thread's project, to open and scroll.
+        const current = threads.get(active.threadId);
+        const count = Math.min(Number.parseInt(line.slice(5), 10), 20_000);
+        if (current) {
+          const now = Date.now();
+          const items = longSessionItems(count);
+          const thread: Thread = {
+            id: newId(),
+            projectId: current.projectId,
+            agent: "codex",
+            title: `Long session of ${count} items`,
+            access: "edit",
+            state: "idle",
+            unread: false,
+            pinned: false,
+            archived: false,
+            turn: items[items.length - 1]?.turn ?? 0,
+            createdAt: now - 60_000,
+            updatedAt: now - 60_000,
+          };
+          threads.set(thread.id, thread);
+          itemsByThread.set(thread.id, []);
+          queuedByThread.set(thread.id, []);
+          for (const { turn, kind } of items) {
+            appendItem(thread.id, turn, kind, "completed", false);
+          }
+          emit({ op: "thread-upsert", thread: clone(thread) });
         }
       } else if (line.startsWith("fail ")) {
         finishTurn(active.threadId, active.token, {

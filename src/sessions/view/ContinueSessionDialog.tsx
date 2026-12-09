@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { engineText } from "../lib/engine-text";
 import { formatDisplayPath } from "../lib/paths";
 import { formatShortRelativeTime } from "../lib/threads";
 import { EmptyState } from "./EmptyState";
@@ -417,7 +418,7 @@ export function ContinueSessionDialog({
                 data-slot="continue-refusal"
                 className="shrink-0 text-xs break-words text-crit"
               >
-                {state.refusal}
+                {engineText(state.refusal, t, language)}
               </p>
             )}
           </>

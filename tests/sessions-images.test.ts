@@ -14,173 +14,32 @@ import {
   imageDataUrl,
   imageLabel,
   readImageHeader,
+  type ImageCheck,
 } from "../src/sessions/lib/images";
 import { createImageCache } from "../src/sessions/store/images";
-
-const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0));
-const u16le = (n: number) => [n & 0xff, (n >> 8) & 0xff];
-const u16be = (n: number) => [(n >> 8) & 0xff, n & 0xff];
-const u24le = (n: number) => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff];
-const u32le = (n: number) => [...u16le(n & 0xffff), ...u16le(n >>> 16)];
-const u32be = (n: number) => [...u16be(n >>> 16), ...u16be(n & 0xffff)];
-
-/** A PNG's signature and IHDR chunk only: enough for its header, nothing to decode. */
-function pngHeader(width: number, height: number): Uint8Array {
-  return new Uint8Array([
-    0x89,
-    0x50,
-    0x4e,
-    0x47,
-    0x0d,
-    0x0a,
-    0x1a,
-    0x0a,
-    ...u32be(13),
-    ...ascii("IHDR"),
-    ...u32be(width),
-    ...u32be(height),
-    8,
-    2,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-  ]);
-}
-
-/** A JPEG: SOI, an APP0 segment, then a baseline frame header. */
-function jpeg(width: number, height: number): Uint8Array {
-  return new Uint8Array([
-    0xff,
-    0xd8,
-    0xff,
-    0xe0,
-    ...u16be(16),
-    ...ascii("JFIF"),
-    0,
-    1,
-    1,
-    0,
-    0,
-    1,
-    0,
-    1,
-    0,
-    0,
-    0xff,
-    0xc0,
-    ...u16be(17),
-    8,
-    ...u16be(height),
-    ...u16be(width),
-    3,
-    1,
-    0x22,
-    0,
-    2,
-    0x11,
-    1,
-    3,
-    0x11,
-    1,
-    0xff,
-    0xd9,
-  ]);
-}
-
-/** A GIF with `frames` 1×1-coded frames on a `width` × `height` screen. */
-function gif(width: number, height: number, frames: number): Uint8Array {
-  const frame = [
-    0x21,
-    0xf9,
-    4,
-    0,
-    10,
-    0,
-    0,
-    0,
-    0x2c,
-    0,
-    0,
-    0,
-    0,
-    ...u16le(1),
-    ...u16le(1),
-    0,
-    2,
-    2,
-    0x44,
-    0x01,
-    0,
-  ];
-  return new Uint8Array([
-    ...ascii("GIF89a"),
-    ...u16le(width),
-    ...u16le(height),
-    0x80,
-    0,
-    0,
-    0,
-    0,
-    0,
-    255,
-    255,
-    255,
-    ...Array.from({ length: frames }, () => frame).flat(),
-    0x3b,
-  ]);
-}
-
-function riff(chunk: string, data: number[]): Uint8Array {
-  const body = [
-    ...ascii("WEBP"),
-    ...ascii(chunk),
-    ...u32le(data.length),
-    ...data,
-  ];
-  return new Uint8Array([...ascii("RIFF"), ...u32le(body.length), ...body]);
-}
-
-function webpExtended(width: number, height: number, animated: boolean) {
-  return riff("VP8X", [
-    animated ? 0x02 : 0,
-    0,
-    0,
-    0,
-    ...u24le(width - 1),
-    ...u24le(height - 1),
-  ]);
-}
-
-function webpLossless(width: number, height: number) {
-  const bits = (width - 1) | ((height - 1) << 14);
-  return riff("VP8L", [0x2f, ...u32le(bits >>> 0), 0, 0, 0]);
-}
-
-function webpLossy(width: number, height: number) {
-  return riff("VP8 ", [
-    0,
-    0,
-    0,
-    0x9d,
-    0x01,
-    0x2a,
-    ...u16le(width),
-    ...u16le(height),
-    0,
-    0,
-  ]);
-}
+import {
+  PDF,
+  SVG,
+  TEXT,
+  apng,
+  gif,
+  jpeg,
+  png,
+  pngOfLength,
+  webp,
+  webpLossless,
+  webpLossy,
+} from "./image-bytes";
 
 const text = (s: string) => new TextEncoder().encode(s);
 const NO_LIMIT = IMAGE_MAX_BYTES;
+const MIB = 1024 * 1024;
+const concat = (...parts: ArrayLike<number>[]) =>
+  new Uint8Array(parts.flatMap((part) => Array.from(part)));
 
 test("each of the four types is told by its first bytes and its size read from its own header", () => {
-  const png = twoColourPng(30, 20, [0, 0, 0], [255, 255, 255], () => false);
-  assert.deepEqual(readImageHeader(png), {
+  const drawn = twoColourPng(30, 20, [0, 0, 0], [255, 255, 255], () => false);
+  assert.deepEqual(readImageHeader(drawn), {
     type: "png",
     mime: "image/png",
     width: 30,
@@ -202,7 +61,7 @@ test("each of the four types is told by its first bytes and its size read from i
     animated: false,
   });
   for (const [bytes, width, height] of [
-    [webpExtended(300, 200, false), 300, 200],
+    [webp(300, 200, false), 300, 200],
     [webpLossless(77, 33), 77, 33],
     [webpLossy(120, 90), 120, 90],
   ] as const) {
@@ -214,18 +73,22 @@ test("each of the four types is told by its first bytes and its size read from i
       animated: false,
     });
   }
-  for (const bytes of [png, jpeg(1, 1), gif(1, 1, 1), webpLossy(1, 1)]) {
+  for (const bytes of [
+    drawn,
+    png(640, 480),
+    jpeg(1, 1),
+    gif(1, 1, 1),
+    webpLossy(1, 1),
+  ]) {
     assert.equal(checkImage(bytes, NO_LIMIT).ok, true);
   }
 });
 
 test("a PDF, an SVG and a text file named .png are refused by their bytes", () => {
-  const pdf = text("%PDF-1.7\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\n");
   const svg = text(
     '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>',
   );
-  const notes = text("not a picture, whatever the name says");
-  for (const bytes of [pdf, svg, notes]) {
+  for (const bytes of [PDF, SVG, TEXT, svg]) {
     assert.equal(detectImageType(bytes), undefined);
     assert.deepEqual(checkImage(bytes, NO_LIMIT), {
       ok: false,
@@ -237,21 +100,18 @@ test("a PDF, an SVG and a text file named .png are refused by their bytes", () =
 });
 
 test("over each limit: 10 MB, the agent's own, a side, all pixels, and an agent without images", () => {
-  const big = new Uint8Array(IMAGE_MAX_BYTES + 1);
-  big.set(pngHeader(10, 10));
-  assert.deepEqual(checkImage(big, NO_LIMIT), {
+  assert.deepEqual(checkImage(pngOfLength(100, 100, 10 * MIB + 1), NO_LIMIT), {
     ok: false,
     refusal: { kind: "size", limit: IMAGE_MAX_BYTES },
   });
-  const sixMb = new Uint8Array(6 * 1024 * 1024);
-  sixMb.set(pngHeader(10, 10));
-  const fiveMb = 5 * 1024 * 1024;
+  const sixMb = pngOfLength(100, 100, 6 * MIB);
+  const fiveMb = 5 * MIB;
   assert.deepEqual(checkImage(sixMb, fiveMb), {
     ok: false,
     refusal: { kind: "agent-size", limit: fiveMb },
   });
   assert.equal(checkImage(sixMb, NO_LIMIT).ok, true);
-  assert.deepEqual(checkImage(pngHeader(9_000, 10), NO_LIMIT), {
+  assert.deepEqual(checkImage(png(9_000, 10), NO_LIMIT), {
     ok: false,
     refusal: { kind: "side", limit: 8_192 },
   });
@@ -259,51 +119,161 @@ test("over each limit: 10 MB, the agent's own, a side, all pixels, and an agent 
     ok: false,
     refusal: { kind: "side", limit: 8_192 },
   });
-  assert.deepEqual(checkImage(pngHeader(7_000, 7_000), NO_LIMIT), {
+  assert.deepEqual(checkImage(jpeg(7_000, 7_000), NO_LIMIT), {
     ok: false,
     refusal: { kind: "pixels", limit: 40_000_000 },
   });
-  assert.equal(checkImage(pngHeader(8_192, 4_000), NO_LIMIT).ok, true);
+  assert.equal(checkImage(png(8_192, 4_000), NO_LIMIT).ok, true);
   assert.deepEqual(checkImageSize(10, 0), { kind: "no-images" });
 
   assert.equal(agentImageLimit(undefined), 0);
   assert.equal(agentImageLimit({ images: false, imageMaxBytes: fiveMb }), 0);
-  assert.equal(agentImageLimit({ images: true }), IMAGE_MAX_BYTES);
+  assert.equal(
+    agentImageLimit({ images: true, imageMaxBytes: 0 }),
+    IMAGE_MAX_BYTES,
+  );
   assert.equal(
     agentImageLimit({ images: true, imageMaxBytes: fiveMb }),
     fiveMb,
   );
   assert.equal(
-    agentImageLimit({ images: true, imageMaxBytes: 50 * 1024 * 1024 }),
+    agentImageLimit({ images: true, imageMaxBytes: 50 * MIB }),
     IMAGE_MAX_BYTES,
   );
 });
 
-test("animated GIF and WebP are refused; one frame of each is not", () => {
+test("animated GIF, PNG and WebP are refused; one frame of each is not", () => {
+  const animated: ImageCheck = { ok: false, refusal: { kind: "animated" } };
   assert.equal(readImageHeader(gif(4, 4, 2))?.animated, true);
-  assert.deepEqual(checkImage(gif(4, 4, 2), NO_LIMIT), {
-    ok: false,
-    refusal: { kind: "animated" },
-  });
-  assert.deepEqual(checkImage(webpExtended(4, 4, true), NO_LIMIT), {
-    ok: false,
-    refusal: { kind: "animated" },
-  });
+  assert.deepEqual(checkImage(gif(4, 4, 2), NO_LIMIT), animated);
+  assert.deepEqual(checkImage(apng(4, 4), NO_LIMIT), animated);
+  assert.deepEqual(checkImage(webp(4, 4, true), NO_LIMIT), animated);
   assert.equal(checkImage(gif(4, 4, 1), NO_LIMIT).ok, true);
-  assert.equal(checkImage(webpExtended(4, 4, false), NO_LIMIT).ok, true);
+  assert.equal(checkImage(png(4, 4), NO_LIMIT).ok, true);
+  assert.equal(checkImage(webp(4, 4, false), NO_LIMIT).ok, true);
 });
 
-test("a truncated header cannot be read and is refused as such", () => {
+// The cases of the engine's own test (`an_image_is_taken_only_when_its_whole_structure_reads` in
+// crates/relay-agents/tests/attachments.rs), with the same files: the page takes and refuses
+// exactly what the engine does.
+test("an image is taken only when its whole structure reads, as the engine reads it", () => {
+  const unreadable: ImageCheck = { ok: false, refusal: { kind: "header" } };
+  const animated: ImageCheck = { ok: false, refusal: { kind: "animated" } };
+  const check = (bytes: Uint8Array) => checkImage(bytes, NO_LIMIT);
+  const kind = (bytes: Uint8Array) => {
+    const result = check(bytes);
+    return result.ok
+      ? [result.info.type, result.info.width, result.info.height]
+      : result.refusal.kind;
+  };
+
+  // GIF: every block to the trailer, exactly one picture.
+  const still = gif(30, 20, 1);
+  assert.deepEqual(kind(still), ["gif", 30, 20]);
+  const broken = concat(still.slice(0, -1), [0x99, 0x2c, 0x3b]);
+  assert.deepEqual(
+    check(broken),
+    unreadable,
+    "a chain that breaks after the picture",
+  );
+  assert.deepEqual(
+    check(still.slice(0, -3)),
+    unreadable,
+    "cut off in the middle of its picture",
+  );
+  assert.deepEqual(
+    check(still.slice(0, -1)),
+    unreadable,
+    "ends before the trailer",
+  );
+  assert.deepEqual(check(gif(30, 20, 0)), unreadable, "no picture");
+  assert.deepEqual(
+    check(concat(still, gif(30, 20, 1).slice(13))),
+    unreadable,
+    "bytes after the trailer",
+  );
+  assert.deepEqual(check(gif(30, 20, 2)), animated);
+  const twoThenBroken = gif(30, 20, 2);
+  twoThenBroken[twoThenBroken.length - 1] = 0x99;
+  assert.deepEqual(check(twoThenBroken), unreadable);
+  const badCodeSize = still.slice();
+  // The LZW code size of the one picture: after the header (13), the extension (8) and the
+  // descriptor (10).
+  badCodeSize[13 + 8 + 10] = 12;
+  assert.deepEqual(check(badCodeSize), unreadable);
+
+  // PNG: IHDR first, an IDAT, IEND last with nothing after it; acTL makes it animated.
+  const picture = png(40, 10);
+  assert.deepEqual(kind(picture), ["png", 40, 10]);
+  assert.deepEqual(check(picture.slice(0, -12)), unreadable, "no IEND");
+  assert.deepEqual(check(concat(picture, [0])), unreadable, "bytes after IEND");
+  const longChunk = picture.slice();
+  longChunk.set([0, 0, 0x03, 0xe8], 8 + 25);
+  assert.deepEqual(
+    check(longChunk),
+    unreadable,
+    "a chunk longer than the file",
+  );
+  assert.deepEqual(check(apng(40, 10)), animated);
+
+  // JPEG: one frame header, a scan, the end of image; bytes after it are not read.
+  const photo = jpeg(64, 48);
+  assert.deepEqual(kind(photo), ["jpeg", 64, 48]);
+  assert.deepEqual(check(photo.slice(0, -2)), unreadable, "no end of image");
+  const motionPhoto = concat(photo, text("\0\0\0\x18ftypmp42 trailing video"));
+  assert.deepEqual(kind(motionPhoto), ["jpeg", 64, 48]);
+  const at = (bytes: Uint8Array, marker: number) =>
+    bytes.findIndex((byte, i) => byte === 0xff && bytes[i + 1] === marker);
+  const sofAt = at(photo, 0xc0);
+  const twoFrames = concat(
+    photo.slice(0, sofAt),
+    photo.slice(sofAt, sofAt + 19),
+    photo.slice(sofAt),
+  );
+  assert.deepEqual(check(twoFrames), unreadable, "two frame headers");
+  const noScan = concat(photo.slice(0, at(photo, 0xda)), [0xff, 0xd9]);
+  assert.deepEqual(check(noScan), unreadable, "no scan");
+
+  // WebP: the RIFF size covers the file; exactly one picture, the canvas's size.
+  assert.deepEqual(kind(webp(50, 60, false)), ["webp", 50, 60]);
+  assert.deepEqual(kind(webpLossless(7, 9)), ["webp", 7, 9]);
+  assert.deepEqual(kind(webpLossy(33, 44)), ["webp", 33, 44]);
+  assert.deepEqual(check(webp(50, 60, true)), animated);
+  assert.deepEqual(
+    check(concat(webpLossless(7, 9), text("VP8L"))),
+    unreadable,
+    "bytes past the RIFF size",
+  );
+  const mismatch = webp(50, 60, false);
+  mismatch[12 + 8 + 4] = 99;
+  assert.deepEqual(
+    check(mismatch),
+    unreadable,
+    "a picture that is not the canvas's size",
+  );
+  const loneVp8x = webp(50, 60, false).slice(0, 12 + 8 + 10);
+  new DataView(loneVp8x.buffer).setUint32(4, loneVp8x.length - 8, true);
+  assert.deepEqual(check(loneVp8x), unreadable, "no picture");
+
+  // As the engine's refusals of a cut file: too short to hold a header.
+  assert.deepEqual(check(png(10, 10).slice(0, 18)), unreadable);
+  assert.deepEqual(
+    check(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00])),
+    unreadable,
+  );
+});
+
+test("a truncated file cannot be read and is refused as such", () => {
   const cuts = [
-    pngHeader(10, 10).slice(0, 20),
+    png(10, 10).slice(0, 20),
     jpeg(10, 10).slice(0, 24),
     gif(10, 10, 1).slice(0, 12),
-    webpExtended(10, 10, false).slice(0, 26),
+    webp(10, 10, false).slice(0, 26),
     webpLossy(10, 10).slice(0, 28),
     // A JPEG whose data starts before any frame header.
     new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0, 2, 0xff, 0xd9]),
     // Zero pixels wide.
-    pngHeader(0, 10),
+    png(0, 10),
   ];
   for (const bytes of cuts) {
     assert.notEqual(detectImageType(bytes), undefined);
@@ -371,7 +341,7 @@ test("an attachment whose bytes are not one of the four types never gets an addr
   const ready = cache.get("png");
   assert.equal(ready?.status, "ready");
   assert.match(
-    ready?.status === "ready" ? ready.url : "",
+    ready?.status === "ready" ? ready.picture() : "",
     /^data:image\/png;base64,/,
   );
 });
@@ -433,6 +403,69 @@ test("an image whose load failed is tried once more when it is held again after 
   back();
 });
 
+test("a tile's thumbnail is made once per image, within the load's turn; the full picture only when asked for, or where no thumbnail could be made", async () => {
+  const png = twoColourPng(4, 4, [0, 0, 0], [9, 9, 9], () => true);
+  const made: number[] = [];
+  let finish: Array<() => void> = [];
+  const cache = createImageCache({
+    loadsAtOnce: 1,
+    client: {
+      async call(_method: string, params: unknown) {
+        const { id } = params as { id: string };
+        return {
+          attachment: {
+            id,
+            threadId: "t1",
+            name: `${id}.png`,
+            mime: "image/png",
+            bytes: png.length,
+          },
+          data: bytesToBase64(png),
+        };
+      },
+      addAttachment: () => Promise.reject(new Error("unused")),
+      subscribe: () => () => {},
+    } as never,
+    makeThumbnail: (bytes) => {
+      made.push(bytes.length);
+      const canvas = { width: 8, height: 8 } as HTMLCanvasElement;
+      return new Promise((resolve) => {
+        finish.push(() =>
+          resolve(
+            made.length === 2 ? undefined : { canvas, width: 4, height: 4 },
+          ),
+        );
+      });
+    },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  cache.hold("a");
+  cache.hold("b");
+  await settle();
+  // One at a time: the second load waits until the first one's thumbnail is made.
+  assert.deepEqual(made, [png.length]);
+  assert.deepEqual(cache.get("a"), { status: "loading" });
+  assert.equal(cache.loading(), 1);
+  finish.shift()!();
+  await settle();
+  const a = cache.get("a");
+  assert.equal(a?.status, "ready");
+  assert.equal(a?.status === "ready" && a.thumbnail?.width, 4);
+  // A thumbnail's pixels count towards the budget with the bytes.
+  assert.equal(cache.heldBytes(), png.length + 8 * 8 * 4);
+  const picture = a?.status === "ready" ? a.picture() : "";
+  assert.match(picture, /^data:image\/png;base64,/);
+  assert.equal(a?.status === "ready" && a.picture(), picture);
+  // Where no thumbnail could be made, the tile draws the full picture as before.
+  assert.deepEqual(made, [png.length, png.length]);
+  finish.shift()!();
+  await settle();
+  const b = cache.get("b");
+  assert.equal(b?.status, "ready");
+  assert.equal(b?.status === "ready" && b.thumbnail, undefined);
+  finish = [];
+});
+
 test("the demo client applies the engine's refusals and ownership rules", async () => {
   const client = createDemoClient({ stepMs: 0, seed: false });
   try {
@@ -489,8 +522,7 @@ test("the demo client applies the engine's refusals and ownership rules", async 
       ),
       "invalid: Only PNG, JPEG, GIF and WebP images can be added.",
     );
-    const sixMb = new Uint8Array(6 * 1024 * 1024);
-    sixMb.set(pngHeader(10, 10));
+    const sixMb = pngOfLength(10, 10, 6 * MIB);
     assert.equal(
       await refusal(
         client.addAttachment(claude.id, { name: "big.png", bytes: sixMb }),

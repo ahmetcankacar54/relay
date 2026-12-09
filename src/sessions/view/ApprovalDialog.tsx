@@ -6,6 +6,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/data/i18n";
+import { engineText } from "../lib/engine-text";
 import {
   ApprovalActions,
   ApprovalContent,
@@ -68,7 +69,7 @@ function ApprovalDialogBody({
 }: Omit<ApprovalDialogProps, "open" | "onOpenChange"> & {
   onClose: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const waiting = item.status === "in-progress";
   const guard = useClickGuard(item.id, waiting);
 
@@ -123,7 +124,7 @@ function ApprovalDialogBody({
           data-slot="approval-error"
           className="text-2xs text-muted-foreground"
         >
-          {error}
+          {engineText(error, t, language)}
         </p>
       )}
     </>

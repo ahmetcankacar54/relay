@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { engineText } from "../lib/engine-text";
 import {
   stepHistoryDown,
   stepHistoryUp,
@@ -176,7 +177,7 @@ export function Composer({
   attach,
   limitLine,
 }: ComposerProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chipsRef = useRef<HTMLDivElement | null>(null);
@@ -473,7 +474,7 @@ export function Composer({
           data-slot="composer-error"
           className="mt-1.5 break-words text-xs text-crit"
         >
-          {error}
+          {engineText(error, t, language)}
         </p>
       )}
     </>

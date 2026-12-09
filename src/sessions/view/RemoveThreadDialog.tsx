@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/data/i18n";
+import { engineText } from "../lib/engine-text";
 import { isActiveThreadState } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
 import { agentLabel } from "./labels";
@@ -30,7 +31,7 @@ export function RemoveThreadDialog({
   /** Where focus goes when the dialog closes; by default back to what opened it. */
   returnFocus?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const store = useSessionsStore();
   const id = thread?.id;
   // The state it is in now, not when it was asked about: a turn may have started since.
@@ -101,7 +102,7 @@ export function RemoveThreadDialog({
             data-slot="remove-dialog-error"
             className="break-words text-xs text-crit"
           >
-            {error}
+            {engineText(error, t, language)}
           </p>
         )}
         <DialogFooter>

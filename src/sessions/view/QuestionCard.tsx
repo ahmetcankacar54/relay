@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { engineText } from "../lib/engine-text";
 
 export interface QuestionCardProps {
   item: Extract<Item, { type: "question" }>;
@@ -31,7 +32,7 @@ export function QuestionCard({
   error,
   onAnswer,
 }: QuestionCardProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const isWaiting = item.status === "in-progress";
   const showCounter =
     isWaiting && pendingPosition !== undefined && pendingPosition.total > 1;
@@ -186,7 +187,7 @@ export function QuestionCard({
           data-slot="question-error"
           className="mt-1 px-1 text-2xs text-muted-foreground"
         >
-          {error}
+          {engineText(error, t, language)}
         </p>
       )}
     </div>
