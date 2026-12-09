@@ -19,9 +19,15 @@ function cleanup(): void {
   } catch {}
 }
 
-const child = spawn(bin, ["__sessions-dev", "--fake", "--data", dataDir], {
-  stdio: ["ignore", "pipe", "inherit"],
-});
+// The phone's side too, with the built page (`npm run build:ui`; without it the page answers 404).
+const phonePage = path.resolve(process.cwd(), "dist");
+const child = spawn(
+  bin,
+  ["__sessions-dev", "--fake", "--data", dataDir, "--phone", phonePage],
+  {
+    stdio: ["ignore", "pipe", "inherit"],
+  },
+);
 
 child.stdout.pipe(process.stdout);
 

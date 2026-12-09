@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Folder, MoreHorizontal, Pin } from "lucide-react";
+import { Folder, MoreHorizontal, Pin, Smartphone } from "lucide-react";
 import type { Project, Thread } from "../../../shared/sessions";
 import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
@@ -14,10 +14,16 @@ import type { T } from "@/data/i18n";
 import type { GroupedThreads } from "../lib/threads";
 import { EmptyState } from "./EmptyState";
 
-/** The pinned threads, then each project with its threads, a New session button and its menu. */
+/**
+ * The pinned threads, then each project with its threads, a New session button and its menu.
+ * On the desktop a project open to phones carries a phone mark; a phone may not remove a project,
+ * so its menu offers only what the client allows.
+ */
 export function ProjectSections({
   grouped,
   canContinue,
+  canRemove,
+  showPhoneMark,
   t,
   renderThreadRow,
   startNewSession,
@@ -26,6 +32,10 @@ export function ProjectSections({
 }: {
   grouped: GroupedThreads;
   canContinue: boolean;
+  /** Projects may be removed here (the desktop; a phone may not). */
+  canRemove: boolean;
+  /** Mark the projects open to phones (the desktop; a phone sees only those). */
+  showPhoneMark: boolean;
   t: T;
   renderThreadRow: (thread: Thread) => ReactNode;
   startNewSession: (projectId?: string) => void;
@@ -69,6 +79,16 @@ export function ProjectSections({
             >
               {project.name}
             </h2>
+            {showPhoneMark && project.phone && (
+              <span
+                data-slot="project-phone-mark"
+                title={t("sessions.openToPhones")}
+                className="flex shrink-0 items-center text-muted-foreground"
+              >
+                <Smartphone aria-hidden="true" className="size-3.5" />
+                <span className="sr-only">{t("sessions.openToPhones")}</span>
+              </span>
+            )}
             <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 [@media(hover:none)]:opacity-100">
               <Button
                 type="button"
@@ -81,39 +101,41 @@ export function ProjectSections({
               >
                 <PlusIcon className="size-3.5" />
               </Button>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={t("sessions.projectActions", {
-                      project: project.name,
-                    })}
-                  >
-                    <MoreHorizontal className="size-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {canContinue && (
-                    <>
+              {(canContinue || canRemove) && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t("sessions.projectActions", {
+                        project: project.name,
+                      })}
+                    >
+                      <MoreHorizontal className="size-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {canContinue && (
                       <DropdownMenuItem
                         data-slot="continue-session-item"
                         onSelect={() => onContinue(project)}
                       >
                         {t("sessions.elsewhere.menu")}
                       </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                    </>
-                  )}
-                  <DropdownMenuItem
-                    variant="destructive"
-                    onSelect={() => onRemoveProject(project)}
-                  >
-                    {t("sessions.removeProject")}
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+                    )}
+                    {canContinue && canRemove && <DropdownMenuSeparator />}
+                    {canRemove && (
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => onRemoveProject(project)}
+                      >
+                        {t("sessions.removeProject")}
+                      </DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
             </div>
           </div>
 

@@ -274,8 +274,11 @@ export function AccountPickerContent({
               {t("sessions.limits.renewInAccounts")}
             </Button>
           ) : (
-            <span className="text-2xs text-muted-foreground">
-              {t("sessions.limits.renewInAccounts")}
+            <span
+              data-slot="account-picker-renew-mac"
+              className="text-2xs text-muted-foreground"
+            >
+              {t("sessions.limits.renewOnMac")}
             </span>
           )}
         </div>

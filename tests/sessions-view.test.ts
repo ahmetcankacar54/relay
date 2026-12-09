@@ -2607,6 +2607,10 @@ async function continueHarness(
       collect(env.body)
         .filter((n) => attr(n, "role") === "menuitem")
         .map((n) => textOf(n).trim()),
+    hasMenu: (project: string) =>
+      Boolean(
+        find(env.rootEl, (n) => attr(n, "aria-label") === `${project} actions`),
+      ),
     async openMenu(project: string) {
       const trigger = find(
         env.rootEl,
@@ -2662,7 +2666,6 @@ async function continueHarness(
 test("continue a session: the project menu offers it only when an agent imports and the client is the desktop", async () => {
   for (const [options, shown] of [
     [{}, true],
-    [{ desktop: false }, false],
     [{ noImport: true }, false],
   ] as const) {
     const h = await continueHarness(options);
@@ -2678,6 +2681,13 @@ test("continue a session: the project menu offers it only when an agent imports 
     } finally {
       await h.unmount();
     }
+  }
+  // A paired phone may neither continue a session nor remove a project: no menu at all.
+  const h = await continueHarness({ desktop: false });
+  try {
+    assert.equal(h.hasMenu("relay"), false);
+  } finally {
+    await h.unmount();
   }
 });
 
@@ -3909,9 +3919,12 @@ test("account picker: each row has its two meters from its entry; a signed-out a
     html,
     /data-slot="account-picker-renew"[\s\S]*>Renew in Accounts</,
   );
-  // Where pages cannot be opened, the words only.
-  assert.doesNotMatch(render(), /<button[^>]*>Renew in Accounts</);
-  assert.match(render(), />Renew in Accounts</);
+  // Where Accounts cannot be opened (a phone), the sign-in is renewed on the Mac: words only.
+  assert.doesNotMatch(render(), /Renew in Accounts/);
+  assert.match(
+    render(),
+    /<span data-slot="account-picker-renew-mac"[^>]*>Renew on your Mac</,
+  );
 });
 
 test("limits: an archived thread's account is not in use; the line to Accounts shows only when there are other entries, its button only where pages open", async () => {

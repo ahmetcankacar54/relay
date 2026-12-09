@@ -21,6 +21,7 @@ import {
   type SessionsStore,
 } from "../store";
 import { ChangesPanel } from "./ChangesPanel";
+import { ConnectionLine } from "./ConnectionLine";
 import { ThreadList } from "./ThreadList";
 import { ThreadView, type RenameRequest } from "./ThreadView";
 
@@ -380,7 +381,18 @@ export const SessionsPage = memo(function SessionsPage({
   );
   return (
     <SessionsProvider client={client}>
-      <SessionsLayout threadRequest={request} />
+      {client.connection ? (
+        // A client whose stream can break (HTTP: a phone) says so above the page.
+        <div
+          data-slot="sessions-connection"
+          className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
+        >
+          <ConnectionLine connection={client.connection} />
+          <SessionsLayout threadRequest={request} />
+        </div>
+      ) : (
+        <SessionsLayout threadRequest={request} />
+      )}
     </SessionsProvider>
   );
 });

@@ -97,7 +97,10 @@ export function ThreadHeader({
               className="h-7 px-2 text-sm font-semibold shadow-none"
             />
           ) : (
-            <h2 className="truncate text-sm font-semibold text-foreground">
+            <h2
+              title={thread.title || t("sessions.untitled")}
+              className="truncate text-sm font-semibold text-foreground"
+            >
               {thread.title || t("sessions.untitled")}
             </h2>
           )}
@@ -112,7 +115,10 @@ export function ThreadHeader({
               {engineText(rename.error, t, language)}
             </p>
           ) : (
-            <p className="truncate text-xs text-muted-foreground">
+            <p
+              title={headerSubtitle}
+              className="truncate text-xs text-muted-foreground"
+            >
               {headerSubtitle}
             </p>
           )}

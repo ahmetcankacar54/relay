@@ -191,6 +191,30 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Full access is not allowed from this device\.$/,
     (_, t) => t("sessions.engine.fullNotOnDevice"),
   ],
+  // A removed device that still acts (engine/mod.rs `DEVICE_GONE_TEXT`), and the device gate's
+  // refusals a phone can see (devices.rs).
+  [
+    /^This device is not paired any more\.$/,
+    (_, t) => t("sessions.engine.deviceGone"),
+  ],
+  [/^This name is not served\.$/, (_, t) => t("sessions.engine.notServed")],
+  [
+    /^This request did not come from Relay's page\.$/,
+    (_, t) => t("sessions.engine.otherSite"),
+  ],
+  [/^This device is not paired\.$/, (_, t) => t("sessions.engine.notPaired")],
+  [
+    /^That pairing code is not valid any more\.$/,
+    (_, t) => t("sessions.engine.codeRefused"),
+  ],
+  [
+    /^The request must carry a pairing code and a name\.$/,
+    (_, t) => t("sessions.engine.pairNeedsName"),
+  ],
+  [
+    /^Relay could not pair this device now\. Try again\.$/,
+    (_, t) => t("sessions.engine.pairBusy"),
+  ],
   // A project's folder Relay does not use (engine/phone.rs), and why Continue starts nothing
   // (engine/messages.rs).
   [

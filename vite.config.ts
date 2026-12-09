@@ -66,7 +66,14 @@ export default defineConfig(({ command }) => {
       phoneAssetsPlugin({ entry: "phone.html" }),
     ],
     resolve: {
-      alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
+      alias: {
+        "@": fileURLToPath(new URL("./src", import.meta.url)),
+        // Radix's scroll lock adds its rules as a `<style>` element, which the phone page's policy
+        // (no inline styles) refuses: the same rules go in as a constructed style sheet instead.
+        "react-style-singleton": fileURLToPath(
+          new URL("./src/lib/style-singleton.ts", import.meta.url),
+        ),
+      },
     },
     server: {
       host: DEV_SERVER_HOST,
@@ -80,6 +87,8 @@ export default defineConfig(({ command }) => {
           main: fileURLToPath(new URL("./index.html", import.meta.url)),
           panel: fileURLToPath(new URL("./panel.html", import.meta.url)),
           switch: fileURLToPath(new URL("./switch.html", import.meta.url)),
+          // The Sessions page for paired phones, served by the engine (scripts/phone-assets.ts).
+          phone: fileURLToPath(new URL("./phone.html", import.meta.url)),
         },
       },
     },

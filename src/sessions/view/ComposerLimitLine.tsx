@@ -48,7 +48,7 @@ export function ComposerLimitLine({
         <span className="min-w-0 truncate">
           {t("sessions.limits.signInEnded")}
         </span>
-        {onOpenAccounts && (
+        {onOpenAccounts ? (
           <Button
             type="button"
             variant="outline"
@@ -59,6 +59,14 @@ export function ComposerLimitLine({
           >
             {t("sessions.limits.renewInAccounts")}
           </Button>
+        ) : (
+          // Where Accounts cannot be opened (a phone), the sign-in is renewed on the Mac.
+          <span
+            data-slot="composer-limit-renew-mac"
+            className="ms-auto shrink-0"
+          >
+            {t("sessions.limits.renewOnMac")}
+          </span>
         )}
       </div>
     );

@@ -1,5 +1,11 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 import { demoSwatch } from "../src/sessions/client/demo-images";
 import { longSessionItems } from "../src/sessions/client/demo-long";
 
@@ -3201,4 +3207,422 @@ test("sessions images: the paperclip follows an agent's capabilities when they c
   await expect(page.locator('[data-slot="thread-header"]')).toContainText(
     "Review checkout layout",
   );
+});
+
+// --- The phone page (phone.html) -------------------------------------------------------------
+
+const PHONE_SIZES = [
+  { width: 390, height: 844 },
+  { width: 430, height: 932 },
+] as const;
+
+/**
+ * A screenshot of the phone page, kept with the test's results for the reviewer to look at; it is
+ * compared with nothing (no baseline is recorded before a reviewer has seen it).
+ */
+async function shoot(page: Page, testInfo: TestInfo, name: string) {
+  const path = testInfo.outputPath(name);
+  await page.screenshot({ path });
+  await testInfo.attach(name, { path, contentType: "image/png" });
+}
+
+/** A phone's touch screen in Chromium: coarse pointer, no hover. */
+const PHONE_DEVICE = { isMobile: true, hasTouch: true, deviceScaleFactor: 1 };
+
+/**
+ * Watches the phone page for what its policy refuses (crates/relay-agents/src/http.rs
+ * `PAGE_POLICY`): a `<style>` or `<script>` element added by anything but the dev server's own
+ * styles (which the built page does not have), and any reported policy violation.
+ */
+async function watchPolicy(page: Page) {
+  await page.addInitScript(() => {
+    const found: string[] = [];
+    (window as unknown as { __policy: string[] }).__policy = found;
+    document.addEventListener("securitypolicyviolation", (event) =>
+      found.push(`violation ${event.violatedDirective} ${event.blockedURI}`),
+    );
+    new MutationObserver((records) => {
+      for (const record of records)
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          const tag = node.tagName.toLowerCase();
+          if (tag === "style" && !node.hasAttribute("data-vite-dev-id"))
+            found.push(
+              `style element: ${(node.textContent ?? "").slice(0, 80)}`,
+            );
+          if (tag === "script" && !(node as HTMLScriptElement).src)
+            found.push(
+              `inline script: ${(node.textContent ?? "").slice(0, 80)}`,
+            );
+        }
+    }).observe(document, { childList: true, subtree: true });
+  });
+}
+
+async function policyFindings(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () => (window as unknown as { __policy: string[] }).__policy,
+  );
+}
+
+/** Opens the phone page over the in-memory engine, as a paired phone sees it. */
+async function openPhone(page: Page) {
+  await watchPolicy(page);
+  await page.clock.setFixedTime(NOW);
+  await page.goto("/phone.html?demo");
+  await expect(page.locator('[data-slot="sessions-layout"]')).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.waitForLoadState("networkidle");
+  await page.evaluate(() => document.fonts.ready);
+}
+
+/**
+ * Every control drawn in `surface` that is smaller than 44 × 44 px (links and rows: 44 px tall),
+ * and every field whose text is below 16 px.
+ */
+async function touchProblems(surface: Locator): Promise<string[]> {
+  return surface.evaluate((root) => {
+    const problems: string[] = [];
+    const shown = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return (
+        rect.width > 1 &&
+        rect.height > 1 &&
+        style.visibility !== "hidden" &&
+        !el.closest(".sr-only")
+      );
+    };
+    const label = (el: Element) =>
+      `${el.tagName.toLowerCase()}[${el.getAttribute("data-slot") ?? ""}] “${(el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 40)}”`;
+    for (const el of root.querySelectorAll(
+      'button, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tab"], [role="radio"], select, a[data-slot]',
+    )) {
+      if (!shown(el)) continue;
+      const rect = el.getBoundingClientRect();
+      const wide = el.matches('button, [role="button"]');
+      if (rect.height < 43.5 || (wide && rect.width < 43.5))
+        problems.push(
+          `${label(el)} ${Math.round(rect.width)}×${Math.round(rect.height)}`,
+        );
+    }
+    for (const el of root.querySelectorAll("input, textarea, select")) {
+      if (!shown(el)) continue;
+      const type = el.getAttribute("type");
+      if (type === "checkbox" || type === "radio" || type === "file") continue;
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      if (size < 16) problems.push(`${label(el)} text ${size}px`);
+    }
+    return problems;
+  });
+}
+
+/** What the phone page must hold on every surface: nothing cut, axe clean, controls for a finger. */
+async function expectPhoneSurface(page: Page, surface: Locator, what: string) {
+  await expectNothingCut(surface, what);
+  expect(await touchProblems(surface), what).toEqual([]);
+  const serious = await seriousViolations(page);
+  expect(serious, `${what}: ${JSON.stringify(serious, null, 2)}`).toEqual([]);
+}
+
+for (const size of PHONE_SIZES) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test.describe(`phone page ${size.width}×${size.height} ${colorScheme}`, () => {
+      test.use({ viewport: size, colorScheme, ...PHONE_DEVICE });
+
+      test("phone page: new session, list, thread and a picker show nothing cut, pass axe and fit a finger, under the page's policy", async ({
+        page,
+      }, testInfo) => {
+        await openPhone(page);
+        const root = page.locator('[data-slot="phone-root"]');
+        // The page fills the screen and never scrolls sideways.
+        expect(await pageScrollsSideways(page)).toBe(false);
+        await shoot(
+          page,
+          testInfo,
+          `phone-new-${size.width}-${colorScheme}.png`,
+        );
+        await expectPhoneSurface(page, root, "new session");
+
+        // The list is a drawer.
+        await page.getByRole("button", { name: "Open sessions list" }).click();
+        const drawer = page.locator(
+          '[data-slot="sheet-content"][data-side="left"]',
+        );
+        await expect(drawer).toBeVisible();
+        await shoot(
+          page,
+          testInfo,
+          `phone-list-${size.width}-${colorScheme}.png`,
+        );
+        await expectPhoneSurface(page, drawer, "list drawer");
+        await drawer.getByRole("link").first().click();
+        await expect(drawer).toHaveCount(0);
+        await expect(page.locator('[data-slot="thread-header"]')).toBeVisible();
+        await shoot(
+          page,
+          testInfo,
+          `phone-thread-${size.width}-${colorScheme}.png`,
+        );
+        await expectPhoneSurface(page, root, "thread");
+
+        // A picker is a bottom sheet.
+        await page
+          .locator('[data-slot="composer-chips"] button')
+          .first()
+          .click();
+        const sheet = page.locator(
+          '[data-slot="sheet-content"][data-side="bottom"]',
+        );
+        await expect(sheet).toBeVisible();
+        await shoot(
+          page,
+          testInfo,
+          `phone-picker-${size.width}-${colorScheme}.png`,
+        );
+        await expectPhoneSurface(page, sheet, "picker sheet");
+        await page.keyboard.press("Escape");
+
+        expect(await policyFindings(page)).toEqual([]);
+      });
+    });
+  }
+}
+
+test.describe("phone page", () => {
+  test.use({ viewport: PHONE_SIZES[0], ...PHONE_DEVICE });
+
+  test("phone page: a phone gets no adding or removing of projects, no folder picker, no continuing a session started elsewhere and no settings", async ({
+    page,
+  }) => {
+    await openPhone(page);
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+    const drawer = page.locator(
+      '[data-slot="sheet-content"][data-side="left"]',
+    );
+    await expect(
+      drawer.locator('[data-slot="project-group"]').first(),
+    ).toBeVisible();
+    // No project menu at all: it would hold only Continue and Remove.
+    await expect(drawer.getByRole("button", { name: / actions$/ })).toHaveCount(
+      0,
+    );
+    await expect(drawer.getByText("Remove project")).toHaveCount(0);
+    await expect(
+      drawer.getByRole("button", { name: "Add project" }),
+    ).toHaveCount(0);
+    // The phone mark is the desktop's: every project a phone sees is open to it.
+    await expect(
+      drawer.locator('[data-slot="project-phone-mark"]'),
+    ).toHaveCount(0);
+    await drawer.getByRole("button", { name: "Session list options" }).click();
+    await expect(
+      page.getByRole("menuitemcheckbox", { name: "Show archived" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: /Session settings/ }),
+    ).toHaveCount(0);
+  });
+});
+
+interface FakeEngine {
+  /** How the device gate answers: paired, not paired (401). */
+  paired: boolean;
+  /** How the event stream answers while paired. */
+  events: "open" | "down";
+  /** The codes that pair. */
+  goodCode: string;
+  paired_name?: string;
+}
+
+/** A stand-in for the engine behind the phone page: the device gate, the calls and the stream. */
+async function fakeEngine(page: Page, engine: FakeEngine) {
+  const notPaired = {
+    status: 401,
+    contentType: "application/json",
+    body: JSON.stringify({
+      error: { code: "forbidden", message: "This device is not paired." },
+    }),
+  };
+  await page.route("**/api/v2/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    expect(request.headers()["x-relay-sessions"]).toBe("1");
+    if (path === "/api/v2/pair") {
+      const { code, name } = request.postDataJSON() as {
+        code: string;
+        name: string;
+      };
+      if (code !== engine.goodCode)
+        return route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "forbidden",
+              message: "That pairing code is not valid any more.",
+            },
+          }),
+        });
+      engine.paired = true;
+      engine.paired_name = name;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ result: { device: { id: "d1", name } } }),
+      });
+    }
+    if (!engine.paired) return route.fulfill(notPaired);
+    if (path === "/api/v2/events") {
+      if (engine.events === "down") return route.fulfill({ status: 503 });
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: ": ping\n\n",
+      });
+    }
+    const { method } = request.postDataJSON() as { method: string };
+    const results: Record<string, unknown> = {
+      "state.get": {
+        projects: [],
+        threads: [],
+        cursor: { epoch: "e1", seq: 0 },
+      },
+      "agents.get": { agents: [] },
+      "limits.get": { limits: [] },
+    };
+    if (method in results)
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ result: results[method] }),
+      });
+    return route.fulfill({
+      status: 404,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: { code: "not-found", message: "Not found." },
+      }),
+    });
+  });
+}
+
+test.describe("phone pairing", () => {
+  test.use({
+    viewport: PHONE_SIZES[0],
+    ...PHONE_DEVICE,
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+  });
+
+  test("phone pairing: a code in the fragment is filled in and cleared from the address, a refused code says how to get a new one, and pairing opens the page", async ({
+    page,
+  }, testInfo) => {
+    const engine: FakeEngine = {
+      paired: false,
+      events: "open",
+      goodCode: "c0ffee",
+    };
+    await fakeEngine(page, engine);
+    await watchPolicy(page);
+    await page.goto("/phone.html#0ld0c0de");
+    const pair = page.locator('[data-slot="phone-pair"]');
+    await expect(pair).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Pair this device" }),
+    ).toBeVisible();
+    expect(new URL(page.url()).hash).toBe("");
+    await expect(page.locator('[data-slot="phone-pair-code"]')).toHaveValue(
+      "0ld0c0de",
+    );
+    // The name is suggested from the browser.
+    await expect(page.locator('[data-slot="phone-pair-name"]')).toHaveValue(
+      "iPhone",
+    );
+    await shoot(page, testInfo, "phone-pair-390.png");
+    await expectPhoneSurface(page, pair, "pairing screen");
+
+    await page.locator('[data-slot="phone-pair-submit"]').click();
+    const error = page.locator('[data-slot="phone-pair-error"]');
+    await expect(error).toContainText(
+      "That pairing code is not valid any more.",
+    );
+    await expect(error).toContainText(
+      "To get a new code, open Settings → Phone access → Pair a device on your Mac.",
+    );
+    expect(engine.paired).toBe(false);
+    await shoot(page, testInfo, "phone-pair-refused-390.png");
+    await expectPhoneSurface(page, pair, "pairing screen with a refused code");
+
+    await page.locator('[data-slot="phone-pair-code"]').fill(" C0FFEE ");
+    await page.locator('[data-slot="phone-pair-name"]').fill("Ada’s iPhone");
+    await page.locator('[data-slot="phone-pair-submit"]').click();
+    await expect(page.locator('[data-slot="sessions-layout"]')).toBeVisible();
+    expect(engine.paired_name).toBe("Ada’s iPhone");
+    expect(await policyFindings(page)).toEqual([]);
+  });
+
+  test("phone pairing: a device removed on the Mac loses the page and what it kept, and is asked to pair again", async ({
+    page,
+  }) => {
+    const engine: FakeEngine = {
+      paired: true,
+      events: "open",
+      goodCode: "c0ffee",
+    };
+    await fakeEngine(page, engine);
+    await page.goto("/phone.html");
+    await expect(page.locator('[data-slot="sessions-layout"]')).toBeVisible();
+    await page.evaluate(() =>
+      localStorage.setItem("relay-sessions-test", "kept"),
+    );
+    // Removed on the Mac: the stream's next connection is refused as not paired.
+    engine.paired = false;
+    await expect(page.locator('[data-slot="phone-pair"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.locator('[data-slot="phone-gone"]')).toHaveText(
+      "This device is not paired any more.",
+    );
+    await expect(page.locator('[data-slot="sessions-layout"]')).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.length)).toBe(0);
+  });
+
+  test("phone page: while the stream reconnects a slim line says Reconnecting…, and it goes once the stream is back", async ({
+    page,
+  }) => {
+    const engine: FakeEngine = {
+      paired: true,
+      events: "down",
+      goodCode: "c0ffee",
+    };
+    await fakeEngine(page, engine);
+    await page.goto("/phone.html");
+    await expect(page.locator('[data-slot="sessions-layout"]')).toBeVisible();
+    const line = page.locator('[data-slot="connection-line"]');
+    await expect(line).toHaveText("Reconnecting…", { timeout: 10_000 });
+    const box = await line.boundingBox();
+    expect(box?.height).toBeLessThanOrEqual(32);
+    // The stream answers again (here it ends at once and is opened again: the line stays away).
+    engine.events = "open";
+    await expect(line).toHaveCount(0, { timeout: 10_000 });
+  });
+
+  test("phone pairing: a browser that is not paired sees the pairing screen, not the page", async ({
+    page,
+  }) => {
+    await fakeEngine(page, {
+      paired: false,
+      events: "open",
+      goodCode: "c0ffee",
+    });
+    await page.goto("/phone.html");
+    await expect(page.locator('[data-slot="phone-pair"]')).toBeVisible();
+    await expect(page.locator('[data-slot="phone-pair-code"]')).toHaveValue("");
+    await expect(
+      page.locator('[data-slot="phone-pair-submit"]'),
+    ).toBeDisabled();
+    await expect(page.locator('[data-slot="sessions-layout"]')).toHaveCount(0);
+  });
 });

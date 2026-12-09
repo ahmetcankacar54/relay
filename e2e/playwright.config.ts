@@ -33,8 +33,10 @@ const webServer: PlaywrightTestConfig["webServer"] =
           command: "node --import tsx e2e/sessions-dev-launcher.ts",
           cwd: "..",
           wait: {
+            // The desktop's side, then the phone's (`--phone`): RELAY_SESSIONS_DEV_URL and
+            // _TOKEN, RELAY_SESSIONS_PHONE_URL and _DEVICES (the paired devices' folder).
             stdout:
-              /sessions-dev (?<relay_sessions_dev_url>http:\/\/127\.0\.0\.1:\d+) (?<relay_sessions_dev_token>\S+)\r?\n/,
+              /sessions-dev (?<relay_sessions_dev_url>http:\/\/127\.0\.0\.1:\d+) (?<relay_sessions_dev_token>\S+)\r?\nsessions-dev-phone (?<relay_sessions_phone_url>http:\/\/127\.0\.0\.1:\d+) (?<relay_sessions_phone_devices>\S+)\r?\n/,
           },
           gracefulShutdown: { signal: "SIGTERM", timeout: 5_000 },
           timeout: 30_000,

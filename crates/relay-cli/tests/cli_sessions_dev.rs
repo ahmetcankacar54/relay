@@ -5,6 +5,7 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use relay_agents::devices::DeviceFiles;
 use relay_agents::http::MARKER_HEADER;
 use relay_agents::store::Store as SessionsStore;
 use relay_core::process_lock::LockBy;
@@ -216,4 +217,152 @@ fn sessions_dev_starts_on_free_port_answers_state_get_and_stops_on_sigterm() {
         "sessions store remained locked after shutdown: {:?}",
         reopened.err()
     );
+}
+
+/// `GET path` with `extra` headers; the status and the body.
+fn get(port: u16, path: &str, extra: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = BufReader::new(stream).read_to_string(&mut answer);
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid answer: {answer:?}"));
+    let body = answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn sessions_dev_with_a_phone_page_serves_it_behind_the_device_gate_on_a_second_loopback_port() {
+    let tmp = tempdir().unwrap();
+    let relay_home = tmp.path().join("Relay");
+    let dev_data = tmp.path().join("sessions-dev-data");
+    let page = tmp.path().join("dist");
+    std::fs::create_dir_all(&relay_home).unwrap();
+    std::fs::create_dir_all(page.join("assets")).unwrap();
+    std::fs::write(page.join("phone.html"), "<title>phone</title>").unwrap();
+    std::fs::write(page.join("index.html"), "<title>desktop</title>").unwrap();
+    std::fs::write(page.join("assets/phone-AbCd1234.js"), "phone()").unwrap();
+    std::fs::write(
+        page.join("phone-assets.json"),
+        r#"{"version":1,"entry":"phone.html","files":[{"path":"assets/phone-AbCd1234.js","hashed":true}]}"#,
+    )
+    .unwrap();
+
+    let mut server = EndOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_relay"))
+            .args(["__sessions-dev", "--fake", "--data"])
+            .arg(&dev_data)
+            .arg("--phone")
+            .arg(&page)
+            .env("RELAY_HOME", &relay_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let child = &mut server.0;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    let mut second = String::new();
+    stdout.read_line(&mut first).unwrap();
+    stdout.read_line(&mut second).unwrap();
+    let first: Vec<&str> = first.split_whitespace().collect();
+    let token = first[2].to_owned();
+    let desktop_port: u16 = first[1]
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let second: Vec<&str> = second.split_whitespace().collect();
+    assert_eq!(second.len(), 3, "{second:?}");
+    assert_eq!(second[0], "sessions-dev-phone");
+    let phone_port: u16 = second[1]
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(phone_port, desktop_port);
+    let devices = std::path::PathBuf::from(second[2]);
+    assert!(
+        devices.ends_with("sessions-dev-data/devices"),
+        "{devices:?}"
+    );
+
+    // The page and its listed file; nothing else of the build.
+    assert_eq!(
+        get(phone_port, "/", ""),
+        (200, "<title>phone</title>".into())
+    );
+    assert_eq!(get(phone_port, "/pair", "").0, 200);
+    assert_eq!(get(phone_port, "/assets/phone-AbCd1234.js", "").0, 200);
+    assert_ne!(get(phone_port, "/index.html", "").0, 200);
+    // The desktop's token is nothing to the device gate; a paired device's cookie is.
+    let marker = format!("{MARKER_HEADER}: 1\r\n");
+    assert_eq!(
+        get(
+            phone_port,
+            "/api/v2/state",
+            &format!("{marker}Authorization: Bearer {token}\r\n")
+        )
+        .0,
+        401
+    );
+    let files = DeviceFiles::new(&devices, LockBy::Cli);
+    let code = files.new_pairing(relay_core::clock::now_ms()).unwrap();
+    let paired = files
+        .pair(
+            &code,
+            "Test phone",
+            relay_core::clock::now_ms(),
+            None,
+            Some(false),
+        )
+        .unwrap()
+        .unwrap();
+    let (status, _) = post_device_call(phone_port, &paired.cookie, "state.get", json!({}));
+    assert_eq!(status, 200);
+    // The desktop's side answers as before.
+    assert_eq!(
+        post_call(desktop_port, &token, "state.get", json!({})).0,
+        200
+    );
+}
+
+/// A call as the paired device whose cookie value is `cookie`.
+fn post_device_call(port: u16, cookie: &str, method: &str, params: Value) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = json!({ "method": method, "params": params }).to_string();
+    write!(
+        stream,
+        "POST /api/v2/call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: relay_device={cookie}\r\n{MARKER_HEADER}: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = BufReader::new(stream).read_to_string(&mut answer);
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_default();
+    let body = answer.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    // A chunked body, if any, is not parsed: the status is what is checked.
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
