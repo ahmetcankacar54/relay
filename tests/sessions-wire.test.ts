@@ -38,6 +38,7 @@ import type {
   PlanEntry,
   PlanStatus,
   Project,
+  SearchMessage,
   SessionsMethods,
   Thread,
   ThreadState,
@@ -997,6 +998,144 @@ test("limits.get and the limits-changed operation match the shapes B5a gives", (
   for (const [key, schema] of [
     ["limits", limitsSchema],
     ["limitsGet", limitsGetResultSchema],
+  ] as const) {
+    if (key in raw) schema.parse(raw[key]);
+  }
+});
+
+// The fixture has no samples for these until the engine's side of B6 lands; these follow B6a.md
+// (`search`, `thread.focus`, `thread.open { around }`). Once `wire.json` carries them, they are
+// parsed here as well.
+const searchMessageSchema = z.strictObject({
+  threadId: z.string(),
+  itemId: z.string(),
+  snippet: z.string(),
+  at: z.number().int(),
+});
+const searchParamsSchema = z.strictObject({
+  query: z.string(),
+  limit: z.number().int().positive().optional(),
+});
+const searchResultSchema = z.strictObject({
+  threads: z.array(z.string()),
+  messages: z.array(searchMessageSchema),
+});
+const threadFocusParamsSchema = z.strictObject({
+  id: z.string().nullable(),
+});
+const threadFocusResultSchema = z.strictObject({});
+const threadOpenParamsSchema = z.strictObject({
+  id: z.string(),
+  before: z.number().int().optional(),
+  after: z.number().int().optional(),
+  around: z.string().optional(),
+  limit: z.number().int().optional(),
+});
+const threadOpenResultSchema = z.strictObject({
+  thread: threadSchema,
+  items: z.array(itemSchema),
+  queued: z.array(messageSchema),
+  more: z.boolean(),
+  moreAfter: z.boolean().optional(),
+  cursor: cursorSchema,
+});
+
+const b6ParityChecks: [
+  MutuallyAssignable<z.infer<typeof searchMessageSchema>, SearchMessage>,
+  MutuallyAssignable<
+    z.infer<typeof searchParamsSchema>,
+    SessionsMethods["search"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof searchResultSchema>,
+    SessionsMethods["search"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadFocusParamsSchema>,
+    SessionsMethods["thread.focus"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadFocusResultSchema>,
+    SessionsMethods["thread.focus"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadOpenParamsSchema>,
+    SessionsMethods["thread.open"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadOpenResultSchema>,
+    SessionsMethods["thread.open"]["result"]
+  >,
+] = [true, true, true, true, true, true, true];
+
+test("search, thread.focus and thread.open around match the shapes B6a gives", () => {
+  assert.ok(b6ParityChecks.every(Boolean));
+  searchParamsSchema.parse({ query: "needle" });
+  searchParamsSchema.parse({ query: "needle", limit: 20 });
+  searchResultSchema.parse({
+    threads: ["th-1"],
+    messages: [
+      {
+        threadId: "th-2",
+        itemId: "it-9",
+        snippet: "…where is the needle? It was found…",
+        at: 1_765_200_000_000,
+      },
+    ],
+  });
+  searchResultSchema.parse({ threads: [], messages: [] });
+  assert.throws(() => searchResultSchema.parse({ threads: [] }));
+  assert.throws(() =>
+    searchMessageSchema.parse({
+      threadId: "th-2",
+      itemId: "it-9",
+      snippet: "x",
+    }),
+  );
+
+  threadFocusParamsSchema.parse({ id: "th-1" });
+  threadFocusParamsSchema.parse({ id: null });
+  assert.throws(() => threadFocusParamsSchema.parse({}));
+  threadFocusResultSchema.parse({});
+
+  threadOpenParamsSchema.parse({ id: "th-1", around: "it-9" });
+  threadOpenParamsSchema.parse({ id: "th-1", after: 120 });
+  const page = {
+    thread: {
+      id: "th-1",
+      projectId: "p-1",
+      agent: "codex",
+      title: "Fix the flaky test",
+      access: "ask",
+      state: "idle",
+      unread: false,
+      pinned: false,
+      archived: true,
+      turn: 3,
+      createdAt: 1_765_200_000_000,
+      updatedAt: 1_765_200_000_000,
+    },
+    items: [],
+    queued: [],
+    more: true,
+    cursor: { epoch: "e1", seq: 4 },
+  };
+  threadOpenResultSchema.parse(page);
+  threadOpenResultSchema.parse({ ...page, moreAfter: true });
+
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  for (const [key, schema] of [
+    ["search", searchResultSchema],
+    ["threadFocus", threadFocusParamsSchema],
+    ["threadOpenAround", threadOpenResultSchema],
   ] as const) {
     if (key in raw) schema.parse(raw[key]);
   }

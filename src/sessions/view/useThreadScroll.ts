@@ -106,6 +106,22 @@ export function useThreadScroll({
     }
     atBottomRef.current = true;
     setShowJumpPill(false);
+    // Opened at an older item: the newest page is loaded, and the view stays at its end.
+    const open = store.getSnapshot().openThread;
+    if (threadId && open?.id === threadId && open.moreAfter) {
+      void store.openThread(threadId);
+    }
+  }
+
+  /** The view stops following the newest item (it was moved to an older one). */
+  function leaveBottom() {
+    atBottomRef.current = false;
+  }
+
+  function handleLoadLater() {
+    // What is added below must not move what is read.
+    atBottomRef.current = false;
+    void store.loadLater();
   }
 
   function handleLoadEarlier() {
@@ -124,7 +140,9 @@ export function useThreadScroll({
     showJumpPill,
     handleTimelineScroll,
     jumpToLatest,
+    leaveBottom,
     handleLoadEarlier,
+    handleLoadLater,
   };
 }
 

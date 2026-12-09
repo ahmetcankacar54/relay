@@ -30,7 +30,8 @@ import { ThreadLimitLine } from "./ComposerLimitLine";
 import { EffortPicker } from "./EffortPicker";
 import { ModelPicker } from "./ModelPicker";
 import { NewSessionView } from "./NewSessionView";
-import { OpenLinkDialog, ThreadDialogs } from "./ThreadDialogs";
+import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { OpenLinkDialog } from "./ThreadDialogs";
 import { ThreadHeader } from "./ThreadHeader";
 import { Timeline } from "./Timeline";
 import {
@@ -38,6 +39,7 @@ import {
   type ThreadDraftOptions,
 } from "./useComposerOptions";
 import { useComposerImages } from "./useComposerImages";
+import { useRenameInPlace } from "./useRenameInPlace";
 import { useThreadActions } from "./useThreadActions";
 import { useThreadDraft } from "./useThreadDraft";
 import { useThreadResponses } from "./useThreadResponses";
@@ -55,6 +57,15 @@ export interface ThreadViewProps {
   composerRef?: RefObject<HTMLTextAreaElement | null>;
   submitActionRef?: RefObject<(() => void) | null>;
   stopActionRef?: RefObject<(() => void) | null>;
+  /** Rename asked for from the thread list (its menu, or F2 on a row): the title becomes a field
+   * once that thread is the open one; `returnFocus` runs when the field closes. */
+  renameRequest?: RenameRequest;
+}
+
+export interface RenameRequest {
+  threadId: string;
+  key: number;
+  returnFocus?: () => void;
 }
 
 export function ThreadView({
@@ -65,6 +76,7 @@ export function ThreadView({
   composerRef,
   submitActionRef,
   stopActionRef,
+  renameRequest,
 }: ThreadViewProps = {}) {
   const { t, language } = useI18n();
   const store = useSessionsStore();
@@ -266,6 +278,30 @@ export function ThreadView({
     resume: actions.handleResume,
   });
 
+  const rename = useRenameInPlace({
+    store,
+    thread,
+    t,
+    onError: (error, id) => actions.reportActionError("rename", error, id),
+  });
+  const [removing, setRemoving] = useState<Thread>();
+  useEffect(() => setRemoving(undefined), [threadId]);
+
+  // A rename asked for from the list starts once its thread is the open one.
+  const handledRenameRef = useRef<number | undefined>(undefined);
+  const startRename = rename.start;
+  useEffect(() => {
+    if (
+      !renameRequest ||
+      handledRenameRef.current === renameRequest.key ||
+      threadId !== renameRequest.threadId
+    ) {
+      return;
+    }
+    handledRenameRef.current = renameRequest.key;
+    startRename(renameRequest.returnFocus);
+  }, [renameRequest, threadId, startRename]);
+
   const canOpenLinks = Boolean(store.client.openExternal);
   const handleRequestOpenLink = useCallback((url: string) => {
     setPendingLink(url);
@@ -390,13 +426,11 @@ export function ThreadView({
         thread={thread}
         project={project}
         listButton={listButton}
-        onRename={() => {
-          actions.setRenameValue(thread.title);
-          actions.setRenameOpen(true);
-        }}
+        rename={rename}
         onTogglePin={() => void actions.handleTogglePin()}
         onToggleArchive={() => void actions.handleToggleArchive()}
-        onRemove={() => actions.setRemoveOpen(true)}
+        onMarkUnread={() => void actions.handleMarkUnread()}
+        onRemove={() => setRemoving(thread)}
       />
 
       <Timeline
@@ -535,18 +569,9 @@ export function ThreadView({
         </div>
       </div>
 
-      <ThreadDialogs
-        renameOpen={actions.renameOpen}
-        onRenameOpenChange={actions.setRenameOpen}
-        renameValue={actions.renameValue}
-        onRenameValueChange={actions.setRenameValue}
-        renameError={actions.renameError}
-        onRenameSubmit={(event) => void actions.handleRenameSubmit(event)}
-        removeOpen={actions.removeOpen}
-        onRemoveOpenChange={actions.setRemoveOpen}
-        removeError={actions.removeError}
-        onConfirmRemove={() => void actions.handleConfirmRemove()}
-        dialogBusy={actions.dialogBusy}
+      <RemoveThreadDialog
+        thread={removing}
+        onClose={() => setRemoving(undefined)}
       />
 
       <FullAccessDialog

@@ -4,6 +4,7 @@ import type { Item, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
+import { cn } from "@/lib/utils";
 import { MarkdownContent } from "../lib/markdown";
 import { groupTimelineItems } from "../lib/timeline";
 import type { OpenThreadState, PendingMessage } from "../store";
@@ -12,8 +13,16 @@ import { MessageImages } from "./MessageImages";
 import { QuestionCard } from "./QuestionCard";
 import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
 import type { ThreadResponsesState } from "./useThreadResponses";
+import { useJumpToItem } from "./useJumpToItem";
 import type { ThreadScrollState } from "./useThreadScroll";
 import { WorkGroup } from "./WorkGroup";
+
+/**
+ * A message a search result opened: a soft fill around it (8 px of the same fill beyond its box, so
+ * nothing moves) that fades when the mark ends; under reduced motion a still outline instead.
+ */
+const JUMP_MARK_CLASS =
+  "rounded-sm transition-[background-color,box-shadow] duration-700 data-[mark=soft]:bg-accent data-[mark=soft]:shadow-[0_0_0_8px_var(--color-accent)] data-[mark=still]:outline-2 data-[mark=still]:outline-offset-4 data-[mark=still]:outline-ring";
 
 export interface TimelineProps {
   thread: Thread;
@@ -48,6 +57,14 @@ export function Timeline({
     () => groupTimelineItems(items, thread),
     [items, thread],
   );
+  const mark = useJumpToItem({
+    scrollerRef: scroll.scrollerRef,
+    jump: openThread?.id === activeThreadId ? openThread.jump : undefined,
+    onLeaveBottom: scroll.leaveBottom,
+  });
+  /** The item a search result opened, marked: a soft fill that fades, or a still outline. */
+  const markOf = (itemId: string) =>
+    mark?.itemId === itemId ? (mark.still ? "still" : "soft") : undefined;
 
   // Elapsed start timestamp for the active turn's Working row.
   const turnUserMsg = [...items]
@@ -112,7 +129,12 @@ export function Timeline({
                   <div
                     key={item.id}
                     data-slot="user-message"
-                    className="flex flex-col items-end gap-2"
+                    data-item-id={item.id}
+                    data-mark={markOf(item.id)}
+                    className={cn(
+                      "flex flex-col items-end gap-2",
+                      JUMP_MARK_CLASS,
+                    )}
                   >
                     <div className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground">
                       {item.text}
@@ -126,7 +148,9 @@ export function Timeline({
                   <div
                     key={item.id}
                     data-slot="assistant-message"
-                    className="min-w-0"
+                    data-item-id={item.id}
+                    data-mark={markOf(item.id)}
+                    className={cn("min-w-0", JUMP_MARK_CLASS)}
                   >
                     <MarkdownContent text={item.text} onOpenLink={onOpenLink} />
                     {item.truncated && (
@@ -181,6 +205,21 @@ export function Timeline({
               }
             }
           })}
+
+          {openThread?.moreAfter && items.length > 0 && (
+            <div className="flex justify-center">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-slot="show-later"
+                disabled={openThread.loadingLater}
+                onClick={scroll.handleLoadLater}
+              >
+                {t("sessions.showLater")}
+              </Button>
+            </div>
+          )}
 
           {pending.map((entry) => (
             <PendingRow

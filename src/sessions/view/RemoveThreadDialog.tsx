@@ -1,0 +1,128 @@
+import { useEffect, useState } from "react";
+import type { Thread } from "../../../shared/sessions";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { useI18n } from "@/data/i18n";
+import { isActiveThreadState } from "../lib/threads";
+import { useSessions, useSessionsStore } from "../store";
+import { agentLabel } from "./labels";
+
+/**
+ * Asks before a thread is removed, naming it: Relay forgets it, the agent keeps its own record of
+ * the session (it can be continued again from the project's menu). A thread with a running turn
+ * says that turn is stopped first.
+ */
+export function RemoveThreadDialog({
+  thread,
+  onClose,
+  returnFocus,
+}: {
+  /** The thread to remove; the dialog is closed without one. */
+  thread: Thread | undefined;
+  onClose: () => void;
+  /** Where focus goes when the dialog closes; by default back to what opened it. */
+  returnFocus?: () => void;
+}) {
+  const { t } = useI18n();
+  const store = useSessionsStore();
+  const id = thread?.id;
+  // The state it is in now, not when it was asked about: a turn may have started since.
+  const live = useSessions((s) =>
+    id
+      ? (s.threads.find((candidate) => candidate.id === id) ??
+        (s.openThread?.id === id ? s.openThread.thread : undefined))
+      : undefined,
+  );
+  const shown = live ?? thread;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    setBusy(false);
+    setError(undefined);
+  }, [id]);
+
+  async function confirm() {
+    if (!id) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await store.removeThread(id);
+      onClose();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={Boolean(thread)}
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <DialogContent
+        data-slot="remove-thread-dialog"
+        onCloseAutoFocus={(event) => {
+          if (!returnFocus) return;
+          event.preventDefault();
+          returnFocus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{t("sessions.removeTitle")}</DialogTitle>
+          <DialogDescription className="break-words [overflow-wrap:anywhere]">
+            {shown
+              ? t("sessions.removeNamed", {
+                  title: shown.title || t("sessions.untitled"),
+                  agent: agentLabel(shown.agent, t),
+                })
+              : ""}
+          </DialogDescription>
+        </DialogHeader>
+        {shown && isActiveThreadState(shown.state) && (
+          <p data-slot="remove-running" className="text-sm text-foreground">
+            {t("sessions.removeRunning")}
+          </p>
+        )}
+        {error && (
+          <p
+            role="status"
+            aria-live="polite"
+            data-slot="remove-dialog-error"
+            className="break-words text-xs text-crit"
+          >
+            {error}
+          </p>
+        )}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={onClose}
+          >
+            {t("sessions.cancel")}
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => void confirm()}
+          >
+            {t("sessions.remove")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

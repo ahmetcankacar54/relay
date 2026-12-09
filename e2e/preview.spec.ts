@@ -252,6 +252,38 @@ function inside(
   );
 }
 
+/**
+ * The box of a popover, menu or dialog once it has been placed: it is measured frame by frame until
+ * it is inside the window and has stopped moving (at most about half a second). Right after it
+ * appears, a floating surface may still be at its first, unplaced position. What is returned is the
+ * last box, settled or not, so a surface that really ends up outside the window still fails.
+ */
+async function settledBox(target: Locator) {
+  const page = target.page();
+  const frame = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) => requestAnimationFrame(() => resolve(null))),
+    );
+  const viewport = page.viewportSize();
+  const window = { x: 0, y: 0, width: 0, height: 0, ...viewport };
+  let previous = await target.boundingBox();
+  for (let i = 0; i < 30; i += 1) {
+    await frame();
+    const box = await target.boundingBox();
+    const still =
+      box !== null &&
+      previous !== null &&
+      Math.abs(box.x - previous.x) < 0.5 &&
+      Math.abs(box.y - previous.y) < 0.5 &&
+      Math.abs(box.width - previous.width) < 0.5 &&
+      Math.abs(box.height - previous.height) < 0.5;
+    previous = box;
+    if (still && inside(box, window)) break;
+  }
+  return previous;
+}
+
 /** Whether the page itself scrolls sideways. */
 async function pageScrollsSideways(page: Page) {
   return page.evaluate(
@@ -305,8 +337,8 @@ for (const viewport of [
       await expect
         .poll(() => picture.evaluate((img: HTMLImageElement) => img.complete))
         .toBe(true);
+      expect(inside(await settledBox(dialog), window)).toBe(true);
       expect(inside(await picture.boundingBox(), window)).toBe(true);
-      expect(inside(await dialog.boundingBox(), window)).toBe(true);
       const close = dialog.getByRole("button", { name: "Close" });
       expect(inside(await close.boundingBox(), window)).toBe(true);
       expect(await pageScrollsSideways(page)).toBe(false);
@@ -377,7 +409,7 @@ for (const viewport of [
     await expect(dialog).toBeVisible();
     const rows = dialog.locator('[data-slot="continue-row"]');
     await expect(rows).toHaveCount(44);
-    const dialogBox = await dialog.boundingBox();
+    const dialogBox = await settledBox(dialog);
     expect(inside(dialogBox, window)).toBe(true);
     if (viewport.width < 720) {
       // Full width below 720 px, less a small margin.
@@ -711,7 +743,7 @@ for (const viewport of [
     );
     const blocks = surface.locator('[data-slot="limits-block"]');
     await expect(blocks).toHaveCount(4);
-    const surfaceBox = await surface.boundingBox();
+    const surfaceBox = await settledBox(surface);
     expect(inside(surfaceBox, window)).toBe(true);
     const scroller = surface.locator('[data-slot="limits-scroller"]');
     await scroller.evaluate(async (el) => {
@@ -802,9 +834,320 @@ for (const viewport of [
       );
     });
     expect(await insideScroller(others, scroller)).toBe(true);
-    expect(inside(await surface.boundingBox(), window)).toBe(true);
+    expect(inside(await settledBox(surface), window)).toBe(true);
     const seriousWithHit = await seriousViolations(page);
     expect(seriousWithHit, JSON.stringify(seriousWithHit, null, 2)).toEqual([]);
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 }
+
+/**
+ * Sends `search stress` in the pinned sample thread: sixty sessions holding "needle" (one pinned,
+ * unread and waiting for approval, one with a title of 300 characters, one archived), each with a
+ * message holding it.
+ */
+async function searchStress(page: Page, narrow: boolean) {
+  if (narrow) {
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+  }
+  await page
+    .getByRole("link", { name: /Add sessions client and store/ })
+    .click();
+  const textarea = page.locator('[data-slot="composer"] textarea');
+  await textarea.fill("search stress");
+  await textarea.press("Enter");
+  if (narrow) {
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+  }
+  await expect(
+    page
+      .locator('[data-slot="thread-row"]')
+      .filter({ hasText: "Needle search 59" }),
+  ).toHaveCount(1);
+}
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+]) {
+  test(`sessions search: a long list of results scrolls to its last one, the field stays in view, and a result opens its thread at the message at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    const narrow = viewport.width < 720;
+    await searchStress(page, narrow);
+
+    const list = page.locator('[data-slot="thread-list"]');
+    const field = list.locator('[data-slot="thread-search"]');
+    await field.fill("needle");
+    // The engine is asked 250 ms after the last key; the page clock is fixed.
+    await page.clock.runFor(300);
+    const rows = list.locator('[data-slot="search-message-row"]');
+    await expect(rows).toHaveCount(50);
+    await expect(list.locator('[data-slot="search-messages"]')).toContainText(
+      "In messages",
+    );
+
+    // The list scrolls to its last result; the field and the list's foot stay where they are.
+    const scroller = list.locator(".overflow-y-auto").first();
+    await scroller.evaluate(async (el) => {
+      el.scrollTop = el.scrollHeight;
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => resolve(null)),
+      );
+    });
+    expect(await insideScroller(rows.last(), scroller)).toBe(true);
+    expect(inside(await field.boundingBox(), window)).toBe(true);
+    expect(await field.isVisible()).toBe(true);
+    const foot = list.locator('[data-slot="limits-row"]');
+    expect(inside(await foot.boundingBox(), window)).toBe(true);
+    // Nothing spills sideways: not a snippet of 160 characters without a space, not a long title.
+    expect(
+      await scroller.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    const noSpace = rows.filter({ hasText: "xxxxxxxx" });
+    await noSpace.scrollIntoViewIfNeeded();
+    const listBox = await list.boundingBox();
+    expect(inside(await noSpace.boundingBox(), listBox!)).toBe(true);
+    await expect(noSpace.locator('[data-slot="search-match"]')).toHaveText(
+      "needle",
+    );
+    expect(
+      inside(
+        await noSpace.locator('[data-slot="search-match"]').boundingBox(),
+        (await noSpace.boundingBox())!,
+      ),
+    ).toBe(true);
+    // Markup in a snippet is text.
+    await expect(rows.filter({ hasText: "<b>needle</b>" })).toHaveCount(1);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Esc on a result row (Down from the field) leaves the search: the field is cleared, the
+    // results go, and focus is on a control again.
+    await field.focus();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    await expect(
+      list.locator(
+        '[data-slot="thread-row"]:focus, [data-slot="search-message-row"]:focus',
+      ),
+    ).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(field).toHaveValue("");
+    await expect(rows).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        () =>
+          document.activeElement !== null &&
+          document.activeElement !== document.body,
+      ),
+    ).toBe(true);
+    await field.fill("needle");
+    await page.clock.runFor(300);
+    await expect(rows).toHaveCount(50);
+
+    // A query of 200 characters (the field's own limit) wraps in "Nothing found".
+    await field.fill("q".repeat(260));
+    expect(await field.inputValue()).toHaveLength(200);
+    await page.clock.runFor(300);
+    const nothing = list.locator('[data-slot="search-nothing"]');
+    await expect(nothing).toBeVisible();
+    expect(inside(await nothing.boundingBox(), listBox!)).toBe(true);
+    expect(
+      await scroller.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+
+    // The long session: its message is 450 items back, opened in place and marked (reduced
+    // motion: a still outline), with "Show later" below.
+    await field.fill("needle number 5?");
+    await page.clock.runFor(300);
+    await expect(rows).toHaveCount(1);
+    await rows.first().focus();
+    await page.keyboard.press("Enter");
+    const marked = page.locator(
+      '[data-slot="user-message"][data-mark="still"]',
+    );
+    await expect(marked).toContainText("Where is the needle number 5?");
+    const timeline = page.locator('[data-slot="timeline-scroller"]');
+    expect(await insideScroller(marked, timeline)).toBe(true);
+    await expect(page.locator('[data-slot="show-later"]')).toHaveCount(1);
+    // The outline stays until the next click.
+    await page.clock.runFor(3000);
+    await expect(marked).toHaveCount(1);
+    await page.locator('[data-slot="thread-header"]').click();
+    await expect(marked).toHaveCount(0);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions row: a row with every mark at once and the archived tag keeps them in the row, and its menu fits above the list's foot at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    const narrow = viewport.width < 720;
+    await searchStress(page, narrow);
+    const list = page.locator('[data-slot="thread-list"]');
+
+    /** The row's own parts lie inside it and side by side, none over another. */
+    const laidOut = (row: ReturnType<typeof list.locator>) =>
+      row.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const parts = [...el.children].map((child) =>
+          child.getBoundingClientRect(),
+        );
+        const within = parts.every(
+          (p) =>
+            p.left >= box.left - 1 &&
+            p.right <= box.right + 1 &&
+            p.top >= box.top - 1 &&
+            p.bottom <= box.bottom + 1,
+        );
+        const apart = parts.every(
+          (p, i) => i === 0 || p.left >= parts[i - 1].right - 0.5,
+        );
+        const title = el.querySelector<HTMLElement>(
+          '[data-slot="thread-row-title"]',
+        )!;
+        return {
+          within,
+          apart,
+          titleCut: title.scrollWidth > title.clientWidth,
+          rowSpills: el.scrollWidth > el.clientWidth + 1,
+        };
+      });
+
+    // Pinned, unread and waiting for approval: logo, title, dot.
+    const marked = list
+      .locator('[data-slot="pinned-section"] [data-slot="thread-row"]')
+      .filter({ hasText: "Needle search 1" });
+    await expect(
+      marked.locator('[data-state-mark="waiting-approval"]'),
+    ).toHaveCount(1);
+    await expect(marked.locator('[data-slot="thread-row-title"]')).toHaveClass(
+      /font-medium/,
+    );
+    expect(await laidOut(marked)).toMatchObject({
+      within: true,
+      apart: true,
+      rowSpills: false,
+    });
+    // A title of 300 characters is cut, not spilled.
+    const long = list
+      .locator('[data-slot="thread-row"]')
+      .filter({ hasText: "Needle in a very long title" });
+    expect(await laidOut(long)).toEqual({
+      within: true,
+      apart: true,
+      titleCut: true,
+      rowSpills: false,
+    });
+
+    // Archived shown: the tag sits between the title and the time.
+    await list.getByRole("button", { name: "List options" }).click();
+    // Choosing it closes the menu (a further Esc would close the drawer below 720 px).
+    await page.getByRole("menuitemcheckbox", { name: "Show archived" }).click();
+    await expect(page.getByRole("menuitemcheckbox")).toHaveCount(0);
+    const archived = list
+      .locator('[data-slot="thread-row"]')
+      .filter({ has: page.locator('[data-slot="archived-tag"]') })
+      .first();
+    await expect(archived).toBeAttached();
+    await archived.scrollIntoViewIfNeeded();
+    expect(await laidOut(archived)).toMatchObject({
+      within: true,
+      apart: true,
+      rowSpills: false,
+    });
+
+    // The menu of a row at the bottom of the list, from the keyboard: inside the window.
+    const scroller = list.locator(".overflow-y-auto").first();
+    await scroller.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    const rows = list.locator('[data-slot="thread-row"]');
+    const lastRow = rows.last();
+    await lastRow.focus();
+    await page.keyboard.press("Shift+F10");
+    const menu = page.locator('[data-slot="thread-row-menu"]');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem").first()).toHaveText("Rename");
+    await expect(menu.getByRole("menuitem").last()).toHaveText("Remove");
+    // Measured once placed: right after it appears it can still be at its unplaced position.
+    expect(inside(await settledBox(menu), window)).toBe(true);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(lastRow).toBeFocused();
+
+    // Remove from the row's menu, cancelled: focus is back on the row.
+    await lastRow.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Remove" }).click();
+    const removeDialog = page.locator('[data-slot="remove-thread-dialog"]');
+    await expect(removeDialog).toBeVisible();
+    expect(inside(await settledBox(removeDialog), window)).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(removeDialog).toHaveCount(0);
+    await expect(lastRow).toBeFocused();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
+
+test("sessions address: #/oturumlar/<thread id> opens that thread, from another page and while the page is shown; anything else after the slash opens none", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  // A session the demo engine makes has an id like the engine's: 32 hexadecimal characters.
+  await searchStress(page, false);
+  const created = page.locator('[data-slot="thread-row"]').filter({
+    has: page.locator('[data-slot="thread-row-title"]', {
+      hasText: /^Needle search 7$/,
+    }),
+  });
+  await expect(created).toHaveCount(1);
+  const id = (await created.getAttribute("data-thread-id"))!;
+  expect(id).toMatch(/^[0-9a-f]{32}$/);
+  const title = page.locator('[data-slot="thread-header"] h2');
+
+  // While the page is shown, with another thread open.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  await expect(title).toHaveText("Choose cache backend");
+  await page.evaluate((thread) => {
+    location.hash = `#/oturumlar/${thread}`;
+  }, id);
+  await expect(title).toHaveText("Needle search 7");
+  // The address goes back to the page's own, so the same click works again.
+  await expect
+    .poll(() => page.evaluate(() => location.hash))
+    .toBe("#/oturumlar");
+
+  // From another page.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  await page.evaluate(() => {
+    location.hash = "#/genel";
+  });
+  await expect(title).toHaveCount(0);
+  await page.evaluate((thread) => {
+    location.hash = `#/oturumlar/${thread}`;
+  }, id);
+  await expect(title).toHaveText("Needle search 7");
+
+  // An id that is not the engine's opens nothing new.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  await page.evaluate(() => {
+    location.hash = "#/oturumlar/demo-thread-idle";
+  });
+  await expect(title).toHaveText("Choose cache backend");
+  // One that no longer exists leaves the open thread open.
+  await page.evaluate(() => {
+    location.hash = `#/oturumlar/${"0".repeat(32)}`;
+  });
+  await page.clock.runFor(500);
+  await expect(title).toHaveText("Choose cache backend");
+});

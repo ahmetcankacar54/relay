@@ -27,6 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
@@ -34,10 +35,15 @@ import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
-import { useSessions, useSessionsStore } from "../store";
+import { SEARCH_MAX_CHARS, useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
 import { LimitsRow } from "./LimitsRow";
+import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { SearchResults, type MessageResult } from "./SearchResults";
 import { ThreadStateMark } from "./StateMark";
+import { ThreadRowMenu } from "./ThreadRowMenu";
+import { useListSearch } from "./useListSearch";
+import { useRowActions } from "./useRowActions";
 
 const RELATIVE_TICK_MS = 30_000;
 
@@ -47,6 +53,8 @@ export interface ThreadListProps {
   searchInputRef?: RefObject<HTMLInputElement | null>;
   onNewSession?: (projectId?: string) => void;
   onSelectThread?: (thread: Thread) => void;
+  /** Rename from a row (its menu, or F2): the page opens the thread with its title as a field. */
+  onRenameThread?: (thread: Thread, returnFocus: () => void) => void;
   inDrawer?: boolean;
   className?: string;
 }
@@ -57,6 +65,7 @@ export function ThreadList({
   searchInputRef,
   onNewSession,
   onSelectThread,
+  onRenameThread,
   inDrawer = false,
   className,
 }: ThreadListProps = {}) {
@@ -67,7 +76,6 @@ export function ThreadList({
   const storeError = useSessions((s) => s.error);
   const includeArchived = useSessions((s) => s.includeArchived);
   const projects = useSessions((s) => s.projects);
-  const threads = useSessions((s) => s.threads);
   const openThreadId = useSessions((s) => s.openThreadId);
   // Continuing a session started elsewhere: only where an agent can and the engine allows it
   // (a paired device is refused, so it is not offered there).
@@ -87,7 +95,12 @@ export function ThreadList({
   const [removingProject, setRemovingProject] = useState<Project>();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  /** Every row, thread and message alike, by its key (a thread's id, or a message row's key). */
   const rowRefs = useRef(new Map<string, HTMLAnchorElement>());
+  const registerRow = (key: string, element: HTMLAnchorElement | null) => {
+    if (element) rowRefs.current.set(key, element);
+    else rowRefs.current.delete(key);
+  };
   const canPickFolder = Boolean(store.client.pickFolder);
   const draftKeys = useDraftKeys();
 
@@ -96,11 +109,96 @@ export function ThreadList({
     return () => clearInterval(timer);
   }, []);
 
+  const fieldRef = useRef<HTMLInputElement | null>(null);
+  const setFieldRef = (element: HTMLInputElement | null) => {
+    fieldRef.current = element;
+    if (searchInputRef) searchInputRef.current = element;
+  };
+
+  const found = useListSearch({
+    store,
+    query,
+    setQuery,
+    inDrawer,
+    onFirstRow: () => {
+      const first = rowKeys[0];
+      if (first) rowRefs.current.get(first)?.focus();
+    },
+    focusField: () => fieldRef.current?.focus(),
+  });
+  const listThreads = found.listThreads;
+
   const untitled = t("sessions.untitled");
   const grouped = useMemo(
-    () => groupThreads(projects, threads, query, untitled, language),
-    [projects, threads, query, untitled, language],
+    () => groupThreads(projects, listThreads, query, untitled, language),
+    [projects, listThreads, query, untitled, language],
   );
+  /** Up and Down walk the thread rows, then the message rows under them. */
+  const rowKeys = useMemo(
+    () => [...grouped.orderedIds, ...found.messageRows.map((row) => row.key)],
+    [grouped.orderedIds, found.messageRows],
+  );
+  const nothingFound =
+    found.searching &&
+    !grouped.hasMatches &&
+    found.messageRows.length === 0 &&
+    !found.waiting &&
+    found.search.status !== "error";
+
+  // Focus given back to a row after its menu or dialog: to the row itself, or, once it is gone
+  // (removed, archived out of the list), to the row that took its place, else the search field.
+  const orderRef = useRef<readonly string[]>(rowKeys);
+  const followRef = useRef<{
+    id: string;
+    order: readonly string[];
+    at: number;
+  }>(undefined);
+  function focusNear(id: string, order: readonly string[]): boolean {
+    const at = order.indexOf(id);
+    const after = at < 0 ? [] : order.slice(at + 1);
+    const before = at < 0 ? [] : order.slice(0, at).reverse();
+    for (const key of [...after, ...before]) {
+      const element = rowRefs.current.get(key);
+      if (element) {
+        element.focus();
+        return true;
+      }
+    }
+    fieldRef.current?.focus();
+    return false;
+  }
+  function refocusRow(id: string, order: readonly string[]) {
+    followRef.current = { id, order, at: Date.now() };
+    requestAnimationFrame(() => {
+      const own = rowRefs.current.get(id);
+      if (own) own.focus();
+      else focusNear(id, order);
+    });
+  }
+  useEffect(() => {
+    orderRef.current = rowKeys;
+    const follow = followRef.current;
+    if (!follow || rowKeys.includes(follow.id)) return;
+    followRef.current = undefined;
+    // The row went away after focus came back to it (its removal arrived later): the focus,
+    // left on nothing, moves to the row that took its place.
+    if (Date.now() - follow.at > 5000 || typeof document === "undefined")
+      return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected !== false) {
+      return;
+    }
+    focusNear(follow.id, follow.order);
+  }, [rowKeys]);
+
+  const rows = useRowActions({
+    store,
+    threads: listThreads,
+    onRename: onRenameThread,
+    order: () => orderRef.current,
+    refocusRow,
+    onError: setActionError,
+  });
 
   async function handleAddProject() {
     if (!store.client.pickFolder) return;
@@ -143,25 +241,18 @@ export function ThreadList({
   function openThread(thread: Thread) {
     setActionError(undefined);
     void store.openThread(thread.id);
-    if (
-      thread.id === openThreadId &&
-      thread.unread &&
-      (typeof document === "undefined" || document.visibilityState !== "hidden")
-    ) {
-      void store.updateThread({ id: thread.id, unread: false }).catch(() => {});
-    }
     onSelectThread?.(thread);
   }
 
-  function handleRowKeyDown(
-    event: KeyboardEvent<HTMLAnchorElement>,
-    thread: Thread,
-  ) {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      openThread(thread);
-      return;
-    }
+  /** A message found by search: its thread opens at that message. */
+  function openMessage(row: MessageResult) {
+    setActionError(undefined);
+    void store.openThreadAt(row.thread.id, row.message.itemId);
+    onSelectThread?.(row.thread);
+  }
+
+  /** Up, Down, Home and End move between rows; true when the key was one of them. */
+  function moveFocus(event: KeyboardEvent<HTMLAnchorElement>, key: string) {
     if (
       event.key !== "ArrowDown" &&
       event.key !== "ArrowUp" &&
@@ -170,58 +261,73 @@ export function ThreadList({
     ) {
       return;
     }
-    const ids = grouped.orderedIds;
-    if (ids.length === 0) return;
-    const index = ids.indexOf(thread.id);
+    const index = rowKeys.indexOf(key);
     if (index < 0) return;
     event.preventDefault();
     let nextIndex = index;
     if (event.key === "ArrowDown") {
-      nextIndex = Math.min(ids.length - 1, index + 1);
+      nextIndex = Math.min(rowKeys.length - 1, index + 1);
     } else if (event.key === "ArrowUp") {
       nextIndex = Math.max(0, index - 1);
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = ids.length - 1;
+      nextIndex = rowKeys.length - 1;
     }
-    rowRefs.current.get(ids[nextIndex])?.focus();
+    rowRefs.current.get(rowKeys[nextIndex])?.focus();
+  }
+
+  function handleRowKeyDown(
+    event: KeyboardEvent<HTMLAnchorElement>,
+    thread: Thread,
+  ) {
+    if (rows.rowProps(thread).handleKey(event)) return;
+    if (found.leaveFromRow(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      openThread(thread);
+      return;
+    }
+    moveFocus(event, thread.id);
   }
 
   function renderThreadRow(thread: Thread) {
     const selected = thread.id === openThreadId;
-    const isUnreadIdle = thread.state === "idle" && thread.unread;
     return (
       <li key={thread.id}>
         <a
           href="#/oturumlar"
-          ref={(el) => {
-            if (el) rowRefs.current.set(thread.id, el);
-            else rowRefs.current.delete(thread.id);
-          }}
+          ref={(el) => registerRow(thread.id, el)}
           data-slot="thread-row"
           data-thread-id={thread.id}
           aria-current={selected ? "true" : undefined}
+          aria-keyshortcuts={onRenameThread ? "Shift+F10 F2" : "Shift+F10"}
           onClick={(event) => {
             event.preventDefault();
             openThread(thread);
           }}
+          onContextMenu={rows.rowProps(thread).onContextMenu}
           onKeyDown={(event) => handleRowKeyDown(event, thread)}
           className={cn(
-            "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
+            "flex h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
             selected && "bg-accent text-accent-foreground",
-            thread.archived && "opacity-70",
           )}
         >
           <ProviderLogo provider={thread.agent} size="lg" />
           <span
+            data-slot="thread-row-title"
             className={cn(
               "min-w-0 flex-1 truncate",
-              isUnreadIdle && "font-medium",
+              thread.unread && "font-medium",
             )}
           >
             {thread.title || untitled}
           </span>
+          {thread.archived && (
+            <Badge variant="secondary" data-slot="archived-tag">
+              {t("sessions.archived")}
+            </Badge>
+          )}
           <ThreadStateMark
             thread={thread}
             hasDraft={draftKeys.has(threadDraftKey(thread.id))}
@@ -266,16 +372,13 @@ export function ThreadList({
             className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
           />
           <Input
-            ref={searchInputRef}
+            ref={setFieldRef}
             type="search"
+            data-slot="thread-search"
             value={query}
+            maxLength={SEARCH_MAX_CHARS}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && query) {
-                event.stopPropagation();
-                setQuery("");
-              }
-            }}
+            {...found.fieldProps}
             placeholder={t("sessions.searchPlaceholder")}
             aria-label={t("sessions.searchPlaceholder")}
             className="h-7 pl-7 pr-2 text-xs shadow-none"
@@ -325,14 +428,14 @@ export function ThreadList({
           </div>
         )}
 
-        {ready &&
-          projects.length > 0 &&
-          query.trim().length > 0 &&
-          !grouped.hasMatches && (
-            <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-              {t("sessions.noMatches")}
-            </p>
-          )}
+        {ready && projects.length > 0 && nothingFound && (
+          <p
+            data-slot="search-nothing"
+            className="px-2 py-6 text-center text-xs break-words text-muted-foreground [overflow-wrap:anywhere]"
+          >
+            {t("sessions.search.nothingFound", { query: found.words })}
+          </p>
+        )}
 
         {grouped.pinned.length > 0 && (
           <section
@@ -431,6 +534,27 @@ export function ThreadList({
             )}
           </section>
         ))}
+
+        {found.searching && (
+          <SearchResults
+            rows={found.messageRows}
+            search={found.search}
+            nowMs={nowMs}
+            t={t}
+            registerRow={registerRow}
+            onOpen={openMessage}
+            onRowKeyDown={(event, key) => {
+              if (found.leaveFromRow(event)) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                const row = found.messageRows.find((r) => r.key === key);
+                if (row) openMessage(row);
+                return;
+              }
+              moveFocus(event, key);
+            }}
+          />
+        )}
       </div>
 
       <LimitsRow />
@@ -512,6 +636,19 @@ export function ThreadList({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ThreadRowMenu
+        target={rows.target}
+        canRename={Boolean(onRenameThread)}
+        onAction={rows.run}
+        onClose={rows.closeMenu}
+      />
+
+      <RemoveThreadDialog
+        thread={rows.removing}
+        onClose={rows.closeRemove}
+        returnFocus={rows.afterRemove}
+      />
 
       <ContinueSessionDialog
         project={continuing}

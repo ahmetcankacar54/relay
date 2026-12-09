@@ -376,6 +376,16 @@ export interface ExternalSession {
   threadId?: string;
 }
 
+/** A user or assistant message that holds the words searched for (B6a). */
+export interface SearchMessage {
+  threadId: string;
+  itemId: string;
+  /** Up to 160 characters around the first match, on one line: text an agent may have written. */
+  snippet: string;
+  /** Unix ms: when the item was written. */
+  at: number;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };
@@ -419,12 +429,25 @@ export interface SessionsMethods {
     result: { thread: Thread };
   };
   "thread.open": {
-    params: { id: string; before?: number; limit?: number };
+    /** `before`: the page that ends just before that `seq`. `after`: the page that starts just
+     * after it. `around`: the page that holds that item (B6a), to open a thread at a search result.
+     * At most one of the three. */
+    params: {
+      id: string;
+      before?: number;
+      after?: number;
+      around?: string;
+      limit?: number;
+    };
     result: {
       thread: Thread;
       items: Item[];
       queued: Message[];
+      /** Earlier items exist than the page holds. */
       more: boolean;
+      /** Later items exist than the page holds: only an `around` or `after` page can say so;
+       * absent reads as `false` (the page ends at the newest item). */
+      moreAfter?: boolean;
       cursor: Cursor;
     };
   };
@@ -450,6 +473,18 @@ export interface SessionsMethods {
   "thread.remove": {
     params: { id: string };
     result: Record<string, never>;
+  };
+  /** The thread this subscriber has in view right now, or `null` (B6a): the engine does not mark a
+   * thread unread while a subscriber has it in focus. */
+  "thread.focus": {
+    params: { id: string | null };
+    result: Record<string, never>;
+  };
+  /** Titles and messages holding the words (B6a): a plain substring after lower-casing, at most 50
+   * of each, newest first; a query under three characters searches titles only. */
+  search: {
+    params: { query: string; limit?: number };
+    result: { threads: string[]; messages: SearchMessage[] };
   };
   "thread.update": {
     params: {

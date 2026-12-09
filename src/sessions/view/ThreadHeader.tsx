@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import type { Project, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
@@ -9,17 +9,21 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { useI18n } from "@/data/i18n";
 import { ChangesButton } from "./ChangesButton";
 import { agentLabel } from "./labels";
+import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
 
 export interface ThreadHeaderProps {
   thread: Thread;
   project?: Project;
   listButton: ReactNode;
-  onRename: () => void;
+  /** The title as a field while it is being renamed. */
+  rename: RenameInPlace;
   onTogglePin: () => void;
   onToggleArchive: () => void;
+  onMarkUnread: () => void;
   onRemove: () => void;
 }
 
@@ -27,12 +31,17 @@ export function ThreadHeader({
   thread,
   project,
   listButton,
-  onRename,
+  rename,
   onTogglePin,
   onToggleArchive,
+  onMarkUnread,
   onRemove,
 }: ThreadHeaderProps) {
   const { t } = useI18n();
+  const actionsRef = useRef<HTMLButtonElement | null>(null);
+  const fieldRef = useRef<HTMLInputElement | null>(null);
+  // Choosing Rename hands focus to the field, not back to the menu's button.
+  const renamingRef = useRef(false);
   const headerSubtitle = [
     project?.name,
     agentLabel(thread.agent, t),
@@ -41,6 +50,13 @@ export function ThreadHeader({
   ]
     .filter(Boolean)
     .join(" · ");
+
+  useEffect(() => {
+    if (!rename.editing) return;
+    const field = fieldRef.current;
+    field?.focus?.();
+    field?.select?.();
+  }, [rename.editing]);
 
   return (
     <header
@@ -51,12 +67,54 @@ export function ThreadHeader({
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {listButton}
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-foreground">
-            {thread.title || t("sessions.untitled")}
-          </h2>
-          <p className="truncate text-xs text-muted-foreground">
-            {headerSubtitle}
-          </p>
+          {rename.editing ? (
+            <Input
+              ref={fieldRef}
+              data-slot="rename-field"
+              data-tauri-drag-region="false"
+              value={rename.value}
+              maxLength={TITLE_MAX_CHARS}
+              disabled={rename.busy}
+              aria-label={t("sessions.sessionTitle")}
+              aria-invalid={rename.error ? true : undefined}
+              aria-describedby={
+                rename.error ? "sessions-rename-error" : undefined
+              }
+              onChange={(event) => rename.change(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void rename.save();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  rename.cancel();
+                }
+              }}
+              onBlur={rename.leave}
+              className="h-7 px-2 text-sm font-semibold shadow-none"
+            />
+          ) : (
+            <h2 className="truncate text-sm font-semibold text-foreground">
+              {thread.title || t("sessions.untitled")}
+            </h2>
+          )}
+          {rename.editing && rename.error ? (
+            <p
+              id="sessions-rename-error"
+              role="status"
+              aria-live="polite"
+              data-slot="rename-error"
+              className="truncate text-xs text-crit"
+            >
+              {rename.error}
+            </p>
+          ) : (
+            <p className="truncate text-xs text-muted-foreground">
+              {headerSubtitle}
+            </p>
+          )}
         </div>
       </div>
 
@@ -68,6 +126,7 @@ export function ThreadHeader({
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
+              ref={actionsRef}
               type="button"
               variant="ghost"
               size="icon-sm"
@@ -76,13 +135,30 @@ export function ThreadHeader({
               <MoreHorizontal className="size-4" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem onSelect={onRename}>
+          <DropdownMenuContent
+            align="end"
+            onCloseAutoFocus={(event) => {
+              if (!renamingRef.current) return;
+              renamingRef.current = false;
+              event.preventDefault();
+            }}
+          >
+            <DropdownMenuItem
+              onSelect={() => {
+                renamingRef.current = true;
+                rename.start(() => actionsRef.current?.focus());
+              }}
+            >
               {t("sessions.rename")}
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={onTogglePin}>
               {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
             </DropdownMenuItem>
+            {!thread.unread && (
+              <DropdownMenuItem onSelect={onMarkUnread}>
+                {t("sessions.markUnread")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={onToggleArchive}>
               {thread.archived
                 ? t("sessions.unarchive")

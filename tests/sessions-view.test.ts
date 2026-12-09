@@ -1103,7 +1103,38 @@ test("polite live region announces finished, needs approval, and needs an answer
   }
 });
 
-test("open thread is marked read on open and turn completion when visible, but stays unread when another thread is open or page is hidden", async () => {
+/** A clock whose time moves only when the test says so; timers run as it passes them. */
+function manualClock() {
+  let now = NOW;
+  let nextId = 1;
+  const timers: { id: number; at: number; run: () => void }[] = [];
+  return {
+    clock: {
+      now: () => now,
+      setTimeout(run: () => void, ms: number) {
+        const id = nextId++;
+        timers.push({ id, at: now + ms, run });
+        return id;
+      },
+      clearTimeout(handle: unknown) {
+        const at = timers.findIndex((timer) => timer.id === handle);
+        if (at >= 0) timers.splice(at, 1);
+      },
+    },
+    advance(ms: number) {
+      now += ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const due = timers[0];
+        if (!due || due.at > now) break;
+        timers.shift();
+        due.run();
+      }
+    },
+  };
+}
+
+test("the open thread's unread mark clears after a second in view, not before, and not while another thread is open or the page is hidden", async () => {
   const p = makeProject("p1", "relay");
   const tUnread = makeThread("t-unread", p.id, {
     title: "Unread on open",
@@ -1120,8 +1151,15 @@ test("open thread is marked read on open and turn completion when visible, but s
     projects: [p],
     threads: [tUnread, tOther],
   });
-  const store = createSessionsStore(script.client);
+  const time = manualClock();
+  const store = createSessionsStore(script.client, { clock: time.clock });
   await store.start();
+  const second = async () => {
+    await act(async () => {
+      time.advance(1000);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
 
   const dom = fakeDom();
   dom.install();
@@ -1141,75 +1179,70 @@ test("open thread is marked read on open and turn completion when visible, but s
       );
     });
 
-    // 1. Opening an unread thread while visible marks it read (`thread.update` with unread: false).
+    const unread = (id: string) =>
+      store.getSnapshot().threads.find((t) => t.id === id)?.unread;
+
+    // 1. Opening an unread thread while visible: still unread at once, read after a second in view.
     await act(async () => {
       await store.openThread("t-unread");
     });
-    assert.deepEqual(script.updates, [{ id: "t-unread", unread: false }]);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
-
-    // 2. When the open thread runs and completes while visible, it is marked read immediately.
+    assert.deepEqual(script.updates, []);
     await act(async () => {
-      script.pushThread({ ...tUnread, state: "running", unread: false });
+      time.advance(999);
     });
+    assert.deepEqual(script.updates, [], "not before a second");
+    await act(async () => {
+      time.advance(1);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(script.updates, [{ id: "t-unread", unread: false }]);
+    assert.equal(unread("t-unread"), false);
+
+    // 2. When the open thread turns unread while in view, it is read again a second later.
     await act(async () => {
       script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 2 });
     });
-    assert.deepEqual(script.updates, [
-      { id: "t-unread", unread: false },
-      { id: "t-unread", unread: false },
-    ]);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
+    assert.equal(script.updates.length, 1);
+    await second();
+    assert.deepEqual(script.updates[1], { id: "t-unread", unread: false });
 
-    // 3. Another thread completing while t-unread is open stays unread until opened.
+    // 3. Another thread completing while t-unread is open stays unread, however long.
     await act(async () => {
       script.pushThread({ ...tOther, state: "idle", unread: true, turn: 2 });
     });
+    await second();
+    await second();
     assert.equal(script.updates.length, 2);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
-      true,
-    );
+    assert.equal(unread("t-other"), true);
 
-    // 4. Open thread completing while document is hidden stays unread until opened while visible.
-    await act(async () => {
-      script.pushThread({ ...tUnread, state: "running", unread: false });
-    });
+    // 4. While the page is hidden nothing is in view: the open thread stays unread.
     dom.setVisibility("hidden");
     await act(async () => {
       script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 3 });
     });
+    await second();
     assert.equal(script.updates.length, 2);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      true,
-    );
+    assert.equal(unread("t-unread"), true);
 
-    // Once visible again, opening t-other marks t-other read, and re-opening t-unread marks t-unread read.
+    // Shown again, the open thread is in view again: read a second later.
     dom.setVisibility("visible");
+    assert.equal(script.updates.length, 2);
+    await second();
+    assert.deepEqual(script.updates[2], { id: "t-unread", unread: false });
+
+    // 5. Leaving a thread before its second is up leaves it unread.
     await act(async () => {
       await store.openThread("t-other");
     });
-    assert.deepEqual(script.updates[2], { id: "t-other", unread: false });
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
-      false,
-    );
-
+    await act(async () => {
+      time.advance(500);
+    });
     await act(async () => {
       await store.openThread("t-unread");
     });
-    assert.deepEqual(script.updates[3], { id: "t-unread", unread: false });
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
+    await second();
+    assert.equal(script.updates.length, 3);
+    assert.equal(unread("t-other"), true);
   } finally {
     if (root) await act(async () => root!.unmount());
     dom.uninstall();
@@ -4138,6 +4171,718 @@ test("demo: limits.get answers the sample entries and a scripted `limit` line se
     const fresh = await bare.call("limits.get", {});
     assert.ok(fresh.limits.every((e) => e.windows.length === 0));
     bare.shutdown();
+  } finally {
+    unsubscribe();
+    demo.shutdown();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Search, unread and thread actions (B6b)
+
+/**
+ * A scripted engine for the search, menu and rename tests, and the thread list or the whole page
+ * mounted on it with a clock the test moves.
+ */
+async function b6Harness(
+  options: {
+    page?: boolean;
+    search?: SessionsMethods["search"]["result"];
+    running?: boolean;
+    request?: { id: string; key: number };
+  } = {},
+) {
+  const p = makeProject("p1", "relay");
+  const threads = new Map<string, Thread>([
+    [
+      "t1",
+      makeThread("t1", p.id, {
+        title: "Fix the needle parser",
+        state: options.running ? "running" : "idle",
+      }),
+    ],
+    ["t2", makeThread("t2", p.id, { title: "Other thing", agent: "codex" })],
+    ["t3", makeThread("t3", p.id, { title: "Needle archive", archived: true })],
+  ]);
+  const message = (id: string, threadId: string, seq: number): Item => ({
+    id,
+    threadId,
+    seq,
+    turn: 1,
+    status: "completed",
+    type: "user-message",
+    text: `message ${id}`,
+    attachments: [],
+    createdAt: NOW - seq,
+    updatedAt: NOW - seq,
+  });
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const listeners = new Set<(batch: Batch) => void>();
+  let seq = 5;
+  const push = (thread: Thread) => {
+    threads.set(thread.id, thread);
+    seq += 1;
+    for (const listener of [...listeners])
+      listener([
+        { epoch: "e1", seq, prev: seq - 1, op: "thread-upsert", thread },
+      ]);
+  };
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      calls.push({ method, params });
+      const answer = (value: unknown) => value as SessionsMethods[M]["result"];
+      switch (method) {
+        case "state.get": {
+          const { archived } = params as { archived?: boolean };
+          return answer({
+            projects: [p],
+            threads: [...threads.values()].filter(
+              (t) => archived === true || !t.archived,
+            ),
+            cursor: { epoch: "e1", seq },
+          });
+        }
+        case "agents.get":
+          return answer({ agents: [makeAgent("claude"), makeAgent("codex")] });
+        case "search":
+          return answer(options.search ?? { threads: [], messages: [] });
+        case "thread.open": {
+          const { id, around } = params as { id: string; around?: string };
+          if (!threads.has(id))
+            throw new SessionsError("not-found", "Not found.");
+          return answer({
+            thread: threads.get(id),
+            items: around ? [message(around, id, 2)] : [message("last", id, 9)],
+            queued: [],
+            more: false,
+            ...(around ? { moreAfter: true } : {}),
+            cursor: { epoch: "e1", seq },
+          });
+        }
+        case "thread.update": {
+          const update = params as SessionsMethods["thread.update"]["params"];
+          const next = { ...threads.get(update.id)!, ...update };
+          push(next);
+          return answer({ thread: next });
+        }
+        case "thread.remove": {
+          const { id } = params as { id: string };
+          threads.delete(id);
+          seq += 1;
+          for (const listener of [...listeners])
+            listener([
+              { epoch: "e1", seq, prev: seq - 1, op: "thread-remove", id },
+            ]);
+          return answer({});
+        }
+        default:
+          return answer({});
+      }
+    },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+
+  const time = manualClock();
+  const { ThreadList } = await loadViews();
+  const { SessionsPage } = await import("../src/sessions/view/SessionsPage");
+  const env = mountRadixDom({ storage: makeStorage() });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const store = options.page
+    ? undefined
+    : createSessionsStore(client, { clock: time.clock });
+  if (store) await store.start();
+  const render = (threadRequest?: { id: string; key: number }) =>
+    act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          store
+            ? createElement(
+                SessionsProvider,
+                { store },
+                createElement(
+                  ThreadList as (
+                    p: ThreadListProps,
+                  ) => ReturnType<typeof ThreadList>,
+                  {},
+                ),
+              )
+            : createElement(SessionsPage, { client, threadRequest }),
+        ),
+      );
+    });
+  await render(options.request);
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+  await settle();
+  const all = (name: string, within: Fake = env.body) =>
+    collect(within).filter((n) => attr(n, "data-slot") === name);
+  const slot = (name: string, within: Fake = env.body) => all(name, within)[0];
+  const row = (title: string) =>
+    all("thread-row").find((n) => textOf(n).includes(title))!;
+  const key = async (node: Fake, init: Record<string, unknown>) => {
+    await act(async () => {
+      env.dispatch(node, "keydown", init);
+    });
+    await settle();
+  };
+  return {
+    env,
+    calls,
+    time,
+    all,
+    slot,
+    row,
+    key,
+    settle,
+    push,
+    async request(threadRequest: { id: string; key: number }) {
+      await render(threadRequest);
+      await settle();
+    },
+    header: () => {
+      const header = collect(env.body).find(
+        (n) => attr(n, "data-slot") === "thread-header",
+      );
+      return header
+        ? textOf(collect(header).find((n) => n.tagName === "h2")!)
+        : undefined;
+    },
+    methodCalls: (method: string) =>
+      calls.filter((c) => c.method === method).map((c) => c.params),
+    async type(field: Fake, value: string) {
+      await act(async () => {
+        Object.assign(field, { type: "text", value });
+        env.dispatch(field, "input");
+      });
+    },
+    menuItems: () =>
+      collect(env.body)
+        .filter((n) => attr(n, "role") === "menuitem")
+        .map((n) => textOf(n).trim()),
+    async choose(label: string) {
+      const item = collect(env.body).find(
+        (n) => attr(n, "role") === "menuitem" && textOf(n).trim() === label,
+      );
+      assert.ok(item, `${label} in the menu`);
+      await act(async () => {
+        env.dispatch(item, "click", { detail: 1 });
+      });
+      await settle();
+    },
+    async unmount() {
+      await act(async () => root.unmount());
+      env.uninstall();
+      store?.dispose();
+    },
+  };
+}
+
+test("search: title matches, then 'In messages' with the snippet's words in medium weight made of text nodes; markup in a snippet stays text; an archived match is tagged", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: ["t1", "t3"],
+      messages: [
+        {
+          threadId: "t2",
+          itemId: "i5",
+          snippet: "<b>needle</b> in <img src=x onerror=alert(1)> here",
+          at: NOW - 120_000,
+        },
+        {
+          threadId: "t1",
+          itemId: "i7",
+          snippet: "a NEEDLE and a needle",
+          at: NOW - 60_000,
+        },
+        {
+          threadId: "gone",
+          itemId: "i9",
+          snippet: "needle in a removed thread",
+          at: NOW,
+        },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    await h.type(field, "needle");
+    // Titles filter at once; the engine is asked 250 ms after the last key.
+    assert.deepEqual(h.methodCalls("search"), []);
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    assert.deepEqual(h.methodCalls("search"), [{ query: "needle" }]);
+
+    const titles = h.all("thread-row").map((n) => textOf(n));
+    assert.equal(titles.length, 2);
+    assert.match(titles[0], /Fix the needle parser/);
+    assert.match(titles[1], /Needle archive/);
+    assert.ok(
+      h.slot("archived-tag", h.all("thread-row")[1]),
+      "archived title match is tagged",
+    );
+
+    const section = h.slot("search-messages")!;
+    assert.equal(attr(section, "aria-label"), "In messages");
+    const rows = h.all("search-message-row");
+    assert.equal(rows.length, 2, "the removed thread's message is left out");
+    assert.match(textOf(rows[0]), /Other thing/);
+    const snippet = h.slot("search-snippet", rows[0])!;
+    assert.equal(
+      textOf(snippet),
+      "<b>needle</b> in <img src=x onerror=alert(1)> here",
+    );
+    assert.equal(
+      collect(snippet).filter((n) => n.tagName === "b" || n.tagName === "img")
+        .length,
+      0,
+      "no markup became elements",
+    );
+    const matches = h.all("search-match", rows[1]).map((n) => textOf(n));
+    assert.deepEqual(matches, ["NEEDLE", "needle"]);
+    for (const match of h.all("search-match")) {
+      assert.match(attr(match, "class") ?? "", /font-medium/);
+      assert.ok(
+        match.childNodes.every((child) => child.nodeType === 3),
+        "a match holds text only",
+      );
+    }
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: Enter on a message row opens its thread at that message; Down from the field reaches the rows; Esc clears the field and gives focus back", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: [],
+      messages: [
+        { threadId: "t2", itemId: "i5", snippet: "the haystack", at: NOW },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    const newSession = collect(h.env.body).find(
+      (n) => n.tagName === "button" && textOf(n).includes("New session"),
+    )!;
+    // Focus came from the New session button.
+    await act(async () => {
+      h.env.dispatch(field, "focusin", { relatedTarget: newSession });
+    });
+    await h.type(field, "haystack");
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    const messageRow = h.slot("search-message-row")!;
+    assert.ok(messageRow);
+    await h.key(field, { key: "ArrowDown" });
+    assert.equal(document.activeElement, messageRow as unknown as Element);
+
+    await h.key(messageRow, { key: "Enter" });
+    assert.deepEqual(h.methodCalls("thread.open").at(-1), {
+      id: "t2",
+      around: "i5",
+    });
+
+    await h.key(field, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: nothing found for the words names them", async () => {
+  const h = await b6Harness();
+  try {
+    await h.type(h.slot("thread-search")!, "zzzz");
+    assert.equal(
+      h.slot("search-nothing"),
+      undefined,
+      "not before the engine answered",
+    );
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zzzz”");
+    // Two characters: titles only, so nothing found at once.
+    await h.type(h.slot("thread-search")!, "zq");
+    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zq”");
+    assert.deepEqual(h.methodCalls("search"), [{ query: "zzzz" }]);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: Esc from a title match or a message row clears the search and gives focus back to where it was before the search began", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: ["t1"],
+      messages: [
+        { threadId: "t2", itemId: "i5", snippet: "a needle", at: NOW },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    const newSession = collect(h.env.body).find(
+      (n) => n.tagName === "button" && textOf(n).includes("New session"),
+    )!;
+    const search = async () => {
+      await act(async () => {
+        h.env.dispatch(field, "focusin", { relatedTarget: newSession });
+      });
+      await h.type(field, "needle");
+      await act(async () => {
+        h.time.advance(250);
+      });
+      await h.settle();
+    };
+
+    // A title match: Down once, Esc.
+    await search();
+    await h.key(field, { key: "ArrowDown" });
+    const titleRow = h.row("Fix the needle parser");
+    assert.equal(document.activeElement, titleRow as unknown as Element);
+    await h.key(titleRow, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+
+    // A message row: Down twice, Esc. Coming back to the field from a row does not count as
+    // where the search began.
+    await search();
+    await h.key(field, { key: "ArrowDown" });
+    await h.key(h.row("Fix the needle parser"), { key: "ArrowDown" });
+    const messageRow = h.slot("search-message-row")!;
+    assert.equal(document.activeElement, messageRow as unknown as Element);
+    await act(async () => {
+      h.env.dispatch(field, "focusin", { relatedTarget: messageRow });
+    });
+    await h.key(messageRow, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+
+    // Without a search, Esc on a row does nothing.
+    await h.key(h.row("Fix the needle parser"), { key: "Escape" });
+    assert.equal(h.all("thread-row").length, 2);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("row focus: the menu closed with Esc, the Remove dialog cancelled and an action on the row give focus back to the row; once the row is gone, to the row that took its place", async () => {
+  const h = await b6Harness();
+  try {
+    const focused = () =>
+      textOf(document.activeElement as unknown as Fake).trim();
+    // The menu, closed with Esc.
+    await h.key(h.row("Fix the needle parser"), {
+      key: "F10",
+      shiftKey: true,
+    });
+    assert.ok(h.menuItems().length > 0, "the menu opened");
+    await act(async () => {
+      h.env.pressKey("Escape");
+    });
+    await h.settle();
+    assert.equal(h.menuItems().length, 0, "the menu closed");
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // The Remove dialog, cancelled.
+    await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const dialog = h.slot("remove-thread-dialog")!;
+    const cancel = collect(dialog).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Cancel",
+    )!;
+    await act(async () => {
+      h.env.dispatch(cancel, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.equal(h.slot("remove-thread-dialog"), undefined);
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // An action that only changes the row.
+    await h.key(h.row("Other thing"), { key: "ContextMenu" });
+    await h.choose("Pin");
+    assert.match(focused(), /^Other thing/);
+
+    // Removed: focus goes to the row that took its place.
+    await h.key(h.row("Other thing"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const confirm = collect(h.slot("remove-thread-dialog")!).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+    )!;
+    await act(async () => {
+      h.env.dispatch(confirm, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.deepEqual(h.methodCalls("thread.remove"), [{ id: "t2" }]);
+    assert.equal(h.all("thread-row").length, 1);
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // The last row removed: focus goes to the search field.
+    await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const last = collect(h.slot("remove-thread-dialog")!).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+    )!;
+    await act(async () => {
+      h.env.dispatch(last, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.equal(h.all("thread-row").length, 0);
+    assert.equal(
+      document.activeElement,
+      h.slot("thread-search") as unknown as Element,
+    );
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("row menu: Shift+F10 or the menu key opens a thread row's menu; Mark as unread and Remove act on that row; the remove dialog names the thread and says a running turn is stopped first", async () => {
+  for (const running of [false, true]) {
+    const h = await b6Harness({ running });
+    try {
+      await h.key(h.row("Fix the needle parser"), {
+        key: "F10",
+        shiftKey: true,
+      });
+      assert.deepEqual(h.menuItems(), [
+        "Pin",
+        "Mark as unread",
+        "Archive",
+        "Remove",
+      ]);
+      await h.choose("Mark as unread");
+      assert.deepEqual(h.methodCalls("thread.update").at(-1), {
+        id: "t1",
+        unread: true,
+      });
+
+      await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+      assert.deepEqual(
+        h.menuItems(),
+        ["Pin", "Archive", "Remove"],
+        "already unread",
+      );
+      await h.choose("Remove");
+      const dialog = h.slot("remove-thread-dialog")!;
+      assert.ok(dialog, "the remove dialog opened");
+      assert.match(
+        textOf(dialog),
+        /This removes “Fix the needle parser” from Relay\. The session itself stays in Claude and can be continued again\./,
+      );
+      assert.equal(Boolean(h.slot("remove-running", dialog)), running);
+      if (running) {
+        assert.match(
+          textOf(h.slot("remove-running", dialog)!),
+          /The agent is working in it now: its turn is stopped first\./,
+        );
+      }
+      const confirm = collect(dialog).find(
+        (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+      )!;
+      assert.equal(attr(confirm, "data-variant"), "destructive");
+      await act(async () => {
+        h.env.dispatch(confirm, "click", { detail: 1 });
+      });
+      await h.settle();
+      assert.deepEqual(h.methodCalls("thread.remove"), [{ id: "t1" }]);
+    } finally {
+      await h.unmount();
+    }
+  }
+});
+
+test("rename in place: F2 on a row turns the header's title into a field; Enter saves, Esc cancels, an empty or too long title is refused", async () => {
+  const h = await b6Harness({ page: true });
+  try {
+    const field = () => h.slot("rename-field");
+    await h.key(h.row("Other thing"), { key: "F2" });
+    assert.ok(field(), "the title became a field");
+    assert.equal(
+      (field() as unknown as { value: string }).value,
+      "Other thing",
+    );
+
+    // Empty: refused, the field stays and says why.
+    await h.type(field()!, "   ");
+    await h.key(field()!, { key: "Enter" });
+    assert.ok(field());
+    assert.equal(textOf(h.slot("rename-error")!), "A title can’t be empty.");
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [],
+    );
+
+    // Over 120 characters (pasted around the field's own limit): refused.
+    await h.type(field()!, "x".repeat(300));
+    await h.key(field()!, { key: "Enter" });
+    assert.equal(
+      textOf(h.slot("rename-error")!),
+      "A title can be at most 120 characters.",
+    );
+
+    // Esc: unchanged.
+    await h.key(field()!, { key: "Escape" });
+    assert.equal(field(), undefined);
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [],
+    );
+
+    // Enter saves the trimmed title.
+    await h.key(h.row("Other thing"), { key: "F2" });
+    await h.type(field()!, "  Better name ");
+    await h.key(field()!, { key: "Enter" });
+    assert.equal(field(), undefined);
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [{ id: "t2", title: "Better name" }],
+    );
+    assert.match(textOf(h.slot("thread-header")!), /Better name/);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("arriving from a notification: the page opens the thread it is asked for, on mount and while shown; an id that no longer exists leaves the page as it was", async () => {
+  const h = await b6Harness({ page: true, request: { id: "t2", key: 1 } });
+  try {
+    assert.equal(h.header(), "Other thing");
+    await h.request({ id: "t1", key: 2 });
+    assert.equal(h.header(), "Fix the needle parser");
+    // Gone: the thread that was open stays open.
+    await h.request({ id: "gone", key: 3 });
+    assert.equal(h.header(), "Fix the needle parser");
+    // The same thread asked for again with a new key is fine.
+    await h.request({ id: "t1", key: 4 });
+    assert.equal(h.header(), "Fix the needle parser");
+  } finally {
+    await h.unmount();
+  }
+  // On mount, an id that no longer exists opens the page as usual (no thread here).
+  const fresh = await b6Harness({
+    page: true,
+    request: { id: "gone", key: 1 },
+  });
+  try {
+    assert.equal(fresh.header(), undefined);
+    assert.ok(fresh.all("thread-row").length > 0);
+  } finally {
+    await fresh.unmount();
+  }
+});
+
+test("archiving the open thread from its row while archived threads are hidden moves the page to the next thread", async () => {
+  const h = await b6Harness({ page: true, request: { id: "t1", key: 1 } });
+  try {
+    assert.equal(h.header(), "Fix the needle parser");
+    await h.key(h.row("Fix the needle parser"), { key: "F10", shiftKey: true });
+    assert.ok(h.menuItems().includes("Rename"), "the page's rows can rename");
+    await h.choose("Archive");
+    assert.equal(h.header(), "Other thing");
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("demo: thread.focus keeps a thread in view from being marked unread; search finds titles and messages, archived ones too; thread.open answers the page around an item and after one", async () => {
+  const demo = createDemoClient({ stepMs: 0, seed: false });
+  const unsubscribe = demo.subscribe(() => {});
+  try {
+    const { project } = await demo.call("project.add", {
+      path: "/tmp/demo-b6",
+    });
+    const make = (title: string) =>
+      demo.call("thread.create", {
+        projectId: project.id,
+        agent: "claude",
+        access: "edit",
+        title,
+      });
+    const { thread: seen } = await make("Seen");
+    const { thread: away } = await make("Away");
+    const run = async (id: string, text: string) => {
+      await demo.call("thread.send", {
+        id,
+        clientMsgId: `m-${id}-${text}`,
+        text,
+      });
+      for (let i = 0; i < 50; i++) {
+        const { thread } = await demo.call("thread.open", { id });
+        if (thread.state === "idle") return thread;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error("the turn did not end");
+    };
+    await demo.call("thread.focus", { id: seen.id });
+    assert.equal((await run(seen.id, "say a needle here")).unread, false);
+    assert.equal((await run(away.id, "say hay")).unread, true);
+    await demo.call("thread.focus", { id: null });
+    assert.equal((await run(seen.id, "say more")).unread, true);
+
+    await demo.call("thread.update", {
+      id: away.id,
+      archived: true,
+      title: "Needle notes",
+    });
+    const found = await demo.call("search", { query: "NEEDLE" });
+    assert.deepEqual(found.threads, [away.id]);
+    assert.ok(found.messages.length >= 1);
+    assert.ok(
+      found.messages.every((m) => m.snippet.toLowerCase().includes("needle")),
+    );
+    assert.deepEqual((await demo.call("search", { query: "ne" })).messages, []);
+
+    // A long thread: the page around its first message, then the page after it.
+    await run(
+      seen.id,
+      Array.from({ length: 30 }, (_, k) => `say line ${k}`).join("\n"),
+    );
+    const first = (await demo.call("thread.open", { id: seen.id, limit: 500 }))
+      .items[0];
+    const around = await demo.call("thread.open", {
+      id: seen.id,
+      around: first.id,
+      limit: 10,
+    });
+    assert.equal(around.items[0].id, first.id);
+    assert.equal(around.more, false);
+    assert.equal(around.moreAfter, true);
+    const after = await demo.call("thread.open", {
+      id: seen.id,
+      after: around.items.at(-1)!.seq,
+      limit: 10,
+    });
+    assert.equal(after.items[0].seq, around.items.at(-1)!.seq + 1);
+    await assert.rejects(
+      demo.call("thread.open", { id: seen.id, around: "missing" }),
+      (error) => error instanceof SessionsError && error.code === "invalid",
+    );
   } finally {
     unsubscribe();
     demo.shutdown();
