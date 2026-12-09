@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use relay_agents::api::{AttachmentAnswer, AttachmentDataAnswer};
 use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
@@ -52,6 +53,8 @@ struct WireSamples {
     ops: Vec<Op>,
     envelopes: Vec<Envelope>,
     changes: Changes,
+    attachment_add: AttachmentAnswer,
+    attachment_get: AttachmentDataAnswer,
 }
 
 fn samples() -> WireSamples {
@@ -319,6 +322,7 @@ fn samples() -> WireSamples {
             },
         ],
         images: true,
+        image_max_bytes: 5 * 1024 * 1024,
         questions: true,
         interrupt: true,
         steer: false,
@@ -480,6 +484,14 @@ fn samples() -> WireSamples {
         turn_options_minimal,
         message_full,
         message_minimal,
+        attachment_add: AttachmentAnswer {
+            attachment: attachment.clone(),
+        },
+        attachment_get: AttachmentDataAnswer {
+            attachment: attachment.clone(),
+            // A 1 x 1 PNG's first bytes, base64.
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".to_string(),
+        },
         attachment,
         access_offer,
         capabilities,

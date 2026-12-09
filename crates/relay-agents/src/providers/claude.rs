@@ -74,7 +74,10 @@ const SIGNED_OUT_PHRASES: [&str; 4] = [
 const MISSING_APPROVER_TEXT: &str =
     "The Relay permission approver is missing, so Claude Code cannot run.";
 const MISSING_ACCOUNT_TEXT: &str = "Claude Code requires a Relay account.";
-const FILES_UNSUPPORTED_TEXT: &str = "Claude Code does not support file attachments yet.";
+/// The largest image a Claude Code turn takes. Neither `claude --help` nor its documentation was
+/// read here (Relay does not run `claude` outside a turn), so this is the figure the brief gives;
+/// a guess to be checked live.
+const CLAUDE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const TRANSPORT_ENDED_TEXT: &str = "Claude Code stopped unexpectedly before the turn finished.";
 const APPROVAL_NOT_DELIVERED_TEXT: &str =
     "Relay could not pass your answer to Claude Code. It will keep trying while this turn runs.";
@@ -179,7 +182,9 @@ impl Provider for ClaudeProvider {
                     by: Enforcer::Prompts,
                 },
             ],
-            images: false,
+            // With images a turn reads one user message from stdin (`--input-format stream-json`).
+            images: true,
+            image_max_bytes: CLAUDE_IMAGE_MAX_BYTES,
             questions: false,
             interrupt: true,
             steer: false,
@@ -218,13 +223,16 @@ impl Provider for ClaudeProvider {
                 resets_at: None,
             });
         }
-        if !request.files.is_empty() {
-            return TurnEnd::Failed(Failure {
-                class: FailureClass::Validation,
-                text: FILES_UNSUPPORTED_TEXT.to_owned(),
-                resets_at: None,
-            });
-        }
+        // With images the owner's message goes to stdin as one stream-json user message; without
+        // them nothing changes (the text goes after `--`).
+        let stdin_message = if request.files.is_empty() {
+            None
+        } else {
+            match user_message_line(request) {
+                Ok(line) => Some(line),
+                Err(failure) => return TurnEnd::Failed(failure),
+            }
+        };
         let Some(account) = request.account.as_deref() else {
             return TurnEnd::Failed(Failure {
                 class: FailureClass::Validation,
@@ -270,7 +278,13 @@ impl Provider for ClaudeProvider {
         );
         let env = claude_env(&account.profile, &self.env, &self.exe);
 
-        let mut child = match spawn_claude(&self.exe, &args, &request.folder, env) {
+        let mut child = match spawn_claude(
+            &self.exe,
+            &args,
+            &request.folder,
+            env,
+            stdin_message.is_some(),
+        ) {
             Ok(child) => child,
             Err(err) => {
                 return TurnEnd::Failed(Failure {
@@ -288,7 +302,18 @@ impl Provider for ClaudeProvider {
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_sink = Arc::clone(&stderr_tail);
         let stderr_handle = thread::spawn(move || drain_stderr(stderr, stderr_sink));
-        let readers = [stdout_handle, stderr_handle];
+        let mut readers = vec![stdout_handle, stderr_handle];
+        // Written on a thread of its own: `claude` may read it slowly, or not at all before it
+        // fails. Closing stdin afterwards tells it the message is whole; ending its process group
+        // ends the write.
+        if let (Some(line), Some(mut stdin)) = (stdin_message, child.stdin.take()) {
+            readers.push(thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.flush());
+            }));
+        }
 
         let mut state = TurnState::new(account.name.clone());
         let mut seen_approvals: HashSet<String> = HashSet::new();
@@ -468,6 +493,9 @@ fn build_args(
     {
         args.extend(["--resume".to_owned(), native_id.to_owned()]);
     }
+    if !request.files.is_empty() {
+        args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
+    }
     if let (Some(approver), Some(dir)) = (approver, approval_dir) {
         let server = json!({
             "mcpServers": {
@@ -492,23 +520,76 @@ fn build_args(
         ]);
     }
     // The permission mode comes after `--mcp-config` (which accepts multiple values), and the
-    // owner's text comes last after `--` so a leading dash is never parsed as an option.
+    // owner's text comes last after `--` so a leading dash is never parsed as an option. With
+    // images the text goes to stdin instead, beside them.
     args.extend([
         "--permission-mode".to_owned(),
         permission_mode_for(request.options.access).to_owned(),
     ]);
-    args.extend(["--".to_owned(), request.text.clone()]);
+    if request.files.is_empty() {
+        args.extend(["--".to_owned(), request.text.clone()]);
+    }
     args
 }
 
-fn spawn_claude(exe: &Path, args: &[String], cwd: &Path, env: Env) -> std::io::Result<Child> {
+/// The owner's message with its images as one stream-json line for `claude`'s stdin: a text block
+/// with the text exactly as written, then one base64 image block per file, in order. The type of
+/// each image is read again from its own first bytes; nothing is resized or re-encoded.
+fn user_message_line(request: &TurnRequest) -> Result<String, Failure> {
+    use base64::Engine as _;
+
+    let mut content = Vec::with_capacity(1 + request.files.len());
+    if !request.text.is_empty() {
+        content.push(json!({ "type": "text", "text": request.text }));
+    }
+    for file in &request.files {
+        let bytes = std::fs::read(&file.path).map_err(|err| Failure {
+            class: FailureClass::Validation,
+            text: format!("Could not read the image {}: {err}.", file.name),
+            resets_at: None,
+        })?;
+        let Some(kind) = crate::images::detect(&bytes) else {
+            return Err(Failure {
+                class: FailureClass::Validation,
+                text: format!("{} is not a PNG, JPEG, GIF or WebP image.", file.name),
+                resets_at: None,
+            });
+        };
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": kind.mime(),
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            },
+        }));
+    }
+    let message = json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+        "parent_tool_use_id": null,
+    });
+    Ok(format!("{message}\n"))
+}
+
+fn spawn_claude(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: Env,
+    with_stdin: bool,
+) -> std::io::Result<Child> {
     let mut command = Command::new(exe);
     command
         .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
-        .stdin(Stdio::null())
+        .stdin(if with_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -531,7 +612,7 @@ fn wait_or_end(child: &mut Child, stop: &Stop, grace: Duration) {
 
 /// After the process group has ended: stops reading `claude`'s output (a reader waiting on a full
 /// queue gives up at once) and waits for the readers at most [`READER_WAIT`].
-fn release_readers(stdout_rx: mpsc::Receiver<StdoutMsg>, readers: [JoinHandle<()>; 2]) {
+fn release_readers(stdout_rx: mpsc::Receiver<StdoutMsg>, readers: Vec<JoinHandle<()>>) {
     drop(stdout_rx);
     join_until(readers, Instant::now() + READER_WAIT);
 }

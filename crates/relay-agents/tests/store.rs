@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 3,
-                supported: 2
+                found: 4,
+                supported: 3
             }
         ),
         "unexpected error: {err:?}"
@@ -233,6 +233,93 @@ const SCHEMA_V1: &str = "
         VALUES ('m1', 't1', 1, 'later', '[]', '{\"access\":\"ask\"}', 'queued', 2);
 ";
 
+/// Rows with attachments for a store of schema version 1 or 2: `a-sent` carried by a message that
+/// ran, `a-queued` by a queued one, `a-free` by none, `a-removed` only by a removed message.
+const OLD_ATTACHMENTS: &str = "
+    INSERT INTO attachments (id, thread_id, name, mime, bytes) VALUES
+        ('a-sent', 't1', 'sent.png', 'image/png', 4),
+        ('a-queued', 't1', 'queued.png', 'image/png', 4),
+        ('a-free', 't1', 'free.png', 'image/png', 4),
+        ('a-removed', 't1', 'removed.png', 'image/png', 4);
+    INSERT INTO messages (id, thread_id, queue_pos, text, attachments_json, options_json, state, created_at)
+        VALUES ('m-sent', 't1', 2, 'look', '[\"a-sent\"]', '{\"access\":\"ask\"}', 'completed', 3),
+               ('m-queued', 't1', 3, 'and this', '[\"a-queued\",\"a-sent\"]', '{\"access\":\"ask\"}', 'queued', 4);
+";
+
+fn write_old_store(dir: &Path, version: i64) {
+    fs::create_dir_all(dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(SCHEMA_V1).unwrap();
+    if version >= 2 {
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN native_record TEXT;
+             UPDATE meta SET value = '2' WHERE key = 'schema_version';
+             INSERT INTO messages (id, thread_id, queue_pos, text, attachments_json, options_json, state, created_at)
+                 VALUES ('m-removed', 't1', 5, 'gone', '[\"a-removed\"]', '{\"access\":\"ask\"}', 'removed', 5);",
+        )
+        .unwrap();
+    }
+    db.execute_batch(OLD_ATTACHMENTS).unwrap();
+    drop(db);
+    for id in ["a-sent", "a-queued", "a-free", "a-removed"] {
+        let folder = dir.join("attachments").join("t1");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(id), b"\x89PNG").unwrap();
+    }
+}
+
+#[test]
+fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
+    for version in [1, 2] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join(format!("v{version}"));
+        write_old_store(&dir, version);
+        set_clock(1_760_000_000_000);
+        let store = open_test_store(&dir);
+
+        for id in ["a-sent", "a-queued", "a-free", "a-removed"] {
+            let att = store.attachment(id).unwrap().expect(id);
+            assert_eq!(att.thread_id, "t1");
+            assert_eq!(att.mime, "image/png");
+            assert!(store.attachment_path(id).unwrap().is_file(), "{id}");
+        }
+        // Messages keep what they carried; one only a removed message carried is unsent.
+        assert!(!store.attachment_unsent("a-sent").unwrap());
+        assert!(!store.attachment_unsent("a-queued").unwrap());
+        assert!(store.attachment_unsent("a-free").unwrap());
+        assert!(store.attachment_unsent("a-removed").unwrap());
+        assert_eq!(
+            store.message("m-queued").unwrap().unwrap().attachments,
+            vec!["a-queued".to_owned(), "a-sent".to_owned()]
+        );
+        // Every earlier image is dated to the migration: none is a day old yet.
+        let cutoff = 1_760_000_000_000 - 24 * 60 * 60 * 1000;
+        assert!(store.sweep_unsent(cutoff).unwrap().is_empty());
+        let swept = store.sweep_unsent(1_760_000_000_001).unwrap();
+        assert_eq!(swept.len(), 2, "{swept:?}");
+        // A carried one cannot be removed, until its queued message is taken out.
+        assert!(matches!(
+            store.remove_attachment("a-queued"),
+            Err(StoreError::Owned)
+        ));
+        store.remove_queued("t1", "m-queued").unwrap();
+        assert!(store.attachment_unsent("a-queued").unwrap());
+        assert!(!store.attachment_unsent("a-sent").unwrap());
+        store.remove_attachment("a-queued").unwrap();
+        drop(store);
+
+        let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+        let found: String = db
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, "3");
+    }
+}
+
 #[test]
 fn a_store_written_by_schema_version_1_opens_and_is_moved_to_version_2() {
     let tmp = tempdir().unwrap();
@@ -279,7 +366,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_version_2() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).

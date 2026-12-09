@@ -597,6 +597,8 @@ const wireSamplesSchema = z.strictObject({
   ops: z.array(opSchema),
   envelopes: z.array(envelopeSchema),
   changes: changesSchema,
+  attachmentAdd: attachmentAddResultSchema,
+  attachmentGet: attachmentGetResultSchema,
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
@@ -800,9 +802,13 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   assert.ok(
     changes.files.some((f) => f.status !== "untracked" && !("added" in f)),
   );
+
+  // The engine always sends the largest image an agent takes.
+  assert.equal(typeof parsed.capabilities.imageMaxBytes, "number");
 });
 
-// The fixture has no attachment answers until the engine's side of B2 lands; these follow B2a.md.
+// The fixture carries the `attachment.add` and `attachment.get` answers and `imageMaxBytes`; these
+// add the params and the refusals B2a.md gives.
 test("attachment methods and the image limit match the shapes B2a gives", () => {
   const attachment = {
     id: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",

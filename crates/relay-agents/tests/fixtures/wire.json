@@ -598,6 +598,7 @@
       }
     ],
     "images": true,
+    "imageMaxBytes": 5242880,
     "questions": true,
     "interrupt": true,
     "steer": false,
@@ -864,5 +865,24 @@
     ],
     "diff": "diff --git a/src/added.rs b/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1,3 @@\n+fn main() {\n+    println!(\"hi\");\n+}\n",
     "truncated": false
+  },
+  "attachmentAdd": {
+    "attachment": {
+      "id": "att00000000000000000000000000001",
+      "threadId": "11111111222222223333333344444444",
+      "name": "screenshot.png",
+      "mime": "image/png",
+      "bytes": 4096
+    }
+  },
+  "attachmentGet": {
+    "attachment": {
+      "id": "att00000000000000000000000000001",
+      "threadId": "11111111222222223333333344444444",
+      "name": "screenshot.png",
+      "mime": "image/png",
+      "bytes": 4096
+    },
+    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
   }
 }

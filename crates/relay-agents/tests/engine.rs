@@ -1710,6 +1710,7 @@ impl Provider for CaptureRequestProvider {
                 by: Enforcer::None,
             }],
             images: true,
+            image_max_bytes: 10 * 1024 * 1024,
             questions: false,
             interrupt: true,
             steer: false,

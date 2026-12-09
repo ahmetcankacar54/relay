@@ -1,3 +1,6 @@
+#[path = "support/images.rs"]
+mod images;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -6,14 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use relay_agents::engine::{Engine, NewThread, REPLAY, SUBSCRIPTION_QUEUE, ThreadPatch};
 use relay_agents::http::{
-    Gate, Head, MARKER_HEADER, MAX_CALL_BODY, MAX_CONNECTIONS, Refusal, TokenGate, serve,
+    Gate, Head, MARKER_HEADER, MAX_CALL_BODY, MAX_CONNECTIONS, NAME_HEADER, Refusal, THREAD_HEADER,
+    TokenGate, serve,
 };
 use relay_agents::model::{
     AccessMode, Agent, Caller, Envelope, ItemKind, ItemStatus, Op, ThreadState,
 };
+use relay_agents::provider::Provider;
 use relay_agents::providers;
+use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
@@ -39,6 +46,28 @@ impl ServerHarness {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let gate: Arc<dyn Gate> = Arc::new(TokenGate::new(port, TOKEN));
+        Self::start(dir, engine, gate, listener, port)
+    }
+
+    /// A server whose Claude takes images of at most 5 MiB and whose Codex takes 10 MiB; with the
+    /// token gate unless `gate` is given.
+    fn with_images(gate: Option<Arc<dyn Gate>>) -> Self {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path(), LockBy::Cli).unwrap();
+        let step = Duration::from_millis(5);
+        let mut map: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+        map.insert(
+            Agent::Claude,
+            Arc::new(FakeProvider::for_agent(Agent::Claude, step).with_images(5 * 1024 * 1024)),
+        );
+        map.insert(
+            Agent::Codex,
+            Arc::new(FakeProvider::for_agent(Agent::Codex, step).with_images(10 * 1024 * 1024)),
+        );
+        let engine = Engine::new(store, map).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gate = gate.unwrap_or_else(|| Arc::new(TokenGate::new(port, TOKEN)));
         Self::start(dir, engine, gate, listener, port)
     }
 
@@ -1042,6 +1071,23 @@ fn device_gate_filters_non_phone_projects_and_drop_device_ends_stream_at_once() 
     );
 }
 
+/// The status of a `state.get` call, or nothing when the server closed the connection without an
+/// answer (as it does while every connection slot is taken).
+fn state_get_status(port: u16) -> Option<u16> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(TIMEOUT)).ok()?;
+    let body = json!({ "method": "state.get", "params": {} }).to_string();
+    write!(
+        stream,
+        "POST /api/v2/call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\n{MARKER_HEADER}: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut status_line = String::new();
+    BufReader::new(stream).read_line(&mut status_line).ok()?;
+    status_line.split_whitespace().nth(1)?.parse().ok()
+}
+
 #[test]
 fn sixty_fifth_connection_is_closed_immediately() {
     let srv = ServerHarness::with_token_gate();
@@ -1078,12 +1124,12 @@ fn sixty_fifth_connection_is_closed_immediately() {
         other => panic!("expected 65th connection to be closed, got {other:?}"),
     }
 
-    // Releasing one connection lets a new request succeed again.
+    // Releasing one connection lets a new request succeed again. Until the server has noticed
+    // the closed one, a new connection is still closed at once, so that counts as "not yet".
     held.pop();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let resp = call(srv.port, "state.get", json!({}));
-        if resp.status == 200 {
+        if state_get_status(srv.port) == Some(200) {
             break;
         }
         assert!(Instant::now() < deadline, "server did not free slot");
@@ -1129,4 +1175,394 @@ fn serve_returns_soon_after_stop_and_leaves_no_threads() {
         "port {port} still bound after serve returned: {:?}",
         rebound.err()
     );
+}
+
+fn image_thread(engine: &Engine, project_id: &str, agent: Agent) -> String {
+    engine
+        .create_thread(NewThread {
+            project_id: project_id.to_owned(),
+            agent,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: "Images".to_owned(),
+            model: None,
+            effort: None,
+            access: AccessMode::Ask,
+        })
+        .unwrap()
+        .id
+}
+
+/// `POST /api/v2/attachments` with the token gate's headers, the thread and name headers (each
+/// left out when `None`), more `extra` headers and the image as the body.
+fn upload(
+    port: u16,
+    thread: Option<&str>,
+    name: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let host = format!("127.0.0.1:{port}");
+    let auth = format!("Bearer {TOKEN}");
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Host", &host),
+        ("Authorization", &auth),
+        (MARKER_HEADER, "1"),
+        ("Content-Type", "application/octet-stream"),
+    ];
+    if let Some(thread) = thread {
+        headers.push((THREAD_HEADER, thread));
+    }
+    if let Some(name) = name {
+        headers.push((NAME_HEADER, name));
+    }
+    headers.extend_from_slice(extra);
+    send_http(port, "POST", "/api/v2/attachments", &headers, body)
+}
+
+fn error_of(response: &HttpResponse) -> (String, String) {
+    let body = response.json();
+    (
+        body["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+#[test]
+fn the_upload_route_checks_an_image_as_the_method_does() {
+    let srv = ServerHarness::with_images(None);
+    let folder = tempdir().unwrap();
+    let project = srv.engine.add_project(folder.path()).unwrap();
+    let codex = image_thread(&srv.engine, &project.id, Agent::Codex);
+    let claude = image_thread(&srv.engine, &project.id, Agent::Claude);
+    let png = images::png(320, 200);
+
+    // The image is the body; the name arrives percent-encoded and is only a label.
+    let ok = upload(
+        srv.port,
+        Some(&codex),
+        Some("..%2Fsecret%2F%C3%A9t%C3%A9%0A.png"),
+        &[],
+        &png,
+    );
+    assert_eq!(ok.status, 200, "{:?}", String::from_utf8_lossy(&ok.body));
+    ok.assert_security_headers();
+    let att = ok.json()["result"]["attachment"].clone();
+    assert_eq!(att["name"], "été.png");
+    assert_eq!(att["mime"], "image/png");
+    assert_eq!(att["bytes"], png.len());
+    let id = att["id"].as_str().unwrap();
+    let got = call(srv.port, "attachment.get", json!({ "id": id }));
+    assert_eq!(got.status, 200);
+    assert_eq!(
+        got.json()["result"]["data"],
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+
+    let cases: [(&[u8], &str, &str); 6] = [
+        (
+            images::PDF,
+            "doc.pdf",
+            "Only PNG, JPEG, GIF and WebP images can be added.",
+        ),
+        (
+            images::SVG,
+            "logo.svg",
+            "Only PNG, JPEG, GIF and WebP images can be added.",
+        ),
+        (
+            images::TEXT,
+            "photo.png",
+            "Only PNG, JPEG, GIF and WebP images can be added.",
+        ),
+        (
+            &images::png(9_000, 4),
+            "wide.png",
+            "An image can be at most 8,192 pixels on a side.",
+        ),
+        (
+            &images::gif(4, 4, 3),
+            "anim.gif",
+            "Animated images cannot be added.",
+        ),
+        (
+            &images::png(4, 4)[..14],
+            "cut.png",
+            "The image could not be read.",
+        ),
+    ];
+    for (body, name, text) in cases {
+        let refused = upload(srv.port, Some(&codex), Some(name), &[], body);
+        assert_eq!(refused.status, 400, "{name}");
+        assert_eq!(error_of(&refused), ("invalid".to_owned(), text.to_owned()));
+    }
+
+    // Over what the thread's agent takes: refused by `content-length`, with that limit.
+    let six = images::png_len(10, 10, 6 * 1024 * 1024);
+    let over_agent = upload(srv.port, Some(&claude), Some("six.png"), &[], &six);
+    assert_eq!(over_agent.status, 413);
+    assert_eq!(
+        error_of(&over_agent),
+        (
+            "invalid".to_owned(),
+            "Claude Code takes images of at most 5 MB.".to_owned()
+        )
+    );
+
+    // Headers that are missing, too long or not valid after decoding.
+    let long_name = "a".repeat(5000);
+    let bad_headers: [(Option<&str>, Option<&str>); 5] = [
+        (None, Some("a.png")),
+        (Some(&codex), None),
+        (Some(""), Some("a.png")),
+        (Some(&codex), Some("%ZZbad.png")),
+        (Some(&codex), Some(&long_name)),
+    ];
+    for (thread, name) in bad_headers {
+        let refused = upload(srv.port, thread, name, &[], &png);
+        assert_eq!(refused.status, 400, "{thread:?} {name:?}");
+        assert_eq!(error_of(&refused).0, "invalid");
+    }
+    let not_utf8 = upload(srv.port, Some(&codex), Some("%FF%FE.png"), &[], &png);
+    assert_eq!(not_utf8.status, 400);
+    let unknown = upload(srv.port, Some("no-such-thread"), Some("a.png"), &[], &png);
+    assert_eq!(unknown.status, 404);
+
+    // No marker header: 403 before anything else is read.
+    let host = format!("127.0.0.1:{}", srv.port);
+    let auth = format!("Bearer {TOKEN}");
+    let no_marker = send_http(
+        srv.port,
+        "POST",
+        "/api/v2/attachments",
+        &[
+            ("Host", &host),
+            ("Authorization", &auth),
+            (THREAD_HEADER, &codex),
+            (NAME_HEADER, "a.png"),
+        ],
+        &png,
+    );
+    assert_eq!(no_marker.status, 403);
+
+    // `attachment.add` through `/call` is refused.
+    let through_call = call(
+        srv.port,
+        "attachment.add",
+        json!({ "threadId": codex, "name": "a.png", "data": "iVBORw0KGgo=" }),
+    );
+    assert_eq!(through_call.status, 400);
+    assert_eq!(
+        error_of(&through_call),
+        (
+            "invalid".to_owned(),
+            "Images are sent to /api/v2/attachments.".to_owned()
+        )
+    );
+
+    // Only the one accepted image was kept.
+    let state = srv.engine.with_store(|s| s.attachment(id)).unwrap();
+    assert!(state.is_some());
+}
+
+#[test]
+fn an_upload_over_the_limit_is_refused_before_its_body_or_cut_off_at_the_limit() {
+    let srv = ServerHarness::with_images(None);
+    let folder = tempdir().unwrap();
+    let project = srv.engine.add_project(folder.path()).unwrap();
+    let codex = image_thread(&srv.engine, &project.id, Agent::Codex);
+    let host = format!("127.0.0.1:{}", srv.port);
+    let auth = format!("Bearer {TOKEN}");
+
+    // A `content-length` over the limit: the answer comes without a byte of the body.
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "POST /api/v2/attachments HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n{MARKER_HEADER}: 1\r\n{THREAD_HEADER}: {codex}\r\n{NAME_HEADER}: big.png\r\nContent-Length: {}\r\n\r\n",
+        20 * 1024 * 1024
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_response_head(&mut reader);
+    assert_eq!(status, 413);
+    let len: usize = headers["content-length"].parse().unwrap();
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["message"], "An image can be at most 10 MB.");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "refused only after {:?}",
+        started.elapsed()
+    );
+    drop(reader);
+
+    // No `content-length` (chunked) and more than the limit: cut off at the limit.
+    let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "POST /api/v2/attachments HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n{MARKER_HEADER}: 1\r\n{THREAD_HEADER}: {codex}\r\n{NAME_HEADER}: chunked.png\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let first = images::png_len(10, 10, 64 * 1024);
+    let chunk = vec![0u8; 64 * 1024];
+    let mut sent = 0usize;
+    let write_chunk = |stream: &mut TcpStream, data: &[u8]| -> bool {
+        let head = format!("{:x}\r\n", data.len());
+        stream.write_all(head.as_bytes()).is_ok()
+            && stream.write_all(data).is_ok()
+            && stream.write_all(b"\r\n").is_ok()
+    };
+    if write_chunk(&mut stream, &first) {
+        sent += first.len();
+        while sent <= 10 * 1024 * 1024 + 64 * 1024 && write_chunk(&mut stream, &chunk) {
+            sent += chunk.len();
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let mut reader = BufReader::new(stream);
+    let (status, _) = read_response_head(&mut reader);
+    assert_eq!(status, 413);
+
+    // A `content-length` smaller than the body: only that many bytes are the image.
+    let png = images::png(10, 10);
+    let mut longer = png.clone();
+    longer.extend_from_slice(&[0xAB; 100]);
+    let len = png.len().to_string();
+    let lying = upload(
+        srv.port,
+        Some(&codex),
+        Some("short.png"),
+        &[("Content-Length", &len)],
+        &longer,
+    );
+    assert_eq!(lying.status, 200);
+    let att = lying.json()["result"]["attachment"].clone();
+    assert_eq!(att["bytes"], png.len());
+    let path = srv
+        .engine
+        .with_store(|s| s.attachment_path(att["id"].as_str().unwrap()))
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), png);
+}
+
+#[test]
+fn a_third_upload_at_the_same_time_is_busy() {
+    let srv = ServerHarness::with_images(None);
+    let folder = tempdir().unwrap();
+    let project = srv.engine.add_project(folder.path()).unwrap();
+    let codex = image_thread(&srv.engine, &project.id, Agent::Codex);
+    let host = format!("127.0.0.1:{}", srv.port);
+    let auth = format!("Bearer {TOKEN}");
+    let png = images::png(10, 10);
+
+    // Two uploads whose bodies never finish arriving, started one after the other. Each asks
+    // `Expect: 100-continue`: the server says "100 Continue" only once the route reads the body,
+    // which is after it took the upload's slot. So when both have heard it, both slots are held,
+    // before anything else is sent.
+    let held: Vec<TcpStream> = (0..2)
+        .map(|i| {
+            let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            write!(
+                stream,
+                "POST /api/v2/attachments HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n{MARKER_HEADER}: 1\r\n{THREAD_HEADER}: {codex}\r\n{NAME_HEADER}: held-{i}.png\r\nContent-Length: 4096\r\nExpect: 100-continue\r\n\r\n"
+            )
+            .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            assert!(
+                status_line.starts_with("HTTP/1.1 100"),
+                "held upload {i} was not taken: {status_line:?}"
+            );
+            let mut blank = String::new();
+            reader.read_line(&mut blank).unwrap();
+            assert_eq!(blank, "\r\n");
+            stream.write_all(&png[..10]).unwrap();
+            stream
+        })
+        .collect();
+
+    // A probe that adds nothing: a slot is taken before the body is read, so a free slot answers
+    // the probe with the type refusal (400) and a full one with `busy` (503). The thread's budget
+    // of unsent images is never touched.
+    let probe = || {
+        let answer = upload(srv.port, Some(&codex), Some("probe.pdf"), &[], images::PDF);
+        match answer.status {
+            503 => {
+                assert_eq!(error_of(&answer).0, "busy");
+                true
+            }
+            400 => {
+                assert_eq!(
+                    error_of(&answer).1,
+                    "Only PNG, JPEG, GIF and WebP images can be added."
+                );
+                false
+            }
+            other => panic!(
+                "unexpected probe answer {other}: {:?}",
+                String::from_utf8_lossy(&answer.body)
+            ),
+        }
+    };
+
+    // Both hold their slots: a third upload is busy at once, a probe or a real image alike.
+    assert!(probe(), "a third upload was not busy");
+    let third = upload(srv.port, Some(&codex), Some("third.png"), &[], &png);
+    assert_eq!(third.status, 503);
+    assert_eq!(error_of(&third).0, "busy");
+
+    // The slots free once those uploads end; then a real image is added.
+    drop(held);
+    let deadline = Instant::now() + TIMEOUT;
+    while probe() {
+        assert!(Instant::now() < deadline, "the upload slots never freed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let again = upload(srv.port, Some(&codex), Some("again.png"), &[], &png);
+    assert_eq!(
+        again.status,
+        200,
+        "{:?}",
+        String::from_utf8_lossy(&again.body)
+    );
+    // Nothing but that one image was added to the thread.
+    let kept: Vec<_> = std::fs::read_dir(srv._dir.path().join("attachments").join(&codex))
+        .unwrap()
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+}
+
+#[test]
+fn a_device_uploads_only_to_threads_it_may_see() {
+    let gate: Arc<dyn Gate> = Arc::new(DeviceGate {
+        device_id: "phone-1".to_owned(),
+    });
+    let srv = ServerHarness::with_images(Some(gate));
+    let hidden_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let hidden = srv.engine.add_project(hidden_dir.path()).unwrap();
+    let open = srv.engine.add_project(phone_dir.path()).unwrap();
+    srv.engine.set_project_phone(&open.id, true).unwrap();
+    let t_hidden = image_thread(&srv.engine, &hidden.id, Agent::Codex);
+    let t_open = image_thread(&srv.engine, &open.id, Agent::Codex);
+    let png = images::png(10, 10);
+
+    let refused = upload(srv.port, Some(&t_hidden), Some("a.png"), &[], &png);
+    assert_eq!(refused.status, 404);
+    let ok = upload(srv.port, Some(&t_open), Some("a.png"), &[], &png);
+    assert_eq!(ok.status, 200);
 }

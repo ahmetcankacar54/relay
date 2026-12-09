@@ -5,7 +5,10 @@ use crate::model::{
 
 use super::threads::{load_visible_thread, stored_access};
 use super::turns::{spawn_turn, start_turn_locked};
-use super::{Core, Engine, EngineError, MAX_RUNNING, NewMessage, Sent, map_store_err};
+use super::{
+    Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_RUNNING, NewMessage, Sent,
+    map_store_err,
+};
 
 const RESUME_FULL_TEXT: &str =
     "The next message asks for full access. Confirm full access again to run it.";
@@ -99,7 +102,22 @@ impl Engine {
                 ));
             }
 
-            // Validate attachment ids belong to this thread.
+            // A message carries at most five images, each once, each of this thread. One that
+            // another message of this thread carries is fine: "Try again" sends a failed message
+            // once more with its images. The message takes them in the transaction that queues it.
+            if message.attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+                return Err(EngineError::Invalid(format!(
+                    "A message can carry at most {MAX_ATTACHMENTS_PER_MESSAGE} images."
+                )));
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if !message.attachments.iter().all(|id| seen.insert(id)) {
+                    return Err(EngineError::Invalid(
+                        "A message cannot carry the same image twice.".to_owned(),
+                    ));
+                }
+            }
             {
                 let store = core.store()?;
                 for att_id in &message.attachments {

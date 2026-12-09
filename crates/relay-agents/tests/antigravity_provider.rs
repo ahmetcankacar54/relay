@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use relay_agents::delegate::find_executable;
 use relay_agents::engine::{Engine, NewMessage, NewThread};
 use relay_agents::env::Env;
@@ -925,7 +926,9 @@ fn capabilities_installed_discovery_and_model_grouping() {
             },
         ]
     );
+    // Before any `agy acp` has answered, images are offered.
     assert!(caps.images);
+    assert_eq!(caps.image_max_bytes, 5 * 1024 * 1024);
     assert!(caps.questions);
     assert!(caps.interrupt);
     assert!(!caps.steer);
@@ -1807,19 +1810,38 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
         .rev()
         .find(|m| m["method"] == "session/prompt")
         .unwrap();
-    assert_eq!(last_prompt["params"]["prompt"][1]["type"], "image");
-    assert_eq!(last_prompt["params"]["prompt"][1]["mimeType"], "image/png");
-    assert!(
-        !last_prompt["params"]["prompt"][1]["data"]
-            .as_str()
-            .unwrap()
-            .is_empty()
+    // The text block exactly as written, then the image block with its base64 bytes.
+    assert_eq!(
+        last_prompt["params"]["prompt"],
+        json!([
+            { "type": "text", "text": "with-image" },
+            {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": base64::engine::general_purpose::STANDARD
+                    .encode(b"\x89PNG\r\n\x1a\nfake"),
+            },
+        ])
     );
+    // The handshake said prompts take images, so the capabilities say so now.
+    let caps = provider.capabilities();
+    assert!(caps.images);
+    assert_eq!(caps.image_max_bytes, 5 * 1024 * 1024);
+    // A turn without images sends the text block alone, as before.
+    let plain = h
+        .sent()
+        .into_iter()
+        .filter(|m| m["method"] == "session/prompt")
+        .find(|m| m["params"]["prompt"][0]["text"] != "with-image")
+        .expect("an earlier prompt without images");
+    assert_eq!(plain["params"]["prompt"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["params"]["prompt"][0]["type"], "text");
 
     provider.shutdown();
 
-    // When handshake says images are NOT allowed, a turn with files fails with a plain sentence
-    // and never sends `session/prompt`.
+    // When the handshake says prompts take NO images: images are offered until then, the turn
+    // that carries some fails with the sentence for an agent that takes none, before anything
+    // beyond `initialize` is sent, and from then on images are withdrawn.
     let h_no_img = Harness::new();
     let mut env_no_img = h_no_img.env();
     env_no_img.insert("AGY_TEST_NO_IMAGES".to_owned(), "1".to_owned());
@@ -1828,6 +1850,7 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
         Duration::from_millis(300),
         Duration::from_secs(120),
     );
+    assert!(p_no_img.capabilities().images);
     let mut req_no_img = h_no_img.request("t-no-img", "see image", None, AccessMode::Ask);
     req_no_img.files = vec![TurnFile {
         path: img_path,
@@ -1835,15 +1858,26 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
         mime: "image/png".to_owned(),
     }];
     let end_no_img = p_no_img.run_turn(&req_no_img, &RecordingSink::new(), &Stop::new());
-    assert!(matches!(
-        end_no_img,
-        TurnEnd::Failed(f) if f.text.to_ascii_lowercase().contains("image")
-    ));
-    assert!(
-        !h_no_img
-            .sent()
-            .iter()
-            .any(|m| m["method"] == "session/prompt")
+    match end_no_img {
+        TurnEnd::Failed(f) => {
+            assert_eq!(f.text, "Antigravity does not take images.");
+            assert_eq!(f.class, FailureClass::Provider);
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    let methods: Vec<Value> = h_no_img
+        .sent()
+        .iter()
+        .filter_map(|m| m.get("method").cloned())
+        .collect();
+    assert_eq!(methods, vec![json!("initialize")], "{methods:?}");
+    assert!(!p_no_img.capabilities().images);
+    assert_eq!(p_no_img.capabilities().image_max_bytes, 0);
+    // A turn without images still runs on that process.
+    let plain_no_img = h_no_img.request("t-no-img", "hello", None, AccessMode::Ask);
+    assert_eq!(
+        p_no_img.run_turn(&plain_no_img, &RecordingSink::new(), &Stop::new()),
+        TurnEnd::Completed
     );
     p_no_img.shutdown();
 

@@ -12,6 +12,7 @@ pub mod engine;
 pub mod env;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod images;
 pub mod model;
 pub mod provider;
 pub mod providers;

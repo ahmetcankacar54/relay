@@ -449,6 +449,9 @@ pub struct Capabilities {
     pub agent: Agent,
     pub access: Vec<AccessOffer>,
     pub images: bool,
+    /// The largest single image this agent takes, in bytes: 0 when `images` is false, never above
+    /// [`crate::images::MAX_IMAGE_BYTES`].
+    pub image_max_bytes: u64,
     pub questions: bool,
     pub interrupt: bool,
     pub steer: bool,

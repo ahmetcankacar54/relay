@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use relay_agents::engine::{
     AccountInfo, Accounts, DefaultPolicy, Engine, OpenAccount, Subscription,
 };
@@ -59,6 +60,15 @@ if "--" in args:
     if idx + 1 < len(args):
         prompt = args[idx + 1]
 
+# `--input-format stream-json`: the messages come on stdin, one JSON object per line, until EOF.
+stdin_messages = None
+if "--input-format" in args and args[args.index("--input-format") + 1] == "stream-json":
+    stdin_messages = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
+    for msg in stdin_messages:
+        for block in (msg.get("message") or {}).get("content") or []:
+            if block.get("type") == "text" and not prompt:
+                prompt = block.get("text", "")
+
 mcp_config = None
 if "--mcp-config" in args:
     i = args.index("--mcp-config")
@@ -73,6 +83,7 @@ record = {
     "args": args,
     "cwd": os.getcwd(),
     "prompt": prompt,
+    "stdin": stdin_messages,
     "env": {
         "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR"),
         "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY"),
@@ -950,7 +961,8 @@ fn capabilities_models_and_installed_discovery_match_spec() {
             },
         ]
     );
-    assert!(!caps.images);
+    assert!(caps.images);
+    assert_eq!(caps.image_max_bytes, 5 * 1024 * 1024);
     assert!(!caps.questions);
     assert!(caps.interrupt);
     assert!(!caps.steer);
@@ -2097,17 +2109,93 @@ fn resume_access_modes_leading_dash_text_and_refusals() {
     assert_eq!(&args[args.len() - 2..], ["--", dash_prompt]);
     assert_eq!(h.logs()[0]["prompt"], dash_prompt);
 
-    // 4. Files are not supported yet.
+    // A turn without images reads nothing from stdin.
+    assert!(h.logs()[0]["stdin"].is_null());
+
+    // 4. With images the turn reads one user message from stdin: the text exactly as written,
+    //    then one base64 image block per file, typed by its own bytes; nothing goes after `--`.
     h.clear_logs();
-    let mut with_files = h.turn_request("look", AccessMode::Read, None);
-    with_files.files.push(TurnFile {
-        path: h.root.join("a.png"),
-        name: "a.png".to_owned(),
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRpixels".to_vec();
+    let jpeg = b"\xff\xd8\xff\xe0jpeg-bytes".to_vec();
+    std::fs::write(h.root.join("a-id"), &png).unwrap();
+    std::fs::write(h.root.join("b-id"), &jpeg).unwrap();
+    let text = "-look at these\nboth";
+    let mut with_files = h.turn_request(text, AccessMode::Ask, None);
+    for (file, name, mime) in [
+        ("a-id", "a.png", "image/png"),
+        // The stored type is the detected one; the provider reads the bytes again all the same.
+        ("b-id", "b.png", "image/png"),
+    ] {
+        with_files.files.push(TurnFile {
+            path: h.root.join(file),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+        });
+    }
+    let sink_files = CollectingSink::new();
+    assert_eq!(
+        provider.run_turn(&with_files, &sink_files, &Stop::new()),
+        TurnEnd::Completed
+    );
+    let log = &h.logs()[0];
+    let args: Vec<String> = serde_json::from_value(log["args"].clone()).unwrap();
+    assert!(!args.iter().any(|a| a == "--"), "{args:?}");
+    assert!(!args.iter().any(|a| a == text), "{args:?}");
+    let input_at = args.iter().position(|a| a == "--input-format").unwrap();
+    assert_eq!(args[input_at + 1], "stream-json");
+    assert_eq!(
+        &args[..5],
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages"
+        ]
+    );
+    assert!(args.iter().any(|a| a == "--mcp-config"));
+    assert_eq!(args[args.len() - 2..], ["--permission-mode", "manual"]);
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    assert_eq!(
+        log["stdin"],
+        json!([{
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": text },
+                    {
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": "image/png", "data": b64(&png) },
+                    },
+                    {
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": "image/jpeg", "data": b64(&jpeg) },
+                    },
+                ],
+            },
+            "parent_tool_use_id": null,
+        }])
+    );
+
+    // A file that is not an image (or is gone) fails the turn with a sentence, before `claude`
+    // starts.
+    h.clear_logs();
+    std::fs::write(h.root.join("c-id"), b"%PDF-1.7").unwrap();
+    let mut not_image = h.turn_request("look", AccessMode::Read, None);
+    not_image.files.push(TurnFile {
+        path: h.root.join("c-id"),
+        name: "c.png".to_owned(),
         mime: "image/png".to_owned(),
     });
+    match provider.run_turn(&not_image, &CollectingSink::new(), &Stop::new()) {
+        TurnEnd::Failed(f) => assert_eq!(f.text, "c.png is not a PNG, JPEG, GIF or WebP image."),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    not_image.files[0].path = h.root.join("missing-id");
     assert!(matches!(
-        provider.run_turn(&with_files, &CollectingSink::new(), &Stop::new()),
-        TurnEnd::Failed(_)
+        provider.run_turn(&not_image, &CollectingSink::new(), &Stop::new()),
+        TurnEnd::Failed(f) if f.text.starts_with("Could not read the image c.png")
     ));
     assert!(h.logs().is_empty());
 

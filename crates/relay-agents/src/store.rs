@@ -1,5 +1,6 @@
 //! Durable SQLite store for Relay agent projects, threads, items, messages and attachments.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -18,11 +19,12 @@ use crate::model::{
     Project, Thread, ThreadState, TurnOptions, new_id,
 };
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
-type Migration = (i64, fn(&Transaction<'_>) -> Result<(), StoreError>);
+/// A migration step to a version; it gets the time it runs at.
+type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
 
-const MIGRATIONS: &[Migration] = &[(1, migrate_v1), (2, migrate_v2)];
+const MIGRATIONS: &[Migration] = &[(1, migrate_v1), (2, migrate_v2), (3, migrate_v3)];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -42,6 +44,52 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("Corrupt store data: {0}")]
     Corrupt(String),
+    /// Adding an attachment would go over one of its budgets; nothing was added.
+    #[error("Over the attachment budget: {0:?}")]
+    OverBudget(Budget),
+    /// The attachment is carried by a message, so it cannot be removed.
+    #[error("The attachment belongs to a message")]
+    Owned,
+}
+
+/// The budget of unsent attachments an add would go over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budget {
+    /// Unsent attachments of one thread, by count.
+    Thread,
+    /// Unsent attachments of the whole store, by bytes.
+    Store,
+    /// Unsent attachments added by one paired device, by bytes.
+    Device,
+}
+
+/// The limits [`Store::insert_attachment`] checks, all over unsent attachments only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachmentBudgets {
+    pub per_thread: i64,
+    pub total_bytes: i64,
+    pub per_device_bytes: i64,
+}
+
+/// An attachment whose file is already written at [`Store::attachment_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewAttachment<'a> {
+    pub id: &'a str,
+    pub thread_id: &'a str,
+    pub name: &'a str,
+    pub mime: &'a str,
+    pub bytes: i64,
+    /// The paired device that added it; none for the desktop.
+    pub device: Option<&'a str>,
+}
+
+/// What [`Store::sweep_orphans`] removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrphanSweep {
+    /// Attachment rows whose file was gone.
+    pub rows: usize,
+    /// Files under the attachments folder with no row.
+    pub files: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,7 +241,7 @@ impl Store {
              PRAGMA synchronous = NORMAL;",
         )?;
 
-        migrate(&mut conn)?;
+        migrate(&mut conn, clock())?;
         tighten_sqlite_sidecars(&db_path)?;
 
         Ok(Store {
@@ -625,6 +673,14 @@ impl Store {
                     message.ended_at,
                 ],
             )?;
+            // The message carries its attachments from now on, in the same transaction.
+            for attachment_id in &message.attachments {
+                tx.execute(
+                    "INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+                     VALUES (?1, ?2)",
+                    params![message.id, attachment_id],
+                )?;
+            }
             Ok((message, true))
         })
     }
@@ -664,7 +720,8 @@ impl Store {
     }
 
     /// Takes a queued message out of the queue. Its row stays, in state `removed`, so the same
-    /// id is never queued again.
+    /// id is never queued again. It no longer carries its attachments; one that no other message
+    /// carries is unsent again.
     pub fn remove_queued(&self, thread_id: &str, message_id: &str) -> Result<(), StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             let now = (self.clock)();
@@ -677,6 +734,10 @@ impl Store {
             if changed == 0 {
                 return Err(StoreError::NotFound("message"));
             }
+            tx.execute(
+                "DELETE FROM message_attachments WHERE message_id = ?1",
+                [message_id],
+            )?;
             Ok(())
         })
     }
@@ -743,9 +804,9 @@ impl Store {
         set_mode(&file_path, 0o600)?;
 
         let insert = tx.execute(
-            "INSERT INTO attachments (id, thread_id, name, mime, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, thread_id, name, mime, byte_len],
+            "INSERT INTO attachments (id, thread_id, name, mime, bytes, created_at, device)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![id, thread_id, name, mime, byte_len, (self.clock)()],
         );
         if let Err(err) = insert {
             let _ = fs::remove_file(&file_path);
@@ -783,6 +844,220 @@ impl Store {
             .optional()
             .map_err(StoreError::Sql)
         })
+    }
+
+    /// Where the file of attachment `id` of `thread_id` is kept: named by its id alone.
+    pub fn attachment_file(&self, thread_id: &str, id: &str) -> PathBuf {
+        self.thread_attachments_dir(thread_id).join(id)
+    }
+
+    /// Writes an attachment's file at `path` (from [`Store::attachment_file`]), private to the
+    /// owner, before its row exists. Needs no transaction, so a caller may write it without
+    /// holding anything that guards the store. An existing file is never overwritten.
+    pub fn write_attachment_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+        let thread_dir = path
+            .parent()
+            .ok_or_else(|| StoreError::Corrupt("attachment path has no folder".to_owned()))?;
+        if let Some(root) = thread_dir.parent() {
+            create_private_dir_all(root)?;
+            set_mode(root, 0o700)?;
+        }
+        create_private_dir_all(thread_dir)?;
+        set_mode(thread_dir, 0o700)?;
+        let mut file = create_new_private(path)?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(StoreError::Io(err));
+        }
+        drop(file);
+        set_mode(path, 0o600)?;
+        Ok(())
+    }
+
+    /// Saves the row of an attachment whose file is already written, unsent, when it stays within
+    /// `budgets` (counted over unsent attachments only). Over a budget nothing is saved and
+    /// nothing is removed to make room.
+    pub fn insert_attachment(
+        &self,
+        new: &NewAttachment<'_>,
+        budgets: &AttachmentBudgets,
+    ) -> Result<Attachment, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, new.thread_id)?;
+            let in_thread: i64 = tx.query_row(
+                &format!("SELECT COUNT(*) FROM attachments a WHERE a.thread_id = ?1 AND {UNSENT}"),
+                [new.thread_id],
+                |row| row.get(0),
+            )?;
+            if in_thread + 1 > budgets.per_thread {
+                return Err(StoreError::OverBudget(Budget::Thread));
+            }
+            let in_store: i64 = tx.query_row(
+                &format!("SELECT COALESCE(SUM(a.bytes), 0) FROM attachments a WHERE {UNSENT}"),
+                [],
+                |row| row.get(0),
+            )?;
+            if in_store.saturating_add(new.bytes) > budgets.total_bytes {
+                return Err(StoreError::OverBudget(Budget::Store));
+            }
+            if let Some(device) = new.device {
+                let by_device: i64 = tx.query_row(
+                    &format!(
+                        "SELECT COALESCE(SUM(a.bytes), 0) FROM attachments a
+                         WHERE a.device = ?1 AND {UNSENT}"
+                    ),
+                    [device],
+                    |row| row.get(0),
+                )?;
+                if by_device.saturating_add(new.bytes) > budgets.per_device_bytes {
+                    return Err(StoreError::OverBudget(Budget::Device));
+                }
+            }
+            tx.execute(
+                "INSERT INTO attachments (id, thread_id, name, mime, bytes, created_at, device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new.id,
+                    new.thread_id,
+                    new.name,
+                    new.mime,
+                    new.bytes,
+                    (self.clock)(),
+                    new.device
+                ],
+            )?;
+            Ok(Attachment {
+                id: new.id.to_owned(),
+                thread_id: new.thread_id.to_owned(),
+                name: new.name.to_owned(),
+                mime: new.mime.to_owned(),
+                bytes: new.bytes,
+            })
+        })
+    }
+
+    /// Whether no message carries attachment `id`.
+    pub fn attachment_unsent(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            ensure_attachment_exists(tx, id)?;
+            attachment_unsent_tx(tx, id)
+        })
+    }
+
+    /// Removes the row of an unsent attachment and answers where its file is; the caller removes
+    /// the file. One that a message carries is refused with [`StoreError::Owned`].
+    pub fn remove_attachment(&self, id: &str) -> Result<PathBuf, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let thread_id: String = tx
+                .query_row(
+                    "SELECT thread_id FROM attachments WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound("attachment"))?;
+            if !attachment_unsent_tx(tx, id)? {
+                return Err(StoreError::Owned);
+            }
+            tx.execute("DELETE FROM attachments WHERE id = ?1", [id])?;
+            Ok(self.attachment_file(&thread_id, id))
+        })
+    }
+
+    /// Removes the rows of unsent attachments added before `cutoff` (store clock, milliseconds)
+    /// and answers where their files are; the caller removes the files.
+    pub fn sweep_unsent(&self, cutoff: i64) -> Result<Vec<PathBuf>, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let stale = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT a.id, a.thread_id FROM attachments a
+                     WHERE a.created_at < ?1 AND {UNSENT}"
+                ))?;
+                let rows = stmt.query_map([cutoff], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut paths = Vec::with_capacity(stale.len());
+            for (id, thread_id) in stale {
+                tx.execute("DELETE FROM attachments WHERE id = ?1", [&id])?;
+                paths.push(self.attachment_file(&thread_id, &id));
+            }
+            Ok(paths)
+        })
+    }
+
+    /// Removes every attachment row whose file is gone, and every file under the attachments
+    /// folder that no row names (and the thread folders that leaves empty). Only safe while
+    /// nothing adds attachments: the engine calls it once, before it serves anyone.
+    pub fn sweep_orphans(&self) -> Result<OrphanSweep, StoreError> {
+        let mut sweep = OrphanSweep::default();
+        let rows: Vec<(String, String)> = self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare("SELECT id, thread_id FROM attachments")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
+        })?;
+        let missing: Vec<&str> = rows
+            .iter()
+            .filter(|(id, thread_id)| {
+                !fs::symlink_metadata(self.attachment_file(thread_id, id))
+                    .is_ok_and(|meta| meta.is_file())
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if !missing.is_empty() {
+            sweep.rows = self.with_tx(TransactionBehavior::Immediate, |tx| {
+                let mut removed = 0;
+                for id in &missing {
+                    removed += tx.execute("DELETE FROM attachments WHERE id = ?1", [id])?;
+                }
+                Ok(removed)
+            })?;
+        }
+
+        let known: HashSet<(&str, &str)> = rows
+            .iter()
+            .map(|(id, thread_id)| (thread_id.as_str(), id.as_str()))
+            .collect();
+        let root = self.dir.join("attachments");
+        let thread_dirs = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(sweep),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        for thread_dir in thread_dirs {
+            let path = thread_dir?.path();
+            let Some(thread_name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if !fs::symlink_metadata(&path)?.is_dir() {
+                // Only thread folders belong here.
+                fs::remove_file(&path)?;
+                sweep.files += 1;
+                continue;
+            }
+            for entry in fs::read_dir(&path)? {
+                let entry_path = entry?.path();
+                if fs::symlink_metadata(&entry_path)?.is_dir() {
+                    continue;
+                }
+                let name = entry_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !known.contains(&(thread_name.as_str(), name.as_str())) {
+                    fs::remove_file(&entry_path)?;
+                    sweep.files += 1;
+                }
+            }
+            // A thread folder left empty goes too (a later add makes it again).
+            if fs::read_dir(&path)?.next().is_none() {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+        Ok(sweep)
     }
 
     pub fn attachment_path(&self, id: &str) -> Result<PathBuf, StoreError> {
@@ -837,7 +1112,7 @@ impl Store {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+fn migrate(conn: &mut Connection, now: i64) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let has_meta = tx
         .query_row(
@@ -877,7 +1152,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 
     for &(version, step) in MIGRATIONS {
         if version > current {
-            step(&tx)?;
+            step(&tx, now)?;
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -891,7 +1166,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn migrate_v1(tx: &Transaction<'_>) -> Result<(), StoreError> {
+fn migrate_v1(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (
              key   TEXT PRIMARY KEY,
@@ -972,8 +1247,33 @@ fn migrate_v1(tx: &Transaction<'_>) -> Result<(), StoreError> {
 
 /// Version 2: messages may be `removed` (no change to the table: `state` is free text), and a
 /// thread keeps its provider's own record beside its native id.
-fn migrate_v2(tx: &Transaction<'_>) -> Result<(), StoreError> {
+fn migrate_v2(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     tx.execute_batch("ALTER TABLE threads ADD COLUMN native_record TEXT;")?;
+    Ok(())
+}
+
+/// Version 3: an attachment has an age and the device that added it, and the messages that carry
+/// it are kept in a link table (a failed message sent again carries the same attachments). An
+/// attachment no message carries is unsent. The messages of an earlier store keep theirs; every
+/// earlier attachment is dated to the migration, so none is swept before a day has passed.
+fn migrate_v3(tx: &Transaction<'_>, now: i64) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE attachments ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE attachments ADD COLUMN device TEXT;
+         CREATE TABLE message_attachments (
+             message_id    TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+             attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+             PRIMARY KEY (message_id, attachment_id)
+         );
+         CREATE INDEX idx_message_attachments_attachment
+             ON message_attachments(attachment_id);
+         INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+             SELECT m.id, j.value
+             FROM messages m, json_each(m.attachments_json) j
+             WHERE m.state != 'removed'
+               AND j.value IN (SELECT a.id FROM attachments a WHERE a.thread_id = m.thread_id);",
+    )?;
+    tx.execute("UPDATE attachments SET created_at = ?1", [now])?;
     Ok(())
 }
 
@@ -1023,6 +1323,28 @@ fn ensure_project_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreErro
     tx.query_row("SELECT 1 FROM projects WHERE id = ?1", [id], |_| Ok(()))
         .optional()?
         .ok_or(StoreError::NotFound("project"))
+}
+
+/// The SQL condition, over `attachments a`, that no message carries the attachment.
+const UNSENT: &str =
+    "NOT EXISTS (SELECT 1 FROM message_attachments l WHERE l.attachment_id = a.id)";
+
+fn ensure_attachment_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    tx.query_row("SELECT 1 FROM attachments WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .ok_or(StoreError::NotFound("attachment"))
+}
+
+fn attachment_unsent_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
+    let carried = tx
+        .query_row(
+            "SELECT 1 FROM message_attachments WHERE attachment_id = ?1 LIMIT 1",
+            [id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!carried)
 }
 
 fn ensure_thread_exists(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -188,7 +189,20 @@ pub struct AntigravityProvider {
     cancel_timeout: Duration,
     shared: Arc<ProviderShared>,
     reaper: Mutex<Option<JoinHandle<()>>>,
+    /// What the last `initialize` said about images in prompts: [`IMAGES_UNKNOWN`] until an
+    /// `agy acp` process has answered, then [`IMAGES_YES`] or [`IMAGES_NO`].
+    prompt_image: AtomicU8,
 }
+
+const IMAGES_UNKNOWN: u8 = 0;
+const IMAGES_YES: u8 = 1;
+const IMAGES_NO: u8 = 2;
+
+/// The largest image an Antigravity turn takes. The ACP `initialize` answer says only whether
+/// prompts take images, not how large, so the figure is a guess still to be checked live. Seen
+/// live (agy 1.5.26, 2026-12-09): its `initialize` says prompts take images, and a small blue PNG
+/// sent as an image block was read ("Blue").
+const ANTIGRAVITY_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 impl AntigravityProvider {
     pub fn new(exe: PathBuf, env: Env) -> Self {
@@ -215,6 +229,7 @@ impl AntigravityProvider {
                 idle_timeout,
             }),
             reaper: Mutex::new(None),
+            prompt_image: AtomicU8::new(IMAGES_UNKNOWN),
         }
     }
 
@@ -391,8 +406,20 @@ impl AntigravityProvider {
             }));
         }
 
+        let handshake = parse_handshake(&init_result);
+        // TODO(B7-engine): this is where the handshake's answer changes what `capabilities()`
+        // says (`images`, `imageMaxBytes`); send `agents-changed` here when the stored state
+        // changes, so the page learns it without reading `agents.get` again.
+        self.prompt_image.store(
+            if handshake.prompt_image {
+                IMAGES_YES
+            } else {
+                IMAGES_NO
+            },
+            Ordering::Release,
+        );
         let mut session_state = SessionState {
-            handshake: parse_handshake(&init_result),
+            handshake,
             ..SessionState::default()
         };
         update_modes_and_models(&mut session_state, &init_result, false);
@@ -458,6 +485,9 @@ impl Drop for AntigravityProvider {
 
 impl Provider for AntigravityProvider {
     fn capabilities(&self) -> Capabilities {
+        // Offered until a handshake says prompts take no images (and again once a later one says
+        // they do): a turn that carries images on a process that said no fails with a sentence.
+        let images = self.prompt_image.load(Ordering::Acquire) != IMAGES_NO;
         Capabilities {
             agent: Agent::Antigravity,
             access: vec![
@@ -482,7 +512,12 @@ impl Provider for AntigravityProvider {
                     by: Enforcer::None,
                 },
             ],
-            images: true,
+            images,
+            image_max_bytes: if images {
+                ANTIGRAVITY_IMAGE_MAX_BYTES
+            } else {
+                0
+            },
             questions: true,
             interrupt: true,
             steer: false,
@@ -574,6 +609,21 @@ impl Provider for AntigravityProvider {
 
         if stop.is_set() {
             return TurnEnd::Interrupted;
+        }
+
+        // A process whose handshake said its prompts take no images gets no turn that carries
+        // some: it fails here, before anything is sent for it, and the images stay with the
+        // message.
+        if !request.files.is_empty() {
+            let takes_images = handle
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handshake
+                .prompt_image;
+            if !takes_images {
+                return TurnEnd::Failed(no_images_failure());
+            }
         }
 
         let folder = request.folder.to_string_lossy().into_owned();
@@ -1408,6 +1458,16 @@ fn resolve_model_variant(model: &str, effort: Option<&str>, available_models: &[
     }
 }
 
+/// A turn with images on a process whose handshake said its prompts take none: the sentence the
+/// engine gives for an agent that takes no images.
+fn no_images_failure() -> Failure {
+    Failure {
+        class: FailureClass::Provider,
+        text: crate::images::no_images_text(Agent::Antigravity),
+        resets_at: None,
+    }
+}
+
 fn build_prompt_blocks(
     text: &str,
     files: &[TurnFile],
@@ -1420,11 +1480,7 @@ fn build_prompt_blocks(
         return Ok(blocks);
     }
     if !images_allowed {
-        return Err(Failure {
-            class: FailureClass::Provider,
-            text: "Antigravity does not accept image attachments in this session.".to_owned(),
-            resets_at: None,
-        });
+        return Err(no_images_failure());
     }
 
     for file in files {

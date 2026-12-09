@@ -20,6 +20,8 @@ pub struct FakeProvider {
     agent: Agent,
     step: Duration,
     next_id: AtomicU64,
+    /// The largest image it takes; 0 (the default) when it takes none.
+    image_max_bytes: u64,
 }
 
 impl FakeProvider {
@@ -32,7 +34,15 @@ impl FakeProvider {
             agent,
             step,
             next_id: AtomicU64::new(0),
+            image_max_bytes: 0,
         }
+    }
+
+    /// The same provider, taking images of at most `max_bytes` (capped at the engine's limit).
+    /// It reads none of them.
+    pub fn with_images(mut self, max_bytes: u64) -> Self {
+        self.image_max_bytes = max_bytes.min(crate::images::MAX_IMAGE_BYTES);
+        self
     }
 
     fn wait_step(&self, stop: &Stop) -> bool {
@@ -76,7 +86,8 @@ impl Provider for FakeProvider {
                     by: Enforcer::None,
                 },
             ],
-            images: false,
+            images: self.image_max_bytes > 0,
+            image_max_bytes: self.image_max_bytes,
             questions: true,
             interrupt: true,
             steer: false,
