@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   type Dispatch,
-  type FormEvent,
   type RefObject,
   type SetStateAction,
 } from "react";
@@ -19,6 +18,8 @@ import type { ThreadDraftState } from "./useThreadDraft";
 export type ThreadActionKind =
   | "pin"
   | "archive"
+  | "unread"
+  | "rename"
   | "stop"
   | "resume"
   | "remove-queued"
@@ -28,11 +29,6 @@ export type ThreadActionKind =
 export interface ActionError {
   id: number;
   action: ThreadActionKind;
-  message: string;
-}
-
-export interface DialogError {
-  id: number;
   message: string;
 }
 
@@ -109,14 +105,6 @@ export function useThreadActions({
   const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
 
-  // Dialogs: rename and remove confirmation.
-  const [renameOpen, setRenameOpenState] = useState(false);
-  const [renameValue, setRenameValue] = useState("");
-  const [renameError, setRenameError] = useState<DialogError>();
-  const [removeOpen, setRemoveOpenState] = useState(false);
-  const [removeError, setRemoveError] = useState<DialogError>();
-  const [dialogBusy, setDialogBusy] = useState(false);
-
   // Dock action flags.
   const [removingQueuedIds, setRemovingQueuedIds] = useState<
     Record<string, true>
@@ -146,23 +134,9 @@ export function useThreadActions({
     setActionError(undefined);
   }, []);
 
-  const setRenameOpen = useCallback((open: boolean) => {
-    setRenameOpenState(open);
-    setRenameError(undefined);
-  }, []);
-
-  const setRemoveOpen = useCallback((open: boolean) => {
-    setRemoveOpenState(open);
-    setRemoveError(undefined);
-  }, []);
-
-  // Clear per-thread action and dialog errors whenever the open thread changes.
+  // Clear per-thread action errors whenever the open thread changes.
   useEffect(() => {
     setActionError(undefined);
-    setRenameOpenState(false);
-    setRenameError(undefined);
-    setRemoveOpenState(false);
-    setRemoveError(undefined);
   }, [threadId]);
 
   const handleRemoveQueued = useCallback(
@@ -539,29 +513,6 @@ export function useThreadActions({
     }
   }
 
-  async function handleRenameSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!thread) return;
-    const trimmed = renameValue.trim();
-    if (!trimmed) return;
-    const targetThreadId = thread.id;
-    setDialogBusy(true);
-    try {
-      await store.updateThread({ id: targetThreadId, title: trimmed });
-      setRenameError(undefined);
-      setRenameOpenState(false);
-    } catch (error) {
-      if (store.getSnapshot().openThreadId === targetThreadId) {
-        setRenameError({
-          id: ++errorSeqRef.current,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
-    } finally {
-      setDialogBusy(false);
-    }
-  }
-
   async function handleTogglePin() {
     if (!thread) return;
     const targetThreadId = thread.id;
@@ -587,39 +538,22 @@ export function useThreadActions({
     }
   }
 
-  async function handleConfirmRemove() {
+  async function handleMarkUnread() {
     if (!thread) return;
     const targetThreadId = thread.id;
-    setDialogBusy(true);
     try {
-      await store.removeThread(targetThreadId);
-      setRemoveError(undefined);
-      setRemoveOpenState(false);
+      await store.markUnread(targetThreadId);
+      clearActionErrorFor("unread");
     } catch (error) {
-      if (store.getSnapshot().openThreadId === targetThreadId) {
-        setRemoveError({
-          id: ++errorSeqRef.current,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
-    } finally {
-      setDialogBusy(false);
+      reportActionError("unread", error, targetThreadId);
     }
   }
 
   return {
     actionError,
     dismissActionError,
+    reportActionError,
     creating,
-    renameOpen,
-    setRenameOpen,
-    renameValue,
-    setRenameValue,
-    renameError,
-    removeOpen,
-    setRemoveOpen,
-    removeError,
-    dialogBusy,
     removingQueuedIds,
     resuming,
     retryingFailure,
@@ -630,9 +564,8 @@ export function useThreadActions({
     handleStop,
     handleResume,
     handleAddProject,
-    handleRenameSubmit,
     handleTogglePin,
     handleToggleArchive,
-    handleConfirmRemove,
+    handleMarkUnread,
   };
 }

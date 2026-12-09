@@ -22,10 +22,6 @@ export function useThreadStatus({ store, thread, t }: UseThreadStatusParams) {
     id?: string;
     state?: Thread["state"];
   }>({});
-  const prevReadStateRef = useRef<{
-    id?: string;
-    unread?: boolean;
-  }>({});
 
   // Announce open thread state transitions politely (never on initial mount or thread switch).
   useEffect(() => {
@@ -50,21 +46,15 @@ export function useThreadStatus({ store, thread, t }: UseThreadStatusParams) {
     prevThreadStateRef.current = { id: nextId, state: nextState };
   }, [thread?.id, thread?.state, t]);
 
-  // While the page is visible, mark the open thread read when it is opened unread
-  // and when its turn completes (transitions from read to unread while open).
+  // The store tells the engine what is in view, and clears the unread mark of the thread in view
+  // after a second (store/focus.ts); a hidden window has nothing in view.
   useEffect(() => {
-    const nextId = thread?.id;
-    const nextUnread = thread?.unread;
-    const prev = prevReadStateRef.current;
-    if (nextId && nextUnread === true && isDocumentVisible()) {
-      const justOpened = prev.id !== nextId;
-      const becameUnread = prev.id === nextId && prev.unread === false;
-      if (justOpened || becameUnread) {
-        void store.updateThread({ id: nextId, unread: false }).catch(() => {});
-      }
-    }
-    prevReadStateRef.current = { id: nextId, unread: nextUnread };
-  }, [store, thread?.id, thread?.unread]);
+    if (typeof document === "undefined") return;
+    const update = () => store.setVisible(isDocumentVisible());
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, [store]);
 
   return liveAnnouncement;
 }

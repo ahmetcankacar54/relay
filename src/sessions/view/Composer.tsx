@@ -83,6 +83,8 @@ export interface ComposerProps {
   error?: string;
   /** Images in the message; absent where the composer takes none. */
   attach?: ComposerAttach;
+  /** One slim line above the chips row (the thread's limit running low, or its sign-in ended). */
+  limitLine?: ReactNode;
 }
 
 export function Composer({
@@ -102,6 +104,7 @@ export function Composer({
   historyKey,
   error,
   attach,
+  limitLine,
 }: ComposerProps) {
   const { t } = useI18n();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
@@ -289,6 +292,7 @@ export function Composer({
           placeholder={placeholder}
           className="max-h-[252px] min-h-10 resize-none overflow-y-auto border-0 bg-transparent px-3 pt-2.5 pb-1 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0 dark:bg-transparent"
         />
+        {limitLine}
         <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-1">
           {attach && (
             <>

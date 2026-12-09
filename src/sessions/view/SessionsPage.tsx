@@ -14,15 +14,30 @@ import {
 } from "../lib/last-thread";
 import { groupThreads, isActiveThreadState } from "../lib/threads";
 import { useMediaQuery } from "../lib/use-media-query";
-import { SessionsProvider, useSessions, useSessionsStore } from "../store";
+import {
+  SessionsProvider,
+  useSessions,
+  useSessionsStore,
+  type SessionsStore,
+} from "../store";
 import { ChangesPanel } from "./ChangesPanel";
 import { ThreadList } from "./ThreadList";
-import { ThreadView } from "./ThreadView";
+import { ThreadView, type RenameRequest } from "./ThreadView";
 
 function isDialogOpen(): boolean {
   if (typeof document === "undefined" || !document.querySelector) return false;
   return Boolean(
     document.querySelector('[role="dialog"], [role="alertdialog"]'),
+  );
+}
+
+/** The search field or one of its result rows. */
+function inSearch(target: EventTarget | null): boolean {
+  const slot = (target as HTMLElement | null)?.getAttribute?.("data-slot");
+  return (
+    slot === "thread-search" ||
+    slot === "thread-row" ||
+    slot === "search-message-row"
   );
 }
 
@@ -34,16 +49,26 @@ function focusChangesButton(): void {
   button?.focus();
 }
 
-function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
+/** A thread the page is asked to open (a notification's click: `#/oturumlar/<thread id>`); a new
+ * `key` asks again for the same thread. */
+export interface ThreadRequest {
+  id: string;
+  key: number;
+}
+
+function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   const { t, language } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
   const projects = useSessions((s) => s.projects);
   const threads = useSessions((s) => s.threads);
+  const includeArchived = useSessions((s) => s.includeArchived);
   const openThreadId = useSessions((s) => s.openThreadId);
   const openThread = useSessions((s) => s.openThread);
 
   const mountChoiceHandledRef = useRef(false);
+  const handledRequestRef = useRef<number | undefined>(undefined);
+  const [renameRequest, setRenameRequest] = useState<RenameRequest>();
 
   const isNarrow = useMediaQuery("(max-width: 719px)");
   const isSidePanelSheet = useMediaQuery("(max-width: 1179px)");
@@ -87,24 +112,55 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
     }
   }, [openThreadId]);
 
-  // On mount, open an explicit thread if requested; otherwise restore the last open thread
-  // once state loads (removing the stored entry if that thread no longer exists).
+  // On mount, restore the last open thread once state loads (removing the stored entry if that
+  // thread no longer exists), unless a thread was asked for.
   useEffect(() => {
     if (mountChoiceHandledRef.current || !ready) return;
     mountChoiceHandledRef.current = true;
-    if (store.getSnapshot().openThreadId) return;
-    if (initialThreadId) {
-      void store.openThread(initialThreadId);
-      return;
-    }
-    const savedId = loadLastThreadId();
-    if (!savedId) return;
-    if (threads.some((candidate) => candidate.id === savedId)) {
-      void store.openThread(savedId);
-    } else {
-      clearLastThreadId();
-    }
-  }, [ready, threads, initialThreadId, store]);
+    if (store.getSnapshot().openThreadId || threadRequest) return;
+    restoreLastThread(store);
+  }, [ready, threadRequest, store]);
+
+  // A thread asked for (on mount, or later while the page is shown) opens; one that no longer
+  // exists leaves the page as it was, or as it opens without one.
+  useEffect(() => {
+    if (!ready || !threadRequest) return;
+    if (handledRequestRef.current === threadRequest.key) return;
+    handledRequestRef.current = threadRequest.key;
+    mountChoiceHandledRef.current = true;
+    setDrawerOpen(false);
+    const { id } = threadRequest;
+    const before = store.getSnapshot().openThreadId;
+    if (before === id) return;
+    void store.openThread(id).then(() => {
+      const now = store.getSnapshot().openThreadId;
+      if (now !== undefined) return;
+      if (before) void store.openThread(before);
+      else restoreLastThread(store);
+    });
+  }, [ready, threadRequest, store]);
+
+  // Archiving the open thread while archived threads are hidden moves the page to the next thread
+  // in the list (the one before it when it was last), or to a new session when none is left.
+  const listOrder = useMemo(
+    () => groupThreads(projects, threads, "", untitled, language).orderedIds,
+    [projects, threads, untitled, language],
+  );
+  const lastOrderRef = useRef<string[]>(listOrder);
+  useEffect(() => {
+    const before = lastOrderRef.current;
+    lastOrderRef.current = listOrder;
+    if (!openThreadId || includeArchived) return;
+    if (openThread?.id !== openThreadId || !openThread.thread?.archived) return;
+    if (listOrder.includes(openThreadId)) return;
+    const at = before.indexOf(openThreadId);
+    if (at < 0) return;
+    const next =
+      before.slice(at + 1).find((id) => listOrder.includes(id)) ??
+      [...before.slice(0, at)].reverse().find((id) => listOrder.includes(id));
+    if (next) void store.openThread(next);
+    else store.closeThread();
+  }, [listOrder, openThreadId, openThread, includeArchived, store]);
 
   // Global page shortcuts (UI.md section 8). Never fire while a dialog is open,
   // and never take over the app's own ⌘1–⌘9 / ⌘, keys.
@@ -131,7 +187,10 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
         if (isNarrow) {
           setDrawerOpen(true);
         }
-        requestAnimationFrame(() => searchInputRef.current?.focus());
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
         return;
       }
 
@@ -197,6 +256,17 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
       onSelectThread={() => {
         setDrawerOpen(false);
       }}
+      onRenameThread={(thread, returnFocus) => {
+        setDrawerOpen(false);
+        if (store.getSnapshot().openThreadId !== thread.id) {
+          void store.openThread(thread.id);
+        }
+        setRenameRequest((prev) => ({
+          threadId: thread.id,
+          key: (prev?.key ?? 0) + 1,
+          returnFocus,
+        }));
+      }}
     />
   );
 
@@ -225,6 +295,11 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
             side="left"
             showCloseButton={false}
             className="w-70 max-w-[85vw] gap-0 p-0 shadow-none"
+            onEscapeKeyDown={(event) => {
+              // Esc in a search with words leaves the search; the drawer stays.
+              if (search.trim() && inSearch(event.target))
+                event.preventDefault();
+            }}
           >
             <SheetTitle className="sr-only">{t("sessions.title")}</SheetTitle>
             <SheetDescription className="sr-only">
@@ -245,6 +320,7 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
         composerRef={composerRef}
         submitActionRef={submitActionRef}
         stopActionRef={stopActionRef}
+        renameRequest={renameRequest}
       />
 
       {showSidePanel &&
@@ -284,13 +360,36 @@ function SessionsLayout({ initialThreadId }: { initialThreadId?: string }) {
 export function SessionsPage({
   client,
   initialThreadId,
+  threadRequest,
 }: {
   client: SessionsClient;
+  /** A thread to open on mount (the same as a first `threadRequest`). */
   initialThreadId?: string;
+  /** A thread to open now: on mount or while the page is shown (a notification's click). */
+  threadRequest?: ThreadRequest;
 }) {
+  const request = useMemo(
+    () =>
+      threadRequest ??
+      (initialThreadId ? { id: initialThreadId, key: 0 } : undefined),
+    [threadRequest, initialThreadId],
+  );
   return (
     <SessionsProvider client={client}>
-      <SessionsLayout initialThreadId={initialThreadId} />
+      <SessionsLayout threadRequest={request} />
     </SessionsProvider>
   );
+}
+
+/** Opens the thread that was open when the page was last left, if it still exists. */
+function restoreLastThread(store: SessionsStore): void {
+  const savedId = loadLastThreadId();
+  if (!savedId) return;
+  if (
+    store.getSnapshot().threads.some((candidate) => candidate.id === savedId)
+  ) {
+    void store.openThread(savedId);
+  } else {
+    clearLastThreadId();
+  }
 }

@@ -7,6 +7,7 @@ import type {
   Cursor,
   Envelope,
   Item,
+  Limits,
   Message,
   Model,
   Project,
@@ -31,7 +32,15 @@ import {
   type StoreClock,
 } from "./changes";
 import { createExternalController, type ExternalController } from "./external";
+import { createFocusController } from "./focus";
 import { createImageCache, type ImageCache } from "./images";
+import { openAtItem } from "./jump";
+import { createLimitsController, upsertLimits } from "./limits";
+import {
+  EMPTY_SEARCH,
+  createSearchController,
+  type SearchState,
+} from "./search";
 
 export interface PendingMessage {
   clientMsgId: string;
@@ -49,9 +58,15 @@ export interface OpenThreadState {
   items: Item[];
   queued: Message[];
   more: boolean;
+  /** Newer items exist than are loaded: the thread was opened at an older item (B6a's `around`). */
+  moreAfter?: boolean;
   cursor: Cursor;
   loading: boolean;
   loadingMore: boolean;
+  loadingLater?: boolean;
+  /** The item the thread was opened at from a search result: scrolled to and marked once per
+   * `key`. `found` is false when it could not be loaded and `itemId` is the nearest loaded one. */
+  jump?: { itemId: string; found: boolean; key: number };
   error?: string;
 }
 
@@ -85,6 +100,10 @@ export interface SessionsState {
   changes: Record<string, ChangesEntry>;
   /** Threads whose Changes panel is open; kept while the page lives, never stored. */
   changesOpen: Record<string, boolean>;
+  /** What `limits.get` and `limits-changed` say, one entry per agent and account. */
+  limits: Limits[];
+  /** The search field's words and what the engine found inside messages. */
+  search: SearchState;
 }
 
 export interface SessionsStoreOptions {
@@ -114,8 +133,18 @@ export interface SessionsStore {
   resync(): Promise<void>;
   setIncludeArchived(archived: boolean): Promise<void>;
   openThread(id: string): Promise<void>;
+  /** Opens a thread at one of its items (a search result), loading the page that holds it. */
+  openThreadAt(id: string, itemId: string): Promise<void>;
   closeThread(): void;
   loadEarlier(): Promise<void>;
+  /** Loads the items after the loaded ones, when the thread was opened at an older item. */
+  loadLater(): Promise<void>;
+  /** The window was shown or hidden: the engine is told what is in view (`thread.focus`). */
+  setVisible(visible: boolean): void;
+  /** Marks a thread unread; kept even while it stays in view. */
+  markUnread(id: string): Promise<Thread>;
+  /** The search field's text changed: titles filter at once, messages are asked for. */
+  setSearchQuery(query: string): void;
   addProject(path: string): Promise<Project>;
   removeProject(id: string): Promise<void>;
   createThread(
@@ -153,6 +182,10 @@ export interface SessionsStore {
   loadChanges(threadId: string): Promise<Changes>;
   /** Opens or closes a thread's Changes panel; opening it while the thread is open fetches. */
   setChangesOpen(threadId: string, open: boolean): void;
+  /** Asks for what the engine knows about limits, without making it read again. */
+  loadLimits(): Promise<Limits[]>;
+  /** The Limits popover opened or closed: only while it is open are fresh numbers asked for. */
+  setLimitsOpen(open: boolean): void;
 }
 
 export function modelsCacheKey(agent: Agent, accountId?: string): string {
@@ -282,6 +315,8 @@ export function createSessionsStore(
     accounts: {},
     changes: {},
     changesOpen: {},
+    limits: [],
+    search: EMPTY_SEARCH,
   };
 
   const listeners = new Set<() => void>();
@@ -299,14 +334,38 @@ export function createSessionsStore(
   let openInFlight = false;
   let openBuffer: Envelope[] = [];
 
+  const focus = createFocusController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    live: () => started,
+  });
+
   function setState(next: SessionsState): void {
     state = next;
     for (const listener of [...listeners]) {
       listener();
     }
+    focus.sync();
   }
 
+  const search = createSearchController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => started,
+  });
+
   const changes = createChangesController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => started,
+  });
+
+  const limits = createLimitsController({
     client,
     clock: options.clock ?? systemClock,
     getState: () => state,
@@ -326,6 +385,15 @@ export function createSessionsStore(
     switch (env.op) {
       case "item-upsert": {
         if (env.item.threadId !== open.id) {
+          return { ...open, cursor: nextCursor };
+        }
+        const last = open.items[open.items.length - 1];
+        if (
+          open.moreAfter &&
+          (!last || env.item.seq > last.seq) &&
+          !open.items.some((item) => item.id === env.item.id)
+        ) {
+          // Newer than the loaded window: it comes with "Show later".
           return { ...open, cursor: nextCursor };
         }
         const items = upsertItemSorted(open.items, env.item);
@@ -431,6 +499,12 @@ export function createSessionsStore(
       }
       case "thread-remove":
         return clearThreadState(current, env.id, cursor);
+      case "limits-changed":
+        return {
+          ...current,
+          cursor,
+          limits: upsertLimits(current.limits, env.limits),
+        };
       case "item-upsert": {
         let pending = current.pending;
         if (env.item.type === "user-message" && env.item.clientMsgId) {
@@ -482,6 +556,7 @@ export function createSessionsStore(
       }
       if (globalAction === "apply") {
         changes.observe(env, next);
+        limits.observe(env);
         next = applyGlobalOp(next, env);
         changed = true;
       }
@@ -523,6 +598,9 @@ export function createSessionsStore(
 
     const targetThreadId = state.openThreadId;
     const archived = state.includeArchived;
+    // What is known about limits, without making the engine read again (an operation may have
+    // been missed before a resync); a failure leaves what is there.
+    limits.load().catch(() => {});
 
     setState({
       ...state,
@@ -596,6 +674,8 @@ export function createSessionsStore(
         pending: nextPending,
       });
 
+      // The engine may hold a new subscription after a resync: it is told again what is in view.
+      focus.resend();
       const buffered = syncBuffer;
       const again = resyncAgain;
       syncBuffer = [];
@@ -637,8 +717,11 @@ export function createSessionsStore(
   }
 
   function dispose(): void {
+    focus.dispose();
+    search.dispose();
     started = false;
     changes.dispose();
+    limits.dispose();
     images.clear();
     syncGen += 1;
     openGen += 1;
@@ -671,7 +754,7 @@ export function createSessionsStore(
     await resync();
   }
 
-  async function openThread(id: string): Promise<void> {
+  async function openThread(id: string, around?: string): Promise<void> {
     const gen = ++openGen;
     openInFlight = true;
     openBuffer = [];
@@ -688,7 +771,20 @@ export function createSessionsStore(
     changes.threadOpened(id);
 
     try {
-      const res = await client.call("thread.open", { id });
+      const res = await client
+        .call("thread.open", around ? { id, around } : { id })
+        .catch((error: unknown) => {
+          // An engine from before B6a refuses `around`, as it does an item it no longer has: the
+          // newest page then, and the caller pages back to the item.
+          if (
+            around &&
+            error instanceof SessionsError &&
+            error.code === "invalid"
+          ) {
+            return client.call("thread.open", { id });
+          }
+          throw error;
+        });
       if (gen !== openGen || !started) return;
 
       openInFlight = false;
@@ -706,6 +802,7 @@ export function createSessionsStore(
         items: res.items,
         queued: res.queued,
         more: res.more,
+        moreAfter: res.moreAfter === true,
         cursor: res.cursor,
         loading: false,
         loadingMore: false,
@@ -831,6 +928,54 @@ export function createSessionsStore(
     }
   }
 
+  async function loadLater(): Promise<void> {
+    const open = state.openThread;
+    if (
+      !open ||
+      !open.moreAfter ||
+      open.loadingLater ||
+      open.items.length === 0
+    ) {
+      return;
+    }
+    const threadId = open.id;
+    const after = open.items[open.items.length - 1].seq;
+    const gen = openGen;
+
+    setState({
+      ...state,
+      openThread: { ...open, loadingLater: true, error: undefined },
+    });
+
+    try {
+      const res = await client.call("thread.open", { id: threadId, after });
+      if (gen !== openGen || state.openThread?.id !== threadId) return;
+
+      const current = state.openThread;
+      const seen = new Set(current.items.map((i) => i.id));
+      const newer = res.items.filter((i) => !seen.has(i.id));
+      setState({
+        ...state,
+        openThread: {
+          ...current,
+          items: [...current.items, ...newer],
+          moreAfter: res.moreAfter === true,
+          loadingLater: false,
+        },
+      });
+    } catch (error) {
+      if (gen !== openGen || state.openThread?.id !== threadId) return;
+      setState({
+        ...state,
+        openThread: {
+          ...state.openThread,
+          loadingLater: false,
+          error: errorText(error),
+        },
+      });
+    }
+  }
+
   async function performSend(
     entry: PendingMessage,
     trackedInPending: boolean,
@@ -917,6 +1062,10 @@ export function createSessionsStore(
         ? (state.openThread.thread ??
           state.threads.find((t) => t.id === threadId))
         : state.threads.find((t) => t.id === threadId);
+    if (state.openThread?.id === threadId && state.openThread.moreAfter) {
+      // The message lands at the end: show the end, as a thread opened normally does.
+      void openThread(threadId);
+    }
     const trackPending =
       !targetThread || !isActiveThreadState(targetThread.state);
     if (trackPending) {
@@ -1136,8 +1285,25 @@ export function createSessionsStore(
     client,
     getState: () => state,
     setState,
-    openThread,
+    openThread: (id) => openThread(id),
   });
+
+  let jumpKey = 0;
+  function openThreadAt(id: string, itemId: string): Promise<void> {
+    jumpKey += 1;
+    return openAtItem(
+      {
+        getState: () => state,
+        setState,
+        openThread,
+        loadEarlier,
+        generation: () => openGen,
+      },
+      id,
+      itemId,
+      jumpKey,
+    );
+  }
 
   return {
     client,
@@ -1154,9 +1320,14 @@ export function createSessionsStore(
     dispose,
     resync,
     setIncludeArchived,
-    openThread,
+    openThread: (id) => openThread(id),
+    openThreadAt,
     closeThread,
     loadEarlier,
+    loadLater,
+    setVisible: (visible) => focus.setVisible(visible),
+    markUnread: (id) => focus.markUnread(id),
+    setSearchQuery: (query) => search.setQuery(query),
     addProject,
     removeProject,
     createThread,
@@ -1174,5 +1345,7 @@ export function createSessionsStore(
     loadAccounts,
     loadChanges: (threadId) => changes.load(threadId),
     setChangesOpen: (threadId, open) => changes.setOpen(threadId, open),
+    loadLimits: () => limits.load(),
+    setLimitsOpen: (open) => limits.setOpen(open),
   };
 }

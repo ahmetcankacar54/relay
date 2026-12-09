@@ -249,6 +249,41 @@ export interface Cursor {
 
 export type AppendField = "text" | "output";
 
+/** Where a limits entry's account comes from (B5a): a Relay account the session runs as, or
+ * whoever the agent's own CLI is signed in as (Relay does not choose that account). */
+export type LimitSource = "account" | "cli";
+
+/** One limit window of an entry, worded neutrally: the page decides the words. */
+export interface LimitWindow {
+  /** "five-hour", "weekly", or the vendor's own key. */
+  id: string;
+  /** The vendor's own words, for a window with no known id. */
+  label: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** Unix ms. */
+  resetsAt?: number;
+}
+
+/** How much of each limit one account (or CLI sign-in) has used, and whether it is signed in. */
+export interface Limits {
+  agent: Agent;
+  source: LimitSource;
+  accountId?: string;
+  /** The account's name; for `cli` the CLI's own label when it gives one. */
+  name?: string;
+  /** Absent when unknown. */
+  signedIn?: boolean;
+  windows: LimitWindow[];
+  /** Unix ms the numbers were read. */
+  asOf?: number;
+  /** Older than 15 minutes, or the last read failed. */
+  stale: boolean;
+  /** The last turn on this entry failed because a limit was reached (Unix ms). The engine takes
+   * it away when it reads figures that are not full, or once `resetsAt` has passed. */
+  hit?: { at: number; resetsAt?: number };
+}
+
 export type Op =
   | { op: "thread-upsert"; thread: Thread }
   | { op: "thread-remove"; id: string }
@@ -262,7 +297,9 @@ export type Op =
       field: AppendField;
       chunk: string;
     }
-  | { op: "item-remove"; threadId: string; itemId: string };
+  | { op: "item-remove"; threadId: string; itemId: string }
+  /** An entry's numbers, sign-in state or `stale` flag changed (B5a). */
+  | { op: "limits-changed"; limits: Limits };
 
 export interface EnvelopeBase {
   epoch: string;
@@ -339,6 +376,16 @@ export interface ExternalSession {
   threadId?: string;
 }
 
+/** A user or assistant message that holds the words searched for (B6a). */
+export interface SearchMessage {
+  threadId: string;
+  itemId: string;
+  /** Up to 160 characters around the first match, on one line: text an agent may have written. */
+  snippet: string;
+  /** Unix ms: when the item was written. */
+  at: number;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };
@@ -382,12 +429,25 @@ export interface SessionsMethods {
     result: { thread: Thread };
   };
   "thread.open": {
-    params: { id: string; before?: number; limit?: number };
+    /** `before`: the page that ends just before that `seq`. `after`: the page that starts just
+     * after it. `around`: the page that holds that item (B6a), to open a thread at a search result.
+     * At most one of the three. */
+    params: {
+      id: string;
+      before?: number;
+      after?: number;
+      around?: string;
+      limit?: number;
+    };
     result: {
       thread: Thread;
       items: Item[];
       queued: Message[];
+      /** Earlier items exist than the page holds. */
       more: boolean;
+      /** Later items exist than the page holds: only an `around` or `after` page can say so;
+       * absent reads as `false` (the page ends at the newest item). */
+      moreAfter?: boolean;
       cursor: Cursor;
     };
   };
@@ -413,6 +473,18 @@ export interface SessionsMethods {
   "thread.remove": {
     params: { id: string };
     result: Record<string, never>;
+  };
+  /** The thread this subscriber has in view right now, or `null` (B6a): the engine does not mark a
+   * thread unread while a subscriber has it in focus. */
+  "thread.focus": {
+    params: { id: string | null };
+    result: Record<string, never>;
+  };
+  /** Titles and messages holding the words (B6a): a plain substring after lower-casing, at most 50
+   * of each, newest first; a query under three characters searches titles only. */
+  search: {
+    params: { query: string; limit?: number };
+    result: { threads: string[]; messages: SearchMessage[] };
   };
   "thread.update": {
     params: {
@@ -472,5 +544,12 @@ export interface SessionsMethods {
   "attachment.remove": {
     params: { id: string };
     result: Record<string, never>;
+  };
+  /** Every Claude account the caller may use, then Codex and Antigravity when installed. Without
+   * `refresh` it answers what is known and starts nothing; with it, a source whose last read is
+   * old may read again, and its new numbers arrive later as a `limits-changed` operation. */
+  "limits.get": {
+    params: { refresh?: boolean };
+    result: { limits: Limits[] };
   };
 }

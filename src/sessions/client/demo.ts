@@ -13,6 +13,7 @@ import type {
   Item,
   ItemKind,
   ItemStatus,
+  Limits,
   Message,
   MessageState,
   Model,
@@ -37,6 +38,8 @@ import {
   importedNoticeText,
 } from "./demo-external";
 import { demoTallPicture, demoWidePicture } from "./demo-images";
+import { demoLimits, limitWord, stressLimits } from "./demo-limits";
+import { demoOpenPage, demoSearch, stressSessions } from "./demo-search";
 import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
 import {
   IMAGE_MAX_BYTES,
@@ -316,10 +319,23 @@ export function createDemoClient(
   const autoTitled = new Set<string>();
   const modelsCache = new Map<string, Model[]>();
   const attachments = new Map<string, StoredAttachment>();
+  const limitsList: Limits[] = demoLimits(
+    Date.now(),
+    options.seed !== false,
+    DEMO_CLAUDE_ACCOUNTS,
+  );
   const subscribers = new Set<{
     listener: (batch: Batch) => void;
     lastSentSeq: number;
   }>();
+  /** The thread a subscriber has in view (`thread.focus`); forgotten when the last one ends. */
+  let focused: string | null = null;
+
+  /** As the engine (B6a): a thread whose turn ended or that waits for the owner is marked unread,
+   * unless it is in view right now. */
+  function unreadUnlessInView(thread: Thread): Thread {
+    return focused === thread.id ? thread : { ...thread, unread: true };
+  }
 
   function cursor(): Cursor {
     return { epoch, seq };
@@ -704,10 +720,11 @@ export function createDemoClient(
     };
     if (end.kind === "completed") {
       updatedThread.state = "idle";
-      updatedThread.unread = true;
+      updatedThread.unread = focused !== threadId || thread.unread;
       delete updatedThread.error;
     } else if (end.kind === "failed") {
       updatedThread.state = "failed";
+      updatedThread.unread = focused !== threadId || thread.unread;
       updatedThread.error = end.failure;
     } else {
       updatedThread.state = "idle";
@@ -913,11 +930,11 @@ export function createDemoClient(
           active.pendingApprovals.set(item.id, resolve);
           const current = threads.get(active.threadId);
           if (current) {
-            const waiting: Thread = {
+            const waiting: Thread = unreadUnlessInView({
               ...current,
               state: "waiting-approval",
               updatedAt: Date.now(),
-            };
+            });
             threads.set(active.threadId, waiting);
             emit({ op: "thread-upsert", thread: waiting });
           }
@@ -957,11 +974,11 @@ export function createDemoClient(
           active.pendingQuestions.set(item.id, resolve);
           const current = threads.get(active.threadId);
           if (current) {
-            const waiting: Thread = {
+            const waiting: Thread = unreadUnlessInView({
               ...current,
               state: "waiting-input",
               updatedAt: Date.now(),
-            };
+            });
             threads.set(active.threadId, waiting);
             emit({ op: "thread-upsert", thread: waiting });
           }
@@ -990,6 +1007,72 @@ export function createDemoClient(
           };
           threads.set(active.threadId, renamed);
           emit({ op: "thread-upsert", thread: renamed });
+        }
+      } else if (line === "limit" || line.startsWith("limit ")) {
+        // As the engine's `limits-changed`: the thread's entry changes and is sent to every
+        // subscriber. `limit stress` adds twelve accounts at the edges and puts Codex and
+        // Antigravity at theirs; the sample accounts stay.
+        const argument = line.slice(5).trim();
+        const current = threads.get(active.threadId);
+        const changed =
+          argument === "stress"
+            ? stressLimits(Date.now())
+            : current
+              ? [
+                  limitWord(
+                    limitsList,
+                    current.agent,
+                    current.accountId,
+                    argument,
+                    Date.now(),
+                  ),
+                ].filter((entry): entry is Limits => entry !== undefined)
+              : [];
+        for (const entry of changed) {
+          const key = (e: Limits) =>
+            `${e.agent}:${e.source}:${e.accountId ?? ""}`;
+          const index = limitsList.findIndex((e) => key(e) === key(entry));
+          if (index < 0) limitsList.push(entry);
+          else limitsList[index] = entry;
+          emit({ op: "limits-changed", limits: clone(entry) });
+        }
+      } else if (line === "search stress") {
+        // Sixty sessions to search through, in this thread's project; the fifth one long enough
+        // that its match is pages back from its end.
+        const current = threads.get(active.threadId);
+        if (current) {
+          const made = stressSessions(current.projectId, Date.now(), newId);
+          for (const [n, thread] of made.threads.entries()) {
+            threads.set(thread.id, thread);
+            itemsByThread.set(thread.id, []);
+            queuedByThread.set(thread.id, []);
+            const message = made.messages[n];
+            const item = appendItem(
+              thread.id,
+              1,
+              { type: "user-message", text: message.text, attachments: [] },
+              "completed",
+              false,
+            );
+            item.createdAt = message.at;
+            item.updatedAt = message.at;
+            if (n === 4) {
+              for (let k = 1; k <= 450; k += 1) {
+                appendItem(
+                  thread.id,
+                  1,
+                  {
+                    type: "assistant-message",
+                    text: `Line ${k}.`,
+                    truncated: false,
+                  },
+                  "completed",
+                  false,
+                );
+              }
+            }
+            emit({ op: "thread-upsert", thread: clone(thread) });
+          }
         }
       } else if (line.startsWith("fail ")) {
         finishTurn(active.threadId, active.token, {
@@ -2046,19 +2129,31 @@ export function createDemoClient(
         }
         const thread = threads.get(p.id);
         if (!thread) throw new SessionsError("not-found", "Not found.");
-        const all = (itemsByThread.get(p.id) ?? []).filter(
-          (item) => p.before === undefined || item.seq < p.before,
-        );
-        const more = all.length > limit;
-        const page = more ? all.slice(all.length - limit) : all;
+        const page = demoOpenPage(itemsByThread.get(p.id) ?? [], p, limit);
         const queued = queuedByThread.get(p.id) ?? [];
         return {
           thread: clone(thread),
-          items: clone(page),
+          items: clone(page.items),
           queued: clone(queued),
-          more,
+          more: page.more,
+          ...(page.moreAfter !== undefined
+            ? { moreAfter: page.moreAfter }
+            : {}),
           cursor: cursor(),
         } as SessionsMethods[M]["result"];
+      }
+
+      case "thread.focus": {
+        const p = params as SessionsMethods["thread.focus"]["params"];
+        focused = p.id;
+        return {} as SessionsMethods[M]["result"];
+      }
+
+      case "search": {
+        const p = params as SessionsMethods["search"]["params"];
+        return clone(
+          demoSearch(threads.values(), itemsByThread, p),
+        ) as SessionsMethods[M]["result"];
       }
 
       case "thread.send": {
@@ -2536,6 +2631,12 @@ export function createDemoClient(
         return {} as SessionsMethods[M]["result"];
       }
 
+      case "limits.get": {
+        // A refresh answers at once with what is known; the demo reads nothing new, so its
+        // stale Antigravity entry stays stale (a `limit` line sends a change instead).
+        return { limits: clone(limitsList) } as SessionsMethods[M]["result"];
+      }
+
       default:
         throw new SessionsError(
           "invalid",
@@ -2577,6 +2678,7 @@ export function createDemoClient(
     subscribers.add(entry);
     return () => {
       subscribers.delete(entry);
+      if (subscribers.size === 0) focused = null;
     };
   }
 

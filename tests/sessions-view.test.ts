@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type {
   AgentInfo,
   Item,
+  Limits,
   Message,
   Project,
   SessionsMethods,
@@ -1102,7 +1103,38 @@ test("polite live region announces finished, needs approval, and needs an answer
   }
 });
 
-test("open thread is marked read on open and turn completion when visible, but stays unread when another thread is open or page is hidden", async () => {
+/** A clock whose time moves only when the test says so; timers run as it passes them. */
+function manualClock() {
+  let now = NOW;
+  let nextId = 1;
+  const timers: { id: number; at: number; run: () => void }[] = [];
+  return {
+    clock: {
+      now: () => now,
+      setTimeout(run: () => void, ms: number) {
+        const id = nextId++;
+        timers.push({ id, at: now + ms, run });
+        return id;
+      },
+      clearTimeout(handle: unknown) {
+        const at = timers.findIndex((timer) => timer.id === handle);
+        if (at >= 0) timers.splice(at, 1);
+      },
+    },
+    advance(ms: number) {
+      now += ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const due = timers[0];
+        if (!due || due.at > now) break;
+        timers.shift();
+        due.run();
+      }
+    },
+  };
+}
+
+test("the open thread's unread mark clears after a second in view, not before, and not while another thread is open or the page is hidden", async () => {
   const p = makeProject("p1", "relay");
   const tUnread = makeThread("t-unread", p.id, {
     title: "Unread on open",
@@ -1119,8 +1151,15 @@ test("open thread is marked read on open and turn completion when visible, but s
     projects: [p],
     threads: [tUnread, tOther],
   });
-  const store = createSessionsStore(script.client);
+  const time = manualClock();
+  const store = createSessionsStore(script.client, { clock: time.clock });
   await store.start();
+  const second = async () => {
+    await act(async () => {
+      time.advance(1000);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
 
   const dom = fakeDom();
   dom.install();
@@ -1140,75 +1179,70 @@ test("open thread is marked read on open and turn completion when visible, but s
       );
     });
 
-    // 1. Opening an unread thread while visible marks it read (`thread.update` with unread: false).
+    const unread = (id: string) =>
+      store.getSnapshot().threads.find((t) => t.id === id)?.unread;
+
+    // 1. Opening an unread thread while visible: still unread at once, read after a second in view.
     await act(async () => {
       await store.openThread("t-unread");
     });
-    assert.deepEqual(script.updates, [{ id: "t-unread", unread: false }]);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
-
-    // 2. When the open thread runs and completes while visible, it is marked read immediately.
+    assert.deepEqual(script.updates, []);
     await act(async () => {
-      script.pushThread({ ...tUnread, state: "running", unread: false });
+      time.advance(999);
     });
+    assert.deepEqual(script.updates, [], "not before a second");
+    await act(async () => {
+      time.advance(1);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(script.updates, [{ id: "t-unread", unread: false }]);
+    assert.equal(unread("t-unread"), false);
+
+    // 2. When the open thread turns unread while in view, it is read again a second later.
     await act(async () => {
       script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 2 });
     });
-    assert.deepEqual(script.updates, [
-      { id: "t-unread", unread: false },
-      { id: "t-unread", unread: false },
-    ]);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
+    assert.equal(script.updates.length, 1);
+    await second();
+    assert.deepEqual(script.updates[1], { id: "t-unread", unread: false });
 
-    // 3. Another thread completing while t-unread is open stays unread until opened.
+    // 3. Another thread completing while t-unread is open stays unread, however long.
     await act(async () => {
       script.pushThread({ ...tOther, state: "idle", unread: true, turn: 2 });
     });
+    await second();
+    await second();
     assert.equal(script.updates.length, 2);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
-      true,
-    );
+    assert.equal(unread("t-other"), true);
 
-    // 4. Open thread completing while document is hidden stays unread until opened while visible.
-    await act(async () => {
-      script.pushThread({ ...tUnread, state: "running", unread: false });
-    });
+    // 4. While the page is hidden nothing is in view: the open thread stays unread.
     dom.setVisibility("hidden");
     await act(async () => {
       script.pushThread({ ...tUnread, state: "idle", unread: true, turn: 3 });
     });
+    await second();
     assert.equal(script.updates.length, 2);
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      true,
-    );
+    assert.equal(unread("t-unread"), true);
 
-    // Once visible again, opening t-other marks t-other read, and re-opening t-unread marks t-unread read.
+    // Shown again, the open thread is in view again: read a second later.
     dom.setVisibility("visible");
+    assert.equal(script.updates.length, 2);
+    await second();
+    assert.deepEqual(script.updates[2], { id: "t-unread", unread: false });
+
+    // 5. Leaving a thread before its second is up leaves it unread.
     await act(async () => {
       await store.openThread("t-other");
     });
-    assert.deepEqual(script.updates[2], { id: "t-other", unread: false });
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-other")?.unread,
-      false,
-    );
-
+    await act(async () => {
+      time.advance(500);
+    });
     await act(async () => {
       await store.openThread("t-unread");
     });
-    assert.deepEqual(script.updates[3], { id: "t-unread", unread: false });
-    assert.equal(
-      store.getSnapshot().threads.find((t) => t.id === "t-unread")?.unread,
-      false,
-    );
+    await second();
+    assert.equal(script.updates.length, 3);
+    assert.equal(unread("t-other"), true);
   } finally {
     if (root) await act(async () => root!.unmount());
     dom.uninstall();
@@ -3385,5 +3419,1472 @@ test("images: bytes that are not one of the four never reach an img; a click ope
     assert.equal(h.slot("image-dialog"), undefined);
   } finally {
     await h.unmount();
+  }
+});
+
+// Limits (B5b)
+
+function limitsFor(
+  overrides: Partial<Limits> & Pick<Limits, "agent" | "source">,
+): Limits {
+  return { windows: [], stale: false, ...overrides };
+}
+
+/** A scripted client that also answers `limits.get` with the given entries. */
+function withLimits(client: SessionsClient, limits: Limits[]): SessionsClient {
+  return {
+    ...client,
+    async call(method, params) {
+      if (method === "limits.get") {
+        return { limits } as never;
+      }
+      return client.call(method, params);
+    },
+  };
+}
+
+const PERSONAL: Limits = limitsFor({
+  agent: "claude",
+  source: "account",
+  accountId: "acc-personal",
+  name: "Kişisel 2",
+  signedIn: true,
+  windows: [
+    {
+      id: "five-hour",
+      label: "5-hour",
+      usedPercent: 62,
+      resetsAt: NOW + 3_600_000,
+    },
+    {
+      id: "weekly",
+      label: "Weekly",
+      usedPercent: 30,
+      resetsAt: NOW + 4 * 86_400_000,
+    },
+  ],
+  asOf: NOW - 60_000,
+});
+const WORK_OUT: Limits = limitsFor({
+  agent: "claude",
+  source: "account",
+  accountId: "acc-work",
+  name: "Work",
+  signedIn: false,
+});
+const CODEX_CLI: Limits = limitsFor({
+  agent: "codex",
+  source: "cli",
+  name: "Plus",
+  windows: [
+    { id: "five-hour", label: "5h", usedPercent: 12 },
+    { id: "weekly", label: "weekly", usedPercent: 140 },
+  ],
+  asOf: NOW - 60_000,
+});
+const AGY_STALE: Limits = limitsFor({
+  agent: "antigravity",
+  source: "cli",
+  windows: [{ id: "gemini-pro", label: "<b>Gemini</b> Pro", usedPercent: 40 }],
+  asOf: NOW - 20 * 60_000,
+  stale: true,
+});
+
+test("limits row: a ring per entry in use, in agent order, each with its reading as tooltip and screen-reader text; nothing known is a muted ring", async () => {
+  const p = makeProject("p1", "relay");
+  const threads: Thread[] = [
+    makeThread("t-codex", p.id, { agent: "codex" }),
+    makeThread("t-personal", p.id, {
+      accountId: "acc-personal",
+      accountName: "Kişisel 2",
+    }),
+    makeThread("t-personal-2", p.id, {
+      accountId: "acc-personal",
+      accountName: "Kişisel 2",
+    }),
+    makeThread("t-work", p.id, { accountId: "acc-work", accountName: "Work" }),
+    makeThread("t-new", p.id, { accountId: "acc-new", accountName: "New" }),
+  ];
+  const { ThreadList } = await loadViews();
+  const script = scriptedClient({ projects: [p], threads });
+  // Antigravity has an entry but no thread: it is in the popover, not in the row. The row reads
+  // the real clock, so these windows name no renewal (one in the past would read as empty).
+  const personal: Limits = {
+    ...PERSONAL,
+    windows: [
+      { id: "five-hour", label: "5-hour", usedPercent: 62 },
+      { id: "weekly", label: "Weekly", usedPercent: 30 },
+    ],
+  };
+  const store = createSessionsStore(
+    withLimits(script.client, [personal, WORK_OUT, CODEX_CLI, AGY_STALE]),
+  );
+  await store.start();
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    const row = html.slice(html.indexOf('data-slot="limits-row"'));
+    assert.match(row, /^data-slot="limits-row"[^>]*>(?:<[^>]+>)*Limits</);
+    const rings = [
+      ...row.matchAll(
+        /data-slot="limits-ring" data-key="([^"]+)" data-state="([^"]+)" title="([^"]+)"[^>]*><div role="img" aria-label="([^"]+)"/g,
+      ),
+    ].map((m) => ({ key: m[1], state: m[2], title: m[3], label: m[4] }));
+    assert.deepEqual(rings, [
+      {
+        key: "claude:account:acc-personal",
+        state: "fresh",
+        title: "Claude · Kişisel 2: 5-hour period 62% used",
+        label: "Claude · Kişisel 2: 5-hour period 62% used",
+      },
+      {
+        key: "claude:account:acc-work",
+        state: "unknown",
+        title: "Claude · Work: Sign-in ended",
+        label: "Claude · Work: Sign-in ended",
+      },
+      {
+        key: "claude:account:acc-new",
+        state: "unknown",
+        title: "Claude · New: Not known yet",
+        label: "Claude · New: Not known yet",
+      },
+      {
+        key: "codex:cli:",
+        state: "full",
+        title: "Codex · Plus: Weekly period Full",
+        label: "Codex · Plus: Weekly period Full",
+      },
+    ]);
+
+    // The same reading in Turkish: a period is a "dönem".
+    const tr = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    assert.match(tr, />Limitler</);
+    assert.match(
+      tr,
+      /title="Claude · Kişisel 2: 5 saatlik dönem %62 kullanıldı"/,
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits row: more entries than fit show six rings and how many more; no entry and no thread shows no row", async () => {
+  const { ThreadList } = await loadViews();
+  const { LimitsRings } = await import("../src/sessions/view/LimitsRow");
+  const { slotsInUse } = await import("../src/sessions/lib/limits");
+  const many = Array.from({ length: 9 }, (_, index) =>
+    limitsFor({
+      agent: "claude",
+      source: "account",
+      accountId: `a${index}`,
+      name: `Account ${index}`,
+      windows: [{ id: "five-hour", label: "5-hour", usedPercent: index * 10 }],
+    }),
+  );
+  const slots = slotsInUse(
+    many,
+    many.map((entry) => ({ agent: "claude", accountId: entry.accountId })),
+  );
+  const html = renderToStaticMarkup(
+    createElement(
+      I18nContext.Provider,
+      { value: i18nValue("en") },
+      createElement(LimitsRings, { slots, now: NOW }),
+    ),
+  );
+  assert.equal((html.match(/data-slot="limits-ring"/g) ?? []).length, 6);
+  assert.match(html, /data-slot="limits-more"[^>]*>\+3 more</);
+
+  const script = scriptedClient({ projects: [], threads: [] });
+  const store = createSessionsStore(withLimits(script.client, []));
+  await store.start();
+  try {
+    const empty = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    assert.doesNotMatch(empty, /data-slot="limits-row"/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits popover: an account's windows, a CLI entry, an old reading, an entry with nothing yet, and a signed-out account with and without Accounts", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { slotsFor } = await import("../src/sessions/lib/limits");
+  const empty = limitsFor({ agent: "codex", source: "cli" });
+  const render = (entries: Limits[], onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(LimitsPanel, {
+          slots: slotsFor(entries),
+          now: NOW,
+          onOpenAccounts,
+        }),
+      ),
+    );
+  const blocks = (html: string) =>
+    html
+      .split('data-slot="limits-block"')
+      .slice(1)
+      .map((block) => block);
+
+  const html = render([PERSONAL, WORK_OUT, CODEX_CLI, AGY_STALE], () => {});
+  const [personal, work, codex, agy] = blocks(html);
+  assert.equal(blocks(html).length, 4);
+
+  // An account: logo, name, then each window as the app's limit line with its countdown.
+  assert.match(personal, /data-provider="claude"/);
+  assert.match(personal, />Claude</);
+  assert.match(personal, /· Kişisel 2/);
+  assert.doesNotMatch(personal, /Signed in to the CLI/);
+  assert.equal((personal.match(/data-slot="limit-line"/g) ?? []).length, 2);
+  assert.match(personal, />5 hours</);
+  assert.match(personal, />Week</);
+  assert.match(personal, /aria-valuenow="62"/);
+  assert.match(personal, /1 h/);
+  assert.doesNotMatch(personal, /out of date/);
+
+  // Signed out: the words and the way to Accounts; its figures are hidden.
+  assert.match(work, /data-signed-out=""/);
+  assert.match(work, /Sign-in ended/);
+  assert.match(work, /data-slot="limits-renew"[^>]*>Renew in Accounts</);
+  assert.doesNotMatch(work, /data-slot="limit-line"/);
+  assert.doesNotMatch(work, /Not known yet/);
+
+  // The CLI's own sign-in, said as such; a figure over 100 reads as full.
+  assert.match(codex, /data-provider="codex"/);
+  assert.match(codex, /Signed in to the CLI/);
+  assert.match(codex, /aria-valuenow="100"/);
+  assert.match(codex, />Full</);
+
+  // An old reading says how old and fades; a vendor's label is text, not markup.
+  assert.match(agy, /data-stale=""/);
+  assert.match(agy, /Usage data is out of date · read 20 min ago/);
+  assert.match(agy, /opacity-60/);
+  assert.match(agy, /&lt;b&gt;Gemini&lt;\/b&gt; Pro/);
+  assert.doesNotMatch(agy, /<b>/);
+
+  // Nothing read yet.
+  const [nothing] = blocks(render([empty]));
+  assert.match(
+    nothing,
+    /Not known yet\. It fills in after the first message\./,
+  );
+
+  // Where pages cannot be opened, the words only.
+  const [outOnly] = blocks(render([WORK_OUT]));
+  assert.match(outOnly, /Sign-in ended/);
+  assert.doesNotMatch(outOnly, /Renew in Accounts/);
+});
+
+test("limits: the composer line shows from 80 %, amber then red from 90 % with an icon, says when it renews, and says a signed-out account is signed out", async () => {
+  await loadViews();
+  const { ComposerLimitLine } =
+    await import("../src/sessions/view/ComposerLimitLine");
+  const render = (entry: Limits, onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(ComposerLimitLine, { entry, now: NOW, onOpenAccounts }),
+      ),
+    );
+  const at = (usedPercent: number, resetsAt?: number) =>
+    limitsFor({
+      agent: "claude",
+      source: "account",
+      accountId: "a",
+      signedIn: true,
+      windows: [
+        { id: "weekly", label: "Weekly", usedPercent: 50 },
+        { id: "five-hour", label: "5-hour", usedPercent, resetsAt },
+      ],
+    });
+
+  assert.equal(render(at(79)), "");
+  const warn = render(at(80, NOW + 2 * 3_600_000));
+  assert.match(warn, /data-tone="warn"/);
+  assert.match(warn, /<svg[^>]*aria-hidden="true"/);
+  assert.match(warn, /text-warn-foreground/);
+  assert.match(warn, />5-hour period: 80% used · Renews at \d{2}:\d{2}</);
+  const crit = render(at(95, NOW + 2 * 3_600_000));
+  assert.match(crit, /data-tone="crit"/);
+  assert.match(crit, /text-crit/);
+  assert.match(crit, /5-hour period: 95% used/);
+  // A full window, renewing in days: the weekday.
+  const full = render(at(130, NOW + 3 * 86_400_000));
+  assert.match(full, /5-hour period: Full · Renews [A-Z][a-z]+day</);
+  // A renewal already past: the window is empty again, so no line.
+  assert.equal(render(at(97, NOW - 60_000)), "");
+  // A CLI entry speaks the same way.
+  assert.match(render({ ...CODEX_CLI }), /Weekly period: Full/);
+
+  // Signed out: the words and the button where pages can be opened, the words alone elsewhere.
+  const out = render(WORK_OUT, () => {});
+  assert.match(out, /data-tone="signed-out"/);
+  assert.match(out, /Sign-in ended/);
+  assert.match(out, /data-slot="composer-limit-renew"[^>]*>Renew in Accounts</);
+  assert.doesNotMatch(render(WORK_OUT), /Renew in Accounts/);
+});
+
+test("limits: the composer line follows the open thread's entry, and Send stays enabled when its account is signed out", async () => {
+  const p = makeProject("p1", "relay");
+  const thread = makeThread("t-work", p.id, {
+    accountId: "acc-work",
+    accountName: "Work",
+  });
+  const { ThreadView } = await loadViews();
+  const script = scriptedClient({ projects: [p], threads: [thread] });
+  const store = createSessionsStore(
+    withLimits(script.client, [PERSONAL, WORK_OUT]),
+  );
+  await store.start();
+  await store.openThread("t-work");
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadView)),
+      ),
+    );
+    const composer = html.slice(html.indexOf('data-slot="composer"'));
+    assert.match(
+      composer,
+      /data-slot="composer-limit-line" data-tone="signed-out"/,
+    );
+    // Above the chips row.
+    assert.ok(
+      composer.indexOf('data-slot="composer-limit-line"') <
+        composer.indexOf('data-slot="composer-chips"'),
+    );
+    // Send waits for text only, as always.
+    assert.match(composer, /data-slot="composer-send"/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("account picker: each row has its two meters from its entry; a signed-out account is disabled and points to Accounts", async () => {
+  await loadViews();
+  const { AccountPickerContent } =
+    await import("../src/sessions/view/AccountPicker");
+  const render = (onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(AccountPickerContent, {
+          entry: {
+            status: "ready",
+            accounts: [
+              { id: "acc-personal", name: "Kişisel 2" },
+              { id: "acc-work", name: "Work" },
+              { id: "acc-new", name: "New" },
+            ],
+          },
+          selectedAccountId: "acc-personal",
+          onSelect() {},
+          onRetry() {},
+          onOpenAccounts,
+          limits: [PERSONAL, WORK_OUT],
+          now: NOW,
+        }),
+      ),
+    );
+  const html = render(() => {});
+  const rows = html
+    .split("<button")
+    .filter((part) => part.includes('data-slot="account-row"'));
+  assert.equal(rows.length, 3);
+  const [personal, work, fresh] = rows;
+  assert.match(
+    personal,
+    /role="meter" aria-label="5 hours 62% used"[^>]*aria-valuenow="62"/,
+  );
+  assert.match(
+    personal,
+    /role="meter" aria-label="Week 30% used"[^>]*aria-valuenow="30"/,
+  );
+  assert.doesNotMatch(personal, / disabled=""/);
+  assert.doesNotMatch(personal, /aria-disabled/);
+  assert.match(work, /data-signed-out=""/);
+  assert.match(work, /disabled=""/);
+  assert.match(work, /aria-disabled="true"/);
+  assert.match(work, /Sign-in ended/);
+  assert.doesNotMatch(work, /role="meter"/);
+  // No entry yet: two empty meters.
+  assert.match(fresh, /role="meter" aria-label="5 hours —"/);
+  assert.match(
+    html,
+    /data-slot="account-picker-renew"[\s\S]*>Renew in Accounts</,
+  );
+  // Where pages cannot be opened, the words only.
+  assert.doesNotMatch(render(), /<button[^>]*>Renew in Accounts</);
+  assert.match(render(), />Renew in Accounts</);
+});
+
+test("limits: an archived thread's account is not in use; the line to Accounts shows only when there are other entries, its button only where pages open", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { hasOtherEntries, slotsInUse } =
+    await import("../src/sessions/lib/limits");
+  const archivedOnly: Limits = limitsFor({
+    agent: "claude",
+    source: "account",
+    accountId: "acc-archived",
+    name: "Old",
+  });
+  const entries = [PERSONAL, archivedOnly, CODEX_CLI];
+  const threads = [
+    { agent: "claude" as const, accountId: "acc-personal" },
+    { agent: "claude" as const, accountId: "acc-archived", archived: true },
+    { agent: "codex" as const, archived: true },
+  ];
+  const inUse = slotsInUse(entries, threads);
+  assert.deepEqual(
+    inUse.map((slot) => slot.key),
+    ["claude:account:acc-personal"],
+  );
+  assert.equal(hasOtherEntries(entries, inUse), true);
+  assert.equal(hasOtherEntries([PERSONAL], inUse), false);
+
+  const render = (others: boolean, onOpenAccounts?: () => void) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(LimitsPanel, {
+          slots: inUse,
+          now: NOW,
+          others,
+          onOpenAccounts,
+        }),
+      ),
+    );
+  assert.equal(
+    (render(true).match(/data-slot="limits-block"/g) ?? []).length,
+    1,
+  );
+  assert.match(
+    render(true, () => {}),
+    /data-slot="limits-others"[^>]*><span[^>]*>The limits of your other accounts are on the Accounts page\.<\/span><button[^>]*data-slot="limits-others-open"[^>]*>Open Accounts</,
+  );
+  assert.match(render(true), /data-slot="limits-others"/);
+  assert.doesNotMatch(render(true), /Open Accounts/);
+  assert.doesNotMatch(
+    render(false, () => {}),
+    /limits-others/,
+  );
+});
+
+test("limits: the last message hit a limit — its block, its ring drawn full and the composer line say so, with when it renews", async () => {
+  await loadViews();
+  const { LimitsPanel } = await import("../src/sessions/view/LimitsPanel");
+  const { LimitsRing } = await import("../src/sessions/view/LimitsRow");
+  const { ComposerLimitLine } =
+    await import("../src/sessions/view/ComposerLimitLine");
+  const { slotsFor } = await import("../src/sessions/lib/limits");
+  const hitEntry: Limits = {
+    ...PERSONAL,
+    hit: { at: NOW - 60_000, resetsAt: NOW + 2 * 3_600_000 },
+  };
+  const el = (node: ReturnType<typeof createElement>) =>
+    renderToStaticMarkup(
+      createElement(I18nContext.Provider, { value: i18nValue("en") }, node),
+    );
+  const [slot] = slotsFor([hitEntry]);
+
+  const block = el(createElement(LimitsPanel, { slots: [slot], now: NOW }));
+  assert.match(block, /data-hit=""/);
+  assert.match(
+    block,
+    /data-slot="limits-block-hit" class="[^"]*text-crit[^"]*"><svg[^>]*aria-hidden="true"[\s\S]*?<span[^>]*>The last message hit a limit · Renews at \d{2}:\d{2}<\/span>/,
+  );
+  // Its figures stay.
+  assert.equal((block.match(/data-slot="limit-line"/g) ?? []).length, 2);
+
+  const ring = el(createElement(LimitsRing, { slot, now: NOW }));
+  assert.match(ring, /data-state="full"/);
+  assert.match(
+    ring,
+    /title="Claude · Kişisel 2: The last message hit a limit · Renews at \d{2}:\d{2}"/,
+  );
+  assert.match(ring, /stroke-crit/);
+
+  // The composer line takes the place of the percentage line.
+  const line = el(
+    createElement(ComposerLimitLine, { entry: hitEntry, now: NOW }),
+  );
+  assert.match(line, /data-tone="hit"/);
+  assert.match(line, /text-crit/);
+  assert.match(line, />The last message hit a limit · Renews at \d{2}:\d{2}</);
+  assert.doesNotMatch(line, /62% used/);
+  // Renewal not known: the sentence alone; in days: the weekday.
+  assert.match(
+    el(
+      createElement(ComposerLimitLine, {
+        entry: { ...PERSONAL, hit: { at: NOW } },
+        now: NOW,
+      }),
+    ),
+    />The last message hit a limit</,
+  );
+  assert.match(
+    el(
+      createElement(ComposerLimitLine, {
+        entry: {
+          ...PERSONAL,
+          hit: { at: NOW, resetsAt: NOW + 3 * 86_400_000 },
+        },
+        now: NOW,
+      }),
+    ),
+    /The last message hit a limit · Renews [A-Z][a-z]+day</,
+  );
+  // Once its renewal has passed it says nothing more.
+  const passed = {
+    ...PERSONAL,
+    hit: { at: NOW - 7_200_000, resetsAt: NOW - 1 },
+  };
+  assert.equal(
+    el(createElement(ComposerLimitLine, { entry: passed, now: NOW })),
+    "",
+  );
+  assert.doesNotMatch(
+    el(createElement(LimitsPanel, { slots: slotsFor([passed]), now: NOW })),
+    /limits-block-hit/,
+  );
+  // In Turkish.
+  assert.match(
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(ComposerLimitLine, { entry: hitEntry, now: NOW }),
+      ),
+    ),
+    />Son mesaj limite takıldı · \d{2}:\d{2}’(?:te|de|ta|da) yenilenir</,
+  );
+});
+
+test("demo: `limit hit` marks the thread's entry and `limit clear` takes the mark away", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const seen: Limits[] = [];
+  const unsubscribe = demo.subscribe((batch) => {
+    if (!Array.isArray(batch)) return;
+    for (const env of batch) {
+      if (env.op === "limits-changed") seen.push(env.limits);
+    }
+  });
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "hit-1",
+      text: "limit hit",
+    });
+    await settle();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].accountId, "demo-account-personal");
+    assert.ok(seen[0].hit && seen[0].hit.resetsAt! > seen[0].hit.at);
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "hit-2",
+      text: "limit clear",
+    });
+    await settle();
+    assert.equal(seen.length, 2);
+    assert.equal("hit" in seen[1], false);
+    const { limits } = await demo.call("limits.get", {});
+    assert.equal("hit" in limits[0], false);
+  } finally {
+    unsubscribe();
+    demo.shutdown();
+  }
+});
+
+test("limits popover: opening it asks for fresh numbers and lists the entries in use; closing stops asking", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const client: SessionsClient = {
+    async call(method, params) {
+      calls.push({ method, params });
+      return demo.call(method, params);
+    },
+    addAttachment: (id, file) => demo.addAttachment(id, file),
+    subscribe: (listener) => demo.subscribe(listener),
+    openPage: () => {},
+  };
+  const store = createSessionsStore(client);
+  await store.start();
+  const { ThreadList } = await loadViews();
+  const env = mountRadixDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const limitCalls = () =>
+    calls.filter((c) => c.method === "limits.get").map((c) => c.params);
+  const all = (name: string) =>
+    collect(env.body).filter((n) => attr(n, "data-slot") === name);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsProvider, { store }, createElement(ThreadList)),
+        ),
+      );
+    });
+    assert.deepEqual(limitCalls(), [{}]);
+    const row = all("limits-row")[0];
+    assert.ok(row);
+    // The demo's threads use Personal, Work, Codex and Antigravity.
+    assert.deepEqual(
+      all("limits-ring").map((n) => attr(n, "data-state")),
+      ["fresh", "unknown", "fresh", "stale"],
+    );
+
+    await act(async () => {
+      env.dispatch(row, "click", { detail: 1 });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(limitCalls(), [{}, { refresh: true }]);
+    assert.equal(all("limits-surface").length, 1);
+    assert.deepEqual(
+      all("limits-block").map((n) => attr(n, "data-agent")),
+      ["claude", "claude", "codex", "antigravity"],
+    );
+    assert.equal(all("limits-renew").length, 1);
+    // Every entry the engine reports is in use here: no line to Accounts.
+    assert.equal(all("limits-others").length, 0);
+
+    await act(async () => {
+      env.pressKey("Escape");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(all("limits-surface").length, 0);
+    assert.equal(limitCalls().length, 2);
+
+    // With the stress data (twelve more accounts no session runs on), the popover still lists only
+    // the four in use, then one line, with its button, pointing to Accounts for the others.
+    await store.send("demo-thread-idle", "limit stress");
+    await act(async () => {
+      for (let i = 0; i < 20; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+    assert.ok(store.getSnapshot().limits.length > 12);
+    assert.equal(all("limits-ring").length, 4);
+    await act(async () => {
+      env.dispatch(all("limits-row")[0], "click", { detail: 1 });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(
+      all("limits-block").map((n) => attr(n, "data-key")),
+      all("limits-ring").map((n) => attr(n, "data-key")),
+    );
+    assert.equal(all("limits-block").length, 4);
+    const others = all("limits-others");
+    assert.equal(others.length, 1);
+    assert.equal(
+      textOf(others[0]),
+      "The limits of your other accounts are on the Accounts page.Open Accounts",
+    );
+    assert.equal(all("limits-others-open").length, 1);
+  } finally {
+    await act(async () => root.unmount());
+    env.uninstall();
+    store.dispose();
+    demo.shutdown();
+  }
+});
+
+test("demo: limits.get answers the sample entries and a scripted `limit` line sends a limits-changed", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  const batches: Batch[] = [];
+  const unsubscribe = demo.subscribe((batch) => batches.push(batch));
+  try {
+    const { limits } = await demo.call("limits.get", {});
+    assert.deepEqual(
+      limits.map((e) => [e.agent, e.source, e.name, e.signedIn, e.stale]),
+      [
+        ["claude", "account", "Personal", true, false],
+        ["claude", "account", "Work", false, true],
+        ["codex", "cli", "Plus", true, false],
+        ["antigravity", "cli", undefined, true, true],
+      ],
+    );
+    assert.equal(limits[0].windows[0].usedPercent, 86);
+    assert.equal(limits[2].windows.length, 2);
+
+    await demo.call("thread.send", {
+      id: "demo-thread-idle",
+      clientMsgId: "limit-1",
+      text: "limit 91",
+    });
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const changed = batches
+      .flatMap((batch) => (Array.isArray(batch) ? batch : []))
+      .filter((env) => env.op === "limits-changed");
+    assert.equal(changed.length, 1);
+    const entry =
+      changed[0].op === "limits-changed" ? changed[0].limits : undefined;
+    assert.equal(entry?.accountId, "demo-account-personal");
+    assert.equal(entry?.windows[0].usedPercent, 91);
+    const after = await demo.call("limits.get", { refresh: true });
+    assert.equal(after.limits[0].windows[0].usedPercent, 91);
+
+    // Without the sample data, nothing has been read yet.
+    const bare = createDemoClient({ stepMs: 0, seed: false });
+    const fresh = await bare.call("limits.get", {});
+    assert.ok(fresh.limits.every((e) => e.windows.length === 0));
+    bare.shutdown();
+  } finally {
+    unsubscribe();
+    demo.shutdown();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Search, unread and thread actions (B6b)
+
+/**
+ * A scripted engine for the search, menu and rename tests, and the thread list or the whole page
+ * mounted on it with a clock the test moves.
+ */
+async function b6Harness(
+  options: {
+    page?: boolean;
+    search?: SessionsMethods["search"]["result"];
+    running?: boolean;
+    request?: { id: string; key: number };
+  } = {},
+) {
+  const p = makeProject("p1", "relay");
+  const threads = new Map<string, Thread>([
+    [
+      "t1",
+      makeThread("t1", p.id, {
+        title: "Fix the needle parser",
+        state: options.running ? "running" : "idle",
+      }),
+    ],
+    ["t2", makeThread("t2", p.id, { title: "Other thing", agent: "codex" })],
+    ["t3", makeThread("t3", p.id, { title: "Needle archive", archived: true })],
+  ]);
+  const message = (id: string, threadId: string, seq: number): Item => ({
+    id,
+    threadId,
+    seq,
+    turn: 1,
+    status: "completed",
+    type: "user-message",
+    text: `message ${id}`,
+    attachments: [],
+    createdAt: NOW - seq,
+    updatedAt: NOW - seq,
+  });
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const listeners = new Set<(batch: Batch) => void>();
+  let seq = 5;
+  const push = (thread: Thread) => {
+    threads.set(thread.id, thread);
+    seq += 1;
+    for (const listener of [...listeners])
+      listener([
+        { epoch: "e1", seq, prev: seq - 1, op: "thread-upsert", thread },
+      ]);
+  };
+  const client: SessionsClient = {
+    async call<M extends keyof SessionsMethods>(
+      method: M,
+      params: SessionsMethods[M]["params"],
+    ): Promise<SessionsMethods[M]["result"]> {
+      calls.push({ method, params });
+      const answer = (value: unknown) => value as SessionsMethods[M]["result"];
+      switch (method) {
+        case "state.get": {
+          const { archived } = params as { archived?: boolean };
+          return answer({
+            projects: [p],
+            threads: [...threads.values()].filter(
+              (t) => archived === true || !t.archived,
+            ),
+            cursor: { epoch: "e1", seq },
+          });
+        }
+        case "agents.get":
+          return answer({ agents: [makeAgent("claude"), makeAgent("codex")] });
+        case "search":
+          return answer(options.search ?? { threads: [], messages: [] });
+        case "thread.open": {
+          const { id, around } = params as { id: string; around?: string };
+          if (!threads.has(id))
+            throw new SessionsError("not-found", "Not found.");
+          return answer({
+            thread: threads.get(id),
+            items: around ? [message(around, id, 2)] : [message("last", id, 9)],
+            queued: [],
+            more: false,
+            ...(around ? { moreAfter: true } : {}),
+            cursor: { epoch: "e1", seq },
+          });
+        }
+        case "thread.update": {
+          const update = params as SessionsMethods["thread.update"]["params"];
+          const next = { ...threads.get(update.id)!, ...update };
+          push(next);
+          return answer({ thread: next });
+        }
+        case "thread.remove": {
+          const { id } = params as { id: string };
+          threads.delete(id);
+          seq += 1;
+          for (const listener of [...listeners])
+            listener([
+              { epoch: "e1", seq, prev: seq - 1, op: "thread-remove", id },
+            ]);
+          return answer({});
+        }
+        default:
+          return answer({});
+      }
+    },
+    addAttachment: () => Promise.reject(new Error("No images in this test.")),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+
+  const time = manualClock();
+  const { ThreadList } = await loadViews();
+  const { SessionsPage } = await import("../src/sessions/view/SessionsPage");
+  const env = mountRadixDom({ storage: makeStorage() });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const store = options.page
+    ? undefined
+    : createSessionsStore(client, { clock: time.clock });
+  if (store) await store.start();
+  const render = (threadRequest?: { id: string; key: number }) =>
+    act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          store
+            ? createElement(
+                SessionsProvider,
+                { store },
+                createElement(
+                  ThreadList as (
+                    p: ThreadListProps,
+                  ) => ReturnType<typeof ThreadList>,
+                  {},
+                ),
+              )
+            : createElement(SessionsPage, { client, threadRequest }),
+        ),
+      );
+    });
+  await render(options.request);
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+  await settle();
+  const all = (name: string, within: Fake = env.body) =>
+    collect(within).filter((n) => attr(n, "data-slot") === name);
+  const slot = (name: string, within: Fake = env.body) => all(name, within)[0];
+  const row = (title: string) =>
+    all("thread-row").find((n) => textOf(n).includes(title))!;
+  const key = async (node: Fake, init: Record<string, unknown>) => {
+    await act(async () => {
+      env.dispatch(node, "keydown", init);
+    });
+    await settle();
+  };
+  return {
+    env,
+    calls,
+    time,
+    all,
+    slot,
+    row,
+    key,
+    settle,
+    push,
+    async request(threadRequest: { id: string; key: number }) {
+      await render(threadRequest);
+      await settle();
+    },
+    header: () => {
+      const header = collect(env.body).find(
+        (n) => attr(n, "data-slot") === "thread-header",
+      );
+      return header
+        ? textOf(collect(header).find((n) => n.tagName === "h2")!)
+        : undefined;
+    },
+    methodCalls: (method: string) =>
+      calls.filter((c) => c.method === method).map((c) => c.params),
+    async type(field: Fake, value: string) {
+      await act(async () => {
+        Object.assign(field, { type: "text", value });
+        env.dispatch(field, "input");
+      });
+    },
+    menuItems: () =>
+      collect(env.body)
+        .filter((n) => attr(n, "role") === "menuitem")
+        .map((n) => textOf(n).trim()),
+    async choose(label: string) {
+      const item = collect(env.body).find(
+        (n) => attr(n, "role") === "menuitem" && textOf(n).trim() === label,
+      );
+      assert.ok(item, `${label} in the menu`);
+      await act(async () => {
+        env.dispatch(item, "click", { detail: 1 });
+      });
+      await settle();
+    },
+    async unmount() {
+      await act(async () => root.unmount());
+      env.uninstall();
+      store?.dispose();
+    },
+  };
+}
+
+test("search: title matches, then 'In messages' with the snippet's words in medium weight made of text nodes; markup in a snippet stays text; an archived match is tagged", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: ["t1", "t3"],
+      messages: [
+        {
+          threadId: "t2",
+          itemId: "i5",
+          snippet: "<b>needle</b> in <img src=x onerror=alert(1)> here",
+          at: NOW - 120_000,
+        },
+        {
+          threadId: "t1",
+          itemId: "i7",
+          snippet: "a NEEDLE and a needle",
+          at: NOW - 60_000,
+        },
+        {
+          threadId: "gone",
+          itemId: "i9",
+          snippet: "needle in a removed thread",
+          at: NOW,
+        },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    await h.type(field, "needle");
+    // Titles filter at once; the engine is asked 250 ms after the last key.
+    assert.deepEqual(h.methodCalls("search"), []);
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    assert.deepEqual(h.methodCalls("search"), [{ query: "needle" }]);
+
+    const titles = h.all("thread-row").map((n) => textOf(n));
+    assert.equal(titles.length, 2);
+    assert.match(titles[0], /Fix the needle parser/);
+    assert.match(titles[1], /Needle archive/);
+    assert.ok(
+      h.slot("archived-tag", h.all("thread-row")[1]),
+      "archived title match is tagged",
+    );
+
+    const section = h.slot("search-messages")!;
+    assert.equal(attr(section, "aria-label"), "In messages");
+    const rows = h.all("search-message-row");
+    assert.equal(rows.length, 2, "the removed thread's message is left out");
+    assert.match(textOf(rows[0]), /Other thing/);
+    const snippet = h.slot("search-snippet", rows[0])!;
+    assert.equal(
+      textOf(snippet),
+      "<b>needle</b> in <img src=x onerror=alert(1)> here",
+    );
+    assert.equal(
+      collect(snippet).filter((n) => n.tagName === "b" || n.tagName === "img")
+        .length,
+      0,
+      "no markup became elements",
+    );
+    const matches = h.all("search-match", rows[1]).map((n) => textOf(n));
+    assert.deepEqual(matches, ["NEEDLE", "needle"]);
+    for (const match of h.all("search-match")) {
+      assert.match(attr(match, "class") ?? "", /font-medium/);
+      assert.ok(
+        match.childNodes.every((child) => child.nodeType === 3),
+        "a match holds text only",
+      );
+    }
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: Enter on a message row opens its thread at that message; Down from the field reaches the rows; Esc clears the field and gives focus back", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: [],
+      messages: [
+        { threadId: "t2", itemId: "i5", snippet: "the haystack", at: NOW },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    const newSession = collect(h.env.body).find(
+      (n) => n.tagName === "button" && textOf(n).includes("New session"),
+    )!;
+    // Focus came from the New session button.
+    await act(async () => {
+      h.env.dispatch(field, "focusin", { relatedTarget: newSession });
+    });
+    await h.type(field, "haystack");
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    const messageRow = h.slot("search-message-row")!;
+    assert.ok(messageRow);
+    await h.key(field, { key: "ArrowDown" });
+    assert.equal(document.activeElement, messageRow as unknown as Element);
+
+    await h.key(messageRow, { key: "Enter" });
+    assert.deepEqual(h.methodCalls("thread.open").at(-1), {
+      id: "t2",
+      around: "i5",
+    });
+
+    await h.key(field, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: nothing found for the words names them", async () => {
+  const h = await b6Harness();
+  try {
+    await h.type(h.slot("thread-search")!, "zzzz");
+    assert.equal(
+      h.slot("search-nothing"),
+      undefined,
+      "not before the engine answered",
+    );
+    await act(async () => {
+      h.time.advance(250);
+    });
+    await h.settle();
+    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zzzz”");
+    // Two characters: titles only, so nothing found at once.
+    await h.type(h.slot("thread-search")!, "zq");
+    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zq”");
+    assert.deepEqual(h.methodCalls("search"), [{ query: "zzzz" }]);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("search: Esc from a title match or a message row clears the search and gives focus back to where it was before the search began", async () => {
+  const h = await b6Harness({
+    search: {
+      threads: ["t1"],
+      messages: [
+        { threadId: "t2", itemId: "i5", snippet: "a needle", at: NOW },
+      ],
+    },
+  });
+  try {
+    const field = h.slot("thread-search")!;
+    const newSession = collect(h.env.body).find(
+      (n) => n.tagName === "button" && textOf(n).includes("New session"),
+    )!;
+    const search = async () => {
+      await act(async () => {
+        h.env.dispatch(field, "focusin", { relatedTarget: newSession });
+      });
+      await h.type(field, "needle");
+      await act(async () => {
+        h.time.advance(250);
+      });
+      await h.settle();
+    };
+
+    // A title match: Down once, Esc.
+    await search();
+    await h.key(field, { key: "ArrowDown" });
+    const titleRow = h.row("Fix the needle parser");
+    assert.equal(document.activeElement, titleRow as unknown as Element);
+    await h.key(titleRow, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+
+    // A message row: Down twice, Esc. Coming back to the field from a row does not count as
+    // where the search began.
+    await search();
+    await h.key(field, { key: "ArrowDown" });
+    await h.key(h.row("Fix the needle parser"), { key: "ArrowDown" });
+    const messageRow = h.slot("search-message-row")!;
+    assert.equal(document.activeElement, messageRow as unknown as Element);
+    await act(async () => {
+      h.env.dispatch(field, "focusin", { relatedTarget: messageRow });
+    });
+    await h.key(messageRow, { key: "Escape" });
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-messages"), undefined);
+    assert.equal(document.activeElement, newSession as unknown as Element);
+
+    // Without a search, Esc on a row does nothing.
+    await h.key(h.row("Fix the needle parser"), { key: "Escape" });
+    assert.equal(h.all("thread-row").length, 2);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("row focus: the menu closed with Esc, the Remove dialog cancelled and an action on the row give focus back to the row; once the row is gone, to the row that took its place", async () => {
+  const h = await b6Harness();
+  try {
+    const focused = () =>
+      textOf(document.activeElement as unknown as Fake).trim();
+    // The menu, closed with Esc.
+    await h.key(h.row("Fix the needle parser"), {
+      key: "F10",
+      shiftKey: true,
+    });
+    assert.ok(h.menuItems().length > 0, "the menu opened");
+    await act(async () => {
+      h.env.pressKey("Escape");
+    });
+    await h.settle();
+    assert.equal(h.menuItems().length, 0, "the menu closed");
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // The Remove dialog, cancelled.
+    await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const dialog = h.slot("remove-thread-dialog")!;
+    const cancel = collect(dialog).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Cancel",
+    )!;
+    await act(async () => {
+      h.env.dispatch(cancel, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.equal(h.slot("remove-thread-dialog"), undefined);
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // An action that only changes the row.
+    await h.key(h.row("Other thing"), { key: "ContextMenu" });
+    await h.choose("Pin");
+    assert.match(focused(), /^Other thing/);
+
+    // Removed: focus goes to the row that took its place.
+    await h.key(h.row("Other thing"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const confirm = collect(h.slot("remove-thread-dialog")!).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+    )!;
+    await act(async () => {
+      h.env.dispatch(confirm, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.deepEqual(h.methodCalls("thread.remove"), [{ id: "t2" }]);
+    assert.equal(h.all("thread-row").length, 1);
+    assert.match(focused(), /^Fix the needle parser/);
+
+    // The last row removed: focus goes to the search field.
+    await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+    await h.choose("Remove");
+    const last = collect(h.slot("remove-thread-dialog")!).find(
+      (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+    )!;
+    await act(async () => {
+      h.env.dispatch(last, "click", { detail: 1 });
+    });
+    await h.settle();
+    assert.equal(h.all("thread-row").length, 0);
+    assert.equal(
+      document.activeElement,
+      h.slot("thread-search") as unknown as Element,
+    );
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("row menu: Shift+F10 or the menu key opens a thread row's menu; Mark as unread and Remove act on that row; the remove dialog names the thread and says a running turn is stopped first", async () => {
+  for (const running of [false, true]) {
+    const h = await b6Harness({ running });
+    try {
+      await h.key(h.row("Fix the needle parser"), {
+        key: "F10",
+        shiftKey: true,
+      });
+      assert.deepEqual(h.menuItems(), [
+        "Pin",
+        "Mark as unread",
+        "Archive",
+        "Remove",
+      ]);
+      await h.choose("Mark as unread");
+      assert.deepEqual(h.methodCalls("thread.update").at(-1), {
+        id: "t1",
+        unread: true,
+      });
+
+      await h.key(h.row("Fix the needle parser"), { key: "ContextMenu" });
+      assert.deepEqual(
+        h.menuItems(),
+        ["Pin", "Archive", "Remove"],
+        "already unread",
+      );
+      await h.choose("Remove");
+      const dialog = h.slot("remove-thread-dialog")!;
+      assert.ok(dialog, "the remove dialog opened");
+      assert.match(
+        textOf(dialog),
+        /This removes “Fix the needle parser” from Relay\. The session itself stays in Claude and can be continued again\./,
+      );
+      assert.equal(Boolean(h.slot("remove-running", dialog)), running);
+      if (running) {
+        assert.match(
+          textOf(h.slot("remove-running", dialog)!),
+          /The agent is working in it now: its turn is stopped first\./,
+        );
+      }
+      const confirm = collect(dialog).find(
+        (n) => n.tagName === "button" && textOf(n).trim() === "Remove",
+      )!;
+      assert.equal(attr(confirm, "data-variant"), "destructive");
+      await act(async () => {
+        h.env.dispatch(confirm, "click", { detail: 1 });
+      });
+      await h.settle();
+      assert.deepEqual(h.methodCalls("thread.remove"), [{ id: "t1" }]);
+    } finally {
+      await h.unmount();
+    }
+  }
+});
+
+test("rename in place: F2 on a row turns the header's title into a field; Enter saves, Esc cancels, an empty or too long title is refused", async () => {
+  const h = await b6Harness({ page: true });
+  try {
+    const field = () => h.slot("rename-field");
+    await h.key(h.row("Other thing"), { key: "F2" });
+    assert.ok(field(), "the title became a field");
+    assert.equal(
+      (field() as unknown as { value: string }).value,
+      "Other thing",
+    );
+
+    // Empty: refused, the field stays and says why.
+    await h.type(field()!, "   ");
+    await h.key(field()!, { key: "Enter" });
+    assert.ok(field());
+    assert.equal(textOf(h.slot("rename-error")!), "A title can’t be empty.");
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [],
+    );
+
+    // Over 120 characters (pasted around the field's own limit): refused.
+    await h.type(field()!, "x".repeat(300));
+    await h.key(field()!, { key: "Enter" });
+    assert.equal(
+      textOf(h.slot("rename-error")!),
+      "A title can be at most 120 characters.",
+    );
+
+    // Esc: unchanged.
+    await h.key(field()!, { key: "Escape" });
+    assert.equal(field(), undefined);
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [],
+    );
+
+    // Enter saves the trimmed title.
+    await h.key(h.row("Other thing"), { key: "F2" });
+    await h.type(field()!, "  Better name ");
+    await h.key(field()!, { key: "Enter" });
+    assert.equal(field(), undefined);
+    assert.deepEqual(
+      h.methodCalls("thread.update").filter((u) => "title" in (u as object)),
+      [{ id: "t2", title: "Better name" }],
+    );
+    assert.match(textOf(h.slot("thread-header")!), /Better name/);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("arriving from a notification: the page opens the thread it is asked for, on mount and while shown; an id that no longer exists leaves the page as it was", async () => {
+  const h = await b6Harness({ page: true, request: { id: "t2", key: 1 } });
+  try {
+    assert.equal(h.header(), "Other thing");
+    await h.request({ id: "t1", key: 2 });
+    assert.equal(h.header(), "Fix the needle parser");
+    // Gone: the thread that was open stays open.
+    await h.request({ id: "gone", key: 3 });
+    assert.equal(h.header(), "Fix the needle parser");
+    // The same thread asked for again with a new key is fine.
+    await h.request({ id: "t1", key: 4 });
+    assert.equal(h.header(), "Fix the needle parser");
+  } finally {
+    await h.unmount();
+  }
+  // On mount, an id that no longer exists opens the page as usual (no thread here).
+  const fresh = await b6Harness({
+    page: true,
+    request: { id: "gone", key: 1 },
+  });
+  try {
+    assert.equal(fresh.header(), undefined);
+    assert.ok(fresh.all("thread-row").length > 0);
+  } finally {
+    await fresh.unmount();
+  }
+});
+
+test("archiving the open thread from its row while archived threads are hidden moves the page to the next thread", async () => {
+  const h = await b6Harness({ page: true, request: { id: "t1", key: 1 } });
+  try {
+    assert.equal(h.header(), "Fix the needle parser");
+    await h.key(h.row("Fix the needle parser"), { key: "F10", shiftKey: true });
+    assert.ok(h.menuItems().includes("Rename"), "the page's rows can rename");
+    await h.choose("Archive");
+    assert.equal(h.header(), "Other thing");
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("demo: thread.focus keeps a thread in view from being marked unread; search finds titles and messages, archived ones too; thread.open answers the page around an item and after one", async () => {
+  const demo = createDemoClient({ stepMs: 0, seed: false });
+  const unsubscribe = demo.subscribe(() => {});
+  try {
+    const { project } = await demo.call("project.add", {
+      path: "/tmp/demo-b6",
+    });
+    const make = (title: string) =>
+      demo.call("thread.create", {
+        projectId: project.id,
+        agent: "claude",
+        access: "edit",
+        title,
+      });
+    const { thread: seen } = await make("Seen");
+    const { thread: away } = await make("Away");
+    const run = async (id: string, text: string) => {
+      await demo.call("thread.send", {
+        id,
+        clientMsgId: `m-${id}-${text}`,
+        text,
+      });
+      for (let i = 0; i < 50; i++) {
+        const { thread } = await demo.call("thread.open", { id });
+        if (thread.state === "idle") return thread;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error("the turn did not end");
+    };
+    await demo.call("thread.focus", { id: seen.id });
+    assert.equal((await run(seen.id, "say a needle here")).unread, false);
+    assert.equal((await run(away.id, "say hay")).unread, true);
+    await demo.call("thread.focus", { id: null });
+    assert.equal((await run(seen.id, "say more")).unread, true);
+
+    await demo.call("thread.update", {
+      id: away.id,
+      archived: true,
+      title: "Needle notes",
+    });
+    const found = await demo.call("search", { query: "NEEDLE" });
+    assert.deepEqual(found.threads, [away.id]);
+    assert.ok(found.messages.length >= 1);
+    assert.ok(
+      found.messages.every((m) => m.snippet.toLowerCase().includes("needle")),
+    );
+    assert.deepEqual((await demo.call("search", { query: "ne" })).messages, []);
+
+    // A long thread: the page around its first message, then the page after it.
+    await run(
+      seen.id,
+      Array.from({ length: 30 }, (_, k) => `say line ${k}`).join("\n"),
+    );
+    const first = (await demo.call("thread.open", { id: seen.id, limit: 500 }))
+      .items[0];
+    const around = await demo.call("thread.open", {
+      id: seen.id,
+      around: first.id,
+      limit: 10,
+    });
+    assert.equal(around.items[0].id, first.id);
+    assert.equal(around.more, false);
+    assert.equal(around.moreAfter, true);
+    const after = await demo.call("thread.open", {
+      id: seen.id,
+      after: around.items.at(-1)!.seq,
+      limit: 10,
+    });
+    assert.equal(after.items[0].seq, around.items.at(-1)!.seq + 1);
+    await assert.rejects(
+      demo.call("thread.open", { id: seen.id, around: "missing" }),
+      (error) => error instanceof SessionsError && error.code === "invalid",
+    );
+  } finally {
+    unsubscribe();
+    demo.shutdown();
   }
 });

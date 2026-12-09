@@ -1193,7 +1193,8 @@ test("G3 #4: dialog action errors stay inside the dialog; non-dialog action erro
       });
     };
 
-    // 1. Rename dialog failure stays open and displays polite error INSIDE the dialog (not timeline or dock).
+    // 1. Rename happens in place in the header: a refused title keeps the field and says why in
+    // the header (not in the timeline or the dock).
     await openHeaderMenu();
     const renameMenuItem = find(
       env.body,
@@ -1204,22 +1205,25 @@ test("G3 #4: dialog action errors stay inside the dialog; non-dialog action erro
       env.dispatch(renameMenuItem, "click", { detail: 1 });
     });
 
-    const renameDialog = () =>
-      find(env.body, (n) => attr(n, "role") === "dialog");
-    assert.ok(renameDialog(), "Rename dialog opened");
-
-    const renameForm = find(renameDialog()!, (n) => n.tagName === "form")!;
+    const renameField = () =>
+      find(env.rootEl, (n) => attr(n, "data-slot") === "rename-field");
+    assert.ok(renameField(), "the title became a field");
     await act(async () => {
-      env.dispatch(renameForm, "submit");
+      // React reads a field's `type` to know it is a text field; the fake DOM sets no property.
+      Object.assign(renameField()!, { type: "text", value: "Renamed thread" });
+      env.dom.dispatch(renameField()!, "input");
+    });
+    await act(async () => {
+      env.dom.dispatch(renameField()!, "keydown", { key: "Enter" });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    assert.ok(renameDialog(), "Rename dialog stays open after failure");
+    assert.ok(renameField(), "the field stays after the engine refused");
     const renameErr = find(
-      renameDialog()!,
-      (n) => attr(n, "data-slot") === "rename-dialog-error",
+      env.rootEl,
+      (n) => attr(n, "data-slot") === "rename-error",
     );
-    assert.ok(renameErr, "error shown inside rename dialog");
+    assert.ok(renameErr, "error shown in the header");
     assert.equal(textOf(renameErr), "Title cannot be saved.");
     assert.equal(attr(renameErr, "role"), "status");
     assert.doesNotMatch(
@@ -1242,15 +1246,11 @@ test("G3 #4: dialog action errors stay inside the dialog; non-dialog action erro
       "exactly one polite live-region announcement for rename error",
     );
 
-    // Close rename dialog, then test Remove dialog failure.
-    const cancelRename = find(
-      renameDialog()!,
-      (n) => n.tagName === "button" && textOf(n).trim() === "Cancel",
-    )!;
+    // Esc closes the field unchanged, then Remove's dialog fails.
     await act(async () => {
-      env.dispatch(cancelRename, "click", { detail: 1 });
+      env.dom.dispatch(renameField()!, "keydown", { key: "Escape" });
     });
-    assert.equal(renameDialog(), undefined, "Rename dialog closed");
+    assert.equal(renameField(), undefined, "the field closed");
 
     await openHeaderMenu();
     const removeMenuItem = find(

@@ -17,6 +17,16 @@ export {
   type StoreClock,
 } from "./changes";
 export { type ExternalController, type ExternalList } from "./external";
+export { UNREAD_CLEAR_MS } from "./focus";
+export { JUMP_MAX_PAGES } from "./jump";
+export {
+  SEARCH_DELAY_MS,
+  SEARCH_MAX_CHARS,
+  SEARCH_MIN_CHARS,
+  searchWords,
+  type SearchState,
+} from "./search";
+export { LIMITS_REFRESH_MS, limitsKey } from "./limits";
 export {
   IMAGE_CACHE_BYTES,
   type ImageCache,

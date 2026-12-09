@@ -13,6 +13,7 @@ import type {
   AgentInfo,
   Cursor,
   Item,
+  Limits,
   Message,
   Model,
   Project,
@@ -25,6 +26,7 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import {
+  LIMITS_REFRESH_MS,
   SessionsProvider,
   createSessionsStore,
   useSessions,
@@ -2019,6 +2021,560 @@ test("continue elsewhere: the imported thread joins the list even before (or wit
       ["t-imported"],
     );
     assert.equal(state.openThreadId, "t-imported");
+  } finally {
+    store.dispose();
+  }
+});
+
+// Limits (B5b)
+
+function limitsEntry(
+  accountId: string,
+  usedPercent: number,
+  overrides: Partial<Limits> = {},
+): Limits {
+  return {
+    agent: "claude",
+    source: "account",
+    accountId,
+    name: accountId,
+    signedIn: true,
+    windows: [{ id: "five-hour", label: "5-hour", usedPercent }],
+    asOf: 1000,
+    stale: false,
+    ...overrides,
+  };
+}
+
+function limitsScript() {
+  const script = scriptedClient();
+  script.on("state.get", () => ({
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("limits.get", () => ({
+    limits: [limitsEntry("a1", 10), limitsEntry("a2", 20)],
+  }));
+  return {
+    script,
+    limitCalls: () =>
+      script.calls
+        .filter((call) => call.method === "limits.get")
+        .map((call) => call.params),
+  };
+}
+
+test("limits: the page loads what is known without a refresh, a limits-changed operation updates its entry, and a malformed answer reads as none", async () => {
+  const run = limitsScript();
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    await store.start();
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.accountId),
+      ["a1", "a2"],
+    );
+
+    // The operation replaces its own entry and keeps the order; a new entry joins at the end.
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 91, { stale: true }),
+      },
+      {
+        epoch: "e1",
+        seq: 7,
+        op: "limits-changed",
+        limits: { agent: "codex", source: "cli", windows: [], stale: false },
+      },
+    ]);
+    const after = store.getSnapshot();
+    assert.deepEqual(
+      after.limits.map((e) => [
+        e.agent,
+        e.accountId,
+        e.windows[0]?.usedPercent,
+      ]),
+      [
+        ["claude", "a1", 10],
+        ["claude", "a2", 91],
+        ["codex", undefined, undefined],
+      ],
+    );
+    assert.equal(after.limits[1].stale, true);
+    assert.deepEqual(after.cursor, { epoch: "e1", seq: 7 });
+    // An operation already seen is not applied twice.
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 7,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 5),
+      },
+    ]);
+    assert.equal(store.getSnapshot().limits[1].windows[0].usedPercent, 91);
+
+    // An answer without a list (an engine before B5a, or a scripted `{}`) reads as no entries.
+    run.script.on(
+      "limits.get",
+      () => ({}) as SessionsMethods["limits.get"]["result"],
+    );
+    assert.deepEqual(await store.loadLimits(), []);
+    assert.deepEqual(store.getSnapshot().limits, []);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits: an operation that arrives while a request is on its way is not undone by the older answer", async () => {
+  const run = limitsScript();
+  let release: () => void = () => {};
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    await store.start();
+    await flush();
+    run.script.on(
+      "limits.get",
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              limits: [limitsEntry("a1", 10), limitsEntry("a2", 20)],
+            });
+        }),
+    );
+    const loading = store.loadLimits();
+    await flush();
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        op: "limits-changed",
+        limits: limitsEntry("a2", 77),
+      },
+    ]);
+    release();
+    await loading;
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.windows[0].usedPercent),
+      [10, 77],
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("limits: a refresh is asked for only while the popover is open, at most every 5 minutes, and never after it closes", async () => {
+  const run = limitsScript();
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  try {
+    await store.start();
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    // Nothing runs while the popover is closed, however long the page stays open.
+    time.advance(60 * 60_000);
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    assert.equal(time.pending(), 0);
+
+    // Opening asks at once, then every 5 minutes while it stays open.
+    store.setLimitsOpen(true);
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}, { refresh: true }]);
+    time.advance(LIMITS_REFRESH_MS - 1);
+    await flush();
+    assert.equal(run.limitCalls().length, 2);
+    time.advance(1);
+    await flush();
+    assert.deepEqual(run.limitCalls().slice(2), [{ refresh: true }]);
+
+    // Closed, the timer goes; opened again within 5 minutes of the last refresh, it waits.
+    store.setLimitsOpen(false);
+    assert.equal(time.pending(), 0);
+    time.advance(2 * 60_000);
+    store.setLimitsOpen(true);
+    await flush();
+    assert.equal(run.limitCalls().length, 3);
+    time.advance(3 * 60_000);
+    await flush();
+    assert.deepEqual(run.limitCalls().slice(3), [{ refresh: true }]);
+
+    // A failed refresh keeps what is known and is not tried again before its time.
+    run.script.on("limits.get", () => {
+      throw new SessionsError("internal", "agy usage did not answer");
+    });
+    time.advance(LIMITS_REFRESH_MS);
+    await flush();
+    assert.equal(run.limitCalls().length, 5);
+    assert.equal(store.getSnapshot().limits.length, 2);
+    time.advance(LIMITS_REFRESH_MS - 1);
+    await flush();
+    assert.equal(run.limitCalls().length, 5);
+
+    // A stopped store keeps no timer.
+    store.dispose();
+    assert.equal(time.pending(), 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Search, focus and unread (B6b)
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function b6Script(threads: Thread[] = []) {
+  const script = scriptedClient();
+  const p1 = makeProject("p1");
+  const all = threads.length
+    ? threads
+    : [
+        makeThread("t1", "p1", { unread: true }),
+        makeThread("t2", "p1", { unread: true }),
+      ];
+  script.on("state.get", ({ archived }) => ({
+    projects: [p1],
+    threads: all.filter((t) => archived === true || !t.archived),
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.open", ({ id }) => ({
+    thread: all.find((t) => t.id === id)!,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.focus", () => ({}));
+  const updates: SessionsMethods["thread.update"]["params"][] = [];
+  script.on("thread.update", (params) => {
+    updates.push(params);
+    return { thread: { ...all.find((t) => t.id === params.id)!, ...params } };
+  });
+  return {
+    script,
+    updates,
+    focusCalls: () =>
+      script.calls
+        .filter((call) => call.method === "thread.focus")
+        .map((call) => (call.params as { id: string | null }).id),
+  };
+}
+
+test("search: under three characters asks nothing; the engine is asked 250 ms after the last key; an older answer never replaces a newer one, and one after the field was cleared is dropped", async () => {
+  const run = b6Script([
+    makeThread("t1", "p1"),
+    makeThread("t9", "p1", { title: "Old notes", archived: true }),
+  ]);
+  const pending = new Map<
+    string,
+    (answer: SessionsMethods["search"]["result"]) => void
+  >();
+  run.script.on(
+    "search",
+    ({ query }) =>
+      new Promise((resolve) => {
+        pending.set(query, resolve);
+      }),
+  );
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  const searches = () =>
+    run.script.calls
+      .filter((call) => call.method === "search")
+      .map((call) => (call.params as { query: string }).query);
+  try {
+    store.setSearchQuery("ne");
+    time.advance(1000);
+    assert.deepEqual(searches(), [], "two characters search titles only");
+    assert.equal(store.getSnapshot().search.status, "idle");
+
+    // Typing on: one request, 250 ms after the last key, with the trimmed words.
+    store.setSearchQuery("nee");
+    time.advance(200);
+    store.setSearchQuery(" need ");
+    time.advance(249);
+    assert.deepEqual(searches(), []);
+    assert.equal(store.getSnapshot().search.status, "waiting");
+    time.advance(1);
+    assert.deepEqual(searches(), ["need"]);
+
+    // A newer request is sent before the older one answers; the older answer arrives last.
+    store.setSearchQuery("needle");
+    time.advance(250);
+    assert.deepEqual(searches(), ["need", "needle"]);
+    pending.get("needle")!({
+      threads: [],
+      messages: [{ threadId: "t1", itemId: "i2", snippet: "a needle", at: 2 }],
+    });
+    await settle();
+    pending.get("need")!({
+      threads: [],
+      messages: [{ threadId: "t1", itemId: "i1", snippet: "old need", at: 1 }],
+    });
+    await settle();
+    let found = store.getSnapshot().search;
+    assert.equal(found.status, "ready");
+    assert.equal(found.answered, "needle");
+    assert.deepEqual(
+      found.messages.map((m) => m.itemId),
+      ["i2"],
+      "the older answer did not replace the newer one",
+    );
+
+    // An archived title match the list does not hold is read by id.
+    store.setSearchQuery("notes");
+    time.advance(250);
+    pending.get("notes")!({ threads: ["t9"], messages: [] });
+    await settle();
+    await settle();
+    found = store.getSnapshot().search;
+    assert.deepEqual(found.threads, ["t9"]);
+    assert.equal(found.extra.t9?.archived, true);
+
+    // Cleared while a request is out: its answer is dropped.
+    store.setSearchQuery("haystack");
+    time.advance(250);
+    store.setSearchQuery("");
+    pending.get("haystack")!({
+      threads: [],
+      messages: [{ threadId: "t1", itemId: "i3", snippet: "hay", at: 3 }],
+    });
+    await settle();
+    found = store.getSnapshot().search;
+    assert.equal(found.status, "idle");
+    assert.deepEqual(found.messages, []);
+
+    // A query longer than 200 characters goes out cut to 200.
+    store.setSearchQuery("q".repeat(260));
+    time.advance(250);
+    assert.equal(searches().at(-1)?.length, 200);
+
+    // A failed search says so and leaves no results.
+    run.script.on("search", () => {
+      throw new SessionsError("invalid", "Unknown method: search.");
+    });
+    store.setSearchQuery("needles");
+    time.advance(250);
+    await settle();
+    found = store.getSnapshot().search;
+    assert.equal(found.status, "error");
+    assert.equal(found.error, "Unknown method: search.");
+
+    // A stopped store keeps no timer.
+    store.setSearchQuery("needles again");
+    store.dispose();
+    assert.equal(time.pending(), 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("focus: the engine is told the thread in view on open, null on leaving it, null while hidden and the thread again when shown; null when the store stops", async () => {
+  const run = b6Script();
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  try {
+    assert.deepEqual(run.focusCalls(), [], "nothing open: nothing said");
+    await store.openThread("t1");
+    assert.deepEqual(run.focusCalls(), ["t1"]);
+    await store.openThread("t2");
+    assert.deepEqual(run.focusCalls(), ["t1", "t2"]);
+    store.closeThread();
+    assert.deepEqual(run.focusCalls(), ["t1", "t2", null]);
+    await store.openThread("t1");
+    store.setVisible(false);
+    store.setVisible(false);
+    store.setVisible(true);
+    assert.deepEqual(run.focusCalls(), ["t1", "t2", null, "t1", null, "t1"]);
+    // A resync says it again (the engine may hold a new subscription).
+    await store.resync();
+    assert.deepEqual(run.focusCalls().slice(6), ["t1"]);
+    store.dispose();
+    assert.deepEqual(run.focusCalls().slice(7), [null]);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("unread: the thread in view is marked read after a second, not before; leaving it or hiding the page first keeps it unread; Mark as unread is kept while it stays in view", async () => {
+  const run = b6Script();
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  try {
+    await store.openThread("t1");
+    time.advance(999);
+    assert.deepEqual(run.updates, []);
+    time.advance(1);
+    assert.deepEqual(run.updates, [{ id: "t1", unread: false }]);
+
+    // Left before its second: t2 stays unread.
+    await store.openThread("t2");
+    time.advance(600);
+    store.closeThread();
+    time.advance(2000);
+    assert.equal(run.updates.length, 1);
+
+    // Hidden before its second: stays unread until shown again for a second.
+    await store.openThread("t2");
+    time.advance(600);
+    store.setVisible(false);
+    time.advance(2000);
+    assert.equal(run.updates.length, 1);
+    store.setVisible(true);
+    time.advance(999);
+    assert.equal(run.updates.length, 1);
+    time.advance(1);
+    assert.deepEqual(run.updates[1], { id: "t2", unread: false });
+
+    // Marked unread by hand while in view: kept, however long it stays.
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        op: "thread-upsert",
+        thread: makeThread("t2", "p1", { unread: false }),
+      },
+    ]);
+    await store.markUnread("t2");
+    assert.deepEqual(run.updates[2], { id: "t2", unread: true });
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 7,
+        op: "thread-upsert",
+        thread: makeThread("t2", "p1", { unread: true }),
+      },
+    ]);
+    time.advance(5000);
+    assert.equal(run.updates.length, 3);
+    assert.equal(time.pending(), 0, "no timer runs while nothing changes");
+  } finally {
+    store.dispose();
+  }
+});
+
+test("open at an item: the page around it; an engine that refuses `around` gets the newest page and earlier pages until the item is there, at most ten; Show later reaches the newest; newer live items wait for it", async () => {
+  const script = scriptedClient();
+  const p1 = makeProject("p1");
+  const t1 = makeThread("t1", "p1");
+  const message = (seq: number): Item => ({
+    id: `i${seq}`,
+    threadId: "t1",
+    seq,
+    turn: 1,
+    status: "completed",
+    type: "user-message",
+    text: `message ${seq}`,
+    attachments: [],
+    createdAt: seq,
+    updatedAt: seq,
+  });
+  const all = Array.from({ length: 50 }, (_, k) => message(k + 1));
+  script.on("state.get", () => ({
+    projects: [p1],
+    threads: [t1],
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.focus", () => ({}));
+  let refuseAround = false;
+  const PAGE = 4;
+  script.on("thread.open", (params) => {
+    const base = { thread: t1, queued: [], cursor: { epoch: "e1", seq: 5 } };
+    if (params.around !== undefined) {
+      if (refuseAround)
+        throw new SessionsError("invalid", "unknown field `around`");
+      const at = all.findIndex((i) => i.id === params.around);
+      const start = Math.max(0, at - 1);
+      const end = Math.min(all.length, start + PAGE);
+      return {
+        ...base,
+        items: all.slice(start, end),
+        more: start > 0,
+        moreAfter: end < all.length,
+      };
+    }
+    if (params.after !== undefined) {
+      const newer = all.filter((i) => i.seq > params.after!);
+      return {
+        ...base,
+        items: newer.slice(0, PAGE),
+        more: true,
+        moreAfter: newer.length > PAGE,
+      };
+    }
+    const older = all.filter(
+      (i) => params.before === undefined || i.seq < params.before,
+    );
+    return { ...base, items: older.slice(-PAGE), more: older.length > PAGE };
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    await store.openThreadAt("t1", "i10");
+    let open = store.getSnapshot().openThread!;
+    assert.deepEqual(
+      open.items.map((i) => i.id),
+      ["i9", "i10", "i11", "i12"],
+    );
+    assert.equal(open.moreAfter, true);
+    assert.deepEqual(
+      open.jump && { itemId: open.jump.itemId, found: open.jump.found },
+      { itemId: "i10", found: true },
+    );
+
+    // A live item newer than the window is not drawn after it (it comes with Show later).
+    script.push([
+      { epoch: "e1", seq: 6, op: "item-upsert", item: message(51) },
+    ]);
+    assert.equal(store.getSnapshot().openThread!.items.length, 4);
+
+    await store.loadLater();
+    open = store.getSnapshot().openThread!;
+    assert.deepEqual(open.items.map((i) => i.id).slice(-4), [
+      "i13",
+      "i14",
+      "i15",
+      "i16",
+    ]);
+    assert.equal(open.moreAfter, true);
+
+    // Refused: newest page, then earlier pages until the item is there.
+    refuseAround = true;
+    await store.openThreadAt("t1", "i40");
+    open = store.getSnapshot().openThread!;
+    assert.ok(open.items.some((i) => i.id === "i40"));
+    assert.equal(open.jump?.itemId, "i40");
+    assert.equal(open.jump?.found, true);
+    assert.equal(open.moreAfter, false);
+
+    // Further back than ten pages: opens at the nearest loaded item.
+    const before = script.calls.filter(
+      (c) => c.method === "thread.open",
+    ).length;
+    await store.openThreadAt("t1", "i1");
+    open = store.getSnapshot().openThread!;
+    const pages =
+      script.calls.filter((c) => c.method === "thread.open").length - before;
+    assert.equal(
+      pages,
+      1 + 1 + 10,
+      "around, the newest page, ten earlier pages",
+    );
+    assert.equal(open.jump?.found, false);
+    assert.equal(open.jump?.itemId, open.items[0].id);
   } finally {
     store.dispose();
   }

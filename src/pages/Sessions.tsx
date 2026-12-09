@@ -1,5 +1,5 @@
-import { useContext, useMemo, useRef } from "react";
-import type { Destination } from "@/app/routes";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { routeHash, sessionsThread, type Destination } from "@/app/routes";
 import { RelayContext } from "@/data/relay-context";
 import { inTauri } from "@/data/tauri-bridge";
 import { api } from "@/data/useRelay";
@@ -8,13 +8,43 @@ import {
   createTauriClient,
   homeDirFromDiagnostics,
 } from "@/sessions/client/tauri";
-import { SessionsPage } from "@/sessions/view/SessionsPage";
+import { SessionsPage, type ThreadRequest } from "@/sessions/view/SessionsPage";
+
+/**
+ * The thread `#/oturumlar/<thread id>` names (a notification's click), handed to the page once:
+ * the address goes back to the page's own, so the same notification clicked again opens it again.
+ */
+function useThreadAddress(): ThreadRequest | undefined {
+  const [request, setRequest] = useState<ThreadRequest | undefined>(() => {
+    const id = sessionsThread(window.location.hash);
+    return id ? { id, key: 1 } : undefined;
+  });
+  useEffect(() => {
+    let key = 1;
+    const settle = () => {
+      if (sessionsThread(window.location.hash))
+        history.replaceState(history.state, "", routeHash("oturumlar"));
+    };
+    const read = () => {
+      const id = sessionsThread(window.location.hash);
+      if (!id) return;
+      key += 1;
+      setRequest({ id, key });
+      settle();
+    };
+    settle();
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+  return request;
+}
 
 export function Sessions({ go }: { go: (page: Destination) => void }) {
   const relay = useContext(RelayContext);
   const homeDir = homeDirFromDiagnostics(relay?.data?.diagnostics);
   const homeDirRef = useRef(homeDir);
   homeDirRef.current = homeDir;
+  const threadRequest = useThreadAddress();
 
   const client = useMemo(() => {
     if (
@@ -28,5 +58,5 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
     }
     return createTauriClient(api, go, { homeDir: () => homeDirRef.current });
   }, [go]);
-  return <SessionsPage client={client} />;
+  return <SessionsPage client={client} threadRequest={threadRequest} />;
 }
