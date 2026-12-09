@@ -1,5 +1,10 @@
 //! `relay __sessions-dev`: hidden development server exposing the sessions engine over loopback
 //! HTTP for plain-browser UI work and end-to-end tests.
+//!
+//! With `--phone <built page folder>` it also serves the engine as a paired phone reaches it: a
+//! second loopback listener behind the device gate ([`DeviceGate`], loopback names only), with the
+//! phone page's files from the build's list ([`ListedAssets`]) and the paired devices' files in
+//! `<data>/devices`. It prints `sessions-dev-phone <url> <devices folder>` after its first line.
 
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -7,7 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use relay_agents::assets::NoAssets;
+use relay_agents::assets::{Assets, ListedAssets, NoAssets};
+use relay_agents::devices::{DeviceFiles, DeviceGate};
 use relay_agents::engine::{Accounts, DefaultPolicy, Engine, NoAccounts, RelayAccounts};
 use relay_agents::http::{Gate, Stopper, TokenGate, serve};
 use relay_agents::providers::{self, InstalledOptions};
@@ -21,7 +27,7 @@ use crate::errors::CliResult;
 use crate::io::{CliError, exit};
 
 const FAKE_STEP: Duration = Duration::from_millis(150);
-const USAGE: &str = "Usage: relay __sessions-dev --data <folder> [--port <n>] [--fake]";
+const USAGE: &str = "Usage: relay __sessions-dev --data <folder> [--port <n>] [--fake] [--phone <built page folder>]";
 
 fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -113,6 +119,11 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
             })?,
         };
     let fake = flags.truthy("fake");
+    let phone_page = flags
+        .str("phone")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dir| resolve_path(Path::new(dir), &run.io.cwd));
 
     let relay_data = resolve_path(&cli_paths(&run.io.env).data, &run.io.cwd);
     let data_dir = resolve_path(Path::new(data_arg), &run.io.cwd);
@@ -179,16 +190,68 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
         "sessions-dev http://127.0.0.1:{actual_port} {token}"
     ));
 
-    // The token gate never answers the phone page's files: there are none to serve.
+    // The phone's side: its own loopback listener behind the device gate, stopped with the rest.
+    let phone = match &phone_page {
+        Some(page) => Some(start_phone(&engine, &data_dir, page, stop.clone())?),
+        None => None,
+    };
+    if let Some((url, devices, _)) = &phone {
+        run.io
+            .out(&format!("sessions-dev-phone {url} {}", devices.display()));
+    }
+
+    // The token gate never answers the phone page's files.
     let served = serve(
         Arc::clone(&engine),
         gate,
         Arc::new(NoAssets),
         listener,
-        stop,
+        stop.clone(),
     );
+    stop.stop();
+    if let Some((_, _, thread)) = phone {
+        let _ = thread.join();
+    }
     run.io.signal(None);
     engine.shutdown();
     served?;
     Ok(exit::OK)
+}
+
+/// Serves `engine` to paired phones on a free loopback port behind the device gate, with the
+/// phone page's files from the built page in `page` (none when it was built without the phone's
+/// entry: the page then answers 404, and says so). The address, the devices' folder and the
+/// server's thread.
+fn start_phone(
+    engine: &Arc<Engine>,
+    data_dir: &Path,
+    page: &Path,
+    stop: Stopper,
+) -> CliResult<(
+    String,
+    PathBuf,
+    std::thread::JoinHandle<std::io::Result<()>>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
+        CliError::new(
+            format!("Could not listen on 127.0.0.1 for phones: {err}"),
+            exit::FAILED,
+        )
+    })?;
+    let port = listener.local_addr()?.port();
+    let devices = data_dir.join("devices");
+    let gate = DeviceGate::new(engine, DeviceFiles::new(&devices, LockBy::Cli), port, None)?;
+    let assets: Arc<dyn Assets> = match ListedAssets::from_dir(page) {
+        Ok(assets) => Arc::new(assets),
+        Err(err) => {
+            eprintln!("No phone page to serve from {}: {err}", page.display());
+            Arc::new(NoAssets)
+        }
+    };
+    let engine = Arc::clone(engine);
+    let gate: Arc<dyn Gate> = Arc::new(gate);
+    let thread = std::thread::Builder::new()
+        .name("sessions-dev-phone".into())
+        .spawn(move || serve(engine, gate, assets, listener, stop))?;
+    Ok((format!("http://127.0.0.1:{port}"), devices, thread))
 }

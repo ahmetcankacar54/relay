@@ -3193,3 +3193,58 @@ test("an answered approval that comes back cancelled with no decision is noted a
     store.dispose();
   }
 });
+
+test("a phone's view: a project closed to phones goes with all its threads at once, the open one too, also when their own removals do not come", async () => {
+  const script = scriptedClient();
+  const open = makeProject("p-open", "open");
+  const closing = makeProject("p-closing", "closing");
+  const kept = makeThread("t-kept", "p-open", { title: "Kept" });
+  const first = makeThread("t-first", "p-closing", { title: "First" });
+  const second = makeThread("t-second", "p-closing", { title: "Second" });
+  script.on("state.get", () => ({
+    projects: [open, closing],
+    threads: [kept, first, second],
+    cursor: { epoch: "e1", seq: 10 },
+  }));
+  script.on("thread.open", () => ({
+    thread: first,
+    items: [],
+    queued: [],
+    more: false,
+    cursor: { epoch: "e1", seq: 10 },
+  }));
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    await store.openThread("t-first");
+    assert.equal(store.getSnapshot().openThread?.id, "t-first");
+
+    // The engine tells a device the project left its view (engine/projects.rs sends each thread's
+    // removal first; here they never come).
+    script.push([
+      { epoch: "e1", seq: 11, prev: 10, op: "project-remove", id: "p-closing" },
+    ]);
+    const state = store.getSnapshot();
+    assert.deepEqual(
+      state.projects.map((p) => p.id),
+      ["p-open"],
+    );
+    assert.deepEqual(
+      state.threads.map((t) => t.id),
+      ["t-kept"],
+    );
+    assert.equal(state.openThreadId, undefined);
+    assert.equal(state.openThread, undefined);
+    assert.deepEqual(state.cursor, { epoch: "e1", seq: 11 });
+
+    // The engine's own order (each thread's removal, then the project's) ends the same.
+    script.push([
+      { epoch: "e1", seq: 12, prev: 11, op: "thread-remove", id: "t-kept" },
+      { epoch: "e1", seq: 13, prev: 12, op: "project-remove", id: "p-open" },
+    ]);
+    assert.deepEqual(store.getSnapshot().projects, []);
+    assert.deepEqual(store.getSnapshot().threads, []);
+  } finally {
+    store.dispose();
+  }
+});

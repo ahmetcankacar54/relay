@@ -85,7 +85,7 @@ function LimitsBlock({
           <p className="text-xs text-warn-foreground">
             {t("sessions.limits.signInEnded")}
           </p>
-          {onOpenAccounts && (
+          {onOpenAccounts ? (
             <Button
               type="button"
               variant="outline"
@@ -95,6 +95,13 @@ function LimitsBlock({
             >
               {t("sessions.limits.renewInAccounts")}
             </Button>
+          ) : (
+            <p
+              data-slot="limits-renew-mac"
+              className="text-xs text-muted-foreground"
+            >
+              {t("sessions.limits.renewOnMac")}
+            </p>
           )}
         </div>
       )}

@@ -13,6 +13,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useI18n } from "@/data/i18n";
+import { strictStyles } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import {
   modelsCacheKey,
@@ -45,6 +46,8 @@ export interface NewSessionViewProps {
   effectiveProjectId: string;
   onSelectProject: (projectId: string) => void;
   canPickFolder: boolean;
+  /** The page runs on a paired phone: a project is opened to phones on the Mac, not added here. */
+  device?: boolean;
   onAddProject: () => void;
   draftState: ThreadDraftState;
   activeComposerRef: RefObject<HTMLTextAreaElement | null>;
@@ -71,6 +74,7 @@ export function NewSessionView({
   effectiveProjectId,
   onSelectProject,
   canPickFolder,
+  device = false,
   onAddProject,
   draftState,
   activeComposerRef,
@@ -165,7 +169,15 @@ export function NewSessionView({
                 )
               }
             >
-              {t("sessions.noProjects")}
+              {device
+                ? t("sessions.phone.noProjects", {
+                    path: [
+                      t("common.settings"),
+                      t("settings.phone.title"),
+                      t("settings.phone.projects"),
+                    ].join(" → "),
+                  })
+                : t("sessions.noProjects")}
             </EmptyState>
           ) : (
             <>
@@ -176,48 +188,85 @@ export function NewSessionView({
                 >
                   {t("sessions.project")}
                 </label>
-                <Select
-                  value={effectiveProjectId}
-                  disabled={creating || projects.length === 0}
-                  onValueChange={(nextValue) => {
-                    if (nextValue === ADD_PROJECT_VALUE) {
-                      onAddProject();
-                      return;
-                    }
-                    onSelectProject(nextValue);
-                  }}
-                >
-                  <SelectTrigger
+                {strictStyles() ? (
+                  // Radix's select adds a `<style>` element, which the phone page's policy
+                  // refuses: there the phone's own picker chooses the project.
+                  <select
                     id="sessions-new-project"
-                    size="sm"
-                    aria-label={t("sessions.project")}
                     data-slot="project-select"
-                    className="w-auto min-w-44 max-w-full"
+                    value={effectiveProjectId}
+                    disabled={creating || projects.length === 0}
+                    onChange={(event) => {
+                      if (event.target.value === ADD_PROJECT_VALUE) {
+                        onAddProject();
+                        return;
+                      }
+                      onSelectProject(event.target.value);
+                    }}
+                    className="h-8 max-w-full min-w-44 truncate rounded-sm border border-input bg-control px-2.5 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-transparent"
                   >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Folder
-                        aria-hidden="true"
-                        className="size-3.5 shrink-0 text-muted-foreground"
-                      />
-                      <SelectValue placeholder={t("sessions.chooseProject")} />
-                    </span>
-                  </SelectTrigger>
-                  <SelectContent position="popper">
+                    {!effectiveProjectId && (
+                      <option value="" disabled>
+                        {t("sessions.chooseProject")}
+                      </option>
+                    )}
                     {projects.map((proj) => (
-                      <SelectItem key={proj.id} value={proj.id}>
+                      <option key={proj.id} value={proj.id}>
                         {proj.name}
-                      </SelectItem>
+                      </option>
                     ))}
                     {canPickFolder && (
-                      <>
-                        <SelectSeparator />
-                        <SelectItem value={ADD_PROJECT_VALUE}>
-                          {t("sessions.addProjectOption")}
-                        </SelectItem>
-                      </>
+                      <option value={ADD_PROJECT_VALUE}>
+                        {t("sessions.addProjectOption")}
+                      </option>
                     )}
-                  </SelectContent>
-                </Select>
+                  </select>
+                ) : (
+                  <Select
+                    value={effectiveProjectId}
+                    disabled={creating || projects.length === 0}
+                    onValueChange={(nextValue) => {
+                      if (nextValue === ADD_PROJECT_VALUE) {
+                        onAddProject();
+                        return;
+                      }
+                      onSelectProject(nextValue);
+                    }}
+                  >
+                    <SelectTrigger
+                      id="sessions-new-project"
+                      size="sm"
+                      aria-label={t("sessions.project")}
+                      data-slot="project-select"
+                      className="w-auto min-w-44 max-w-full"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Folder
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                        <SelectValue
+                          placeholder={t("sessions.chooseProject")}
+                        />
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      {projects.map((proj) => (
+                        <SelectItem key={proj.id} value={proj.id}>
+                          {proj.name}
+                        </SelectItem>
+                      ))}
+                      {canPickFolder && (
+                        <>
+                          <SelectSeparator />
+                          <SelectItem value={ADD_PROJECT_VALUE}>
+                            {t("sessions.addProjectOption")}
+                          </SelectItem>
+                        </>
+                      )}
+                    </SelectContent>
+                  </Select>
+                )}
               </div>
 
               <Composer

@@ -402,6 +402,8 @@ export function ThreadList({
         <ProjectSections
           grouped={grouped}
           canContinue={canContinue}
+          canRemove={store.client.desktop === true}
+          showPhoneMark={store.client.desktop === true}
           t={t}
           renderThreadRow={renderThreadRow}
           startNewSession={startNewSession}

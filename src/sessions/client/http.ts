@@ -4,7 +4,13 @@ import type {
   Envelope,
   SessionsMethods,
 } from "../../../shared/sessions";
-import { SessionsError, type Batch, type SessionsClient } from "./types";
+import {
+  SessionsError,
+  type Batch,
+  type Connection,
+  type ConnectionSource,
+  type SessionsClient,
+} from "./types";
 
 const MARKER_HEADER = "x-relay-sessions";
 const MARKER_VALUE = "1";
@@ -199,6 +205,9 @@ export interface HttpClientTimings {
   idleTimeoutMs?: number;
   /** On returning to visible, reconnect at once if silence exceeds this (default 20 s). */
   visibleStaleMs?: number;
+  /** How long a call made while the stream reconnects waits for it before it is sent anyway
+   * (default 10 s). */
+  callWaitMs?: number;
 }
 
 export interface HttpClientOptions {
@@ -208,10 +217,120 @@ export interface HttpClientOptions {
   desktop?: boolean;
 }
 
+/** How long a call made while the stream is down waits for it to be open again. */
+export const CALL_WAIT_MS = 10_000;
+/** The status of an answer that says the caller is not (or no longer) a paired device. */
+const NOT_PAIRED_STATUS = 401;
+
+/**
+ * Posts to the engine and reads its `{ result }` or `{ error }` answer. `onStatus` hears the
+ * status of every answer that came.
+ */
+async function postToEngine<R>(
+  url: string,
+  contentType: string,
+  body: BodyInit,
+  extraHeaders: Record<string, string> = {},
+  onStatus?: (status: number) => void,
+): Promise<R> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        ...extraHeaders,
+        "content-type": contentType,
+        [MARKER_HEADER]: MARKER_VALUE,
+      },
+      credentials: "same-origin",
+      body,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : "Sessions server is unreachable.";
+    throw new SessionsError("busy", message);
+  }
+  onStatus?.(response.status);
+  return readAnswer<R>(response);
+}
+
+/** Reads the engine's `{ result }` or `{ error }` answer. */
+async function readAnswer<R>(response: Response): Promise<R> {
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (error) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : "Connection interrupted while reading sessions response.";
+    throw new SessionsError("busy", message);
+  }
+
+  let parsed: unknown;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  const apiError = extractError(parsed);
+  if (apiError) {
+    throw apiError;
+  }
+
+  if (!response.ok) {
+    throw new SessionsError(
+      statusToApiCode(response.status),
+      fallbackMessage(parsed, rawText, response.status, response.statusText),
+    );
+  }
+
+  if (typeof parsed === "object" && parsed !== null && "result" in parsed) {
+    return (parsed as { result: R }).result;
+  }
+
+  throw new SessionsError(
+    "internal",
+    "Invalid JSON response from sessions server.",
+  );
+}
+
+/** A paired device as the engine names it once paired. */
+export interface PairedDevice {
+  id: string;
+  name: string;
+}
+
+/**
+ * Pairs this browser with the one-time `code` under `name` (`POST <base>/pair`): the answer sets
+ * the device's cookie, which this page never sees. A refused code throws a `SessionsError` with
+ * the engine's message.
+ */
+export async function pairDevice(
+  base: string,
+  code: string,
+  name: string,
+): Promise<PairedDevice> {
+  const root = base.replace(/\/+$/, "");
+  const { device } = await postToEngine<{ device: PairedDevice }>(
+    `${root}/pair`,
+    "application/json",
+    JSON.stringify({ code, name }),
+  );
+  return device;
+}
+
 /**
  * Browser HTTP client for the sessions engine (`POST <base>/call`, `GET <base>/events`).
  * Carries no token: in development the Vite proxy injects it; on a phone a cookie identifies
- * the paired device.
+ * the paired device. It says how its stream stands (`connection`): a call made while the
+ * stream reconnects waits for it (up to `callWaitMs`), and an answer that the caller is not a
+ * paired device (401) ends the stream for good (`unpaired`).
  */
 export function createHttpClient({
   base,
@@ -221,78 +340,69 @@ export function createHttpClient({
   const root = base.replace(/\/+$/, "");
   const idleTimeoutMs = timings?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   const visibleStaleMs = timings?.visibleStaleMs ?? VISIBLE_STALE_MS;
+  const callWaitMs = timings?.callWaitMs ?? CALL_WAIT_MS;
 
-  /** Posts to the engine and reads its `{ result }` or `{ error }` answer. */
+  let connection: Connection = "connecting";
+  const connectionListeners = new Set<(next: Connection) => void>();
+  /** Calls waiting for the stream to be open again. */
+  const waiting = new Set<() => void>();
+  let liveSubscriptions = 0;
+
+  function releaseWaiting(): void {
+    for (const release of [...waiting]) release();
+  }
+
+  function setConnection(next: Connection): void {
+    // Once refused as not paired, this client stays so: the page pairs and makes a new one.
+    if (connection === next || connection === "unpaired") return;
+    connection = next;
+    if (next === "open" || next === "unpaired") releaseWaiting();
+    for (const listener of [...connectionListeners]) listener(next);
+  }
+
+  /** Resolves when a call may go: at once unless a wanted stream is reconnecting (the first
+   * calls go while it first opens), else when it opens, the caller is refused, or `callWaitMs`
+   * passed. */
+  function streamReady(): Promise<void> {
+    if (liveSubscriptions === 0 || connection !== "reconnecting")
+      return Promise.resolve();
+    return new Promise((resolve) => {
+      const release = () => {
+        clearTimeout(timer);
+        waiting.delete(release);
+        resolve();
+      };
+      const timer = setTimeout(release, callWaitMs);
+      waiting.add(release);
+    });
+  }
+
+  /** Posts once the stream allows it; an answer of 401 marks the client unpaired. */
   async function post<R>(
     url: string,
     contentType: string,
     body: BodyInit,
     extraHeaders: Record<string, string> = {},
   ): Promise<R> {
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: {
-          ...extraHeaders,
-          "content-type": contentType,
-          [MARKER_HEADER]: MARKER_VALUE,
-        },
-        credentials: "same-origin",
-        body,
-      });
-    } catch (error) {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : "Sessions server is unreachable.";
-      throw new SessionsError("busy", message);
-    }
-
-    let rawText: string;
-    try {
-      rawText = await response.text();
-    } catch (error) {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : "Connection interrupted while reading sessions response.";
-      throw new SessionsError("busy", message);
-    }
-
-    let parsed: unknown;
-    if (rawText) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = undefined;
-      }
-    }
-
-    const apiError = extractError(parsed);
-    if (apiError) {
-      throw apiError;
-    }
-
-    if (!response.ok) {
-      throw new SessionsError(
-        statusToApiCode(response.status),
-        fallbackMessage(parsed, rawText, response.status, response.statusText),
-      );
-    }
-
-    if (typeof parsed === "object" && parsed !== null && "result" in parsed) {
-      return (parsed as { result: R }).result;
-    }
-
-    throw new SessionsError(
-      "internal",
-      "Invalid JSON response from sessions server.",
-    );
+    await streamReady();
+    return postToEngine<R>(url, contentType, body, extraHeaders, (status) => {
+      if (status === NOT_PAIRED_STATUS) setConnection("unpaired");
+    });
   }
+
+  const connectionSource: ConnectionSource = {
+    get: () => connection,
+    subscribe(listener) {
+      connectionListeners.add(listener);
+      return () => {
+        connectionListeners.delete(listener);
+      };
+    },
+  };
 
   return {
     ...(desktop ? { desktop: true } : {}),
+    connection: connectionSource,
     call<M extends keyof SessionsMethods>(
       method: M,
       params: SessionsMethods[M]["params"],
@@ -324,282 +434,7 @@ export function createHttpClient({
     },
 
     subscribe(listener: (batch: Batch) => void): () => void {
-      let closed = false;
-      let lastCursor: Cursor | undefined;
-      let delayMs = INITIAL_RECONNECT_MS;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
-      let lastActivityAt: number | undefined;
-      let controller: AbortController | undefined;
-      let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-      let gen = 0;
-
-      const win = typeof window !== "undefined" ? window : undefined;
-      const doc = typeof document !== "undefined" ? document : undefined;
-
-      function clearTimer(): void {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-      }
-
-      function clearWatchdog(): void {
-        if (watchdogTimer !== undefined) {
-          clearTimeout(watchdogTimer);
-          watchdogTimer = undefined;
-        }
-      }
-
-      function touchActivity(myGen: number): void {
-        if (closed || myGen !== gen) return;
-        lastActivityAt = Date.now();
-        clearWatchdog();
-        watchdogTimer = setTimeout(() => {
-          watchdogTimer = undefined;
-          if (closed || myGen !== gen) return;
-          reconnectNow(true);
-        }, idleTimeoutMs);
-      }
-
-      function deliver(batch: Batch): void {
-        if (closed) return;
-        listener(batch);
-      }
-
-      function scheduleReconnect(): void {
-        if (closed) return;
-        clearTimer();
-        const wait = delayMs;
-        delayMs = nextReconnectDelay(delayMs);
-        timer = setTimeout(() => {
-          timer = undefined;
-          if (!closed) {
-            void openStream();
-          }
-        }, wait);
-      }
-
-      function reconnectNow(abortActive: boolean): void {
-        if (closed) return;
-        if (timer !== undefined) {
-          clearTimer();
-          delayMs = INITIAL_RECONNECT_MS;
-          void openStream();
-          return;
-        }
-        if (abortActive && controller !== undefined) {
-          clearWatchdog();
-          lastActivityAt = undefined;
-          delayMs = INITIAL_RECONNECT_MS;
-          const readerToCancel = activeReader;
-          activeReader = undefined;
-          const prevController = controller;
-          controller = undefined;
-          prevController.abort();
-          void readerToCancel?.cancel().catch(() => {});
-          void openStream();
-        }
-      }
-
-      const onOnline = (): void => {
-        reconnectNow(true);
-      };
-
-      const onVisibilityChange = (): void => {
-        if (doc?.visibilityState !== "visible") return;
-        if (timer !== undefined) {
-          reconnectNow(false);
-          return;
-        }
-        if (
-          controller !== undefined &&
-          lastActivityAt !== undefined &&
-          Date.now() - lastActivityAt >= visibleStaleMs
-        ) {
-          reconnectNow(true);
-        }
-      };
-
-      const onPageShow = (event: Event): void => {
-        const persisted =
-          "persisted" in event &&
-          (event as { persisted?: unknown }).persisted === true;
-        reconnectNow(persisted);
-      };
-
-      if (typeof win?.addEventListener === "function") {
-        win.addEventListener("online", onOnline);
-        win.addEventListener("pageshow", onPageShow);
-      }
-      if (typeof doc?.addEventListener === "function") {
-        doc.addEventListener("visibilitychange", onVisibilityChange);
-      }
-
-      async function openStream(): Promise<void> {
-        if (closed) return;
-        clearTimer();
-        clearWatchdog();
-        const myGen = ++gen;
-        const hadCursor = lastCursor !== undefined;
-
-        const myController = new AbortController();
-        controller = myController;
-        touchActivity(myGen);
-
-        const url = lastCursor
-          ? `${root}/events?epoch=${encodeURIComponent(lastCursor.epoch)}&seq=${encodeURIComponent(String(lastCursor.seq))}`
-          : `${root}/events`;
-
-        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-        try {
-          const response = await fetch(url, {
-            method: "GET",
-            headers: {
-              accept: "text/event-stream",
-              [MARKER_HEADER]: MARKER_VALUE,
-            },
-            cache: "no-store",
-            credentials: "same-origin",
-            signal: myController.signal,
-          });
-
-          if (closed || myGen !== gen) {
-            void response.body?.cancel().catch(() => {});
-            return;
-          }
-
-          if (!response.ok || !response.body) {
-            void response.body?.cancel().catch(() => {});
-            scheduleReconnect();
-            return;
-          }
-
-          touchActivity(myGen);
-
-          if (!hadCursor) {
-            deliver({ resync: true });
-            if (closed || myGen !== gen) {
-              void response.body.cancel().catch(() => {});
-              return;
-            }
-          }
-
-          reader = response.body.getReader();
-          activeReader = reader;
-          const decoder = new TextDecoder();
-          const parser = createSseParser({
-            onEvent(eventType, data) {
-              if (closed || myGen !== gen) return;
-              delayMs = INITIAL_RECONNECT_MS;
-              if (eventType === "resync") {
-                lastCursor = undefined;
-                deliver({ resync: true });
-                return;
-              }
-              if (eventType !== "" && eventType !== "message") return;
-              if (!data) return;
-              let parsed: unknown;
-              try {
-                parsed = JSON.parse(data);
-              } catch {
-                return;
-              }
-              if (Array.isArray(parsed)) {
-                const envelopes = parsed as Envelope[];
-                for (const env of envelopes) {
-                  if (
-                    env &&
-                    typeof env.epoch === "string" &&
-                    typeof env.seq === "number"
-                  ) {
-                    lastCursor = { epoch: env.epoch, seq: env.seq };
-                  }
-                }
-                if (envelopes.length > 0) {
-                  deliver(envelopes);
-                }
-              } else if (
-                typeof parsed === "object" &&
-                parsed !== null &&
-                (parsed as { resync?: unknown }).resync === true
-              ) {
-                lastCursor = undefined;
-                deliver({ resync: true });
-              }
-            },
-            onComment() {
-              if (closed || myGen !== gen) return;
-              delayMs = INITIAL_RECONNECT_MS;
-            },
-          });
-
-          while (true) {
-            const { done, value } = await reader.read();
-            if (closed || myGen !== gen) {
-              void reader.cancel().catch(() => {});
-              return;
-            }
-            if (done) {
-              parser.push(decoder.decode(), true);
-              break;
-            }
-            if (value && value.byteLength > 0) {
-              touchActivity(myGen);
-              parser.push(decoder.decode(value, { stream: true }), false);
-              if (closed || myGen !== gen) {
-                void reader.cancel().catch(() => {});
-                return;
-              }
-            }
-          }
-        } catch {
-          // Network failure, abort, or stream error; handled by reconnect below when still active.
-        } finally {
-          if (myGen === gen) {
-            clearWatchdog();
-            lastActivityAt = undefined;
-          }
-          if (controller === myController) {
-            controller = undefined;
-          }
-          if (reader) {
-            if (activeReader === reader) {
-              activeReader = undefined;
-            }
-            try {
-              reader.releaseLock();
-            } catch {}
-          }
-        }
-
-        if (!closed && myGen === gen) {
-          scheduleReconnect();
-        }
-      }
-
-      void openStream();
-
-      return () => {
-        if (closed) return;
-        closed = true;
-        gen += 1;
-        clearTimer();
-        clearWatchdog();
-        lastActivityAt = undefined;
-        if (typeof win?.removeEventListener === "function") {
-          win.removeEventListener("online", onOnline);
-          win.removeEventListener("pageshow", onPageShow);
-        }
-        if (typeof doc?.removeEventListener === "function") {
-          doc.removeEventListener("visibilitychange", onVisibilityChange);
-        }
-        const readerToCancel = activeReader;
-        activeReader = undefined;
-        controller?.abort();
-        controller = undefined;
-        void readerToCancel?.cancel().catch(() => {});
-      };
+      return subscribeStream(listener);
     },
 
     openExternal(url: string): void {
@@ -611,4 +446,307 @@ export function createHttpClient({
       window.open(safe, "_blank", "noopener");
     },
   };
+
+  function subscribeStream(listener: (batch: Batch) => void): () => void {
+    liveSubscriptions += 1;
+    return openSubscription(listener, () => {
+      liveSubscriptions -= 1;
+      // Nobody waits for a stream nobody wants.
+      if (liveSubscriptions === 0) releaseWaiting();
+    });
+  }
+
+  function openSubscription(
+    listener: (batch: Batch) => void,
+    onClose: () => void,
+  ): () => void {
+    let closed = false;
+    let lastCursor: Cursor | undefined;
+    let delayMs = INITIAL_RECONNECT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastActivityAt: number | undefined;
+    let controller: AbortController | undefined;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let gen = 0;
+
+    const win = typeof window !== "undefined" ? window : undefined;
+    const doc = typeof document !== "undefined" ? document : undefined;
+
+    function clearTimer(): void {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function clearWatchdog(): void {
+      if (watchdogTimer !== undefined) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = undefined;
+      }
+    }
+
+    function touchActivity(myGen: number): void {
+      if (closed || myGen !== gen) return;
+      lastActivityAt = Date.now();
+      clearWatchdog();
+      watchdogTimer = setTimeout(() => {
+        watchdogTimer = undefined;
+        if (closed || myGen !== gen) return;
+        reconnectNow(true);
+      }, idleTimeoutMs);
+    }
+
+    function deliver(batch: Batch): void {
+      if (closed) return;
+      listener(batch);
+    }
+
+    function scheduleReconnect(): void {
+      if (closed) return;
+      clearTimer();
+      setConnection("reconnecting");
+      const wait = delayMs;
+      delayMs = nextReconnectDelay(delayMs);
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!closed) {
+          void openStream();
+        }
+      }, wait);
+    }
+
+    function reconnectNow(abortActive: boolean): void {
+      if (closed) return;
+      if (timer !== undefined) {
+        clearTimer();
+        delayMs = INITIAL_RECONNECT_MS;
+        void openStream();
+        return;
+      }
+      if (abortActive && controller !== undefined) {
+        clearWatchdog();
+        lastActivityAt = undefined;
+        delayMs = INITIAL_RECONNECT_MS;
+        setConnection("reconnecting");
+        const readerToCancel = activeReader;
+        activeReader = undefined;
+        const prevController = controller;
+        controller = undefined;
+        prevController.abort();
+        void readerToCancel?.cancel().catch(() => {});
+        void openStream();
+      }
+    }
+
+    const onOnline = (): void => {
+      reconnectNow(true);
+    };
+
+    const onVisibilityChange = (): void => {
+      if (doc?.visibilityState !== "visible") return;
+      if (timer !== undefined) {
+        reconnectNow(false);
+        return;
+      }
+      if (
+        controller !== undefined &&
+        lastActivityAt !== undefined &&
+        Date.now() - lastActivityAt >= visibleStaleMs
+      ) {
+        reconnectNow(true);
+      }
+    };
+
+    const onPageShow = (event: Event): void => {
+      const persisted =
+        "persisted" in event &&
+        (event as { persisted?: unknown }).persisted === true;
+      reconnectNow(persisted);
+    };
+
+    if (typeof win?.addEventListener === "function") {
+      win.addEventListener("online", onOnline);
+      win.addEventListener("pageshow", onPageShow);
+    }
+    if (typeof doc?.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    async function openStream(): Promise<void> {
+      if (closed) return;
+      clearTimer();
+      clearWatchdog();
+      const myGen = ++gen;
+      const hadCursor = lastCursor !== undefined;
+
+      const myController = new AbortController();
+      controller = myController;
+      touchActivity(myGen);
+
+      const url = lastCursor
+        ? `${root}/events?epoch=${encodeURIComponent(lastCursor.epoch)}&seq=${encodeURIComponent(String(lastCursor.seq))}`
+        : `${root}/events`;
+
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        const response = await fetch(url, {
+          method: "GET",
+          headers: {
+            accept: "text/event-stream",
+            [MARKER_HEADER]: MARKER_VALUE,
+          },
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: myController.signal,
+        });
+
+        if (closed || myGen !== gen) {
+          void response.body?.cancel().catch(() => {});
+          return;
+        }
+
+        if (response.status === NOT_PAIRED_STATUS) {
+          // Not a paired device (never, or removed): asking again changes nothing.
+          void response.body?.cancel().catch(() => {});
+          clearWatchdog();
+          setConnection("unpaired");
+          return;
+        }
+
+        if (!response.ok || !response.body) {
+          void response.body?.cancel().catch(() => {});
+          scheduleReconnect();
+          return;
+        }
+
+        touchActivity(myGen);
+        setConnection("open");
+
+        if (!hadCursor) {
+          deliver({ resync: true });
+          if (closed || myGen !== gen) {
+            void response.body.cancel().catch(() => {});
+            return;
+          }
+        }
+
+        reader = response.body.getReader();
+        activeReader = reader;
+        const decoder = new TextDecoder();
+        const parser = createSseParser({
+          onEvent(eventType, data) {
+            if (closed || myGen !== gen) return;
+            delayMs = INITIAL_RECONNECT_MS;
+            if (eventType === "resync") {
+              lastCursor = undefined;
+              deliver({ resync: true });
+              return;
+            }
+            if (eventType !== "" && eventType !== "message") return;
+            if (!data) return;
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(data);
+            } catch {
+              return;
+            }
+            if (Array.isArray(parsed)) {
+              const envelopes = parsed as Envelope[];
+              for (const env of envelopes) {
+                if (
+                  env &&
+                  typeof env.epoch === "string" &&
+                  typeof env.seq === "number"
+                ) {
+                  lastCursor = { epoch: env.epoch, seq: env.seq };
+                }
+              }
+              if (envelopes.length > 0) {
+                deliver(envelopes);
+              }
+            } else if (
+              typeof parsed === "object" &&
+              parsed !== null &&
+              (parsed as { resync?: unknown }).resync === true
+            ) {
+              lastCursor = undefined;
+              deliver({ resync: true });
+            }
+          },
+          onComment() {
+            if (closed || myGen !== gen) return;
+            delayMs = INITIAL_RECONNECT_MS;
+          },
+        });
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (closed || myGen !== gen) {
+            void reader.cancel().catch(() => {});
+            return;
+          }
+          if (done) {
+            parser.push(decoder.decode(), true);
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            touchActivity(myGen);
+            parser.push(decoder.decode(value, { stream: true }), false);
+            if (closed || myGen !== gen) {
+              void reader.cancel().catch(() => {});
+              return;
+            }
+          }
+        }
+      } catch {
+        // Network failure, abort, or stream error; handled by reconnect below when still active.
+      } finally {
+        if (myGen === gen) {
+          clearWatchdog();
+          lastActivityAt = undefined;
+        }
+        if (controller === myController) {
+          controller = undefined;
+        }
+        if (reader) {
+          if (activeReader === reader) {
+            activeReader = undefined;
+          }
+          try {
+            reader.releaseLock();
+          } catch {}
+        }
+      }
+
+      if (!closed && myGen === gen) {
+        scheduleReconnect();
+      }
+    }
+
+    void openStream();
+
+    return () => {
+      if (closed) return;
+      closed = true;
+      gen += 1;
+      clearTimer();
+      clearWatchdog();
+      lastActivityAt = undefined;
+      if (typeof win?.removeEventListener === "function") {
+        win.removeEventListener("online", onOnline);
+        win.removeEventListener("pageshow", onPageShow);
+      }
+      if (typeof doc?.removeEventListener === "function") {
+        doc.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      const readerToCancel = activeReader;
+      activeReader = undefined;
+      controller?.abort();
+      controller = undefined;
+      void readerToCancel?.cancel().catch(() => {});
+      onClose();
+    };
+  }
 }

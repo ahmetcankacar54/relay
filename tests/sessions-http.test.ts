@@ -5,12 +5,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { Envelope, Project } from "../shared/sessions";
 import {
+  CALL_WAIT_MS,
   INITIAL_RECONNECT_MS,
   MAX_RECONNECT_MS,
   STREAM_IDLE_TIMEOUT_MS,
   VISIBLE_STALE_MS,
   createHttpClient,
   nextReconnectDelay,
+  pairDevice,
 } from "../src/sessions/client/http";
 import { SessionsError, type Batch } from "../src/sessions/client/types";
 import { createSessionsStore } from "../src/sessions/store";
@@ -1371,5 +1373,212 @@ test("addAttachment posts the image itself with the marker header and reads answ
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+// --- Phone page (C2): the stream's state, calls while it reconnects, pairing ------------------
+
+const NOT_PAIRED_BODY = JSON.stringify({
+  error: { code: "forbidden", message: "This device is not paired." },
+});
+
+test("a 401 on the stream marks the client unpaired, and it stops asking", async () => {
+  const server = await startServer((_req, res) => {
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(NOT_PAIRED_BODY);
+  });
+  const client = createHttpClient({ base: server.base });
+  const heard: string[] = [];
+  const stopListening = client.connection!.subscribe((next) =>
+    heard.push(next),
+  );
+  assert.equal(client.connection!.get(), "connecting");
+  const unsubscribe = client.subscribe(() => {});
+  try {
+    await waitFor(() => heard.includes("unpaired"), 2_000, "unpaired");
+    // Well past the first reconnect delay: no second request.
+    await new Promise((resolve) =>
+      setTimeout(resolve, INITIAL_RECONNECT_MS * 3),
+    );
+    assert.equal(
+      server.requests.filter((r) => r.url.startsWith("/api/v2/events")).length,
+      1,
+    );
+    assert.equal(client.connection!.get(), "unpaired");
+    assert.deepEqual(heard, ["unpaired"]);
+  } finally {
+    stopListening();
+    unsubscribe();
+    await server.close();
+  }
+});
+
+test("a call answered 401 marks the client unpaired; other refusals do not", async () => {
+  const server = await startServer((_req, res, body) => {
+    const { method } = JSON.parse(body) as { method: string };
+    if (method === "agents.get") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "forbidden",
+            message: "Full access is not allowed from this device.",
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(NOT_PAIRED_BODY);
+  });
+  const client = createHttpClient({ base: server.base });
+  try {
+    await assert.rejects(client.call("agents.get", {}), SessionsError);
+    assert.equal(client.connection!.get(), "connecting");
+    await assert.rejects(
+      client.call("state.get", {}),
+      (error: unknown) =>
+        error instanceof SessionsError &&
+        error.code === "forbidden" &&
+        error.message === "This device is not paired.",
+    );
+    assert.equal(client.connection!.get(), "unpaired");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a call made while the stream reconnects waits for it and goes once it is open again", async () => {
+  let eventsAsked = 0;
+  const server = await startServer((req, res) => {
+    if (req.url?.startsWith("/api/v2/events")) {
+      eventsAsked += 1;
+      if (eventsAsked === 1) {
+        // The phone came back from sleep: the first try fails.
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+      });
+      res.write(": ping\n\n");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ result: { agents: [] } }));
+  });
+  const client = createHttpClient({ base: server.base });
+  const unsubscribe = client.subscribe(() => {});
+  try {
+    await waitFor(
+      () => client.connection!.get() === "reconnecting",
+      2_000,
+      "reconnecting",
+    );
+    const asked = Date.now();
+    await client.call("agents.get", {});
+    const callAt = server.requests.findIndex((r) => r.url === "/api/v2/call");
+    const reopenedAt = server.requests.findIndex(
+      (r, index) => index > 0 && r.url.startsWith("/api/v2/events"),
+    );
+    assert.ok(
+      reopenedAt >= 0 && callAt > reopenedAt,
+      "the call went after the stream opened",
+    );
+    assert.equal(client.connection!.get(), "open");
+    assert.ok(
+      Date.now() - asked < CALL_WAIT_MS,
+      "it did not wait the whole limit",
+    );
+  } finally {
+    unsubscribe();
+    await server.close();
+  }
+});
+
+test("a call waits for a reconnecting stream at most the limit, then goes anyway; the first calls never wait", async () => {
+  const server = await startServer((req, res) => {
+    if (req.url?.startsWith("/api/v2/events")) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ result: { agents: [] } }));
+  });
+  const client = createHttpClient({
+    base: server.base,
+    timings: { callWaitMs: 300 },
+  });
+  try {
+    // No stream wanted yet: a call goes at once.
+    let started = Date.now();
+    await client.call("agents.get", {});
+    assert.ok(Date.now() - started < 250);
+    const unsubscribe = client.subscribe(() => {});
+    try {
+      await waitFor(
+        () => client.connection!.get() === "reconnecting",
+        2_000,
+        "reconnecting",
+      );
+      started = Date.now();
+      await client.call("agents.get", {});
+      assert.ok(Date.now() - started >= 280, "it waited for the stream");
+      assert.equal(
+        server.requests.filter((r) => r.url === "/api/v2/call").length,
+        2,
+      );
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("pairing posts the code and the name in the body with the marker, and a refused code throws the engine's sentence", async () => {
+  const server = await startServer((req, res, body) => {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/api/v2/pair");
+    assert.equal(req.headers["x-relay-sessions"], "1");
+    assert.equal(req.headers["content-type"], "application/json");
+    const { code, name } = JSON.parse(body) as { code: string; name: string };
+    if (code !== "c0ffee") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "forbidden",
+            message: "That pairing code is not valid any more.",
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "set-cookie": "relay_device=d1.s; HttpOnly; SameSite=Strict; Path=/",
+    });
+    res.end(JSON.stringify({ result: { device: { id: "d1", name } } }));
+  });
+  try {
+    assert.deepEqual(await pairDevice(`${server.base}/`, "c0ffee", "iPhone"), {
+      id: "d1",
+      name: "iPhone",
+    });
+    await assert.rejects(
+      pairDevice(server.base, "0ld", "iPhone"),
+      (error: unknown) =>
+        error instanceof SessionsError &&
+        error.code === "forbidden" &&
+        error.message === "That pairing code is not valid any more.",
+    );
+    // The code is never in the address.
+    assert.ok(server.requests.every((r) => r.url === "/api/v2/pair"));
+  } finally {
+    await server.close();
   }
 });

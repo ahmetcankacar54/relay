@@ -14,6 +14,11 @@
 //! background thread reads Tailscale again, after 10 s and then twice as long each time up to every
 //! 5 minutes, and starts the server again with the name as soon as it may be answered.
 //!
+//! The page a phone opens is the app's own built page, limited to the phone's entry and the files
+//! the build listed for it (`phone-assets.json`, [`ListedAssets`]), read through Tauri's asset
+//! resolver when the server starts: inside the binary in a built app, from the built page's folder
+//! in development.
+//!
 //! What a device may reach is the engine's [`Policy`]: the projects the owner opened to phones
 //! (the engine's own `project.phone`), the Claude accounts opened to phones and the CLIs' limits
 //! (settings changed only through this module's calls), and Full access per device
@@ -27,7 +32,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use relay_agents::assets::NoAssets;
+use relay_agents::assets::{Assets, LIST_FILE, ListedAssets, NoAssets};
 use relay_agents::delegate::{fallback_dirs, find_executable_with_fallback};
 use relay_agents::devices::{Device, DeviceFiles, DeviceGate, PAIR_TTL_MS, tailnet_name};
 use relay_agents::engine::{Engine, Policy};
@@ -401,14 +406,16 @@ pub struct PhoneServer {
 
 impl PhoneServer {
     /// Listens on `127.0.0.1:port` (only there) and serves `engine` behind a [`DeviceGate`] that
-    /// answers `tailnet` too when given. A port in use is [`PhoneProblem::PortInUse`]; port 0
-    /// takes a free one, which [`PhoneServer::port`] answers (Settings never pass 0).
+    /// answers `tailnet` too when given, and the phone page's files from `assets`. A port in use
+    /// is [`PhoneProblem::PortInUse`]; port 0 takes a free one, which [`PhoneServer::port`]
+    /// answers (Settings never pass 0).
     pub fn start(
         engine: Arc<Engine>,
         files: DeviceFiles,
         port: u16,
         tailnet: Option<&str>,
         seen: LastSeen,
+        assets: Arc<dyn Assets>,
     ) -> Result<PhoneServer, PhoneProblem> {
         let listener =
             TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).map_err(|error| {
@@ -436,18 +443,13 @@ impl PhoneServer {
             };
         let gate = Arc::new(AppGate { inner, seen });
         let stop = Stopper::new();
-        // The phone page is not built yet (package C2): no files, so `GET /`, `/pair` and
-        // `/assets/*` answer 404. Then the list the build writes (`relay_agents::assets::
-        // ListedAssets`, read from the app's own built page) is passed here instead.
         let thread = {
             let engine = Arc::clone(&engine);
             let gate: Arc<dyn Gate> = Arc::clone(&gate) as Arc<dyn Gate>;
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("relay-phone".into())
-                .spawn(move || {
-                    relay_agents::http::serve(engine, gate, Arc::new(NoAssets), listener, stop)
-                })
+                .spawn(move || relay_agents::http::serve(engine, gate, assets, listener, stop))
                 .map_err(|_| PhoneProblem::CannotListen)?
         };
         Ok(PhoneServer {
@@ -514,6 +516,41 @@ impl Drop for PhoneServer {
     }
 }
 
+// --- The phone page's files ------------------------------------------------------------------
+
+/// The phone page's files from the app's built page, through `read` (a path in the built page's
+/// folder: `phone-assets.json`, the entry's name, `assets/<name>`): exactly the files the build
+/// listed ([`ListedAssets`]). A page that was built without the phone's entry, or whose list or
+/// files cannot be read, answers no page file at all (404), and says why once.
+pub fn listed_assets(read: impl Fn(&str) -> Option<Vec<u8>>) -> Arc<dyn Assets> {
+    let listed = read(LIST_FILE)
+        .ok_or_else(|| format!("{LIST_FILE} is not in the built page"))
+        .and_then(|list| ListedAssets::from_list(&list, &read).map_err(|err| err.to_string()));
+    match listed {
+        Ok(assets) => Arc::new(assets),
+        Err(why) => {
+            eprintln!("Relay serves no phone page: {why}");
+            Arc::new(NoAssets)
+        }
+    }
+}
+
+/// A reader of the built page that reads only paths the page holds (`keys`, as Tauri names them:
+/// `/<path>`), through `get`. Tauri's resolver answers a missing path with `index.html`; this
+/// never asks it for one. With no keys at all (development, where the page is not inside the
+/// binary and the resolver reads the built page's folder exactly), every path is asked.
+pub fn exact_reader(
+    keys: HashSet<String>,
+    get: impl Fn(&str) -> Option<Vec<u8>>,
+) -> impl Fn(&str) -> Option<Vec<u8>> {
+    move |path: &str| {
+        if !keys.is_empty() && !keys.contains(&format!("/{path}")) {
+            return None;
+        }
+        get(path)
+    }
+}
+
 // --- The app's phone access ----------------------------------------------------------------
 
 /// How long after the server started without a tailnet name Tailscale is read again first.
@@ -536,6 +573,8 @@ pub trait PhoneHost: Send + Sync {
     fn files(&self) -> DeviceFiles;
     /// Tailscale on this Mac, read now.
     fn tailnet(&self, port: u16) -> TailnetReading;
+    /// The phone page's files, read now.
+    fn assets(&self) -> Arc<dyn Assets>;
 }
 
 /// The app itself: its settings, its sessions engine and Relay's data folder.
@@ -556,6 +595,20 @@ impl PhoneHost for AppHost {
 
     fn tailnet(&self, port: u16) -> TailnetReading {
         tailnet_now(port)
+    }
+
+    fn assets(&self) -> Arc<dyn Assets> {
+        match crate::state::app() {
+            Some(app) => {
+                let resolver = app.asset_resolver();
+                let keys: HashSet<String> =
+                    resolver.iter().map(|(key, _)| key.into_owned()).collect();
+                listed_assets(exact_reader(keys, |path| {
+                    resolver.get(path.to_owned()).map(|asset| asset.bytes)
+                }))
+            }
+            None => Arc::new(NoAssets),
+        }
     }
 }
 
@@ -709,6 +762,7 @@ impl PhoneAccess {
             choices.port,
             reading.usable_name(),
             Arc::clone(&self.seen),
+            self.host.assets(),
         );
         let mut phone = lock(&self.phone);
         match started {
@@ -1300,6 +1354,7 @@ mod tests {
             0,
             None,
             Arc::clone(&seen),
+            Arc::new(NoAssets),
         )
         .unwrap();
         let port = server.port();
@@ -1339,6 +1394,7 @@ mod tests {
             port,
             None,
             LastSeen::default(),
+            Arc::new(NoAssets),
         );
         assert_eq!(started.err(), Some(PhoneProblem::PortInUse));
         drop(taken);
@@ -1356,6 +1412,7 @@ mod tests {
             0,
             None,
             LastSeen::default(),
+            Arc::new(NoAssets),
         )
         .unwrap();
         let port = server.port();
@@ -1384,6 +1441,7 @@ mod tests {
             0,
             Some("MAC.example-tailnet.ts.net."),
             LastSeen::default(),
+            Arc::new(NoAssets),
         )
         .unwrap();
         let port = server.port();
@@ -1403,6 +1461,7 @@ mod tests {
             0,
             Some("example.com"),
             LastSeen::default(),
+            Arc::new(NoAssets),
         )
         .unwrap();
         let port = server.port();
@@ -1886,6 +1945,7 @@ esac
         engine: Arc<Engine>,
         files: DeviceFiles,
         env: Env,
+        assets: Arc<dyn Assets>,
     }
 
     impl PhoneHost for TestHost {
@@ -1900,6 +1960,9 @@ esac
         }
         fn tailnet(&self, port: u16) -> TailnetReading {
             read_tailnet(&self.env, &[], &[], port, Duration::from_secs(30))
+        }
+        fn assets(&self) -> Arc<dyn Assets> {
+            Arc::clone(&self.assets)
         }
     }
 
@@ -1924,6 +1987,7 @@ esac
             engine: Arc::clone(engine),
             files: files(dir),
             env: path_env(bin),
+            assets: Arc::new(NoAssets),
         };
         let access = PhoneAccess::new(
             Box::new(host),
@@ -1934,6 +1998,157 @@ esac
         let port = access.listening_port().expect("it listens");
         set_choices(&choices, |choices| choices.port = port);
         (access, port, choices)
+    }
+
+    /// A built page as the build leaves it: the phone's entry and its listed files, and the
+    /// rest of the build (the desktop's entries, another script, a source map).
+    fn built_page() -> HashMap<String, Vec<u8>> {
+        [
+            (
+                LIST_FILE,
+                r#"{"version":1,"entry":"phone.html","files":[
+                    {"path":"assets/phone-AbCd1234.js","hashed":true},
+                    {"path":"assets/manifest-EfGh5678.webmanifest","hashed":true}
+                ]}"#,
+            ),
+            ("phone.html", "<!doctype html><title>phone</title>"),
+            ("assets/phone-AbCd1234.js", "console.log('phone')"),
+            ("assets/manifest-EfGh5678.webmanifest", "{}"),
+            ("index.html", "<!doctype html><title>desktop</title>"),
+            ("panel.html", "<!doctype html><title>panel</title>"),
+            ("assets/main-XyZw9876.js", "console.log('desktop')"),
+            ("assets/phone-AbCd1234.js.map", "{}"),
+        ]
+        .into_iter()
+        .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+        .collect()
+    }
+
+    /// `GET path` on loopback: the status line, the headers and the body.
+    fn get(port: u16, path: &str) -> (String, Vec<String>, String) {
+        let mut stream = connect(port);
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = head(&mut reader);
+        let mut body = String::new();
+        let _ = reader.read_to_string(&mut body);
+        (status, headers, body)
+    }
+
+    #[test]
+    fn a_server_started_by_the_app_answers_the_phone_page_and_its_listed_files_and_nothing_else_of_the_build()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let page = built_page();
+        let choices: Choices = Arc::new(Mutex::new(PhoneChoices {
+            enabled: true,
+            port: 0,
+            ..default_phone_settings()
+        }));
+        let host = TestHost {
+            choices: Arc::clone(&choices),
+            engine: Arc::clone(&engine),
+            files: files(dir.path()),
+            env: path_env(bin.path()),
+            assets: listed_assets(|path| page.get(path).cloned()),
+        };
+        let access = PhoneAccess::new(
+            Box::new(host),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        access.reconcile(None);
+        let port = access.listening_port().expect("it listens");
+
+        for path in ["/", "/pair"] {
+            let (status, headers, body) = get(port, path);
+            assert!(status.starts_with("HTTP/1.1 200"), "{path}: {status}");
+            assert_eq!(body, "<!doctype html><title>phone</title>", "{path}");
+            assert!(headers.iter().any(|h| h == "cache-control: no-store"));
+            assert!(
+                headers
+                    .iter()
+                    .any(|h| h.starts_with("content-security-policy: default-src 'none'"))
+            );
+        }
+        let (status, headers, body) = get(port, "/assets/phone-AbCd1234.js");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body, "console.log('phone')");
+        assert!(
+            headers
+                .iter()
+                .any(|h| h == "content-type: text/javascript; charset=utf-8")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|h| h == "cache-control: public, max-age=31536000, immutable")
+        );
+        let (status, _, _) = get(port, "/assets/manifest-EfGh5678.webmanifest");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        for path in [
+            "/index.html",
+            "/panel.html",
+            "/phone.html",
+            "/phone-assets.json",
+            "/assets/main-XyZw9876.js",
+            "/assets/phone-AbCd1234.js.map",
+            "/assets/../index.html",
+        ] {
+            // Not a page file: the gate refuses it (403), or the page has no such file (404).
+            let (status, _, body) = get(port, path);
+            assert!(
+                status.starts_with("HTTP/1.1 404") || status.starts_with("HTTP/1.1 403"),
+                "{path}: {status}"
+            );
+            assert!(
+                !body.contains("desktop") && !body.contains("phone"),
+                "{path}"
+            );
+        }
+        access.shutdown();
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_built_page_without_the_phone_list_answers_no_page_file() {
+        let mut page = built_page();
+        page.remove(LIST_FILE);
+        let assets = listed_assets(|path| page.get(path).cloned());
+        assert!(assets.get("/").is_none());
+        // A list naming a file the page does not hold is refused whole.
+        let mut page = built_page();
+        page.remove("assets/phone-AbCd1234.js");
+        let assets = listed_assets(|path| page.get(path).cloned());
+        assert!(assets.get("/").is_none());
+    }
+
+    #[test]
+    fn the_app_reads_only_paths_its_built_page_holds() {
+        // Tauri's resolver answers any missing path with index.html: it is never asked for one.
+        let asked = Mutex::new(Vec::new());
+        let keys: HashSet<String> = ["/phone.html".to_owned(), "/assets/a.js".to_owned()]
+            .into_iter()
+            .collect();
+        let read = exact_reader(keys, |path| {
+            lock(&asked).push(path.to_owned());
+            Some(b"index".to_vec())
+        });
+        assert!(read("phone.html").is_some());
+        assert!(read("assets/a.js").is_some());
+        assert!(read("assets/gone.js").is_none());
+        assert!(read(LIST_FILE).is_none());
+        assert_eq!(*lock(&asked), vec!["phone.html", "assets/a.js"]);
+        // Development: the page is not in the binary, the resolver reads its folder exactly.
+        let read = exact_reader(HashSet::new(), |path| (path == "phone.html").then(Vec::new));
+        assert!(read("phone.html").is_some());
+        assert!(read("assets/gone.js").is_none());
     }
 
     /// Waits up to `wait` for `done`.

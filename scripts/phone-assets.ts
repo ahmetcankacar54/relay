@@ -148,9 +148,97 @@ function inputFiles(input: Rollup.InputOption | undefined, root: string) {
   );
 }
 
+/** An asset's text, whether the bundle holds it as a string or as bytes. */
+function assetText(file: Rollup.OutputAsset): string {
+  return typeof file.source === "string"
+    ? file.source
+    : new TextDecoder().decode(file.source);
+}
+
+/** The `href` of the page's `<link rel="manifest">`, if it has one. */
+function manifestHref(html: string): string | undefined {
+  for (const [tag] of html.matchAll(/<link\b[^>]*>/gi)) {
+    const rel = /\srel\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const words = (rel?.[1] ?? rel?.[2] ?? "").toLowerCase().split(/\s+/);
+    if (!words.includes("manifest")) continue;
+    const href = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    return href?.[1] ?? href?.[2];
+  }
+  return undefined;
+}
+
+interface ManifestIcon {
+  src?: unknown;
+}
+
+/**
+ * Points the icons of the web manifest `entry` links at the files the build made of them. The
+ * manifest is written with its icons' source paths (relative to the manifest's own source file),
+ * which is what the dev server answers; the build copies it as it is, so its icons would name
+ * files that are not there. Each icon must be a file of the build that the page itself links
+ * (an icon or apple-touch-icon): the list follows the page's links, never the manifest's. The
+ * rewritten manifest is emitted again under a name with the hash of its new content, and the
+ * page names that one. Does nothing when the page links no manifest.
+ */
+export function linkManifestIcons(
+  bundle: Rollup.OutputBundle,
+  entry: string,
+  emit: (source: string) => string,
+): void {
+  const page = bundle[entry];
+  if (!page || page.type !== "asset") return;
+  const html = assetText(page);
+  const href = manifestHref(html);
+  if (href === undefined) return;
+  const built = resolve(href, entry);
+  const manifest = built === null ? undefined : bundle[built];
+  if (!built || !manifest || manifest.type !== "asset")
+    throw new Error(
+      `${entry} links the web manifest ${href}, which the build did not make.`,
+    );
+  const source = manifest.originalFileNames[0];
+  if (!source)
+    throw new Error(`The build does not say where ${built} came from.`);
+  const parsed = JSON.parse(assetText(manifest)) as { icons?: ManifestIcon[] };
+  const bySource = new Map<string, string>();
+  for (const file of Object.values(bundle)) {
+    if (file.type !== "asset") continue;
+    for (const original of file.originalFileNames)
+      bySource.set(original, file.fileName);
+  }
+  const linked = new Set(
+    references(html, "html").map((reference) => resolve(reference, entry)),
+  );
+  for (const icon of parsed.icons ?? []) {
+    if (typeof icon.src !== "string")
+      throw new Error(`An icon of ${source} has no src.`);
+    const from = path.posix.normalize(
+      path.posix.join(path.posix.dirname(source), icon.src),
+    );
+    const file = bySource.get(from);
+    if (!file || !linked.has(file))
+      throw new Error(
+        `${source} names the icon ${icon.src}, which ${entry} does not link: link it from the page too.`,
+      );
+    icon.src = path.posix.relative(path.posix.dirname(built), file);
+  }
+  const renamed = emit(`${JSON.stringify(parsed, null, 2)}\n`);
+  if (renamed === built) return;
+  delete bundle[built];
+  page.source = html.split(built).join(renamed);
+  // Vite counts the page's own files as assets its entry script uses: they now use the new one.
+  for (const file of Object.values(bundle)) {
+    const used =
+      file.type === "chunk" ? file.viteMetadata?.importedAssets : undefined;
+    if (used?.delete(built)) used.add(renamed);
+  }
+}
+
 /**
  * Writes {@link PHONE_LIST} when the build includes the phone's entry page `entry` (relative to
  * the project's root); a build without it writes no list, and the server then answers no page.
+ * Before the list is made, the icons of the page's web manifest are pointed at the built files
+ * ({@link linkManifestIcons}).
  */
 export function phoneAssetsPlugin(options: { entry: string }): Plugin {
   let root = process.cwd();
@@ -169,6 +257,15 @@ export function phoneAssetsPlugin(options: { entry: string }): Plugin {
       order: "post",
       handler(output, bundle) {
         if (!building) return;
+        linkManifestIcons(bundle, options.entry, (source) =>
+          this.getFileName(
+            this.emitFile({
+              type: "asset",
+              name: "manifest.webmanifest",
+              source,
+            }),
+          ),
+        );
         const list = phoneFileList(bundle, options.entry, hashedBy(output));
         this.emitFile({
           type: "asset",

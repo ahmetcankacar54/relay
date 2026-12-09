@@ -140,6 +140,16 @@ export function ComposerDock({
           {t("sessions.openAccounts")}
         </Button>
       );
+    } else if (error.class === "signed-out") {
+      // Where Accounts cannot be opened (a phone), the sign-in is renewed on the Mac.
+      failureAction = (
+        <span
+          data-slot="failure-action-renew-mac"
+          className="text-xs text-muted-foreground"
+        >
+          {t("sessions.limits.renewOnMac")}
+        </span>
+      );
     } else if (error.class === "transport" && onTryAgain) {
       failureAction = (
         <Button

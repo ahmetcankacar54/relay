@@ -1,5 +1,5 @@
 import * as React from "react"
-import { cn } from "@/lib/utils"
+import { cn, strictStyles } from "@/lib/utils"
 import { ScrollArea as ScrollAreaPrimitive } from "radix-ui"
 
 function ScrollArea({
@@ -7,6 +7,21 @@ function ScrollArea({
   children,
   ...props
 }: React.ComponentProps<typeof ScrollAreaPrimitive.Root>) {
+  // Radix's viewport adds a `<style>` element, which a policy without inline styles refuses (the
+  // phone page): there the box scrolls natively, as a touch screen does anyway.
+  if (strictStyles()) {
+    const { type: _type, scrollHideDelay: _delay, dir, ...rest } = props
+    return (
+      <div
+        data-slot="scroll-area"
+        dir={dir}
+        className={cn("relative overflow-y-auto overscroll-contain", className)}
+        {...rest}
+      >
+        {children}
+      </div>
+    )
+  }
   return (
     <ScrollAreaPrimitive.Root
       data-slot="scroll-area"

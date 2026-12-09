@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { build, type Rollup } from "vite";
 import {
   PHONE_LIST,
+  linkManifestIcons,
   phoneAssetsPlugin,
   phoneFileList,
   servable,
@@ -196,4 +197,121 @@ test("vite lists the phone's files when the app's build has its entry", () => {
     "utf8",
   );
   assert.match(config, /phoneAssetsPlugin\(\{ entry: "phone\.html" \}\)/);
+});
+
+/** A bundle as Vite leaves it for the phone's entry: the page, its script, its icons, its manifest. */
+function manifestBundle(manifest: object, pageLinks: string) {
+  const asset = (
+    fileName: string,
+    source: string,
+    originalFileNames: string[] = [],
+  ) =>
+    ({
+      type: "asset",
+      fileName,
+      source,
+      originalFileNames,
+      names: [],
+      originalFileName: originalFileNames[0] ?? null,
+      name: undefined,
+      needsCodeReference: false,
+    }) as unknown as Rollup.OutputAsset;
+  const importedAssets = new Set([
+    "assets/app-256-Aa.png",
+    "assets/manifest-Old.webmanifest",
+  ]);
+  return {
+    importedAssets,
+    bundle: {
+      "phone.html": asset(
+        "phone.html",
+        `<head>${pageLinks}<link rel="manifest" href="./assets/manifest-Old.webmanifest" /></head>`,
+      ),
+      "assets/phone-Js.js": {
+        type: "chunk",
+        fileName: "assets/phone-Js.js",
+        imports: [],
+        dynamicImports: [],
+        viteMetadata: { importedCss: new Set(), importedAssets },
+      } as unknown as Rollup.OutputChunk,
+      "assets/app-256-Aa.png": asset("assets/app-256-Aa.png", "png", [
+        "assets/icons/app-256.png",
+      ]),
+      "assets/app-512-Bb.png": asset("assets/app-512-Bb.png", "png", [
+        "assets/icons/app-512.png",
+      ]),
+      "assets/manifest-Old.webmanifest": asset(
+        "assets/manifest-Old.webmanifest",
+        JSON.stringify(manifest),
+        ["src/phone/manifest.webmanifest"],
+      ),
+    } as Rollup.OutputBundle,
+  };
+}
+
+test("the manifest's icons point at the built icons the page links, under a name of its new content", () => {
+  const manifest = {
+    name: "Relay",
+    icons: [{ src: "../../assets/icons/app-256.png", sizes: "256x256" }],
+  };
+  const { bundle, importedAssets } = manifestBundle(
+    manifest,
+    '<link rel="apple-touch-icon" href="./assets/app-256-Aa.png" />',
+  );
+  const emitted: string[] = [];
+  linkManifestIcons(bundle, "phone.html", (source) => {
+    emitted.push(source);
+    const fileName = "assets/manifest-New.webmanifest";
+    bundle[fileName] = {
+      type: "asset",
+      fileName,
+      source,
+      originalFileNames: [],
+    } as unknown as Rollup.OutputAsset;
+    return fileName;
+  });
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(JSON.parse(emitted[0]), {
+    name: "Relay",
+    icons: [{ src: "app-256-Aa.png", sizes: "256x256" }],
+  });
+  assert.equal(bundle["assets/manifest-Old.webmanifest"], undefined);
+  const page = String((bundle["phone.html"] as Rollup.OutputAsset).source);
+  assert.match(page, /href="\.\/assets\/manifest-New\.webmanifest"/);
+  assert.doesNotMatch(page, /manifest-Old/);
+  assert.deepEqual([...importedAssets].sort(), [
+    "assets/app-256-Aa.png",
+    "assets/manifest-New.webmanifest",
+  ]);
+  // The list then names the new manifest and the linked icon, and not the old manifest.
+  const list = phoneFileList(bundle, "phone.html", () => true);
+  assert.deepEqual(
+    list.files.map((file) => file.path),
+    ["assets/app-256-Aa.png", "assets/manifest-New.webmanifest"],
+  );
+});
+
+test("a manifest icon the page does not link fails the build: the list follows the page's links only", () => {
+  const { bundle } = manifestBundle(
+    { icons: [{ src: "../../assets/icons/app-512.png" }] },
+    '<link rel="apple-touch-icon" href="./assets/app-256-Aa.png" />',
+  );
+  assert.throws(
+    () => linkManifestIcons(bundle, "phone.html", () => "unused"),
+    /does not link: link it from the page too/,
+  );
+  // A page with no manifest is left as it is.
+  const plain = {
+    "phone.html": {
+      type: "asset",
+      fileName: "phone.html",
+      source: "<head></head>",
+      originalFileNames: [],
+    },
+  } as unknown as Rollup.OutputBundle;
+  linkManifestIcons(plain, "phone.html", () => assert.fail("nothing to emit"));
+  assert.equal(
+    (plain["phone.html"] as Rollup.OutputAsset).source,
+    "<head></head>",
+  );
 });

@@ -2,6 +2,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
@@ -45,7 +46,8 @@ function setCaret(el: HTMLTextAreaElement, position: number): void {
  * 3 px of padding (taken back by the margin) keep a focused chip's ring inside the row.
  */
 const CHIPS_ROW_CLASS = [
-  "group/chips -m-[3px] flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto p-[3px] scroll-px-6",
+  // `relative`: a chip's screen-reader text (absolutely placed) stays inside the scroller.
+  "group/chips relative -m-[3px] flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto p-[3px] scroll-px-6",
   "data-[more-end]:[mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
   "data-[more-start]:[mask-image:linear-gradient(to_left,black_calc(100%-24px),transparent)]",
   "data-[more-start]:data-[more-end]:[mask-image:linear-gradient(to_right,transparent,black_24px,black_calc(100%-24px),transparent)]",
@@ -158,6 +160,9 @@ export interface ComposerProps {
   limitLine?: ReactNode;
 }
 
+/** How long a tap on a paperclip that opens nothing shows why. */
+const EXPLAIN_MS = 4_000;
+
 export function Composer({
   id = "sessions-composer",
   value,
@@ -188,6 +193,13 @@ export function Composer({
   const prevHistoryKeyRef = useRef<string | undefined>(historyKey);
   const pendingCaretRef = useRef<number | null>(null);
   const ref = textareaRef ?? internalRef;
+  // A tap shows why the paperclip opens nothing: a touch screen has no hover to show it.
+  const [explainAttach, setExplainAttach] = useState(false);
+  useEffect(() => {
+    if (!explainAttach) return;
+    const timer = setTimeout(() => setExplainAttach(false), EXPLAIN_MS);
+    return () => clearTimeout(timer);
+  }, [explainAttach]);
 
   useEffect(() => {
     if (prevHistoryKeyRef.current !== historyKey) {
@@ -401,7 +413,7 @@ export function Composer({
               ) : (
                 // The agent takes no images: the paperclip stays in the Tab order, opens nothing,
                 // and says why: to screen readers as its description, on screen while it is
-                // hovered or has the keyboard's focus.
+                // hovered or has the keyboard's focus, and for a few seconds after a tap.
                 <span className="relative shrink-0">
                   <Button
                     type="button"
@@ -411,7 +423,11 @@ export function Composer({
                     aria-label={t("sessions.images.attach")}
                     aria-disabled="true"
                     aria-describedby={`${id}-attach-reason`}
-                    onClick={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setExplainAttach(true);
+                    }}
+                    onBlur={() => setExplainAttach(false)}
                     className="peer opacity-50 hover:bg-transparent active:bg-transparent"
                   >
                     <Paperclip aria-hidden="true" className="size-4" />
@@ -420,7 +436,10 @@ export function Composer({
                     id={`${id}-attach-reason`}
                     role="tooltip"
                     data-slot="composer-attach-reason"
-                    className="pointer-events-none absolute bottom-full left-0 z-20 mb-1.5 hidden w-max max-w-60 rounded-sm border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md peer-hover:block peer-focus-visible:block"
+                    className={cn(
+                      "pointer-events-none absolute bottom-full left-0 z-20 mb-1.5 hidden w-max max-w-60 rounded-sm border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md peer-hover:block peer-focus-visible:block",
+                      explainAttach && "block",
+                    )}
                   >
                     {t("sessions.images.noImages")}
                   </span>

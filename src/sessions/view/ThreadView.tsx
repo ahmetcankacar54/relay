@@ -324,6 +324,7 @@ export function ThreadView({
         effectiveProjectId={effectiveProjectId}
         onSelectProject={setSelectedProjectId}
         canPickFolder={Boolean(store.client.pickFolder)}
+        device={store.client.desktop !== true}
         onAddProject={() => void actions.handleAddProject()}
         draftState={draftState}
         activeComposerRef={activeComposerRef}

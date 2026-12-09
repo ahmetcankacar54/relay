@@ -73,13 +73,25 @@ export function createSyncController({
           cursor,
           projects: upsertById(current.projects, env.project),
         };
-      case "project-remove":
+      case "project-remove": {
         deleteDraft(newSessionDraftKey(env.id));
-        return {
+        // Its threads go with it at once, also those whose own removal has not come (a phone's
+        // view loses a project closed to phones with everything in it), and the open one closes.
+        const gone = new Set(
+          current.threads
+            .filter((t) => t.projectId === env.id)
+            .map((t) => t.id),
+        );
+        if (current.openThread?.thread?.projectId === env.id)
+          gone.add(current.openThread.id);
+        let next: SessionsState = {
           ...current,
           cursor,
           projects: current.projects.filter((p) => p.id !== env.id),
         };
+        for (const id of gone) next = clearThreadState(next, id, cursor);
+        return next;
+      }
       case "thread-upsert": {
         const visible = current.includeArchived || !env.thread.archived;
         const threads = visible

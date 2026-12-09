@@ -17,6 +17,20 @@ export interface AttachmentFile {
   bytes: Uint8Array;
 }
 
+/**
+ * How a client's live stream stands: `connecting` before it first opened, `open`, `reconnecting`
+ * after it broke (the client tries again on its own), `unpaired` once the engine said the caller
+ * is not a paired device (it stops trying).
+ */
+export type Connection = "connecting" | "open" | "reconnecting" | "unpaired";
+
+/** A client's connection state, for the clients that have one (HTTP). */
+export interface ConnectionSource {
+  get(): Connection;
+  /** Hears every change; the returned call stops listening. */
+  subscribe(listener: (next: Connection) => void): () => void;
+}
+
 export interface SessionsClient {
   call<M extends keyof SessionsMethods>(
     method: M,
@@ -35,6 +49,9 @@ export interface SessionsClient {
   /** True where the engine sees the caller as this computer's own app; a paired device may not
    * list or take over sessions started elsewhere, so the page does not offer it there. */
   desktop?: boolean;
+  /** How the stream to the engine stands; absent where there is no stream to lose (the app's own
+   * window). */
+  connection?: ConnectionSource;
 }
 
 export class SessionsError extends Error {
