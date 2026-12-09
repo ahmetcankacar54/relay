@@ -1866,6 +1866,15 @@ fn mark_ended_tx(
     if changed == 0 {
         return Err(StoreError::NotFound("message"));
     }
+    // A message that ends without ever showing the owner's item (refused or failed while it
+    // waited) will never run: its images are let go, unsent again unless another message
+    // carries them, and the sweep takes them in time.
+    tx.execute(
+        "DELETE FROM message_attachments
+         WHERE message_id = ?1
+           AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND item_id IS NULL)",
+        [id],
+    )?;
     load_message(tx, id)?.ok_or(StoreError::NotFound("message"))
 }
 

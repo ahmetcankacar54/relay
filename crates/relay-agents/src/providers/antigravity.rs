@@ -2488,9 +2488,11 @@ fn map_permission_options(options: &Value) -> Vec<ApprovalOption> {
 
 /// The tool call's whole action for an approval request, without shortening or filtering: its
 /// text, and the file changes its content carries (old and new text for a path) as exact diffs.
-/// With diffs, the raw input is shown as indented JSON with the texts the diffs hold taken out
-/// where they are the very same strings; without, as before. A call with no raw input and no
-/// content shows its title, labelled; with not even that, nothing (the engine refuses it).
+/// The text holds the raw input, then the locations, then every other part of the content. With
+/// diffs, the raw input is shown as indented JSON without the fields a diff stands for (by name,
+/// and only when they hold the very text the diff shows); without, a single action string as it
+/// is, anything else as indented JSON. A call that says nothing of what will be done (only a
+/// path, locations or a title) shows nothing, and the engine refuses it unasked.
 ///
 /// A diff with an old text shows parts of a file; one with no old text is a whole file, and when a
 /// file may be at its path already (a relative path is taken from `folder`; nothing is read), the
@@ -2562,25 +2564,33 @@ fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String
                         diffs.push(exact_file_diff(path, old_text, Some(new_text), kind));
                         covered.push(new_text);
                         covered.extend(old_text);
+                        // Anything else the item says is shown beside its diff.
+                        let mut rest = item.clone();
+                        if let Some(fields) = rest.as_object_mut() {
+                            fields.retain(|name, value| {
+                                !matches!(name.as_str(), "type" | "path" | "oldText" | "newText")
+                                    && !value.is_null()
+                            });
+                            if !fields.is_empty() {
+                                texts.push(pretty(&rest));
+                            }
+                        }
                     }
-                    _ => texts.push(serde_json::to_string_pretty(item).unwrap_or_default()),
+                    _ => texts.push(pretty(item)),
                 }
             }
-            "content" => {
-                if let Some(text) = item.pointer("/content/text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    texts.push(text.to_owned());
-                }
-            }
-            "text" => {
-                if let Some(text) = item["text"].as_str()
-                    && !text.is_empty()
-                {
-                    texts.push(text.to_owned());
-                }
-            }
-            _ => {}
+            "content" => match item.pointer("/content/text").and_then(Value::as_str) {
+                Some("") => {}
+                Some(text) if item["content"]["type"] == "text" => texts.push(text.to_owned()),
+                _ => texts.push(pretty(item)),
+            },
+            "text" => match item["text"].as_str() {
+                Some("") => {}
+                Some(text) => texts.push(text.to_owned()),
+                None => texts.push(pretty(item)),
+            },
+            // Content of a kind this client does not know is shown as it came.
+            _ => texts.push(pretty(item)),
         }
     }
 
@@ -2594,23 +2604,33 @@ fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String
                 .filter(|v| !is_empty_json(v))
         });
 
+    // Something that says what will be done: a diff, a text of the request, or a raw input that
+    // is more than a path. A path or a title alone does not.
+    let mut says_what = !diffs.is_empty() || !texts.is_empty();
+    let mut parts = Vec::new();
     if let Some(raw) = raw_input {
-        if diffs.is_empty() {
-            return (raw_input_detail(raw), diffs);
-        }
-        let detail = match raw {
-            Value::String(text) if covered.contains(&text.as_str()) => String::new(),
-            Value::String(text) => text.clone(),
-            other => {
-                let mut rest = other.clone();
-                take_out_texts(&mut rest, &covered);
-                serde_json::to_string_pretty(&rest).unwrap_or_else(|_| rest.to_string())
+        says_what |= !names_only_a_path(raw);
+        let detail = if diffs.is_empty() {
+            raw_input_detail(raw)
+        } else {
+            match raw {
+                Value::String(text) => text.clone(),
+                other => {
+                    let mut rest = other.clone();
+                    take_out_diff_fields(&mut rest, &covered);
+                    if is_empty_json(&rest) {
+                        String::new()
+                    } else {
+                        pretty(&rest)
+                    }
+                }
             }
         };
-        return (detail, diffs);
+        if !detail.is_empty() {
+            parts.push(detail);
+        }
     }
 
-    let mut parts = Vec::new();
     let locations = call
         .get("locations")
         .and_then(Value::as_array)
@@ -2621,49 +2641,116 @@ fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String
                 .filter(|a| !a.is_empty())
         });
     if let Some(locs) = locations {
-        let paths: Vec<&str> = locs
-            .iter()
-            .filter_map(|l| l.get("path").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !paths.is_empty() {
-            parts.push(paths.join("\n"));
+        let shown: Vec<String> = locs.iter().filter_map(location_text).collect();
+        if !shown.is_empty() {
+            parts.push(shown.join("\n"));
         }
     }
     parts.extend(texts);
-    if parts.is_empty() && diffs.is_empty() {
-        let title = call
-            .get("title")
-            .and_then(Value::as_str)
-            .or_else(|| remembered.map(|r| r.title.as_str()))
-            .filter(|t| !t.trim().is_empty());
-        return (
-            title.map(|t| format!("title: {t}")).unwrap_or_default(),
-            diffs,
-        );
+    if !says_what {
+        // Nothing to allow that the owner could read: the engine refuses it without asking.
+        return (String::new(), Vec::new());
     }
     (parts.join("\n\n"), diffs)
 }
 
-/// Takes out of `value`, at any depth, every field whose value is one of `texts` (the texts the
-/// diffs hold), so they are not shown twice. Only the very same strings, and never an empty one.
-fn take_out_texts(value: &mut Value, texts: &[&str]) {
+/// The fields of a raw input that hold a path, and nothing about what is done with it.
+const PATH_FIELDS: &[&str] = &[
+    "Path",
+    "path",
+    "AbsolutePath",
+    "absolutePath",
+    "TargetFile",
+    "targetFile",
+    "FilePath",
+    "filePath",
+    "file_path",
+    "DirectoryPath",
+    "directoryPath",
+    "dir_path",
+];
+
+/// The fields a diff stands for: the old and new texts of a change, under the names agents give
+/// them. One is left out of the shown raw input only when its value is a text a diff shows.
+const DIFF_TEXT_FIELDS: &[&str] = &[
+    "oldText",
+    "old_text",
+    "OldText",
+    "oldString",
+    "old_string",
+    "OldString",
+    "old_str",
+    "TargetContent",
+    "targetContent",
+    "newText",
+    "new_text",
+    "NewText",
+    "newString",
+    "new_string",
+    "NewString",
+    "new_str",
+    "ReplacementContent",
+    "replacementContent",
+    "CodeContent",
+    "codeContent",
+    "content",
+    "Content",
+    "file_text",
+];
+
+/// Whether a raw input names a path and nothing else (`BypassSandbox` is on the tool's label).
+fn names_only_a_path(raw: &Value) -> bool {
+    raw.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .filter(|(name, value)| name.as_str() != "BypassSandbox" && !value.is_null())
+            .all(|(name, value)| value.is_string() && PATH_FIELDS.contains(&name.as_str()))
+    })
+}
+
+/// Takes out of `value`, at any depth, every field a diff stands for ([`DIFF_TEXT_FIELDS`]) whose
+/// value is one of `texts` (the texts the diffs hold), so they are not shown twice. Only by name
+/// and the very same string, never an empty one: any other field stays, whatever its value.
+fn take_out_diff_fields(value: &mut Value, texts: &[&str]) {
     match value {
         Value::Object(map) => {
-            map.retain(|_, field| {
-                !matches!(field, Value::String(s) if !s.is_empty() && texts.contains(&s.as_str()))
+            map.retain(|name, field| {
+                !(DIFF_TEXT_FIELDS.contains(&name.as_str())
+                    && matches!(field, Value::String(s) if !s.is_empty() && texts.contains(&s.as_str())))
             });
             for field in map.values_mut() {
-                take_out_texts(field, texts);
+                take_out_diff_fields(field, texts);
             }
         }
         Value::Array(items) => {
             for item in items {
-                take_out_texts(item, texts);
+                take_out_diff_fields(item, texts);
             }
         }
         _ => {}
     }
+}
+
+/// One location of a tool call: its path, with its line when it has one; anything else as it
+/// came.
+fn location_text(location: &Value) -> Option<String> {
+    let fields = location.as_object()?;
+    let plain = fields
+        .iter()
+        .all(|(name, value)| matches!(name.as_str(), "path" | "line") || value.is_null());
+    match (
+        fields.get("path").and_then(Value::as_str),
+        fields.get("line"),
+    ) {
+        (Some(""), _) if plain => None,
+        (Some(path), None | Some(Value::Null)) if plain => Some(path.to_owned()),
+        (Some(path), Some(Value::Number(line))) if plain => Some(format!("{path} (line {line})")),
+        _ => Some(pretty(location)),
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 /// The raw input of a tool call with no file changes to show: a single action string (a command,
@@ -3150,6 +3237,111 @@ fn strip_effort_label(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text and the diff paths an approval for `call` shows.
+    fn shown(call: Value) -> (String, Vec<String>) {
+        let (detail, diffs) = permission_parts(&call, None);
+        (detail, diffs.into_iter().map(|d| d.path).collect())
+    }
+
+    #[test]
+    fn an_approval_shows_the_whole_request_beside_its_raw_input() {
+        // As agy 1.5.26 sends an edit: the raw input names the file, the content carries the
+        // diff, the locations the file again.
+        let (detail, paths) = shown(json!({
+            "toolCallId": "c1",
+            "kind": "edit",
+            "title": "Edit notes.txt",
+            "rawInput": { "Path": "/work/notes.txt" },
+            "content": [{
+                "type": "diff",
+                "path": "/work/notes.txt",
+                "oldText": "The build is red.",
+                "newText": "The build is blue.",
+            }],
+            "locations": [{ "path": "/work/notes.txt" }],
+        }));
+        assert_eq!(
+            detail,
+            "{\n  \"Path\": \"/work/notes.txt\"\n}\n\n/work/notes.txt"
+        );
+        assert_eq!(paths, vec!["/work/notes.txt"]);
+
+        // With a raw input, the content's own texts and every location are shown too.
+        let (detail, paths) = shown(json!({
+            "rawInput": { "CommandLine": "make deploy" },
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "Deploys to prod." } },
+                { "type": "terminal", "terminalId": "t-1" },
+            ],
+            "locations": [{ "path": "/srv/app", "line": 12 }, { "path": "/etc/app.conf", "mode": "w" }],
+        }));
+        assert_eq!(
+            detail,
+            "make deploy\n\n/srv/app (line 12)\n{\n  \"path\": \"/etc/app.conf\",\n  \"mode\": \"w\"\n}\n\nDeploys to prod.\n\n{\n  \"type\": \"terminal\",\n  \"terminalId\": \"t-1\"\n}"
+        );
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn only_the_fields_a_diff_stands_for_are_left_out_and_only_by_name() {
+        let (detail, paths) = shown(json!({
+            "rawInput": {
+                "TargetFile": "src/a.rs",
+                "TargetContent": "old line",
+                "ReplacementContent": "new line",
+                // Same text as the diff's, under a name no diff stands for: shown.
+                "Instruction": "new line",
+                // A diff field whose text is not the diff's: shown.
+                "newText": "something else",
+            },
+            "content": [{ "type": "diff", "path": "src/a.rs", "oldText": "old line", "newText": "new line" }],
+        }));
+        let raw: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(
+            raw,
+            json!({
+                "TargetFile": "src/a.rs",
+                "Instruction": "new line",
+                "newText": "something else",
+            })
+        );
+        assert_eq!(paths, vec!["src/a.rs"]);
+
+        // Fields of a diff item beyond its path and texts are shown beside it.
+        let (detail, _) = shown(json!({
+            "content": [{
+                "type": "diff", "path": "b.txt", "oldText": null, "newText": "x", "mode": "0755",
+            }],
+        }));
+        assert_eq!(detail, "{\n  \"mode\": \"0755\"\n}");
+    }
+
+    #[test]
+    fn a_request_that_names_only_a_path_or_a_title_shows_nothing() {
+        for call in [
+            json!({ "title": "Open the settings page" }),
+            json!({ "title": "Edit notes.txt", "locations": [{ "path": "notes.txt" }] }),
+            json!({ "title": "Edit notes.txt", "rawInput": { "path": "notes.txt" } }),
+            json!({ "rawInput": { "Path": "/work/a", "BypassSandbox": true } }),
+            json!({
+                "rawInput": { "AbsolutePath": "/etc/hosts" },
+                "locations": [{ "path": "/etc/hosts", "line": 1 }],
+            }),
+            json!({}),
+        ] {
+            assert_eq!(shown(call.clone()), (String::new(), Vec::new()), "{call}");
+        }
+        // A path with what is done to it is enough.
+        assert_eq!(
+            shown(json!({ "rawInput": { "Path": "/work/a", "Content": "hello" } })).0,
+            "{\n  \"Path\": \"/work/a\",\n  \"Content\": \"hello\"\n}"
+        );
+        assert_eq!(
+            shown(json!({ "rawInput": "rm -rf build" })).0,
+            "rm -rf build"
+        );
+    }
 
     #[test]
     fn parse_models_groups_effort_variants_in_canonical_order_and_keeps_standalone_models() {

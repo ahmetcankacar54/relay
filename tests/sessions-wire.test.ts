@@ -1161,3 +1161,33 @@ test("search, thread.focus and thread.open around match the shapes B6a gives", (
     if (key in raw) schema.parse(raw[key]);
   }
 });
+
+// These follow G6a.md: `thread.resume` confirms full access again for one waiting message, by id.
+const threadResumeParamsSchema = z.strictObject({
+  id: z.string(),
+  full: z.boolean().optional(),
+  messageId: z.string().optional(),
+});
+const threadResumeResultSchema = z.strictObject({});
+
+const g6ParityChecks: [
+  MutuallyAssignable<
+    z.infer<typeof threadResumeParamsSchema>,
+    SessionsMethods["thread.resume"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadResumeResultSchema>,
+    SessionsMethods["thread.resume"]["result"]
+  >,
+] = [true, true];
+
+test("thread.resume names the waiting message a full access confirmation is for", () => {
+  assert.ok(g6ParityChecks.every(Boolean));
+  threadResumeParamsSchema.parse({ id: "th-1" });
+  threadResumeParamsSchema.parse({ id: "th-1", full: true, messageId: "m-9" });
+  assert.throws(() => threadResumeParamsSchema.parse({ full: true }));
+  assert.throws(() =>
+    threadResumeParamsSchema.parse({ id: "th-1", full: true, message: "m-9" }),
+  );
+  threadResumeResultSchema.parse({});
+});

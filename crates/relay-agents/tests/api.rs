@@ -2094,14 +2094,18 @@ fn partway_turn_start_failure_marks_thread_and_message_failed() {
         })
         .unwrap();
 
-    let api_err = engine
+    // The message was stored, so the send succeeded: the answer says that it failed to start,
+    // and the page never sends it again as a new message.
+    let answer = engine
         .call(
             &desktop(),
             "thread.send",
             json!({ "id": tid, "clientMsgId": "m-partway", "text": "say hi" }),
         )
-        .unwrap_err();
-    assert_eq!(api_err.code, ApiCode::Internal);
+        .unwrap();
+    assert_eq!(answer["message"]["id"], "m-partway");
+    assert_eq!(answer["message"]["state"], "failed");
+    assert_eq!(answer["queued"], false);
 
     let stored_thread = engine.with_store(|s| s.thread(&tid)).unwrap().unwrap();
     assert_eq!(stored_thread.state, ThreadState::Failed);

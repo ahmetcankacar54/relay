@@ -559,6 +559,56 @@ while True:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-fa", "text": f"decision={decision}"}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
+        elif scenario == "file-approval-incomplete":
+            # File changes that cannot be shown whole, and a request with a field Relay does not
+            # show, then a move alone: only the move is asked about.
+            whole = "@@ -1 +1 @@\n-x\n+y\n"
+            cases = [
+                ("fc-empty", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": ""}], {}),
+                ("fc-other", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": "--- a/src/b.rs\n+++ b/src/b.rs\n" + whole}], {}),
+                ("fc-cut", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": "@@ -1,3 +1,3 @@\n a\n-b\n"}], {}),
+                ("fc-same", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": "@@ -1 +1 @@\n a\n"}], {}),
+                ("fc-stray", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": whole + "rm -rf /\n"}], {}),
+                ("fc-extra", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": None}, "diff": whole}], {"permissions": {"fileSystem": {"write": ["/"]}}}),
+                ("fc-moved", [{"path": "src/a.rs", "kind": {"type": "update", "move_path": "src/b.rs"}, "diff": ""}], {}),
+            ]
+            decisions = []
+            for item_id, changes, extra in cases:
+                send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": item_id, "status": "inProgress", "changes": changes}}})
+                aid = next_req_id(item_id)
+                request = {"threadId": tid, "turnId": turn_id, "itemId": item_id, "startedAtMs": 1, "reason": "why"}
+                request.update(extra)
+                send({"id": aid, "method": "item/fileChange/requestApproval", "params": request})
+                reply = recv()
+                decisions.append((reply.get("result") or {}).get("decision"))
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-fa", "text": "decisions=" + ",".join(decisions)}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "file-approval-changed":
+            # The patch changes while its approval waits: that approval is declined, and the
+            # agent asks again for the patch as it is now.
+            first = [{"path": "a.txt", "kind": {"type": "add"}, "diff": "one"}]
+            second = [{"path": "a.txt", "kind": {"type": "add"}, "diff": "two"}]
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-ch", "status": "inProgress", "changes": first}}})
+            aid = next_req_id("fch")
+            send({"id": aid, "method": "item/fileChange/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-ch", "startedAtMs": 1}})
+            send({"method": "item/fileChange/patchUpdated", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-ch", "changes": second}})
+            reply = recv()
+            got_first = (reply.get("result") or {}).get("decision") if reply.get("id") == aid else f"other:{reply}"
+            aid = next_req_id("fch")
+            send({"id": aid, "method": "item/fileChange/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "fc-ch", "startedAtMs": 1}})
+            reply = recv()
+            got_second = (reply.get("result") or {}).get("decision")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": "m-fa", "text": f"first={got_first},second={got_second}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "answer-not-delivered":
+            # The server stops reading before the owner's answer comes: Relay cannot write it.
+            aid = next_req_id("and")
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-and", "startedAtMs": 1, "command": "touch made.txt", "cwd": "/tmp"}})
+            os.close(0)
+            time.sleep(30)
+
         elif scenario == "stop-at-approval":
             send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-stop", "status": "inProgress", "changes": [{"path": "a.txt", "kind": {"type": "add"}, "diff": "+hi"}]}}})
             aid = next_req_id("fapr")
@@ -815,6 +865,8 @@ enum Recorded {
     Usage(TurnUsage),
     /// An approval or a question the CLI no longer waits for.
     Withdrawn(String),
+    /// An approval whose answer the CLI did not get.
+    NotDelivered(String),
 }
 
 type ApprovalCallback = Box<
@@ -878,6 +930,7 @@ impl RecordingSink {
                 Recorded::Question(k, p, c) => Recorded::Question(k.clone(), p.clone(), c.clone()),
                 Recorded::Usage(u) => Recorded::Usage(u.clone()),
                 Recorded::Withdrawn(k) => Recorded::Withdrawn(k.clone()),
+                Recorded::NotDelivered(k) => Recorded::NotDelivered(k.clone()),
             })
             .collect()
     }
@@ -913,6 +966,7 @@ impl Sink for RecordingSink {
             ProviderEvent::ApprovalWithdrawn { key } | ProviderEvent::QuestionWithdrawn { key } => {
                 Recorded::Withdrawn(key)
             }
+            ProviderEvent::ApprovalNotDelivered { key } => Recorded::NotDelivered(key),
             ProviderEvent::Question {
                 key,
                 prompt,
@@ -1625,6 +1679,157 @@ fn a_file_change_approval_carries_the_changes_as_diffs_and_nothing_unknown_is_as
             "{scenario}"
         );
     }
+
+    provider.shutdown();
+}
+
+#[test]
+fn a_file_change_that_cannot_be_shown_whole_is_refused_unasked() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asked_cb = Arc::clone(&asked);
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(move |_tool, detail, _options, reply| {
+        asked_cb.lock().unwrap().push(detail.to_owned());
+        reply.send(ApprovalAnswer {
+            option_id: "accept".to_owned(),
+            choice: ApprovalChoice::AllowOnce,
+        });
+    }));
+    let end = provider.run_turn(
+        &h.request("file-approval-incomplete", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+
+    // An update with an empty patch, a patch of another file, a cut hunk, a hunk that changes
+    // nothing, a patch with a stray line, and a request with a field Relay does not show: each
+    // declined without a card. A move alone is asked about.
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec!["src/a.rs\nmove_path: src/b.rs\nreason: why".to_owned()]
+    );
+    let events = sink.recorded();
+    let refused = events
+        .iter()
+        .filter(|e| matches!(
+            e,
+            Recorded::Updated(_, ItemKind::Notice { code, text, .. }, _)
+                if code == "approval-not-shown"
+                    && text == "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking."
+        ))
+        .count();
+    assert_eq!(refused, 6, "{events:#?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+        if k == "m-fa" && text == "decisions=decline,decline,decline,decline,decline,decline,accept"
+    )), "{events:#?}");
+
+    provider.shutdown();
+}
+
+#[test]
+fn a_file_change_approval_is_withdrawn_and_declined_when_its_patch_changes() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    // The first card is left open, as for an owner who has not answered yet; the second is
+    // allowed.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let held_cb = Arc::clone(&held);
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(move |_tool, _detail, _options, reply| {
+        let mut held = held_cb.lock().unwrap();
+        if held.is_empty() {
+            held.push(reply);
+        } else {
+            reply.send(ApprovalAnswer {
+                option_id: "accept".to_owned(),
+                choice: ApprovalChoice::AllowOnce,
+            });
+        }
+    }));
+    let end = provider.run_turn(
+        &h.request("file-approval-changed", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+
+    let events = sink.recorded();
+    let keys: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Approval(k, ..) => Some(k.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "{events:#?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::Withdrawn(k) if *k == keys[0])),
+        "{events:#?}"
+    );
+    assert!(sink.diffs_of(&keys[0])[0].patch.contains("+one"));
+    assert!(sink.diffs_of(&keys[1])[0].patch.contains("+two"));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Recorded::Updated(k, ItemKind::AssistantMessage { text, .. }, _)
+            if k == "m-fa" && text == "first=decline,second=accept"
+        )),
+        "{events:#?}"
+    );
+
+    provider.shutdown();
+}
+
+#[test]
+fn an_answer_the_server_cannot_be_sent_withdraws_its_card_and_fails_the_turn() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(Box::new(|_tool, _detail, _options, reply| {
+        reply.send(ApprovalAnswer {
+            option_id: "accept".to_owned(),
+            choice: ApprovalChoice::AllowOnce,
+        });
+    }));
+    let end = provider.run_turn(
+        &h.request("answer-not-delivered", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    let TurnEnd::Failed(failure) = end else {
+        panic!("expected a failed turn, got {end:?}");
+    };
+    assert_eq!(
+        failure.text,
+        "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended."
+    );
+    let events = sink.recorded();
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            Recorded::Approval(k, ..) => Some(k.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Recorded::NotDelivered(k) if *k == key)),
+        "{events:#?}"
+    );
 
     provider.shutdown();
 }

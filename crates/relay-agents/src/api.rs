@@ -170,9 +170,12 @@ struct IdParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ThreadResumeParams {
     id: String,
-    /// The owner confirmed full access again for the next waiting message.
+    /// The owner confirmed full access again for the waiting message `message_id`.
     #[serde(default)]
     full: bool,
+    /// The waiting message the confirmation is for. Without it `full` confirms nothing.
+    #[serde(default)]
+    message_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -649,7 +652,8 @@ impl Engine {
             }
             "thread.resume" => {
                 let p: ThreadResumeParams = parse_params(method, params)?;
-                self.resume_for(caller, &p.id, p.full)
+                let full_for = p.message_id.as_deref().filter(|_| p.full);
+                self.resume_for(caller, &p.id, full_for)
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
             }

@@ -1,17 +1,22 @@
+use std::sync::Weak;
+
 use crate::model::{
     AccessMode, Caller, ItemKind, ItemStatus, Message, MessageState, NoticeLevel, Op, Thread,
     ThreadState, TurnOptions,
 };
 
 use super::threads::{load_visible_thread, stored_access};
-use super::turns::{spawn_turn, start_turn_locked};
+use super::turns::{TurnLaunch, spawn_turn, start_turn_locked};
 use super::{
-    Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_RUNNING, NewMessage, Sent,
-    map_store_err,
+    Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_QUEUED_PER_THREAD, MAX_RUNNING,
+    NewMessage, Sent, map_store_err,
 };
 
 const RESUME_FULL_TEXT: &str =
     "The next message asks for full access. Confirm full access again to run it.";
+const RESUME_CHANGED_TEXT: &str = "The waiting message changed; look at it again.";
+const QUEUE_FULL_TEXT: &str =
+    "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.";
 
 impl Engine {
     pub fn send(&self, thread_id: &str, message: NewMessage) -> Result<Sent, EngineError> {
@@ -43,7 +48,7 @@ impl Engine {
 
         let (sent, launch) = {
             let mut core = self.lock_core();
-            let mut thread = load_visible_thread(&core, caller, thread_id)?;
+            let thread = load_visible_thread(&core, caller, thread_id)?;
 
             if let Caller::Device { id: device_id } = caller {
                 if let Some(account_id) = thread.account_id.as_deref()
@@ -135,13 +140,26 @@ impl Engine {
                 }
             }
 
+            // A thread holds at most `MAX_QUEUED_PER_THREAD` waiting messages: each keeps its
+            // images until it runs or is removed.
+            if core
+                .store()?
+                .queued(thread_id)
+                .map_err(map_store_err)?
+                .len()
+                >= MAX_QUEUED_PER_THREAD
+            {
+                return Err(EngineError::Invalid(QUEUE_FULL_TEXT.to_owned()));
+            }
+
             // A send to a thread that runs nothing starts the oldest waiting message. When that is
             // an older one that asks for full access, it needs the owner's confirmation again
-            // (`thread.resume` with `full`), so the send is refused and nothing is queued.
+            // (`thread.resume` with `full` and its id), so the send is refused and nothing is
+            // queued.
             if !core.running.contains_key(thread_id)
                 && !core.wait_queue.iter().any(|id| id == thread_id)
                 && peek_next_allowed_queued_message(&core, &thread)?
-                    .is_some_and(|next| next.options.access == AccessMode::Full)
+                    .is_some_and(|next| needs_full_confirmation(&core, &next))
             {
                 return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
             }
@@ -176,63 +194,29 @@ impl Engine {
                     queued,
                 });
             }
-
-            let already_running = core.running.contains_key(thread_id);
-            let already_waiting = core.wait_queue.iter().any(|id| id == thread_id);
-
-            if already_running || already_waiting {
-                thread.updated_at = now;
-                let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit_thread_upsert(saved);
-                (
-                    Sent {
-                        message: stored_msg,
-                        queued: true,
-                    },
-                    None,
-                )
-            } else if core.running.len() >= MAX_RUNNING {
-                thread.state = ThreadState::Queued;
-                thread.updated_at = now;
-                let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-                core.emit_thread_upsert(saved);
-                core.wait_queue.push_back(thread_id.to_owned());
-                (
-                    Sent {
-                        message: stored_msg,
-                        queued: true,
-                    },
-                    None,
-                )
-            } else if let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? {
-                let (started_msg, launch) =
-                    start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
-                let sent = if started_msg.id == stored_msg.id {
-                    Sent {
-                        message: started_msg,
-                        queued: false,
-                    }
-                } else {
-                    Sent {
-                        message: stored_msg,
-                        queued: true,
-                    }
-                };
-                (sent, launch)
-            } else {
-                let current_msg = core
-                    .store()?
-                    .message(&stored_msg.id)
-                    .map_err(map_store_err)?
-                    .unwrap_or(stored_msg);
-                (
-                    Sent {
-                        message: current_msg,
-                        queued: false,
-                    },
-                    None,
-                )
+            // The owner chose full access for this very message just now: it starts without a
+            // new confirmation, unless its queue halts before it runs.
+            if stored_msg.options.access == AccessMode::Full {
+                confirm_full(&mut core, thread_id, &stored_msg.id);
             }
+
+            // From here on the message is stored, and the send has succeeded whatever follows: a
+            // later step that fails leaves the message waiting (or failed, when its start
+            // failed). The answer says which, so the page never sends it again as new.
+            let launch = after_enqueue(&mut core, &self.self_weak, thread, now);
+            let current = core
+                .store()
+                .ok()
+                .and_then(|store| store.message(&stored_msg.id).ok().flatten())
+                .unwrap_or(stored_msg);
+            let queued = current.state == MessageState::Queued;
+            (
+                Sent {
+                    message: current,
+                    queued,
+                },
+                launch,
+            )
         };
 
         if let Some(launch) = launch {
@@ -242,17 +226,19 @@ impl Engine {
     }
 
     /// Runs the thread's next waiting message. A message that asks for full access is refused
-    /// here; `thread.resume` with `full: true` confirms it again.
+    /// here; `thread.resume` with `full: true` and the message's id confirms it again.
     pub fn resume(&self, thread_id: &str) -> Result<(), EngineError> {
-        self.resume_for(&Caller::Desktop, thread_id, false)
+        self.resume_for(&Caller::Desktop, thread_id, None)
     }
 
-    /// `full`: the caller confirmed full access again for the next waiting message.
+    /// `full_for`: the caller confirmed full access again for this waiting message. It runs only
+    /// while it is still the next waiting message and asks for full access; otherwise the call is
+    /// refused and nothing starts.
     pub(crate) fn resume_for(
         &self,
         caller: &Caller,
         thread_id: &str,
-        full: bool,
+        full_for: Option<&str>,
     ) -> Result<(), EngineError> {
         let launch = {
             let mut core = self.lock_core();
@@ -263,16 +249,33 @@ impl Engine {
             {
                 return Ok(());
             }
+            if !core.providers.contains_key(&thread.agent) {
+                return Err(EngineError::NoProvider);
+            }
+
+            let next = peek_next_allowed_queued_message(&core, &thread)?;
+            if let Some(confirmed) = full_for {
+                match next.as_ref() {
+                    Some(next)
+                        if next.id == confirmed && next.options.access == AccessMode::Full =>
+                    {
+                        confirm_full(&mut core, thread_id, confirmed);
+                    }
+                    _ => return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned())),
+                }
+            } else if next
+                .as_ref()
+                .is_some_and(|next| needs_full_confirmation(&core, next))
+            {
+                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+            }
 
             let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? else {
                 return Ok(());
             };
-            if next_msg.options.access == AccessMode::Full && !full {
-                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
-            }
-
-            if !core.providers.contains_key(&thread.agent) {
-                return Err(EngineError::NoProvider);
+            // The same message as looked at above: taking refuses only the ones before it.
+            if needs_full_confirmation(&core, &next_msg) {
+                return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned()));
             }
 
             if core.running.len() >= MAX_RUNNING {
@@ -309,6 +312,7 @@ impl Engine {
         core.store()?
             .remove_queued(thread_id, message_id)
             .map_err(map_store_err)?;
+        full_started(&mut core, thread_id, message_id);
 
         if thread.state == ThreadState::Queued
             && core
@@ -326,6 +330,83 @@ impl Engine {
             core.emit_thread_upsert(saved);
         }
         Ok(())
+    }
+}
+
+/// What follows a message a send has just stored: the thread's update, and the start of its next
+/// waiting message when it runs nothing. Nothing here fails the send: a step that fails leaves
+/// the message waiting, or failed when its start failed.
+fn after_enqueue(
+    core: &mut Core,
+    engine_weak: &Weak<Engine>,
+    mut thread: Thread,
+    now: i64,
+) -> Option<TurnLaunch> {
+    let thread_id = thread.id.clone();
+    let already_running = core.running.contains_key(&thread_id);
+    let already_waiting = core.wait_queue.iter().any(|id| *id == thread_id);
+
+    if already_running || already_waiting {
+        thread.updated_at = now;
+        if let Ok(saved) = save_thread(core, &thread) {
+            core.emit_thread_upsert(saved);
+        }
+        None
+    } else if core.running.len() >= MAX_RUNNING {
+        thread.state = ThreadState::Queued;
+        thread.updated_at = now;
+        if let Ok(saved) = save_thread(core, &thread) {
+            core.emit_thread_upsert(saved);
+        }
+        // It waits for a free slot even when its state could not be saved.
+        core.wait_queue.push_back(thread_id);
+        None
+    } else {
+        match take_next_allowed_queued_message(core, &thread) {
+            Ok(Some(next_msg)) => start_turn_locked(core, engine_weak, thread, next_msg)
+                .ok()
+                .and_then(|(_, launch)| launch),
+            _ => None,
+        }
+    }
+}
+
+fn save_thread(core: &Core, thread: &Thread) -> Result<Thread, EngineError> {
+    core.store()?.save_thread(thread).map_err(map_store_err)
+}
+
+/// Whether `message` may start only once the owner confirms full access for it again: it asks
+/// for full access and was not confirmed since its queue last halted.
+pub(super) fn needs_full_confirmation(core: &Core, message: &Message) -> bool {
+    message.options.access == AccessMode::Full
+        && !core
+            .full_confirmed
+            .get(&message.thread_id)
+            .is_some_and(|ids| ids.contains(&message.id))
+}
+
+/// The owner confirmed full access for this waiting message.
+fn confirm_full(core: &mut Core, thread_id: &str, message_id: &str) {
+    core.full_confirmed
+        .entry(thread_id.to_owned())
+        .or_default()
+        .insert(message_id.to_owned());
+}
+
+/// The thread's queue halted (a turn failed or was stopped, a start failed, a wait for a slot was
+/// stopped, the thread is removed): every waiting message that asks for full access needs a new
+/// confirmation before it runs.
+pub(super) fn halt_full(core: &mut Core, thread_id: &str) {
+    core.full_confirmed.remove(thread_id);
+}
+
+/// A message started or left the queue: its confirmation is used up.
+pub(super) fn full_started(core: &mut Core, thread_id: &str, message_id: &str) {
+    if let Some(ids) = core.full_confirmed.get_mut(thread_id) {
+        ids.remove(message_id);
+        if ids.is_empty() {
+            core.full_confirmed.remove(thread_id);
+        }
     }
 }
 
@@ -364,6 +445,7 @@ fn reject_queued_message(
     core.store()?
         .mark_ended(&message.id, MessageState::Failed)
         .map_err(map_store_err)?;
+    full_started(core, &thread.id, &message.id);
     let notice = core
         .store()?
         .append_item(

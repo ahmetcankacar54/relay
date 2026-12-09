@@ -16,6 +16,8 @@ use crate::approval::Unshowable;
 enum Withdrawn {
     Approval,
     Question,
+    /// An approval whose answer the CLI did not get, answered or not.
+    NotDelivered,
 }
 
 pub(super) struct LiveItem {
@@ -107,6 +109,16 @@ impl Engine {
                         token,
                         key,
                         Withdrawn::Approval,
+                        &mut launches,
+                    );
+                }
+                ProviderEvent::ApprovalNotDelivered { key } => {
+                    self.handle_withdrawn(
+                        &mut core,
+                        thread_id,
+                        token,
+                        key,
+                        Withdrawn::NotDelivered,
                         &mut launches,
                     );
                 }
@@ -613,6 +625,21 @@ impl Engine {
             active.keys.get(&key).cloned().and_then(|item_id| {
                 match what {
                     Withdrawn::Approval => drop(active.pending_approvals.remove(&item_id)?),
+                    // Also an approval the owner already answered, whose answer the CLI never
+                    // got: its card no longer says what was decided.
+                    Withdrawn::NotDelivered => {
+                        if active.pending_approvals.remove(&item_id).is_none() {
+                            let live = active.items.get_mut(&item_id)?;
+                            match &mut live.item.kind {
+                                ItemKind::Approval { decision, .. }
+                                    if live.item.status == ItemStatus::Completed =>
+                                {
+                                    *decision = None;
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
                     Withdrawn::Question => drop(active.pending_questions.remove(&item_id)?),
                 }
                 let updated_item = active.items.get_mut(&item_id).map(|live| {

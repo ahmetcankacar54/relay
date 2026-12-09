@@ -5,18 +5,19 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use relay_agents::approval;
 use relay_agents::engine::{
-    Engine, EngineError, FLUSH_EVERY, FORGET_WAIT, MAX_RUNNING, MODELS_CACHE_TTL, NewMessage,
-    NewThread, Replay, STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
-    ThreadPatch,
+    Engine, EngineError, FLUSH_EVERY, FORGET_WAIT, MAX_QUEUED_PER_THREAD, MAX_RUNNING,
+    MODELS_CACHE_TTL, NewMessage, NewThread, Replay, STOP_GRACE, SUBSCRIPTION_QUEUE, Subscription,
+    SubscriptionEnded, ThreadPatch,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
     Enforcer, Envelope, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
     MessageState, Model, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
-use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
+use relay_agents::provider::{
+    ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnRequest,
+};
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_core::process_lock::LockBy;
@@ -2310,7 +2311,8 @@ fn an_approval_is_shown_whole_up_to_its_limit_and_refused_past_it() {
         diffs[0].patch,
         "--- /dev/null\n+++ b/x\n@@ -0,0 +1,1 @@\n+a⇥b\\u{0007}\\u{000D}\n"
     );
-    assert_eq!(diffs[0].patch, approval::visible_whole(&diffs[0].patch));
+    // Nothing hidden is left in what is shown.
+    assert!(!diffs[0].patch.chars().any(|c| c.is_control() && c != '\n'));
     engine
         .answer_approval(&thread.id, &hidden.id, ApprovalChoice::Deny)
         .unwrap();
@@ -3423,11 +3425,21 @@ fn full_access_lasts_one_message_also_after_a_restart_and_resume_asks_again() {
     assert_eq!(requests.lock().unwrap().len(), 3);
     assert_eq!(requests.lock().unwrap()[2].options.access, AccessMode::Ask);
 
-    engine
+    // `full` alone confirms nothing; with the id of the waiting message it runs it.
+    let refused = engine
         .call(
             &Caller::Desktop,
             "thread.resume",
             serde_json::json!({ "id": thread_id, "full": true }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, relay_agents::api::ApiCode::Invalid);
+    assert!(refused.message.contains("full access"), "{refused:?}");
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.resume",
+            serde_json::json!({ "id": thread_id, "full": true, "messageId": "m-full-queued" }),
         )
         .unwrap();
     recv_until(
@@ -3594,7 +3606,7 @@ fn a_new_message_never_starts_an_older_waiting_message_that_asks_for_full_access
         .call(
             &Caller::Desktop,
             "thread.resume",
-            serde_json::json!({ "id": thread.id, "full": true }),
+            serde_json::json!({ "id": thread.id, "full": true, "messageId": "m-full" }),
         )
         .unwrap();
     recv_until(&sub, WAIT_TIMEOUT, turn_ended(2));
@@ -3610,6 +3622,494 @@ fn a_new_message_never_starts_an_older_waiting_message_that_asks_for_full_access
     recv_until(&sub, WAIT_TIMEOUT, turn_ended(3));
     assert_eq!(requests.lock().unwrap()[2].options.access, AccessMode::Full);
 
+    engine.shutdown();
+}
+
+fn resume_call(
+    engine: &Engine,
+    params: serde_json::Value,
+) -> Result<(), relay_agents::api::ApiError> {
+    engine
+        .call(&Caller::Desktop, "thread.resume", params)
+        .map(|_| ())
+}
+
+#[test]
+fn full_access_is_confirmed_for_one_waiting_message_and_a_halted_queue_asks_for_each() {
+    let tmp = tempdir().unwrap();
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let engine = hold_engine(tmp.path(), &gate);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Full per message"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let turn_ended = |turn: i64| move |env: &Envelope| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == turn);
+    let state_of = |id: &str| engine.with_store(|s| s.message(id)).unwrap().unwrap().state;
+
+    // Two messages that ask for full access wait behind a turn that is then stopped.
+    engine.send(&thread.id, msg("m-hold", "hold")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    for (id, text) in [("m-full-a", "a"), ("m-full-b", "b")] {
+        let full = NewMessage {
+            options: full_options(),
+            ..msg(id, text)
+        };
+        assert!(engine.send(&thread.id, full).unwrap().queued);
+    }
+    engine.stop(&thread.id).unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(1));
+
+    // A confirmation names the first waiting message, or it is refused and nothing starts.
+    for (params, sentence) in [
+        (
+            serde_json::json!({ "id": thread.id, "full": true, "messageId": "m-full-b" }),
+            "The waiting message changed; look at it again.",
+        ),
+        (
+            serde_json::json!({ "id": thread.id, "full": true, "messageId": "m-gone" }),
+            "The waiting message changed; look at it again.",
+        ),
+        (
+            serde_json::json!({ "id": thread.id, "full": true }),
+            "The next message asks for full access. Confirm full access again to run it.",
+        ),
+        (
+            serde_json::json!({ "id": thread.id, "messageId": "m-full-a" }),
+            "The next message asks for full access. Confirm full access again to run it.",
+        ),
+    ] {
+        let refused = resume_call(&engine, params.clone()).unwrap_err();
+        assert_eq!(
+            refused.code,
+            relay_agents::api::ApiCode::Invalid,
+            "{params}"
+        );
+        assert_eq!(refused.message, sentence, "{params}");
+    }
+    assert_eq!(state_of("m-full-a"), MessageState::Queued);
+    assert_eq!(state_of("m-full-b"), MessageState::Queued);
+
+    // Confirming the first runs it alone: the second waited across the Stop as well, so it
+    // waits for a confirmation of its own when the first completes.
+    resume_call(
+        &engine,
+        serde_json::json!({ "id": thread.id, "full": true, "messageId": "m-full-a" }),
+    )
+    .unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(2));
+    assert_eq!(
+        sub.recv_timeout(Duration::from_millis(200))
+            .ok()
+            .filter(|env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running)),
+        None
+    );
+    assert_eq!(state_of("m-full-a"), MessageState::Completed);
+    assert_eq!(state_of("m-full-b"), MessageState::Queued);
+    assert!(matches!(
+        engine.send(&thread.id, msg("m-new", "new")),
+        Err(EngineError::Invalid(_))
+    ));
+    resume_call(
+        &engine,
+        serde_json::json!({ "id": thread.id, "full": true, "messageId": "m-full-b" }),
+    )
+    .unwrap();
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(3));
+    assert_eq!(state_of("m-full-b"), MessageState::Completed);
+
+    // A message the owner just chose full access for, queued behind a running turn, starts by
+    // itself when that turn completes.
+    engine.send(&thread.id, msg("m-hold-2", "hold")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running && t.turn == 4),
+    );
+    let full = NewMessage {
+        options: full_options(),
+        ..msg("m-full-c", "c")
+    };
+    assert!(engine.send(&thread.id, full).unwrap().queued);
+    open_gate(&gate);
+    recv_until(&sub, WAIT_TIMEOUT, turn_ended(5));
+    assert_eq!(state_of("m-full-c"), MessageState::Completed);
+
+    engine.shutdown();
+}
+
+#[test]
+fn a_send_either_fails_with_no_message_or_succeeds_with_its_message_whatever_write_fails() {
+    // `skip` writes succeed, then `count` fail. On an idle thread a send writes the message
+    // (0), its start (1) and, when that fails, the failed start (2); on a busy thread, or one
+    // that waits for a slot, the message (0) and the thread (1).
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Idle,
+        Running,
+        NoSlot,
+    }
+    for shape in [Shape::Idle, Shape::Running, Shape::NoSlot] {
+        for skip in 0..3 {
+            for count in [1, usize::MAX] {
+                let case = format!("{shape:?} skip {skip} count {count}");
+                let tmp = tempdir().unwrap();
+                let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+                let engine = hold_engine(tmp.path(), &gate);
+                let project = engine.add_project(tmp.path()).unwrap();
+                let sub = engine.subscribe(Caller::Desktop);
+                let busy = match shape {
+                    Shape::Idle => 0,
+                    Shape::Running => 1,
+                    Shape::NoSlot => MAX_RUNNING,
+                };
+                let mut threads = Vec::new();
+                for n in 0..busy {
+                    let t = engine
+                        .create_thread(new_thread(&project.id, &format!("Busy {n}")))
+                        .unwrap();
+                    engine
+                        .send(&t.id, msg(&format!("m-busy-{n}"), "hold"))
+                        .unwrap();
+                    recv_until(
+                        &sub,
+                        WAIT_TIMEOUT,
+                        |env| matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == t.id && matches!(item.kind, ItemKind::AssistantMessage { .. })),
+                    );
+                    threads.push(t);
+                }
+                let target = match shape {
+                    Shape::Running => threads[0].clone(),
+                    _ => engine
+                        .create_thread(new_thread(&project.id, "Target"))
+                        .unwrap(),
+                };
+
+                engine
+                    .with_store(|s| {
+                        s.fail_writes_after(skip, count);
+                        Ok(())
+                    })
+                    .unwrap();
+                let sent = engine.send(&target.id, msg("m-sent", "next"));
+                engine
+                    .with_store(|s| {
+                        s.fail_writes_after(0, 0);
+                        Ok(())
+                    })
+                    .unwrap();
+                let stored = engine.with_store(|s| s.message("m-sent")).unwrap();
+                match sent {
+                    Err(_) => assert_eq!(stored, None, "{case}"),
+                    Ok(sent) => {
+                        let stored = stored
+                            .clone()
+                            .unwrap_or_else(|| panic!("{case}: not stored"));
+                        assert_eq!(sent.message.id, "m-sent", "{case}");
+                        assert_eq!(
+                            sent.queued,
+                            sent.message.state == MessageState::Queued,
+                            "{case}"
+                        );
+                        // What the answer says is what was stored then; a started message may
+                        // have run on since.
+                        if sent.message.state != MessageState::Started {
+                            assert_eq!(sent.message.state, stored.state, "{case}");
+                        }
+                    }
+                }
+                if skip == 0 {
+                    assert_eq!(
+                        stored, None,
+                        "{case}: the message itself could not be saved"
+                    );
+                }
+                if matches!(shape, Shape::NoSlot) && skip > 0 {
+                    // It waits for a slot even when its thread could not be saved.
+                    open_gate(&gate);
+                    recv_until(
+                        &sub,
+                        WAIT_TIMEOUT,
+                        |env| matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == target.id && matches!(&item.kind, ItemKind::UserMessage { client_msg_id: Some(id), .. } if id == "m-sent")),
+                    );
+                }
+                open_gate(&gate);
+                engine.shutdown();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thread_holds_at_most_fifty_waiting_messages() {
+    let tmp = tempdir().unwrap();
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let engine = hold_engine(tmp.path(), &gate);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Long queue"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m-hold", "hold")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    assert_eq!(MAX_QUEUED_PER_THREAD, 50);
+    for n in 0..MAX_QUEUED_PER_THREAD {
+        assert!(
+            engine
+                .send(&thread.id, msg(&format!("m-{n}"), "wait"))
+                .unwrap()
+                .queued
+        );
+    }
+    let refused = engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            serde_json::json!({ "id": thread.id, "clientMsgId": "m-51", "text": "one more" }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, relay_agents::api::ApiCode::Invalid);
+    assert_eq!(
+        refused.message,
+        "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some."
+    );
+    assert_eq!(engine.with_store(|s| s.message("m-51")).unwrap(), None);
+
+    // One taken out of the queue makes room again; the same id sent again is still its own.
+    engine.remove_queued(&thread.id, "m-0").unwrap();
+    assert!(
+        engine
+            .send(&thread.id, msg("m-51", "one more"))
+            .unwrap()
+            .queued
+    );
+
+    open_gate(&gate);
+    engine.shutdown();
+}
+
+#[test]
+fn the_images_of_a_message_that_never_runs_are_let_go() {
+    let tmp = tempdir().unwrap();
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let engine = hold_engine(tmp.path(), &gate);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Images"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let add = |name: &str| {
+        engine
+            .with_store(|s| s.add_attachment(&thread.id, name, "image/png", b"made-up bytes"))
+            .unwrap()
+            .id
+    };
+    let unsent = |id: &str| engine.with_store(|s| s.attachment_unsent(id)).unwrap();
+
+    // A message from a paired device waits behind a running turn; its project is not open to
+    // phones, so it is refused when its turn would come.
+    engine.send(&thread.id, msg("m-hold", "hold")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Running),
+    );
+    let refused_image = add("refused.png");
+    let from_device = NewMessage {
+        attachments: vec![refused_image.clone()],
+        device: Some("phone-1".to_owned()),
+        ..msg("m-device", "from a phone")
+    };
+    assert!(engine.send(&thread.id, from_device).unwrap().queued);
+    assert!(!unsent(&refused_image));
+
+    open_gate(&gate);
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "not-allowed")),
+    );
+    assert_eq!(
+        engine
+            .with_store(|s| s.message("m-device"))
+            .unwrap()
+            .unwrap()
+            .state,
+        MessageState::Failed
+    );
+    assert!(unsent(&refused_image));
+
+    // A message whose start failed (its start could not be saved) lets its image go too.
+    let failed_image = add("failed.png");
+    engine
+        .with_store(|s| {
+            s.fail_writes_after(1, 1);
+            Ok(())
+        })
+        .unwrap();
+    let sent = engine
+        .send(
+            &thread.id,
+            NewMessage {
+                attachments: vec![failed_image.clone()],
+                ..msg("m-failed", "fails to start")
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.message.state, MessageState::Failed);
+    assert!(unsent(&failed_image));
+
+    // A message that ran keeps its image: the owner's message in the thread shows it.
+    let kept_image = add("kept.png");
+    engine
+        .send(
+            &thread.id,
+            NewMessage {
+                attachments: vec![kept_image.clone()],
+                ..msg("m-ran", "runs")
+            },
+        )
+        .unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle && t.turn == 2),
+    );
+    assert!(!unsent(&kept_image));
+
+    // The sweep takes the images let go, and only those.
+    let swept = engine.with_store(|s| s.sweep_unsent(i64::MAX)).unwrap();
+    assert_eq!(swept.len(), 2, "{swept:?}");
+    engine.shutdown();
+}
+
+/// Asks one approval and waits for its answer, then reports that the CLI never got it and fails.
+struct UndeliveredProvider;
+
+const UNDELIVERED_TEXT: &str = "The CLI did not get the answer.";
+
+impl Provider for UndeliveredProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        let (reply, rx) = Reply::<ApprovalAnswer>::pair();
+        sink.event(ProviderEvent::Approval {
+            key: "approval:1".to_owned(),
+            tool: "Shell".to_owned(),
+            detail: "touch made.txt".to_owned(),
+            diffs: vec![],
+            options: vec![
+                relay_agents::model::ApprovalOption {
+                    id: "allow".to_owned(),
+                    choice: ApprovalChoice::AllowOnce,
+                },
+                relay_agents::model::ApprovalOption {
+                    id: "deny".to_owned(),
+                    choice: ApprovalChoice::Deny,
+                },
+            ],
+            reply,
+        });
+        loop {
+            if stop.is_set() {
+                return TurnEnd::Interrupted;
+            }
+            if rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                break;
+            }
+        }
+        sink.event(ProviderEvent::ApprovalNotDelivered {
+            key: "approval:1".to_owned(),
+        });
+        TurnEnd::Failed(relay_agents::model::Failure {
+            class: FailureClass::Transport,
+            text: UNDELIVERED_TEXT.to_owned(),
+            resets_at: None,
+        })
+    }
+}
+
+#[test]
+fn an_allow_the_cli_never_got_is_not_left_as_allowed_and_the_turn_fails_with_the_reason() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(UndeliveredProvider));
+    let engine = Engine::new(store, providers).unwrap();
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Undelivered"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+
+    engine.send(&thread.id, msg("m1", "go")).unwrap();
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Approval { .. })),
+    );
+    let Op::ItemUpsert { item } = &envs.last().unwrap().op else {
+        unreachable!();
+    };
+    let approval_id = item.id.clone();
+    engine
+        .answer_approval(&thread.id, &approval_id, ApprovalChoice::AllowOnce)
+        .unwrap();
+
+    let envs = recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Failed),
+    );
+    // The card was first shown as allowed, then as not decided.
+    let last_card = envs
+        .iter()
+        .rev()
+        .find_map(|env| match &env.op {
+            Op::ItemUpsert { item } if item.id == approval_id => Some(item.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_card.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        last_card.kind,
+        ItemKind::Approval { decision: None, .. }
+    ));
+
+    let stored = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == approval_id)
+        .unwrap();
+    assert_eq!(stored.status, ItemStatus::Cancelled);
+    assert!(matches!(
+        stored.kind,
+        ItemKind::Approval { decision: None, .. }
+    ));
+    let failed = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.error.as_ref().map(|e| e.text.as_str()),
+        Some(UNDELIVERED_TEXT)
+    );
     engine.shutdown();
 }
 
@@ -3999,7 +4499,10 @@ fn a_crash_at_any_step_of_a_turn_s_start_leaves_the_message_waiting_once_with_no
                 Ok(())
             })
             .unwrap();
-        assert!(engine.send(&thread.id, msg("m1", "first")).is_err());
+        // The message is stored, so the send succeeds and says that it waits.
+        let sent = engine.send(&thread.id, msg("m1", "first")).unwrap();
+        assert_eq!(sent.message.state, MessageState::Queued, "step {step}");
+        assert!(sent.queued, "step {step}");
         for env in drain(&sub) {
             assert!(
                 !matches!(&env.op, Op::ItemUpsert { .. })

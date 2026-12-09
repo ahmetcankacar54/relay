@@ -41,20 +41,61 @@ fn is_hidden(c: char) -> bool {
 /// same. Tabs at either end are trimmed like other surrounding whitespace.
 const TAB_MARK: char = '⇥';
 
+/// Whether `c` (not a tab) is written out as its code point: a hidden character, and
+/// [`TAB_MARK`] itself, so that a mark always stands for a tab.
+fn written_out(c: char) -> bool {
+    c != '\t' && (c == TAB_MARK || is_hidden(c))
+}
+
+/// How a character is written out: `\u{` and its code point in hexadecimal and `}`.
+fn escape(c: char) -> String {
+    format!("\\u{{{:04X}}}", c as u32)
+}
+
+/// For a run of backslashes at the start of `rest`: its length in bytes, and whether each of
+/// them is written twice. They are when what follows them would read as an escape: `u{`, or a
+/// character that is written out as one.
+fn backslash_run(rest: &str) -> (usize, bool) {
+    let after = rest.trim_start_matches('\\');
+    let doubled = after.starts_with("u{") || after.starts_with(written_out);
+    (rest.len() - after.len(), doubled)
+}
+
+/// Writes `text` out as the owner must see it, whole (see [`visible`]).
+fn write_visible(text: &str, out: &mut String) {
+    // The bytes left of the current run of backslashes, and whether they are written twice.
+    let mut run = (0usize, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            '\\' => {
+                if run.0 == 0 {
+                    run = backslash_run(&text[at..]);
+                }
+                run.0 -= 1;
+                out.push('\\');
+                if run.1 {
+                    out.push('\\');
+                }
+            }
+            '\t' => out.push(TAB_MARK),
+            c if written_out(c) => out.push_str(&escape(c)),
+            c => out.push(c),
+        }
+    }
+}
+
 /// The text as the owner must see it: every character that could hide or reorder what
-/// follows (control characters, direction marks) is written out as its code point, and a tab
-/// as [`TAB_MARK`].
+/// follows (control characters, direction marks) is written out as its code point (`\u{7}` as
+/// `\u{0007}`), and a tab as [`TAB_MARK`]. The written-out form reads back to one text only: the
+/// mark itself, typed in the text, is written out like a hidden character, and a run of
+/// backslashes that would read as the start of an escape (before `u{`, or before a character
+/// written out) is written with each backslash twice. So `n` backslashes and then `u{` stand for
+/// `n / 2` backslashes and, when `n` is odd, an escape; any other backslash for itself.
 pub fn visible(text: &str) -> String {
     let edge = |c: char| c == '\t' || (c.is_whitespace() && !is_hidden(c));
     let text = text.trim_matches(edge);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\t' => out.push(TAB_MARK),
-            c if is_hidden(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    write_visible(text, &mut out);
     out
 }
 
@@ -63,13 +104,7 @@ pub fn visible(text: &str) -> String {
 /// with one).
 pub fn visible_whole(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\t' => out.push(TAB_MARK),
-            c if is_hidden(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    write_visible(text, &mut out);
     out
 }
 
@@ -134,9 +169,34 @@ fn visible_capped(text: &str, max_chars: usize) -> String {
     let mut pending_ws = String::new();
     let mut pending_ws_stored = 0usize;
     let mut pending_ws_total = 0usize;
+    // The bytes left of the current run of backslashes, and whether they are written twice.
+    let mut run = (0usize, false);
 
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         match c {
+            '\\' => {
+                if flush_pending_ws(
+                    &mut out,
+                    &mut out_len,
+                    &mut pending_ws,
+                    &mut pending_ws_stored,
+                    &mut pending_ws_total,
+                    max_chars,
+                ) {
+                    return out;
+                }
+                if run.0 == 0 {
+                    run = backslash_run(&text[at..]);
+                }
+                run.0 -= 1;
+                for _ in 0..if run.1 { 2 } else { 1 } {
+                    out.push('\\');
+                    out_len += 1;
+                    if out_len == max_chars {
+                        return out;
+                    }
+                }
+            }
             // Kept with the surrounding whitespace so a tab at either end is trimmed, but shown
             // as `TAB_MARK` once something follows it.
             '\t' => {
@@ -148,7 +208,7 @@ fn visible_capped(text: &str, max_chars: usize) -> String {
                     }
                 }
             }
-            c if is_hidden(c) => {
+            c if written_out(c) => {
                 if flush_pending_ws(
                     &mut out,
                     &mut out_len,
@@ -159,8 +219,7 @@ fn visible_capped(text: &str, max_chars: usize) -> String {
                 ) {
                     return out;
                 }
-                let escaped = format!("\\u{{{:04X}}}", c as u32);
-                for ec in escaped.chars() {
+                for ec in escape(c).chars() {
                     out.push(ec);
                     out_len += 1;
                     if out_len == max_chars {
@@ -311,7 +370,8 @@ pub fn ask_host(
         dir.join(format!("{id}.request.json")),
         dir.join(format!("{id}.decision")),
     );
-    let question = json!({ "tool": visible(tool), "input": cut_input(input) });
+    // The tool's name as it is: whoever shows it writes hidden characters out, once.
+    let question = json!({ "tool": tool, "input": cut_input(input) });
     let temp = dir.join(format!(".{id}.request.tmp"));
     let written =
         std::fs::write(&temp, question.to_string()).and_then(|()| std::fs::rename(&temp, &request));
@@ -346,6 +406,97 @@ pub fn ask_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads a text written out by [`visible_whole`] back, by the rule [`visible`] gives.
+    fn read_back(shown: &str) -> String {
+        let mut out = String::new();
+        let mut rest = shown;
+        while let Some(c) = rest.chars().next() {
+            if c == TAB_MARK {
+                out.push('\t');
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            if c != '\\' {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            let after = rest.trim_start_matches('\\');
+            let run = rest.len() - after.len();
+            if let Some(hex) = after.strip_prefix("u{") {
+                out.extend(std::iter::repeat_n('\\', run / 2));
+                if run % 2 == 1 {
+                    let (code, tail) = hex.split_once('}').expect("a whole escape");
+                    out.push(char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap());
+                    rest = tail;
+                } else {
+                    rest = after;
+                }
+            } else {
+                out.extend(std::iter::repeat_n('\\', run));
+                rest = after;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_written_out_text_reads_back_to_itself_and_to_nothing_else() {
+        // A hidden character, and the very text it is written out as, look different.
+        assert_eq!(visible("a\u{9}b"), "a⇥b");
+        assert_eq!(visible("echo \u{7}"), "echo \\u{0007}");
+        assert_eq!(visible("echo \\u{0007}"), "echo \\\\u{0007}");
+        assert_ne!(visible("echo \u{7}"), visible("echo \\u{0007}"));
+        assert_eq!(visible("say \\u{9}"), "say \\\\u{9}");
+        assert_eq!(visible("say \\\\u{9}"), "say \\\\\\\\u{9}");
+        // A backslash right before a hidden character is doubled; one before anything else not.
+        assert_eq!(visible("a\\\u{7}"), "a\\\\\\u{0007}");
+        assert_eq!(visible(r"C:\Users\me\notes.txt"), r"C:\Users\me\notes.txt");
+        assert_eq!(visible(r"echo \n \\ \u"), r"echo \n \\ \u");
+        // A typed tab mark is not a tab.
+        assert_eq!(visible("a⇥b"), "a\\u{21E5}b");
+        assert_ne!(visible("a⇥b"), visible("a\tb"));
+
+        for sample in [
+            "plain",
+            "a\tb",
+            "a⇥b",
+            "\u{7}",
+            "\\u{0007}",
+            "\\\u{7}",
+            "\\\\u{9}",
+            "\\\\\\u{202E}x",
+            "x\\",
+            "\\u{",
+            "\\u{zz}",
+            "rm -rf \u{202E}fdp.exe \\u{202E}",
+            " lead and trail\t ",
+            "\\⇥\\\t\\",
+        ] {
+            assert_eq!(read_back(&visible_whole(sample)), sample, "{sample:?}");
+            assert_eq!(
+                visible_capped(sample, MAX_DETAIL + 1),
+                visible(sample),
+                "{sample:?}"
+            );
+        }
+        // Two different texts are never written out the same.
+        let texts = [
+            "\u{7}",
+            "\\u{0007}",
+            "\\\u{7}",
+            "\\\\u{0007}",
+            "⇥",
+            "\t",
+            "\\⇥",
+        ];
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                assert_ne!(visible_whole(a), visible_whole(b), "{a:?} {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_tab_inside_an_action_is_shown_and_never_looks_like_a_space() {

@@ -466,10 +466,11 @@ export interface SessionsMethods {
     result: Record<string, never>;
   };
   "thread.resume": {
-    /** `full`: the owner confirmed full access again for the waiting message `messageId`, the one
-     * the page showed. Refused (`invalid`) when that message is no longer the first waiting one,
-     * or no longer asks for full access; refused without `messageId` when the first waiting
-     * message asks for full access. */
+    /** `full` with `messageId`: the owner confirmed full access again for that waiting message,
+     * the one the page showed. The engine runs it only while it is still the first waiting message
+     * and asks for full access; otherwise it refuses with `invalid` ("The waiting message changed;
+     * look at it again."). Without `messageId`, `full` confirms nothing, and a first waiting
+     * message that asks for full access is refused. */
     params: { id: string; full?: boolean; messageId?: string };
     result: Record<string, never>;
   };

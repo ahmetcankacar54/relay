@@ -77,6 +77,22 @@ const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.
 const NO_ALLOW_DECISION_TEXT: &str =
     "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
 const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns.";
+const ANSWER_NOT_DELIVERED_TEXT: &str =
+    "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.";
+const FILE_CHANGE_NOT_SHOWN_TEXT: &str = "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking.";
+/// The fields of a file change approval request Relay knows: the ids and time say nothing about
+/// what is allowed, `availableDecisions` gives the choices, `reason` and `grantRoot` are shown.
+/// A request with any other field (not null) is refused unasked: it could allow more than shown.
+const FILE_APPROVAL_FIELDS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "availableDecisions",
+    "reason",
+    "grantRoot",
+];
 
 /// Why a wait for an answer ended without one.
 enum Unanswered {
@@ -853,8 +869,16 @@ impl CodexProvider {
                 };
             }
 
-            // Poll owner replies without blocking the protocol reader or turn loop.
-            state.poll_prompts(&server.inner.rpc, sink, stop.is_set());
+            // Poll owner replies without blocking the protocol reader or turn loop. An answer that
+            // could not be written to the server ends the turn: nothing more can be written to
+            // it, and the owner's card is no longer shown as answered.
+            if let Some(failure) = state.poll_prompts(&server.inner.rpc, sink, stop.is_set()) {
+                self.reset_server(server);
+                return TurnEnding {
+                    end: TurnEnd::Failed(failure),
+                    clean_by: None,
+                };
+            }
 
             let wait = match wait_until {
                 Some(until) => until
@@ -1676,10 +1700,13 @@ struct UserQuestion {
 }
 
 enum PendingPrompt {
-    /// A command or file change approval; `options` are the choices offered for it.
+    /// A command or file change approval; `options` are the choices offered for it. A file
+    /// change approval names its item (`file_item`): it allows that item's changes as shown, and
+    /// is withdrawn and declined when they change while it waits.
     DecisionApproval {
         rpc_id: Value,
         options: Vec<ApprovalOption>,
+        file_item: Option<String>,
         rx: ReplyReceiver<ApprovalAnswer>,
     },
     PermissionsApproval {
@@ -1765,6 +1792,9 @@ struct TurnState {
     /// The `changes` of each file change item that has started and not completed, as the server
     /// last sent them: what an approval for that item allows.
     file_changes: HashMap<String, Value>,
+    /// File change items whose changes changed (or that ended) while an approval for them
+    /// waited: those approvals are withdrawn before any answer is passed on.
+    changed_file_items: Vec<String>,
     // What was streamed of an item, kept only to finish it when its completion carries no text.
     streamed_text: HashMap<String, Kept>,
     streamed_reasoning: HashMap<String, Kept>,
@@ -1781,6 +1811,7 @@ impl TurnState {
             started_keys: HashSet::new(),
             commands: HashMap::new(),
             file_changes: HashMap::new(),
+            changed_file_items: Vec::new(),
             streamed_text: HashMap::new(),
             streamed_reasoning: HashMap::new(),
             streamed_output: HashMap::new(),
@@ -1809,20 +1840,26 @@ impl TurnState {
         }
     }
 
-    fn poll_prompts(&mut self, rpc: &RpcClient, sink: &dyn Sink, stopped: bool) {
+    /// Passes the owner's answers on to the server. An approval answer the server could not be
+    /// sent is withdrawn (its card no longer says what was decided) and fails the turn: the
+    /// answer is the failure to end it with.
+    fn poll_prompts(&mut self, rpc: &RpcClient, sink: &dyn Sink, stopped: bool) -> Option<Failure> {
         if stopped {
             self.cancel_all_prompts(rpc);
-            return;
+            return None;
         }
+        self.withdraw_changed_file_approvals(rpc, sink);
 
         let prompts = std::mem::take(&mut self.pending_prompts);
         let mut still_pending = Vec::with_capacity(prompts.len());
+        let mut failed = None;
 
         for prompt in prompts {
             match prompt {
                 PendingPrompt::DecisionApproval {
                     rpc_id,
                     options,
+                    file_item,
                     rx,
                 } => match rx.recv_timeout(Duration::ZERO) {
                     Ok(answer) => {
@@ -1830,7 +1867,14 @@ impl TurnState {
                             .iter()
                             .find(|opt| opt.choice == answer.choice)
                             .map_or_else(|| approval_decision(answer.choice), |opt| &opt.id);
-                        let _ = rpc.respond(rpc_id, json!({ "decision": decision }));
+                        let key = approval_key(&rpc_id);
+                        if rpc
+                            .respond(rpc_id, json!({ "decision": decision }))
+                            .is_err()
+                        {
+                            sink.event(ProviderEvent::ApprovalNotDelivered { key });
+                            failed = Some(answer_not_delivered());
+                        }
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         let _ = rpc.respond(rpc_id, json!({ "decision": "cancel" }));
@@ -1839,6 +1883,7 @@ impl TurnState {
                         still_pending.push(PendingPrompt::DecisionApproval {
                             rpc_id,
                             options,
+                            file_item,
                             rx,
                         });
                     }
@@ -1850,7 +1895,11 @@ impl TurnState {
                 } => match rx.recv_timeout(Duration::ZERO) {
                     Ok(answer) => {
                         let response = permissions_response(answer.choice, &requested_permissions);
-                        let _ = rpc.respond(rpc_id, response);
+                        let key = approval_key(&rpc_id);
+                        if rpc.respond(rpc_id, response).is_err() {
+                            sink.event(ProviderEvent::ApprovalNotDelivered { key });
+                            failed = Some(answer_not_delivered());
+                        }
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         let _ = rpc.respond(rpc_id, json!({ "permissions": {}, "scope": "turn" }));
@@ -1907,6 +1956,50 @@ impl TurnState {
         }
 
         self.pending_prompts = still_pending;
+        failed
+    }
+
+    /// Every file change approval still waiting whose item changed since its card was shown is
+    /// withdrawn and declined: the card no longer shows what an allow would allow. The agent asks
+    /// again if it still needs to.
+    fn withdraw_changed_file_approvals(&mut self, rpc: &RpcClient, sink: &dyn Sink) {
+        if self.changed_file_items.is_empty() {
+            return;
+        }
+        let changed = std::mem::take(&mut self.changed_file_items);
+        let prompts = std::mem::take(&mut self.pending_prompts);
+        for prompt in prompts {
+            match prompt {
+                PendingPrompt::DecisionApproval {
+                    rpc_id,
+                    file_item: Some(item),
+                    rx,
+                    ..
+                } if changed.contains(&item) => {
+                    // An answer already given was for the changes as they were: it is not
+                    // passed on either.
+                    let key = approval_key(&rpc_id);
+                    sink.event(if rx.recv_timeout(Duration::ZERO).is_ok() {
+                        ProviderEvent::ApprovalNotDelivered { key }
+                    } else {
+                        ProviderEvent::ApprovalWithdrawn { key }
+                    });
+                    let _ = rpc.respond(rpc_id, json!({ "decision": "decline" }));
+                }
+                other => self.pending_prompts.push(other),
+            }
+        }
+    }
+
+    /// Notes that the changes of file change item `id` are not the ones last seen, so an approval
+    /// waiting for it is withdrawn ([`TurnState::withdraw_changed_file_approvals`]).
+    fn file_item_changed(&mut self, id: &str) {
+        let waiting = self.pending_prompts.iter().any(|prompt| {
+            matches!(prompt, PendingPrompt::DecisionApproval { file_item: Some(item), .. } if item == id)
+        });
+        if waiting && !self.changed_file_items.iter().any(|item| item == id) {
+            self.changed_file_items.push(id.to_owned());
+        }
     }
 
     fn handle_notification(
@@ -1987,13 +2080,16 @@ impl TurnState {
                 self.handle_item(&params["item"], false, sink);
             }
             "item/fileChange/patchUpdated" => {
-                // An approval for this item allows the changes as they are now.
+                // An approval for this item allows the changes as they are now; one already
+                // waiting showed others, so it is withdrawn.
                 if self.matches_turn(params)
                     && let Some(item_id) = params["itemId"].as_str()
-                    && self.file_changes.contains_key(item_id)
+                    && let Some(known) = self.file_changes.get(item_id)
+                    && *known != params["changes"]
                 {
                     self.file_changes
                         .insert(item_id.to_owned(), params["changes"].clone());
+                    self.file_item_changed(item_id);
                 }
             }
             "item/completed" => {
@@ -2280,11 +2376,21 @@ impl TurnState {
                         removed,
                     });
                 }
+                // An approval waiting for this item is withdrawn when the item ends or its
+                // changes are not the ones it showed.
                 if completed {
                     self.file_changes.remove(id);
+                    self.file_item_changed(id);
                 } else {
+                    let changed = self
+                        .file_changes
+                        .get(id)
+                        .is_some_and(|known| *known != item["changes"]);
                     self.file_changes
                         .insert(id.to_owned(), item["changes"].clone());
+                    if changed {
+                        self.file_item_changed(id);
+                    }
                 }
                 let title = if paths.is_empty() {
                     "Edit files".to_owned()
@@ -2532,20 +2638,38 @@ impl TurnState {
                 self.ask_decision(id, tool, (detail, Vec::new()), params, rpc, sink);
             }
             "item/fileChange/requestApproval" => {
+                let tool = "Edit files".to_owned();
                 // The changes of the item it asks about. Unknown changes cannot be shown, whatever
                 // else the request says: the engine refuses an approval with nothing to show.
-                let (detail, diffs) = self
-                    .file_changes
-                    .get(item_id)
-                    .and_then(approval_changes)
-                    .map(|(moves, diffs)| {
+                let Some(changes) = self.file_changes.get(item_id) else {
+                    self.ask_decision(id, tool, (String::new(), Vec::new()), params, rpc, sink);
+                    return;
+                };
+                // A change that is not whole (an update whose patch is empty or is not a patch of
+                // the file it names), or a request with a field Relay does not show, is refused
+                // unasked: allowing it could allow more than the card shows.
+                let unknown_field = params.as_object().is_some_and(|fields| {
+                    fields.iter().any(|(name, value)| {
+                        !value.is_null() && !FILE_APPROVAL_FIELDS.contains(&name.as_str())
+                    })
+                });
+                match approval_changes(changes) {
+                    Some((moves, diffs)) if !unknown_field => {
                         let mut parts = moves;
                         parts.extend(labelled_fields(params, &["grantRoot", "reason"]));
-                        (parts.join("\n"), diffs)
-                    })
-                    .unwrap_or_default();
-                let tool = "Edit files".to_owned();
-                self.ask_decision(id, tool, (detail, diffs), params, rpc, sink);
+                        let item = Some(item_id.to_owned());
+                        self.ask_file_decision(
+                            id,
+                            tool,
+                            (parts.join("\n"), diffs),
+                            item,
+                            params,
+                            rpc,
+                            sink,
+                        );
+                    }
+                    _ => decline_with_notice(id, FILE_CHANGE_NOT_SHOWN_TEXT, rpc, sink),
+                }
             }
             "item/permissions/requestApproval" => {
                 let requested_permissions = params["permissions"].clone();
@@ -2626,29 +2750,30 @@ impl TurnState {
         &mut self,
         id: Value,
         tool: String,
+        shown: (String, Vec<FileDiff>),
+        params: &Value,
+        rpc: &RpcClient,
+        sink: &dyn Sink,
+    ) {
+        self.ask_file_decision(id, tool, shown, None, params, rpc, sink);
+    }
+
+    /// [`TurnState::ask_decision`] for the changes of file change item `file_item`, when it names
+    /// one: the approval is withdrawn if they change while it waits.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_file_decision(
+        &mut self,
+        id: Value,
+        tool: String,
         (detail, diffs): (String, Vec<FileDiff>),
+        file_item: Option<String>,
         params: &Value,
         rpc: &RpcClient,
         sink: &dyn Sink,
     ) {
         let options = offered_approval_options(params);
         if !options.iter().any(|opt| opt.choice != ApprovalChoice::Deny) {
-            let _ = rpc.respond(id.clone(), json!({ "decision": "decline" }));
-            let key = format!("notice:{id}");
-            let notice = ItemKind::Notice {
-                level: NoticeLevel::Warning,
-                code: "approval-not-shown".to_owned(),
-                text: NO_ALLOW_DECISION_TEXT.to_owned(),
-            };
-            sink.event(ProviderEvent::Started {
-                key: key.clone(),
-                kind: notice.clone(),
-            });
-            sink.event(ProviderEvent::Updated {
-                key,
-                kind: notice,
-                status: ItemStatus::Completed,
-            });
+            decline_with_notice(id, NO_ALLOW_DECISION_TEXT, rpc, sink);
             return;
         }
         let (reply, rx) = Reply::pair();
@@ -2663,8 +2788,38 @@ impl TurnState {
         self.pending_prompts.push(PendingPrompt::DecisionApproval {
             rpc_id: id,
             options,
+            file_item,
             rx,
         });
+    }
+}
+
+/// Declines a command or file change request at once, without asking, and says why in a notice.
+fn decline_with_notice(id: Value, text: &str, rpc: &RpcClient, sink: &dyn Sink) {
+    let _ = rpc.respond(id.clone(), json!({ "decision": "decline" }));
+    let key = format!("notice:{id}");
+    let notice = ItemKind::Notice {
+        level: NoticeLevel::Warning,
+        code: "approval-not-shown".to_owned(),
+        text: text.to_owned(),
+    };
+    sink.event(ProviderEvent::Started {
+        key: key.clone(),
+        kind: notice.clone(),
+    });
+    sink.event(ProviderEvent::Updated {
+        key,
+        kind: notice,
+        status: ItemStatus::Completed,
+    });
+}
+
+/// How a turn ends when an approval answer could not be written to the server.
+fn answer_not_delivered() -> Failure {
+    Failure {
+        class: FailureClass::Transport,
+        text: ANSWER_NOT_DELIVERED_TEXT.to_owned(),
+        resets_at: None,
     }
 }
 
@@ -2853,7 +3008,8 @@ fn command_approval_detail(command: Option<&str>, params: &Value) -> String {
 /// server's own name) and one diff per change. A new or deleted file comes as its whole text and
 /// gets an exact diff; an update comes as the server's unified diff and is passed on unchanged.
 /// `None` when the item has no change, or a change lacks its path or its text, or is of a kind
-/// this client does not know: then the change cannot be shown.
+/// this client does not know, or is an update whose patch is not a whole patch of its file
+/// ([`patch_of_file`]; a move alone may have none): then the change cannot be shown.
 fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
     let changes = changes.as_array().filter(|c| !c.is_empty())?;
     let mut moves = Vec::new();
@@ -2866,6 +3022,12 @@ fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
             "add" => exact_file_diff(path, None, Some(text), TextKind::File),
             "delete" => exact_file_diff(path, Some(text), None, TextKind::File),
             "update" => {
+                // The server's patch is what is allowed: it must be whole and of this file. Only
+                // a move may come with no patch (the move is shown below).
+                let moved = kind["move_path"].as_str().is_some_and(|p| !p.is_empty());
+                if !(text.is_empty() && moved) && !patch_of_file(text, path, &kind["move_path"]) {
+                    return None;
+                }
                 let (added, removed) = count_diff_lines(text);
                 FileDiff {
                     path: path.to_owned(),
@@ -2881,6 +3043,91 @@ fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
         }
     }
     Some((moves, diffs))
+}
+
+/// Whether `patch` is a whole unified diff of the file at `path` (moved to `move_path`, when that
+/// names a path) that changes something: one or more hunks, each holding exactly the lines its
+/// header counts, with at least one added or removed line, and nothing else but one `---`/`+++`
+/// header pair before the first hunk that names that file. Anything else (another file, a second
+/// file, a cut hunk, stray lines) could allow more or other than the card shows.
+fn patch_of_file(patch: &str, path: &str, move_path: &Value) -> bool {
+    let names = |header: &str, also: Option<&str>| {
+        let name = header
+            .strip_prefix("a/")
+            .or_else(|| header.strip_prefix("b/"))
+            .unwrap_or(header);
+        let names_one = |file: &str| {
+            !name.is_empty()
+                && (name == file
+                    || file
+                        .strip_suffix(name)
+                        .is_some_and(|rest| rest.ends_with('/')))
+        };
+        names_one(path) || also.is_some_and(names_one)
+    };
+    let moved_to = move_path.as_str().filter(|p| !p.is_empty());
+
+    let mut lines = patch.lines().peekable();
+    let mut hunks = 0usize;
+    let mut header = false;
+    let mut changes = false;
+    while let Some(line) = lines.next() {
+        if let Some(old_name) = line.strip_prefix("--- ") {
+            let Some(new_name) = lines.next().and_then(|l| l.strip_prefix("+++ ")) else {
+                return false;
+            };
+            // Only one header pair, and only before the first hunk.
+            if header || hunks > 0 || !names(old_name, None) || !names(new_name, moved_to) {
+                return false;
+            }
+            header = true;
+            continue;
+        }
+        let Some((mut old_left, mut new_left)) = hunk_counts(line) else {
+            return false;
+        };
+        while old_left > 0 || new_left > 0 {
+            let Some(body) = lines.next() else {
+                return false;
+            };
+            let (old, new) = match body.as_bytes().first() {
+                Some(b' ') | None => (1, 1),
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                Some(b'\\') => (0, 0),
+                Some(_) => return false,
+            };
+            changes |= old != new;
+            let (Some(o), Some(n)) = (old_left.checked_sub(old), new_left.checked_sub(new)) else {
+                return false;
+            };
+            (old_left, new_left) = (o, n);
+        }
+        // "\ No newline at end of file" after a hunk's last line.
+        while lines.next_if(|l| l.starts_with('\\')).is_some() {}
+        hunks += 1;
+    }
+    hunks > 0 && changes
+}
+
+/// The old and new line counts of a hunk header (`@@ -a[,b] +c[,d] @@…`).
+fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, rest) = rest.split_once(' ')?;
+    if !rest.starts_with("@@") {
+        return None;
+    }
+    let count = |range: &str| -> Option<usize> {
+        match range.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse().ok()
+            }
+            None => range.parse::<usize>().ok().map(|_| 1),
+        }
+    };
+    Some((count(old)?, count(new)?))
 }
 
 fn join_str_array(value: &Value) -> String {
