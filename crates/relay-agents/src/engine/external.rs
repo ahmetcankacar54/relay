@@ -465,14 +465,11 @@ impl Engine {
             Imported::Exists(existing) => Err(EngineError::Invalid(already_text(&existing))),
             Imported::Created { thread, items } => {
                 let thread = *thread;
-                core.emit_for_project(
-                    &thread.project_id,
-                    Op::ThreadUpsert {
-                        thread: thread.clone(),
-                    },
-                );
+                // It starts "not for phones", also in a project open to them.
+                core.place_on_phone(&thread);
+                core.emit_thread_upsert(thread.clone());
                 for item in items {
-                    core.emit_for_project(&thread.project_id, Op::ItemUpsert { item });
+                    core.emit_for_thread(Op::ItemUpsert { item });
                 }
                 Ok(thread)
             }

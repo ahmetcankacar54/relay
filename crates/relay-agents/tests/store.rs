@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 5,
-                supported: 4
+                found: 6,
+                supported: 5
             }
         ),
         "unexpected error: {err:?}"
@@ -343,16 +343,16 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
         store.remove_attachment("a-queued").unwrap();
 
         // Earlier titles and messages are found: the messages newest first, the tool call never.
-        let hits = store.search("NEEDLE", 50, false, &[]).unwrap();
+        let hits = store.search("NEEDLE", 50, None, &[]).unwrap();
         let found: Vec<&str> = hits.messages.iter().map(|m| m.item_id.as_str()).collect();
         assert_eq!(found, vec!["i-agent", "i-user"], "version {version}");
         assert_eq!(hits.messages[1].snippet, "Where is the Ünïcode NEEDLE?");
         assert_eq!(hits.messages[1].at, 10);
         assert!(hits.threads.is_empty());
-        let hits = store.search("ÜNÏCODE", 50, false, &[]).unwrap();
+        let hits = store.search("ÜNÏCODE", 50, None, &[]).unwrap();
         assert_eq!(hits.messages.len(), 1);
         assert_eq!(
-            store.search("old thr", 50, false, &[]).unwrap().threads,
+            store.search("old thr", 50, None, &[]).unwrap().threads,
             vec!["t1"]
         );
         drop(store);
@@ -365,7 +365,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "4");
+        assert_eq!(found, "5");
     }
 }
 
@@ -415,7 +415,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "4");
+    assert_eq!(version, "5");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).

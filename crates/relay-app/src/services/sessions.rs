@@ -425,6 +425,8 @@ pub fn start() {
             return;
         }
     };
+    // No project may be, hold or lie inside Relay's own data folder.
+    engine.set_data_folder(&STATE.paths().data_dir());
     // The engine tells running and waiting turns directly, not through the stream below.
     keep_awake::set_enabled(choices.keep_awake);
     engine.set_activity_listener(Arc::new(keep_awake::activity));

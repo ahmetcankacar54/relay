@@ -1,3 +1,5 @@
+#[path = "support/rights.rs"]
+mod rights;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -36,7 +38,7 @@ fn fake_providers() -> HashMap<Agent, Arc<dyn Provider>> {
 
 fn new_engine(dir: &Path) -> Arc<Engine> {
     let store = Store::open(dir, LockBy::Cli).unwrap();
-    Engine::new(store, fake_providers()).unwrap()
+    rights::allowing(Engine::new(store, fake_providers()).unwrap())
 }
 
 fn new_thread(project_id: &str, title: &str) -> NewThread {
@@ -302,10 +304,11 @@ fn duplicate_send_with_same_id_changes_nothing_and_returns_first_message() {
     // Queue a second message, then send the same id again with different text.
     let queued_first = engine.send(&thread.id, msg("m-q", "say original")).unwrap();
     assert!(queued_first.queued);
+    // Every page learns that it waits.
     recv_until(
         &sub,
         WAIT_TIMEOUT,
-        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id),
+        |env| matches!(&env.op, Op::QueueUpsert { message } if message.id == "m-q"),
     );
 
     let cursor_before_dup_queued = engine.cursor();
@@ -610,7 +613,7 @@ fn title_only_when_empty_unknown_keys_ignored_text_cap_and_usage() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(CustomEventsProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let project = engine.add_project(tmp.path()).unwrap();
     let empty_title = engine.create_thread(new_thread(&project.id, "")).unwrap();
@@ -714,7 +717,7 @@ fn streaming_item_flushes_to_store_within_flush_interval() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(StreamingHoldProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_flush_every(Duration::from_millis(50));
 
     let project = engine.add_project(tmp.path()).unwrap();
@@ -1275,7 +1278,7 @@ fn provider_ignoring_stop_is_ended_after_grace_and_late_events_ignored() {
         }),
     );
 
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_stop_grace(Duration::from_millis(80));
 
     let project = engine.add_project(tmp.path()).unwrap();
@@ -1553,7 +1556,7 @@ fn shutdown_stops_running_turns_calls_provider_shutdown_and_releases_store() {
         }),
     );
 
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Shut"))
@@ -1593,7 +1596,7 @@ fn activity_time_updates_on_lifecycle_and_not_on_update_thread() {
     let tmp = tempdir().unwrap();
     ACTIVITY_NOW.store(1_000, Ordering::SeqCst);
     let store = Store::open_with(tmp.path(), LockBy::Cli, activity_clock).unwrap();
-    let engine = Engine::new(store, fake_providers()).unwrap();
+    let engine = rights::allowing(Engine::new(store, fake_providers()).unwrap());
 
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
@@ -1611,6 +1614,7 @@ fn activity_time_updates_on_lifecycle_and_not_on_update_thread() {
                 pinned: Some(true),
                 archived: Some(false),
                 unread: Some(true),
+                not_for_phones: None,
             },
         )
         .unwrap();
@@ -1743,7 +1747,7 @@ fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider
             captured: Arc::clone(&captured),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
 
     let folder = tmp.path().join("my-repo");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1850,7 +1854,7 @@ fn unanswered_approval_is_cancelled_and_reply_dropped_at_turn_end() {
             dropped_without_answer: Arc::clone(&dropped_flag),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Orphan"))
@@ -2042,7 +2046,7 @@ fn approval_safety_escapes_control_chars_and_auto_denies_empty_or_overlong_detai
             answers: Arc::clone(&answers),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Safety"))
@@ -2262,7 +2266,7 @@ fn an_approval_is_shown_whole_up_to_its_limit_and_refused_past_it() {
             answers: Arc::clone(&answers),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Diffs"))
@@ -2453,7 +2457,7 @@ fn model_cache_skips_empty_answers_and_refreshes_after_ttl() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, provider);
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     engine.set_models_ttl(Duration::from_millis(60));
 
     // 1. Empty answer is returned and NOT cached.
@@ -2594,7 +2598,7 @@ fn withdrawn_approval_cancels_item_returns_thread_to_running_and_refuses_late_an
             reply_dropped: Arc::clone(&reply_dropped),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Withdraw One"))
@@ -2768,7 +2772,7 @@ fn withdrawing_one_of_two_pending_approvals_leaves_thread_waiting() {
             withdraw_first_gate: Arc::clone(&withdraw_first_gate),
         }),
     );
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Withdraw One Of Two"))
@@ -3148,7 +3152,7 @@ fn thread_auto_title_fallback_provider_replacement_and_owner_rename() {
         }),
     );
     let store2 = Store::open(tmp2.path(), LockBy::Cli).unwrap();
-    let engine2 = Engine::new(store2, providers).unwrap();
+    let engine2 = rights::allowing(Engine::new(store2, providers).unwrap());
     let project2 = engine2.add_project(tmp2.path()).unwrap();
     let sub2 = engine2.subscribe(Caller::Desktop);
 
@@ -3205,7 +3209,7 @@ fn thread_auto_title_fallback_provider_replacement_and_owner_rename() {
         }),
     );
     let store3 = Store::open(tmp3.path(), LockBy::Cli).unwrap();
-    let engine3 = Engine::new(store3, providers3).unwrap();
+    let engine3 = rights::allowing(Engine::new(store3, providers3).unwrap());
     let project3 = engine3.add_project(tmp3.path()).unwrap();
     let sub3 = engine3.subscribe(Caller::Desktop);
 
@@ -3283,7 +3287,7 @@ fn record_requests_engine(dir: &Path, requests: &Arc<Mutex<Vec<TurnRequest>>>) -
             requests: Arc::clone(requests),
         }),
     );
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 fn full_options() -> Option<TurnOptions> {
@@ -3486,7 +3490,7 @@ fn an_accepted_stop_wins_over_a_late_completion_and_the_queue_waits() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(CompletesAfterStopProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Race"))
@@ -3915,8 +3919,8 @@ fn the_images_of_a_message_that_never_runs_are_let_go() {
     };
     let unsent = |id: &str| engine.with_store(|s| s.attachment_unsent(id)).unwrap();
 
-    // A message from a paired device waits behind a running turn; its project is not open to
-    // phones, so it is refused when its turn would come.
+    // A message from a paired device waits behind a running turn; the device is removed before
+    // its turn would come, so it fails without running.
     engine.send(&thread.id, msg("m-hold", "hold")).unwrap();
     recv_until(
         &sub,
@@ -3932,11 +3936,18 @@ fn the_images_of_a_message_that_never_runs_are_let_go() {
     assert!(engine.send(&thread.id, from_device).unwrap().queued);
     assert!(!unsent(&refused_image));
 
+    struct NoDevice;
+    impl relay_agents::engine::DeviceRights for NoDevice {
+        fn allowed(&self, _device_id: &str) -> bool {
+            false
+        }
+    }
+    engine.set_device_rights(Arc::new(NoDevice));
     open_gate(&gate);
     recv_until(
         &sub,
         WAIT_TIMEOUT,
-        |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "not-allowed")),
+        |env| matches!(&env.op, Op::ItemUpsert { item } if matches!(&item.kind, ItemKind::Notice { code, .. } if code == "sender-gone")),
     );
     assert_eq!(
         engine
@@ -4050,7 +4061,7 @@ fn an_allow_the_cli_never_got_is_not_left_as_allowed_and_the_turn_fails_with_the
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(UndeliveredProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Undelivered"))
@@ -4233,7 +4244,7 @@ fn an_answer_nobody_waits_for_is_never_saved_as_the_decision() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(GoneReceiverProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Gone"))
@@ -4358,7 +4369,7 @@ fn a_withdrawn_question_is_cancelled_and_refuses_a_late_answer() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(WithdrawQuestionProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Withdraw question"))
@@ -4444,7 +4455,7 @@ fn hold_engine(dir: &Path, gate: &Gate) -> Arc<Engine> {
             gate: Arc::clone(gate),
         }),
     );
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 fn open_gate(gate: &Gate) {
@@ -4753,7 +4764,7 @@ fn a_tool_call_s_input_and_diffs_are_capped_and_its_file_list_kept() {
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(LongToolProvider));
-    let engine = Engine::new(store, providers).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
         .create_thread(new_thread(&project.id, "Long tool"))
@@ -4902,7 +4913,10 @@ fn forget_spy_engine(dir: &Path, then: ForgetThen) -> (Arc<Engine>, Forgotten) {
         }),
     );
     let store = Store::open(dir, LockBy::Cli).unwrap();
-    (Engine::new(store, providers).unwrap(), forgotten)
+    (
+        rights::allowing(Engine::new(store, providers).unwrap()),
+        forgotten,
+    )
 }
 
 /// Starts a turn that runs until it is stopped, and returns the thread's native id.
@@ -5076,7 +5090,7 @@ fn bulky_engine(dir: &Path, done: usize, open: usize) -> Arc<Engine> {
     let store = Store::open(dir, LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Claude, Arc::new(BulkyProvider { done, open }));
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 #[test]

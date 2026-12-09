@@ -364,6 +364,7 @@ mod tests {
             turn,
             created_at: 1,
             updated_at: 1,
+            not_for_phones: false,
         }
     }
 

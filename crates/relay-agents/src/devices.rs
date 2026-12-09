@@ -65,6 +65,10 @@ const CODE_REFUSED: Refusal = Refusal {
     status: 401,
     message: "That pairing code is not valid any more.",
 };
+const NO_NAME: Refusal = Refusal {
+    status: 400,
+    message: "The request must carry a pairing code and a name.",
+};
 const FILES_BUSY: Refusal = Refusal {
     status: 503,
     message: "Relay could not pair this device now. Try again.",
@@ -126,23 +130,44 @@ struct Pairing {
     attempts: u32,
 }
 
-fn device_name(name: &str) -> String {
-    name.chars().take(MAX_DEVICE_NAME).collect()
+/// Whether `c` is taken out of a device's name: a control character (Unicode category Cc) or a
+/// bidirectional control, which could change how Settings or a terminal shows other text.
+fn unshown(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
-/// The device a request's `Cookie` header names with its secret, among `devices`.
+/// A device's name as it is kept: without control characters and bidirectional controls,
+/// trimmed, at most [`MAX_DEVICE_NAME`] characters; `None` when nothing is left.
+pub fn device_name(name: &str) -> Option<String> {
+    let cleaned: String = name.chars().filter(|c| !unshown(*c)).collect();
+    let kept: String = cleaned.trim().chars().take(MAX_DEVICE_NAME).collect();
+    let kept = kept.trim_end().to_owned();
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The device a request's `Cookie` header names with its secret, among `devices`. Any
+/// `relay_device` value may be the one: another name in the same tailnet can set a cookie of that
+/// name for the parent domain, which then comes first.
 pub fn device_by_cookie(devices: &[Device], cookies: Option<&str>) -> Option<Device> {
-    let token = cookies?.split(';').find_map(|part| {
-        part.trim()
-            .strip_prefix(COOKIE)
-            .and_then(|rest| rest.strip_prefix('='))
-    })?;
-    let (id, secret) = token.split_once('.')?;
-    let hash = sha(secret);
-    devices
-        .iter()
-        .find(|d| d.id == id && constant_time_eq(d.hash.as_bytes(), hash.as_bytes()))
-        .cloned()
+    cookies?
+        .split(';')
+        .filter_map(|part| {
+            part.trim()
+                .strip_prefix(COOKIE)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
+        .find_map(|token| {
+            let (id, secret) = token.split_once('.')?;
+            let hash = sha(secret);
+            devices
+                .iter()
+                .find(|d| d.id == id && constant_time_eq(d.hash.as_bytes(), hash.as_bytes()))
+                .cloned()
+        })
 }
 
 /// The `Set-Cookie` value that hands a device its cookie: never with a `Domain`, `Secure` when
@@ -273,7 +298,10 @@ impl DeviceFiles {
     /// Pairs a device with the one-time code: `None` when the code is wrong (it counts against the
     /// pairing), used, expired or out of tries. `host` is the tailnet name it paired through;
     /// `full_access` is written as given (`None` for the old server, whose devices read as
-    /// [`OLD_DEVICE_FULL_ACCESS`]).
+    /// [`OLD_DEVICE_FULL_ACCESS`]). A name with nothing left once cleaned ([`device_name`]) is
+    /// refused before the code is looked at (`InvalidInput`). Fails closed: a wrong try whose
+    /// count cannot be written ends the pairing (as far as it can be removed), and a right code
+    /// whose pairing cannot be removed pairs nothing and answers the error.
     pub fn pair(
         &self,
         code: &str,
@@ -282,6 +310,12 @@ impl DeviceFiles {
         host: Option<String>,
         full_access: Option<bool>,
     ) -> io::Result<Option<NewDevice>> {
+        let Some(name) = device_name(name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a device needs a name",
+            ));
+        };
         self.locked(|| {
             let Some(mut pairing) = self.read::<Pairing>(PAIRING_FILE) else {
                 return Ok(None);
@@ -293,10 +327,14 @@ impl DeviceFiles {
             }
             if !constant_time_eq(pairing.hash.as_bytes(), sha(code).as_bytes()) {
                 pairing.attempts += 1;
-                let _ = self.write(PAIRING_FILE, &pairing);
+                if self.write(PAIRING_FILE, &pairing).is_err() {
+                    // A try that cannot be counted must not leave the code open to more.
+                    let _ = std::fs::remove_file(file);
+                }
                 return Ok(None);
             }
-            let _ = std::fs::remove_file(file);
+            // A code is used once: one that cannot be taken away pairs nothing.
+            std::fs::remove_file(file)?;
             let mut devices = self.devices();
             let id = loop {
                 let id = secret()[..8].to_string();
@@ -307,7 +345,7 @@ impl DeviceFiles {
             let secret = secret();
             let device = Device {
                 id: id.clone(),
-                name: device_name(name),
+                name,
                 hash: sha(&secret),
                 created_at: now,
                 host,
@@ -354,8 +392,15 @@ impl DeviceFiles {
         })
     }
 
+    /// Renames a device; a name with nothing left once cleaned ([`device_name`]) is refused
+    /// (`InvalidInput`).
     pub fn rename(&self, id: &str, name: &str) -> io::Result<Option<Device>> {
-        let name = device_name(name);
+        let Some(name) = device_name(name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a device needs a name",
+            ));
+        };
         self.change_device(id, |device| device.name = name)
     }
 
@@ -634,6 +679,11 @@ impl Gate for DeviceGate {
     }
 
     fn admit(&self, head: &Head<'_>) -> Result<Admission, Refusal> {
+        // From the internet through Funnel: refused before anything else is read, as a name that
+        // is not served.
+        if head.funnel {
+            return Err(NOT_SERVED);
+        }
         let (place, own) = self.place(head.host).ok_or(NOT_SERVED)?;
         // An origin, when there is one, is the page's own; a GET from another site (the event
         // stream too) is refused like any other request.
@@ -678,7 +728,14 @@ impl Gate for DeviceGate {
     }
 
     fn pair(&self, head: &Head<'_>, code: &str, name: &str) -> Result<Paired, Refusal> {
+        if head.funnel {
+            return Err(NOT_SERVED);
+        }
         let (place, _) = self.place(head.host).ok_or(NOT_SERVED)?;
+        // A name with nothing left once cleaned is no name: the code is not even looked at.
+        if device_name(name).is_none() {
+            return Err(NO_NAME);
+        }
         let host = match place {
             Place::Tailnet => self.tailnet.clone(),
             Place::Loopback => None,

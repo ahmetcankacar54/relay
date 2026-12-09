@@ -1,6 +1,8 @@
 //! `search` and `thread.open` around a match (B6a): titles and user and assistant messages,
 //! matched as a plain substring after Unicode lower-casing, newest first, only what the caller
 //! may see; a page of a thread's items around one of them, or after a `seq`.
+#[path = "support/rights.rs"]
+mod rights;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -38,7 +40,7 @@ fn open_store(dir: &Path) -> Store {
 fn engine(store: Store) -> Arc<Engine> {
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Codex, Arc::new(FakeProvider::new(Duration::ZERO)));
-    Engine::new(store, providers).unwrap()
+    rights::allowing(Engine::new(store, providers).unwrap())
 }
 
 fn new_thread(project_id: &str, title: &str) -> NewThread {
@@ -383,7 +385,7 @@ fn a_search_reads_on_a_connection_of_its_own_without_the_engines_lock() {
     });
     held_rx.recv().unwrap();
     let started = Instant::now();
-    let hits = searcher.search("needle", 50, false, &[]).unwrap();
+    let hits = searcher.search("needle", 50, None, &[]).unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "{:?}",

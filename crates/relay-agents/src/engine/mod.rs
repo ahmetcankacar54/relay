@@ -11,6 +11,7 @@ mod events;
 mod external;
 mod limits;
 mod messages;
+mod phone;
 mod projects;
 mod subscriptions;
 mod threads;
@@ -18,6 +19,7 @@ mod turns;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,6 +42,12 @@ pub use attachments::{
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
+pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, SENDER_GONE_TEXT};
+pub use phone::{
+    DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
+};
+#[cfg(feature = "http")]
+pub(crate) use subscriptions::Devices;
 pub use subscriptions::Subscription;
 
 pub(crate) use external::ImportRequest;
@@ -48,6 +56,7 @@ use activity::ActivityHub;
 use coalesce::timer_loop;
 use external::Listings;
 use limits::{LimitsBook, LimitsWake};
+use phone::PhoneThread;
 use subscriptions::{ReplayEntry, SubscriberEntry};
 use threads::CachedModels;
 use turns::ActiveTurn;
@@ -113,13 +122,16 @@ pub enum EngineError {
     Store(#[from] StoreError),
 }
 
-/// Host policy deciding what paired phones may do beyond project phone visibility.
+/// Host policy deciding what paired phones may do beyond project phone visibility. Every answer
+/// defaults to "no". When an answer changes, tell the engine ([`Engine::phone_policy_changed`]).
 pub trait Policy: Send + Sync {
+    /// Whether threads and limits of the Relay account `account_id` are open to phones.
     fn account_on_phone(&self, _account_id: &str) -> bool {
         false
     }
+    /// Whether the paired device `device_id` may use full access.
     fn full_on_phone(&self, _device_id: &str) -> bool {
-        true
+        false
     }
     /// Whether a paired phone sees the limits of the accounts the Codex and Antigravity CLIs are
     /// signed in with (they name those accounts).
@@ -138,7 +150,8 @@ pub trait DeviceRights: Send + Sync {
 /// What a device that was removed is told when it still tries to act.
 pub const DEVICE_GONE_TEXT: &str = "This device is not paired any more.";
 
-/// Default policy: accounts are not allowed on phones, full access is allowed.
+/// Default policy: no account is open to phones, no device may use full access, and phones see no
+/// CLI limits.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultPolicy;
 
@@ -181,6 +194,8 @@ pub struct ThreadPatch {
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
     pub unread: Option<bool>,
+    /// Keep the thread from paired phones ([`Thread::not_for_phones`]); the desktop's only.
+    pub not_for_phones: Option<bool>,
 }
 
 pub(crate) struct StateSnapshot {
@@ -226,10 +241,21 @@ struct Core {
     providers: HashMap<Agent, Arc<dyn Provider>>,
     policy: Arc<dyn Policy>,
     accounts: Arc<dyn Accounts>,
-    /// Each paired device's right to act ([`Engine::set_device_rights`]). While none is set a
-    /// device caller is not asked: only a gate makes device callers, and the device gate sets it.
+    /// Each paired device's right to act ([`Engine::set_device_rights`]). While none is set no
+    /// device may act.
     device_rights: Option<Arc<dyn DeviceRights>>,
     phone_projects: HashSet<String>,
+    /// The threads of projects open to phones, as devices see them ([`phone`]).
+    phone_threads: HashMap<String, PhoneThread>,
+    /// The folders no project may be, hold or lie inside: the host's data folder
+    /// ([`Engine::set_data_folder`]), resolved.
+    data_folders: Vec<PathBuf>,
+    /// By thread, the waiting message the thread last said it holds back ([`messages`]), so it
+    /// says so once.
+    held_said: HashMap<String, String>,
+    /// The message a send has just queued while it may start at once: its leaving the queue is
+    /// not told, since nobody saw it waiting.
+    quiet_start: Option<String>,
     models_cache: HashMap<(Agent, Option<String>), CachedModels>,
     models_ttl: Duration,
     replay: VecDeque<ReplayEntry>,
@@ -293,6 +319,10 @@ impl Core {
             accounts,
             device_rights: None,
             phone_projects,
+            phone_threads: HashMap::new(),
+            data_folders: Vec::new(),
+            held_said: HashMap::new(),
+            quiet_start: None,
             models_cache: HashMap::new(),
             models_ttl: MODELS_CACHE_TTL,
             replay: VecDeque::new(),
@@ -323,11 +353,13 @@ impl Core {
         }
     }
 
-    /// Whether `caller` may act now: the desktop always, a device while it keeps its right.
+    /// Whether `caller` may act now: the desktop always, a device while it keeps its right (none
+    /// while no rights are set).
     pub(super) fn device_allowed(&self, caller: &Caller) -> bool {
         match (caller, &self.device_rights) {
+            (Caller::Desktop, _) => true,
             (Caller::Device { id }, Some(rights)) => rights.allowed(id),
-            _ => true,
+            (Caller::Device { .. }, None) => false,
         }
     }
 
@@ -412,16 +444,18 @@ impl Engine {
             .map(|p| p.id)
             .collect();
         let timer_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let mut core = Core::new(
+            store,
+            providers,
+            policy,
+            accounts,
+            phone_projects,
+            Arc::clone(&timer_notify),
+        );
+        core.load_phone_view()?;
         let engine = Arc::new_cyclic(|me| Engine {
             self_weak: me.clone(),
-            core: Mutex::new(Core::new(
-                store,
-                providers,
-                policy,
-                accounts,
-                phone_projects,
-                Arc::clone(&timer_notify),
-            )),
+            core: Mutex::new(core),
             turn_done: Condvar::new(),
             timer_notify: Arc::clone(&timer_notify),
             activity: Mutex::new(ActivityHub::default()),
@@ -494,14 +528,14 @@ impl Engine {
         self.lock_core().device_rights = Some(rights);
     }
 
-    /// Whether `caller` may act now: the desktop always, a device while it keeps its right. The
-    /// rights are asked outside the engine's lock.
+    /// Whether `caller` may act now: the desktop always, a device while it keeps its right (none
+    /// while no rights are set). The rights are asked outside the engine's lock.
     pub fn device_allowed(&self, caller: &Caller) -> bool {
         let Caller::Device { id } = caller else {
             return true;
         };
         let rights = self.lock_core().device_rights.clone();
-        rights.is_none_or(|rights| rights.allowed(id))
+        rights.is_some_and(|rights| rights.allowed(id))
     }
 
     /// Runs a closure against the underlying store under the engine's order lock.

@@ -1,5 +1,7 @@
 //! Images in a message, the engine side: adding (type by content, header bounds, size, label,
 //! budgets, who may), reading, removing, which message carries one, and the sweeps.
+#[path = "support/rights.rs"]
+mod rights;
 
 #[path = "support/images.rs"]
 mod images;
@@ -63,7 +65,7 @@ fn setup_with(clock: Option<fn() -> i64>) -> Setup {
         Some(clock) => Store::open_with(&data, LockBy::Cli, clock).unwrap(),
         None => Store::open(&data, LockBy::Cli).unwrap(),
     };
-    let engine = Engine::new(store, providers()).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers()).unwrap());
     let folder = tmp.path().join("repo");
     fs::create_dir_all(&folder).unwrap();
     let project = engine.add_project(&folder).unwrap();
@@ -841,7 +843,9 @@ fn a_crash_between_adding_and_sending_leaves_the_image_unsent() {
     let folder = tmp.path().join("repo");
     fs::create_dir_all(&folder).unwrap();
     let (thread_id, id) = {
-        let engine = Engine::new(Store::open(&data, LockBy::Cli).unwrap(), providers()).unwrap();
+        let engine = rights::allowing(
+            Engine::new(Store::open(&data, LockBy::Cli).unwrap(), providers()).unwrap(),
+        );
         let project = engine.add_project(&folder).unwrap();
         let t = thread(&engine, &project.id, Agent::Codex);
         let id = add_ok(&engine, &t.id, "a.png", &images::png(3, 3));
@@ -849,7 +853,9 @@ fn a_crash_between_adding_and_sending_leaves_the_image_unsent() {
         drop(engine);
         (t.id, id)
     };
-    let engine = Engine::new(Store::open(&data, LockBy::Cli).unwrap(), providers()).unwrap();
+    let engine = rights::allowing(
+        Engine::new(Store::open(&data, LockBy::Cli).unwrap(), providers()).unwrap(),
+    );
     assert!(unsent(&engine, &id));
     assert!(
         data.join("attachments")
@@ -886,7 +892,7 @@ fn the_sweep_at_start_removes_old_unsent_images_and_what_lost_its_file_or_row() 
     let png = images::png(5, 5);
     let open = || {
         let store = Store::open_with(&data, LockBy::Cli, start_clock).unwrap();
-        Engine::new(store, providers()).unwrap()
+        rights::allowing(Engine::new(store, providers()).unwrap())
     };
 
     let (t, old, owned, recent, lost_file, removed_thread_file) = {

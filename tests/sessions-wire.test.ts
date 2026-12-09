@@ -114,6 +114,7 @@ const threadSchema = z.strictObject({
   turn: z.number().int(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
+  notForPhones: z.boolean().optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -445,6 +446,12 @@ const opSchema = z.discriminatedUnion("op", [
     removed: z.literal(true).optional(),
   }),
   z.strictObject({ op: z.literal("agents-changed") }),
+  z.strictObject({ op: z.literal("queue-upsert"), message: messageSchema }),
+  z.strictObject({
+    op: z.literal("queue-remove"),
+    threadId: z.string(),
+    messageId: z.string(),
+  }),
 ]);
 
 const envelopeBaseSchema = z.strictObject({
@@ -502,6 +509,17 @@ const envelopeSchema = z.discriminatedUnion("op", [
   z.strictObject({
     ...envelopeBaseSchema.shape,
     op: z.literal("agents-changed"),
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("queue-upsert"),
+    message: messageSchema,
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("queue-remove"),
+    threadId: z.string(),
+    messageId: z.string(),
   }),
 ]);
 
@@ -802,8 +820,19 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
 
   assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 9);
   assert.equal(new Set(parsed.items.map((i) => i.type)).size, 9);
-  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 9);
-  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 9);
+  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 11);
+  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 11);
+  // A thread kept from phones says so; the minimal thread leaves the flag out (C1a-2).
+  assert.equal(parsed.threadFull.notForPhones, true);
+  assert.equal("notForPhones" in parsed.threadMinimal, false);
+  assert.deepEqual(
+    parsed.ops.find((o) => o.op === "queue-remove"),
+    {
+      op: "queue-remove",
+      threadId: parsed.messageFull.threadId,
+      messageId: parsed.messageFull.id,
+    },
+  );
   // An operation without a payload is its tag alone.
   assert.deepEqual(
     parsed.ops.find((o) => o.op === "agents-changed"),

@@ -1,7 +1,7 @@
 //! Typed JSON request door shared by every host (desktop IPC and paired phones over HTTP).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -337,6 +337,9 @@ struct ThreadUpdateParams {
     archived: Option<bool>,
     #[serde(default)]
     unread: Option<bool>,
+    /// The desktop's only: keep the thread from paired phones.
+    #[serde(default)]
+    not_for_phones: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +472,38 @@ struct QueueRemoveParams {
     message_id: String,
 }
 
+/// Every method [`Engine::call`] answers, in one place: a method not named here is unknown, so a
+/// new one cannot be served without being listed (the device walk in `tests/phone_view.rs` covers
+/// each of them).
+pub const METHODS: &[&str] = &[
+    "state.get",
+    "agents.get",
+    "accounts.get",
+    "models.get",
+    "project.add",
+    "project.remove",
+    "project.phone",
+    "thread.create",
+    "thread.open",
+    "thread.focus",
+    "search",
+    "thread.send",
+    "thread.stop",
+    "thread.resume",
+    "thread.remove",
+    "thread.update",
+    "approval.answer",
+    "question.answer",
+    "queue.remove",
+    "attachment.add",
+    "attachment.get",
+    "attachment.remove",
+    "external.list",
+    "thread.import",
+    "limits.get",
+    "changes.get",
+];
+
 impl Engine {
     /// Handles one JSON request on behalf of `caller`, enforcing visibility and policy rules. A
     /// caller that names no subscription is never in focus: its `thread.focus` changes nothing.
@@ -494,6 +529,9 @@ impl Engine {
                 self.drop_device(id);
             }
             return Err(ApiError::forbidden(crate::engine::DEVICE_GONE_TEXT));
+        }
+        if !METHODS.contains(&method) {
+            return Err(ApiError::invalid(format!("Unknown method: {method}.")));
         }
         match method {
             "state.get" => {
@@ -697,6 +735,7 @@ impl Engine {
                             pinned: p.pinned,
                             archived: p.archived,
                             unread: p.unread,
+                            not_for_phones: p.not_for_phones,
                         },
                     )
                     .map_err(map_engine_err)?;
@@ -796,26 +835,17 @@ impl Engine {
             }
             "changes.get" => {
                 let p: ChangesGetParams = parse_params(method, params)?;
-                let folder = self.project_folder_for(caller, &p.thread_id)?;
+                // The folder is resolved again now and must still lead where it led when the
+                // project was added, clear of Relay's own data folder.
+                let folder = self
+                    .changes_folder_for(caller, &p.thread_id)
+                    .map_err(map_engine_err)?;
                 // git runs outside the engine's lock: a slow repository must not hold up a turn.
                 let env: Env = std::env::vars().collect();
                 to_json(crate::changes::read(&folder, &env))
             }
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }
-    }
-
-    /// The folder of the project a thread the caller may see belongs to; a device sees only
-    /// threads in projects open to phones, as `thread.open`. Holds the engine's lock only while
-    /// it reads the store.
-    fn project_folder_for(&self, caller: &Caller, thread_id: &str) -> Result<PathBuf, ApiError> {
-        let thread = self
-            .visible_thread(caller, thread_id)
-            .map_err(map_engine_err)?;
-        self.with_store(|store| store.project(&thread.project_id))
-            .map_err(map_engine_err)?
-            .map(|project| PathBuf::from(project.path))
-            .ok_or_else(|| ApiError::not_found("Not found."))
     }
 }
 

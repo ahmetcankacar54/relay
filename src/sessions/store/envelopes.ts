@@ -167,6 +167,32 @@ export function applyOpenOp(
         cursor: nextCursor,
       };
     }
+    // The queue is shared: a message queued, started or removed from another page (or the
+    // phone) reaches this one as it happens (C1a-2).
+    case "queue-upsert": {
+      if (env.message.threadId !== open.id) {
+        return { ...open, cursor: nextCursor };
+      }
+      const started = open.items.some(
+        (i) => i.type === "user-message" && i.clientMsgId === env.message.id,
+      );
+      if (started) return { ...open, cursor: nextCursor };
+      return {
+        ...open,
+        queued: upsertById(open.queued, env.message),
+        cursor: nextCursor,
+      };
+    }
+    case "queue-remove": {
+      if (env.threadId !== open.id) {
+        return { ...open, cursor: nextCursor };
+      }
+      return {
+        ...open,
+        queued: open.queued.filter((m) => m.id !== env.messageId),
+        cursor: nextCursor,
+      };
+    }
     default:
       return { ...open, cursor: nextCursor };
   }

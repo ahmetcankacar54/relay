@@ -329,10 +329,7 @@ impl Engine {
         kind: ItemKind,
         launches: &mut Vec<TurnLaunch>,
     ) {
-        let (turn, project_id) = {
-            let active = &core.running[thread_id];
-            (active.turn, active.project_id.clone())
-        };
+        let turn = core.running[thread_id].turn;
         let kind = cap_item_kind(kind);
         let item = match core.store.as_ref().unwrap().append_item(
             thread_id,
@@ -350,7 +347,7 @@ impl Engine {
         active.keys.insert(key, item.id.clone());
         active.item_order.push(item.id.clone());
         active.keep_item(item.id.clone(), LiveItem::new(item.clone()));
-        core.emit_for_project(&project_id, Op::ItemUpsert { item });
+        core.emit_for_thread(Op::ItemUpsert { item });
         self.keep_live_budget(core, thread_id, token, launches);
     }
 
@@ -406,9 +403,8 @@ impl Engine {
         if !bring_back(core, thread_id, &item_id) {
             return;
         }
-        let (updated_item, project_id) = {
+        let updated_item = {
             let active = core.running.get_mut(thread_id).unwrap();
-            let project_id = active.project_id.clone();
             let weight = json_weight(&kind);
             let Some(live) = active.items.get_mut(&item_id) else {
                 return;
@@ -418,7 +414,7 @@ impl Engine {
             live.dirty_since = None;
             let item = live.item.clone();
             active.reweigh(&item_id, weight);
-            (item, project_id)
+            item
         };
         match core.store.as_ref().unwrap().save_item(&updated_item) {
             Ok(saved) => {
@@ -429,7 +425,7 @@ impl Engine {
                 {
                     live.item = saved.clone();
                 }
-                core.emit_for_project(&project_id, Op::ItemUpsert { item: saved });
+                core.emit_for_thread(Op::ItemUpsert { item: saved });
                 self.keep_live_budget(core, thread_id, token, launches);
             }
             Err(_) => {
@@ -469,9 +465,8 @@ impl Engine {
             return;
         }
 
-        let (emitted, flush_item, project_id) = {
+        let (emitted, flush_item) = {
             let active = core.running.get_mut(thread_id).unwrap();
-            let project_id = active.project_id.clone();
             let Some(live) = active.items.get_mut(&item_id) else {
                 return;
             };
@@ -513,7 +508,7 @@ impl Engine {
                 }
             }
             active.live_bytes += grew;
-            (emitted, flush_item, project_id)
+            (emitted, flush_item)
         };
 
         if let Some(item_to_save) = flush_item {
@@ -578,7 +573,7 @@ impl Engine {
                     }
                 }
             }
-            let audience = core.project_audience(&project_id);
+            let audience = super::subscriptions::Audience::thread(thread_id);
             for (f, c) in to_emit {
                 core.emit_raw(
                     Op::ItemAppend {
@@ -607,10 +602,7 @@ impl Engine {
         reply: Reply<ApprovalAnswer>,
         launches: &mut Vec<TurnLaunch>,
     ) {
-        let (turn, project_id) = {
-            let active = &core.running[thread_id];
-            (active.turn, active.project_id.clone())
-        };
+        let turn = core.running[thread_id].turn;
         // Shown equals allowed: the text and the diffs reach the owner whole, with hidden
         // characters written out, or the action is refused without asking. No cap of the
         // timeline's steps (`cap_item_kind`) ever touches an approval.
@@ -644,7 +636,7 @@ impl Engine {
                 ItemStatus::Completed,
             ) {
                 Ok(notice) => {
-                    core.emit_for_project(&project_id, Op::ItemUpsert { item: notice });
+                    core.emit_for_thread(Op::ItemUpsert { item: notice });
                 }
                 Err(_) => {
                     launches.extend(self.fail_turn_for_store_error_locked(core, thread_id, token));
@@ -682,7 +674,7 @@ impl Engine {
                     false
                 }
             };
-            core.emit_for_project(&project_id, Op::ItemUpsert { item });
+            core.emit_for_thread(Op::ItemUpsert { item });
             if !stopped {
                 match core.store.as_ref().unwrap().thread(thread_id) {
                     Ok(Some(mut thread)) => {
@@ -727,7 +719,6 @@ impl Engine {
     ) {
         let withdrawn = {
             let active = core.running.get_mut(thread_id).unwrap();
-            let project_id = active.project_id.clone();
             active.keys.get(&key).cloned().and_then(|item_id| {
                 match what {
                     Withdrawn::Approval => drop(active.pending_approvals.remove(&item_id)?),
@@ -754,10 +745,10 @@ impl Engine {
                     live.item.clone()
                 })?;
                 let next_state = active_thread_state(active);
-                Some((project_id, item_id, updated_item, next_state))
+                Some((item_id, updated_item, next_state))
             })
         };
-        if let Some((project_id, item_id, updated_item, next_state)) = withdrawn {
+        if let Some((item_id, updated_item, next_state)) = withdrawn {
             match core.store.as_ref().unwrap().save_item(&updated_item) {
                 Ok(saved_item) => {
                     if let Some(live) = core
@@ -767,7 +758,7 @@ impl Engine {
                     {
                         live.item = saved_item.clone();
                     }
-                    core.emit_for_project(&project_id, Op::ItemUpsert { item: saved_item });
+                    core.emit_for_thread(Op::ItemUpsert { item: saved_item });
                     match core.store.as_ref().unwrap().thread(thread_id) {
                         Ok(Some(mut thread)) => {
                             thread.state = next_state;
@@ -815,10 +806,7 @@ impl Engine {
         reply: Reply<String>,
         launches: &mut Vec<TurnLaunch>,
     ) {
-        let (turn, project_id) = {
-            let active = &core.running[thread_id];
-            (active.turn, active.project_id.clone())
-        };
+        let turn = core.running[thread_id].turn;
         let item = match core.store.as_ref().unwrap().append_item(
             thread_id,
             turn,
@@ -848,7 +836,7 @@ impl Engine {
                 false
             }
         };
-        core.emit_for_project(&project_id, Op::ItemUpsert { item });
+        core.emit_for_thread(Op::ItemUpsert { item });
         if !stopped {
             match core.store.as_ref().unwrap().thread(thread_id) {
                 Ok(Some(mut thread)) => {
