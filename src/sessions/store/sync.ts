@@ -19,7 +19,7 @@ import {
 } from "./envelopes";
 import type { FocusController } from "./focus";
 import type { ImageCache } from "./images";
-import { upsertLimits, type LimitsController } from "./limits";
+import { removeLimits, upsertLimits, type LimitsController } from "./limits";
 import type { ClearThreadState } from "./open";
 import { reconcilePendingWithItems, removePendingEntry } from "./pending";
 import { errorText, type StateView, type StoreRun } from "./run";
@@ -90,10 +90,14 @@ export function createSyncController({
       case "thread-remove":
         return clearThreadState(current, env.id, cursor);
       case "limits-changed":
+        // With `removed` the entry is gone: it leaves the row, an open popover and the composer's
+        // line at once.
         return {
           ...current,
           cursor,
-          limits: upsertLimits(current.limits, env.limits),
+          limits: env.removed
+            ? removeLimits(current.limits, env.limits)
+            : upsertLimits(current.limits, env.limits),
         };
       case "item-upsert": {
         let pending = current.pending;

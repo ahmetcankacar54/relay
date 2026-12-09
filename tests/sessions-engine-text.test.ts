@@ -178,6 +178,18 @@ test("refused calls and failed turns the page knows are in its words; the rest s
       "Antigravity token sınırına ulaştığı için durdu.",
     ],
     [
+      "This image's file was changed after it was added, so it is not read.",
+      "Bu görselin dosyası eklendikten sonra değişti; bu yüzden okunmuyor.",
+    ],
+    [
+      "Antigravity did not say that it switched to the access mode you chose, so the turn did not start.",
+      "Antigravity seçtiğin erişim moduna geçtiğini doğrulamadı; bu yüzden tur başlamadı.",
+    ],
+    [
+      "The agent kept more unfinished output going at once than Relay holds, so the turn was stopped.",
+      "Ajan aynı anda Relay’in tutabileceğinden fazla bitmemiş çıktı üretti; bu yüzden tur durduruldu.",
+    ],
+    [
       "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.",
       "Bir oturumda en fazla 50 bekleyen mesaj olabilir. Bazılarının çalışmasını bekle ya da bazılarını kaldır.",
     ],
@@ -211,7 +223,7 @@ test("refused calls and failed turns the page knows are in its words; the rest s
 
 test("the engine's own constants are the sentences the page words", () => {
   const sources = {
-    "engine/mod.rs": ["STORAGE_ERROR_TEXT"],
+    "engine/mod.rs": ["STORAGE_ERROR_TEXT", "LIVE_ITEMS_TEXT"],
     "engine/messages.rs": [
       "RESUME_FULL_TEXT",
       "RESUME_CHANGED_TEXT",
@@ -223,14 +235,18 @@ test("the engine's own constants are the sentences the page words", () => {
       "NO_IMPORT_TEXT",
       "NOT_A_SESSION_TEXT",
     ],
-    "engine/attachments.rs": ["OWNED_TEXT"],
+    "engine/attachments.rs": ["OWNED_TEXT", "CHANGED_ON_DISK_TEXT"],
     "providers/claude.rs": [
       "MISSING_APPROVER_TEXT",
       "MISSING_ACCOUNT_TEXT",
       "ALLOW_NOT_DELIVERED_TEXT",
     ],
     "providers/codex.rs": ["ANSWER_NOT_DELIVERED_TEXT"],
-    "providers/antigravity.rs": ["MODE_MISMATCH_TEXT", "UNKNOWN_ASK_MODE_TEXT"],
+    "providers/antigravity.rs": [
+      "MODE_MISMATCH_TEXT",
+      "UNKNOWN_ASK_MODE_TEXT",
+      "MODE_UNCONFIRMED_TEXT",
+    ],
   } as const;
   for (const [file, names] of Object.entries(sources)) {
     const constants = engineConstants(file);

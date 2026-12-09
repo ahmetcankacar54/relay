@@ -1,8 +1,10 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
-// `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `fail`,
-// `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images` and `undelivered` are
-// the demo's own: one to measure a long session, one to change an agent's capabilities as a real
-// agent's can change by itself, one for an allow the agent never gets).
+// `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `pause`,
+// `fail`, `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images`,
+// `undelivered`, `pause` and `limit gone` are the demo's own: one to measure a long session, one
+// to change an agent's capabilities as a real agent's can change by itself, one for an allow the
+// agent never gets, one to wait a while so something can be opened first, and one for an entry
+// the engine says is gone).
 
 import type {
   Agent,
@@ -336,6 +338,42 @@ export function createDemoScript(
           };
           threads.set(active.threadId, renamed);
           emit({ op: "thread-upsert", thread: renamed });
+        }
+      } else if (/^pause \d+$/.test(line)) {
+        // `pause <ms>`: waits that long (at most ten seconds), or until the turn is stopped.
+        const ms = Math.min(Number.parseInt(line.slice(6), 10), 10_000);
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        if (active.stopped || s.shutDown) {
+          finishTurn(active.threadId, active.token, { kind: "interrupted" });
+          return;
+        }
+      } else if (line === "limit gone") {
+        // As the engine's removal form of `limits-changed` (G6b): the thread's entry is gone and
+        // only named.
+        const current = threads.get(active.threadId);
+        const index = current
+          ? limitsList.findIndex((entry) =>
+              current.agent === "claude"
+                ? entry.agent === "claude" &&
+                  entry.accountId === current.accountId
+                : entry.agent === current.agent,
+            )
+          : -1;
+        if (index >= 0) {
+          const [gone] = limitsList.splice(index, 1);
+          emit({
+            op: "limits-changed",
+            limits: {
+              agent: gone.agent,
+              source: gone.source,
+              ...(gone.accountId !== undefined
+                ? { accountId: gone.accountId }
+                : {}),
+              windows: [],
+              stale: false,
+            },
+            removed: true,
+          });
         }
       } else if (line === "limit" || line.startsWith("limit ")) {
         // As the engine's `limits-changed`: the thread's entry changes and is sent to every

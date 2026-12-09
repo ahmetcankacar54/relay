@@ -861,6 +861,69 @@ for (const viewport of [
     expect(seriousWithHit, JSON.stringify(seriousWithHit, null, 2)).toEqual([]);
     expect(await pageScrollsSideways(page)).toBe(false);
   });
+
+  test(`sessions limits: an entry the engine says is gone loses its figures in the open popover and the row, and the composer's line goes, at once at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    const narrow = viewport.width < 720;
+    await openThread(page, /Add sessions client and store/);
+    const line = page.locator('[data-slot="composer-limit-line"]');
+    await expect(line).toBeVisible();
+
+    // The removal comes a little later, while the popover is open.
+    await sendMessage(page, "pause 1500\nlimit gone");
+    if (narrow) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    const row = page.locator(
+      '[data-slot="thread-list"] [data-slot="limits-row"]',
+    );
+    const rings = row.locator('[data-slot="limits-ring"]');
+    await expect(rings).toHaveCount(4);
+    await row.click();
+    const surface = page.locator('[data-slot="limits-surface"]');
+    await expect(surface).toBeVisible();
+    const blocks = surface.locator('[data-slot="limits-block"]');
+    await expect(blocks).toHaveCount(4);
+    const personal = blocks.filter({ hasText: "Personal" });
+    await expect(personal).toContainText("86%");
+
+    // Gone: in the popover, still open, the account a session runs on keeps its place with no
+    // figures (as any account in use whose entry the engine has not sent); the row says the same.
+    await expect(personal).toContainText(
+      "Not known yet. It fills in after the first message.",
+      { timeout: 10_000 },
+    );
+    await expect(personal).not.toContainText("86%");
+    await expect(surface).toBeVisible();
+    await expect(blocks).toHaveCount(4);
+    expect(
+      await rings.evaluateAll((els) =>
+        els.map((el) => el.getAttribute("title")),
+      ),
+    ).toEqual([
+      "Claude · Work: Sign-in ended",
+      "Claude · Personal: Not known yet",
+      "Codex · Plus: Weekly period 58% used",
+      "Antigravity: Gemini Pro 72% used · Usage data is out of date",
+    ]);
+    expect(inside(await settledBox(surface), window)).toBe(true);
+    await expectNothingCut(surface, "limits popover after a removal");
+    await page.keyboard.press("Escape");
+    await expect(surface).toHaveCount(0);
+
+    // The thread's composer no longer has a line for an entry that is gone.
+    if (narrow) await page.keyboard.press("Escape");
+    await expect(line).toHaveCount(0);
+    const send = page.locator('[data-slot="composer-send"]');
+    expect(inside(await send.boundingBox(), window)).toBe(true);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
 }
 
 /**

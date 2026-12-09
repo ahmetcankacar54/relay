@@ -2223,6 +2223,87 @@ test("limits: an operation that arrives while a request is on its way is not und
   }
 });
 
+test("limits: a removed entry goes at once, only it, and an answer that started before the removal does not bring it back", async () => {
+  const run = limitsScript();
+  let release: () => void = () => {};
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  const gone = (seq: number, accountId: string) => ({
+    epoch: "e1",
+    seq,
+    prev: seq - 1,
+    op: "limits-changed" as const,
+    // As the engine sends it (G6b): the entry only named.
+    limits: {
+      agent: "claude" as const,
+      source: "account" as const,
+      accountId,
+      windows: [],
+      stale: false,
+    },
+    removed: true as const,
+  });
+  try {
+    await store.start();
+    await flush();
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        prev: 5,
+        op: "limits-changed",
+        limits: { agent: "codex", source: "cli", windows: [], stale: false },
+      },
+    ]);
+    assert.equal(store.getSnapshot().limits.length, 3);
+
+    // Removed: that entry goes, the others stay in their order.
+    run.script.push([gone(7, "a1")]);
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => [e.agent, e.accountId]),
+      [
+        ["claude", "a2"],
+        ["codex", undefined],
+      ],
+    );
+    // An entry the page does not hold changes nothing.
+    run.script.push([gone(8, "nobody")]);
+    assert.equal(store.getSnapshot().limits.length, 2);
+    assert.deepEqual(store.getSnapshot().cursor, { epoch: "e1", seq: 8 });
+
+    // A read on its way while a2 is removed: its older answer does not bring a2 back.
+    run.script.on(
+      "limits.get",
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              limits: [
+                limitsEntry("a2", 20),
+                { agent: "codex", source: "cli", windows: [], stale: false },
+              ],
+            });
+        }),
+    );
+    const loading = store.loadLimits();
+    await flush();
+    run.script.push([gone(9, "a2")]);
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.agent),
+      ["codex"],
+    );
+    release();
+    await loading;
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => e.agent),
+      ["codex"],
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
 test("limits: agents-changed reads them again, so the entries of a removed account or a replaced CLI go, and a read that began before it does not bring them back", async () => {
   const run = limitsScript();
   const store = createSessionsStore(run.script.client, {

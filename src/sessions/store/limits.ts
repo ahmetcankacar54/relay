@@ -50,6 +50,15 @@ export function upsertLimits(list: readonly Limits[], next: Limits): Limits[] {
   return copy;
 }
 
+/** The list without the entry `gone` names (a `limits-changed` with `removed`, G6b). */
+export function removeLimits(
+  list: readonly Limits[],
+  gone: Pick<Limits, "agent" | "source" | "accountId">,
+): Limits[] {
+  const key = limitsKey(gone);
+  return list.filter((entry) => limitsKey(entry) !== key);
+}
+
 /** A well-formed answer's entries; anything else reads as none. */
 function entriesOf(result: unknown): Limits[] {
   const list = (result as { limits?: unknown } | undefined)?.limits;
@@ -77,7 +86,8 @@ export function createLimitsController<S extends LimitsSlice>({
   let refreshing = false;
   /** Bumped by `dispose`, so an answer from before it is dropped. */
   let epoch = 0;
-  /** Entries a `limits-changed` touched while a request was on its way: the operation is newer. */
+  /** Entries a `limits-changed` touched (changed or removed) while a request was on its way: the
+   * operation is newer. */
   const touched = new Set<string>();
   let requests = 0;
   /** Numbers the requests in the order they were sent: one sent before an answer that landed is
@@ -107,10 +117,13 @@ export function createLimitsController<S extends LimitsSlice>({
         const current = getState().limits;
         if (order < landed) return current;
         landed = order;
-        const next = answered.map((entry) => {
+        // An entry an operation touched keeps what the operation said; one it removed (no longer
+        // shown) stays gone.
+        const next = answered.flatMap((entry) => {
           const key = limitsKey(entry);
-          if (!touched.has(key)) return entry;
-          return current.find((known) => limitsKey(known) === key) ?? entry;
+          if (!touched.has(key)) return [entry];
+          const known = current.find((shown) => limitsKey(shown) === key);
+          return known ? [known] : [];
         });
         // An entry only an operation has told about stays too.
         for (const known of current) {

@@ -308,6 +308,10 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^The image did not arrive whole\.$/,
     (_, t) => t("sessions.engine.imageNotWhole"),
   ],
+  [
+    /^This image's file was changed after it was added, so it is not read\.$/,
+    (_, t) => t("sessions.engine.imageChangedOnDisk"),
+  ],
   // Failed turns of the classes the page has no words of its own for (`provider`, `validation`,
   // `unknown`): engine/turns.rs and providers/*.rs.
   [
@@ -329,6 +333,14 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^Relay could not tell which Antigravity mode asks before acting, so the turn did not start\.$/,
     (_, t) => t("sessions.engine.unknownAskMode"),
+  ],
+  [
+    /^Antigravity did not say that it switched to the access mode you chose, so the turn did not start\.$/,
+    (_, t) => t("sessions.engine.modeUnconfirmed"),
+  ],
+  [
+    /^The agent kept more unfinished output going at once than Relay holds, so the turn was stopped\.$/,
+    (_, t) => t("sessions.engine.liveItemsBudget"),
   ],
   [
     /^Antigravity refused to complete the turn \(refusal\)\.$/,
