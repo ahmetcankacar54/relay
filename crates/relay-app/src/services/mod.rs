@@ -11,6 +11,7 @@ pub mod desktop_usage;
 pub mod diagnostics;
 pub mod errors;
 pub mod gateway;
+pub mod keep_awake;
 pub mod links;
 pub mod login_item;
 pub mod logs;

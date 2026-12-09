@@ -323,6 +323,217 @@ mod notification_settings {
     }
 }
 
+/// The Sessions page's settings (B7): their defaults for a registry from before them, a patch,
+/// and a stored default access Relay does not offer.
+mod session_settings {
+    use super::*;
+    use relay_core::shared::session_settings::{
+        DEFAULT_SESSION_NOTIFY, SessionNotifyChoices, default_session_settings, session_settings,
+    };
+    use relay_core::shared::types::{SessionAccess, SessionCliPaths, SessionSettings};
+
+    #[test]
+    fn a_registry_from_before_reads_as_the_defaults_and_is_left_as_it_was() {
+        let root = folder("relay-sessions-");
+        write_state(root.path(), Some(Value::Object(defaults())));
+        let store = open(root.path());
+        assert_eq!(store.state().settings.sessions, None);
+        assert_eq!(store.state().settings, default_settings());
+        let choices = session_settings(store.state().settings.sessions.as_ref());
+        assert_eq!(choices, default_session_settings());
+        assert_eq!(choices.default_access, SessionAccess::Ask);
+        assert_eq!(
+            choices.notify,
+            SessionNotifyChoices {
+                approval: true,
+                answer: true,
+                failure: true,
+                finished: false,
+            }
+        );
+        assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        assert!(choices.keep_awake);
+        assert_eq!(choices.cli_paths, SessionCliPaths::default());
+        assert_eq!(
+            parse_settings(&Value::Object(defaults())).get("sessions"),
+            None
+        );
+        // A missing key, or an empty path, is the default.
+        let partial = SessionSettings {
+            keep_awake: Some(false),
+            cli_paths: Some(SessionCliPaths {
+                codex: Some(String::new()),
+                antigravity: Some("/opt/agy/bin/agy".into()),
+            }),
+            ..SessionSettings::default()
+        };
+        let choices = session_settings(Some(&partial));
+        assert!(!choices.keep_awake);
+        assert_eq!(choices.default_access, SessionAccess::Ask);
+        assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        assert_eq!(choices.cli_paths.codex, None);
+        assert_eq!(
+            choices.cli_paths.antigravity.as_deref(),
+            Some("/opt/agy/bin/agy")
+        );
+    }
+
+    #[test]
+    fn a_patch_round_trips_through_the_schema_the_store_and_the_types() {
+        let sessions = json!({
+            "defaultAccess": "edit",
+            "notify": { "approval": false, "finished": true },
+            "keepAwake": false,
+            "cliPaths": { "codex": "/opt/homebrew/bin/codex", "antigravity": "/Users/me/.local/bin/agy" },
+        });
+        // A patch carries everything but the CLI paths.
+        let mut patchable = sessions.clone();
+        patchable.as_object_mut().unwrap().shift_remove("cliPaths");
+        assert_eq!(
+            patch(json!({ "sessions": patchable })).unwrap(),
+            json!({ "sessions": patchable })
+        );
+        let typed: relay_core::shared::types::SettingsPatch =
+            serde_json::from_value(json!({ "sessions": patchable })).unwrap();
+        assert_eq!(
+            serde_json::to_value(typed).unwrap(),
+            json!({ "sessions": patchable })
+        );
+        // The registry keeps them.
+        let parsed = parse_settings(&defaults_with("sessions", sessions.clone()));
+        assert_eq!(parsed["sessions"], sessions);
+        let settings: RelaySettings = serde_json::from_value(parsed).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["sessions"],
+            sessions
+        );
+
+        let root = folder("relay-sessions-");
+        write_state(
+            root.path(),
+            Some(defaults_with("sessions", sessions.clone())),
+        );
+        let store = open(root.path());
+        let choices = session_settings(store.state().settings.sessions.as_ref());
+        assert_eq!(choices.default_access, SessionAccess::Edit);
+        assert!(!choices.notify.approval);
+        assert!(choices.notify.answer);
+        assert!(choices.notify.finished);
+        assert!(!choices.keep_awake);
+        assert_eq!(
+            choices.cli_paths.codex.as_deref(),
+            Some("/opt/homebrew/bin/codex")
+        );
+        store
+            .update(|s| {
+                s.settings.sessions = Some(SessionSettings {
+                    keep_awake: Some(true),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            open(root.path()).state().settings.sessions,
+            Some(SessionSettings {
+                keep_awake: Some(true),
+                ..SessionSettings::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_patch_refuses_full_access_unknown_words_and_unknown_keys() {
+        for word in ["full", "refuse", "sometimes", ""] {
+            assert!(
+                patch(json!({ "sessions": { "defaultAccess": word } })).is_err(),
+                "{word}"
+            );
+        }
+        for access in ["read", "ask", "edit", "auto"] {
+            assert!(patch(json!({ "sessions": { "defaultAccess": access } })).is_ok());
+        }
+        assert!(patch(json!({ "sessions": { "notify": { "always": true } } })).is_err());
+        assert!(patch(json!({ "sessions": { "keepAwake": "yes" } })).is_err());
+        assert!(patch(json!({ "sessions": { "displayAwake": true } })).is_err());
+    }
+
+    /// One door for a CLI path: the Sessions settings' own calls, which check the file.
+    #[test]
+    fn a_patch_cannot_carry_cli_paths_and_keeps_the_stored_ones() {
+        use relay_core::shared::session_settings::keep_cli_paths;
+        for paths in [
+            json!({ "codex": "/opt/homebrew/bin/codex" }),
+            json!({ "antigravity": "/Users/me/.local/bin/agy" }),
+            json!({ "claude": "/bin/claude" }),
+            json!({}),
+        ] {
+            assert!(patch(json!({ "sessions": { "cliPaths": paths } })).is_err());
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "sessions": { "cliPaths": paths } })
+                )
+                .is_err()
+            );
+        }
+        // The registry still keeps them, as restore and import write it.
+        let stored =
+            json!({ "keepAwake": false, "cliPaths": { "codex": "/opt/homebrew/bin/codex" } });
+        assert_eq!(
+            parse_settings(&defaults_with("sessions", stored.clone()))["sessions"],
+            stored
+        );
+
+        let before: RelaySettings =
+            serde_json::from_value(defaults_with("sessions", stored)).unwrap();
+        let kept = before.sessions.clone().unwrap().cli_paths;
+        for group in [
+            json!({ "notify": { "finished": true } }),
+            json!({ "keepAwake": true }),
+            json!({ "defaultAccess": "edit" }),
+            json!({}),
+        ] {
+            let mut next = before.clone();
+            next.sessions = serde_json::from_value(
+                patch(json!({ "sessions": group })).unwrap()["sessions"].clone(),
+            )
+            .unwrap();
+            keep_cli_paths(&before, &mut next);
+            assert_eq!(next.sessions.unwrap().cli_paths, kept, "{group}");
+        }
+        let mut untouched = before.clone();
+        keep_cli_paths(&before, &mut untouched);
+        assert_eq!(untouched, before);
+        let mut without = default_settings();
+        keep_cli_paths(&default_settings(), &mut without);
+        assert_eq!(without.sessions, None);
+    }
+
+    #[test]
+    fn a_stored_full_or_unknown_default_access_reads_as_ask() {
+        for word in [json!("full"), json!("refuse"), json!("whatever"), json!(3)] {
+            let stored = defaults_with("sessions", json!({ "defaultAccess": word }));
+            assert_eq!(
+                parse_settings(&stored)["sessions"],
+                json!({ "defaultAccess": "ask" })
+            );
+            let settings: RelaySettings = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(
+                settings.sessions.and_then(|s| s.default_access),
+                Some(SessionAccess::Ask)
+            );
+
+            let root = folder("relay-sessions-");
+            write_state(root.path(), Some(stored));
+            assert_eq!(
+                session_settings(open(root.path()).state().settings.sessions.as_ref())
+                    .default_access,
+                SessionAccess::Ask,
+                "{word}"
+            );
+        }
+    }
+}
+
 /// tests/planning-settings.test.ts; the DST case is in shared_planning_settings.rs.
 mod planning_settings {
     use super::*;

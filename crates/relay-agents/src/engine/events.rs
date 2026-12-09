@@ -26,6 +26,8 @@ pub(super) struct LiveItem {
 
 impl Engine {
     pub(super) fn handle_event(&self, thread_id: &str, token: u64, event: ProviderEvent) {
+        // An approval or a question opened or withdrawn changes what waits for the owner.
+        let _activity = self.activity_scope();
         let mut wake = false;
         let mut launches = Vec::new();
         {

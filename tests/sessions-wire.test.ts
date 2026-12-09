@@ -438,6 +438,7 @@ const opSchema = z.discriminatedUnion("op", [
     itemId: z.string(),
   }),
   z.strictObject({ op: z.literal("limits-changed"), limits: limitsSchema }),
+  z.strictObject({ op: z.literal("agents-changed") }),
 ]);
 
 const envelopeBaseSchema = z.strictObject({
@@ -490,6 +491,10 @@ const envelopeSchema = z.discriminatedUnion("op", [
     ...envelopeBaseSchema.shape,
     op: z.literal("limits-changed"),
     limits: limitsSchema,
+  }),
+  z.strictObject({
+    ...envelopeBaseSchema.shape,
+    op: z.literal("agents-changed"),
   }),
 ]);
 
@@ -780,8 +785,14 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
 
   assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 9);
   assert.equal(new Set(parsed.items.map((i) => i.type)).size, 9);
-  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 7);
-  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 7);
+  assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 8);
+  assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 8);
+  // An operation without a payload is its tag alone.
+  assert.deepEqual(
+    parsed.ops.find((o) => o.op === "agents-changed"),
+    { op: "agents-changed" },
+  );
+  assert.throws(() => opSchema.parse({ op: "agents-changed", agent: "codex" }));
 
   // None fields are omitted from JSON, not serialized as null.
   assert.equal("accountId" in parsed.threadMinimal, false);

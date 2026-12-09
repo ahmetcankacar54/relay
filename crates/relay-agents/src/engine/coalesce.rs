@@ -256,6 +256,8 @@ pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Con
             return;
         };
         let (stop_loop, deadline, launches, swept) = engine.tick_maintenance();
+        // A turn the engine ended or failed here no longer waits for the owner.
+        engine.publish_activity();
         // Drop the strong Engine reference BEFORE sleeping so dropping the caller's Arc<Engine>
         // can immediately tear down the engine without being kept alive by this timer thread.
         drop(engine);

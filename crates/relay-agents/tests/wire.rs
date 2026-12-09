@@ -387,6 +387,7 @@ fn samples() -> WireSamples {
             thread_id: thread_full.id.clone(),
             item_id: items[1].id.clone(),
         },
+        Op::AgentsChanged,
     ];
 
     let envelopes: Vec<Envelope> = ops
@@ -648,6 +649,20 @@ fn wire_samples_match_fixture_and_round_trip() {
     assert_eq!(tree["items"][0]["type"], "user-message");
     assert_eq!(tree["envelopes"][4]["op"], "item-upsert");
     assert_eq!(tree["envelopes"][4]["item"]["type"], "tool-call");
+    // An operation without a payload is its tag alone.
+    assert_eq!(
+        tree["ops"][7],
+        serde_json::json!({ "op": "agents-changed" })
+    );
+    assert_eq!(
+        tree["envelopes"][7],
+        serde_json::json!({
+            "epoch": "ep000000000000000000000000000001",
+            "seq": 8,
+            "prev": 7,
+            "op": "agents-changed"
+        })
+    );
 }
 
 #[test]

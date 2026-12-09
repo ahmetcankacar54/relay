@@ -2,6 +2,8 @@
 //! live operations in one order, handles approvals, queueing, stopping, recovery, caller policy,
 //! replay, coalescing and shutdown.
 
+mod activity;
+mod agents;
 mod answers;
 mod attachments;
 mod coalesce;
@@ -30,6 +32,7 @@ pub use crate::external::{EXTERNAL_PER_AGENT, EXTERNAL_WAIT, IMPORT_MESSAGES};
 pub use crate::model::AccountInfo;
 pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
 pub use crate::store::NewThread;
+pub use activity::{Activity, ActivityListener};
 pub use attachments::{
     ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
@@ -38,6 +41,7 @@ pub use subscriptions::Subscription;
 
 pub(crate) use external::ImportRequest;
 
+use activity::ActivityHub;
 use coalesce::timer_loop;
 use subscriptions::{ReplayEntry, SubscriberEntry};
 use threads::CachedModels;
@@ -180,6 +184,13 @@ struct Core {
     replay: VecDeque<ReplayEntry>,
     subscribers: Vec<SubscriberEntry>,
     running: HashMap<String, ActiveTurn>,
+    /// The provider each turn's worker runs on, by the turn's token: from the moment the turn is
+    /// started until its worker has returned, however the turn ended (the engine may end a
+    /// stopped turn before its provider returns).
+    workers: HashMap<u64, Arc<dyn Provider>>,
+    /// Providers [`Engine::set_provider`] replaced while workers still ran on them, with their
+    /// agent: each is shut down once its last worker has returned.
+    retiring: Vec<(Agent, Arc<dyn Provider>)>,
     wait_queue: VecDeque<String>,
     removing: HashSet<String>,
     removing_projects: HashSet<String>,
@@ -218,6 +229,8 @@ impl Core {
             replay: VecDeque::new(),
             subscribers: Vec::new(),
             running: HashMap::new(),
+            workers: HashMap::new(),
+            retiring: Vec::new(),
             wait_queue: VecDeque::new(),
             removing: HashSet::new(),
             removing_projects: HashSet::new(),
@@ -247,6 +260,8 @@ pub struct Engine {
     core: Mutex<Core>,
     turn_done: Condvar,
     timer_notify: Arc<(Mutex<u64>, Condvar)>,
+    /// What the host is told about running and waiting turns ([`Engine::set_activity_listener`]).
+    activity: Mutex<ActivityHub>,
 }
 
 impl Drop for Engine {
@@ -317,7 +332,15 @@ impl Engine {
             )),
             turn_done: Condvar::new(),
             timer_notify: Arc::clone(&timer_notify),
+            activity: Mutex::new(ActivityHub::default()),
         });
+        // Every provider may say that its capabilities changed; the page learns it as
+        // `agents-changed`.
+        let notify = engine.capabilities_notifier();
+        let providers = unique_providers(&engine.lock_core().providers);
+        for provider in providers {
+            provider.on_capabilities_changed(Arc::clone(&notify));
+        }
         let timer_engine = Arc::downgrade(&engine);
         let handle = thread::Builder::new()
             .name("relay-engine-timer".to_owned())
@@ -361,6 +384,8 @@ impl Engine {
     }
 
     pub fn shutdown(&self) {
+        // Every waiting approval and question is dropped below: the host learns it at the end.
+        let _activity = self.activity_scope();
         let providers: Vec<Arc<dyn Provider>> = {
             let mut core = self.lock_core();
             if core.shutting_down {
@@ -409,7 +434,14 @@ impl Engine {
                 core = guard;
             }
 
-            unique_providers(&core.providers)
+            // A provider replaced while its last turns ran ends now with the others.
+            let mut providers = unique_providers(&core.providers);
+            for (_, retired) in std::mem::take(&mut core.retiring) {
+                if !providers.iter().any(|p| same_provider(p, &retired)) {
+                    providers.push(retired);
+                }
+            }
+            providers
         };
 
         for provider in providers {
@@ -445,13 +477,37 @@ impl Engine {
 /// A removed thread's provider and native id, for [`forget_threads`].
 type Forget = (Arc<dyn Provider>, String);
 
-/// What a removed thread's provider must forget: when it has a native id and a provider.
-fn forget_of(core: &Core, thread_id: &str) -> Option<Forget> {
+/// What a removed thread's providers must forget, when it has a native id: the agent's provider,
+/// and every provider [`Engine::set_provider`] replaced for that agent whose last turns still run
+/// (it may hold the thread's session until it is shut down).
+fn forget_of(core: &Core, thread_id: &str) -> Vec<Forget> {
     // Read again: the native id may have been set during the turn that just ended.
-    let thread = core.store().ok()?.thread(thread_id).ok()??;
-    let native_id = thread.native_id.filter(|id| !id.is_empty())?;
-    let provider = core.providers.get(&thread.agent).cloned()?;
-    Some((provider, native_id))
+    let Some(thread) = core
+        .store()
+        .ok()
+        .and_then(|store| store.thread(thread_id).ok().flatten())
+    else {
+        return Vec::new();
+    };
+    let Some(native_id) = thread.native_id.filter(|id| !id.is_empty()) else {
+        return Vec::new();
+    };
+    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+    let current = core.providers.get(&thread.agent).into_iter();
+    let retiring = core
+        .retiring
+        .iter()
+        .filter(|(agent, _)| *agent == thread.agent)
+        .map(|(_, provider)| provider);
+    for provider in current.chain(retiring) {
+        if !providers.iter().any(|p| same_provider(p, provider)) {
+            providers.push(Arc::clone(provider));
+        }
+    }
+    providers
+        .into_iter()
+        .map(|provider| (provider, native_id.clone()))
+        .collect()
 }
 
 /// Asks each provider to forget its removed thread, all at once, each on a thread of its own,
@@ -485,6 +541,11 @@ fn forget_threads(list: Vec<Forget>) {
             return;
         }
     }
+}
+
+/// Whether `a` and `b` are the same provider (compared by address, not by vtable).
+fn same_provider(a: &Arc<dyn Provider>, b: &Arc<dyn Provider>) -> bool {
+    std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
 }
 
 fn unique_providers(map: &HashMap<Agent, Arc<dyn Provider>>) -> Vec<Arc<dyn Provider>> {

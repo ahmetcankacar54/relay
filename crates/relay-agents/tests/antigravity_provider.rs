@@ -1750,6 +1750,12 @@ fn process_dying_mid_turn_fails_transport_and_next_turn_resumes() {
 fn authentication_quota_stop_reasons_mode_refusal_and_images() {
     let h = Harness::new();
     let provider = h.provider();
+    // A handshake that says prompts take images changes nothing the capabilities say.
+    let told_yes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&told_yes);
+    provider.on_capabilities_changed(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
 
     // Authentication error -> SignedOut mentioning `agy` on this computer.
     let end_auth = provider.run_turn(
@@ -1886,6 +1892,12 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
         Duration::from_secs(120),
     );
     assert!(p_no_img.capabilities().images);
+    // Told when the handshake withdraws images, once.
+    let told_no = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&told_no);
+    p_no_img.on_capabilities_changed(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
     let mut req_no_img = h_no_img.request("t-no-img", "see image", None, AccessMode::Ask);
     req_no_img.files = vec![TurnFile {
         path: img_path,
@@ -1908,12 +1920,15 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
     assert_eq!(methods, vec![json!("initialize")], "{methods:?}");
     assert!(!p_no_img.capabilities().images);
     assert_eq!(p_no_img.capabilities().image_max_bytes, 0);
+    assert_eq!(told_no.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(told_yes.load(std::sync::atomic::Ordering::SeqCst), 0);
     // A turn without images still runs on that process.
     let plain_no_img = h_no_img.request("t-no-img", "hello", None, AccessMode::Ask);
     assert_eq!(
         p_no_img.run_turn(&plain_no_img, &RecordingSink::new(), &Stop::new()),
         TurnEnd::Completed
     );
+    assert_eq!(told_no.load(std::sync::atomic::Ordering::SeqCst), 1);
     p_no_img.shutdown();
 
     // When the agent refuses a mode, the turn fails with its reason and never falls back.

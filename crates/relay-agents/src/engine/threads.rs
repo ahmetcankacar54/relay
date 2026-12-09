@@ -216,6 +216,14 @@ impl Engine {
 
         let mut core = self.lock_core();
         let _ = core.store()?;
+        // A list from a provider replaced meanwhile is answered but never kept.
+        if !core
+            .providers
+            .get(&agent)
+            .is_some_and(|current| super::same_provider(current, &provider))
+        {
+            return Ok(fetched);
+        }
         if fetched.is_empty() {
             core.models_cache.remove(&cache_key);
             return Ok(fetched);
@@ -344,6 +352,7 @@ impl Engine {
         caller: &Caller,
         thread_id: &str,
     ) -> Result<(), EngineError> {
+        let _activity = self.activity_scope();
         let mut launches = Vec::new();
         let forget;
         {
@@ -418,7 +427,7 @@ impl Engine {
             spawn_turn(launch);
         }
         // Its turn has ended: the provider ends whatever it still runs for the thread.
-        forget_threads(forget.into_iter().collect());
+        forget_threads(forget);
         Ok(())
     }
 }

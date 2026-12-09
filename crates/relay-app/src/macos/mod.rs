@@ -112,6 +112,40 @@ pub fn request_accessibility_trust() -> bool {
     }
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    /// `assertion_type` and `name` are CFStringRefs (toll-free bridged NSStrings).
+    fn IOPMAssertionCreateWithName(
+        assertion_type: *const NSString,
+        level: u32,
+        name: *const NSString,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+/// `kIOPMAssertionLevelOn`.
+const ASSERTION_LEVEL_ON: u32 = 255;
+
+/// Takes a power assertion that keeps the system from idle sleep (the display may still sleep),
+/// held by Relay's own process: the system drops it when that process ends. `None` when refused.
+pub fn prevent_idle_system_sleep(reason: &str) -> Option<u32> {
+    // `kIOPMAssertionTypePreventUserIdleSystemSleep`.
+    let kind = NSString::from_str("PreventUserIdleSystemSleep");
+    let name = NSString::from_str(reason);
+    let mut id = 0u32;
+    // SAFETY: two live NSStrings (CFStrings) read during the call, and a u32 it writes.
+    let result =
+        unsafe { IOPMAssertionCreateWithName(&*kind, ASSERTION_LEVEL_ON, &*name, &mut id) };
+    (result == 0).then_some(id)
+}
+
+/// Lets go of an assertion [`prevent_idle_system_sleep`] took.
+pub fn allow_idle_system_sleep(id: u32) {
+    // SAFETY: releases an assertion this process holds; an unknown id only returns an error.
+    unsafe { IOPMAssertionRelease(id) };
+}
+
 /// Whether a window AppKit has on screen is on the Space the user is looking at. macOS can leave
 /// an ordered-in window on no Space at all: AppKit calls it visible, nothing draws it, and only
 /// `isOnActiveSpace` tells. `None` off the main thread or for a window not on screen.

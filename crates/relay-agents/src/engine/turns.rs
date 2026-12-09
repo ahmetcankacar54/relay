@@ -55,6 +55,7 @@ impl Engine {
     }
 
     pub(crate) fn stop_for(&self, caller: &Caller, thread_id: &str) -> Result<(), EngineError> {
+        let _activity = self.activity_scope();
         let mut wake = false;
         {
             let mut core = self.lock_core();
@@ -110,6 +111,7 @@ impl Engine {
     }
 
     fn finish_turn(&self, thread_id: &str, token: u64, end: TurnEnd) {
+        let _activity = self.activity_scope();
         let launches = {
             let mut core = self.lock_core();
             // A turn the owner stopped ends as stopped, even when the provider finished or
@@ -277,6 +279,21 @@ impl Sink for TurnSink {
     }
 }
 
+/// Tells the engine that a turn's worker has returned, whichever way it ends: dropped last in the
+/// worker, or with the worker's closure when its thread could not be started.
+struct WorkerEnd {
+    engine: Weak<Engine>,
+    token: u64,
+}
+
+impl Drop for WorkerEnd {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.upgrade() {
+            engine.worker_ended(self.token);
+        }
+    }
+}
+
 struct PanicGuard {
     engine: Weak<Engine>,
     thread_id: String,
@@ -314,8 +331,14 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
     let thread_name = format!("relay-turn-{token}");
     let fallback_engine = engine.clone();
     let fallback_tid = thread_id.clone();
+    let worker = WorkerEnd {
+        engine: engine.clone(),
+        token,
+    };
 
     let spawn_res = thread::Builder::new().name(thread_name).spawn(move || {
+        // Bound first, so it drops last: after the turn was finished, even by a panic.
+        let _worker = worker;
         let mut guard = PanicGuard {
             engine: engine.clone(),
             thread_id: thread_id.clone(),
@@ -350,6 +373,10 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
                 resets_at: None,
             }),
         );
+    }
+    // The turn's worker counts as running from now on: the host learns it.
+    if let Some(engine) = fallback_engine.upgrade() {
+        engine.publish_activity();
     }
 }
 
@@ -622,6 +649,8 @@ pub(super) fn start_turn_locked(
     let token = core.next_token;
     core.next_token += 1;
     let stop = Stop::new();
+    // From here on the turn is launched: its worker counts as running until it has returned.
+    core.workers.insert(token, Arc::clone(&provider));
 
     core.running.insert(
         saved_thread.id.clone(),

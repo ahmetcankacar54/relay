@@ -1057,9 +1057,119 @@ pub struct RelaySettings {
     pub remote_notify: Option<RemoteNotifySettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meters: Option<Vec<MeterProvider>>,
+    /// The Sessions page's settings; missing, or a missing key, means its default
+    /// ([`crate::shared::session_settings::session_settings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionSettings>,
     /// The risk text version the user accepted, by risky feature.
     #[serde(default)]
     pub risk_acknowledged: RiskAcknowledgements,
+}
+
+/// The access a new session starts with in a project that has no remembered choice. Never full
+/// access: a stored word that is not one of these four reads as `ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SessionAccess {
+    Read,
+    #[default]
+    Ask,
+    Edit,
+    Auto,
+}
+
+impl SessionAccess {
+    /// Every choice, as TS writes them.
+    pub const ALL: [SessionAccess; 4] = [
+        SessionAccess::Read,
+        SessionAccess::Ask,
+        SessionAccess::Edit,
+        SessionAccess::Auto,
+    ];
+
+    /// The literal as TS writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SessionAccess::Read => "read",
+            SessionAccess::Ask => "ask",
+            SessionAccess::Edit => "edit",
+            SessionAccess::Auto => "auto",
+        }
+    }
+
+    /// The choice `word` names; any other word (`full` included) is `ask`.
+    pub fn read(word: &str) -> SessionAccess {
+        SessionAccess::ALL
+            .into_iter()
+            .find(|access| access.as_str() == word)
+            .unwrap_or_default()
+    }
+}
+
+impl Serialize for SessionAccess {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value
+            .as_str()
+            .map_or(SessionAccess::Ask, SessionAccess::read))
+    }
+}
+
+/// Which session events Relay tells with a notification; each missing key means its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionNotifySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<bool>,
+}
+
+/// The CLI the owner chose for an agent; missing means the one Relay finds. Claude Code's is
+/// kept apart, as `executable`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCliPaths {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<String>,
+}
+
+/// The Sessions page's settings, each missing key meaning its default.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_access: Option<SessionAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<SessionNotifySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_paths: Option<SessionCliPaths>,
+}
+
+/// What `updateSettings` may change of [`SessionSettings`]: everything but the CLI paths, which
+/// only the Sessions settings' own calls set (after checking the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_access: Option<SessionAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<SessionNotifySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
 }
 
 /// One choice per item a switch keeps the same across the accounts' Claude Code profiles.
@@ -1426,6 +1536,7 @@ pub fn default_settings() -> RelaySettings {
         auto_switch_strategy: Some(AutoSwitchStrategy::Best),
         remote_notify: None,
         meters: None,
+        sessions: None,
         risk_acknowledged: RiskAcknowledgements::default(),
     }
 }
@@ -1490,6 +1601,8 @@ pub struct SettingsPatch {
     pub remote_notify: Option<RemoteNotifySettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meters: Option<Vec<MeterProvider>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionSettingsPatch>,
 }
 
 literal_enum!(AutoSwitchReason {

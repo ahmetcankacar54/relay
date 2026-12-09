@@ -24,6 +24,7 @@ impl Engine {
         item_id: &str,
         choice: ApprovalChoice,
     ) -> Result<(), EngineError> {
+        let _activity = self.activity_scope();
         let mut core = self.lock_core();
         let thread = load_visible_thread(&core, caller, thread_id)?;
 
@@ -108,6 +109,7 @@ impl Engine {
         item_id: &str,
         answer: &str,
     ) -> Result<(), EngineError> {
+        let _activity = self.activity_scope();
         let mut core = self.lock_core();
         let thread = load_visible_thread(&core, caller, thread_id)?;
 

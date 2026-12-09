@@ -11,6 +11,7 @@ use relay_core::relay_cli_path::{FindRelayCliOptions, find_relay_cli};
 use relay_core::relay_paths::{Platform, home_dir};
 use relay_core::shared::feature_risk::{meter_risks, planning_risks};
 use relay_core::shared::meters::MeterProvider;
+use relay_core::shared::session_settings::keep_cli_paths;
 use relay_core::shared::types::{PlanningSettings, RelaySettings, UpdateChannel, UsageIssue};
 use relay_core::store::schema::boolean;
 use relay_core::store::{planning_patch_schema, planning_schema, settings_patch_schema};
@@ -53,6 +54,15 @@ fn assign<T: serde::Serialize + serde::de::DeserializeOwned>(
     serde_json::from_value(merged).msg()
 }
 
+/// `settings` with an `updateSettings` patch (already parsed by `settingsPatchSchema`) applied.
+/// The Sessions CLI paths stay as stored: the patch cannot carry them, and a patch of the group
+/// replaces the rest of it only.
+fn patched(settings: &RelaySettings, patch: &Value) -> Result<RelaySettings, String> {
+    let mut next = assign(settings, patch)?;
+    keep_cli_paths(settings, &mut next);
+    Ok(next)
+}
+
 fn update_settings(call: &Call) -> IpcResult {
     refuse_while_busy()?;
     let patch = call.value(0, &settings_patch_schema())?;
@@ -89,7 +99,7 @@ fn update_settings(call: &Call) -> IpcResult {
     let mut failure = None;
     service
         .store
-        .update(|state| match assign(&state.settings, &patch) {
+        .update(|state| match patched(&state.settings, &patch) {
             Ok(next) => state.settings = next,
             Err(error) => failure = Some(error),
         })
@@ -98,6 +108,8 @@ fn update_settings(call: &Call) -> IpcResult {
         return Err(error);
     }
     let settings = STATE.settings();
+    // "Keep this Mac awake while an agent works" takes effect at once.
+    crate::services::sessions::settings_changed(&current, &settings);
     crate::boot::vault::apply_theme(&settings);
     if settings.launch_at_login != launch_at_login {
         std::thread::spawn(crate::services::login_item::apply_launch_at_login);
@@ -253,4 +265,92 @@ fn renew_sign_in_now(call: &Call) -> IpcResult {
     let outcome = renewal.renew_now(&account);
     crate::events::changed();
     reply(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relay_core::shared::types::{
+        SessionAccess, SessionCliPaths, SessionSettings, default_settings,
+    };
+
+    fn stored_paths() -> RelaySettings {
+        RelaySettings {
+            sessions: Some(SessionSettings {
+                keep_awake: Some(false),
+                cli_paths: Some(SessionCliPaths {
+                    codex: Some("/opt/homebrew/bin/codex".into()),
+                    antigravity: Some("/Users/me/.local/bin/agy".into()),
+                }),
+                ..SessionSettings::default()
+            }),
+            ..default_settings()
+        }
+    }
+
+    fn patch(value: Value) -> Result<Value, String> {
+        settings_patch_schema()
+            .parse(&value)
+            .map_err(|e| zod_message(&e))
+    }
+
+    #[test]
+    fn a_settings_patch_cannot_carry_cli_paths() {
+        for paths in [
+            json!({ "codex": "/tmp/evil" }),
+            json!({ "antigravity": "/tmp/evil" }),
+            json!({}),
+        ] {
+            assert!(patch(json!({ "sessions": { "cliPaths": paths } })).is_err());
+        }
+        assert!(
+            patch(json!({ "sessions": { "keepAwake": true, "cliPaths": { "codex": "/x" } } }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn patching_the_sessions_group_keeps_the_stored_cli_paths() {
+        let stored = stored_paths();
+        let kept = stored.sessions.clone().unwrap().cli_paths;
+        for body in [
+            json!({ "sessions": { "notify": { "finished": true } } }),
+            json!({ "sessions": { "keepAwake": true } }),
+            json!({ "sessions": { "defaultAccess": "edit" } }),
+            json!({ "sessions": {} }),
+            json!({ "usageWarnings": false }),
+        ] {
+            let next = patched(&stored, &patch(body.clone()).unwrap()).unwrap();
+            let sessions = next.sessions.expect("the group stays");
+            assert_eq!(sessions.cli_paths, kept, "{body}");
+        }
+        let next = patched(
+            &stored,
+            &patch(
+                json!({ "sessions": { "notify": { "finished": true }, "defaultAccess": "auto" } }),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .sessions
+        .unwrap();
+        assert_eq!(next.notify.and_then(|n| n.finished), Some(true));
+        assert_eq!(next.default_access, Some(SessionAccess::Auto));
+        // The patch replaced the rest of the group: keepAwake went back to its default.
+        assert_eq!(next.keep_awake, None);
+
+        // Without stored paths a patch adds none.
+        let next = patched(
+            &default_settings(),
+            &patch(json!({ "sessions": { "keepAwake": false } })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next.sessions.unwrap().cli_paths, None);
+        let next = patched(
+            &default_settings(),
+            &patch(json!({ "usageWarnings": false })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next.sessions, None);
+    }
 }

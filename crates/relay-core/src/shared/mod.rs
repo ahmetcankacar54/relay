@@ -39,6 +39,7 @@ pub mod relay_link;
 pub mod remote_notify;
 pub mod routes;
 pub mod routine_failure;
+pub mod session_settings;
 pub mod shortcuts;
 pub mod statusline;
 pub mod switch_scene;

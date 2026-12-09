@@ -39,6 +39,7 @@ impl Engine {
     }
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), EngineError> {
+        let _activity = self.activity_scope();
         let mut launches = Vec::new();
         let forget;
         {
@@ -132,7 +133,7 @@ impl Engine {
             core.removing_projects.remove(project_id);
             forget = thread_ids
                 .iter()
-                .filter_map(|tid| forget_of(&core, tid))
+                .flat_map(|tid| forget_of(&core, tid))
                 .collect::<Vec<_>>();
 
             let remove_res = core

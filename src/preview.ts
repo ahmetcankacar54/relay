@@ -1543,5 +1543,8 @@ export const previewApi: RelayAPI = {
     }
     window.open(parsed.href, "_blank", "noopener");
   },
+  sessionsCliInfo: desktopOnly,
+  sessionsPickCli: desktopOnly,
+  sessionsSetCliPath: desktopOnly,
   onSessions: (listener) => previewSessions.subscribe(listener),
 };
