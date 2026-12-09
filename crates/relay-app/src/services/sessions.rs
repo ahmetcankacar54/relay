@@ -25,6 +25,8 @@ use relay_agents::store::Store;
 use relay_core::host::{AppPaths, FileDialog};
 use relay_core::process_lock::LockBy;
 use relay_core::relay_cli_path::bundled_relay_cli;
+use relay_core::remote_notify::RemoteNotice;
+use relay_core::shared::remote_notify::{RemoteSessionChoices, remote_session_choices};
 use relay_core::shared::session_settings::session_settings;
 use relay_core::shared::types::{
     Account, AccountProvider, AccountUsage, RelaySettings, SessionCliPaths, SessionSettings,
@@ -346,7 +348,8 @@ fn snapshot(engine: &Engine) -> Option<Vec<Thread>> {
 }
 
 /// The app's side of the sessions' notifications: the switches as saved now, the main window in
-/// front with the thread in view, and the app's notification service.
+/// front with the thread in view, the app's notification service, and the remote notifications'
+/// sender (the owner's ntfy topic or webhook).
 struct AppNoticeHost<'a> {
     engine: &'a Engine,
 }
@@ -370,6 +373,18 @@ impl NoticeHost for AppNoticeHost<'_> {
 
     fn post(&self, title: String, body: String, action: String) {
         crate::services::notifications::show(title, body, Some(&action));
+    }
+
+    fn remote(&self) -> RemoteSessionChoices {
+        remote_session_choices(STATE.settings().remote_notify.as_ref())
+    }
+
+    fn remote_text(&self, kind: NoticeKind) -> String {
+        say(kind.remote_message_id())
+    }
+
+    fn post_remote(&self, notice: RemoteNotice) {
+        crate::services::notifications::remote_session(notice);
     }
 }
 

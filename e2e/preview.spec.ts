@@ -3072,6 +3072,78 @@ for (const viewport of SIZES) {
     const after = await narrowest(group);
     expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
   });
+
+  test(`settings notifications: the phone and webhook rows with the sessions' events and the title projects fit with nothing cut, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/ayarlar/genel", "Settings");
+    const group = page.locator(
+      'section[aria-labelledby="settings-notifications"]',
+    );
+    const sessions = group.locator('[data-slot="remote-notify-sessions"]');
+    const titles = group.locator('[data-slot="remote-notify-titles"]');
+    await sessions.scrollIntoViewIfNeeded();
+    // Off and waiting for an address; the note about devices is there from the start.
+    for (const key of [
+      "sessionApproval",
+      "sessionAnswer",
+      "sessionFailure",
+      "sessionFinished",
+    ]) {
+      await expect(group.locator(`#remote-notify-${key}`)).not.toBeChecked();
+      await expect(group.locator(`#remote-notify-${key}`)).toBeDisabled();
+    }
+    await expect(
+      sessions.locator('[data-slot="remote-notify-not-a-device"]'),
+    ).toHaveText(
+      "An ntfy topic or a webhook is not a paired device: removing a device does not stop these posts. Only turning them off here does.",
+    );
+    await expect(titles).toHaveCount(0);
+    // An address saved (the preview's store keeps it), then one session event on.
+    const url = group.locator("#remote-notify-url");
+    await url.fill("https://ntfy.sh/relay-demo");
+    await url.press("Enter");
+    const approval = group.locator("#remote-notify-sessionApproval");
+    await expect(approval).toBeEnabled();
+    await approval.check();
+    await expect(approval).toBeChecked();
+    // The others stay as they were.
+    await expect(
+      group.locator("#remote-notify-sessionFinished"),
+    ).not.toBeChecked();
+    await expect(group.locator("#remote-notify-limit")).toBeChecked();
+    // The engine's projects, each with its switch, all off.
+    await expect(titles).toBeVisible();
+    await expect(titles.getByRole("heading")).toHaveText(
+      "Include the session’s title",
+    );
+    const project = titles.locator('[data-slot="remote-notify-title-project"]');
+    await expect(project.first()).toBeVisible();
+    const first = project.first().getByRole("switch");
+    await expect(first).toHaveAttribute("aria-checked", "false");
+    await first.click();
+    await expect(first).toHaveAttribute("aria-checked", "true");
+    await expectNothingCut(group, "notifications group");
+    const size = await narrowest(group);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    // The group itself. (Scrolled here, the Shortcuts group below it is in view, and axe then
+    // finds its two shortcut buttons, whose names do not hold the keys they show: see the report.)
+    const { violations } = await new AxeBuilder({ page })
+      .include('section[aria-labelledby="settings-notifications"]')
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    const serious = violations
+      .filter((v) => v.impact === "serious" || v.impact === "critical")
+      .map((v) => ({
+        rule: v.id,
+        targets: v.nodes.map((n) => n.target.join(" ")),
+      }));
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    // Every session event off again: the list goes.
+    await approval.uncheck();
+    await expect(titles).toHaveCount(0);
+  });
 }
 
 test("sessions settings: Session settings… in the list's menu opens Settings → General at its Sessions group", async ({

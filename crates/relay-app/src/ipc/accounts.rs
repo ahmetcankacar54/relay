@@ -136,6 +136,7 @@ fn test_remote_notify(call: &Call) -> IpcResult {
         resets_at: Some(iso_timestamp(now_ms() + 2 * 3_600_000)),
         title: say("electronMain.remoteTestTitle"),
         message: say("electronMain.remoteTestBody"),
+        session_title: None,
     };
     reply(crate::services::notifications::remote_notifier().test(&target.url, target.kind, &notice))
 }

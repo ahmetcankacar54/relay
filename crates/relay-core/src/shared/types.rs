@@ -1262,7 +1262,9 @@ literal_enum!(
 );
 literal_enum!(RemoteNotifyKind { Ntfy = "ntfy", Webhook = "webhook" });
 
-/// Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins.
+/// Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins,
+/// and the sessions' four events (a session needs an approval, asks a question, its turn failed
+/// or finished). A missing session event is off, so a registry from before them posts none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteNotifyEvents {
@@ -1270,6 +1272,14 @@ pub struct RemoteNotifyEvents {
     pub reset: bool,
     pub auto_switch: bool,
     pub sign_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_answer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_failure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_finished: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1280,6 +1290,10 @@ pub struct RemoteNotifySettings {
     pub url: Option<String>,
     pub kind: RemoteNotifyKind,
     pub events: RemoteNotifyEvents,
+    /// The sessions engine's projects whose sessions' posts carry the session's title; missing or
+    /// empty, a session's post says only the kind of event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title_projects: Option<Vec<String>>,
 }
 
 /// The argument of `testRemoteNotify`.

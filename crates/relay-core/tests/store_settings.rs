@@ -1050,6 +1050,64 @@ mod remote_notify {
                 .is_err()
         );
     }
+
+    #[test]
+    fn the_sessions_events_and_the_title_projects_are_optional_and_checked() {
+        let old = json!({ "limit": true, "reset": false, "autoSwitch": true, "signIn": true });
+        let group = |events: Value, extra: Value| {
+            let mut group =
+                json!({ "url": "https://ntfy.sh/relay", "kind": "ntfy", "events": events });
+            if let Value::Object(extra) = extra {
+                group.as_object_mut().unwrap().extend(extra);
+            }
+            json!({ "remoteNotify": group })
+        };
+        // A registry from before them reads without them, and keeps none.
+        let parsed = patch(group(old.clone(), json!({}))).unwrap();
+        assert_eq!(parsed["remoteNotify"]["events"], old);
+        assert_eq!(parsed["remoteNotify"].get("sessionTitleProjects"), None);
+        let mut settings = defaults_without(&[]);
+        settings.insert(
+            "remoteNotify".into(),
+            group(old.clone(), json!({}))["remoteNotify"].clone(),
+        );
+        assert!(settings_schema().parse(&Value::Object(settings)).is_ok());
+        // Each of the four, and the projects whose posts carry the session's title.
+        let mut events = old.clone();
+        for key in [
+            "sessionApproval",
+            "sessionAnswer",
+            "sessionFailure",
+            "sessionFinished",
+        ] {
+            events[key] = json!(true);
+        }
+        let parsed = patch(group(
+            events.clone(),
+            json!({ "sessionTitleProjects": ["0f1e2d3c4b5a69788796a5b4c3d2e1f0"] }),
+        ))
+        .unwrap();
+        assert_eq!(parsed["remoteNotify"]["events"], events);
+        assert_eq!(
+            parsed["remoteNotify"]["sessionTitleProjects"],
+            json!(["0f1e2d3c4b5a69788796a5b4c3d2e1f0"])
+        );
+        // Refused: a word for a switch, an unknown event, a project twice, an empty id, too many.
+        let mut word = old.clone();
+        word["sessionApproval"] = json!("yes");
+        assert!(patch(group(word, json!({}))).is_err());
+        let mut unknown = old.clone();
+        unknown["sessionStarted"] = json!(true);
+        assert!(patch(group(unknown, json!({}))).is_err());
+        for list in [
+            json!(["p1", "p1"]),
+            json!([""]),
+            json!(["x".repeat(65)]),
+            json!((0..501).map(|i| format!("p{i}")).collect::<Vec<_>>()),
+        ] {
+            assert!(patch(group(old.clone(), json!({ "sessionTitleProjects": list }))).is_err());
+        }
+    }
 }
 
 /// tests/risk-consent.test.ts: the registry cases; the gate's source text and the dialog are not

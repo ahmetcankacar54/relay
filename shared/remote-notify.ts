@@ -4,24 +4,65 @@ import type {
   RelaySettings,
 } from "./types";
 
-/** Every event on and ntfy picked: what the group shows before a URL is saved. */
+/**
+ * Every account event on and ntfy picked: what the group shows before a URL is saved. The
+ * sessions' events stay off, and no project's posts carry a session's title, until the owner
+ * turns them on.
+ */
 export const DEFAULT_REMOTE_NOTIFY: Required<
   Omit<RemoteNotifySettings, "url">
-> = {
+> & { events: Required<RemoteNotifyEvents> } = {
   kind: "ntfy",
-  events: { limit: true, reset: true, autoSwitch: true, signIn: true },
+  events: {
+    limit: true,
+    reset: true,
+    autoSwitch: true,
+    signIn: true,
+    sessionApproval: false,
+    sessionAnswer: false,
+    sessionFailure: false,
+    sessionFinished: false,
+  },
+  sessionTitleProjects: [],
 };
 
-/** The saved choices over the defaults; a missing group or event key reads as the default. */
+/** The sessions' four events, in the order of Settings → Sessions. */
+export const REMOTE_SESSION_EVENTS = [
+  "sessionApproval",
+  "sessionAnswer",
+  "sessionFailure",
+  "sessionFinished",
+] as const satisfies readonly (keyof RemoteNotifyEvents)[];
+
+/** The saved choices over the defaults; a missing group or key reads as the default. */
 export function remoteNotifySettings(
   settings: Pick<RelaySettings, "remoteNotify">,
-): RemoteNotifySettings & { events: RemoteNotifyEvents } {
+): RemoteNotifySettings & {
+  events: Required<RemoteNotifyEvents>;
+  sessionTitleProjects: string[];
+} {
   const saved = settings.remoteNotify;
   return {
     ...DEFAULT_REMOTE_NOTIFY,
     ...saved,
     events: { ...DEFAULT_REMOTE_NOTIFY.events, ...saved?.events },
+    sessionTitleProjects:
+      saved?.sessionTitleProjects ?? DEFAULT_REMOTE_NOTIFY.sessionTitleProjects,
   };
+}
+
+/**
+ * The list of projects whose sessions' posts carry the session's title, with `projectId` added
+ * or taken out. Ids of projects the engine no longer has (`known`) are dropped as it is written.
+ */
+export function sessionTitleProjects(
+  saved: readonly string[],
+  known: readonly string[],
+  projectId: string,
+  on: boolean,
+): string[] {
+  const kept = saved.filter((id) => id !== projectId && known.includes(id));
+  return on ? [...kept, projectId] : kept;
 }
 
 /** Hosts plain http may reach: a self-hosted ntfy on this computer, never one across a network. */

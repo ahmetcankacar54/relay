@@ -1171,18 +1171,31 @@ export type ShortcutState = "off" | "on" | "taken";
  */
 export type AutoSwitchStrategy = "best" | "weekly-first" | "consume-first";
 export type RemoteNotifyKind = "ntfy" | "webhook";
-/** Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins. */
+/**
+ * Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins,
+ * and the sessions' four events (a session needs an approval, asks a question, its turn failed
+ * or finished). A missing session event is off, so a registry from before them posts none.
+ */
 export interface RemoteNotifyEvents {
   limit: boolean;
   reset: boolean;
   autoSwitch: boolean;
   signIn: boolean;
+  sessionApproval?: boolean;
+  sessionAnswer?: boolean;
+  sessionFailure?: boolean;
+  sessionFinished?: boolean;
 }
 export interface RemoteNotifySettings {
   /** https, or http to this computer (a self-hosted ntfy); missing means off. */
   url?: string;
   kind: RemoteNotifyKind;
   events: RemoteNotifyEvents;
+  /**
+   * The sessions engine's projects whose sessions' posts carry the session's title; missing or
+   * empty, a session's post says only the kind of event.
+   */
+  sessionTitleProjects?: string[];
 }
 /** A post's outcome; `error` is redacted and never names the URL. */
 export type RemoteNotifyResult =

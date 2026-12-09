@@ -14,7 +14,9 @@ use url::Url;
 
 use crate::limit_notice::LimitWindowKind;
 use crate::redact::redact;
-use crate::shared::remote_notify::{remote_notify_settings, remote_notify_url};
+use crate::shared::remote_notify::{
+    remote_notify_settings, remote_notify_url, remote_session_events,
+};
 use crate::shared::types::js::{date_parse, iso, ser_opt_num};
 use crate::shared::types::{
     RemoteNotifyEvents, RemoteNotifyFailure, RemoteNotifyKind, RemoteNotifyResult,
@@ -30,17 +32,27 @@ literal_enum!(
         AutoSwitch = "auto-switch",
         SignInEnding = "sign-in-ending",
         SignInEnded = "sign-in-ended",
+        SessionApproval = "session-approval",
+        SessionQuestion = "session-question",
+        SessionFailed = "session-failed",
+        SessionFinished = "session-finished",
         Test = "test",
     }
 );
 
-/// The event choice that turns an event on; `None` for "test", which is always posted.
+/// The event choice that turns an event on; `None` for "test", which is always posted. A
+/// session's event missing from the choices is off.
 fn event_choice(event: RemoteEventName, events: &RemoteNotifyEvents) -> Option<bool> {
+    let session = remote_session_events(events);
     match event {
         RemoteEventName::LimitNear => Some(events.limit),
         RemoteEventName::LimitReady => Some(events.reset),
         RemoteEventName::AutoSwitch => Some(events.auto_switch),
         RemoteEventName::SignInEnding | RemoteEventName::SignInEnded => Some(events.sign_in),
+        RemoteEventName::SessionApproval => Some(session.approval),
+        RemoteEventName::SessionQuestion => Some(session.answer),
+        RemoteEventName::SessionFailed => Some(session.failure),
+        RemoteEventName::SessionFinished => Some(session.finished),
         RemoteEventName::Test => None,
     }
 }
@@ -53,13 +65,18 @@ fn ntfy_tags(event: RemoteEventName) -> &'static str {
         RemoteEventName::LimitReady => "white_check_mark,relay",
         RemoteEventName::AutoSwitch => "twisted_rightwards_arrows,relay",
         RemoteEventName::SignInEnding | RemoteEventName::SignInEnded => "key,relay",
+        RemoteEventName::SessionApproval => "raised_hand,relay",
+        RemoteEventName::SessionQuestion => "speech_balloon,relay",
+        RemoteEventName::SessionFailed => "x,relay",
+        RemoteEventName::SessionFinished => "checkered_flag,relay",
         RemoteEventName::Test => "bell,relay",
     }
 }
 
 /// One event as the local notification says it: the account's name and figures, the title and
 /// the text. It is built from those alone, never from an Account, so a token, an email in the
-/// sign-in, an account id or an org id has no way into a post.
+/// sign-in, an account id or an org id has no way into a post. A session's event carries the kind
+/// of event as its title, and the session's title only where the owner turned that on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteNotice {
@@ -78,12 +95,24 @@ pub struct RemoteNotice {
     pub resets_at: Option<String>,
     pub title: String,
     pub message: String,
+    /// The session's title, already cleaned for display; `None` for every other event and for a
+    /// session whose project does not include it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookAccount {
     pub name: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookSession {
+    pub title: String,
+}
+
+/// The longest session title a post carries, in characters, after it was cleaned.
+const SESSION_TITLE_MAX: usize = 200;
 
 /// The webhook body; a field an event lacks is null, so every post has the same shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +124,8 @@ pub struct WebhookPayload {
     #[serde(serialize_with = "ser_opt_num")]
     pub used_percent: Option<f64>,
     pub resets_at: Option<String>,
+    /// A session's title, only where the owner included it.
+    pub session: Option<WebhookSession>,
     pub at: String,
     pub relay_version: String,
 }
@@ -140,6 +171,12 @@ pub fn webhook_payload(notice: &RemoteNotice, at: f64, relay_version: &str) -> W
             .filter(|u| u.is_finite())
             .map(|u| u.clamp(0.0, 100.0).floor()),
         resets_at: reset.is_finite().then(|| iso(reset)),
+        session: notice
+            .session_title
+            .as_deref()
+            .map(|t| scrub_remote_text(t, SESSION_TITLE_MAX))
+            .filter(|t| !t.is_empty())
+            .map(|title| WebhookSession { title }),
         at: iso(at),
         relay_version: scrub_remote_text(relay_version, 40),
     }
@@ -173,10 +210,16 @@ impl RemoteRequest {
 }
 
 /// ntfy's publish request (https://docs.ntfy.sh/publish/): the text as the body, Title and Tags
-/// as headers.
+/// as headers. A session's event without a text of its own shows the session's title as its body
+/// when it carries one.
 pub fn ntfy_request(notice: &RemoteNotice) -> RemoteRequest {
     let title = scrub_remote_text(&notice.title, 200);
-    let message = scrub_remote_text(&notice.message, 1_000);
+    let mut message = scrub_remote_text(&notice.message, 1_000);
+    if message.is_empty()
+        && let Some(session_title) = &notice.session_title
+    {
+        message = scrub_remote_text(session_title, SESSION_TITLE_MAX);
+    }
     let mut headers = vec![
         (
             "Content-Type".to_string(),

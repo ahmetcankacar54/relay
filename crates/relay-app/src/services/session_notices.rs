@@ -13,12 +13,23 @@
 //! The forwarder may be told to resync (it fell behind): the notices keep, per thread, the state
 //! they last saw, and from a fresh snapshot raise what the difference calls for (a thread now
 //! waiting that was not, one that failed). "Finished" is never raised from a snapshot alone.
+//!
+//! The same moment is also posted to the owner's ntfy topic or webhook (Settings → General →
+//! Notifications), when a URL is saved and that event's own switch there is on. Such a post
+//! leaves this Mac, so it says only the kind of event ("A session needs your approval"), in the
+//! app's language; the thread's title, cleaned as above, is added only for a project the owner
+//! listed under "Include the session's title", and never for a session the owner kept from phones
+//! (a topic is usually read on the phone). It is held back as the local notification is
+//! (while the main window has the thread in view, and by the same [`RAISE_EVERY`] per thread and
+//! kind), whether or not the local switch is on.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use relay_agents::approval;
 use relay_agents::model::{Envelope, ItemKind, Op, Thread, ThreadState};
+use relay_core::remote_notify::{RemoteEventName, RemoteNotice};
+use relay_core::shared::remote_notify::RemoteSessionChoices;
 use relay_core::shared::routes::{Destination, PageId, ThreadId};
 use relay_core::shared::session_settings::SessionNotifyChoices;
 
@@ -54,6 +65,27 @@ impl NoticeKind {
         }
     }
 
+    /// The catalog message a post to the owner's ntfy topic or webhook says: the kind of event
+    /// alone, never which session.
+    pub fn remote_message_id(self) -> &'static str {
+        match self {
+            NoticeKind::Approval => "remoteNotify.sessionApproval",
+            NoticeKind::Answer => "remoteNotify.sessionAnswer",
+            NoticeKind::Failure => "remoteNotify.sessionFailure",
+            NoticeKind::Finished => "remoteNotify.sessionFinished",
+        }
+    }
+
+    /// The event a post of this kind is.
+    pub fn remote_event(self) -> RemoteEventName {
+        match self {
+            NoticeKind::Approval => RemoteEventName::SessionApproval,
+            NoticeKind::Answer => RemoteEventName::SessionQuestion,
+            NoticeKind::Failure => RemoteEventName::SessionFailed,
+            NoticeKind::Finished => RemoteEventName::SessionFinished,
+        }
+    }
+
     /// Whether the owner's switches let this kind through.
     pub fn allowed(self, choices: SessionNotifyChoices) -> bool {
         match self {
@@ -77,6 +109,13 @@ pub trait NoticeHost {
     fn untitled(&self) -> String;
     /// Shows a notification; a click opens `action` (a destination of `routes.ts`).
     fn post(&self, title: String, body: String, action: String);
+    /// The remote notifications' choices for the sessions as they are now (every event off
+    /// without a saved URL).
+    fn remote(&self) -> RemoteSessionChoices;
+    /// The words a post of `kind` says ([`NoticeKind::remote_message_id`]), in the app's language.
+    fn remote_text(&self, kind: NoticeKind) -> String;
+    /// Posts `notice` to the owner's ntfy topic or webhook.
+    fn post_remote(&self, notice: RemoteNotice);
 }
 
 /// What was last seen of a thread.
@@ -224,7 +263,10 @@ impl<C: Clock> SessionNotices<C> {
     }
 
     fn raise(&mut self, host: &dyn NoticeHost, thread: &Thread, kind: NoticeKind) {
-        if !kind.allowed(host.choices()) || host.in_view(&thread.id) {
+        let local = kind.allowed(host.choices());
+        let remote = host.remote();
+        let to_remote = kind.allowed(remote.events);
+        if !(local || to_remote) || host.in_view(&thread.id) {
             return;
         }
         let now = self.clock.now();
@@ -237,8 +279,34 @@ impl<C: Clock> SessionNotices<C> {
             return;
         }
         self.raised.insert(key, now);
-        let title = notice_title(&thread.title).unwrap_or_else(|| host.untitled());
-        host.post(title, host.kind_text(kind), thread_action(&thread.id));
+        if local {
+            let title = notice_title(&thread.title).unwrap_or_else(|| host.untitled());
+            host.post(title, host.kind_text(kind), thread_action(&thread.id));
+        }
+        if to_remote {
+            // A topic is usually read on the phone: a session kept from phones never sends its
+            // title, whatever its project allows.
+            let title = (remote.titles(&thread.project_id) && !thread.not_for_phones)
+                .then(|| notice_title(&thread.title))
+                .flatten();
+            host.post_remote(remote_notice(kind, host.remote_text(kind), title));
+        }
+    }
+}
+
+/// A session's post to the owner's ntfy topic or webhook: `text`, the kind of event, as its title,
+/// and the session's `title` (already cleaned by [`notice_title`]) only when given. No account,
+/// thread id, tool, question or error goes with it.
+pub fn remote_notice(kind: NoticeKind, text: String, title: Option<String>) -> RemoteNotice {
+    RemoteNotice {
+        event: kind.remote_event(),
+        account_name: None,
+        window: None,
+        used_percent: None,
+        resets_at: None,
+        title: text,
+        message: String::new(),
+        session_title: title,
     }
 }
 
@@ -273,8 +341,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use relay_agents::model::{AccessMode, Agent, Item, ItemStatus, NoticeLevel};
+    use relay_core::remote_notify::{
+        Fetch, RemoteDeps, RemoteNotifier, RemoteRequest, ntfy_request,
+    };
+    use relay_core::shared::remote_notify::remote_session_choices;
     use relay_core::shared::routes::{intent_hash, sessions_thread};
     use relay_core::shared::session_settings::DEFAULT_SESSION_NOTIFY;
+    use relay_core::shared::types::{RemoteNotifyEvents, RemoteNotifyKind, RemoteNotifySettings};
     use relay_i18n::{Args, Locale};
 
     use super::*;
@@ -301,11 +374,15 @@ mod tests {
         }
     }
 
-    /// The app's side, recorded: what was posted, the switches and what is in view.
+    /// The app's side, recorded: what was posted here and to the owner's ntfy topic or webhook,
+    /// the switches and what is in view.
     struct Recorder {
         posted: RefCell<Vec<(String, String, String)>>,
         choices: RefCell<SessionNotifyChoices>,
         in_view: RefCell<Option<String>>,
+        /// The saved `remoteNotify` group; `None` as in a registry without one.
+        remote: RefCell<Option<RemoteNotifySettings>>,
+        remote_posted: RefCell<Vec<RemoteNotice>>,
     }
 
     impl Recorder {
@@ -314,11 +391,27 @@ mod tests {
                 posted: RefCell::new(Vec::new()),
                 choices: RefCell::new(DEFAULT_SESSION_NOTIFY),
                 in_view: RefCell::new(None),
+                remote: RefCell::new(None),
+                remote_posted: RefCell::new(Vec::new()),
             }
         }
 
         fn take(&self) -> Vec<(String, String, String)> {
             std::mem::take(&mut *self.posted.borrow_mut())
+        }
+
+        fn take_remote(&self) -> Vec<RemoteNotice> {
+            std::mem::take(&mut *self.remote_posted.borrow_mut())
+        }
+
+        /// Every local switch off, so what is posted remotely is seen alone.
+        fn local_off(&self) {
+            *self.choices.borrow_mut() = SessionNotifyChoices {
+                approval: false,
+                answer: false,
+                failure: false,
+                finished: false,
+            };
         }
     }
 
@@ -341,6 +434,18 @@ mod tests {
 
         fn post(&self, title: String, body: String, action: String) {
             self.posted.borrow_mut().push((title, body, action));
+        }
+
+        fn remote(&self) -> RemoteSessionChoices {
+            remote_session_choices(self.remote.borrow().as_ref())
+        }
+
+        fn remote_text(&self, kind: NoticeKind) -> String {
+            relay_i18n::translate(Locale::En, kind.remote_message_id(), &Args::new())
+        }
+
+        fn post_remote(&self, notice: RemoteNotice) {
+            self.remote_posted.borrow_mut().push(notice);
         }
     }
 
@@ -698,5 +803,327 @@ mod tests {
         notices.seed(&[thread(T1, "T", ThreadState::Failed, 4)]);
         notices.observe(&host, &[upsert(T1, "T", ThreadState::Failed, 4)]);
         assert!(host.take().is_empty());
+    }
+
+    const NTFY: &str = "https://ntfy.sh/relay-demo";
+
+    /// A saved `remoteNotify` group with a URL, the sessions' events as given and the projects
+    /// whose posts carry the session's title.
+    fn remote_group(
+        url: Option<&str>,
+        events: SessionNotifyChoices,
+        title_projects: &[&str],
+    ) -> RemoteNotifySettings {
+        RemoteNotifySettings {
+            url: url.map(str::to_owned),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                limit: true,
+                reset: true,
+                auto_switch: true,
+                sign_in: true,
+                session_approval: Some(events.approval),
+                session_answer: Some(events.answer),
+                session_failure: Some(events.failure),
+                session_finished: Some(events.finished),
+            },
+            session_title_projects: (!title_projects.is_empty())
+                .then(|| title_projects.iter().map(|id| (*id).to_owned()).collect()),
+        }
+    }
+
+    const ALL_ON: SessionNotifyChoices = SessionNotifyChoices {
+        approval: true,
+        answer: true,
+        failure: true,
+        finished: true,
+    };
+
+    /// What a recorded post says: its event, its title and the session's title.
+    fn said(notices: &[RemoteNotice]) -> Vec<(RemoteEventName, String, Option<String>)> {
+        notices
+            .iter()
+            .map(|n| {
+                assert_eq!(n.account_name, None);
+                assert_eq!(n.message, "");
+                (n.event, n.title.clone(), n.session_title.clone())
+            })
+            .collect()
+    }
+
+    /// Each of the four moments, once, on T1.
+    fn every_kind() -> Vec<Envelope> {
+        let running = upsert(T1, "Fix the build", ThreadState::Running, 1);
+        vec![
+            running.clone(),
+            upsert(T1, "Fix the build", ThreadState::WaitingApproval, 1),
+            running.clone(),
+            upsert(T1, "Fix the build", ThreadState::WaitingInput, 1),
+            running.clone(),
+            upsert(T1, "Fix the build", ThreadState::Idle, 1),
+            upsert(T1, "Fix the build", ThreadState::Running, 2),
+            upsert(T1, "Fix the build", ThreadState::Failed, 2),
+        ]
+    }
+
+    #[test]
+    fn each_event_goes_out_once_saying_only_its_kind_when_its_remote_switch_is_on() {
+        let (mut notices, clock, host) = notices();
+        // The local switches are off: the remote ones decide on their own.
+        host.local_off();
+        *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &[]));
+        notices.observe(&host, &every_kind());
+        assert!(host.take().is_empty());
+        assert_eq!(
+            said(&host.take_remote()),
+            vec![
+                (
+                    RemoteEventName::SessionApproval,
+                    "A session needs your approval".to_owned(),
+                    None
+                ),
+                (
+                    RemoteEventName::SessionQuestion,
+                    "A session asked a question".to_owned(),
+                    None
+                ),
+                (
+                    RemoteEventName::SessionFinished,
+                    "A session’s turn finished".to_owned(),
+                    None
+                ),
+                (
+                    RemoteEventName::SessionFailed,
+                    "A session’s turn failed".to_owned(),
+                    None
+                ),
+            ]
+        );
+        // The same rate limit as the local notification: the same moments again within it post
+        // nothing, after it they post again.
+        notices.observe(&host, &every_kind());
+        assert!(host.take_remote().is_empty());
+        clock.advance(RAISE_EVERY);
+        notices.observe(&host, &every_kind());
+        assert_eq!(host.take_remote().len(), 4);
+        // Both on: one local notification and one post per moment, under one rate limit.
+        *host.choices.borrow_mut() = ALL_ON;
+        clock.advance(RAISE_EVERY);
+        notices.observe(&host, &every_kind());
+        assert_eq!(host.take().len(), 4);
+        assert_eq!(host.take_remote().len(), 4);
+    }
+
+    #[test]
+    fn each_remote_switch_decides_alone_and_nothing_goes_out_when_off_or_without_a_url() {
+        let only = |kind: NoticeKind| SessionNotifyChoices {
+            approval: kind == NoticeKind::Approval,
+            answer: kind == NoticeKind::Answer,
+            failure: kind == NoticeKind::Failure,
+            finished: kind == NoticeKind::Finished,
+        };
+        for kind in [
+            NoticeKind::Approval,
+            NoticeKind::Answer,
+            NoticeKind::Failure,
+            NoticeKind::Finished,
+        ] {
+            let (mut notices, _clock, host) = notices();
+            *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), only(kind), &[]));
+            notices.observe(&host, &every_kind());
+            let posted = host.take_remote();
+            assert_eq!(posted.len(), 1, "{kind:?}");
+            assert_eq!(posted[0].event, kind.remote_event());
+        }
+        let off = SessionNotifyChoices {
+            approval: false,
+            answer: false,
+            failure: false,
+            finished: false,
+        };
+        let old_registry: RemoteNotifySettings = serde_json::from_value(serde_json::json!({
+            "url": NTFY,
+            "kind": "ntfy",
+            "events": { "limit": true, "reset": true, "autoSwitch": true, "signIn": true }
+        }))
+        .unwrap();
+        for group in [
+            None,
+            Some(remote_group(Some(NTFY), off, &["p"])),
+            Some(remote_group(None, ALL_ON, &["p"])),
+            Some(remote_group(
+                Some("http://example.com/relay"),
+                ALL_ON,
+                &["p"],
+            )),
+            Some(old_registry),
+        ] {
+            let (mut notices, _clock, host) = notices();
+            *host.remote.borrow_mut() = group.clone();
+            notices.observe(&host, &every_kind());
+            assert!(host.take_remote().is_empty(), "{group:?}");
+            // The local notifications go on as before.
+            assert_eq!(host.take().len(), 3, "{group:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_goes_out_while_the_owner_looks_at_that_session() {
+        let (mut notices, _clock, host) = notices();
+        *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &[]));
+        *host.in_view.borrow_mut() = Some(T1.to_owned());
+        notices.observe(
+            &host,
+            &[
+                upsert(T1, "T", ThreadState::Running, 1),
+                upsert(T1, "T", ThreadState::WaitingApproval, 1),
+                upsert(T2, "U", ThreadState::Running, 1),
+                upsert(T2, "U", ThreadState::WaitingApproval, 1),
+            ],
+        );
+        // Only the session not in view.
+        assert_eq!(host.take_remote().len(), 1);
+        *host.in_view.borrow_mut() = None;
+        notices.observe(
+            &host,
+            &[
+                upsert(T1, "T", ThreadState::Running, 1),
+                upsert(T1, "T", ThreadState::WaitingApproval, 1),
+            ],
+        );
+        assert_eq!(host.take_remote().len(), 1);
+    }
+
+    #[test]
+    fn the_session_s_title_goes_only_for_a_project_that_has_it_on_and_cleaned() {
+        let sneaky = format!("Pay \u{202e}gnp.exe {}", "a".repeat(200));
+        let waiting = |title: &str| {
+            [
+                upsert(T1, title, ThreadState::Running, 1),
+                upsert(T1, title, ThreadState::WaitingApproval, 1),
+            ]
+        };
+        let posted = |title: &str, projects: &[&str]| {
+            let (mut notices, _clock, host) = notices();
+            *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, projects));
+            notices.observe(&host, &waiting(title));
+            host.take_remote()
+        };
+        // The thread's project ("p") listed: its title, cleaned and cut as a local title is.
+        let listed = posted(&sneaky, &["other", "p"]);
+        let title = listed[0].session_title.clone().unwrap();
+        assert_eq!(Some(title.clone()), notice_title(&sneaky));
+        assert!(!title.contains('\u{202e}'), "{title}");
+        assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(listed[0].title, "A session needs your approval");
+        // A session with no title yet: the kind alone, never "Untitled session".
+        assert_eq!(posted("", &["p"])[0].session_title, None);
+        // Only another project listed (one removed from the engine, say): the kind alone.
+        assert_eq!(posted("Fix the build", &["gone"])[0].session_title, None);
+        assert_eq!(posted("Fix the build", &[])[0].session_title, None);
+    }
+
+    #[test]
+    fn a_session_kept_from_phones_never_sends_its_title_even_in_a_listed_project() {
+        let kept = |state: ThreadState| {
+            env(Op::ThreadUpsert {
+                thread: Thread {
+                    not_for_phones: true,
+                    ..thread(T1, "Payroll export", state, 1)
+                },
+            })
+        };
+        let (mut notices, _clock, host) = notices();
+        *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &["p"]));
+        notices.observe(
+            &host,
+            &[
+                kept(ThreadState::Running),
+                kept(ThreadState::WaitingApproval),
+            ],
+        );
+        // The post still goes out, with the kind of event alone.
+        assert_eq!(
+            said(&host.take_remote()),
+            vec![(
+                RemoteEventName::SessionApproval,
+                "A session needs your approval".to_owned(),
+                None
+            )]
+        );
+        // The local notification on this Mac keeps the title.
+        assert_eq!(
+            host.take(),
+            vec![post("Payroll export", "Needs approval", T1)]
+        );
+        // Another session of the same project, not kept from phones, still sends its title.
+        notices.observe(
+            &host,
+            &[
+                upsert(T2, "Fix the build", ThreadState::Running, 1),
+                upsert(T2, "Fix the build", ThreadState::WaitingApproval, 1),
+            ],
+        );
+        assert_eq!(
+            host.take_remote()[0].session_title.as_deref(),
+            Some("Fix the build")
+        );
+    }
+
+    #[test]
+    fn a_post_goes_through_the_ntfy_sender_in_the_app_s_language() {
+        // The generic texts exist in every language, and Turkish has its own.
+        for kind in [
+            NoticeKind::Approval,
+            NoticeKind::Answer,
+            NoticeKind::Failure,
+            NoticeKind::Finished,
+        ] {
+            let en = relay_i18n::translate(Locale::En, kind.remote_message_id(), &Args::new());
+            let tr = relay_i18n::translate(Locale::Tr, kind.remote_message_id(), &Args::new());
+            assert!(!en.is_empty() && en != kind.remote_message_id(), "{kind:?}");
+            assert!(!tr.is_empty() && tr != en, "{kind:?}");
+        }
+        // A stand-in fetch: what Relay's ntfy sender would post, recorded, never sent.
+        let calls: Arc<Mutex<Vec<(String, RemoteRequest)>>> = Arc::default();
+        let fetch: Fetch = Arc::new({
+            let calls = Arc::clone(&calls);
+            move |req| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((req.url.to_string(), req.request.clone()));
+                Ok(200)
+            }
+        });
+        let group = remote_group(Some(NTFY), ALL_ON, &["p"]);
+        let notifier = RemoteNotifier::new(
+            RemoteDeps {
+                fetch: Some(fetch),
+                ..RemoteDeps::new(|| "0.0.0".into())
+            },
+            move || Some(group.clone()),
+        );
+        let text = relay_i18n::translate(
+            Locale::Tr,
+            NoticeKind::Failure.remote_message_id(),
+            &Args::new(),
+        );
+        let notice = remote_notice(NoticeKind::Failure, text, Some("Fix the build".into()));
+        let handle = notifier.notify(notice.clone()).expect("posted");
+        handle.join().unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (url, request) = &calls[0];
+        let (headers, body) = (&request.headers, &request.body);
+        assert_eq!(url, NTFY);
+        assert_eq!(body, "Fix the build");
+        // The Turkish kind of event as the title, as ntfy's request is built (RFC 2047 encoded,
+        // being outside ASCII), with the event's tags.
+        assert_eq!(headers, &ntfy_request(&notice).headers);
+        let title = headers.iter().find(|(k, _)| k == "Title").unwrap();
+        assert!(title.1.starts_with("=?UTF-8?B?"), "{}", title.1);
+        let tags = headers.iter().find(|(k, _)| k == "Tags").unwrap();
+        assert_eq!(tags.1, "x,relay");
     }
 }

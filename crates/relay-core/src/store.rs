@@ -34,7 +34,9 @@ use crate::shared::meters::METER_PROVIDERS;
 use crate::shared::phone_settings::MIN_PHONE_PORT;
 use crate::shared::planning::{default_planning, is_clock, system_time_zone};
 use crate::shared::proxy_types::DEFAULT_AFFINITY_TTL_SECONDS;
-use crate::shared::remote_notify::{REMOTE_NOTIFY_URL_MAX, remote_notify_url};
+use crate::shared::remote_notify::{
+    MAX_SESSION_TITLE_PROJECTS, REMOTE_NOTIFY_URL_MAX, SESSION_PROJECT_ID_MAX, remote_notify_url,
+};
 use crate::shared::shortcuts::normalize_accelerator;
 use crate::shared::terminal_identity::TERMINAL_MODES;
 use crate::shared::time_zones::valid_time_zone;
@@ -404,7 +406,21 @@ pub fn settings_schema() -> Schema {
                         ("reset", boolean()),
                         ("autoSwitch", boolean()),
                         ("signIn", boolean()),
+                        // Missing in a registry from before the sessions' events: off.
+                        ("sessionApproval", boolean().optional()),
+                        ("sessionAnswer", boolean().optional()),
+                        ("sessionFailure", boolean().optional()),
+                        ("sessionFinished", boolean().optional()),
                     ]),
+                ),
+                (
+                    "sessionTitleProjects",
+                    array(
+                        text(Some(1), Some(SESSION_PROJECT_ID_MAX)),
+                        Some(MAX_SESSION_TITLE_PROJECTS),
+                    )
+                    .refine(|list| unique_by(list, Value::clone), "Each project once.")
+                    .optional(),
                 ),
             ])
             .optional(),
