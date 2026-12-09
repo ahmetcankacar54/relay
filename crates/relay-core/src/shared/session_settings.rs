@@ -50,11 +50,13 @@ pub const DEFAULT_SESSION_NOTIFY: SessionNotifyChoices = SessionNotifyChoices {
     finished: false,
 };
 
-/// What a registry from before the Sessions settings reads as: ask before acting, the
-/// notifications above, the Mac kept awake while an agent works, and the CLIs Relay finds.
+/// What a registry from before the Sessions settings reads as: a new session that can edit (as
+/// one started before the setting existed), the notifications above, the Mac kept awake while an
+/// agent works, and the CLIs Relay finds. A stored access word that is not offered is another
+/// matter: it reads as `ask` ([`SessionAccess::read`]).
 pub fn default_session_settings() -> SessionChoices {
     SessionChoices {
-        default_access: SessionAccess::Ask,
+        default_access: SessionAccess::Edit,
         notify: DEFAULT_SESSION_NOTIFY,
         keep_awake: true,
         cli_paths: SessionCliPaths::default(),

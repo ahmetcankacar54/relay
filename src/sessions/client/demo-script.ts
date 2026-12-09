@@ -1,8 +1,10 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
-// `ask`, `question`, `title`, `limit`, `search stress`, `long`, `fail`, `big`, `wait`), as the
-// engine's FakeProvider reads them (`long` is the demo's own, to measure a long session).
+// `ask`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `fail`, `big`, `wait`),
+// as the engine's FakeProvider reads them (`long` and `images` are the demo's own: one to measure
+// a long session, one to change an agent's capabilities as a real agent's can change by itself).
 
 import type {
+  Agent,
   ApprovalChoice,
   Failure,
   Limits,
@@ -405,6 +407,12 @@ export function createDemoScript(
           }
           emit({ op: "thread-upsert", thread: clone(thread) });
         }
+      } else if (/^images (claude|codex|antigravity) (on|off)$/.test(line)) {
+        // `images <agent> on|off`: the agent takes images from now on, or none, and every
+        // subscriber is told the agents changed, as the engine's `agents-changed`.
+        const [, agent, state] = line.split(" ");
+        s.images.set(agent as Agent, state === "on");
+        emit({ op: "agents-changed" });
       } else if (line.startsWith("fail ")) {
         finishTurn(active.threadId, active.token, {
           kind: "failed",

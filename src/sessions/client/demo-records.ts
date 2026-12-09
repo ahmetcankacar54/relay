@@ -103,7 +103,9 @@ export function createDemoRecords(s: DemoState) {
     if (!thread) throw new SessionsError("not-found", "Not found.");
     const check = checkImage(
       bytes,
-      agentImageLimit(capabilitiesFor(thread.agent)),
+      agentImageLimit(
+        capabilitiesFor(thread.agent, s.images.get(thread.agent)),
+      ),
     );
     if (!check.ok) {
       throw new SessionsError("invalid", imageRefusalSentence(check.refusal));

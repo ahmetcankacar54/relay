@@ -14,12 +14,13 @@ export interface SessionChoices {
 }
 
 /**
- * What a registry from before the Sessions settings reads as: ask before acting, a notification
- * when a session needs the owner or fails (none when it just finishes), the Mac kept awake while
- * an agent works, and the CLIs Relay finds.
+ * What a registry from before the Sessions settings reads as: a new session that can edit (as one
+ * started before the setting existed), a notification when a session needs the owner or fails
+ * (none when it just finishes), the Mac kept awake while an agent works, and the CLIs Relay finds.
+ * A stored access word Relay does not offer is another matter: Relay reads it as "ask".
  */
 export const DEFAULT_SESSION_SETTINGS: SessionChoices = {
-  defaultAccess: "ask",
+  defaultAccess: "edit",
   notify: { approval: true, answer: true, failure: true, finished: false },
   keepAwake: true,
   cliPaths: {},

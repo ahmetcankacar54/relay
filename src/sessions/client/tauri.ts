@@ -3,9 +3,14 @@ import type {
   Envelope,
   SessionsMethods,
 } from "../../../shared/sessions";
-import type { RelayAPI } from "../../../shared/types";
+import type { RelayAPI, SessionAccess } from "../../../shared/types";
 import { bytesToBase64 } from "../lib/images";
-import { SessionsError, type Batch, type SessionsClient } from "./types";
+import {
+  SessionsError,
+  type Batch,
+  type SessionsClient,
+  type SessionsPageLink,
+} from "./types";
 
 const API_CODES: ReadonlySet<string> = new Set<ApiCode>([
   "not-found",
@@ -122,6 +127,8 @@ export function homeDirFromDiagnostics(diagnostics?: {
 
 export interface TauriClientOptions {
   homeDir?: string | (() => string | undefined);
+  /** The owner's default access for new sessions, read on each use so a change is seen at once. */
+  defaultAccess?: () => SessionAccess | undefined;
 }
 
 export function createTauriClient(
@@ -129,7 +136,7 @@ export function createTauriClient(
     RelayAPI,
     "sessionsCall" | "onSessions" | "pickFolder" | "sessionsOpenLink"
   >,
-  go?: (page: "hesaplar") => void,
+  go?: (page: SessionsPageLink) => void,
   options?: TauriClientOptions,
 ): SessionsClient {
   const client: SessionsClient = {
@@ -182,6 +189,14 @@ export function createTauriClient(
     });
   } else if (typeof homeDirOpt === "string" && homeDirOpt.trim().length > 0) {
     client.homeDir = homeDirOpt.trim();
+  }
+  const defaultAccess = options?.defaultAccess;
+  if (defaultAccess) {
+    Object.defineProperty(client, "defaultAccess", {
+      enumerable: true,
+      configurable: true,
+      get: defaultAccess,
+    });
   }
   return client;
 }

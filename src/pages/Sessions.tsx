@@ -9,6 +9,7 @@ import {
   homeDirFromDiagnostics,
 } from "@/sessions/client/tauri";
 import { SessionsPage, type ThreadRequest } from "@/sessions/view/SessionsPage";
+import { sessionSettings } from "../../shared/session-settings";
 
 /**
  * The thread `#/oturumlar/<thread id>` names (a notification's click), handed to the page once:
@@ -44,6 +45,13 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
   const homeDir = homeDirFromDiagnostics(relay?.data?.diagnostics);
   const homeDirRef = useRef(homeDir);
   homeDirRef.current = homeDir;
+  // The owner's default access for new sessions (Settings → General → Sessions), handed to the
+  // page through its client: nothing under src/sessions reads the app's settings itself.
+  const defaultAccess = relay
+    ? sessionSettings(relay.settings).defaultAccess
+    : undefined;
+  const defaultAccessRef = useRef(defaultAccess);
+  defaultAccessRef.current = defaultAccess;
   const threadRequest = useThreadAddress();
 
   const client = useMemo(() => {
@@ -56,7 +64,10 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
       // The development proxy adds the engine's token, which the engine treats as this computer.
       return createHttpClient({ base: "/api/v2", desktop: true });
     }
-    return createTauriClient(api, go, { homeDir: () => homeDirRef.current });
+    return createTauriClient(api, go, {
+      homeDir: () => homeDirRef.current,
+      defaultAccess: () => defaultAccessRef.current,
+    });
   }, [go]);
   return <SessionsPage client={client} threadRequest={threadRequest} />;
 }

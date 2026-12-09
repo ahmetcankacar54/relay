@@ -122,7 +122,8 @@ export function useComposerOptions({
     setThreadDraft(initialThreadDraft);
   }, [thread, initialThreadDraft, threadDraft?.threadId]);
 
-  // Load models (and accounts for dot color consistency) for the open thread.
+  // Load models (and accounts for dot color consistency) for the open thread; again when the
+  // agents are read again after `agents-changed`, which dropped the model lists.
   const threadSupportsAccounts = Boolean(
     threadAgentInfo?.capabilities.accounts,
   );
@@ -132,7 +133,13 @@ export function useComposerOptions({
     if (threadSupportsAccounts) {
       void store.loadAccounts(openAgent).catch(() => {});
     }
-  }, [store, openAgent, openAccountId, threadSupportsAccounts]);
+  }, [
+    store,
+    openAgent,
+    openAccountId,
+    threadSupportsAccounts,
+    threadAgentInfo,
+  ]);
 
   const threadModelsEntry = openAgent
     ? models[modelsCacheKey(openAgent, openAccountId)]

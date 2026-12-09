@@ -6,13 +6,18 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { T } from "@/data/i18n";
 import type { SessionsStore } from "../store";
 import { LimitsRow } from "./LimitsRow";
 
-/** The foot of the list: the limits row, Add project and the list's menu (Show archived). */
+/**
+ * The foot of the list: the limits row, Add project and the list's menu (Show archived, and
+ * Session settings… where the client can open the app's pages).
+ */
 export function ThreadListFooter({
   store,
   projects,
@@ -30,6 +35,9 @@ export function ThreadListFooter({
   t: T;
   handleAddProject: () => Promise<void>;
 }) {
+  // Where the client can open the app's pages: Settings → General, whose Sessions group holds
+  // the default access, the notifications and keeping the Mac awake.
+  const canOpenPages = Boolean(store.client.openPage);
   return (
     <>
       <LimitsRow />
@@ -70,6 +78,17 @@ export function ThreadListFooter({
             >
               {t("sessions.showArchived")}
             </DropdownMenuCheckboxItem>
+            {canOpenPages && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  data-slot="session-settings"
+                  onSelect={() => store.client.openPage?.("ayarlar/genel")}
+                >
+                  {t("sessions.sessionSettings")}
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

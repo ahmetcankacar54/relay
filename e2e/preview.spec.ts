@@ -2436,3 +2436,243 @@ test("sessions idle: with a session open and nothing running, the page draws no 
   expect(cost.animations).toEqual([]);
   expect(cost.frames).toBe(0);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Settings for sessions (B7): the Sessions group in General, the Codex and Antigravity rows in
+// Advanced → System, and the way there from the Sessions page.
+
+/** Whether the page's own scroller (`<main>`) can be scrolled sideways. */
+async function mainScrollsSideways(page: Page) {
+  return page
+    .locator("main")
+    .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+}
+
+/**
+ * How wide `target` would be at its narrowest (its min-content width) against how wide `<main>`
+ * shows it: a group narrower than that can never make the page scroll sideways.
+ */
+async function narrowest(target: Locator) {
+  return target.evaluate((el) => {
+    const element = el as HTMLElement;
+    const before = element.style.width;
+    element.style.width = "min-content";
+    const width = element.getBoundingClientRect().width;
+    element.style.width = before;
+    return { width, main: document.querySelector("main")!.clientWidth };
+  });
+}
+
+for (const viewport of SIZES) {
+  test(`settings sessions: the Sessions group fits with nothing cut, its select's list fits in the window, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    // macOS, where keeping the Mac awake is offered.
+    await open(page, "#/ayarlar/genel", "Settings", "&scenario=macos");
+    const window = { x: 0, y: 0, ...viewport };
+    const group = page.locator('section[aria-labelledby="settings-sessions"]');
+    await group.scrollIntoViewIfNeeded();
+    await expect(group).toBeVisible();
+    await expect(
+      group.getByText("Keep this Mac awake while an agent works"),
+    ).toBeVisible();
+    await expectNothingCut(group, "sessions group");
+    // The group never needs more width than the page has. (Settings → General as a whole can
+    // still scroll sideways at 390 px because of other groups: see the report.)
+    const size = await narrowest(group);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // The select's list: the four modes, never Full access, inside the window. The sample store
+    // holds the default, Can edit.
+    const select = page.locator("#sessions-default-access");
+    await expect(select).toHaveText("Can edit");
+    await select.click();
+    const list = page.getByRole("listbox");
+    await expect(list).toBeVisible();
+    expect(inside(await settledBox(list), window)).toBe(true);
+    await expect(list.getByRole("option")).toHaveText([
+      "Read only",
+      "Ask first",
+      "Can edit",
+      "Auto",
+    ]);
+    // The list itself. (While a Radix select is open it hides the rest of the page from screen
+    // readers without taking its controls out of the Tab order, which axe calls
+    // aria-hidden-focus: every select of the app does so, not this one alone.)
+    const { violations } = await new AxeBuilder({ page })
+      .include('[role="listbox"]')
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    const listOpen = violations
+      .filter((v) => v.impact === "serious" || v.impact === "critical")
+      .map((v) => ({
+        rule: v.id,
+        targets: v.nodes.map((n) => n.target.join(" ")),
+      }));
+    expect(listOpen, JSON.stringify(listOpen, null, 2)).toEqual([]);
+    // A choice is written, and the note under the select follows it.
+    await list.getByRole("option", { name: "Ask first" }).click();
+    await expect(select).toHaveText("Ask first");
+    const notes = group.locator('[data-slot="default-access-notes"]');
+    await expect(notes).toContainText(
+      "Asks before every command and edit, reading included.",
+    );
+    // A switch keeps the choice made in the select.
+    await page.locator("#sessions-notify-finished").click();
+    await expect(page.locator("#sessions-notify-finished")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(select).toHaveText("Ask first");
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`settings sessions: the Codex and Antigravity rows keep their buttons in view with a long path, say a refusal and a change, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/ayarlar/gelismis", "Settings");
+    const system = page.locator('section[aria-labelledby="settings-system"]');
+    const row = (agent: string) =>
+      system.locator("div.border-t", {
+        has: page.locator(`#sessions-cli-${agent}-label`),
+      });
+    // Read when the tab is shown; then Codex found at a long path, Antigravity not found.
+    await expect(system.locator('[data-slot="cli-checking"]')).toHaveCount(0);
+    await expect(row("codex")).toContainText("codex-cli 0.63.0");
+    await expect(row("antigravity")).toContainText("Not found");
+    const path = row("codex").locator('[data-slot="cli-path"]');
+    await expect(path).toHaveAttribute(
+      "title",
+      "/Users/demo/.local/share/mise/installs/node/22.11.0/lib/node_modules/@openai/codex/bin/codex.js",
+    );
+    await expect(path).toContainText("…");
+    // The path does not push the buttons out of view: the page does not scroll sideways, and
+    // the buttons stay inside their row and the window.
+    expect(await mainScrollsSideways(page)).toBe(false);
+    const size = await narrowest(system);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    for (const agent of ["codex", "antigravity"]) {
+      await row(agent).scrollIntoViewIfNeeded();
+      const rowBox = await row(agent).boundingBox();
+      for (const slot of ["cli-check-again", "cli-choose"]) {
+        const box = await row(agent)
+          .locator(`[data-slot="${slot}"]`)
+          .boundingBox();
+        expect(rowBox !== null && inside(box, rowBox), `${agent} ${slot}`).toBe(
+          true,
+        );
+        expect(
+          box !== null && box.x + box.width <= viewport.width + 1,
+          `${agent} ${slot}`,
+        ).toBe(true);
+      }
+    }
+    await expectNothingCut(system, "system group");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Check again: the row checks, then shows what it read.
+    await row("codex").locator('[data-slot="cli-check-again"]').click();
+    await expect(row("codex").locator('[data-slot="cli-checking"]')).toHaveText(
+      "Checking…",
+    );
+    await expect(
+      row("codex").locator('[data-slot="cli-checking"]'),
+    ).toHaveCount(0);
+    await expect(row("codex")).toContainText("codex-cli 0.63.0");
+
+    // The preview has no file dialog: Choose file asks for a path. A `.txt` is refused.
+    page.once(
+      "dialog",
+      (dialog) => void dialog.accept("/Users/demo/notes.txt"),
+    );
+    await row("antigravity").locator('[data-slot="cli-choose"]').click();
+    const refused = system.locator('[data-slot="cli-refused"]');
+    await expect(refused).toHaveText(
+      "That file cannot be run. Choose the CLI file itself.",
+    );
+    await expectNothingCut(system, "system group with a refusal");
+    const withRefusal = await seriousViolations(page);
+    expect(withRefusal, JSON.stringify(withRefusal, null, 2)).toEqual([]);
+
+    // A good one is kept: the row says when it is used, and offers to go back.
+    page.once("dialog", (dialog) => void dialog.accept("/Users/demo/bin/agy"));
+    await row("antigravity").locator('[data-slot="cli-choose"]').click();
+    await expect(refused).toHaveCount(0);
+    await expect(row("antigravity")).toContainText(
+      "Used from the next message on.",
+    );
+    await expect(row("antigravity")).toContainText("agy 1.4.2");
+    const useFound = row("antigravity").locator('[data-slot="cli-use-found"]');
+    await expect(useFound).toHaveText("Use the one Relay finds");
+    await expectNothingCut(system, "system group with a chosen CLI");
+    const withChosen = await seriousViolations(page);
+    expect(withChosen, JSON.stringify(withChosen, null, 2)).toEqual([]);
+    await useFound.click();
+    await expect(useFound).toHaveCount(0);
+    await expect(row("antigravity")).toContainText("Not found");
+    expect(await pageScrollsSideways(page)).toBe(false);
+    expect(await mainScrollsSideways(page)).toBe(false);
+  });
+}
+
+test("sessions settings: Session settings… in the list's menu opens Settings → General at its Sessions group", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("button", { name: "Session list options" }).click();
+  await page.getByRole("menuitem", { name: "Session settings…" }).click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Settings", exact: true }),
+  ).toBeVisible();
+  expect(new URL(page.url()).hash).toBe("#/ayarlar/genel");
+  const group = page.locator('section[aria-labelledby="settings-sessions"]');
+  await expect(group).toBeInViewport();
+});
+
+test("sessions settings: a new session starts in Can edit as before, and in the mode chosen in Settings once one is", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const chip = page.locator('[data-slot="composer"] [data-slot="access-chip"]');
+  // A project with no remembered choice, and the setting as a store from before it reads.
+  await expect(chip).toHaveAttribute("data-access-mode", "edit");
+  await expect(chip).toContainText("Can edit");
+  await page.getByRole("button", { name: "Session list options" }).click();
+  await page.getByRole("menuitem", { name: "Session settings…" }).click();
+  const select = page.locator("#sessions-default-access");
+  await expect(select).toHaveText("Can edit");
+  await select.click();
+  await page.getByRole("option", { name: "Ask first" }).click();
+  await expect(select).toHaveText("Ask first");
+  // Back to Sessions in the same page (a reload would start the preview's settings over).
+  await page.evaluate(() => {
+    window.location.hash = "#/oturumlar";
+  });
+  await expect(chip).toHaveAttribute("data-access-mode", "ask");
+  await expect(chip).toContainText("Ask first");
+});
+
+test("sessions images: the paperclip follows an agent's capabilities when they change, with no reload", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await openThread(page, /Review checkout layout/);
+  const attach = page.locator('[data-slot="composer-attach"]');
+  await expect(attach).not.toHaveAttribute("aria-disabled", "true");
+  // The demo's `images` word changes what Codex takes and sends `agents-changed`.
+  await sendMessage(page, "images codex off");
+  await expect(attach).toHaveAttribute("aria-disabled", "true");
+  await expect(attach).toHaveAccessibleDescription(
+    "This agent does not take images.",
+  );
+  await sendMessage(page, "images codex on");
+  await expect(attach).not.toHaveAttribute("aria-disabled", "true");
+  await expect(page.locator('[data-slot="thread-header"]')).toContainText(
+    "Review checkout layout",
+  );
+});

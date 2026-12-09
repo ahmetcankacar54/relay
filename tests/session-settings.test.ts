@@ -26,10 +26,12 @@ test("a settings patch has no way to carry the CLI paths", () => {
  * (`session_settings_match_the_ts_defaults` in crates/relay-core/tests/shared_types.rs).
  */
 const RUST_DEFAULT_SESSION_SETTINGS =
-  '{"defaultAccess":"ask","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"keepAwake":true,"cliPaths":{}}';
+  '{"defaultAccess":"edit","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"keepAwake":true,"cliPaths":{}}';
 
 test("a registry from before the Sessions settings reads as their defaults", () => {
   assert.equal("sessions" in DEFAULT_SETTINGS, false);
+  // A new session starts as one did before the setting existed: it can edit.
+  assert.equal(DEFAULT_SESSION_SETTINGS.defaultAccess, "edit");
   assert.deepEqual(sessionSettings(DEFAULT_SETTINGS), DEFAULT_SESSION_SETTINGS);
   assert.equal(
     JSON.stringify(sessionSettings(DEFAULT_SETTINGS)),
@@ -41,13 +43,13 @@ test("a saved choice wins over its default, a missing key or an empty path does 
   const settings: RelaySettings = {
     ...DEFAULT_SETTINGS,
     sessions: {
-      defaultAccess: "edit",
+      defaultAccess: "ask",
       notify: { finished: true },
       cliPaths: { codex: "", antigravity: "/opt/agy/bin/agy" },
     },
   };
   assert.deepEqual(sessionSettings(settings), {
-    defaultAccess: "edit",
+    defaultAccess: "ask",
     notify: { approval: true, answer: true, failure: true, finished: true },
     keepAwake: true,
     cliPaths: { antigravity: "/opt/agy/bin/agy" },

@@ -29,6 +29,10 @@ import type {
   ProxyStatus,
   RelayAPI,
   Session,
+  SessionCliAgent,
+  SessionCliInfoAnswer,
+  SessionCliPathAnswer,
+  SessionCliPaths,
   Snapshot,
 } from "../shared/types";
 // Browser preview is deliberately explicit and never communicates with the machine.
@@ -387,6 +391,12 @@ const state: Snapshot = {
   settings: {
     ...structuredClone(DEFAULT_SETTINGS),
     meters: ["copilot", "cursor"],
+    // The Sessions settings as a store written after them keeps them (Settings → General).
+    sessions: {
+      defaultAccess: "edit",
+      notify: { approval: true, answer: true, failure: true, finished: false },
+      keepAwake: true,
+    },
     riskAcknowledged: acknowledgeRisks({}, ["meter-copilot", "meter-cursor"]),
   },
   usage: Object.fromEntries(
@@ -464,6 +474,31 @@ const state: Snapshot = {
 let previewMenuBar: MenuBarItem[] = [...DEFAULT_MENU_BAR_ITEMS];
 /** Whether the preview's Claude Code status line shows Relay. */
 let previewStatusline = false;
+/**
+ * The Sessions CLIs in Settings → Advanced: Codex found (at a long path, to show how one is cut)
+ * with its version, Antigravity not found; a path chosen by hand is "there" unless it ends in
+ * `.txt`, which is refused as not runnable.
+ */
+const PREVIEW_CODEX_PATH =
+  "/Users/demo/.local/share/mise/installs/node/22.11.0/lib/node_modules/@openai/codex/bin/codex.js";
+const previewCliInfo = (paths: SessionCliPaths): SessionCliInfoAnswer => ({
+  codex: paths.codex
+    ? { path: paths.codex, chosen: true, found: true, version: "codex-cli 0.63.0" }
+    : { path: PREVIEW_CODEX_PATH, chosen: false, found: true, version: "codex-cli 0.63.0" },
+  antigravity: paths.antigravity
+    ? { path: paths.antigravity, chosen: true, found: true, version: "agy 1.4.2" }
+    : { chosen: false, found: false },
+});
+const previewSetCliPath = (agent: SessionCliAgent, path: string | null): SessionCliPathAnswer => {
+  if (path !== null && !path.startsWith("/")) return { saved: false, refused: "not-found" };
+  if (path?.endsWith(".txt")) return { saved: false, refused: "not-runnable" };
+  const { cliPaths = {}, ...rest } = state.settings.sessions ?? {};
+  const next: SessionCliPaths = { ...cliPaths };
+  if (path === null) delete next[agent];
+  else next[agent] = path;
+  state.settings.sessions = { ...rest, ...(Object.keys(next).length ? { cliPaths: next } : {}) };
+  return { saved: true };
+};
 const desktopOnly = async (): Promise<never> => {
   throw new Error(
     "Bu bir arayüz önizlemesi. Gerçek hesap ve terminal işlemleri için Relay masaüstü uygulamasını aç.",
@@ -1336,7 +1371,10 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings.planning);
   },
   updateSettings: async (patch) => {
+    // As the app's store: the Sessions group is replaced whole, except its CLI paths.
+    const cliPaths = state.settings.sessions?.cliPaths;
     Object.assign(state.settings, patch);
+    if (patch.sessions && cliPaths) state.settings.sessions = { ...patch.sessions, cliPaths };
     state.autoSwitch =
       state.settings.autoSwitchMode === "off"
         ? { status: "off", reason: "disabled" }
@@ -1543,8 +1581,16 @@ export const previewApi: RelayAPI = {
     }
     window.open(parsed.href, "_blank", "noopener");
   },
-  sessionsCliInfo: desktopOnly,
-  sessionsPickCli: desktopOnly,
-  sessionsSetCliPath: desktopOnly,
+  // A moment to read, so the rows' "Checking…" can be seen.
+  sessionsCliInfo: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return previewCliInfo(state.settings.sessions?.cliPaths ?? {});
+  },
+  // No file dialog in a browser: the path is typed instead, then checked as the app checks it.
+  sessionsPickCli: async (agent) => {
+    const path = window.prompt(`Path to the ${agent} CLI (preview)`);
+    return path === null ? null : previewSetCliPath(agent, path.trim());
+  },
+  sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
   onSessions: (listener) => previewSessions.subscribe(listener),
 };

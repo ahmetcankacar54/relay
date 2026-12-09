@@ -32,6 +32,7 @@ export function createSyncController({
   limits,
   images,
   clearThreadState,
+  dropModels,
 }: {
   client: SessionsClient;
   view: StateView;
@@ -43,6 +44,8 @@ export function createSyncController({
   limits: LimitsController;
   images: ImageCache;
   clearThreadState: ClearThreadState;
+  /** Forgets every agent's model lists (`agents-changed`). */
+  dropModels: () => void;
 }) {
   let unsubClient: (() => void) | undefined;
   let syncGen = 0;
@@ -50,6 +53,11 @@ export function createSyncController({
   let syncBuffer: Batch[] = [];
   let resyncAgain = false;
   let syncPromise: Promise<void> | undefined;
+  /**
+   * Counts the reads of the agents (a sync's and those after `agents-changed`): only the newest
+   * answer lands.
+   */
+  let agentsGen = 0;
 
   function applyGlobalOp(current: SessionsState, env: Envelope): SessionsState {
     const cursor: Cursor = { epoch: env.epoch, seq: env.seq };
@@ -121,6 +129,7 @@ export function createSyncController({
 
     let next = view.state;
     let changed = false;
+    let agentsChanged = false;
 
     for (const env of batch) {
       if (!next.cursor) continue;
@@ -136,6 +145,7 @@ export function createSyncController({
         limits.observe(env);
         next = applyGlobalOp(next, env);
         changed = true;
+        if (env.op === "agents-changed") agentsChanged = true;
       }
 
       if (run.openInFlight) {
@@ -162,9 +172,31 @@ export function createSyncController({
     }
 
     if (changed) setState(next);
+    // Once per batch, however many it held: the page's model lists go (the engine dropped its
+    // own) and the engine's agents are read again.
+    if (agentsChanged) {
+      dropModels();
+      void reloadAgents();
+    }
   }
 
-  async function runSync(includeAgents: boolean): Promise<void> {
+  /**
+   * `agents-changed`: a CLI was set, or an agent's capabilities changed by themselves. The agents
+   * are read again and replace the ones held; nothing else changes (the open thread, what the
+   * owner typed). Only the last read lands; a failed one keeps what is there.
+   */
+  async function reloadAgents(): Promise<void> {
+    const gen = ++agentsGen;
+    try {
+      const { agents } = await client.call("agents.get", {});
+      if (gen !== agentsGen || !run.started) return;
+      setState({ ...view.state, agents });
+    } catch {
+      // The next `agents-changed`, or the next start, reads them again.
+    }
+  }
+
+  async function runSync(): Promise<void> {
     const gen = ++syncGen;
     run.openGen += 1;
     run.openInFlight = false;
@@ -187,9 +219,14 @@ export function createSyncController({
 
     try {
       const stateReq = client.call("state.get", { archived });
-      const agentsReq = includeAgents
-        ? client.call("agents.get", {})
-        : Promise.resolve(undefined);
+      // Every sync reads the agents: an `agents-changed` lost in a gap is not missed. Once some
+      // are held, a failed read keeps them; before that it fails the sync, as the start always did.
+      const agentsAt = ++agentsGen;
+      const holding = view.state.agents.length > 0;
+      const agentsReq = client.call("agents.get", {}).catch((error) => {
+        if (holding) return undefined;
+        throw error;
+      });
       const openReq = targetThreadId
         ? client.call("thread.open", { id: targetThreadId }).catch((err) => {
             if (err instanceof SessionsError && err.code === "not-found") {
@@ -245,7 +282,11 @@ export function createSyncController({
         projects: stateRes.projects,
         threads: stateRes.threads,
         cursor: stateRes.cursor,
-        agents: agentsRes ? agentsRes.agents : view.state.agents,
+        // A read after `agents-changed` that began later wins over this one.
+        agents:
+          agentsRes && agentsAt === agentsGen
+            ? agentsRes.agents
+            : view.state.agents,
         openThreadId: nextOpenThreadId,
         openThread: nextOpenThread,
         pending: nextPending,
@@ -286,7 +327,7 @@ export function createSyncController({
     run.started = true;
     unsubClient?.();
     unsubClient = client.subscribe(handleBatch);
-    const p = runSync(true).finally(() => {
+    const p = runSync().finally(() => {
       if (syncPromise === p) syncPromise = undefined;
     });
     syncPromise = p;
@@ -318,7 +359,7 @@ export function createSyncController({
       resyncAgain = true;
       return syncPromise;
     }
-    const p = runSync(view.state.agents.length === 0).finally(() => {
+    const p = runSync().finally(() => {
       if (syncPromise === p) syncPromise = undefined;
     });
     syncPromise = p;

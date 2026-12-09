@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccessMode, Agent, AgentInfo } from "../../../shared/sessions";
+import type {
+  AccessMode,
+  AccessOffer,
+  Agent,
+  AgentInfo,
+} from "../../../shared/sessions";
 import {
   defaultAccessMode,
   findModelById,
@@ -94,13 +99,22 @@ export function useNewSessionOptions({
     });
   }, [openThreadId, effectiveProjectId, agentsLoaded, availableAgents]);
 
+  // The access a session starts with where the project has no remembered choice: the owner's
+  // setting, when the client has one and the agent offers it; else the page's own default, the
+  // same fallback a remembered mode the agent does not offer gets.
+  const settingAccess = store.client.defaultAccess;
+  const startAccess = (offers: readonly AccessOffer[]) =>
+    settingAccess && offers.some((o) => o.mode === settingAccess)
+      ? settingAccess
+      : defaultAccessMode(offers);
+
   const chosenAgentInfo =
     availableAgents.find((a) => a.agent === newOptions.agent) ??
     availableAgents[0] ??
     agents[0];
   const newAccessOffers = chosenAgentInfo?.capabilities.access ?? [];
   const fallbackNewNonFullAccess =
-    defaultAccessMode(newAccessOffers) ?? newAccessOffers[0]?.mode;
+    startAccess(newAccessOffers) ?? newAccessOffers[0]?.mode;
   const effectiveNewAccess: AccessMode | undefined =
     (newOptions.access &&
     newAccessOffers.some((o) => o.mode === newOptions.access)
@@ -159,7 +173,14 @@ export function useNewSessionOptions({
       void store.loadAccounts(newSessionAgent).catch(() => {});
     }
     void store.loadModels(newSessionAgent, newModelsAccountId).catch(() => {});
-  }, [store, newSessionAgent, newSessionSupportsAccounts, newModelsAccountId]);
+    // Again when the agents are read again after `agents-changed`, which dropped the lists.
+  }, [
+    store,
+    newSessionAgent,
+    newSessionSupportsAccounts,
+    newModelsAccountId,
+    chosenAgentInfo,
+  ]);
 
   // Drop a saved effort not offered by the new-session model only after its list has loaded.
   useEffect(() => {
@@ -206,7 +227,7 @@ export function useNewSessionOptions({
     const nextAccess = switchingAgent
       ? prevNonFull && nextOffers.some((o) => o.mode === prevNonFull)
         ? prevNonFull
-        : defaultAccessMode(nextOffers)
+        : startAccess(nextOffers)
       : effectiveNewAccess;
     const nextAccountId = agentInfo?.capabilities.accounts
       ? selectedAccountByAgent[agent]

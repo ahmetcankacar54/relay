@@ -2,6 +2,7 @@
 // to, the shapes of a turn while it runs, and small helpers.
 
 import type {
+  Agent,
   Attachment,
   Failure,
   Item,
@@ -118,6 +119,8 @@ export interface DemoState {
   readonly attachments: Map<string, StoredAttachment>;
   readonly limitsList: Limits[];
   readonly subscribers: Set<DemoSubscriber>;
+  /** Whether an agent takes images, where the `images` script word changed it. */
+  readonly images: Map<Agent, boolean>;
   /** The thread a subscriber has in view (`thread.focus`); forgotten when the last one ends. */
   focused: string | null;
 }

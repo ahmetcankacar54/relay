@@ -341,7 +341,8 @@ mod session_settings {
         assert_eq!(store.state().settings, default_settings());
         let choices = session_settings(store.state().settings.sessions.as_ref());
         assert_eq!(choices, default_session_settings());
-        assert_eq!(choices.default_access, SessionAccess::Ask);
+        // As a new session started before the setting existed: it can edit.
+        assert_eq!(choices.default_access, SessionAccess::Edit);
         assert_eq!(
             choices.notify,
             SessionNotifyChoices {
@@ -369,7 +370,7 @@ mod session_settings {
         };
         let choices = session_settings(Some(&partial));
         assert!(!choices.keep_awake);
-        assert_eq!(choices.default_access, SessionAccess::Ask);
+        assert_eq!(choices.default_access, SessionAccess::Edit);
         assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
         assert_eq!(choices.cli_paths.codex, None);
         assert_eq!(
@@ -380,8 +381,9 @@ mod session_settings {
 
     #[test]
     fn a_patch_round_trips_through_the_schema_the_store_and_the_types() {
+        // Not the default (`edit`), so the round trip shows a stored choice, not a default.
         let sessions = json!({
-            "defaultAccess": "edit",
+            "defaultAccess": "auto",
             "notify": { "approval": false, "finished": true },
             "keepAwake": false,
             "cliPaths": { "codex": "/opt/homebrew/bin/codex", "antigravity": "/Users/me/.local/bin/agy" },
@@ -415,7 +417,7 @@ mod session_settings {
         );
         let store = open(root.path());
         let choices = session_settings(store.state().settings.sessions.as_ref());
-        assert_eq!(choices.default_access, SessionAccess::Edit);
+        assert_eq!(choices.default_access, SessionAccess::Auto);
         assert!(!choices.notify.approval);
         assert!(choices.notify.answer);
         assert!(choices.notify.finished);

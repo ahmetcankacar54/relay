@@ -20,6 +20,8 @@ export function createCatalogController({
   setState: (next: SessionsState) => void;
 }) {
   const modelPromises = new Map<string, Promise<Model[]>>();
+  /** Counts the times the lists were dropped: an answer to an older ask does not land. */
+  let modelsGen = 0;
   const accountPromises = new Map<Agent, Promise<AccountInfo[]>>();
 
   function loadModels(agent: Agent, accountId?: string): Promise<Model[]> {
@@ -39,9 +41,12 @@ export function createCatalogController({
       },
     });
 
+    const gen = modelsGen;
     const req = client
       .call("models.get", accountId ? { agent, accountId } : { agent })
       .then((res) => {
+        // Asked before the lists were dropped: the answer is the old CLI's, so it is not kept.
+        if (gen !== modelsGen) return res.models;
         modelPromises.delete(key);
         setState({
           ...view.state,
@@ -53,18 +58,31 @@ export function createCatalogController({
         return res.models;
       })
       .catch((error) => {
-        modelPromises.delete(key);
-        setState({
-          ...view.state,
-          models: {
-            ...view.state.models,
-            [key]: { status: "error", models: [], error: errorText(error) },
-          },
-        });
+        if (gen === modelsGen) {
+          modelPromises.delete(key);
+          setState({
+            ...view.state,
+            models: {
+              ...view.state.models,
+              [key]: { status: "error", models: [], error: errorText(error) },
+            },
+          });
+        }
         throw error;
       });
     modelPromises.set(key, req);
     return req;
+  }
+
+  /**
+   * `agents-changed`: the engine dropped its model lists (a CLI was swapped, or an agent changed
+   * by itself), so the page drops its own for every agent, and a list asked for before is not
+   * kept when it arrives. The next picker, or chip, that needs one reads it again.
+   */
+  function dropModels(): void {
+    modelsGen += 1;
+    modelPromises.clear();
+    setState({ ...view.state, models: {} });
   }
 
   function loadAccounts(agent: Agent): Promise<AccountInfo[]> {
@@ -115,5 +133,5 @@ export function createCatalogController({
     return req;
   }
 
-  return { loadModels, loadAccounts };
+  return { loadModels, loadAccounts, dropModels };
 }

@@ -50,19 +50,25 @@ export function accountsFor(agent: Agent): AccountInfo[] {
   return agent === "claude" ? clone([...DEMO_CLAUDE_ACCOUNTS]) : [];
 }
 
-/** As the engine's providers: Claude Code takes smaller images than Codex; Antigravity none here. */
-export function imageMaxBytesFor(agent: Agent): number {
+/**
+ * As the engine's providers: Claude Code takes smaller images than Codex; Antigravity none here.
+ * `images` is what the demo's `images` script word set for the agent, as when a real agent's
+ * capabilities change by themselves (Antigravity's CLI saying whether it takes images).
+ */
+export function imageMaxBytesFor(agent: Agent, images?: boolean): number {
+  if (images === false) return 0;
   if (agent === "claude") return 5 * 1024 * 1024;
   if (agent === "codex") return IMAGE_MAX_BYTES;
-  return 0;
+  return images ? IMAGE_MAX_BYTES : 0;
 }
 
-export function capabilitiesFor(agent: Agent): Capabilities {
+export function capabilitiesFor(agent: Agent, images?: boolean): Capabilities {
+  const imageMaxBytes = imageMaxBytesFor(agent, images);
   return {
     agent,
     access: accessOffersFor(agent),
-    images: imageMaxBytesFor(agent) > 0,
-    imageMaxBytes: imageMaxBytesFor(agent),
+    images: imageMaxBytes > 0,
+    imageMaxBytes,
     questions: true,
     interrupt: true,
     steer: false,

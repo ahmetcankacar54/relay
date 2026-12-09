@@ -4,8 +4,12 @@ import type {
   Envelope,
   SessionsMethods,
 } from "../../../shared/sessions";
+import type { SessionAccess } from "../../../shared/types";
 
 export type Batch = Envelope[] | { resync: true };
+
+/** The app's pages the Sessions page can open: Accounts, and Settings → General (its Sessions group). */
+export type SessionsPageLink = "hesaplar" | "ayarlar/genel";
 
 /** An image chosen on the page: its name is only a label, its bytes are what is checked. */
 export interface AttachmentFile {
@@ -23,8 +27,11 @@ export interface SessionsClient {
   subscribe(listener: (batch: Batch) => void): () => void;
   pickFolder?(): Promise<string | undefined>; // absent where folders cannot be picked
   openExternal?(url: string): void; // absent where links cannot be opened
-  openPage?(page: "hesaplar"): void; // absent outside the app
+  openPage?(page: SessionsPageLink): void; // absent outside the app
   homeDir?: string; // absent outside desktop or when unknown
+  /** The access a new session starts with in a project that has no remembered choice (the
+   * owner's setting); absent where the client has none, and the page keeps its own default. */
+  defaultAccess?: SessionAccess;
   /** True where the engine sees the caller as this computer's own app; a paired device may not
    * list or take over sessions started elsewhere, so the page does not offer it there. */
   desktop?: boolean;

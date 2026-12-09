@@ -9,7 +9,12 @@ import type {
   SessionsMethods,
   Thread,
 } from "../../../shared/sessions";
-import { SessionsError, type Batch, type SessionsClient } from "./types";
+import {
+  SessionsError,
+  type Batch,
+  type SessionsClient,
+  type SessionsPageLink,
+} from "./types";
 import {
   ALL_AGENTS,
   DEMO_CLAUDE_ACCOUNTS,
@@ -53,7 +58,7 @@ export interface DemoClientOptions {
   seed?: boolean;
   pickFolder?: () => Promise<string | undefined>;
   openExternal?: (url: string) => void;
-  openPage?: (page: "hesaplar") => void;
+  openPage?: (page: SessionsPageLink) => void;
   /** Whether the engine sees this client as the computer's own app (default true); a device may
    * not list or take over sessions started elsewhere. */
   desktop?: boolean;
@@ -117,6 +122,7 @@ export function createDemoClient(
     attachments,
     limitsList,
     subscribers,
+    images: new Map(),
     focused: null,
   };
   const records = createDemoRecords(s);
@@ -154,7 +160,7 @@ export function createDemoClient(
         const agents: AgentInfo[] = ALL_AGENTS.map((agent) => ({
           agent,
           available: true,
-          capabilities: capabilitiesFor(agent),
+          capabilities: capabilitiesFor(agent, s.images.get(agent)),
         }));
         return { agents } as SessionsMethods[M]["result"];
       }

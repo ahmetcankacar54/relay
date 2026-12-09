@@ -273,6 +273,11 @@ export function createSessionsStore(
     },
   };
   const clearThreadState = createThreadClearer({ changes, images, run });
+  const { loadModels, loadAccounts, dropModels } = createCatalogController({
+    client,
+    view,
+    setState,
+  });
   const { start, dispose, resync, setIncludeArchived } = createSyncController({
     client,
     view,
@@ -284,6 +289,7 @@ export function createSessionsStore(
     limits,
     images,
     clearThreadState,
+    dropModels,
   });
   const { openThread, closeThread, loadEarlier, loadLater } =
     createOpenController({
@@ -314,11 +320,6 @@ export function createSessionsStore(
     answerQuestion,
     removeQueued,
   } = createThreadActions({ client, view, setState });
-  const { loadModels, loadAccounts } = createCatalogController({
-    client,
-    view,
-    setState,
-  });
 
   const external = createExternalController({
     client,
