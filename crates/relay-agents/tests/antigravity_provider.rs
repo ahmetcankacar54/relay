@@ -131,6 +131,12 @@ available_modes = [
 resume_mode = os.environ.get("AGY_TEST_RESUME_MODE", "default")
 # When set, `session/set_mode` reports this mode instead of the one asked for.
 switch_to = os.environ.get("AGY_TEST_SWITCH_TO", "")
+# The mode a new session starts in.
+new_mode = os.environ.get("AGY_TEST_NEW_MODE", "default")
+# When set, `session/set_mode` answers without saying which mode the session is in.
+silent_mode = os.environ.get("AGY_TEST_SILENT_MODE") == "1"
+# When set, the agent reads nothing more after `session/set_mode`: a large write to it blocks.
+deaf_after_mode = os.environ.get("AGY_TEST_DEAF") == "1"
 if os.environ.get("AGY_TEST_NO_DEFAULT_MODE") == "1":
     available_modes = [m for m in available_modes if m["id"] != "default"] + [{"id": "careful", "name": "Careful"}]
 
@@ -189,7 +195,7 @@ while True:
                     "availableModels": available_models,
                 },
                 "modes": {
-                    "currentModeId": "default",
+                    "currentModeId": new_mode,
                     "availableModes": available_modes,
                 },
             },
@@ -248,9 +254,14 @@ while True:
         elif switch_to:
             update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": switch_to})
             send({"id": req_id, "result": {}})
+        elif silent_mode:
+            send({"id": req_id, "result": {}})
         else:
             send({"id": req_id, "result": {}})
             update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": mode_id})
+        if deaf_after_mode:
+            time.sleep(60)
+            sys.exit(0)
         continue
 
     if method == "session/set_model":
@@ -386,8 +397,26 @@ while True:
             msg_chunk(sid, f"Permission outcome: {chosen}")
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
 
-        elif scenario in ("perm-diffs", "perm-title-only", "perm-nothing"):
-            if scenario == "perm-diffs":
+        elif scenario in ("perm-diffs", "perm-agy-edit", "perm-title-only", "perm-nothing"):
+            if scenario == "perm-agy-edit":
+                # An edit as agy 1.5.26 sends it (seen live 2026-12-09): the raw input names the
+                # file with the old (`Target`) and new (`Replacement`) text, the diff beside it.
+                tool_call = {
+                    "toolCallId": "call_agy_edit",
+                    "kind": "edit",
+                    "status": "pending",
+                    "title": "Edit notes.txt",
+                    "rawInput": {
+                        "Path": "/work/notes.txt",
+                        "Replacement": "The build is blue.",
+                        "Target": "The build is red.",
+                    },
+                    "content": [
+                        {"type": "diff", "path": "/work/notes.txt", "oldText": "The build is red.", "newText": "The build is blue."},
+                    ],
+                    "locations": [{"path": "/work/notes.txt"}],
+                }
+            elif scenario == "perm-diffs":
                 # Two files: an edit with old and new text, and a new file. The raw input holds
                 # the very same texts for the first file and a different one for the second.
                 tool_call = {
@@ -1328,6 +1357,27 @@ fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_ask
     );
     assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-once"));
 
+    // An edit in agy 1.5.26's own shape: its old and new text are shown once, as the diff.
+    let mut sink = RecordingSink::new();
+    sink.on_approval = Some(answer(ApprovalChoice::AllowOnce));
+    let end = provider.run_turn(
+        &h.request("t-agy-edit", "perm-agy-edit", None, AccessMode::Ask),
+        &sink,
+        &Stop::new(),
+    );
+    assert_eq!(end, TurnEnd::Completed);
+    let (key, tool, detail) = approval(&sink);
+    assert_eq!(tool, "Edit notes.txt");
+    assert_eq!(
+        detail,
+        "{\n  \"Path\": \"/work/notes.txt\"\n}\n\n/work/notes.txt"
+    );
+    let diffs = sink.diffs_of(&key);
+    assert_eq!(diffs.len(), 1);
+    assert!(diffs[0].patch.contains("-The build is red."));
+    assert!(diffs[0].patch.contains("+The build is blue."));
+    assert_eq!(outcome(&sink).as_deref(), Some("Outcome: opt-once"));
+
     // The same request once a file is at the new file's path (relative to the turn's folder):
     // the text says, for that path, that it is replaced; what it holds is never shown.
     std::fs::write(h.work.join("notes.txt"), "what it holds now").unwrap();
@@ -2238,6 +2288,155 @@ fn ask_runs_in_the_kept_ask_mode_and_a_mode_the_agent_did_not_switch_to_is_refus
     let (modes, _, prompt) = mode_calls_and_prompt(&h.sent());
     assert_eq!(modes, vec!["default"]);
     assert_eq!(prompt, None);
+    provider.shutdown();
+}
+
+#[test]
+fn a_new_session_is_ask_first_only_in_the_agents_own_asking_mode_and_a_silent_switch_is_checked() {
+    let provider_for = |h: &Harness, vars: &[(&str, &str)]| {
+        let mut env = h.env();
+        for (key, value) in vars {
+            env.insert((*key).to_owned(), (*value).to_owned());
+        }
+        h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120))
+    };
+    let failure_text = |end: TurnEnd| match end {
+        TurnEnd::Failed(failure) => {
+            assert_eq!(failure.class, FailureClass::Provider);
+            failure.text
+        }
+        other => panic!("expected failure, got {other:?}"),
+    };
+
+    // 1. A new session that starts in `auto`: that is not the mode the agent marks as its
+    //    default, so `ask` runs in the marked one, which is what the thread keeps.
+    let h = Harness::new();
+    let provider = provider_for(&h, &[("AGY_TEST_NEW_MODE", "auto")]);
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-new-auto", "hello", None, AccessMode::Ask),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let (modes, last_mode, prompt) = mode_calls_and_prompt(&h.sent());
+    assert_eq!(modes, vec!["default"]);
+    assert!(last_mode.unwrap() < prompt.unwrap());
+    assert!(
+        sink.recorded()
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeRecord(r) if r == r#"{"askMode":"default"}"#))
+    );
+    provider.shutdown();
+
+    // 2. A new session whose starting mode the agent does not mark as its default, with no mode
+    //    marked: nothing is taken for `ask`, and nothing is prompted.
+    let h = Harness::new();
+    let provider = provider_for(&h, &[("AGY_TEST_NO_DEFAULT_MODE", "1")]);
+    let sink = RecordingSink::new();
+    assert_eq!(
+        failure_text(provider.run_turn(
+            &h.request("t-new-unmarked", "hello", None, AccessMode::Ask),
+            &sink,
+            &Stop::new()
+        )),
+        "Relay could not tell which Antigravity mode asks before acting, so the turn did not start."
+    );
+    let (modes, _, prompt) = mode_calls_and_prompt(&h.sent());
+    assert!(modes.is_empty());
+    assert_eq!(prompt, None);
+    assert!(
+        !sink
+            .recorded()
+            .iter()
+            .any(|e| matches!(e, Recorded::NativeRecord(_)))
+    );
+    provider.shutdown();
+
+    // 3. `session/set_mode` answers without a notice: a session the agent last said is in that
+    //    mode goes on; any other waits for the notice once more and fails without it.
+    let h = Harness::new();
+    let provider = provider_for(&h, &[("AGY_TEST_SILENT_MODE", "1")]);
+    assert_eq!(
+        provider.run_turn(
+            &h.request("t-silent-ask", "hello", None, AccessMode::Ask),
+            &RecordingSink::new(),
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let started = Instant::now();
+    assert_eq!(
+        failure_text(provider.run_turn(
+            &h.request("t-silent-edit", "hello", None, AccessMode::Edit),
+            &RecordingSink::new(),
+            &Stop::new()
+        )),
+        "Antigravity did not say that it switched to the access mode you chose, so the turn did not start."
+    );
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    let sent = h.sent();
+    let prompts = sent
+        .iter()
+        .filter(|m| m["method"] == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1, "only the first turn was prompted");
+    assert!(
+        sent.iter()
+            .any(|m| m["method"] == "session/set_mode" && m["params"]["modeId"] == "accept-edits")
+    );
+    provider.shutdown();
+}
+
+#[test]
+fn stop_ends_a_turn_whose_prompt_the_agent_never_reads() {
+    let h = Harness::new();
+    let _reap = AgyReaper(&h);
+    let mut env = h.env();
+    env.insert("AGY_TEST_DEAF".to_owned(), "1".to_owned());
+    let provider =
+        Arc::new(h.provider_with_env(env, Duration::from_millis(300), Duration::from_secs(120)));
+    let stop = Stop::new();
+    // Larger than a pipe holds: the write of `session/prompt` cannot finish.
+    let req = h.request(
+        "t-deaf",
+        &format!("large {}", "x".repeat(4 << 20)),
+        None,
+        AccessMode::Ask,
+    );
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let prov = Arc::clone(&provider);
+    let turn_stop = stop.clone();
+    thread::spawn(move || {
+        let _ = done_tx.send(prov.run_turn(&req, &RecordingSink::new(), &turn_stop));
+    });
+    let deadline = Instant::now() + WAIT;
+    while !h.sent().iter().any(|m| m["method"] == "session/set_mode") {
+        assert!(Instant::now() < deadline, "session/set_mode was never sent");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(done_rx.try_recv().is_err(), "the turn ended before Stop");
+
+    let started = Instant::now();
+    stop.set();
+    let end = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Stop was held up by the write to the agent");
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let pids = h.pids();
+    let reap = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < reap && pids.iter().any(|p| process_alive(p)) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pids.iter().all(|p| !process_alive(p)), "{pids:?}");
     provider.shutdown();
 }
 

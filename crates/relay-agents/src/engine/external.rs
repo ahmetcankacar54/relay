@@ -3,8 +3,8 @@
 //! desktop only, and both ask the providers outside the engine's lock.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,11 @@ use crate::provider::{ExternalMessage, ExternalSession, Provider};
 use crate::store::{Imported, NewThread};
 
 use super::turns::fallback_title;
-use super::{ALL_AGENTS, Engine, EngineError, map_store_err};
+use super::{ALL_AGENTS, Engine, EngineError, map_store_err, same_provider};
 
 const DESKTOP_ONLY_TEXT: &str =
     "Sessions started elsewhere can be continued only on this computer.";
+const UNREADABLE_TEXT: &str = "The agent's sessions could not be read.";
 const NO_IMPORT_TEXT: &str = "This agent cannot continue a session started elsewhere.";
 const NOT_A_SESSION_TEXT: &str = "That is not a session id.";
 
@@ -156,6 +157,119 @@ fn import_title(title: &str, items: &[ItemKind]) -> String {
         .unwrap_or_default()
 }
 
+/// What a listing of an agent's sessions answered.
+type Listed = Result<Vec<ExternalSession>, String>;
+
+/// One listing of an agent's sessions for a folder: running, or done with its answer.
+pub(super) struct ListingRun {
+    folder: PathBuf,
+    provider: Arc<dyn Provider>,
+    answer: Mutex<Option<Listed>>,
+    done: Condvar,
+}
+
+impl ListingRun {
+    fn is_done(&self) -> bool {
+        self.answer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn finish(&self, listed: Listed) {
+        *self.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed);
+        self.done.notify_all();
+    }
+
+    /// Its answer once it has one, waiting at most until `deadline` (forever with none).
+    fn wait_until(&self, deadline: Option<Instant>) -> Option<Listed> {
+        let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(listed) = answer.as_ref() {
+                return Some(listed.clone());
+            }
+            answer = match deadline {
+                Some(deadline) => {
+                    let left = deadline.checked_duration_since(Instant::now())?;
+                    self.done
+                        .wait_timeout(answer, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.done.wait(answer).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+/// The listing each agent runs, so it runs at most one at a time: `external.list` called again
+/// while one runs for the same folder (with the same provider) is answered with it; for another
+/// folder, its own listing starts once that one is over.
+#[derive(Default)]
+pub(super) struct Listings {
+    runs: Mutex<HashMap<Agent, Arc<ListingRun>>>,
+}
+
+impl Listings {
+    /// The listing of `agent`'s sessions for `folder` to wait for: the one running, or a new one.
+    fn run(
+        self: &Arc<Self>,
+        agent: Agent,
+        provider: Arc<dyn Provider>,
+        folder: &Path,
+    ) -> Arc<ListingRun> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let running = runs.get(&agent).filter(|run| !run.is_done()).cloned();
+        if let Some(run) = &running
+            && run.folder == folder
+            && same_provider(&run.provider, &provider)
+        {
+            return Arc::clone(run);
+        }
+        let run = Arc::new(ListingRun {
+            folder: folder.to_path_buf(),
+            provider,
+            answer: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        runs.insert(agent, Arc::clone(&run));
+        drop(runs);
+
+        let listings = Arc::clone(self);
+        let this = Arc::clone(&run);
+        let spawned = thread::Builder::new()
+            .name("relay-external-list".to_owned())
+            .spawn(move || {
+                // The agent's listing before this one ends first.
+                if let Some(before) = running {
+                    before.wait_until(None);
+                }
+                let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.provider
+                        .external_sessions(&this.folder, EXTERNAL_PER_AGENT)
+                }))
+                .unwrap_or_else(|_| Err(UNREADABLE_TEXT.to_owned()));
+                this.finish(listed);
+                listings.forget(agent, &this);
+            });
+        if spawned.is_err() {
+            run.finish(Err(UNREADABLE_TEXT.to_owned()));
+            self.forget(agent, &run);
+        }
+        run
+    }
+
+    fn forget(&self, agent: Agent, run: &Arc<ListingRun>) {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if runs
+            .get(&agent)
+            .is_some_and(|known| Arc::ptr_eq(known, run))
+        {
+            runs.remove(&agent);
+        }
+    }
+}
+
 impl Engine {
     /// Overrides how long `external.list` waits for each agent (defaults to
     /// [`crate::external::EXTERNAL_WAIT`]). Intended for tests.
@@ -193,46 +307,20 @@ impl Engine {
             (PathBuf::from(project.path), providers, core.external_wait)
         };
 
-        // Each agent is asked on a thread of its own; one that is still reading when the wait
-        // is over is left to finish by itself and its answer is dropped.
-        let (tx, rx) = mpsc::channel();
-        let mut asked = Vec::new();
-        let mut failed = Vec::new();
+        // Each agent is asked on a thread of its own, one listing at a time ([`Listings`]); one
+        // that is still reading when the wait is over is left to finish by itself, and a later
+        // call for the same folder is answered with it.
+        let mut runs = Vec::new();
         let mut caps_of = HashMap::new();
         for (agent, provider, caps) in providers {
             caps_of.insert(agent, caps);
-            let tx = tx.clone();
-            let folder = folder.clone();
-            let spawned = thread::Builder::new()
-                .name("relay-external-list".to_owned())
-                .spawn(move || {
-                    let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        provider.external_sessions(&folder, EXTERNAL_PER_AGENT)
-                    }))
-                    .unwrap_or_else(|_| Err("The agent's sessions could not be read.".to_owned()));
-                    let _ = tx.send((agent, listed));
-                });
-            match spawned {
-                Ok(_) => asked.push(agent),
-                Err(_) => failed.push(agent),
-            }
+            runs.push((agent, self.listings.run(agent, provider, &folder)));
         }
-        drop(tx);
         let deadline = Instant::now() + wait;
-        let mut answers = HashMap::new();
-        while answers.len() < asked.len() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(left) {
-                Ok((agent, listed)) => {
-                    answers.insert(agent, listed);
-                }
-                Err(_) => break,
-            }
-        }
-
+        let mut failed = Vec::new();
         let mut sessions = Vec::new();
-        for agent in asked {
-            match answers.remove(&agent) {
+        for (agent, run) in runs {
+            match run.wait_until(Some(deadline)) {
                 Some(Ok(mut listed)) => {
                     newest_first(&mut listed, EXTERNAL_PER_AGENT);
                     sessions.extend(listed.into_iter().map(|session| (agent, session)));

@@ -613,9 +613,13 @@ pub enum Op {
         thread_id: String,
         item_id: String,
     },
-    /// An entry's numbers, sign-in state or `stale` flag changed.
+    /// An entry's numbers, sign-in state or `stale` flag changed; or, with `removed`, the entry is
+    /// gone (its account was removed, or its agent's CLI is no longer there): `limits` then only
+    /// names it (agent, source and account id) and says nothing else.
     LimitsChanged {
         limits: Limits,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        removed: bool,
     },
     /// Which agents are there, or what one of them can do, changed: read `agents.get` again.
     AgentsChanged,

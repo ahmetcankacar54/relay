@@ -754,6 +754,17 @@
           "resetsAt": 1765200000000
         }
       }
+    },
+    {
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acc-removed",
+        "windows": [],
+        "stale": false
+      },
+      "removed": true
     }
   ],
   "envelopes": [
@@ -899,6 +910,20 @@
           "resetsAt": 1765200000000
         }
       }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 10,
+      "prev": 9,
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acc-removed",
+        "windows": [],
+        "stale": false
+      },
+      "removed": true
     }
   ],
   "changes": {

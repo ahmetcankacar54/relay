@@ -27,8 +27,8 @@ use crate::provider::{
     Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{TextKind, exact_file_diff};
-use crate::providers::push_kept;
-use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError};
+use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError, stop_cuts_writes};
+use crate::providers::{HeldBytes, push_kept};
 
 /// How long `initialize` may take on a newly started app-server.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,6 +65,9 @@ const DISPATCH_POLL: Duration = Duration::from_millis(100);
 /// Server messages routed to one turn and not yet handled. A dispatcher that is this far ahead
 /// waits, which holds the app-server back through its pipe.
 const TURN_QUEUE: usize = 256;
+/// The most bytes (as the lines came) of server messages routed to one turn and not yet taken by
+/// it; the dispatcher waits past it, as past [`TURN_QUEUE`].
+const TURN_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long listing Codex's sessions, or reading one back, may take in all.
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -136,8 +139,30 @@ struct RunningTurns {
 struct SessionInner {
     rpc: RpcClient,
     loaded_threads: Mutex<HashSet<String>>,
-    turns: Mutex<HashMap<String, mpsc::SyncSender<ServerMsg>>>,
+    turns: Mutex<HashMap<String, TurnQueue>>,
     running: Mutex<RunningTurns>,
+}
+
+/// Where the dispatcher hands a running turn its server messages: each with the size of the line
+/// it came as, held to [`TURN_QUEUE`] messages and [`TURN_QUEUE_BYTES`] bytes.
+#[derive(Clone)]
+struct TurnQueue {
+    tx: mpsc::SyncSender<(ServerMsg, usize)>,
+    held: HeldBytes,
+}
+
+/// A running turn's end of its [`TurnQueue`].
+struct TurnInbox {
+    rx: mpsc::Receiver<(ServerMsg, usize)>,
+    held: HeldBytes,
+}
+
+impl TurnInbox {
+    fn recv_timeout(&self, wait: Duration) -> Result<ServerMsg, RecvTimeoutError> {
+        let (msg, size) = self.rx.recv_timeout(wait)?;
+        self.held.release(size);
+        Ok(msg)
+    }
 }
 
 impl SessionInner {
@@ -166,20 +191,25 @@ impl SessionInner {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn register_turn(
-        self: &Arc<Self>,
-        thread_id: &str,
-    ) -> (mpsc::Receiver<ServerMsg>, TurnRegistration) {
+    fn register_turn(self: &Arc<Self>, thread_id: &str) -> (TurnInbox, TurnRegistration) {
         let (tx, rx) = mpsc::sync_channel(TURN_QUEUE);
-        self.turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(thread_id.to_owned(), tx);
+        let held = HeldBytes::default();
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            thread_id.to_owned(),
+            TurnQueue {
+                tx,
+                held: held.clone(),
+            },
+        );
         (
-            rx,
+            TurnInbox {
+                rx,
+                held: held.clone(),
+            },
             TurnRegistration {
                 session: Arc::clone(self),
                 thread_id: thread_id.to_owned(),
+                held,
             },
         )
     }
@@ -188,6 +218,7 @@ impl SessionInner {
 struct TurnRegistration {
     session: Arc<SessionInner>,
     thread_id: String,
+    held: HeldBytes,
 }
 
 impl Drop for TurnRegistration {
@@ -197,6 +228,8 @@ impl Drop for TurnRegistration {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.thread_id);
+        // A dispatcher waiting for room in this turn's queue gives up.
+        self.held.close();
     }
 }
 
@@ -223,7 +256,7 @@ impl ServerSession {
         }
     }
 
-    fn register_turn(&self, thread_id: &str) -> (mpsc::Receiver<ServerMsg>, TurnRegistration) {
+    fn register_turn(&self, thread_id: &str) -> (TurnInbox, TurnRegistration) {
         self.inner.register_turn(thread_id)
     }
 }
@@ -236,6 +269,10 @@ impl Drop for ServerSession {
 
 struct ProviderState {
     server: Option<Arc<ServerSession>>,
+    /// Servers taken out of use after a failed clean while other turns still ran on them
+    /// ([`CodexProvider::close_or_defer`]): each is closed when its last turn ends, and until
+    /// then forget and shutdown still find it.
+    detached: Vec<Arc<ServerSession>>,
     active_ops: usize,
     idle_since: Option<Instant>,
     shutting_down: bool,
@@ -462,6 +499,9 @@ impl ProviderShared {
     fn clear_server_if_same(&self, target: &Arc<SessionInner>) {
         let removed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .detached
+                .retain(|server| !Arc::ptr_eq(&server.inner, target));
             let matches = state
                 .server
                 .as_ref()
@@ -559,6 +599,7 @@ impl CodexProvider {
             shared: Arc::new(ProviderShared {
                 state: Mutex::new(ProviderState {
                     server: None,
+                    detached: Vec::new(),
                     active_ops: 0,
                     idle_since: None,
                     shutting_down: false,
@@ -756,6 +797,16 @@ impl CodexProvider {
                 state.server = None;
                 state.idle_since = None;
             }
+            // Kept where forget and shutdown look until its last turn ends and closes it.
+            if !close_now
+                && !server.inner.rpc.is_closed()
+                && !state
+                    .detached
+                    .iter()
+                    .any(|known| Arc::ptr_eq(&known.inner, &server.inner))
+            {
+                state.detached.push(Arc::clone(server));
+            }
             close_now
         };
         if close_now {
@@ -818,7 +869,7 @@ impl CodexProvider {
     fn drive_turn(
         &self,
         server: &Arc<ServerSession>,
-        rx: &mpsc::Receiver<ServerMsg>,
+        rx: &TurnInbox,
         state: &mut TurnState,
         sink: &dyn Sink,
         stop: &Stop,
@@ -947,7 +998,10 @@ impl CodexProvider {
         timeout: Duration,
         stop: Option<&Stop>,
     ) -> Result<Value, Unanswered> {
-        let mut pending = rpc.start_request(method, params).map_err(Unanswered::Rpc)?;
+        let mut pending = rpc.start_request(method, params).map_err(|err| match err {
+            RpcError::Stopped => Unanswered::Stopped,
+            other => Unanswered::Rpc(other),
+        })?;
         let deadline = Instant::now() + timeout;
         loop {
             if stop.is_some_and(Stop::is_set) || self.shutting_down() {
@@ -1008,7 +1062,9 @@ impl CodexProvider {
                 };
                 TurnEnd::Failed(classify_error_message(&text, data.as_ref()))
             }
-            RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) => {
+            // A write the turn's Stop cut short leaves a message that may still be written: the
+            // server is not used again.
+            RpcError::Closed(_) | RpcError::Io(_) | RpcError::Timeout(_) | RpcError::Stopped => {
                 self.reset_server(server);
                 TurnEnd::Failed(Failure {
                     class: FailureClass::Transport,
@@ -1192,6 +1248,8 @@ impl Provider for CodexProvider {
         if stop.is_set() {
             return TurnEnd::Interrupted;
         }
+        // Every write this turn makes to the app server stops waiting at Stop.
+        let _writes = stop_cuts_writes(stop);
 
         let Some(access) = access_overrides(request.options.access) else {
             return TurnEnd::Failed(Failure {
@@ -1324,6 +1382,11 @@ impl Provider for CodexProvider {
             .start_request("turn/start", Value::Object(turn_params))
         {
             Ok(pending) => pending,
+            // Stopped while waiting for room to write: a server that does not read is let go.
+            Err(RpcError::Stopped) => {
+                self.reset_server(&server);
+                return TurnEnd::Interrupted;
+            }
             Err(err) => return self.fail_rpc(&server, err, "Codex could not start the turn."),
         };
         let answer_deadline = Instant::now() + TURN_START_TIMEOUT;
@@ -1388,44 +1451,55 @@ impl Provider for CodexProvider {
         ending.end
     }
 
-    /// Ends the commands a removed thread left running, so nothing it started outlives it.
+    /// Ends the commands a removed thread left running, so nothing it started outlives it: on the
+    /// running server and on every server taken out of use whose turns still run.
     fn forget_thread(&self, native_id: &str) {
-        let (server, _op_guard) = {
+        let held: Vec<(Arc<ServerSession>, ActiveOpGuard)> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutting_down {
                 return;
             }
-            // Without a running server, or on one that never held the thread, nothing of it runs.
-            let Some(server) = state
+            state.detached.retain(|s| !s.inner.rpc.is_closed());
+            // Without a server, or on one that never held the thread, nothing of it runs.
+            let servers: Vec<Arc<ServerSession>> = state
                 .server
-                .as_ref()
+                .iter()
+                .chain(state.detached.iter())
                 .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
                 .map(Arc::clone)
-            else {
-                return;
-            };
-            let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
-            (server, guard)
+                .collect();
+            servers
+                .into_iter()
+                .map(|server| {
+                    let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
+                    (server, guard)
+                })
+                .collect()
         };
         let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
-        match self.clean_terminals(&server, native_id, deadline) {
-            Cleaned::Done => {}
-            Cleaned::ServerGone => self.reset_server(&server),
-            Cleaned::Failed => {
-                self.close_or_defer(&server, 0);
+        for (server, _op_guard) in held {
+            match self.clean_terminals(&server, native_id, deadline) {
+                Cleaned::Done => {}
+                Cleaned::ServerGone => self.reset_server(&server),
+                Cleaned::Failed => {
+                    self.close_or_defer(&server, 0);
+                }
             }
         }
     }
 
     fn shutdown(&self) {
-        let server = {
+        let servers: Vec<Arc<ServerSession>> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutting_down = true;
             state.idle_since = None;
             self.shared.cv.notify_all();
-            state.server.take()
+            let mut servers: Vec<Arc<ServerSession>> = state.detached.drain(..).collect();
+            servers.extend(state.server.take());
+            servers
         };
-        if let Some(server) = server {
+        // A server taken out of use ends now too, with the turns that still ran on it.
+        for server in servers {
             server.close();
         }
         let current = thread::current().id();
@@ -1470,19 +1544,20 @@ fn idle_reaper_loop(shared: Arc<ProviderShared>) {
 
 fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
     loop {
-        match inner.rpc.next(DISPATCH_POLL) {
+        let (incoming, size) = inner.rpc.next_sized(DISPATCH_POLL);
+        match incoming {
             Incoming::Timeout => continue,
             Incoming::Closed(_) => {
-                let senders: Vec<mpsc::SyncSender<ServerMsg>> = inner
+                let queues: Vec<TurnQueue> = inner
                     .turns
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .drain()
-                    .map(|(_, tx)| tx)
+                    .map(|(_, queue)| queue)
                     .collect();
-                for tx in senders {
+                for queue in queues {
                     // A turn whose queue is full learns it from the queue ending instead.
-                    let _ = tx.try_send(ServerMsg::Closed);
+                    let _ = queue.tx.try_send((ServerMsg::Closed, 0));
                 }
                 shared.clear_server_if_same(&inner);
                 return;
@@ -1500,14 +1575,19 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                     inner.unmark_thread_loaded(tid);
                 }
                 if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
-                    let tx = inner
+                    let queue = inner
                         .turns
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(tid)
                         .cloned();
-                    if let Some(tx) = tx {
-                        deliver(&inner, &tx, ServerMsg::Notification { method, params });
+                    if let Some(queue) = queue {
+                        deliver(
+                            &inner,
+                            &queue,
+                            ServerMsg::Notification { method, params },
+                            size,
+                        );
                     }
                 }
             }
@@ -1542,13 +1622,13 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                                 .get(tid)
                                 .cloned()
                         });
-                    if let Some(tx) = routed {
+                    if let Some(queue) = routed {
                         let request = ServerMsg::Request {
                             id: id.clone(),
                             method: method.clone(),
                             params,
                         };
-                        if !deliver(&inner, &tx, request) {
+                        if !deliver(&inner, &queue, request, size) {
                             respond_cancelled(&inner.rpc, id, &method);
                         }
                     } else {
@@ -1567,16 +1647,26 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
     }
 }
 
-/// Hands `msg` to a turn. While the turn's queue is full this waits, which holds the server back
-/// through its pipe; it gives up when the turn has ended or the client is closed. Whether the
-/// turn got it.
-fn deliver(inner: &SessionInner, tx: &mpsc::SyncSender<ServerMsg>, mut msg: ServerMsg) -> bool {
+/// Hands `msg` (which came as a line of `size` bytes) to a turn. While the turn's queue is full,
+/// by count or by bytes, this waits, which holds the server back through its pipe; it gives up
+/// when the turn has ended or the client is closed. Whether the turn got it.
+fn deliver(inner: &SessionInner, queue: &TurnQueue, mut msg: ServerMsg, size: usize) -> bool {
+    if !queue
+        .held
+        .reserve(size, TURN_QUEUE_BYTES, || inner.rpc.is_closed())
+    {
+        return false;
+    }
     loop {
-        match tx.try_send(msg) {
+        match queue.tx.try_send((msg, size)) {
             Ok(()) => return true,
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(back)) => {
+            Err(TrySendError::Disconnected(_)) => {
+                queue.held.release(size);
+                return false;
+            }
+            Err(TrySendError::Full((back, _))) => {
                 if inner.rpc.is_closed() {
+                    queue.held.release(size);
                     return false;
                 }
                 msg = back;

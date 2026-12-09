@@ -364,6 +364,7 @@ impl Core {
         self.emit_op(
             Op::LimitsChanged {
                 limits: output.clone(),
+                removed: false,
             },
             audience,
         );
@@ -374,8 +375,9 @@ impl Core {
         }
     }
 
-    /// Puts what was read in the book (and drops the entries the read found gone), then sends
-    /// what changed. Returns what each read entry says now, in the order read.
+    /// Puts what was read in the book (and drops the entries the read found gone, telling whoever
+    /// was sent one that it is gone), then sends what changed. Returns what each read entry says
+    /// now, in the order read.
     fn take_readings(
         &mut self,
         sources: &Sources,
@@ -386,17 +388,36 @@ impl Core {
         };
         let instant = Instant::now();
         let read: HashSet<&LimitsKey> = readings.iter().map(|reading| &reading.key).collect();
-        self.limits.entries.retain(|key, _| {
-            let asked = match sources {
-                Sources::All => true,
-                Sources::Claude(None) => key.agent == Agent::Claude && key.account_id.is_some(),
-                Sources::Claude(Some(id)) => {
-                    key.agent == Agent::Claude && key.account_id.as_deref() == Some(id)
-                }
-                Sources::Cli(agent) => key.agent == *agent && key.account_id.is_none(),
-            };
-            !asked || read.contains(key)
-        });
+        let gone: Vec<(LimitsKey, bool)> = self
+            .limits
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                let asked = match sources {
+                    Sources::All => true,
+                    Sources::Claude(None) => key.agent == Agent::Claude && key.account_id.is_some(),
+                    Sources::Claude(Some(id)) => {
+                        key.agent == Agent::Claude && key.account_id.as_deref() == Some(id)
+                    }
+                    Sources::Cli(agent) => key.agent == *agent && key.account_id.is_none(),
+                };
+                asked && !read.contains(key)
+            })
+            .map(|(key, entry)| (key.clone(), entry.sent.is_some()))
+            .collect();
+        for (key, was_sent) in gone {
+            self.limits.entries.remove(&key);
+            if was_sent {
+                let audience = self.limits_audience(&key);
+                self.emit_op(
+                    Op::LimitsChanged {
+                        limits: key.empty(),
+                        removed: true,
+                    },
+                    audience,
+                );
+            }
+        }
         let mut out = Vec::with_capacity(readings.len());
         for reading in readings {
             self.limits
@@ -420,17 +441,22 @@ impl Core {
 
     /// A turn of `thread` failed as `failure`: a usage limit marks its entry as hit (with the
     /// renewal the failure names), a sign-out marks it signed out. The figures stay as read.
-    pub(super) fn limits_turn_failed(&mut self, thread: &Thread, failure: &Failure) {
+    /// `current`: the turn ran on the provider that runs the agent's turns now; one that ran on a
+    /// provider replaced since marks no CLI entry (that is the new CLI's).
+    pub(super) fn limits_turn_failed(&mut self, thread: &Thread, failure: &Failure, current: bool) {
         if !matches!(
             failure.class,
             FailureClass::UsageLimit | FailureClass::SignedOut
         ) {
             return;
         }
+        let key = LimitsKey::of_thread(thread);
+        if !current && key.account_id.is_none() {
+            return;
+        }
         let Ok(now) = self.store().map(|store| store.now()) else {
             return;
         };
-        let key = LimitsKey::of_thread(thread);
         if !self.limits.entries.contains_key(&key) {
             // Nothing read yet: the entry starts from what the engine knows without asking.
             let mut first = key.empty();

@@ -203,6 +203,90 @@ fn a_repository_without_a_commit_shows_the_work_tree() {
 }
 
 #[test]
+fn a_staged_file_in_a_repository_without_a_commit_shows_its_patch_and_counts() {
+    let s = Scratch::new();
+    let repo = s.path("fresh");
+    s.git(&repo, &["init", "-q"]);
+    write(&repo.join("staged.txt"), b"one\ntwo\n");
+    s.git(&repo, &["add", "staged.txt"]);
+    write(&repo.join("loose.txt"), b"not added\n");
+    let changes = read(&repo);
+    assert!(changes.repository && !changes.hidden && !changes.truncated);
+    let staged = file(&changes, "staged.txt");
+    assert_eq!(staged.status, ChangeStatus::Added);
+    assert_eq!((staged.added, staged.removed), (Some(2), Some(0)));
+    assert!(
+        changes.diff.contains("+++ b/staged.txt"),
+        "{}",
+        changes.diff
+    );
+    assert!(changes.diff.contains("+one\n+two"), "{}", changes.diff);
+    // An untracked file is listed, never opened.
+    assert_eq!(file(&changes, "loose.txt").status, ChangeStatus::Untracked);
+    assert!(!changes.diff.contains("not added"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_time_limit_covers_gits_whole_run_and_ends_all_it_started() {
+    let alive = |pid: &str| {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let s = Scratch::new();
+    let real = real_git();
+    let limit = Duration::from_secs(3);
+    for (name, lingers) in [
+        // Its output ends, and it goes on running.
+        (
+            "quiet",
+            "exec >/dev/null; sleep 30 & echo $! >> '{pids}'; wait",
+        ),
+        // A command it started holds its output open.
+        ("holding", "sleep 30 & echo $! >> '{pids}'; wait"),
+    ] {
+        let repo = s.repo(name, &[("a.txt", b"one\n")]);
+        write(&repo.join("a.txt"), b"two\n");
+        let pids = s.dir.path().join(format!("{name}.pids"));
+        let case = format!(
+            "*\" diff \"*) {};;",
+            lingers.replace("{pids}", &pids.display().to_string())
+        );
+        let slow = fake_git(&s, name, &real, &case);
+        let started = std::time::Instant::now();
+        let changes = changes::read_within(&repo, &slow, limit);
+        assert!(
+            started.elapsed() < limit + Duration::from_millis(1_500),
+            "{name}: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            changes.repository && !changes.hidden && changes.truncated,
+            "{name}: {changes:?}"
+        );
+        assert_eq!(file(&changes, "a.txt").status, ChangeStatus::Modified);
+        let started: Vec<String> = std::fs::read_to_string(&pids)
+            .unwrap()
+            .lines()
+            .map(|pid| pid.trim().to_owned())
+            .collect();
+        assert!(!started.is_empty(), "{name}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while started.iter().any(|pid| alive(pid)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}: what git started outlived it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
 fn only_a_folder_that_is_itself_a_repository_is_read() {
     let s = Scratch::new();
     assert_eq!(read(&s.path("plain")), not_repository());
@@ -496,6 +580,20 @@ fn fake_git(s: &Scratch, name: &str, real: &Path, case: &str) -> Env {
         .as_bytes(),
     );
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A process another test starts at the moment the script is written may hold it open for
+    // writing until it runs its own program ("text file busy"): wait until it can be run.
+    for _ in 0..100 {
+        match Command::new(&script)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .status()
+        {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
     let mut env = env();
     let path = env.get("PATH").cloned().unwrap_or_default();
     env.insert("PATH".into(), format!("{}:{path}", bin.display()));

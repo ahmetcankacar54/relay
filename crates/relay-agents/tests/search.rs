@@ -360,6 +360,46 @@ fn a_device_sees_only_projects_open_to_phones_before_the_limit() {
 }
 
 #[test]
+fn a_search_reads_on_a_connection_of_its_own_without_the_engines_lock() {
+    let w = world(|store, desk, _| {
+        let thread = store
+            .create_thread(new_thread(desk, "Lock needle"))
+            .unwrap();
+        add(store, &thread.id, user("a needle in the message"));
+    });
+    let searcher = w.engine.with_store(|store| Ok(store.searcher())).unwrap();
+
+    // While the engine's lock (and with it the store) is held, the search still answers.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let engine = Arc::clone(&w.engine);
+    let holder = std::thread::spawn(move || {
+        engine
+            .with_store(|_| {
+                held_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(800));
+                Ok(())
+            })
+            .unwrap();
+    });
+    held_rx.recv().unwrap();
+    let started = Instant::now();
+    let hits = searcher.search("needle", 50, false, &[]).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits.threads.len(), 1);
+    assert_eq!(hits.messages.len(), 1);
+    holder.join().unwrap();
+
+    // And it sees what was written since, as `search` does.
+    let found = find(&w.engine, "needle");
+    assert_eq!(found.threads.len(), 1);
+    assert_eq!(found.messages.len(), 1);
+}
+
+#[test]
 fn archived_threads_are_searched_and_removed_ones_are_gone() {
     let mut ids = HashMap::new();
     let w = world(|store, desk, _| {

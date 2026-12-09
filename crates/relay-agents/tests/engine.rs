@@ -4999,3 +4999,231 @@ fn a_provider_that_panics_or_blocks_in_forget_thread_never_fails_or_holds_the_re
         engine.shutdown();
     }
 }
+
+// ---- What the engine holds in memory has a byte budget (G6b) ----
+
+/// A provider whose turn runs `done` tool calls to their end (each with 60 KB of output and a
+/// file changed), changes the first of them once more, then starts `open` more that it leaves
+/// running.
+struct BulkyProvider {
+    done: usize,
+    open: usize,
+}
+
+fn bulky_call(n: usize, output: &str) -> ItemKind {
+    ItemKind::ToolCall {
+        tool: ToolKind::Edit,
+        title: format!("Edit file {n}"),
+        input: None,
+        output: Some(output.to_owned()),
+        truncated: false,
+        exit_code: None,
+        diffs: vec![FileDiff {
+            path: format!("file-{n}.txt"),
+            patch: "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n".to_owned(),
+            added: 1,
+            removed: 1,
+        }],
+    }
+}
+
+impl Provider for BulkyProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _: Option<&str>) -> Vec<Model> {
+        vec![]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        let output = "o".repeat(60_000);
+        for n in 0..self.done {
+            let key = format!("done-{n}");
+            sink.event(ProviderEvent::Started {
+                key: key.clone(),
+                kind: bulky_call(n, ""),
+            });
+            sink.event(ProviderEvent::Updated {
+                key,
+                kind: bulky_call(n, &output),
+                status: ItemStatus::Completed,
+            });
+        }
+        if self.done > 0 {
+            // The first one, long let go of, changes once more.
+            sink.event(ProviderEvent::Updated {
+                key: "done-0".to_owned(),
+                kind: bulky_call(0, "changed after it was done"),
+                status: ItemStatus::Completed,
+            });
+        }
+        for n in 0..self.open {
+            sink.event(ProviderEvent::Started {
+                key: format!("open-{n}"),
+                kind: bulky_call(1_000 + n, &output),
+            });
+        }
+        if stop.is_set() {
+            TurnEnd::Interrupted
+        } else {
+            TurnEnd::Completed
+        }
+    }
+}
+
+fn bulky_engine(dir: &Path, done: usize, open: usize) -> Arc<Engine> {
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(BulkyProvider { done, open }));
+    Engine::new(store, providers).unwrap()
+}
+
+#[test]
+fn a_turn_lets_go_of_items_that_are_done_past_its_byte_budget_and_keeps_them_whole() {
+    let tmp = tempdir().unwrap();
+    let engine = bulky_engine(&tmp.path().join("store"), 40, 0);
+    // About eight finished items' worth: most of the forty are let go of as the turn runs.
+    engine.set_memory_budgets(64 << 20, 64 << 20, 500_000);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Bulky"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    engine.send(&thread.id, msg("m-bulky", "go")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.turn == 1 && t.state != ThreadState::Running),
+    );
+    let stored = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, ThreadState::Idle, "{:?}", stored.error);
+
+    // Every item is in the store whole, the one changed after it was let go of as changed.
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 100))
+        .unwrap();
+    let calls: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::ToolCall { .. }))
+        .collect();
+    assert_eq!(calls.len(), 40);
+    for (n, item) in calls.iter().enumerate() {
+        let ItemKind::ToolCall { output, .. } = &item.kind else {
+            unreachable!()
+        };
+        let expected = if n == 0 {
+            "changed after it was done".to_owned()
+        } else {
+            "o".repeat(60_000)
+        };
+        assert_eq!(output.as_deref(), Some(expected.as_str()), "call {n}");
+        assert_eq!(item.status, ItemStatus::Completed, "call {n}");
+    }
+    // The summary still counts every step and every file.
+    let (steps, files) = items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::TurnSummary { steps, files, .. } => Some((*steps, files.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(steps, 40);
+    assert_eq!(
+        files,
+        (0..40).map(|n| format!("file-{n}.txt")).collect::<Vec<_>>()
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn a_turn_whose_unfinished_items_alone_are_past_its_byte_budget_fails_with_the_reason() {
+    let tmp = tempdir().unwrap();
+    let engine = bulky_engine(&tmp.path().join("store"), 0, 20);
+    engine.set_memory_budgets(64 << 20, 64 << 20, 500_000);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Open"))
+        .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    engine.send(&thread.id, msg("m-open", "go")).unwrap();
+    recv_until(
+        &sub,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.state == ThreadState::Failed),
+    );
+    let stored = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    let error = stored.error.expect("the turn says why it failed");
+    assert_eq!(error.class, FailureClass::Provider);
+    assert_eq!(
+        error.text,
+        "The agent kept more unfinished output going at once than Relay holds, so the turn was stopped."
+    );
+    // What it had started is saved, and ended.
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 100))
+        .unwrap();
+    let calls: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::ToolCall { .. }))
+        .collect();
+    assert!(!calls.is_empty() && calls.len() < 20, "{}", calls.len());
+    assert!(
+        calls
+            .iter()
+            .all(|item| item.status != ItemStatus::InProgress)
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn a_subscriber_holding_more_bytes_than_its_budget_is_ended_and_replay_keeps_its_budget() {
+    let tmp = tempdir().unwrap();
+    let engine = bulky_engine(&tmp.path().join("store"), 30, 0);
+    // Room for about ten of the calls' upserts unread, and as many kept for replay.
+    engine.set_memory_budgets(700_000, 700_000, 64 << 20);
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Lag"))
+        .unwrap();
+    let reading = engine.subscribe(Caller::Desktop);
+    let idle = engine.subscribe(Caller::Desktop);
+    engine.send(&thread.id, msg("m-lag", "go")).unwrap();
+
+    // One that reads keeps up; one that does not is ended for lagging, by its bytes long before
+    // its count ([`SUBSCRIPTION_QUEUE`]) is reached.
+    let seen = recv_until(
+        &reading,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread.id && t.turn == 1 && t.state == ThreadState::Idle),
+    );
+    assert!(seen.len() < SUBSCRIPTION_QUEUE);
+    assert!(idle.lagged());
+    assert!(matches!(
+        idle.recv_timeout(Duration::from_millis(200)),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+
+    // Replay keeps only the newest envelopes within its budget: from before the turn it says
+    // resync, from just before the end it answers.
+    let first = Cursor {
+        epoch: seen[0].epoch.clone(),
+        seq: seen[0].seq - 1,
+    };
+    assert_eq!(engine.since(&Caller::Desktop, &first), Replay::Resync);
+    let last = seen.last().unwrap();
+    let near_end = Cursor {
+        epoch: last.epoch.clone(),
+        seq: last.seq - 1,
+    };
+    assert!(
+        matches!(engine.since(&Caller::Desktop, &near_end), Replay::Events(events) if events.len() == 1)
+    );
+    engine.shutdown();
+}

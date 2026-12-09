@@ -436,7 +436,11 @@ const opSchema = z.discriminatedUnion("op", [
     threadId: z.string(),
     itemId: z.string(),
   }),
-  z.strictObject({ op: z.literal("limits-changed"), limits: limitsSchema }),
+  z.strictObject({
+    op: z.literal("limits-changed"),
+    limits: limitsSchema,
+    removed: z.literal(true).optional(),
+  }),
   z.strictObject({ op: z.literal("agents-changed") }),
 ]);
 
@@ -490,6 +494,7 @@ const envelopeSchema = z.discriminatedUnion("op", [
     ...envelopeBaseSchema.shape,
     op: z.literal("limits-changed"),
     limits: limitsSchema,
+    removed: z.literal(true).optional(),
   }),
   z.strictObject({
     ...envelopeBaseSchema.shape,
@@ -1007,6 +1012,21 @@ test("limits.get and the limits-changed operation match the shapes B5a gives", (
   opSchema.parse(op);
   envelopeSchema.parse({ epoch: "e1", seq: 9, prev: 8, ...op });
   assert.throws(() => opSchema.parse({ op: "limits-changed" }));
+  // An entry that is gone (G6b): `removed`, with the entry only named.
+  const removed = {
+    op: "limits-changed",
+    limits: {
+      agent: "claude",
+      source: "account",
+      accountId: "acc-1",
+      windows: [],
+      stale: false,
+    },
+    removed: true,
+  };
+  opSchema.parse(removed);
+  envelopeSchema.parse({ epoch: "e1", seq: 10, prev: 9, ...removed });
+  assert.throws(() => opSchema.parse({ ...removed, removed: false }));
 
   const raw = JSON.parse(
     readFileSync(

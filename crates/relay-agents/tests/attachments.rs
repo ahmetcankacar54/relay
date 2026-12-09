@@ -217,6 +217,44 @@ fn each_type_is_taken_by_its_bytes_named_by_its_id_and_read_back_whole() {
 }
 
 #[test]
+fn an_image_whose_file_was_replaced_on_disk_is_refused_when_read() {
+    let s = setup();
+    let t = thread(&s.engine, &s.project.id, Agent::Codex);
+    let bytes = images::png(64, 64);
+    let id = add_ok(&s.engine, &t.id, "a.png", &bytes);
+    let path = s.data.join("attachments").join(&t.id).join(&id);
+    let get = || {
+        s.engine
+            .call(&Caller::Desktop, "attachment.get", json!({ "id": id }))
+    };
+    assert!(get().is_ok());
+
+    let text = "This image's file was changed after it was added, so it is not read.";
+    // Larger than any image: refused once the limit is read, not loaded whole.
+    fs::write(&path, vec![0u8; 11 * MIB]).unwrap();
+    refused(get(), ApiCode::Invalid, text);
+    // Another size than was added.
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    refused(get(), ApiCode::Invalid, text);
+    // The file it was added with reads again.
+    fs::write(&path, &bytes).unwrap();
+    assert!(get().is_ok());
+
+    // Read at most the limit of the agent it goes to.
+    let big = s.data.join("big.png");
+    fs::write(&big, vec![0u8; 6 * MIB]).unwrap();
+    let err = relay_agents::images::read_stored(&big, 5 * MIB as u64).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "it is larger than 5 MB");
+    assert_eq!(
+        relay_agents::images::read_stored(&big, 10 * MIB as u64)
+            .unwrap()
+            .len(),
+        6 * MIB
+    );
+}
+
+#[test]
 fn an_image_is_taken_only_when_its_whole_structure_reads() {
     use relay_agents::images::{ImageRefusal, ImageType, check};
 
@@ -257,6 +295,31 @@ fn an_image_is_taken_only_when_its_whole_structure_reads() {
     // descriptor (10).
     bad_code_size[13 + 8 + 10] = 12;
     assert_eq!(check(&bad_code_size), unreadable);
+    // The picture's descriptor (after the header and the extension): its offset, then its own
+    // width and height. A picture larger than the screen, or reaching outside it, is refused.
+    let descriptor = 13 + 8;
+    let with = |at: usize, value: u16| {
+        let mut changed = gif.clone();
+        changed[descriptor + at..descriptor + at + 2].copy_from_slice(&value.to_le_bytes());
+        changed
+    };
+    assert_eq!(check(&with(5, 31)), unreadable, "wider than the screen");
+    assert_eq!(check(&with(7, 21)), unreadable, "taller than the screen");
+    assert_eq!(check(&with(5, 0)), unreadable, "no width of its own");
+    assert_eq!(check(&with(1, 1)), unreadable, "moved past the right edge");
+    assert_eq!(check(&with(3, 1)), unreadable, "moved past the bottom edge");
+    let smaller = {
+        let mut changed = with(5, 10);
+        changed[descriptor + 7..descriptor + 9].copy_from_slice(&5u16.to_le_bytes());
+        changed[descriptor + 1..descriptor + 3].copy_from_slice(&20u16.to_le_bytes());
+        changed[descriptor + 3..descriptor + 5].copy_from_slice(&15u16.to_le_bytes());
+        changed
+    };
+    assert_eq!(
+        kind(&smaller),
+        Ok((ImageType::Gif, 30, 20)),
+        "a smaller picture inside the screen"
+    );
 
     // PNG: IHDR first, an IDAT, IEND last with nothing after it; acTL makes it animated.
     let png = images::png(40, 10);

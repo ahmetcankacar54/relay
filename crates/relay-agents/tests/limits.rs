@@ -244,7 +244,11 @@ fn changes(sub: &Subscription, wait: Duration) -> Vec<(Instant, Limits)> {
         let left = deadline.saturating_duration_since(Instant::now());
         match sub.recv_timeout(left) {
             Ok(env) => {
-                if let Op::LimitsChanged { limits } = env.op {
+                if let Op::LimitsChanged {
+                    limits,
+                    removed: false,
+                } = env.op
+                {
                     out.push((Instant::now(), limits));
                 }
             }
@@ -262,7 +266,10 @@ fn next_change(sub: &Subscription, agent: Agent, account_id: Option<&str>) -> (I
             .checked_duration_since(Instant::now())
             .expect("no limits-changed arrived");
         let env = sub.recv_timeout(left).expect("no limits-changed arrived");
-        if let Op::LimitsChanged { limits } = env.op
+        if let Op::LimitsChanged {
+            limits,
+            removed: false,
+        } = env.op
             && limits.agent == agent
             && limits.account_id.as_deref() == account_id
         {
@@ -684,6 +691,162 @@ fn a_turn_that_hits_a_limit_or_finds_its_account_signed_out_marks_its_entry() {
     let all = limits_get(&s.engine, &Caller::Desktop, false);
     let work = find(&all, Agent::Claude, Some("acct-2"));
     assert_eq!((work.signed_in, work.windows.len()), (Some(false), 0));
+    s.engine.shutdown();
+}
+
+/// The next `limits-changed` that says the entry `(agent, account)` is gone.
+fn next_removal(sub: &Subscription, agent: Agent, account_id: Option<&str>) -> Limits {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("no removal arrived");
+        let env = sub.recv_timeout(left).expect("no removal arrived");
+        if let Op::LimitsChanged {
+            limits,
+            removed: true,
+        } = env.op
+            && limits.agent == agent
+            && limits.account_id.as_deref() == account_id
+        {
+            return limits;
+        }
+    }
+}
+
+/// A provider whose turns wait for a word on `release` before they end as `inner`'s do.
+struct HeldProvider {
+    inner: Arc<CliProvider>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Provider for HeldProvider {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn limits(&self) -> Option<Limits> {
+        self.inner.limits()
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        let _ = self.release.lock().unwrap().recv_timeout(WAIT);
+        self.inner.run_turn(request, sink, stop)
+    }
+}
+
+#[test]
+fn an_entry_that_is_gone_is_said_to_be_gone_and_a_replaced_clis_late_failure_marks_nothing() {
+    let s = setup(clock::<4>);
+    s.engine.set_limits_every(Duration::ZERO);
+    let desk = s.engine.subscribe(Caller::Desktop);
+    s.policy
+        .accounts
+        .lock()
+        .unwrap()
+        .insert("acct-2".to_owned());
+    let phone = s.engine.subscribe(device("phone-1"));
+    // Every entry is sent once.
+    limits_get(&s.engine, &Caller::Desktop, false);
+
+    // An account that is removed: whoever may see it learns that its entry is gone, named only.
+    s.host
+        .list
+        .lock()
+        .unwrap()
+        .retain(|account| account.id != "acct-2");
+    s.engine.accounts_changed(Agent::Claude, None);
+    let gone = next_removal(&desk, Agent::Claude, Some("acct-2"));
+    assert_eq!(
+        gone,
+        Limits::empty(
+            Agent::Claude,
+            LimitSource::Account,
+            Some("acct-2".to_owned())
+        )
+    );
+    next_removal(&phone, Agent::Claude, Some("acct-2"));
+    let all = limits_get(&s.engine, &Caller::Desktop, false);
+    assert!(
+        !keys(&all).contains(&(Agent::Claude, Some("acct-2".to_owned()))),
+        "{all:#?}"
+    );
+
+    // A CLI that is no longer there: its entry is gone too.
+    s.engine.set_provider(Agent::Antigravity, None);
+    next_removal(&desk, Agent::Antigravity, None);
+    let all = limits_get(&s.engine, &Caller::Desktop, false);
+    assert!(!keys(&all).contains(&(Agent::Antigravity, None)));
+
+    // A turn of a Codex CLI that was replaced while it ran fails as signed out: the new CLI's
+    // entry stays as the new CLI says.
+    let dir = tempdir().unwrap();
+    let project = s
+        .engine
+        .call(
+            &Caller::Desktop,
+            "project.add",
+            json!({ "path": dir.path().to_string_lossy() }),
+        )
+        .unwrap()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (release, held) = std::sync::mpsc::channel();
+    let old = Arc::new(HeldProvider {
+        inner: CliProvider::new(Agent::Codex, None),
+        release: Mutex::new(held),
+    });
+    s.engine.set_provider(Agent::Codex, Some(old));
+    let thread = s
+        .engine
+        .call(
+            &Caller::Desktop,
+            "thread.create",
+            json!({ "projectId": project, "agent": "codex", "access": "read" }),
+        )
+        .unwrap()["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            json!({ "id": thread, "clientMsgId": relay_agents::model::new_id(), "text": "fail signed-out" }),
+        )
+        .unwrap();
+    let mut figures = Limits::empty(Agent::Codex, LimitSource::Cli, None);
+    figures.signed_in = Some(true);
+    figures.windows = vec![window("five-hour", 7.0)];
+    figures.as_of = Some(clock::<4>() - 1_000);
+    s.engine.set_provider(
+        Agent::Codex,
+        Some(CliProvider::new(Agent::Codex, Some(figures))),
+    );
+    let _ = release.send(());
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = s
+            .engine
+            .with_store(|store| store.thread(&thread))
+            .unwrap()
+            .unwrap()
+            .state;
+        if state == ThreadState::Failed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn did not fail");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let all = limits_get(&s.engine, &Caller::Desktop, false);
+    let codex = find(&all, Agent::Codex, None);
+    assert_eq!(codex.signed_in, Some(true));
+    assert_eq!(codex.windows, vec![window("five-hour", 7.0)]);
     s.engine.shutdown();
 }
 

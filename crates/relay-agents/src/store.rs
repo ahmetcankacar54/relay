@@ -6,13 +6,15 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use relay_core::clock::now_ms;
 use relay_core::fs_util::{create_new_private, create_private_dir_all, set_mode};
 use relay_core::process_lock::{LockBy, LockInfo, ProcessLock, ProcessLockError};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::model::{
     AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
@@ -243,7 +245,33 @@ pub struct Store {
     write_delay_ms: AtomicU64,
     // Declared before `_lock` so SQLite closes before `owner.lock` is released.
     conn: Mutex<Connection>,
+    /// A read-only connection of its own for `search` ([`Store::searcher`]).
+    searcher: Searcher,
     _lock: LockGuard,
+}
+
+/// Searches the store over a read-only connection of its own: a search reads beside the writes
+/// (the database is in WAL mode) and needs neither the store's connection nor the engine's lock.
+#[derive(Clone)]
+pub struct Searcher {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Searcher {
+    /// The titles and messages holding `query`, as [`Store::search`] answers them.
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        phone_only: bool,
+        hidden: &[String],
+    ) -> Result<SearchHits, StoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let hits = search_in(&tx, query, limit, phone_only, hidden)?;
+        tx.commit()?;
+        Ok(hits)
+    }
 }
 
 impl Store {
@@ -281,6 +309,10 @@ impl Store {
 
         migrate(&mut conn, clock())?;
         tighten_sqlite_sidecars(&db_path)?;
+        let reader = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
 
         Ok(Store {
             dir: dir.to_path_buf(),
@@ -289,6 +321,9 @@ impl Store {
             step_faults: FaultHook::default(),
             write_delay_ms: AtomicU64::new(0),
             conn: Mutex::new(conn),
+            searcher: Searcher {
+                conn: Arc::new(Mutex::new(reader)),
+            },
             _lock: lock,
         })
     }
@@ -1297,72 +1332,87 @@ impl Store {
         phone_only: bool,
         hidden: &[String],
     ) -> Result<SearchHits, StoreError> {
-        let needle = searchable(query);
-        if needle.is_empty() || limit == 0 {
-            return Ok(SearchHits::default());
-        }
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let hidden = serde_json::to_string(hidden)?;
-        self.with_tx(TransactionBehavior::Deferred, |tx| {
-            let threads = {
-                let mut stmt = tx.prepare(
-                    "SELECT t.id
-                     FROM threads t
-                     JOIN projects p ON p.id = t.project_id
-                     WHERE instr(t.title_search, ?1) > 0
-                       AND (?2 = 0 OR p.phone = 1)
-                       AND t.id NOT IN (SELECT value FROM json_each(?3))
-                     ORDER BY t.updated_at DESC, t.rowid DESC
-                     LIMIT ?4",
-                )?;
-                let rows = stmt.query_map(params![needle, phone_only, hidden, limit], |row| {
-                    row.get::<_, String>(0)
-                })?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            if needle.chars().count() < MIN_MESSAGE_QUERY_CHARS {
-                return Ok(SearchHits {
-                    threads,
-                    messages: Vec::new(),
-                });
-            }
-            // The threads the asker may see are read once; each match is checked against them
-            // by its row number's thread alone, and only the answered items are read.
-            let mut stmt = tx.prepare(
-                "SELECT i.thread_id, i.id, i.kind_json, i.created_at
-                 FROM search_text s
-                 JOIN search_items m ON m.id = s.rowid
-                 JOIN items i ON i.id = m.item_id
-                 WHERE search_text MATCH ?1
-                   AND m.thread_id IN (
-                       SELECT t.id
-                       FROM threads t
-                       JOIN projects p ON p.id = t.project_id
-                       WHERE (?2 = 0 OR p.phone = 1)
-                         AND t.id NOT IN (SELECT value FROM json_each(?3))
-                   )
-                 ORDER BY s.rowid DESC
-                 LIMIT ?4",
-            )?;
-            let mut rows = stmt.query(params![fts_phrase(&needle), phone_only, hidden, limit])?;
-            let mut messages = Vec::new();
-            while let Some(row) = rows.next()? {
-                let kind_json: String = row.get(2)?;
-                let kind: ItemKind = serde_json::from_str(&kind_json)?;
-                messages.push(MessageHit {
-                    thread_id: row.get(0)?,
-                    item_id: row.get(1)?,
-                    snippet: snippet_around(item_text(&kind).unwrap_or_default(), &needle),
-                    at: row.get(3)?,
-                });
-            }
-            Ok(SearchHits { threads, messages })
-        })
+        self.searcher.search(query, limit, phone_only, hidden)
+    }
+
+    /// The read-only connection `search` runs on, to search without holding the store: a
+    /// search that is under way when the store closes still ends normally.
+    pub fn searcher(&self) -> Searcher {
+        self.searcher.clone()
     }
 
     fn thread_attachments_dir(&self, thread_id: &str) -> PathBuf {
         self.dir.join("attachments").join(thread_id)
     }
+}
+
+/// The body of [`Store::search`], in the transaction `tx` (deferred, so it only reads).
+fn search_in(
+    tx: &Transaction<'_>,
+    query: &str,
+    limit: usize,
+    phone_only: bool,
+    hidden: &[String],
+) -> Result<SearchHits, StoreError> {
+    let needle = searchable(query);
+    if needle.is_empty() || limit == 0 {
+        return Ok(SearchHits::default());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let hidden = serde_json::to_string(hidden)?;
+    let threads = {
+        let mut stmt = tx.prepare(
+            "SELECT t.id
+             FROM threads t
+             JOIN projects p ON p.id = t.project_id
+             WHERE instr(t.title_search, ?1) > 0
+               AND (?2 = 0 OR p.phone = 1)
+               AND t.id NOT IN (SELECT value FROM json_each(?3))
+             ORDER BY t.updated_at DESC, t.rowid DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![needle, phone_only, hidden, limit], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if needle.chars().count() < MIN_MESSAGE_QUERY_CHARS {
+        return Ok(SearchHits {
+            threads,
+            messages: Vec::new(),
+        });
+    }
+    // The threads the asker may see are read once; each match is checked against them
+    // by its row number's thread alone, and only the answered items are read.
+    let mut stmt = tx.prepare(
+        "SELECT i.thread_id, i.id, i.kind_json, i.created_at
+         FROM search_text s
+         JOIN search_items m ON m.id = s.rowid
+         JOIN items i ON i.id = m.item_id
+         WHERE search_text MATCH ?1
+           AND m.thread_id IN (
+               SELECT t.id
+               FROM threads t
+               JOIN projects p ON p.id = t.project_id
+               WHERE (?2 = 0 OR p.phone = 1)
+                 AND t.id NOT IN (SELECT value FROM json_each(?3))
+           )
+         ORDER BY s.rowid DESC
+         LIMIT ?4",
+    )?;
+    let mut rows = stmt.query(params![fts_phrase(&needle), phone_only, hidden, limit])?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind_json: String = row.get(2)?;
+        let kind: ItemKind = serde_json::from_str(&kind_json)?;
+        messages.push(MessageHit {
+            thread_id: row.get(0)?,
+            item_id: row.get(1)?,
+            snippet: snippet_around(item_text(&kind).unwrap_or_default(), &needle),
+            at: row.get(3)?,
+        });
+    }
+    Ok(SearchHits { threads, messages })
 }
 
 fn migrate(conn: &mut Connection, now: i64) -> Result<(), StoreError> {

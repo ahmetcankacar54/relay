@@ -37,6 +37,63 @@ pub(crate) fn join_until(handles: impl IntoIterator<Item = JoinHandle<()>>, dead
     }
 }
 
+/// The bytes of the messages a reader has handed to a turn and the turn has not taken yet, held
+/// to a budget: past it, the reader waits (which holds the CLI back through its pipe) until the
+/// turn takes some, or the turn is over. One message larger than the budget still goes when
+/// nothing else is held.
+#[derive(Clone, Default)]
+pub(crate) struct HeldBytes(Arc<HeldInner>);
+
+#[derive(Default)]
+struct HeldInner {
+    held: std::sync::atomic::AtomicUsize,
+    /// The turn takes nothing more: a reader waiting for room gives up.
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl HeldBytes {
+    /// Waits until `size` more bytes fit in `budget`, then counts them. False, counting nothing,
+    /// when the turn is over ([`HeldBytes::close`]) or `give_up` says so first.
+    pub(crate) fn reserve(&self, size: usize, budget: usize, give_up: impl Fn() -> bool) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.0.closed.load(Ordering::Acquire) || give_up() {
+                return false;
+            }
+            let held = self.0.held.load(Ordering::Acquire);
+            if held == 0 || held.saturating_add(size) <= budget {
+                self.0.held.fetch_add(size, Ordering::AcqRel);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The turn took `size` bytes.
+    pub(crate) fn release(&self, size: usize) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .0
+            .held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(size))
+            });
+    }
+
+    /// The turn takes nothing more.
+    pub(crate) fn close(&self) {
+        self.0
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The bytes held now.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.0.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Appends `chunk` to a provider's own copy of streamed text, kept only up to `max` bytes (what
 /// the engine keeps of an item): `cut` is set once something was left out.
 pub(crate) fn push_kept(buf: &mut String, cut: &mut bool, chunk: &str, max: usize) {
@@ -284,6 +341,40 @@ pub fn installed(env: &Env, options: InstalledOptions) -> HashMap<Agent, Arc<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_bytes_wait_for_room_and_give_up_when_the_turn_is_over() {
+        let held = HeldBytes::default();
+        // Nothing held: even a message over the budget goes.
+        assert!(held.reserve(30, 20, || false));
+        held.release(30);
+        assert!(held.reserve(15, 20, || false));
+        assert_eq!(held.held(), 15);
+
+        // Past the budget, the reader waits until the turn takes some.
+        let reader = {
+            let held = held.clone();
+            std::thread::spawn(move || held.reserve(10, 20, || false))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reader.is_finished(), "the reader did not wait");
+        held.release(15);
+        assert!(reader.join().unwrap());
+        assert_eq!(held.held(), 10);
+
+        // A reader waiting when the turn is over gives up, counting nothing.
+        let reader = {
+            let held = held.clone();
+            std::thread::spawn(move || held.reserve(15, 20, || false))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reader.is_finished());
+        held.close();
+        assert!(!reader.join().unwrap());
+        assert_eq!(held.held(), 10);
+        assert!(!held.reserve(1, 20, || false));
+        assert!(!HeldBytes::default().reserve(1, 20, || true));
+    }
 
     #[test]
     fn provider_env_prepends_exe_dir_and_usual_places_deduplicated_and_drops_foreign_keys() {

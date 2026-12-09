@@ -37,7 +37,7 @@ use crate::provider::{
 use crate::providers::diff::{
     REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file,
 };
-use crate::providers::{READER_WAIT, claude_env, join_until, push_kept};
+use crate::providers::{HeldBytes, READER_WAIT, claude_env, join_until, push_kept};
 
 /// Polling interval inside the turn loop for stdout lines, replies, and stop.
 const LOOP_POLL: Duration = Duration::from_millis(15);
@@ -61,6 +61,9 @@ const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Lines read from `claude`'s stdout and not yet handled. A reader that is this far ahead waits,
 /// which holds `claude` back through its pipe.
 const STDOUT_QUEUE: usize = 256;
+/// The most bytes of lines read from `claude`'s stdout and not yet handled; the reader waits past
+/// it too. One line larger than this (up to [`MAX_LINE_BYTES`]) still goes when nothing else waits.
+const STDOUT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 /// How much of a tool call's streamed input is kept to read it once complete (as much as one
 /// line may hold). A longer input is shown cut, from its start.
 const INPUT_JSON_KEEP: usize = MAX_LINE_BYTES;
@@ -429,8 +432,13 @@ impl Provider for ClaudeProvider {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StdoutMsg>(STDOUT_QUEUE);
-        let stdout_handle = thread::spawn(move || read_stdout_lines(stdout, stdout_tx));
+        let (stdout_tx, rx) = mpsc::sync_channel::<StdoutMsg>(STDOUT_QUEUE);
+        let held = HeldBytes::default();
+        let stdout_rx = StdoutInbox {
+            rx,
+            held: held.clone(),
+        };
+        let stdout_handle = thread::spawn(move || read_stdout_lines(stdout, stdout_tx, held));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_sink = Arc::clone(&stderr_tail);
         let stderr_handle = thread::spawn(move || drain_stderr(stderr, stderr_sink));
@@ -687,11 +695,14 @@ fn user_message_line(request: &TurnRequest) -> Result<String, Failure> {
         content.push(json!({ "type": "text", "text": request.text }));
     }
     for file in &request.files {
-        let bytes = std::fs::read(&file.path).map_err(|err| Failure {
-            class: FailureClass::Validation,
-            text: format!("Could not read the image {}: {err}.", file.name),
-            resets_at: None,
-        })?;
+        let bytes =
+            crate::images::read_stored(&file.path, CLAUDE_IMAGE_MAX_BYTES).map_err(|err| {
+                Failure {
+                    class: FailureClass::Validation,
+                    text: format!("Could not read the image {}: {err}.", file.name),
+                    resets_at: None,
+                }
+            })?;
         let Some(kind) = crate::images::detect(&bytes) else {
             return Err(Failure {
                 class: FailureClass::Validation,
@@ -756,7 +767,8 @@ fn wait_or_end(child: &mut Child, stop: &Stop, grace: Duration) {
 
 /// After the process group has ended: stops reading `claude`'s output (a reader waiting on a full
 /// queue gives up at once) and waits for the readers at most [`READER_WAIT`].
-fn release_readers(stdout_rx: mpsc::Receiver<StdoutMsg>, readers: Vec<JoinHandle<()>>) {
+fn release_readers(stdout_rx: StdoutInbox, readers: Vec<JoinHandle<()>>) {
+    stdout_rx.held.close();
     drop(stdout_rx);
     join_until(readers, Instant::now() + READER_WAIT);
 }
@@ -766,7 +778,38 @@ enum StdoutMsg {
     Eof,
 }
 
-fn read_stdout_lines(stdout: Option<std::process::ChildStdout>, tx: mpsc::SyncSender<StdoutMsg>) {
+/// The turn's end of the lines read from `claude`'s stdout: at most [`STDOUT_QUEUE`] lines and
+/// [`STDOUT_QUEUE_BYTES`] bytes are read ahead of the one handled.
+struct StdoutInbox {
+    rx: mpsc::Receiver<StdoutMsg>,
+    held: HeldBytes,
+}
+
+impl StdoutInbox {
+    fn took(&self, msg: &StdoutMsg) {
+        if let StdoutMsg::Line(line) = msg {
+            self.held.release(line.len());
+        }
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> Result<StdoutMsg, RecvTimeoutError> {
+        let msg = self.rx.recv_timeout(wait)?;
+        self.took(&msg);
+        Ok(msg)
+    }
+
+    fn try_recv(&self) -> Result<StdoutMsg, TryRecvError> {
+        let msg = self.rx.try_recv()?;
+        self.took(&msg);
+        Ok(msg)
+    }
+}
+
+fn read_stdout_lines(
+    stdout: Option<std::process::ChildStdout>,
+    tx: mpsc::SyncSender<StdoutMsg>,
+    held: HeldBytes,
+) {
     let Some(stdout) = stdout else {
         let _ = tx.send(StdoutMsg::Eof);
         return;
@@ -815,7 +858,10 @@ fn read_stdout_lines(stdout: Option<std::process::ChildStdout>, tx: mpsc::SyncSe
                 buf.pop();
             }
             let line = String::from_utf8_lossy(&buf).into_owned();
-            if tx.send(StdoutMsg::Line(line)).is_err() {
+            // Past the bytes read ahead, the reader waits, which holds `claude` back.
+            if !held.reserve(line.len(), STDOUT_QUEUE_BYTES, || false)
+                || tx.send(StdoutMsg::Line(line)).is_err()
+            {
                 return;
             }
         }

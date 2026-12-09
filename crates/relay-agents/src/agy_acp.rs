@@ -19,8 +19,8 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::process::Child;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,15 @@ const TITLE: usize = 120;
 const MESSAGES: usize = 60;
 /// How long one message of a transcript may be, in characters.
 const MESSAGE: usize = 12_000;
+/// The longest line of the agent's output that is read; a longer one ends the reading, as if
+/// the agent had gone.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+/// How many messages of the agent's are read ahead of the one handled. A reader this far ahead
+/// waits, which holds the agent back through its pipe.
+const READ_AHEAD: usize = 64;
+/// How many messages to the agent may wait to be written. A write past it fails, as to an agent
+/// that no longer reads.
+const WRITE_AHEAD: usize = 64;
 
 /// Why a request got no result.
 enum Failed {
@@ -70,7 +79,9 @@ enum Failed {
 /// The agent's process and the two ends of the conversation with it.
 struct Agent {
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// The lines for the thread that writes them to the agent's input, in order; dropping it
+    /// closes that input once they are written.
+    outgoing: Option<SyncSender<Vec<u8>>>,
     /// Every JSON message the agent prints, in order; closed when its output ends.
     incoming: Receiver<Value>,
     /// The end of what it printed as errors.
@@ -122,15 +133,39 @@ impl Agent {
             end(&mut child);
             return None;
         };
-        let (send, incoming) = channel();
+        let (send, incoming) = sync_channel(READ_AHEAD);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match (&mut reader)
+                    .take(MAX_LINE as u64 + 1)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                // A line longer than any message is not read on: the agent counts as gone.
+                if line.len() > MAX_LINE {
+                    break;
+                }
                 // Anything that is not a message (a banner, a log line) is not for us.
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
                 if send.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        // Written on a thread of its own, so a write to an agent that stopped reading holds
+        // nobody: a call's time limit covers its write, and ending the agent ends the write.
+        let (outgoing, lines) = sync_channel::<Vec<u8>>(WRITE_AHEAD);
+        std::thread::spawn(move || {
+            let mut stdin = stdin;
+            for line in lines {
+                if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
                     break;
                 }
             }
@@ -153,21 +188,25 @@ impl Agent {
         });
         Some(Agent {
             child,
-            stdin: Some(stdin),
+            outgoing: Some(outgoing),
             incoming,
             errors,
             next_id: 0,
         })
     }
 
-    /// Writes one message as one line. False when the agent no longer reads.
+    /// Hands one message, as one line, to the thread that writes it; it does not wait for the
+    /// write. False when the agent no longer reads, or has [`WRITE_AHEAD`] messages unread.
     fn write(&mut self, message: &Value) -> bool {
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(outgoing) = self.outgoing.as_ref() else {
             return false;
         };
-        let mut line = message.to_string();
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+        let mut line = message.to_string().into_bytes();
+        line.push(b'\n');
+        match outgoing.try_send(line) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        }
     }
 
     /// Sends a request and waits for its result. Everything else the agent sends meanwhile
@@ -263,7 +302,7 @@ impl Agent {
     /// Lets the agent exit by itself for a moment, so that it can finish writing the
     /// conversation down, then ends it and everything it started.
     fn finish(mut self) {
-        drop(self.stdin.take());
+        drop(self.outgoing.take());
         let deadline = Instant::now() + GOODBYE;
         while Instant::now() < deadline && !matches!(self.child.try_wait(), Ok(Some(_))) {
             std::thread::sleep(Duration::from_millis(25));
@@ -615,7 +654,8 @@ impl Reader {
             let _ = std::fs::remove_dir_all(&dir);
             return None;
         };
-        match agent.greet(Some(READING), &|| false) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match agent.greet(Some(left), &|| false) {
             Ok(can) => Some(Reader {
                 agent,
                 can,
@@ -959,4 +999,88 @@ pub(crate) fn transcript_last(
     reader.close(loaded.is_ok());
     loaded.ok()?;
     Some(replay.messages())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A stand-in `agy` running `body` (Python), written to `dir` and runnable when this returns.
+    fn stand_in(dir: &Path, body: &str) -> PathBuf {
+        let exe = dir.join("agy");
+        let script = format!(
+            "#!/usr/bin/env python3\nimport json, sys, time\nif sys.argv[1:] == ['ready']:\n    sys.exit(0)\n{body}"
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process another test starts at the moment the file is written may hold it open for
+        // writing until it runs its own program ("text file busy"): wait until it can be run.
+        for _ in 0..100 {
+            match std::process::Command::new(&exe).arg("ready").status() {
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        exe
+    }
+
+    fn env() -> Env {
+        Env::from([(
+            "PATH".to_owned(),
+            "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_owned(),
+        )])
+    }
+
+    #[test]
+    fn a_call_to_an_agent_that_stopped_reading_ends_at_its_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Thousands of requests that each want an answer, and not one line of them read: the
+        // answers fill its input.
+        let exe = stand_in(
+            dir.path(),
+            "for i in range(5000):\n    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': 'fs/read_text_file', 'params': {}}) + '\\n')\nsys.stdout.flush()\ntime.sleep(60)\n",
+        );
+        let mut agent = Agent::spawn(&exe, &["acp".to_owned()], dir.path(), env()).unwrap();
+        let started = Instant::now();
+        let answered = agent.call(
+            "session/list",
+            json!({}),
+            Some(Duration::from_secs(1)),
+            &|| false,
+            &mut |agent, message| agent.decline(message),
+        );
+        assert!(matches!(answered, Err(Failed::Stopped)));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        agent.kill();
+    }
+
+    #[test]
+    fn a_line_longer_than_any_message_ends_the_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = stand_in(
+            dir.path(),
+            &format!(
+                "sys.stdout.write('x' * {})\nsys.stdout.flush()\ntime.sleep(60)\n",
+                MAX_LINE + 10
+            ),
+        );
+        let mut agent = Agent::spawn(&exe, &["acp".to_owned()], dir.path(), env()).unwrap();
+        let answered = agent.call(
+            "session/list",
+            json!({}),
+            Some(Duration::from_secs(30)),
+            &|| false,
+            &mut |agent, message| agent.decline(message),
+        );
+        assert!(matches!(answered, Err(Failed::Gone)));
+        agent.kill();
+    }
 }
