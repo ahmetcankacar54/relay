@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 4,
-                supported: 3
+                found: 5,
+                supported: 4
             }
         ),
         "unexpected error: {err:?}"
@@ -246,6 +246,19 @@ const OLD_ATTACHMENTS: &str = "
                ('m-queued', 't1', 3, 'and this', '[\"a-queued\",\"a-sent\"]', '{\"access\":\"ask\"}', 'queued', 4);
 ";
 
+/// Items of a store of schema version 1 to 3: the owner's message, a tool call and the agent's
+/// answer, all holding "needle"; only the two messages are searched.
+const OLD_ITEMS: &str = r#"
+    INSERT INTO items (thread_id, seq, id, turn, status, kind_type, kind_json, created_at, updated_at)
+    VALUES
+        ('t1', 1, 'i-user', 1, 'completed', 'user-message',
+         '{"type":"user-message","text":"Where is the Ünïcode NEEDLE?","attachments":[]}', 10, 10),
+        ('t1', 2, 'i-tool', 1, 'completed', 'tool-call',
+         '{"type":"tool-call","tool":"command","title":"grep needle","truncated":false,"diffs":[]}', 11, 11),
+        ('t1', 3, 'i-agent', 1, 'completed', 'assistant-message',
+         '{"type":"assistant-message","text":"Found the needle.","truncated":false}', 12, 12);
+"#;
+
 fn write_old_store(dir: &Path, version: i64) {
     fs::create_dir_all(dir).unwrap();
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
@@ -260,6 +273,28 @@ fn write_old_store(dir: &Path, version: i64) {
         .unwrap();
     }
     db.execute_batch(OLD_ATTACHMENTS).unwrap();
+    db.execute_batch(OLD_ITEMS).unwrap();
+    if version >= 3 {
+        db.execute_batch(
+            "ALTER TABLE attachments ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE attachments ADD COLUMN device TEXT;
+             CREATE TABLE message_attachments (
+                 message_id    TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                 attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+                 PRIMARY KEY (message_id, attachment_id)
+             );
+             CREATE INDEX idx_message_attachments_attachment
+                 ON message_attachments(attachment_id);
+             INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+                 SELECT m.id, j.value
+                 FROM messages m, json_each(m.attachments_json) j
+                 WHERE m.state != 'removed'
+                   AND j.value IN (SELECT a.id FROM attachments a WHERE a.thread_id = m.thread_id);
+             UPDATE attachments SET created_at = 1760000000000;
+             UPDATE meta SET value = '3' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+    }
     drop(db);
     for id in ["a-sent", "a-queued", "a-free", "a-removed"] {
         let folder = dir.join("attachments").join("t1");
@@ -270,7 +305,7 @@ fn write_old_store(dir: &Path, version: i64) {
 
 #[test]
 fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let tmp = tempdir().unwrap();
         let dir = tmp.path().join(format!("v{version}"));
         write_old_store(&dir, version);
@@ -306,6 +341,20 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
         assert!(store.attachment_unsent("a-queued").unwrap());
         assert!(!store.attachment_unsent("a-sent").unwrap());
         store.remove_attachment("a-queued").unwrap();
+
+        // Earlier titles and messages are found: the messages newest first, the tool call never.
+        let hits = store.search("NEEDLE", 50, false, &[]).unwrap();
+        let found: Vec<&str> = hits.messages.iter().map(|m| m.item_id.as_str()).collect();
+        assert_eq!(found, vec!["i-agent", "i-user"], "version {version}");
+        assert_eq!(hits.messages[1].snippet, "Where is the Ünïcode NEEDLE?");
+        assert_eq!(hits.messages[1].at, 10);
+        assert!(hits.threads.is_empty());
+        let hits = store.search("ÜNÏCODE", 50, false, &[]).unwrap();
+        assert_eq!(hits.messages.len(), 1);
+        assert_eq!(
+            store.search("old thr", 50, false, &[]).unwrap().threads,
+            vec!["t1"]
+        );
         drop(store);
 
         let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
@@ -316,12 +365,12 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "3");
+        assert_eq!(found, "4");
     }
 }
 
 #[test]
-fn a_store_written_by_schema_version_1_opens_and_is_moved_to_version_2() {
+fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("v1");
     fs::create_dir_all(&dir).unwrap();
@@ -366,7 +415,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_version_2() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, "4");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).

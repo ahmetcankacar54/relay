@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use relay_agents::api::{
     AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, LimitsGetAnswer,
-    ThreadImportAnswer,
+    SearchAnswer, SearchMessage, ThreadImportAnswer, ThreadOpenAnswer,
 };
 use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
@@ -62,6 +62,8 @@ struct WireSamples {
     external_list: ExternalListAnswer,
     thread_import: ThreadImportAnswer,
     limits_get: LimitsGetAnswer,
+    search: SearchAnswer,
+    thread_open_around: ThreadOpenAnswer,
 }
 
 /// A `limits.get` answer: a Claude account with both windows and a hit naming its renewal, a
@@ -474,6 +476,34 @@ fn samples() -> WireSamples {
         })
         .collect();
 
+    // `search`: a title, and two messages newest first, each with its snippet on one line.
+    let search = SearchAnswer {
+        threads: vec![thread_full.id.clone()],
+        messages: vec![
+            SearchMessage {
+                thread_id: thread_full.id.clone(),
+                item_id: items[1].id.clone(),
+                snippet: "Streaming the answer: the needle is in src/lib.rs".to_string(),
+                at: items[1].created_at,
+            },
+            SearchMessage {
+                thread_id: thread_minimal.id.clone(),
+                item_id: "eeee0000ffff00001111000022220001".to_string(),
+                snippet: "where is the needle? 100% sure it was here_".to_string(),
+                at: 1_750_000_002_500,
+            },
+        ],
+    };
+    // `thread.open { around }`: the page that holds the match, with more on either side.
+    let thread_open_around = ThreadOpenAnswer {
+        thread: thread_full.clone(),
+        items: items[..2].to_vec(),
+        queued: vec![],
+        more: true,
+        more_after: true,
+        cursor: cursor.clone(),
+    };
+
     WireSamples {
         agents: vec![Agent::Claude, Agent::Codex, Agent::Antigravity],
         access_modes: vec![
@@ -628,6 +658,8 @@ fn samples() -> WireSamples {
             },
         },
         limits_get: limits_sample(),
+        search,
+        thread_open_around,
     }
 }
 
@@ -751,6 +783,12 @@ fn wire_samples_match_fixture_and_round_trip() {
         vec!["agent", "source", "windows", "stale"]
     );
     assert_eq!(tree["limitsGet"]["limits"][2]["source"], "cli");
+    // `search` and a page around a match; a page always says whether later items exist.
+    assert_eq!(
+        tree["search"]["messages"][0]["itemId"],
+        tree["items"][1]["id"]
+    );
+    assert_eq!(tree["threadOpenAround"]["moreAfter"], true);
     let weekly = tree["limitsGet"]["limits"][0]["windows"][1]
         .as_object()
         .unwrap();

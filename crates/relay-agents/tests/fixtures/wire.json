@@ -1061,5 +1061,86 @@
         }
       }
     ]
+  },
+  "search": {
+    "threads": [
+      "11111111222222223333333344444444"
+    ],
+    "messages": [
+      {
+        "threadId": "11111111222222223333333344444444",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0002",
+        "snippet": "Streaming the answer: the needle is in src/lib.rs",
+        "at": 1750000010100
+      },
+      {
+        "threadId": "55555555666666667777777788888888",
+        "itemId": "eeee0000ffff00001111000022220001",
+        "snippet": "where is the needle? 100% sure it was here_",
+        "at": 1750000002500
+      }
+    ]
+  },
+  "threadOpenAround": {
+    "thread": {
+      "id": "11111111222222223333333344444444",
+      "projectId": "0123456789abcdef0123456789abcdef",
+      "agent": "claude",
+      "accountId": "acct-1",
+      "accountName": "Personal",
+      "nativeId": "sess_abc123",
+      "title": "Refactor store",
+      "model": "claude-sonnet-4-5",
+      "effort": "high",
+      "access": "edit",
+      "state": "waiting-approval",
+      "unread": true,
+      "pinned": true,
+      "archived": false,
+      "error": {
+        "class": "usage-limit",
+        "text": "Rate limit reached",
+        "resetsAt": 1760000000000
+      },
+      "turn": 3,
+      "createdAt": 1750000001000,
+      "updatedAt": 1750000009000
+    },
+    "items": [
+      {
+        "id": "aaaa0000bbbb0000cccc0000dddd0001",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 1,
+        "turn": 1,
+        "status": "completed",
+        "type": "user-message",
+        "text": "Please run the test suite",
+        "attachments": [
+          "att001"
+        ],
+        "clientMsgId": "msg001",
+        "createdAt": 1750000010000,
+        "updatedAt": 1750000010050
+      },
+      {
+        "id": "aaaa0000bbbb0000cccc0000dddd0002",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 2,
+        "turn": 1,
+        "status": "in-progress",
+        "type": "user-message",
+        "text": "Follow-up without client id",
+        "attachments": [],
+        "createdAt": 1750000010100,
+        "updatedAt": 1750000010150
+      }
+    ],
+    "queued": [],
+    "more": true,
+    "moreAfter": true,
+    "cursor": {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 42
+    }
   }
 }

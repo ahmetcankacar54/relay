@@ -1,11 +1,12 @@
 //! The local sessions engine (`relay-agents`): started once from boot, pushed to the main
 //! window in batches, and ended cleanly at quit or data reset. It also keeps the Mac awake while
-//! an agent works ([`crate::services::keep_awake`]) and runs the Codex and Antigravity CLIs the
-//! owner chose in Settings.
+//! an agent works ([`crate::services::keep_awake`]), runs the Codex and Antigravity CLIs the
+//! owner chose in Settings, and raises the sessions' notifications from the same stream
+//! ([`crate::services::session_notices`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use relay_agents::accounts::AccountUsageView;
 use relay_agents::engine::{Accounts, DefaultPolicy, Engine, Subscription, SubscriptionEnded};
 use relay_agents::env::Env;
-use relay_agents::model::{Agent, Caller};
+use relay_agents::model::{Agent, Caller, Envelope, Thread};
 use relay_agents::provider::Provider;
 use relay_agents::providers::cli::{CliPathRefusal, VERSION_WAIT, check_cli_path, cli_version};
 use relay_agents::providers::{
@@ -33,7 +34,8 @@ use serde_json::{Map, Value, json};
 use crate::i18n::say;
 use crate::ipc::OrMessage;
 use crate::services::desktop_lock::profile_locks;
-use crate::services::keep_awake;
+use crate::services::keep_awake::{self, SystemClock};
+use crate::services::session_notices::{NoticeHost, NoticeKind, SessionNotices};
 use crate::state::{STATE, lock};
 
 /// Step delay for `FakeProvider` when `RELAY_SESSIONS_FAKE` is enabled.
@@ -276,13 +278,43 @@ fn open_engine_from(
     .map_err(|error| error.to_string())
 }
 
-fn forward_loop(engine: &Engine, mut sub: Subscription, mut emit: impl FnMut(Value)) {
+/// The subscription the forwarder reads, which the main window's page is: its `thread.focus`
+/// tells what that subscription has in view. 0 while there is none.
+static FORWARDER_SUBSCRIPTION: AtomicU64 = AtomicU64::new(0);
+
+/// The subscription the page's calls come from ([`Engine::call_from`]), while one is read.
+pub fn forwarder_subscription() -> Option<u64> {
+    match FORWARDER_SUBSCRIPTION.load(Ordering::Acquire) {
+        0 => None,
+        id => Some(id),
+    }
+}
+
+/// What the forwarder tells besides the page: the subscription it reads from now on, each batch
+/// it forwards, and that it had to start again from a snapshot (it fell behind).
+trait ForwardWatch {
+    fn subscribed(&mut self, _sub: &Subscription) {}
+    fn batch(&mut self, _engine: &Engine, _batch: &[Envelope]) {}
+    fn resynced(&mut self, _engine: &Engine) {}
+}
+
+impl ForwardWatch for () {}
+
+fn forward_loop(
+    engine: &Engine,
+    mut sub: Subscription,
+    mut emit: impl FnMut(Value),
+    watch: &mut impl ForwardWatch,
+) {
+    watch.subscribed(&sub);
     loop {
         let first = match sub.recv() {
             Ok(env) => env,
             Err(SubscriptionEnded::Lagged) => {
                 sub = engine.subscribe(Caller::Desktop);
+                watch.subscribed(&sub);
                 emit(json!({ "resync": true }));
+                watch.resynced(engine);
                 continue;
             }
             Err(SubscriptionEnded::Closed) => break,
@@ -297,6 +329,65 @@ fn forward_loop(engine: &Engine, mut sub: Subscription, mut emit: impl FnMut(Val
         }
         if let Ok(value) = serde_json::to_value(&batch) {
             emit(value);
+        }
+        watch.batch(engine, &batch);
+    }
+}
+
+/// Every thread as the desktop sees it now, archived ones included.
+fn snapshot(engine: &Engine) -> Option<Vec<Thread>> {
+    let answer = engine
+        .call(&Caller::Desktop, "state.get", json!({ "archived": true }))
+        .ok()?;
+    serde_json::from_value(answer.get("threads")?.clone()).ok()
+}
+
+/// The app's side of the sessions' notifications: the switches as saved now, the main window in
+/// front with the thread in view, and the app's notification service.
+struct AppNoticeHost<'a> {
+    engine: &'a Engine,
+}
+
+impl NoticeHost for AppNoticeHost<'_> {
+    fn choices(&self) -> relay_core::shared::session_settings::SessionNotifyChoices {
+        session_settings(STATE.settings().sessions.as_ref()).notify
+    }
+
+    fn in_view(&self, thread_id: &str) -> bool {
+        crate::windows::main::is_front() && self.engine.in_focus(thread_id)
+    }
+
+    fn kind_text(&self, kind: NoticeKind) -> String {
+        say(kind.message_id())
+    }
+
+    fn untitled(&self) -> String {
+        say("sessions.untitled")
+    }
+
+    fn post(&self, title: String, body: String, action: String) {
+        crate::services::notifications::show(title, body, Some(&action));
+    }
+}
+
+/// The forwarder of the running app: it tells which subscription the page is, and raises the
+/// notifications.
+struct AppWatch {
+    notices: SessionNotices<SystemClock>,
+}
+
+impl ForwardWatch for AppWatch {
+    fn subscribed(&mut self, sub: &Subscription) {
+        FORWARDER_SUBSCRIPTION.store(sub.id(), Ordering::Release);
+    }
+
+    fn batch(&mut self, engine: &Engine, batch: &[Envelope]) {
+        self.notices.observe(&AppNoticeHost { engine }, batch);
+    }
+
+    fn resynced(&mut self, engine: &Engine) {
+        if let Some(threads) = snapshot(engine) {
+            self.notices.resync(&AppNoticeHost { engine }, &threads);
         }
     }
 }
@@ -338,11 +429,16 @@ pub fn start() {
     keep_awake::set_enabled(choices.keep_awake);
     engine.set_activity_listener(Arc::new(keep_awake::activity));
     let sub = engine.subscribe(Caller::Desktop);
+    // The threads as they are once the stream is read: nothing is raised for them.
+    let mut notices = SessionNotices::new(SystemClock);
+    notices.seed(&snapshot(&engine).unwrap_or_default());
+    let mut watch = AppWatch { notices };
     let thread_engine = Arc::clone(&engine);
     let forwarder = match std::thread::Builder::new()
         .name("relay-sessions".into())
         .spawn(move || {
-            forward_loop(&thread_engine, sub, crate::events::sessions);
+            forward_loop(&thread_engine, sub, crate::events::sessions, &mut watch);
+            FORWARDER_SUBSCRIPTION.store(0, Ordering::Release);
         }) {
         Ok(handle) => Some(handle),
         Err(error) => {
@@ -676,7 +772,7 @@ mod tests {
         engine.shutdown();
 
         let mut batches = Vec::new();
-        forward_loop(&engine, sub, |batch| batches.push(batch));
+        forward_loop(&engine, sub, |batch| batches.push(batch), &mut ());
 
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].as_array().unwrap().len(), MAX_BATCH);
@@ -720,10 +816,18 @@ mod tests {
         let batches = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&batches);
         let thread_engine = Arc::clone(&engine);
+        let first_id = sub.id();
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let mut watch = Watched(Arc::clone(&watched));
         let handle = std::thread::spawn(move || {
-            forward_loop(&thread_engine, sub, move |batch| {
-                sink.lock().unwrap().push(batch);
-            });
+            forward_loop(
+                &thread_engine,
+                sub,
+                move |batch| {
+                    sink.lock().unwrap().push(batch);
+                },
+                &mut watch,
+            );
         });
 
         // Wait until the resync marker has been sent (after re-subscribing).
@@ -768,6 +872,47 @@ mod tests {
             .flatten()
             .any(|env| env["thread"]["title"] == "after-resync");
         assert!(delivered, "expected post-resync update in {seen:?}");
+
+        // The watch learns the subscription the page is now, then the resync, then the batches.
+        let watched = watched.lock().unwrap();
+        let subscribed: Vec<u64> = watched
+            .iter()
+            .filter_map(|event| event.strip_prefix("subscribed "))
+            .map(|id| id.parse().unwrap())
+            .collect();
+        assert_eq!(subscribed.len(), 2, "{watched:?}");
+        assert_eq!(subscribed[0], first_id);
+        assert_ne!(subscribed[1], first_id);
+        assert_eq!(
+            watched[1],
+            "subscribed ".to_owned() + &subscribed[1].to_string()
+        );
+        assert_eq!(watched[2], "resynced");
+        assert!(
+            watched[3..].iter().all(|event| event == "batch"),
+            "{watched:?}"
+        );
+        assert!(watched.len() > 3, "{watched:?}");
+    }
+
+    /// A forwarder watch that writes down what it is told.
+    struct Watched(Arc<Mutex<Vec<String>>>);
+
+    impl ForwardWatch for Watched {
+        fn subscribed(&mut self, sub: &Subscription) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("subscribed {}", sub.id()));
+        }
+
+        fn batch(&mut self, _engine: &Engine, _batch: &[Envelope]) {
+            self.0.lock().unwrap().push("batch".to_owned());
+        }
+
+        fn resynced(&mut self, _engine: &Engine) {
+            self.0.lock().unwrap().push("resynced".to_owned());
+        }
     }
 
     #[test]

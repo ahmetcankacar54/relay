@@ -25,6 +25,9 @@ pub const LABEL: &str = "main";
 static CLOSED_TO_TRAY: AtomicBool = AtomicBool::new(false);
 /// Its page is loading: a navigation waits for it to finish.
 static LOADING: AtomicBool = AtomicBool::new(false);
+/// It is the front window (focused): kept from its own focus events, so nobody waits for the main
+/// thread to ask.
+static FRONT: AtomicBool = AtomicBool::new(false);
 /// Pages asked for while it loaded (`relay:navigate` arguments).
 static PENDING: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 /// The Dock icon was hidden with the window (Cmd+Q).
@@ -79,16 +82,29 @@ pub fn is_loading(app: &AppHandle) -> bool {
     window(app).is_some() && LOADING.load(Ordering::SeqCst)
 }
 
-/// Shows the main window on `target` (a page of src/app/routes.ts, with an optional intent): a
-/// window made now opens there, a loaded one is told to go.
-pub fn open_page(app: &AppHandle, target: &str, want: Option<&str>) {
-    let fresh = window(app).is_none();
-    let hash = Destination::parse(target).map(|page| {
+/// Whether the main window is the front window: it exists, is shown and has the focus.
+pub fn is_front() -> bool {
+    FRONT.load(Ordering::SeqCst)
+}
+
+/// The address `target` (a destination of src/app/routes.ts: a page, a Settings tab or a
+/// Sessions thread) and its optional intent open: `#/hesaplar?ekle`, `#/oturumlar/<thread id>`.
+fn page_hash(target: &str, want: Option<&str>) -> Option<String> {
+    Destination::parse(target).map(|page| {
         let intent = want.and_then(|want| {
             serde_json::from_value::<PageIntent>(serde_json::Value::String(want.into())).ok()
         });
         intent_hash(page, intent)
-    });
+    })
+}
+
+/// Shows the main window on `target` (a destination of src/app/routes.ts, with an optional
+/// intent): a window made now opens there, a loaded one is told to go. A notification's click on
+/// a session gives `oturumlar/<thread id>`; when the Sessions page shows already, it reacts to the
+/// changed address.
+pub fn open_page(app: &AppHandle, target: &str, want: Option<&str>) {
+    let fresh = window(app).is_none();
+    let hash = page_hash(target, want);
     show(app, hash.as_deref());
     if fresh || window(app).is_none() {
         return;
@@ -155,6 +171,7 @@ pub fn close_to_tray(app: &AppHandle) {
 
 /// The main window went to the menu bar: free its page if it stays there.
 fn close_window_to_tray() {
+    FRONT.store(false, Ordering::SeqCst);
     CLOSED_TO_TRAY.store(true, Ordering::SeqCst);
     release().arm();
 }
@@ -300,6 +317,7 @@ pub fn create(app: &AppHandle, hash: Option<&str>) -> Option<WebviewWindow> {
     }
     let own = window.clone();
     window.on_window_event(move |event| match event {
+        WindowEvent::Focused(focused) => FRONT.store(*focused, Ordering::SeqCst),
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => frame_changed(&own),
         WindowEvent::CloseRequested { api, .. } => {
             let to_tray = !STATE.quitting() && STATE.has_tray();
@@ -317,6 +335,7 @@ pub fn create(app: &AppHandle, hash: Option<&str>) -> Option<WebviewWindow> {
             }
         }
         WindowEvent::Destroyed => {
+            FRONT.store(false, Ordering::SeqCst);
             release().cancel();
             LOADING.store(false, Ordering::SeqCst);
             lock(&PENDING).clear();
@@ -450,4 +469,29 @@ fn pace_now() -> u64 {
 #[cfg(not(target_os = "macos"))]
 fn dark_theme_hint(app: &AppHandle) -> Option<tauri::Theme> {
     app.webview_windows().values().find_map(|w| w.theme().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_opens_its_address() {
+        assert_eq!(page_hash("genel", None).as_deref(), Some("#/genel"));
+        assert_eq!(
+            page_hash("hesaplar", Some("ekle")).as_deref(),
+            Some("#/hesaplar?ekle")
+        );
+        assert_eq!(
+            page_hash("ayarlar/gelismis", None).as_deref(),
+            Some("#/ayarlar/gelismis")
+        );
+        let id = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        assert_eq!(
+            page_hash(&format!("oturumlar/{id}"), None),
+            Some(format!("#/oturumlar/{id}"))
+        );
+        assert_eq!(page_hash("oturumlar/not-a-thread", None), None);
+        assert_eq!(page_hash("yok", None), None);
+    }
 }

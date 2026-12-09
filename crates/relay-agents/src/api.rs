@@ -9,14 +9,17 @@ use serde_json::{Value, json};
 
 use base64::Engine as _;
 
-use crate::engine::{Engine, EngineError, ImportRequest, NewMessage, NewThread, ThreadPatch};
+use crate::engine::{
+    Engine, EngineError, ImportRequest, ItemsPage, NewMessage, NewThread, ThreadPatch,
+};
 use crate::env::Env;
 use crate::images::{ImageRefusal, MAX_IMAGE_BYTES};
 use crate::model::{
     AccessMode, AccountInfo, Agent, ApprovalChoice, Attachment, Caller, Capabilities, Cursor, Item,
     Limits, Message, Model, Project, Thread, TurnOptions,
 };
-use crate::store::StoreError;
+use crate::search::{MAX_QUERY_CHARS, SEARCH_LIMIT};
+use crate::store::{MessageHit, StoreError};
 
 /// Default number of items returned by `thread.open`.
 pub const DEFAULT_OPEN_LIMIT: usize = 200;
@@ -210,17 +213,74 @@ struct ThreadOpenParams {
     #[serde(default)]
     before: Option<i64>,
     #[serde(default)]
+    after: Option<i64>,
+    #[serde(default)]
+    around: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ThreadOpenAnswer {
-    thread: Thread,
-    items: Vec<Item>,
-    queued: Vec<Message>,
-    more: bool,
-    cursor: Cursor,
+/// The answer to `thread.open`: a page of the thread's items, oldest first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadOpenAnswer {
+    pub thread: Thread,
+    pub items: Vec<Item>,
+    pub queued: Vec<Message>,
+    /// Earlier items exist than the page holds.
+    pub more: bool,
+    /// Later items exist than the page holds: only a page `after` a `seq` or `around` an item
+    /// says so.
+    pub more_after: bool,
+    pub cursor: Cursor,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadFocusParams {
+    /// Present, `null` when nothing is in view.
+    #[serde(deserialize_with = "Option::deserialize")]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SearchParams {
+    query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// A user or assistant message `search` found.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchMessage {
+    pub thread_id: String,
+    pub item_id: String,
+    /// Up to 160 characters around the first match, on one line: text an agent may have written.
+    pub snippet: String,
+    /// When the item was written, Unix ms.
+    pub at: i64,
+}
+
+impl From<MessageHit> for SearchMessage {
+    fn from(hit: MessageHit) -> Self {
+        Self {
+            thread_id: hit.thread_id,
+            item_id: hit.item_id,
+            snippet: hit.snippet,
+            at: hit.at,
+        }
+    }
+}
+
+/// The answer to `search`: the ids of the threads whose titles hold the words, and the messages
+/// that do, each newest first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchAnswer {
+    pub threads: Vec<String>,
+    pub messages: Vec<SearchMessage>,
 }
 
 #[derive(Deserialize)]
@@ -392,8 +452,23 @@ struct QueueRemoveParams {
 }
 
 impl Engine {
-    /// Handles one JSON request on behalf of `caller`, enforcing visibility and policy rules.
+    /// Handles one JSON request on behalf of `caller`, enforcing visibility and policy rules. A
+    /// caller that names no subscription is never in focus: its `thread.focus` changes nothing.
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value, ApiError> {
+        self.call_from(caller, None, method, params)
+    }
+
+    /// [`Engine::call`] from the caller that reads `subscription` ([`Subscription::id`]): its
+    /// `thread.focus` tells what that subscription has in view.
+    ///
+    /// [`Subscription::id`]: crate::engine::Subscription::id
+    pub fn call_from(
+        &self,
+        caller: &Caller,
+        subscription: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ApiError> {
         match method {
             "state.get" => {
                 let p: StateGetParams = parse_params(method, params)?;
@@ -493,15 +568,52 @@ impl Engine {
                 if limit == 0 || limit > MAX_OPEN_LIMIT {
                     return Err(ApiError::invalid("Limit must be between 1 and 500."));
                 }
+                let page = match (p.before, p.after, p.around) {
+                    (None, None, None) => ItemsPage::Latest,
+                    (Some(seq), None, None) => ItemsPage::Before(seq),
+                    (None, Some(seq), None) => ItemsPage::After(seq),
+                    (None, None, Some(item_id)) => ItemsPage::Around(item_id),
+                    _ => {
+                        return Err(ApiError::invalid(
+                            "Give at most one of before, after and around.",
+                        ));
+                    }
+                };
                 let snap = self
-                    .open_thread_for(caller, &p.id, p.before, limit)
+                    .open_thread_for(caller, &p.id, page, limit)
                     .map_err(map_engine_err)?;
                 to_json(ThreadOpenAnswer {
                     thread: snap.thread,
                     items: snap.items,
                     queued: snap.queued,
                     more: snap.more,
+                    more_after: snap.more_after,
                     cursor: snap.cursor,
+                })
+            }
+            "thread.focus" => {
+                let p: ThreadFocusParams = parse_params(method, params)?;
+                self.set_focus(caller, subscription, p.id.as_deref())
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "search" => {
+                let p: SearchParams = parse_params(method, params)?;
+                if p.query.chars().count() > MAX_QUERY_CHARS {
+                    return Err(ApiError::invalid(
+                        "The search must be at most 200 characters.",
+                    ));
+                }
+                let limit = p.limit.unwrap_or(SEARCH_LIMIT);
+                if limit == 0 || limit > SEARCH_LIMIT {
+                    return Err(ApiError::invalid("Limit must be between 1 and 50."));
+                }
+                let hits = self
+                    .search_for(caller, &p.query, limit)
+                    .map_err(map_engine_err)?;
+                to_json(SearchAnswer {
+                    threads: hits.threads,
+                    messages: hits.messages.into_iter().map(SearchMessage::from).collect(),
                 })
             }
             "thread.send" => {

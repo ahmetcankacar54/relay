@@ -3,16 +3,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::model::{
-    AccessMode, AccountInfo, Agent, Caller, Capabilities, Cursor, Model, Op, Thread,
+    AccessMode, AccountInfo, Agent, Caller, Capabilities, Cursor, Item, Model, Op, Thread,
 };
 use crate::provider::TurnEnd;
-use crate::store::NewThread;
+use crate::store::{NewThread, SearchHits, Store, StoreError};
 
 use super::subscriptions::removal_audience;
 use super::turns::spawn_turn;
 use super::{
-    ALL_AGENTS, AgentAvailability, Core, Engine, EngineError, StateSnapshot, ThreadPatch,
-    ThreadSnapshot, forget_of, forget_threads, map_store_err,
+    ALL_AGENTS, AgentAvailability, Core, Engine, EngineError, ItemsPage, StateSnapshot,
+    ThreadPatch, ThreadSnapshot, forget_of, forget_threads, map_store_err,
 };
 
 pub(super) struct CachedModels {
@@ -242,7 +242,7 @@ impl Engine {
         &self,
         caller: &Caller,
         thread_id: &str,
-        before: Option<i64>,
+        page: ItemsPage,
         limit: usize,
     ) -> Result<ThreadSnapshot, EngineError> {
         let mut core = self.lock_core();
@@ -252,21 +252,13 @@ impl Engine {
         // byte present in the in-memory `items` snapshot is at or below `cursor.seq`.
         core.flush_coalesced_for_thread(thread_id);
 
-        let fetch_limit = limit.saturating_add(1);
-        let (mut items, queued) = {
+        let (mut items, more, more_after, queued) = {
             let store = core.store()?;
-            let items = store
-                .items(thread_id, before, fetch_limit)
-                .map_err(map_store_err)?;
+            let (items, more, more_after) =
+                items_page(store, thread_id, &page, limit).map_err(map_store_err)?;
             let queued = store.queued(thread_id).map_err(map_store_err)?;
-            (items, queued)
+            (items, more, more_after, queued)
         };
-
-        let more = items.len() > limit;
-        if more {
-            let excess = items.len() - limit;
-            items.drain(..excess);
-        }
 
         if let Some(active) = core.running.get(thread_id) {
             for item in &mut items {
@@ -285,8 +277,26 @@ impl Engine {
             items,
             queued,
             more,
+            more_after,
             cursor,
         })
+    }
+
+    /// `search`: the titles and messages holding `query` that `caller` may see (a device only
+    /// threads in projects open to phones; nobody a thread being removed), newest first, at most
+    /// `limit` of each. Archived threads are searched too.
+    pub(crate) fn search_for(
+        &self,
+        caller: &Caller,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchHits, EngineError> {
+        let core = self.lock_core();
+        let hidden: Vec<String> = core.removing.iter().cloned().collect();
+        let phone_only = matches!(caller, Caller::Device { .. });
+        core.store()?
+            .search(query, limit, phone_only, &hidden)
+            .map_err(map_store_err)
     }
 
     pub fn update_thread(
@@ -429,6 +439,59 @@ impl Engine {
         // Its turn has ended: the provider ends whatever it still runs for the thread.
         forget_threads(forget);
         Ok(())
+    }
+}
+
+/// The items of `page` of thread `thread_id` (at most `limit`, which is at least 1, oldest
+/// first), whether earlier items exist than it holds, and whether later ones do (said only for a
+/// page after a `seq` or around an item). A page around an item the thread does not hold is
+/// not found.
+fn items_page(
+    store: &Store,
+    thread_id: &str,
+    page: &ItemsPage,
+    limit: usize,
+) -> Result<(Vec<Item>, bool, bool), StoreError> {
+    let limit = limit.max(1);
+    match page {
+        ItemsPage::Latest | ItemsPage::Before(_) => {
+            let before = match page {
+                ItemsPage::Before(seq) => Some(*seq),
+                _ => None,
+            };
+            let mut items = store.items(thread_id, before, limit.saturating_add(1))?;
+            let more = items.len() > limit;
+            if more {
+                let excess = items.len() - limit;
+                items.drain(..excess);
+            }
+            Ok((items, more, false))
+        }
+        ItemsPage::After(seq) => {
+            let from = seq.saturating_add(1);
+            let mut items = store.items_from(thread_id, from, limit.saturating_add(1))?;
+            let more_after = items.len() > limit;
+            items.truncate(limit);
+            let more = store.has_items_before(thread_id, from)?;
+            Ok((items, more, more_after))
+        }
+        ItemsPage::Around(item_id) => {
+            let seq = store
+                .item_seq(thread_id, item_id)?
+                .ok_or(StoreError::NotFound("item"))?;
+            // Up to a page on either side; the item itself starts `later`.
+            let earlier = store.items(thread_id, Some(seq), limit)?;
+            let later = store.items_from(thread_id, seq, limit.saturating_add(1))?;
+            // The item sits in the middle of the page, unless one side runs out first.
+            let half = (limit - 1) / 2;
+            let take_after = later.len().min(limit - half.min(earlier.len()));
+            let take_before = earlier.len().min(limit - take_after);
+            let more = earlier.len() > take_before;
+            let more_after = later.len() > take_after;
+            let mut items = earlier[earlier.len() - take_before..].to_vec();
+            items.extend(later.into_iter().take(take_after));
+            Ok((items, more, more_after))
+        }
     }
 }
 

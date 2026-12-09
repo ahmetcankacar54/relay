@@ -169,8 +169,24 @@ pub(crate) struct ThreadSnapshot {
     pub thread: Thread,
     pub items: Vec<Item>,
     pub queued: Vec<Message>,
+    /// Earlier items exist than the page holds.
     pub more: bool,
+    /// Later items exist than the page holds: only a page `after` or `around` says so.
+    pub more_after: bool,
     pub cursor: Cursor,
+}
+
+/// Which page of a thread's items `thread.open` answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ItemsPage {
+    /// The newest items.
+    Latest,
+    /// The page that ends just before this `seq`.
+    Before(i64),
+    /// The page that starts just after this `seq`.
+    After(i64),
+    /// The page that holds this item.
+    Around(String),
 }
 
 pub(crate) struct AgentAvailability {
@@ -191,6 +207,8 @@ struct Core {
     models_ttl: Duration,
     replay: VecDeque<ReplayEntry>,
     subscribers: Vec<SubscriberEntry>,
+    /// The id the last subscription got.
+    next_subscription: u64,
     running: HashMap<String, ActiveTurn>,
     /// The provider each turn's worker runs on, by the turn's token: from the moment the turn is
     /// started until its worker has returned, however the turn ended (the engine may end a
@@ -239,6 +257,7 @@ impl Core {
             models_ttl: MODELS_CACHE_TTL,
             replay: VecDeque::new(),
             subscribers: Vec::new(),
+            next_subscription: 0,
             running: HashMap::new(),
             workers: HashMap::new(),
             retiring: Vec::new(),

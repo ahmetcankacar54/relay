@@ -17,4 +17,5 @@ pub mod images;
 pub mod model;
 pub mod provider;
 pub mod providers;
+pub mod search;
 pub mod store;

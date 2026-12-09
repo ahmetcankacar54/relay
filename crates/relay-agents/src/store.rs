@@ -18,13 +18,21 @@ use crate::model::{
     AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
     Project, Thread, ThreadState, TurnOptions, new_id,
 };
+use crate::search::{
+    MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
+};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
 
-const MIGRATIONS: &[Migration] = &[(1, migrate_v1), (2, migrate_v2), (3, migrate_v3)];
+const MIGRATIONS: &[Migration] = &[
+    (1, migrate_v1),
+    (2, migrate_v2),
+    (3, migrate_v3),
+    (4, migrate_v4),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -147,6 +155,24 @@ pub struct EndedTurn {
     pub appended: Vec<Item>,
     pub message: Message,
     pub thread: Thread,
+}
+
+/// A user or assistant message [`Store::search`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageHit {
+    pub thread_id: String,
+    pub item_id: String,
+    /// Up to [`crate::search::SNIPPET_CHARS`] characters around the first match, on one line.
+    pub snippet: String,
+    /// When the item was written, Unix ms.
+    pub at: i64,
+}
+
+/// What [`Store::search`] found: thread ids by title, and messages, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchHits {
+    pub threads: Vec<String>,
+    pub messages: Vec<MessageHit>,
 }
 
 struct LockGuard(ProcessLock);
@@ -560,11 +586,11 @@ fn insert_thread_tx(
         "INSERT INTO threads (
             id, project_id, agent, account_id, account_name, native_id,
             title, model, effort, access, state, unread, pinned, archived,
-            error_json, turn, created_at, updated_at
+            error_json, turn, created_at, updated_at, title_search
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18
+            ?15, ?16, ?17, ?18, ?19
          )",
         params![
             thread.id,
@@ -585,6 +611,7 @@ fn insert_thread_tx(
             thread.turn,
             thread.created_at,
             thread.updated_at,
+            searchable(&thread.title),
         ],
     )?;
     Ok(thread)
@@ -1205,6 +1232,134 @@ impl Store {
         })
     }
 
+    /// The `seq` of item `item_id` of thread `thread_id`, if the thread holds it.
+    pub fn item_seq(&self, thread_id: &str, item_id: &str) -> Result<Option<i64>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT seq FROM items WHERE thread_id = ?1 AND id = ?2",
+                [thread_id, item_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sql)
+        })
+    }
+
+    /// Up to `limit` items of thread `thread_id` from `seq` `from` on (that one included), oldest
+    /// first.
+    pub fn items_from(
+        &self,
+        thread_id: &str,
+        from: i64,
+        limit: usize,
+    ) -> Result<Vec<Item>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, seq, turn, status, kind_json, created_at, updated_at
+                 FROM items
+                 WHERE thread_id = ?1 AND seq >= ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![thread_id, from, limit])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(row_to_item(row)?);
+            }
+            Ok(items)
+        })
+    }
+
+    /// Whether thread `thread_id` holds an item before `seq`.
+    pub fn has_items_before(&self, thread_id: &str, seq: i64) -> Result<bool, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id = ?1 AND seq < ?2)",
+                params![thread_id, seq],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::Sql)
+        })
+    }
+
+    /// The titles and the user and assistant messages that hold `query` (see [`crate::search`]),
+    /// newest first, at most `limit` of each. What the asker may not see is left out in the query
+    /// itself, before the limit: with `phone_only`, threads of projects not open to phones, and
+    /// always the threads in `hidden`. A query under three characters searches titles only.
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        phone_only: bool,
+        hidden: &[String],
+    ) -> Result<SearchHits, StoreError> {
+        let needle = searchable(query);
+        if needle.is_empty() || limit == 0 {
+            return Ok(SearchHits::default());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let hidden = serde_json::to_string(hidden)?;
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let threads = {
+                let mut stmt = tx.prepare(
+                    "SELECT t.id
+                     FROM threads t
+                     JOIN projects p ON p.id = t.project_id
+                     WHERE instr(t.title_search, ?1) > 0
+                       AND (?2 = 0 OR p.phone = 1)
+                       AND t.id NOT IN (SELECT value FROM json_each(?3))
+                     ORDER BY t.updated_at DESC, t.rowid DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![needle, phone_only, hidden, limit], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if needle.chars().count() < MIN_MESSAGE_QUERY_CHARS {
+                return Ok(SearchHits {
+                    threads,
+                    messages: Vec::new(),
+                });
+            }
+            // The threads the asker may see are read once; each match is checked against them
+            // by its row number's thread alone, and only the answered items are read.
+            let mut stmt = tx.prepare(
+                "SELECT i.thread_id, i.id, i.kind_json, i.created_at
+                 FROM search_text s
+                 JOIN search_items m ON m.id = s.rowid
+                 JOIN items i ON i.id = m.item_id
+                 WHERE search_text MATCH ?1
+                   AND m.thread_id IN (
+                       SELECT t.id
+                       FROM threads t
+                       JOIN projects p ON p.id = t.project_id
+                       WHERE (?2 = 0 OR p.phone = 1)
+                         AND t.id NOT IN (SELECT value FROM json_each(?3))
+                   )
+                 ORDER BY s.rowid DESC
+                 LIMIT ?4",
+            )?;
+            let mut rows = stmt.query(params![fts_phrase(&needle), phone_only, hidden, limit])?;
+            let mut messages = Vec::new();
+            while let Some(row) = rows.next()? {
+                let kind_json: String = row.get(2)?;
+                let kind: ItemKind = serde_json::from_str(&kind_json)?;
+                messages.push(MessageHit {
+                    thread_id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    snippet: snippet_around(item_text(&kind).unwrap_or_default(), &needle),
+                    at: row.get(3)?,
+                });
+            }
+            Ok(SearchHits { threads, messages })
+        })
+    }
+
     fn thread_attachments_dir(&self, thread_id: &str) -> PathBuf {
         self.dir.join("attachments").join(thread_id)
     }
@@ -1375,6 +1530,107 @@ fn migrate_v3(tx: &Transaction<'_>, now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 4: `search` (see [`crate::search`]). A thread keeps its title lower-cased beside it,
+/// scanned with `instr`; user and assistant messages are kept lower-cased in an FTS5 index with
+/// the `trigram` tokenizer (case-sensitive, since the text is lower-cased already). Its rows are
+/// numbered in `search_items` in the order the items were first written, so the newest come first
+/// by row number, each with its item's thread, so what an asker may see is checked without reading
+/// the items. The index keeps no copy of the text (`content=''`); a row goes with its item,
+/// also when the item goes with its thread or project. Every earlier title and message is indexed
+/// here, oldest first.
+fn migrate_v4(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE threads ADD COLUMN title_search TEXT NOT NULL DEFAULT '';
+         CREATE TABLE search_items (
+             id        INTEGER PRIMARY KEY,
+             item_id   TEXT NOT NULL UNIQUE,
+             thread_id TEXT NOT NULL
+         );
+         CREATE VIRTUAL TABLE search_text USING fts5(
+             body,
+             tokenize = 'trigram case_sensitive 1',
+             content = '',
+             contentless_delete = 1
+         );
+         CREATE TRIGGER items_search_gone AFTER DELETE ON items BEGIN
+             DELETE FROM search_text
+                 WHERE rowid IN (SELECT id FROM search_items WHERE item_id = old.id);
+             DELETE FROM search_items WHERE item_id = old.id;
+         END;",
+    )?;
+    let titles: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, title FROM threads")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, title) in titles {
+        tx.execute(
+            "UPDATE threads SET title_search = ?2 WHERE id = ?1",
+            params![id, searchable(&title)],
+        )?;
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id, thread_id, kind_json FROM items
+         WHERE kind_type IN ('user-message', 'assistant-message')
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let thread_id: String = row.get(1)?;
+        let kind_json: String = row.get(2)?;
+        let kind: ItemKind = serde_json::from_str(&kind_json)?;
+        index_item_tx(tx, &id, &thread_id, &kind, false)?;
+    }
+    Ok(())
+}
+
+/// Keeps the message index in step with item `item_id` of thread `thread_id`: its lower-cased
+/// text when it is a user or assistant message with text. `replace`: the item may be indexed
+/// already (its text changed); it keeps its row number.
+fn index_item_tx(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    thread_id: &str,
+    kind: &ItemKind,
+    replace: bool,
+) -> Result<(), StoreError> {
+    let known: Option<i64> = if replace {
+        tx.query_row(
+            "SELECT id FROM search_items WHERE item_id = ?1",
+            [item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if let Some(rowid) = known {
+        tx.execute("DELETE FROM search_text WHERE rowid = ?1", [rowid])?;
+    }
+    let Some(text) = item_text(kind).filter(|text| !text.is_empty()) else {
+        if known.is_some() {
+            tx.execute("DELETE FROM search_items WHERE item_id = ?1", [item_id])?;
+        }
+        return Ok(());
+    };
+    let rowid = match known {
+        Some(rowid) => rowid,
+        None => {
+            tx.execute(
+                "INSERT INTO search_items (item_id, thread_id) VALUES (?1, ?2)",
+                [item_id, thread_id],
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+    tx.execute(
+        "INSERT INTO search_text (rowid, body) VALUES (?1, ?2)",
+        params![rowid, searchable(text)],
+    )?;
+    Ok(())
+}
+
 fn tighten_sqlite_sidecars(db_path: &Path) -> Result<(), StoreError> {
     for suffix in ["-wal", "-shm"] {
         let mut os = OsString::from(db_path.as_os_str());
@@ -1474,7 +1730,8 @@ fn save_thread_tx(tx: &Transaction<'_>, thread: &Thread) -> Result<Thread, Store
             archived = ?14,
             error_json = ?15,
             turn = ?16,
-            updated_at = ?17
+            updated_at = ?17,
+            title_search = ?18
          WHERE id = ?1",
         params![
             thread.id,
@@ -1494,6 +1751,7 @@ fn save_thread_tx(tx: &Transaction<'_>, thread: &Thread) -> Result<Thread, Store
             error_json,
             thread.turn,
             thread.updated_at,
+            searchable(&thread.title),
         ],
     )?;
     if changed == 0 {
@@ -1544,6 +1802,7 @@ fn append_item_tx(
             item.updated_at,
         ],
     )?;
+    index_item_tx(tx, &item.id, &item.thread_id, &item.kind, false)?;
     Ok(item)
 }
 
@@ -1570,6 +1829,7 @@ fn save_item_tx(tx: &Transaction<'_>, now: i64, item: &Item) -> Result<Item, Sto
     if changed == 0 {
         return Err(StoreError::NotFound("item"));
     }
+    index_item_tx(tx, &item.id, &item.thread_id, &item.kind, true)?;
     load_item(tx, &item.id)?.ok_or(StoreError::NotFound("item"))
 }
 

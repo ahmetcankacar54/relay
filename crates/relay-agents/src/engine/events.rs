@@ -570,6 +570,10 @@ impl Engine {
                     Ok(Some(mut thread)) => {
                         thread.state = ThreadState::WaitingApproval;
                         thread.updated_at = core.store.as_ref().unwrap().now();
+                        // Waiting for the owner marks the thread unread unless it is in view.
+                        if !core.keeps_read(thread_id) {
+                            thread.unread = true;
+                        }
                         match core.store.as_ref().unwrap().save_thread(&thread) {
                             Ok(saved) => {
                                 if let Some(active) = core.running.get_mut(thread_id) {
@@ -724,6 +728,10 @@ impl Engine {
                 Ok(Some(mut thread)) => {
                     thread.state = ThreadState::WaitingInput;
                     thread.updated_at = core.store.as_ref().unwrap().now();
+                    // Waiting for the owner marks the thread unread unless it is in view.
+                    if !core.keeps_read(thread_id) {
+                        thread.unread = true;
+                    }
                     match core.store.as_ref().unwrap().save_thread(&thread) {
                         Ok(saved) => {
                             if let Some(active) = core.running.get_mut(thread_id) {

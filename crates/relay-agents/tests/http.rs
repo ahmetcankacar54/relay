@@ -1566,3 +1566,101 @@ fn a_device_uploads_only_to_threads_it_may_see() {
     let ok = upload(srv.port, Some(&t_open), Some("a.png"), &[], &png);
     assert_eq!(ok.status, 200);
 }
+
+/// The thread's state and turn as `state.get` over HTTP reads them.
+fn thread_turn(port: u16, thread_id: &str) -> (String, i64) {
+    let state = call(port, "state.get", json!({})).json();
+    let thread = state["result"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["id"] == thread_id)
+        .cloned()
+        .unwrap();
+    (
+        thread["state"].as_str().unwrap().to_owned(),
+        thread["turn"].as_i64().unwrap(),
+    )
+}
+
+#[test]
+fn a_search_result_opens_its_thread_at_the_match_over_http() {
+    let srv = ServerHarness::with_token_gate();
+    let proj_dir = tempdir().unwrap();
+    let project_id = call(
+        srv.port,
+        "project.add",
+        json!({ "path": proj_dir.path().to_string_lossy() }),
+    )
+    .json()["result"]["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let thread_id = call(
+        srv.port,
+        "thread.create",
+        json!({ "projectId": project_id, "agent": "claude", "access": "edit" }),
+    )
+    .json()["result"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Five turns of the owner's message and the agent's answer, each with its summary.
+    for turn in 1..=5 {
+        let words = if turn == 2 {
+            "the Needle hides here"
+        } else {
+            "plain words"
+        };
+        let sent = call(
+            srv.port,
+            "thread.send",
+            json!({
+                "id": thread_id,
+                "clientMsgId": format!("msg-search-{turn}"),
+                "text": format!("say {words} {turn}")
+            }),
+        );
+        assert_eq!(sent.status, 200);
+        let deadline = Instant::now() + TIMEOUT;
+        while thread_turn(srv.port, &thread_id) != ("idle".to_owned(), turn) {
+            assert!(Instant::now() < deadline, "turn {turn} did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let found = call(srv.port, "search", json!({ "query": "NEEDLE hides" })).json();
+    let messages = found["result"]["messages"].as_array().unwrap();
+    // The answer first, then the owner's message that asked for it.
+    assert_eq!(messages.len(), 2, "{found}");
+    assert_eq!(messages[0]["snippet"], "the Needle hides here 2");
+    assert_eq!(messages[1]["snippet"], "say the Needle hides here 2");
+    assert_eq!(messages[0]["threadId"], thread_id.as_str());
+    let item_id = messages[1]["itemId"].as_str().unwrap();
+
+    // The page that holds the match, with more on both sides.
+    let page = call(
+        srv.port,
+        "thread.open",
+        json!({ "id": thread_id, "around": item_id, "limit": 3 }),
+    )
+    .json();
+    let result = &page["result"];
+    let ids: Vec<&str> = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1], item_id, "the match sits in the middle: {page}");
+    assert_eq!(result["more"], true);
+    assert_eq!(result["moreAfter"], true);
+
+    // Over HTTP a caller names no subscription: its focus is accepted and changes nothing.
+    let focus = call(srv.port, "thread.focus", json!({ "id": thread_id }));
+    assert_eq!(focus.status, 200);
+    assert_eq!(focus.json()["result"], json!({}));
+    assert!(!srv.engine.in_focus(&thread_id));
+}

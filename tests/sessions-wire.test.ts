@@ -606,6 +606,9 @@ const wireSamplesSchema = z.strictObject({
   externalList: externalListResultSchema,
   threadImport: threadImportResultSchema,
   limitsGet: limitsGetResultSchema,
+  // B6a's samples; their schemas are declared with the B6a test below.
+  search: z.lazy(() => searchResultSchema),
+  threadOpenAround: z.lazy(() => threadOpenResultSchema),
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
@@ -1022,9 +1025,8 @@ test("limits.get and the limits-changed operation match the shapes B5a gives", (
   }
 });
 
-// The fixture has no samples for these until the engine's side of B6 lands; these follow B6a.md
-// (`search`, `thread.focus`, `thread.open { around }`). Once `wire.json` carries them, they are
-// parsed here as well.
+// These follow B6a.md (`search`, `thread.focus`, `thread.open { around }`). `wire.json` carries
+// `search` and `threadOpenAround` (`thread.focus` answers `{}`); they are parsed here as well.
 const searchMessageSchema = z.strictObject({
   threadId: z.string(),
   itemId: z.string(),

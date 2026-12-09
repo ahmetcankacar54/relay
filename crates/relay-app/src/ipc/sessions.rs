@@ -87,8 +87,10 @@ fn sessions_call(call: &Call) -> IpcResult {
     let Some(engine) = crate::services::sessions::engine() else {
         return Err(no_engine_error());
     };
+    // The page reads the forwarder's subscription: its `thread.focus` is that subscription's.
+    let subscription = crate::services::sessions::forwarder_subscription();
     engine
-        .call(&Caller::Desktop, &method, params)
+        .call_from(&Caller::Desktop, subscription, &method, params)
         .map_err(|error| api_error_text(&error))
 }
 

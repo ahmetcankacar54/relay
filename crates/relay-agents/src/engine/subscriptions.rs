@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::model::{Caller, Cursor, Envelope, Op, Thread};
 
-use super::{Core, Engine, REPLAY, Replay, SUBSCRIPTION_QUEUE, SubscriptionEnded};
+use super::threads::load_visible_thread;
+use super::{Core, Engine, EngineError, REPLAY, Replay, SUBSCRIPTION_QUEUE, SubscriptionEnded};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubClose {
@@ -27,8 +28,11 @@ struct SubInner {
 }
 
 pub(super) struct SubscriberEntry {
+    id: u64,
     caller: Caller,
     inner: Arc<SubInner>,
+    /// The thread this subscriber has in view right now (`thread.focus`); forgotten with it.
+    focus: Option<String>,
 }
 
 impl SubscriberEntry {
@@ -81,6 +85,7 @@ impl SubscriberEntry {
 }
 
 pub struct Subscription {
+    id: u64,
     inner: Arc<SubInner>,
 }
 
@@ -94,6 +99,12 @@ impl Drop for Subscription {
 }
 
 impl Subscription {
+    /// This subscription's id, unique for the engine's life: what `thread.focus` is told by
+    /// ([`Engine::call_from`]).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Blocks until the next envelope arrives or the subscription ends.
     pub fn recv(&self) -> Result<Envelope, SubscriptionEnded> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,6 +249,19 @@ pub(super) struct ReplayEntry {
 }
 
 impl Core {
+    /// Whether a live subscriber has thread `thread_id` in view right now (`thread.focus`).
+    pub(super) fn in_focus(&self, thread_id: &str) -> bool {
+        self.subscribers
+            .iter()
+            .any(|sub| sub.focus.as_deref() == Some(thread_id) && !sub.is_dead())
+    }
+
+    /// Whether the end of a turn of `thread_id`, or its waiting, leaves the thread as it was
+    /// instead of marking it unread: someone has it in view, it is being removed, or Relay quits.
+    pub(super) fn keeps_read(&self, thread_id: &str) -> bool {
+        self.shutting_down || self.removing.contains(thread_id) || self.in_focus(thread_id)
+    }
+
     pub(super) fn project_audience(&self, project_id: &str) -> Audience {
         if self.phone_projects.contains(project_id) {
             Audience::All {
@@ -311,13 +335,17 @@ impl Engine {
             }),
             cv: Condvar::new(),
         });
+        core.next_subscription += 1;
+        let id = core.next_subscription;
         if !core.shutting_down {
             core.subscribers.push(SubscriberEntry {
+                id,
                 caller,
                 inner: Arc::clone(&inner),
+                focus: None,
             });
         }
-        Subscription { inner }
+        Subscription { id, inner }
     }
 
     /// Ends every active subscription belonging to device `id` at once.
@@ -365,6 +393,37 @@ impl Engine {
             })
             .collect();
         Replay::Events(events)
+    }
+
+    /// `thread.focus`: the thread subscription `subscription` of `caller` has in view now, or
+    /// none. The thread must be one `caller` may see. A subscription that ended, or another
+    /// caller's, is left alone: its focus is gone with it.
+    pub(crate) fn set_focus(
+        &self,
+        caller: &Caller,
+        subscription: Option<u64>,
+        thread_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let mut core = self.lock_core();
+        if let Some(id) = thread_id {
+            load_visible_thread(&core, caller, id)?;
+        }
+        let Some(subscription) = subscription else {
+            return Ok(());
+        };
+        if let Some(sub) = core
+            .subscribers
+            .iter_mut()
+            .find(|sub| sub.id == subscription && sub.caller == *caller)
+        {
+            sub.focus = thread_id.map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    /// Whether any live subscription has thread `thread_id` in view right now (`thread.focus`).
+    pub fn in_focus(&self, thread_id: &str) -> bool {
+        self.lock_core().in_focus(thread_id)
     }
 
     pub fn cursor(&self) -> Cursor {

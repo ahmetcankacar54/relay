@@ -147,6 +147,10 @@ impl Engine {
         core.flush_coalesced_for_thread(thread_id);
 
         let mut active = core.running.remove(thread_id).unwrap();
+        let mark = UnreadMark {
+            keeps_read: core.keeps_read(thread_id),
+            stopped_by_owner: active.stop_requested,
+        };
         // Drop any waiting approval/question reply handles immediately.
         active.pending_approvals.clear();
         active.pending_questions.clear();
@@ -169,14 +173,14 @@ impl Engine {
         };
         if let Some(base_thread) = base_thread {
             let store = core.store.as_ref().unwrap();
-            let mut saved = save_turn_end(store, &active, &base_thread, &end);
+            let mut saved = save_turn_end(store, &active, &base_thread, &end, mark);
             if matches!(saved, Err(ref err) if !matches!(err, StoreError::NotFound(_))) {
                 end = TurnEnd::Failed(Failure {
                     class: FailureClass::Unknown,
                     text: STORAGE_ERROR_TEXT.to_owned(),
                     resets_at: None,
                 });
-                saved = save_turn_end(store, &active, &base_thread, &end);
+                saved = save_turn_end(store, &active, &base_thread, &end, mark);
             }
             match saved {
                 Ok(ended) => {
@@ -189,7 +193,7 @@ impl Engine {
                 Err(_) => {
                     // Nothing of the end could be saved: the page still learns that the turn is
                     // over; the store ends it as interrupted when Relay starts again.
-                    let thread = ended_thread(&base_thread, &end, store.now());
+                    let thread = ended_thread(&base_thread, &end, store.now(), mark);
                     core.emit_for_project(&project_id, Op::ThreadUpsert { thread });
                 }
             }
@@ -393,6 +397,7 @@ fn save_turn_end(
     active: &ActiveTurn,
     base_thread: &Thread,
     end: &TurnEnd,
+    mark: UnreadMark,
 ) -> Result<EndedTurn, StoreError> {
     let default_end_status = if matches!(end, TurnEnd::Completed) {
         ItemStatus::Completed
@@ -449,7 +454,7 @@ fn save_turn_end(
         TurnEnd::Failed(_) => MessageState::Failed,
         TurnEnd::Interrupted => MessageState::Interrupted,
     };
-    let thread = ended_thread(base_thread, end, store.now());
+    let thread = ended_thread(base_thread, end, store.now(), mark);
     store.end_turn(TurnEnding {
         thread: &thread,
         turn: active.turn,
@@ -460,13 +465,34 @@ fn save_turn_end(
     })
 }
 
-/// `thread` as a turn that ended as `end` leaves it.
-fn ended_thread(thread: &Thread, end: &TurnEnd, now: i64) -> Thread {
+/// Whether the end of a turn marks its thread unread: when it completed, failed, or stopped
+/// without the owner's Stop, unless the thread keeps read ([`Core::keeps_read`]).
+#[derive(Clone, Copy, Debug)]
+struct UnreadMark {
+    keeps_read: bool,
+    stopped_by_owner: bool,
+}
+
+impl UnreadMark {
+    fn marks(self, end: &TurnEnd) -> bool {
+        !self.keeps_read
+            && match end {
+                TurnEnd::Completed | TurnEnd::Failed(_) => true,
+                TurnEnd::Interrupted => !self.stopped_by_owner,
+            }
+    }
+}
+
+/// `thread` as a turn that ended as `end` leaves it. Its unread mark is set as `mark` says, and
+/// otherwise left as it was.
+fn ended_thread(thread: &Thread, end: &TurnEnd, now: i64, mark: UnreadMark) -> Thread {
     let mut thread = thread.clone();
+    if mark.marks(end) {
+        thread.unread = true;
+    }
     match end {
         TurnEnd::Completed => {
             thread.state = ThreadState::Idle;
-            thread.unread = true;
             thread.error = None;
         }
         TurnEnd::Failed(failure) => {
@@ -495,6 +521,10 @@ fn fail_turn_start_locked(
     core.limits_turn_failed(&thread, &failure);
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
+    // A turn that failed before it reached its agent ended as failed, like any other.
+    if !core.keeps_read(&thread.id) {
+        thread.unread = true;
+    }
     let project_id = thread.project_id.clone();
     let Ok(store) = core.store() else {
         return None;
