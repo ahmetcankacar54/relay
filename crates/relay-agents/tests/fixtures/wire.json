@@ -884,5 +884,48 @@
       "bytes": 4096
     },
     "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+  },
+  "externalList": {
+    "sessions": [
+      {
+        "agent": "codex",
+        "nativeId": "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b",
+        "title": "Fix the flaky test on Windows",
+        "updatedAt": 1750000020000,
+        "live": true
+      },
+      {
+        "agent": "claude",
+        "nativeId": "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5",
+        "title": "Tidy the release notes",
+        "updatedAt": 1750000010000,
+        "accountId": "acct-1",
+        "accountName": "Personal",
+        "live": false,
+        "threadId": "99999999aaaaaaaabbbbbbbbcccccccc"
+      }
+    ],
+    "failed": [
+      "antigravity"
+    ]
+  },
+  "threadImport": {
+    "thread": {
+      "id": "99999999aaaaaaaabbbbbbbbcccccccc",
+      "projectId": "proj-wire",
+      "agent": "claude",
+      "accountId": "acct-1",
+      "accountName": "Personal",
+      "nativeId": "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5",
+      "title": "Tidy the release notes",
+      "access": "ask",
+      "state": "idle",
+      "unread": false,
+      "pinned": false,
+      "archived": false,
+      "turn": 0,
+      "createdAt": 1750000030000,
+      "updatedAt": 1750000030000
+    }
   }
 }

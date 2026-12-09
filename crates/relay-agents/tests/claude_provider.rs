@@ -967,7 +967,7 @@ fn capabilities_models_and_installed_discovery_match_spec() {
     assert!(caps.interrupt);
     assert!(!caps.steer);
     assert!(caps.resume);
-    assert!(!caps.import);
+    assert!(caps.import);
     assert!(caps.accounts);
 
     // No account id -> empty list.
@@ -2433,6 +2433,320 @@ fn end_to_end_through_engine_uses_account_profile_env_and_stores_items() {
                 && u.output_tokens == Some(30)
     )));
 
+    engine.shutdown();
+}
+
+// ---- Sessions started elsewhere (B4a) ----
+
+/// Writes a Claude Code transcript into an account's made-up profile: one record per message,
+/// owner and agent in turn, in `cwd`, last written `ago` seconds before now.
+fn write_transcript(
+    profile: &std::path::Path,
+    id: &str,
+    cwd: &std::path::Path,
+    title: Option<&str>,
+    messages: &[&str],
+    ago: u64,
+) -> PathBuf {
+    let dir = profile.join("projects").join("-made-up-folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.jsonl"));
+    let mut lines = Vec::new();
+    if let Some(title) = title {
+        lines.push(json!({ "type": "custom-title", "customTitle": title, "sessionId": id }));
+    }
+    for (n, text) in messages.iter().enumerate() {
+        let (kind, content) = if n % 2 == 0 {
+            ("user", json!(text))
+        } else {
+            ("assistant", json!([{ "type": "text", "text": text }]))
+        };
+        lines.push(json!({
+            "type": kind, "cwd": cwd.to_string_lossy(), "sessionId": id,
+            "message": { "role": kind, "content": content },
+        }));
+    }
+    // A step of the agent's own, which is not a message.
+    lines.push(
+        json!({ "type": "user", "isMeta": true, "cwd": cwd.to_string_lossy(),
+        "message": { "role": "user", "content": "<meta>" } }),
+    );
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&file, text).unwrap();
+    let when = std::time::SystemTime::now() - Duration::from_secs(ago);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    file
+}
+
+const ID_A: &str = "11111111-1111-4111-8111-111111111111";
+const ID_B: &str = "22222222-2222-4222-8222-222222222222";
+const ID_C: &str = "33333333-3333-4333-8333-333333333333";
+const ID_OTHER: &str = "44444444-4444-4444-8444-444444444444";
+const ID_LINK: &str = "55555555-5555-4555-8555-555555555555";
+
+#[test]
+fn sessions_started_elsewhere_are_listed_per_account_for_the_folder_and_read_back_in_order() {
+    let h = Harness::new();
+    let work = h.accounts.profile("acct-work");
+    let fresh = h.accounts.profile("acct-empty");
+    let other = h.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+
+    write_transcript(
+        &work,
+        ID_A,
+        &h.project,
+        None,
+        &[
+            "  Fix the\nlogin form ",
+            "Done.",
+            "Thanks",
+            "You are welcome.",
+        ],
+        7_200,
+    );
+    write_transcript(
+        &work,
+        ID_B,
+        &h.project,
+        Some("Named here"),
+        &["hi", "hello"],
+        10,
+    );
+    write_transcript(
+        &fresh,
+        ID_C,
+        &h.project,
+        None,
+        &["from the other account"],
+        3_600,
+    );
+    write_transcript(&work, ID_OTHER, &other, None, &["elsewhere"], 5);
+    // A transcript that is a link out of the profile is never read.
+    let outside = h.root.join("outside.jsonl");
+    std::fs::write(
+        &outside,
+        format!(
+            "{}\n",
+            json!({ "type": "user", "cwd": h.project.to_string_lossy(), "message": { "role": "user", "content": "secret" } })
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        work.join("projects/-made-up-folder")
+            .join(format!("{ID_LINK}.jsonl")),
+    )
+    .unwrap();
+
+    let provider = h.provider();
+    assert!(provider.capabilities().import);
+    let all = provider.external_sessions(&h.project, 50).unwrap();
+    let seen: Vec<String> = all
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {} {} {} {}",
+                s.native_id,
+                s.account_id.as_deref().unwrap_or("-"),
+                s.account_name.as_deref().unwrap_or("-"),
+                s.title,
+                s.live,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            format!("{ID_B} acct-work Work Named here true"),
+            format!("{ID_C} acct-empty Fresh from the other account false"),
+            // No title: the first words of the first message.
+            format!("{ID_A} acct-work Work Fix the login form false"),
+        ]
+    );
+    assert_eq!(provider.external_sessions(&h.project, 1).unwrap().len(), 1);
+    // Every profile was opened through the seam and let go at once.
+    assert!(!h.accounts.guards().is_empty());
+    assert!(h.accounts.guards().iter().all(|g| g.load(Ordering::SeqCst)));
+
+    // Found again only under its own account and for its own folder.
+    assert!(
+        provider
+            .external_session(&h.project, ID_A, Some("acct-work"))
+            .unwrap()
+            .is_some()
+    );
+    for (id, account) in [
+        (ID_A, Some("acct-empty")),
+        (ID_A, None),
+        (ID_A, Some("acct-gone")),
+        (ID_OTHER, Some("acct-work")),
+        (ID_LINK, Some("acct-work")),
+    ] {
+        assert_eq!(
+            provider.external_session(&h.project, id, account).unwrap(),
+            None,
+            "{id} {account:?}"
+        );
+    }
+
+    // The last messages, oldest first; the agent's own steps are not messages.
+    let said = provider
+        .external_messages(&h.project, ID_A, Some("acct-work"), 3)
+        .unwrap();
+    let said: Vec<(bool, &str)> = said
+        .iter()
+        .map(|m| (m.from_owner, m.text.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (false, "Done."),
+            (true, "Thanks"),
+            (false, "You are welcome.")
+        ]
+    );
+    assert!(
+        provider
+            .external_messages(&h.project, ID_LINK, Some("acct-work"), 3)
+            .is_err()
+    );
+    assert!(
+        provider
+            .external_messages(&h.project, ID_OTHER, Some("acct-work"), 3)
+            .is_err()
+    );
+    assert!(h.accounts.guards().iter().all(|g| g.load(Ordering::SeqCst)));
+    // Listing and reading start no `claude`.
+    assert!(h.logs().is_empty());
+}
+
+#[test]
+fn an_imported_claude_session_keeps_its_account_and_continues_in_place() {
+    let h = Harness::new();
+    write_transcript(
+        &h.accounts.profile("acct-work"),
+        ID_A,
+        &h.project,
+        Some("From the terminal"),
+        &["first", "second"],
+        600,
+    );
+    let store = Store::open(&h.root.join("sessions"), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::new(h.provider()));
+    let engine = Engine::with_policy_and_accounts(
+        store,
+        providers,
+        Arc::new(DefaultPolicy),
+        Arc::clone(&h.accounts) as Arc<dyn Accounts>,
+    )
+    .unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let project_id = engine
+        .call(
+            &Caller::Desktop,
+            "project.add",
+            json!({ "path": h.project.to_string_lossy() }),
+        )
+        .unwrap()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let listed = engine
+        .call(
+            &Caller::Desktop,
+            "external.list",
+            json!({ "projectId": project_id }),
+        )
+        .unwrap();
+    assert_eq!(
+        listed["sessions"],
+        json!([{
+            "agent": "claude", "nativeId": ID_A, "title": "From the terminal",
+            "updatedAt": listed["sessions"][0]["updatedAt"], "accountId": "acct-work",
+            "accountName": "Work", "live": false,
+        }])
+    );
+
+    // The account is part of the key: under another account it is not found.
+    let wrong = engine
+        .call(
+            &Caller::Desktop,
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "claude", "nativeId": ID_A, "accountId": "acct-empty" }),
+        )
+        .unwrap_err();
+    assert_eq!(wrong.code, relay_agents::api::ApiCode::NotFound);
+    let without = engine
+        .call(
+            &Caller::Desktop,
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "claude", "nativeId": ID_A }),
+        )
+        .unwrap_err();
+    assert_eq!(without.code, relay_agents::api::ApiCode::Invalid);
+
+    let thread: Thread = serde_json::from_value(
+        engine
+            .call(
+                &Caller::Desktop,
+                "thread.import",
+                json!({ "projectId": project_id, "agent": "claude", "nativeId": ID_A, "accountId": "acct-work" }),
+            )
+            .unwrap()["thread"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(thread.account_id.as_deref(), Some("acct-work"));
+    assert_eq!(thread.account_name.as_deref(), Some("Work"));
+    assert_eq!(thread.native_id.as_deref(), Some(ID_A));
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 10))
+        .unwrap();
+    assert!(matches!(
+        items.last().map(|i| &i.kind),
+        Some(ItemKind::Notice { code, text, .. })
+            if code == "imported" && text.contains("are in Claude Code.")
+    ));
+
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            json!({ "id": thread.id, "clientMsgId": "after-import", "text": "carry on" }),
+        )
+        .unwrap();
+    recv_until(&sub, WAIT, |env| {
+        matches!(&env.op, Op::ThreadUpsert { thread: t }
+            if t.id == thread.id && t.turn == 1 && t.state == ThreadState::Idle)
+    });
+    let logs = h.logs();
+    assert_eq!(logs.len(), 1);
+    let args: Vec<&str> = logs[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let at = args.iter().position(|a| *a == "--resume").unwrap();
+    assert_eq!(args[at + 1], ID_A);
+    assert_eq!(
+        logs[0]["env"]["CLAUDE_CONFIG_DIR"],
+        h.accounts.profile("acct-work").to_string_lossy().as_ref()
+    );
+    let after = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.native_id.as_deref(), Some(ID_A));
+    assert_eq!(after.error, None);
     engine.shutdown();
 }
 

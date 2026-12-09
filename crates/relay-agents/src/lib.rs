@@ -10,6 +10,7 @@ pub mod codex_app;
 pub mod delegate;
 pub mod engine;
 pub mod env;
+pub mod external;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod images;

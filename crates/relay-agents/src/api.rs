@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use base64::Engine as _;
 
-use crate::engine::{Engine, EngineError, NewMessage, NewThread, ThreadPatch};
+use crate::engine::{Engine, EngineError, ImportRequest, NewMessage, NewThread, ThreadPatch};
 use crate::env::Env;
 use crate::images::{ImageRefusal, MAX_IMAGE_BYTES};
 use crate::model::{
@@ -318,6 +318,60 @@ pub struct AttachmentDataAnswer {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExternalListParams {
+    project_id: String,
+}
+
+/// One conversation of `external.list`: one an agent keeps for the project's folder, started
+/// outside Relay. Its title is text another program wrote.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalEntry {
+    pub agent: Agent,
+    pub native_id: String,
+    pub title: String,
+    /// Unix ms.
+    pub updated_at: i64,
+    /// Claude only: the account the conversation was found under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    /// Looks open in another program right now.
+    pub live: bool,
+    /// The thread that already carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+/// The answer to `external.list`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalListAnswer {
+    pub sessions: Vec<ExternalEntry>,
+    /// The agents whose conversations could not be read in time.
+    pub failed: Vec<Agent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadImportParams {
+    project_id: String,
+    agent: Agent,
+    native_id: String,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+/// The answer to `thread.import`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadImportAnswer {
+    pub thread: Thread,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QueueRemoveParams {
     thread_id: String,
     message_id: String,
@@ -541,6 +595,45 @@ impl Engine {
                 self.remove_attachment_for(caller, &p.id)
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
+            }
+            "external.list" => {
+                let p: ExternalListParams = parse_params(method, params)?;
+                // The agents are asked outside the engine's lock.
+                let listing = self
+                    .external_list(caller, &p.project_id)
+                    .map_err(map_engine_err)?;
+                to_json(ExternalListAnswer {
+                    sessions: listing
+                        .sessions
+                        .into_iter()
+                        .map(|listed| ExternalEntry {
+                            agent: listed.agent,
+                            native_id: listed.session.native_id,
+                            title: listed.session.title,
+                            updated_at: listed.session.updated_at,
+                            account_id: listed.session.account_id,
+                            account_name: listed.session.account_name,
+                            live: listed.session.live,
+                            thread_id: listed.thread_id,
+                        })
+                        .collect(),
+                    failed: listing.failed,
+                })
+            }
+            "thread.import" => {
+                let p: ThreadImportParams = parse_params(method, params)?;
+                let thread = self
+                    .import_thread_for(
+                        caller,
+                        ImportRequest {
+                            project_id: p.project_id,
+                            agent: p.agent,
+                            native_id: p.native_id,
+                            account_id: p.account_id,
+                        },
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(ThreadImportAnswer { thread })
             }
             "changes.get" => {
                 let p: ChangesGetParams = parse_params(method, params)?;

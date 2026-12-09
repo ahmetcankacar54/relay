@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use relay_agents::api::{ApiCode, ApiError};
+use relay_agents::engine::IMPORT_MESSAGES;
 use relay_agents::engine::{
     AccountInfo, Accounts, COALESCE, Engine, EngineError, OpenAccount, Policy, REPLAY, Replay,
     SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
@@ -14,7 +15,9 @@ use relay_agents::model::{
     FailureClass, Item, ItemKind, ItemStatus, Message, MessageState, Model, Op, Project, Thread,
     ThreadState, ToolKind,
 };
-use relay_agents::provider::{Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest};
+use relay_agents::provider::{
+    ExternalMessage, ExternalSession, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest,
+};
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_core::process_lock::LockBy;
@@ -2626,5 +2629,381 @@ fn queued_message_options_apply_to_thread_when_its_turn_starts() {
     assert_eq!(final_thread.model.as_deref(), Some("fake-fast"));
     assert_eq!(final_thread.effort, None);
 
+    engine.shutdown();
+}
+
+// ---- Sessions started elsewhere (B4a) ----
+
+/// What a provider's own record of sessions started elsewhere holds, set by the test. Turns are
+/// the fake's; the native id each turn was given is kept.
+struct ElsewhereProvider {
+    inner: FakeProvider,
+    listing: Result<Vec<ExternalSession>, String>,
+    /// The messages of each conversation; one missing cannot be read.
+    messages: HashMap<String, Vec<ExternalMessage>>,
+    /// While set, listing waits for a word on it (or for its sender to go).
+    hold: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// The folder each call was given.
+    folders: Mutex<Vec<PathBuf>>,
+    turn_natives: Mutex<Vec<Option<String>>>,
+}
+
+impl ElsewhereProvider {
+    fn new(agent: Agent, listing: Result<Vec<ExternalSession>, String>) -> Self {
+        Self {
+            inner: FakeProvider::for_agent(agent, Duration::from_millis(1)),
+            listing,
+            messages: HashMap::new(),
+            hold: None,
+            folders: Mutex::new(Vec::new()),
+            turn_natives: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Provider for ElsewhereProvider {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            import: true,
+            ..self.inner.capabilities()
+        }
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.turn_natives
+            .lock()
+            .unwrap()
+            .push(request.thread.native_id.clone());
+        self.inner.run_turn(request, sink, stop)
+    }
+
+    fn external_sessions(
+        &self,
+        folder: &Path,
+        _limit: usize,
+    ) -> Result<Vec<ExternalSession>, String> {
+        self.folders.lock().unwrap().push(folder.to_path_buf());
+        if let Some(hold) = &self.hold {
+            let _ = hold.lock().unwrap().recv();
+        }
+        self.listing.clone()
+    }
+
+    fn external_session(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        _account_id: Option<&str>,
+    ) -> Result<Option<ExternalSession>, String> {
+        self.folders.lock().unwrap().push(folder.to_path_buf());
+        Ok(self
+            .listing
+            .clone()?
+            .into_iter()
+            .find(|s| s.native_id == native_id))
+    }
+
+    fn external_messages(
+        &self,
+        _folder: &Path,
+        native_id: &str,
+        _account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExternalMessage>, String> {
+        assert_eq!(limit, IMPORT_MESSAGES);
+        self.messages
+            .get(native_id)
+            .cloned()
+            .ok_or_else(|| "unreadable".to_owned())
+    }
+}
+
+fn elsewhere(native_id: &str, title: &str, updated_at: i64) -> ExternalSession {
+    ExternalSession {
+        native_id: native_id.to_owned(),
+        title: title.to_owned(),
+        updated_at,
+        account_id: None,
+        account_name: None,
+        live: false,
+    }
+}
+
+#[test]
+fn sessions_started_elsewhere_are_listed_and_imported_on_the_desktop_only() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("store"), LockBy::Cli).unwrap();
+    let folder = tmp.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let mut codex = ElsewhereProvider::new(
+        Agent::Codex,
+        Ok(vec![
+            elsewhere("ext-old", "", 1_000),
+            ExternalSession {
+                live: true,
+                ..elsewhere("ext-new", "Fix the build", 3_000)
+            },
+            elsewhere("ext-unread", "Cannot be read", 2_000),
+        ]),
+    );
+    let long = "y".repeat(relay_agents::model::MAX_TEXT + 10);
+    codex.messages.insert(
+        "ext-old".to_owned(),
+        vec![
+            ExternalMessage {
+                from_owner: true,
+                text: "  Add a login form\nwith two fields".to_owned(),
+                at: None,
+            },
+            ExternalMessage {
+                from_owner: false,
+                text: long,
+                at: Some(5),
+            },
+            ExternalMessage {
+                from_owner: true,
+                text: "Thanks".to_owned(),
+                at: None,
+            },
+        ],
+    );
+    let codex = Arc::new(codex);
+    let agy = Arc::new(ElsewhereProvider::new(
+        Agent::Antigravity,
+        Err("agy is broken".to_owned()),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut claude = ElsewhereProvider::new(Agent::Claude, Ok(vec![elsewhere("c-1", "x", 9)]));
+    claude.hold = Some(Mutex::new(held));
+    let claude = Arc::new(claude);
+
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, Arc::clone(&codex) as Arc<dyn Provider>);
+    providers.insert(Agent::Antigravity, Arc::clone(&agy) as Arc<dyn Provider>);
+    providers.insert(Agent::Claude, Arc::clone(&claude) as Arc<dyn Provider>);
+    let engine = Engine::new(store, providers).unwrap();
+    engine.set_external_wait(Duration::from_millis(300));
+    let sub = engine.subscribe(desktop());
+
+    let project_id = engine
+        .call(
+            &desktop(),
+            "project.add",
+            json!({ "path": folder.to_string_lossy() }),
+        )
+        .unwrap()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A paired device may neither list nor import, even in a project open to phones.
+    engine
+        .call(
+            &desktop(),
+            "project.phone",
+            json!({ "id": project_id, "on": true }),
+        )
+        .unwrap();
+    for (method, params) in [
+        ("external.list", json!({ "projectId": project_id })),
+        (
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-old" }),
+        ),
+    ] {
+        let err = engine.call(&device("phone-1"), method, params).unwrap_err();
+        assert_eq!(err.code, ApiCode::Forbidden, "{method}");
+    }
+    assert!(codex.folders.lock().unwrap().is_empty());
+
+    // One agent fails and one never answers: the other still answers, newest first, and both
+    // are named.
+    let started = Instant::now();
+    let listed = engine
+        .call(
+            &desktop(),
+            "external.list",
+            json!({ "projectId": project_id }),
+        )
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(listed["failed"], json!(["claude", "antigravity"]));
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["nativeId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["ext-new", "ext-unread", "ext-old"]);
+    assert_eq!(
+        listed["sessions"][0],
+        json!({
+            "agent": "codex", "nativeId": "ext-new", "title": "Fix the build",
+            "updatedAt": 3_000, "live": true,
+        })
+    );
+    let project_path = engine
+        .with_store(|s| s.project(&project_id))
+        .unwrap()
+        .unwrap()
+        .path;
+    assert_eq!(
+        codex.folders.lock().unwrap().as_slice(),
+        [PathBuf::from(&project_path)]
+    );
+
+    // Taken over: the messages as completed items of turn 0, cut as items are, then the notice.
+    let imported = engine
+        .call(
+            &desktop(),
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-old" }),
+        )
+        .unwrap();
+    let thread: Thread = serde_json::from_value(imported["thread"].clone()).unwrap();
+    assert_eq!(thread.native_id.as_deref(), Some("ext-old"));
+    assert_eq!(thread.agent, Agent::Codex);
+    assert_eq!(thread.title, "Add a login form");
+    assert_eq!(thread.access, AccessMode::Ask);
+    assert_eq!((thread.turn, thread.state), (0, ThreadState::Idle));
+    let opened = engine
+        .call(&desktop(), "thread.open", json!({ "id": thread.id }))
+        .unwrap();
+    let items: Vec<Item> = serde_json::from_value(opened["items"].clone()).unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(
+        items
+            .iter()
+            .all(|i| i.turn == 0 && i.status == ItemStatus::Completed)
+    );
+    assert!(matches!(
+        &items[0].kind,
+        ItemKind::UserMessage { text, client_msg_id: None, .. } if text == "  Add a login form\nwith two fields"
+    ));
+    assert!(matches!(
+        &items[1].kind,
+        ItemKind::AssistantMessage { text, truncated: true } if text.len() == relay_agents::model::MAX_TEXT
+    ));
+    assert!(matches!(&items[2].kind, ItemKind::UserMessage { text, .. } if text == "Thanks"));
+    assert_eq!(
+        items[3].kind,
+        ItemKind::Notice {
+            level: relay_agents::model::NoticeLevel::Info,
+            code: "imported".to_owned(),
+            text: "Earlier steps of this session are in Codex. This thread shows messages only up to here.".to_owned(),
+        }
+    );
+    recv_until(&sub, WAIT, |e| {
+        matches!(&e.op, Op::ItemUpsert { item } if item.thread_id == thread.id
+            && matches!(&item.kind, ItemKind::Notice { code, .. } if code == "imported"))
+    });
+
+    // The same conversation again is refused with the thread that carries it; the listing names it.
+    let again = engine
+        .call(
+            &desktop(),
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-old" }),
+        )
+        .unwrap_err();
+    assert_eq!(again.code, ApiCode::Invalid);
+    assert!(again.message.contains(&thread.id), "{}", again.message);
+    let listed = engine
+        .call(
+            &desktop(),
+            "external.list",
+            json!({ "projectId": project_id }),
+        )
+        .unwrap();
+    let old = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["nativeId"] == "ext-old")
+        .unwrap();
+    assert_eq!(old["threadId"], thread.id.as_str());
+
+    // What the agent cannot find for this folder is not created; an account is refused for an
+    // agent without accounts, and an id that is no session id is refused before it is asked.
+    for (params, code) in [
+        (
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-gone" }),
+            ApiCode::NotFound,
+        ),
+        (
+            json!({ "projectId": project_id, "agent": "antigravity", "nativeId": "ext-old" }),
+            ApiCode::NotFound,
+        ),
+        (
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-new", "accountId": "a" }),
+            ApiCode::Invalid,
+        ),
+        (
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "../etc" }),
+            ApiCode::Invalid,
+        ),
+        (
+            json!({ "projectId": "nope", "agent": "codex", "nativeId": "ext-new" }),
+            ApiCode::NotFound,
+        ),
+    ] {
+        let err = engine
+            .call(&desktop(), "thread.import", params.clone())
+            .unwrap_err();
+        assert_eq!(err.code, code, "{params}");
+    }
+    assert_eq!(engine.with_store(|s| s.threads(true)).unwrap().len(), 1);
+
+    // Messages that cannot be read: the thread is still made, with the notice that says so.
+    let unread = engine
+        .call(
+            &desktop(),
+            "thread.import",
+            json!({ "projectId": project_id, "agent": "codex", "nativeId": "ext-unread" }),
+        )
+        .unwrap();
+    let unread_id = unread["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(unread["thread"]["title"], "Cannot be read");
+    let unread_items = engine
+        .call(&desktop(), "thread.open", json!({ "id": unread_id }))
+        .unwrap()["items"]
+        .clone();
+    let unread_items: Vec<Item> = serde_json::from_value(unread_items).unwrap();
+    assert!(matches!(
+        unread_items.as_slice(),
+        [Item { kind: ItemKind::Notice { level: relay_agents::model::NoticeLevel::Warning, code, .. }, .. }]
+            if code == "imported-unread"
+    ));
+
+    // The next message continues the conversation in place: its turn is given the native id.
+    engine
+        .call(
+            &desktop(),
+            "thread.send",
+            json!({ "id": thread.id, "clientMsgId": "m-after-import", "text": "go on" }),
+        )
+        .unwrap();
+    recv_until(&sub, WAIT, |e| {
+        matches!(&e.op, Op::ThreadUpsert { thread: t }
+            if t.id == thread.id && t.state == ThreadState::Idle && t.turn == 1)
+    });
+    assert_eq!(
+        codex.turn_natives.lock().unwrap().as_slice(),
+        [Some("ext-old".to_owned())]
+    );
+    let after = engine
+        .with_store(|s| s.thread(&thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.title, "Add a login form");
+    assert_eq!(after.native_id.as_deref(), Some("ext-old"));
+
+    // The agent that never answered is let go.
+    drop(release);
     engine.shutdown();
 }

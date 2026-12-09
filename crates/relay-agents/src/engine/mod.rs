@@ -6,6 +6,7 @@ mod answers;
 mod attachments;
 mod coalesce;
 mod events;
+mod external;
 mod messages;
 mod projects;
 mod subscriptions;
@@ -25,6 +26,7 @@ use crate::provider::{Provider, TurnEnd};
 use crate::store::{Store, StoreError};
 
 pub use crate::accounts::RelayAccounts;
+pub use crate::external::{EXTERNAL_PER_AGENT, EXTERNAL_WAIT, IMPORT_MESSAGES};
 pub use crate::model::AccountInfo;
 pub use crate::provider::{Accounts, NoAccounts, OpenAccount};
 pub use crate::store::NewThread;
@@ -33,6 +35,8 @@ pub use attachments::{
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
 pub use subscriptions::Subscription;
+
+pub(crate) use external::ImportRequest;
 
 use coalesce::timer_loop;
 use subscriptions::{ReplayEntry, SubscriberEntry};
@@ -189,6 +193,8 @@ struct Core {
     /// How often old unsent images are swept, and when next.
     sweep_every: Duration,
     next_sweep: Instant,
+    /// How long `external.list` waits for each agent.
+    external_wait: Duration,
 }
 
 impl Core {
@@ -224,6 +230,7 @@ impl Core {
             timer_thread: None,
             sweep_every: ATTACHMENT_SWEEP_EVERY,
             next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
+            external_wait: crate::external::EXTERNAL_WAIT,
         }
     }
 

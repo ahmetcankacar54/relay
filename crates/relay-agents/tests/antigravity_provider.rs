@@ -134,6 +134,16 @@ switch_to = os.environ.get("AGY_TEST_SWITCH_TO", "")
 if os.environ.get("AGY_TEST_NO_DEFAULT_MODE") == "1":
     available_modes = [m for m in available_modes if m["id"] != "default"] + [{"id": "careful", "name": "Careful"}]
 
+# The conversations the CLI keeps on this computer: `sessions.json` beside the logs, each with
+# its `history` of {"role", "text"}. `session/list` pages them two at a time in the file's order
+# (not by time); `session/load` sends a history again as updates before it answers.
+def stored_sessions():
+    try:
+        with open(os.path.join(os.path.dirname(rpc_log), "sessions.json")) as f:
+            return json.load(f)
+    except OSError:
+        return []
+
 while True:
     msg = recv()
     method = msg.get("method")
@@ -186,6 +196,31 @@ while True:
         })
         update(new_sid, {"sessionUpdate": "available_commands_update", "availableCommands": []})
         update(new_sid, {"sessionUpdate": "usage_update", "used": 0, "size": 1048576})
+        continue
+
+    if method == "session/list":
+        rows = stored_sessions()
+        start = int(params.get("cursor") or 0)
+        page = rows[start:start + 2]
+        nxt = str(start + 2) if start + 2 < len(rows) else None
+        listed = [{k: v for k, v in s.items() if k != "history"} for s in page]
+        send({"id": req_id, "result": {"sessions": listed, "nextCursor": nxt}})
+        continue
+
+    if method == "session/load":
+        found = [s for s in stored_sessions() if s["sessionId"] == sid]
+        if not found:
+            send({"id": req_id, "error": {"code": -32002, "message": f"Session not found: {sid}"}})
+            continue
+        for n, said in enumerate(found[0].get("history", [])):
+            kind = "user_message_chunk" if said["role"] == "user" else "agent_message_chunk"
+            # Each message in two pieces, with a tool call after every answer.
+            half = len(said["text"]) // 2
+            for piece in (said["text"][:half], said["text"][half:]):
+                update(sid, {"sessionUpdate": kind, "messageId": f"m{n}", "content": {"type": "text", "text": piece}})
+            if said["role"] != "user":
+                update(sid, {"sessionUpdate": "tool_call", "toolCallId": f"t{n}", "title": "ls", "kind": "execute"})
+        send({"id": req_id, "result": {"modes": {"currentModeId": "default", "availableModes": available_modes}}})
         continue
 
     if method == "session/resume":
@@ -933,7 +968,7 @@ fn capabilities_installed_discovery_and_model_grouping() {
     assert!(caps.interrupt);
     assert!(!caps.steer);
     assert!(caps.resume);
-    assert!(!caps.import);
+    assert!(caps.import);
     assert!(!caps.accounts);
 
     // Constructing the provider does not spawn `agy acp`.
@@ -2507,6 +2542,228 @@ fn engine_end_to_end_persists_antigravity_items_and_enforces_approval_size_limit
             && i["status"] == "completed"
     }));
 
+    engine.shutdown();
+}
+
+// ---- Sessions started elsewhere (B4a) ----
+
+/// A conversation as `sessions.json` keeps it, with `messages` alternating owner and agent.
+fn stored_session(id: &str, cwd: &str, title: &str, updated: &str, messages: usize) -> Value {
+    let history: Vec<Value> = (0..messages)
+        .map(|n| {
+            if n % 2 == 0 {
+                json!({ "role": "user", "text": format!("ask {n}") })
+            } else {
+                json!({ "role": "assistant", "text": format!("answer {n}") })
+            }
+        })
+        .collect();
+    json!({ "sessionId": id, "cwd": cwd, "title": title, "updatedAt": updated, "history": history })
+}
+
+impl Harness {
+    fn write_sessions(&self, sessions: &[Value]) {
+        std::fs::write(
+            self.root.join("sessions.json"),
+            serde_json::to_string(sessions).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// An RFC 3339 time `ago` seconds before now.
+fn rfc3339_ago(ago: u64) -> String {
+    let at = std::time::SystemTime::now() - Duration::from_secs(ago);
+    let seconds = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+#[test]
+fn sessions_started_elsewhere_are_listed_for_the_folder_only_and_read_back_in_order() {
+    let h = Harness::new();
+    let _reap = AgyReaper(&h);
+    let work = h.work.to_string_lossy().into_owned();
+    let other = h.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    h.write_sessions(&[
+        stored_session(
+            "agy-other",
+            &other.to_string_lossy(),
+            "Elsewhere",
+            &rfc3339_ago(1),
+            2,
+        ),
+        stored_session("agy-old", &work, "Old one", &rfc3339_ago(90_000), 2),
+        stored_session("agy-untitled", &work, "", &rfc3339_ago(600), 2),
+        stored_session("agy-live", &work, "  Running\n now ", &rfc3339_ago(5), 7),
+        stored_session("agy-relative", "work", "Relative", &rfc3339_ago(5), 1),
+    ]);
+    let provider = h.provider();
+    assert!(provider.capabilities().import);
+
+    // Every page is read (the agent's order is not by time), then newest first.
+    let all = provider.external_sessions(&h.work, 50).unwrap();
+    let ids: Vec<&str> = all.iter().map(|s| s.native_id.as_str()).collect();
+    assert_eq!(ids, ["agy-live", "agy-untitled", "agy-old"]);
+    assert_eq!(all[0].title, "Running now");
+    assert!(all[0].live);
+    assert!(!all[1].live);
+    // The agent gave no title: the page words it.
+    assert_eq!(all[1].title, "");
+    let two = provider.external_sessions(&h.work, 2).unwrap();
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[1].native_id, "agy-untitled");
+    let lists = h
+        .sent()
+        .into_iter()
+        .filter(|m| m["method"] == "session/list")
+        .count();
+    assert_eq!(lists, 6, "three pages for each listing");
+
+    assert!(
+        provider
+            .external_session(&h.work, "agy-old", None)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        provider
+            .external_session(&h.work, "agy-other", None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        provider
+            .external_session(&h.work, "agy-old", Some("a"))
+            .unwrap(),
+        None
+    );
+
+    // The last messages, oldest first, put together from the pieces the agent sends again.
+    let said = provider
+        .external_messages(&h.work, "agy-live", None, 3)
+        .unwrap();
+    let said: Vec<(bool, &str)> = said
+        .iter()
+        .map(|m| (m.from_owner, m.text.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [(true, "ask 4"), (false, "answer 5"), (true, "ask 6")]
+    );
+    assert!(
+        provider
+            .external_messages(&h.work, "agy-other", None, 3)
+            .is_err()
+    );
+    // Nothing was opened for a turn: no `session/new`, no `session/resume`.
+    assert!(
+        h.sent()
+            .iter()
+            .all(|m| m["method"] != "session/new" && m["method"] != "session/resume")
+    );
+    provider.shutdown();
+}
+
+#[test]
+fn an_imported_antigravity_session_continues_in_place_on_the_next_message() {
+    let h = Harness::new();
+    let _reap = AgyReaper(&h);
+    h.write_sessions(&[stored_session(
+        "agy-import",
+        &h.work.to_string_lossy(),
+        "",
+        &rfc3339_ago(3_600),
+        3,
+    )]);
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(store_dir.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Antigravity, Arc::new(h.provider()));
+    let engine = Engine::new(store, providers).unwrap();
+    let sub = engine.subscribe(Caller::Desktop);
+    let project = engine.add_project(&h.work).unwrap();
+
+    let thread = engine
+        .call(
+            &Caller::Desktop,
+            "thread.import",
+            json!({ "projectId": project.id, "agent": "antigravity", "nativeId": "agy-import" }),
+        )
+        .unwrap()["thread"]
+        .clone();
+    let thread: Thread = serde_json::from_value(thread).unwrap();
+    // No title from the agent: the first words of the owner's first message.
+    assert_eq!(thread.title, "ask 0");
+    let items = engine
+        .with_store(|s| s.items(&thread.id, None, 50))
+        .unwrap();
+    let kinds: Vec<&str> = items.iter().map(|i| i.kind.tag()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "user-message",
+            "assistant-message",
+            "user-message",
+            "notice"
+        ]
+    );
+
+    engine
+        .send(
+            &thread.id,
+            NewMessage {
+                id: "after-import".to_owned(),
+                text: "carry on".to_owned(),
+                attachments: Vec::new(),
+                options: None,
+                device: None,
+            },
+        )
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("the turn after the import did not end");
+        let env = sub.recv_timeout(left).unwrap();
+        if let relay_agents::model::Op::ThreadUpsert { thread: t } = &env.op
+            && t.id == thread.id
+            && t.turn == 1
+            && t.state == ThreadState::Idle
+        {
+            assert_eq!(t.error, None);
+            break;
+        }
+    }
+    let sent = h.sent();
+    assert!(sent.iter().all(|m| m["method"] != "session/new"));
+    let resumed = sent
+        .iter()
+        .find(|m| m["method"] == "session/resume")
+        .expect("the turn resumes the imported session");
+    assert_eq!(resumed["params"]["sessionId"], "agy-import");
+    assert_eq!(resumed["params"]["cwd"], h.work.to_string_lossy().as_ref());
+    let prompt = sent
+        .iter()
+        .find(|m| m["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt["params"]["sessionId"], "agy-import");
     engine.shutdown();
 }
 

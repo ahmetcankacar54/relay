@@ -1,7 +1,7 @@
 //! The seam every agent adapter implements to run turns for the engine.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -330,9 +330,64 @@ pub trait Sink: Send + Sync {
     fn event(&self, event: ProviderEvent);
 }
 
+/// A conversation an agent keeps on this computer, started outside Relay (in a terminal, in the
+/// vendor's own app). Its title is text another program wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalSession {
+    pub native_id: String,
+    /// The agent's title, or the first words of the first message; empty when neither is known.
+    pub title: String,
+    /// Unix ms; 0 when the agent does not say.
+    pub updated_at: i64,
+    /// Claude only: the Relay account whose profile keeps it.
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    /// Looks open in another program right now.
+    pub live: bool,
+}
+
+/// One message of such a conversation: the owner's or the agent's words, as the agent kept them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalMessage {
+    pub from_owner: bool,
+    pub text: String,
+    /// Unix ms, when the agent's record says.
+    pub at: Option<i64>,
+}
+
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn models(&self, account_id: Option<&str>) -> Vec<Model>;
+    /// Conversations this agent keeps for `folder` (compared as canonical paths), newest first,
+    /// at most `limit`. Called outside the engine's lock. The error is a plain sentence.
+    fn external_sessions(
+        &self,
+        _folder: &Path,
+        _limit: usize,
+    ) -> Result<Vec<ExternalSession>, String> {
+        Ok(Vec::new())
+    }
+    /// The conversation `native_id` found again in the agent's own record, for `account_id` when
+    /// the agent has accounts: `None` unless that record says it belongs to `folder`.
+    fn external_session(
+        &self,
+        _folder: &Path,
+        _native_id: &str,
+        _account_id: Option<&str>,
+    ) -> Result<Option<ExternalSession>, String> {
+        Ok(None)
+    }
+    /// The messages of one of them, oldest first, at most the last `limit`. Only a conversation
+    /// whose record says it belongs to `folder` is read.
+    fn external_messages(
+        &self,
+        _folder: &Path,
+        _native_id: &str,
+        _account_id: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<ExternalMessage>, String> {
+        Ok(Vec::new())
+    }
     /// Runs one turn to its end on the calling thread. It must come back soon after `stop` is set.
     fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd;
     /// Ends whatever the provider still keeps running for a thread that was removed: its process,

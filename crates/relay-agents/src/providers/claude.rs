@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use relay_core::sessions::{IndexedSession, read_transcript_last, scan_sessions};
+use relay_core::shared::types::TranscriptRole;
 use serde_json::{Value, json};
 
 use crate::approval;
@@ -22,14 +24,15 @@ use crate::delegate::{
     Agent, end, is_model, is_session_id,
 };
 use crate::env::Env;
+use crate::external;
 use crate::model::{
     AccessMode, AccessOffer, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Enforcer,
     Failure, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT, Model,
     NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    Accounts, ApprovalAnswer, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd,
-    TurnRequest,
+    AccountInfo, Accounts, ApprovalAnswer, ExternalMessage, ExternalSession, Provider,
+    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{
     REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file,
@@ -74,6 +77,8 @@ const SIGNED_OUT_PHRASES: [&str; 4] = [
 const MISSING_APPROVER_TEXT: &str =
     "The Relay permission approver is missing, so Claude Code cannot run.";
 const MISSING_ACCOUNT_TEXT: &str = "Claude Code requires a Relay account.";
+const EXTERNAL_NOT_IN_FOLDER_TEXT: &str =
+    "Claude Code keeps no such session for this folder in that account.";
 /// The largest image a Claude Code turn takes. Neither `claude --help` nor its documentation was
 /// read here (Relay does not run `claude` outside a turn), so this is the figure the brief gives;
 /// a guess to be checked live.
@@ -150,6 +155,52 @@ impl ClaudeProvider {
             shutting_down: AtomicBool::new(false),
         }
     }
+
+    /// The account `account_id` names, when the seam lists it.
+    fn listed_account(&self, account_id: Option<&str>) -> Option<AccountInfo> {
+        let account_id = account_id.filter(|id| !id.is_empty())?;
+        self.accounts
+            .list(Agent::Claude)
+            .into_iter()
+            .find(|account| account.id == account_id)
+    }
+
+    /// The sessions `account`'s profile keeps whose folder is `folder`, with where each one's
+    /// transcript lives. The profile is opened through the seam, as a turn opens it (so its lock
+    /// is respected), and let go before this returns.
+    fn sessions_of(
+        &self,
+        account: &AccountInfo,
+        folder: &Path,
+    ) -> Result<Vec<(ExternalSession, IndexedSession)>, String> {
+        let opened = self.accounts.open(Agent::Claude, &account.id)?;
+        let scan = scan_sessions(&opened.profile, &account.id, &[], &Default::default());
+        let now = relay_core::clock::now_ms();
+        let found = scan
+            .sessions
+            .into_iter()
+            .filter(|session| {
+                is_session_id(&session.id) && external::same_folder(&session.project_dir, folder)
+            })
+            .map(|session| {
+                let updated_at = std::fs::metadata(&session.file)
+                    .ok()
+                    .and_then(|meta| relay_core::fs_util::mtime_ms(&meta).ok())
+                    .map_or(0, |ms| ms as i64);
+                let listed = ExternalSession {
+                    native_id: session.id.clone(),
+                    title: crate::codex_app::one_line(&session.title),
+                    updated_at,
+                    account_id: Some(account.id.clone()),
+                    account_name: Some(account.name.clone()),
+                    live: external::looks_live(updated_at, now),
+                };
+                (listed, session)
+            })
+            .collect();
+        drop(opened);
+        Ok(found)
+    }
 }
 
 impl Provider for ClaudeProvider {
@@ -189,9 +240,82 @@ impl Provider for ClaudeProvider {
             interrupt: true,
             steer: false,
             resume: true,
-            import: false,
+            import: true,
             accounts: true,
         }
+    }
+
+    /// The sessions of every account's profile whose folder is `folder`. An account whose profile
+    /// cannot be opened is skipped; only when none could be read and one failed is it an error.
+    fn external_sessions(
+        &self,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<Vec<ExternalSession>, String> {
+        let mut sessions = Vec::new();
+        let mut failed = None;
+        for account in self.accounts.list(Agent::Claude) {
+            match self.sessions_of(&account, folder) {
+                Ok(found) => sessions.extend(found.into_iter().map(|(session, _)| session)),
+                Err(reason) => failed = Some(reason),
+            }
+        }
+        if let (true, Some(reason)) = (sessions.is_empty(), failed) {
+            return Err(reason);
+        }
+        external::newest_first(&mut sessions, limit);
+        Ok(sessions)
+    }
+
+    fn external_session(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<ExternalSession>, String> {
+        let Some(account) = self.listed_account(account_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .sessions_of(&account, folder)?
+            .into_iter()
+            .map(|(session, _)| session)
+            .find(|session| session.native_id == native_id))
+    }
+
+    fn external_messages(
+        &self,
+        folder: &Path,
+        native_id: &str,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExternalMessage>, String> {
+        let account = self
+            .listed_account(account_id)
+            .ok_or_else(|| EXTERNAL_NOT_IN_FOLDER_TEXT.to_owned())?;
+        // The profile stays open, under its lock, while the transcript is read.
+        let opened = self.accounts.open(Agent::Claude, &account.id)?;
+        let scan = scan_sessions(&opened.profile, &account.id, &[], &Default::default());
+        let session = scan
+            .sessions
+            .into_iter()
+            .find(|session| {
+                session.id == native_id && external::same_folder(&session.project_dir, folder)
+            })
+            .ok_or_else(|| EXTERNAL_NOT_IN_FOLDER_TEXT.to_owned())?;
+        let messages = read_transcript_last(&session, limit, external::IMPORT_MESSAGE_CHARS)
+            .map_err(|err| {
+                format!("Claude Code's record of this session could not be read: {err}")
+            });
+        drop(opened);
+        Ok(messages?
+            .into_iter()
+            .map(|message| ExternalMessage {
+                from_owner: message.role == TranscriptRole::User,
+                text: message.text,
+                at: None,
+            })
+            .collect())
     }
 
     fn models(&self, account_id: Option<&str>) -> Vec<Model> {
