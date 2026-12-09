@@ -24,6 +24,8 @@ pub fn boot_core() -> Result<(), String> {
     fleet_keeper::boot_fleet_keeper(evidence)?;
     crate::services::sessions::start();
     crate::services::phone::start();
+    // The old phone server of the CLI goes, and its sessions come in, once.
+    crate::services::old_remote::start();
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -35,6 +35,7 @@ const MIGRATIONS: &[Migration] = &[
     (3, migrate_v3),
     (4, migrate_v4),
     (5, migrate_v5),
+    (6, migrate_v6),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -539,39 +540,52 @@ impl Store {
         new_thread: NewThread,
         items: Vec<ItemKind>,
     ) -> Result<Imported, StoreError> {
-        let Some(native_id) = new_thread.native_id.clone().filter(|id| !id.is_empty()) else {
+        if new_thread.native_id.as_deref().is_none_or(str::is_empty) {
             return Err(StoreError::Corrupt(
                 "an imported thread needs its native id".to_owned(),
             ));
-        };
+        }
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            if let Some(existing) = thread_for_native_tx(
-                tx,
-                new_thread.agent,
-                &native_id,
-                new_thread.account_id.as_deref(),
-            )? {
-                return Ok(Imported::Exists(existing));
+            import_tx(tx, (self.clock)(), new_thread, items)
+        })
+    }
+
+    /// Brings session `old_id` of the old `relay remote` server in as [`Store::import_thread`]
+    /// does, and records `old_id` in the same transaction, so it is never brought in twice:
+    /// `None` when it was recorded before (nothing is written). Its native id may be missing (the
+    /// old session never finished a turn); with one, a thread that already carries that
+    /// conversation is recorded for it instead of a new one. The new thread starts "not for
+    /// phones", also in a project open to them.
+    pub fn import_old_remote_session(
+        &self,
+        old_id: &str,
+        new_thread: NewThread,
+        items: Vec<ItemKind>,
+    ) -> Result<Option<Imported>, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if old_remote_thread_tx(tx, old_id)?.is_some() {
+                return Ok(None);
             }
             let now = (self.clock)();
-            // A conversation brought in from elsewhere is not shared with phones because its
-            // project is: the owner opens it to them.
-            let thread = insert_thread_tx(tx, now, new_thread, true)?;
-            let mut saved = Vec::with_capacity(items.len());
-            for kind in items {
-                saved.push(append_item_tx(
-                    tx,
-                    now,
-                    &thread.id,
-                    0,
-                    kind,
-                    ItemStatus::Completed,
-                )?);
-            }
-            Ok(Imported::Created {
-                thread: Box::new(thread),
-                items: saved,
-            })
+            let imported = import_tx(tx, now, new_thread, items)?;
+            let thread_id = match &imported {
+                Imported::Created { thread, .. } => thread.id.as_str(),
+                Imported::Exists(id) => id.as_str(),
+            };
+            tx.execute(
+                "INSERT INTO old_remote_sessions (old_id, thread_id, imported_at)
+                 VALUES (?1, ?2, ?3)",
+                params![old_id, thread_id, now],
+            )?;
+            Ok(Some(imported))
+        })
+    }
+
+    /// The thread session `old_id` of the old `relay remote` server was brought in as, when it
+    /// was (that thread may have been removed since).
+    pub fn old_remote_thread(&self, old_id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            old_remote_thread_tx(tx, old_id)
         })
     }
 
@@ -618,6 +632,55 @@ fn thread_for_native_tx(
          ORDER BY created_at ASC, rowid ASC
          LIMIT 1",
         params![agent.as_str(), native_id, account_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(StoreError::Sql)
+}
+
+/// See [`Store::import_thread`]: with a native id that a thread already carries, nothing is
+/// written and that thread's id comes back.
+fn import_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    new_thread: NewThread,
+    items: Vec<ItemKind>,
+) -> Result<Imported, StoreError> {
+    if let Some(native_id) = new_thread.native_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(existing) = thread_for_native_tx(
+            tx,
+            new_thread.agent,
+            native_id,
+            new_thread.account_id.as_deref(),
+        )?
+    {
+        return Ok(Imported::Exists(existing));
+    }
+    // A conversation brought in from elsewhere is not shared with phones because its project is:
+    // the owner opens it to them.
+    let thread = insert_thread_tx(tx, now, new_thread, true)?;
+    let mut saved = Vec::with_capacity(items.len());
+    for kind in items {
+        saved.push(append_item_tx(
+            tx,
+            now,
+            &thread.id,
+            0,
+            kind,
+            ItemStatus::Completed,
+        )?);
+    }
+    Ok(Imported::Created {
+        thread: Box::new(thread),
+        items: saved,
+    })
+}
+
+/// See [`Store::old_remote_thread`].
+fn old_remote_thread_tx(tx: &Transaction<'_>, old_id: &str) -> Result<Option<String>, StoreError> {
+    tx.query_row(
+        "SELECT thread_id FROM old_remote_sessions WHERE old_id = ?1",
+        [old_id],
         |row| row.get::<_, String>(0),
     )
     .optional()
@@ -1713,6 +1776,20 @@ fn migrate_v5(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Version 6: the sessions of the old `relay remote` server that were brought in, each by its old
+/// id with the thread it became, so none is brought in twice. A record stays when its thread is
+/// removed: the owner removed it.
+fn migrate_v6(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE old_remote_sessions (
+             old_id      TEXT PRIMARY KEY,
+             thread_id   TEXT NOT NULL,
+             imported_at INTEGER NOT NULL
+         );",
+    )?;
     Ok(())
 }
 

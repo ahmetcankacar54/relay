@@ -47,6 +47,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ipc::OrMessage;
+use crate::services::old_remote::{self, OldServerNote};
 use crate::state::{STATE, lock};
 
 /// How long one `tailscale` command may take before it is ended.
@@ -964,6 +965,8 @@ pub struct PhoneStatus {
     /// What `tailscale serve` does for the tailnet name and the command that makes it forward to
     /// Relay.
     pub serve: ServeStatus,
+    /// What Relay did about the CLI's old phone server, said once ([`old_remote::note`]).
+    pub old_server: Option<OldServerNote>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1007,6 +1010,7 @@ fn status_of(choices: &PhoneChoices, reading: &TailnetReading) -> PhoneStatus {
             funnel: reading.serve.map(|serve| serve.funnel),
             command: reading.serve_command(choices.port),
         },
+        old_server: old_remote::note(),
     }
 }
 

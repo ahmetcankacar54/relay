@@ -11,6 +11,7 @@ mod events;
 mod external;
 mod limits;
 mod messages;
+mod old_remote;
 mod phone;
 mod projects;
 mod subscriptions;
@@ -43,6 +44,7 @@ pub use attachments::{
 };
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
 pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, SENDER_GONE_TEXT};
+pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
     DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
 };

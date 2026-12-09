@@ -891,3 +891,61 @@ test("CLI limits on phones and the port go through their own calls", async () =>
     await g.done();
   }
 });
+
+test("what Relay did about the old phone server is said in the group when the app says it, one sentence each", async () => {
+  const { phone } = await loadViews();
+  const en = testT("en");
+  assert.deepEqual(
+    phone.oldServerText(
+      { launchAgentRemoved: true, imported: 1, skipped: 2 },
+      en,
+    ),
+    [
+      "Relay stopped the old phone server that started at login, and removed its login item.",
+      "1 session from the old phone page is now on the Sessions page. It stays off phones until you open it to phones.",
+      "2 sessions from the old phone page could not be read and were left out. The old file stays in Relay’s data folder, under remote.",
+    ],
+  );
+  assert.deepEqual(
+    phone.oldServerText(
+      { launchAgentRemoved: false, imported: 3, skipped: 0 },
+      testT("tr"),
+    ),
+    [
+      "Eski telefon sayfasındaki 3 oturum artık Oturumlar sayfasında. Her birini telefonlara açana kadar telefonlara kapalı kalırlar.",
+    ],
+  );
+  assert.deepEqual(
+    phone.oldServerText(
+      { launchAgentRemoved: false, imported: 0, skipped: 0 },
+      en,
+    ),
+    [],
+  );
+
+  const g = await mountGroup({
+    status: {
+      ...READY,
+      oldServer: { launchAgentRemoved: true, imported: 2, skipped: 0 },
+    },
+  });
+  try {
+    const [note] = g.slot("phone-old-server");
+    assert.equal(attr(note, "role"), "status");
+    assert.equal(
+      textOf(note),
+      "Relay stopped the old phone server that started at login, and removed its login item.2 sessions from the old phone page are now on the Sessions page. They stay off phones until you open each one to phones.",
+    );
+  } finally {
+    await g.done();
+  }
+  // Nothing to say, or an app that does not say it: no note.
+  for (const oldServer of [null, undefined]) {
+    const quiet = await mountGroup({ status: { ...READY, oldServer } });
+    try {
+      assert.equal(quiet.slot("phone-old-server").length, 0);
+    } finally {
+      await quiet.done();
+    }
+  }
+});

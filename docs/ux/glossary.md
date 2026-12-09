@@ -49,6 +49,22 @@ uses "sen". English uses curly apostrophes (’).
 | State mark: unseen reply | Okunmadı | Unread | |
 | State mark: turn failed | Başarısız | Failed | |
 
+## Phone access
+
+| Thing | Türkçe | English | Notes |
+| --- | --- | --- | --- |
+| Sessions from the owner's own phones | Telefon erişimi | Phone access | The Settings group and its switch. Never "uzak oturumlar" / "remote sessions": that was the CLI's old server. |
+| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI's older strings say "eşleştirilmiş cihaz". |
+| Making a device paired | Cihaz eşle / Eşleştir | Pair a device / Pair | |
+| The code that pairs one device | Tek kullanımlık kod | One-time code | On the phone's own screen: "Eşleştirme kodu" / "Pairing code". Ends after five minutes. |
+| A project, session or Claude account a phone may see | Telefonlara açık | Open to phones | Everything starts closed; only the owner opens it. |
+| A session that stays off phones in an open project | telefonlara kapalı | kept from phones / off phones | Sessions brought in from elsewhere start so. |
+| Full access allowed for one device | Tam erişim kullanabilir | May use Full access | Off for every device until the owner turns it on. |
+| Taking a device's access away | Kaldır | Remove | Its open pages stop at once. |
+| This Mac's name in the tailnet | bu Mac’in adı | this Mac’s name | `machine.tailnet.ts.net`; "tailnet" stays "tailnet". |
+| What a phone says for a sign-in to renew | Mac’inde yenile | Renew on your Mac | A phone never renews a sign-in. |
+| The CLI's old phone server and its page | eski telefon sunucusu, eski telefon sayfası | the old phone server, the old phone page | Only in the one-time note in Settings → Phone access and the CLI's line that replaced `relay remote start`. |
+
 ## Actions
 
 Each action keeps one name everywhere it appears: banners, the Accounts table and its ⋯ menu, the

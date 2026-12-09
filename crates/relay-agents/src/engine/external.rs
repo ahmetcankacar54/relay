@@ -56,7 +56,7 @@ fn agent_name(agent: Agent) -> &'static str {
     }
 }
 
-fn imported_text(agent: Agent) -> String {
+pub(super) fn imported_text(agent: Agent) -> String {
     format!(
         "Earlier steps of this session are in {}. This thread shows messages only up to here.",
         agent_name(agent)
@@ -82,7 +82,7 @@ fn require_desktop(caller: &Caller) -> Result<(), EngineError> {
 }
 
 /// The account a conversation of `agent` is keyed by: its account for an agent with accounts.
-fn account_key(caps: &Capabilities, account_id: Option<&str>) -> Option<String> {
+pub(super) fn account_key(caps: &Capabilities, account_id: Option<&str>) -> Option<String> {
     caps.accounts
         .then(|| account_id.map(str::to_owned))
         .flatten()
@@ -90,7 +90,7 @@ fn account_key(caps: &Capabilities, account_id: Option<&str>) -> Option<String> 
 
 /// The access an imported thread starts with: `ask` when the agent offers it, else the first
 /// mode it offers that is not `full`.
-fn import_access(caps: &Capabilities) -> AccessMode {
+pub(super) fn import_access(caps: &Capabilities) -> AccessMode {
     let offered = |mode| caps.access.iter().any(|offer| offer.mode == mode);
     if offered(AccessMode::Ask) {
         return AccessMode::Ask;
@@ -143,7 +143,7 @@ fn history(agent: Agent, messages: Result<Vec<ExternalMessage>, String>) -> Vec<
 
 /// The title of an imported thread: the agent's, cut as a thread's own title is, else the first
 /// words of the owner's first message.
-fn import_title(title: &str, items: &[ItemKind]) -> String {
+pub(super) fn import_title(title: &str, items: &[ItemKind]) -> String {
     let title = fallback_title(title);
     if !title.is_empty() {
         return title;

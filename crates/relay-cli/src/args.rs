@@ -110,6 +110,8 @@ pub fn command_flags(command: &str) -> Option<&'static [&'static str]> {
         "statusline" => &["color"],
         "mcp" | "__approver" => &[],
         "__sessions-dev" => &["data", "port", "fake", "phone"],
+        // `pair` takes `host` and `port`; the old server's options stay known, so its removed commands
+        // say where phone access is now instead of refusing an option.
         "remote" => &["port", "host", "accounts", "root", "notify"],
         _ => return None,
     })

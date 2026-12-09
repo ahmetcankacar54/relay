@@ -43,6 +43,7 @@ import type {
   Account,
   PhoneAccountAnswer,
   PhoneDevice,
+  PhoneOldServerNote,
   PhonePairing,
   PhoneProblem,
   PhoneStatus,
@@ -114,6 +115,20 @@ export function tailscaleText(
         sentence: t("settings.phone.ready", { name }),
       };
   }
+}
+
+/**
+ * What Relay did about the CLI's old phone server, one sentence for each thing it did: its login
+ * item removed, its sessions brought in (kept from phones), and those it could not read.
+ */
+export function oldServerText(note: PhoneOldServerNote, t: T): string[] {
+  const lines: string[] = [];
+  if (note.launchAgentRemoved) lines.push(t("settings.phone.oldServerAgent"));
+  if (note.imported > 0)
+    lines.push(t("settings.phone.oldServerImported", { count: note.imported }));
+  if (note.skipped > 0)
+    lines.push(t("settings.phone.oldServerSkipped", { count: note.skipped }));
+  return lines;
 }
 
 /** Time left as minutes and seconds ("4:05"), never below zero. */
@@ -206,10 +221,11 @@ function CopyValue({
 /**
  * Settings → General → Phone access: the switch, Tailscale and the address a phone opens,
  * pairing a device, the paired devices, and what is open to phones (projects, Claude accounts,
- * the CLIs' limits), then the port. Tailscale is read when the group is shown and when the owner
- * presses "Check again", never on a timer: each read runs two Tailscale commands. Nothing opens
- * to a phone without the owner's own click; a work account asks first. A pairing code lives in
- * this component only, and goes when it ends or the group is left.
+ * the CLIs' limits), then the port; once, what Relay did about the CLI's old phone server.
+ * Tailscale is read when the group is shown and when the owner presses "Check again", never on
+ * a timer: each read runs two Tailscale commands. Nothing opens to a phone without the owner's
+ * own click; a work account asks first. A pairing code lives in this component only, and goes
+ * when it ends or the group is left.
  */
 export function PhoneGroup() {
   const { api, settings, accounts, busy, desktop, action } = useRelay();
@@ -412,6 +428,8 @@ export function PhoneGroup() {
   const problem =
     choices.enabled && status?.problem ? status.problem : undefined;
   const tailscale = status ? tailscaleText(status, t) : undefined;
+  // Said once by the app: during the run in which this group first asked for it.
+  const oldServer = status?.oldServer ?? undefined;
   const serveShown =
     status?.tailscale.state === "ready" &&
     status.serve.funnel !== true &&
@@ -439,6 +457,17 @@ export function PhoneGroup() {
         >
           {phoneProblemText(problem, status.port, t)}
         </p>
+      )}
+      {oldServer && (
+        <div
+          role="status"
+          data-slot="phone-old-server"
+          className="grid gap-1 pb-3"
+        >
+          {oldServerText(oldServer, t).map((line) => (
+            <Note key={line}>{line}</Note>
+          ))}
+        </div>
       )}
 
       <SettingRow

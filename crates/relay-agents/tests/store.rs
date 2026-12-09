@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '7' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 6,
-                supported: 5
+                found: 7,
+                supported: 6
             }
         ),
         "unexpected error: {err:?}"
@@ -365,7 +365,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "5");
+        assert_eq!(found, "6");
     }
 }
 
@@ -415,7 +415,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "5");
+    assert_eq!(version, "6");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1256,4 +1256,111 @@ fn an_imported_conversation_is_one_thread_for_its_agent_native_id_and_account() 
         None
     );
     assert_eq!(store.threads(true).unwrap().len(), 4);
+}
+
+#[test]
+fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_transaction() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    // A store of schema version 5 gets the record of old sessions when it is opened.
+    {
+        let store = open_test_store(&dir);
+        store.add_project(tmp.path().join("p")).unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE old_remote_sessions;
+         UPDATE meta SET value = '5' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+    let store = open_test_store(&dir);
+    let project = store.projects().unwrap().remove(0);
+    let old = |native: Option<&str>| NewThread {
+        native_id: native.map(str::to_owned),
+        access: AccessMode::Ask,
+        ..new_thread(&project.id, Agent::Codex, "Old")
+    };
+    let history = || {
+        vec![ItemKind::UserMessage {
+            text: "hi".to_owned(),
+            attachments: vec![],
+            client_msg_id: None,
+        }]
+    };
+
+    // Without a native id (it never finished a turn) it is still a thread, kept from phones.
+    let Some(Imported::Created { thread, items }) = store
+        .import_old_remote_session("old-1", old(None), history())
+        .unwrap()
+    else {
+        panic!("expected a new thread");
+    };
+    assert!(thread.not_for_phones);
+    assert_eq!(thread.native_id, None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        store.old_remote_thread("old-1").unwrap(),
+        Some(thread.id.clone())
+    );
+    // A second time nothing is written, also when its thread was removed since.
+    assert_eq!(
+        store
+            .import_old_remote_session("old-1", old(None), history())
+            .unwrap(),
+        None
+    );
+    store.remove_thread(&thread.id).unwrap();
+    assert_eq!(
+        store
+            .import_old_remote_session("old-1", old(None), history())
+            .unwrap(),
+        None
+    );
+    assert!(store.threads(true).unwrap().is_empty());
+
+    // A conversation a thread already carries is recorded for that thread, not made again.
+    let own = store
+        .create_thread(NewThread {
+            native_id: Some("codex-1".to_owned()),
+            ..new_thread(&project.id, Agent::Codex, "Own")
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .import_old_remote_session("old-2", old(Some("codex-1")), history())
+            .unwrap(),
+        Some(Imported::Exists(own.id.clone()))
+    );
+    assert_eq!(store.old_remote_thread("old-2").unwrap(), Some(own.id));
+    assert_eq!(store.threads(true).unwrap().len(), 1);
+
+    // The thread and the record are one transaction: when the record cannot be written, no
+    // thread is left behind.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_record BEFORE INSERT ON old_remote_sessions
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .import_old_remote_session("old-3", old(Some("codex-3")), history())
+            .is_err()
+    );
+    assert_eq!(store.threads(true).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .thread_for_native(Agent::Codex, "codex-3", None)
+            .unwrap(),
+        None
+    );
+    db.execute_batch("DROP TRIGGER refuse_record;").unwrap();
+    drop(db);
+    assert!(matches!(
+        store
+            .import_old_remote_session("old-3", old(Some("codex-3")), history())
+            .unwrap(),
+        Some(Imported::Created { .. })
+    ));
 }

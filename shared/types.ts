@@ -1118,6 +1118,18 @@ export interface PhoneStatus {
     /** The one command that makes `tailscale serve` forward to Relay. */
     command: string;
   };
+  /**
+   * What Relay did about the CLI's old phone server at its first start after the update: said
+   * once, during the run of the app in which Settings first asked. `null` (or missing, from an
+   * older app) when there is nothing to say.
+   */
+  oldServer?: PhoneOldServerNote | null;
+}
+/** The old phone server's launch agent removed, and its sessions brought in or left out. */
+export interface PhoneOldServerNote {
+  launchAgentRemoved: boolean;
+  imported: number;
+  skipped: number;
 }
 export interface PhonePairing {
   /** The one-time code. */
