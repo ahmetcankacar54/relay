@@ -8,6 +8,8 @@ pub mod approval;
 pub mod changes;
 pub mod codex_app;
 pub mod delegate;
+#[cfg(feature = "http")]
+pub mod devices;
 pub mod engine;
 pub mod env;
 pub mod external;

@@ -388,6 +388,25 @@ export interface SearchMessage {
   at: number;
 }
 
+/** What `POST /api/v2/pair` takes: the one-time code (from the address's fragment, never sent in a
+ * request line) and the device's name (cut to 60 characters). */
+export interface PairParams {
+  code: string;
+  name: string;
+}
+
+/** A device just paired (C1a-1). */
+export interface PairedDevice {
+  id: string;
+  name: string;
+}
+
+/** The `result` of `POST /api/v2/pair`; the device's cookie comes in `Set-Cookie` only
+ * (`HttpOnly`, never readable by the page). */
+export interface PairAnswer {
+  device: PairedDevice;
+}
+
 export interface SessionsMethods {
   "state.get": {
     params: { archived?: boolean };

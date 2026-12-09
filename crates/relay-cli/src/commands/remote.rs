@@ -583,15 +583,12 @@ pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
             Ok(exit::OK)
         }
         Some("revoke") if positionals.len() == 2 => {
-            let files = files(run)?;
-            let mut devices = files.devices();
-            let Some(at) = devices.iter().position(|d| d.id == positionals[1]) else {
+            // Under the lock the app shares; a running server notices at its next request.
+            let Some(gone) = files(run)?.device_files().remove(&positionals[1])? else {
                 return Err(
                     CliError::new(t.t("remote.noPairedDeviceHasThatId"), exit::FAILED).into(),
                 );
             };
-            let gone = devices.remove(at);
-            files.save_devices(&devices)?;
             io.out(&t.f(
                 "remote.canNoLongerConnect",
                 Args::new().set("name", gone.name.as_str()),

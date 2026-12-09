@@ -505,6 +505,9 @@ pub(super) fn load_visible_thread(
     caller: &Caller,
     thread_id: &str,
 ) -> Result<Thread, EngineError> {
+    if !core.device_allowed(caller) {
+        return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+    }
     if core.removing.contains(thread_id) {
         return Err(EngineError::NotFound);
     }

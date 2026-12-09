@@ -364,6 +364,21 @@ struct AttachmentAddParams {
     data: String,
 }
 
+/// A device paired with `POST /api/v2/pair`: its id and the name it was given.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// The answer to `POST /api/v2/pair`; the device's cookie comes in `Set-Cookie` only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairAnswer {
+    pub device: PairedDevice,
+}
+
 /// The answer to `attachment.add` (and to `POST /api/v2/attachments`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -472,6 +487,14 @@ impl Engine {
         method: &str,
         params: Value,
     ) -> Result<Value, ApiError> {
+        // A device asks its right at the moment the call is carried out, also when its body was
+        // still arriving as the device was removed.
+        if !self.device_allowed(caller) {
+            if let Caller::Device { id } = caller {
+                self.drop_device(id);
+            }
+            return Err(ApiError::forbidden(crate::engine::DEVICE_GONE_TEXT));
+        }
         match method {
             "state.get" => {
                 let p: StateGetParams = parse_params(method, params)?;

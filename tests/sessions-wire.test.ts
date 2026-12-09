@@ -35,6 +35,9 @@ import type {
   ModelVariant,
   NoticeLevel,
   Op,
+  PairAnswer,
+  PairedDevice,
+  PairParams,
   PlanEntry,
   PlanStatus,
   Project,
@@ -567,6 +570,11 @@ const threadImportParamsSchema = z.strictObject({
 });
 const threadImportResultSchema = z.strictObject({ thread: threadSchema });
 
+// `POST /api/v2/pair` (C1a-1): a route of its own, not a `/call` method.
+const pairParamsSchema = z.strictObject({ code: z.string(), name: z.string() });
+const pairedDeviceSchema = z.strictObject({ id: z.string(), name: z.string() });
+const pairResultSchema = z.strictObject({ device: pairedDeviceSchema });
+
 const wireSamplesSchema = z.strictObject({
   agents: z.array(agentSchema),
   accessModes: z.array(accessModeSchema),
@@ -614,6 +622,7 @@ const wireSamplesSchema = z.strictObject({
   // B6a's samples; their schemas are declared with the B6a test below.
   search: z.lazy(() => searchResultSchema),
   threadOpenAround: z.lazy(() => threadOpenResultSchema),
+  pair: pairResultSchema,
 });
 
 // Compile-time check: every Zod schema's inferred type and its `shared/sessions.ts` type
@@ -1210,4 +1219,34 @@ test("thread.resume names the waiting message a full access confirmation is for"
     threadResumeParamsSchema.parse({ id: "th-1", full: true, message: "m-9" }),
   );
   threadResumeResultSchema.parse({});
+});
+
+const pairParityChecks: [
+  MutuallyAssignable<z.infer<typeof pairParamsSchema>, PairParams>,
+  MutuallyAssignable<z.infer<typeof pairedDeviceSchema>, PairedDevice>,
+  MutuallyAssignable<z.infer<typeof pairResultSchema>, PairAnswer>,
+] = [true, true, true];
+
+test("POST /api/v2/pair takes a code and a name and answers the device alone", () => {
+  assert.ok(pairParityChecks.every(Boolean));
+  pairParamsSchema.parse({ code: "0123456789abcdef0123", name: "iPhone" });
+  assert.throws(() => pairParamsSchema.parse({ code: "0123456789abcdef0123" }));
+  assert.throws(() =>
+    pairParamsSchema.parse({ code: "c", name: "n", device: "x" }),
+  );
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  const pair = pairResultSchema.parse(raw.pair);
+  assert.deepEqual(Object.keys(pair.device), ["id", "name"]);
+  // The cookie never travels in the body.
+  assert.throws(() =>
+    pairResultSchema.parse({ device: { id: "a", name: "b" }, cookie: "x" }),
+  );
 });

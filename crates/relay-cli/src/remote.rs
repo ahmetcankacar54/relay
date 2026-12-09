@@ -9,39 +9,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use relay_agents::devices::DeviceFiles;
+use relay_core::process_lock::LockBy;
 use relay_core::shared::proxy_url::{is_loopback_host, is_tailscale_ipv4};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use base64::Engine;
 
 use crate::delegate::{Access, Agent, Progress, Request, is_effort, is_model, is_session_id};
 
-pub const COOKIE: &str = "relay_device";
+/// The device records, the pairing code and their rules live with the engine, shared with the app.
+pub use relay_agents::devices::{COOKIE, Device, PAIR_TTL_MS};
 /// The header a browser cannot add across sites without a preflight this server never answers.
 pub const MARKER_HEADER: &str = "x-relay-remote";
-pub const PAIR_TTL_MS: i64 = 5 * 60_000;
-const PAIR_ATTEMPTS: u32 = 5;
 const MAX_PROMPT: usize = 20_000;
 const MAX_SESSIONS: usize = 100;
 /// Turns that may run at once, over all sessions.
 const MAX_RUNNING: usize = 4;
 /// The messages one session keeps; older ones are dropped.
 const MAX_MESSAGES: usize = 400;
-/// One pairing attempt at a time, so the attempt count and the device list are not raced.
-static PAIRING: Mutex<()> = Mutex::new(());
 const MAX_FOLDERS: usize = 300;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const INDEX: &str = include_str!("remote.html");
 /// What a phone needs to put the page on its home screen as an app.
 const MANIFEST: &str = r##"{"name":"Relay","short_name":"Relay","start_url":"/","display":"standalone","background_color":"#161513","theme_color":"#161513","icons":[{"src":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23b4532a'/%3E%3Cpath d='M176 144h104a72 72 0 0 1 22 140l50 84h-56l-44-78h-28v78h-48zm48 44v58h52a29 29 0 0 0 0-58z' fill='%23fff'/%3E%3C/svg%3E","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
-pub fn sha(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 
 fn secret() -> String {
     format!(
@@ -55,27 +47,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A paired device. Only the hash of its secret is kept.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Device {
-    pub id: String,
-    pub name: String,
-    pub hash: String,
-    pub created_at: i64,
-    /// The tailnet name the device paired through; it is answered on that name only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Pairing {
-    hash: String,
-    expires_at: i64,
-    attempts: u32,
-}
-
-/// What `relay remote` keeps in Relay's data folder, readable by this user only. The server
-/// reads devices and the pairing code again on every use, so `relay remote pair` and `relay
+/// What `relay remote` keeps in Relay's data folder, readable by this user only. The devices and
+/// the pairing code are the engine's [`DeviceFiles`], shared with the app and changed under the
+/// lock they share; the server reads them again on every use, so `relay remote pair` and `relay
 /// remote revoke` take effect while it runs.
 #[derive(Clone)]
 pub struct RemoteFiles {
@@ -107,65 +81,36 @@ impl RemoteFiles {
         std::fs::rename(temp, file)
     }
 
+    /// The paired devices and the pairing code, as the `relay` command changes them.
+    pub fn device_files(&self) -> DeviceFiles {
+        DeviceFiles::new(&self.dir, LockBy::Cli)
+    }
+
     pub fn devices(&self) -> Vec<Device> {
-        self.read("devices.json").unwrap_or_default()
+        self.device_files().devices()
     }
 
     pub fn save_devices(&self, devices: &[Device]) -> std::io::Result<()> {
-        self.write("devices.json", &devices)
+        self.device_files().replace(devices)
     }
 
     /// A new one-time code that pairs one device within five minutes; it replaces any other.
     pub fn new_pairing(&self, now: i64) -> std::io::Result<String> {
-        let code = secret()[..20].to_string();
-        self.write(
-            "pairing.json",
-            &Pairing {
-                hash: sha(&code),
-                expires_at: now + PAIR_TTL_MS,
-                attempts: 0,
-            },
-        )?;
-        Ok(code)
+        self.device_files().new_pairing(now)
     }
 
+    /// Pairs a device and returns its cookie's value. A device paired here has no `full_access`
+    /// of its own: it reads as a device of the old server.
     fn pair(&self, code: &str, name: &str, now: i64, host: Option<String>) -> Option<String> {
-        let _one = lock(&PAIRING);
-        let mut pairing: Pairing = self.read("pairing.json")?;
-        let file = self.dir.join("pairing.json");
-        if now > pairing.expires_at || pairing.attempts >= PAIR_ATTEMPTS {
-            let _ = std::fs::remove_file(file);
-            return None;
-        }
-        if sha(code) != pairing.hash {
-            pairing.attempts += 1;
-            let _ = self.write("pairing.json", &pairing);
-            return None;
-        }
-        let _ = std::fs::remove_file(file);
-        let (id, secret) = (secret()[..8].to_string(), secret());
-        let mut devices = self.devices();
-        devices.push(Device {
-            id: id.clone(),
-            name: name.chars().take(60).collect(),
-            hash: sha(&secret),
-            created_at: now,
-            host,
-        });
-        self.save_devices(&devices).ok()?;
-        Some(format!("{id}.{secret}"))
+        self.device_files()
+            .pair(code, name, now, host, None)
+            .ok()
+            .flatten()
+            .map(|paired| paired.cookie)
     }
 
     fn device(&self, cookies: Option<&str>) -> Option<Device> {
-        let token = cookies?.split(';').find_map(|part| {
-            part.trim()
-                .strip_prefix(COOKIE)
-                .and_then(|rest| rest.strip_prefix('='))
-        })?;
-        let (id, secret) = token.split_once('.')?;
-        self.devices()
-            .into_iter()
-            .find(|d| d.id == id && d.hash == sha(secret))
+        self.device_files().device_by_cookie(cookies)
     }
 }
 

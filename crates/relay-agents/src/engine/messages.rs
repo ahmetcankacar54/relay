@@ -418,6 +418,12 @@ fn is_queued_message_allowed(
     let Some(device_id) = message.device.as_deref() else {
         return Ok(true);
     };
+    // A device removed since it queued the message does not start it.
+    if !core.device_allowed(&Caller::Device {
+        id: device_id.to_owned(),
+    }) {
+        return Ok(false);
+    }
     let phone_on = core
         .store()?
         .project(&thread.project_id)

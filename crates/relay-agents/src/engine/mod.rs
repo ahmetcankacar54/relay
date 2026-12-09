@@ -23,7 +23,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, Capabilities, Cursor, Envelope, Item, Message, Project, Thread, TurnOptions, new_id,
+    Agent, Caller, Capabilities, Cursor, Envelope, Item, Message, Project, Thread, TurnOptions,
+    new_id,
 };
 use crate::provider::{Provider, TurnEnd};
 use crate::store::{Store, StoreError};
@@ -127,6 +128,16 @@ pub trait Policy: Send + Sync {
     }
 }
 
+/// Whether a paired device may still act: asked at the moment each of its calls is carried out,
+/// before an image of it is committed, and before a message it queued starts. One answer per
+/// device, which turns `false` once and stays so when the device is removed.
+pub trait DeviceRights: Send + Sync {
+    fn allowed(&self, device_id: &str) -> bool;
+}
+
+/// What a device that was removed is told when it still tries to act.
+pub const DEVICE_GONE_TEXT: &str = "This device is not paired any more.";
+
 /// Default policy: accounts are not allowed on phones, full access is allowed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultPolicy;
@@ -215,6 +226,9 @@ struct Core {
     providers: HashMap<Agent, Arc<dyn Provider>>,
     policy: Arc<dyn Policy>,
     accounts: Arc<dyn Accounts>,
+    /// Each paired device's right to act ([`Engine::set_device_rights`]). While none is set a
+    /// device caller is not asked: only a gate makes device callers, and the device gate sets it.
+    device_rights: Option<Arc<dyn DeviceRights>>,
     phone_projects: HashSet<String>,
     models_cache: HashMap<(Agent, Option<String>), CachedModels>,
     models_ttl: Duration,
@@ -277,6 +291,7 @@ impl Core {
             providers,
             policy,
             accounts,
+            device_rights: None,
             phone_projects,
             models_cache: HashMap::new(),
             models_ttl: MODELS_CACHE_TTL,
@@ -305,6 +320,14 @@ impl Core {
             next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
             external_wait: crate::external::EXTERNAL_WAIT,
             limits: LimitsBook::new(timer),
+        }
+    }
+
+    /// Whether `caller` may act now: the desktop always, a device while it keeps its right.
+    pub(super) fn device_allowed(&self, caller: &Caller) -> bool {
+        match (caller, &self.device_rights) {
+            (Caller::Device { id }, Some(rights)) => rights.allowed(id),
+            _ => true,
         }
     }
 
@@ -464,6 +487,21 @@ impl Engine {
     /// for tests.
     pub fn set_models_ttl(&self, ttl: Duration) {
         self.lock_core().models_ttl = ttl;
+    }
+
+    /// Sets what every path asks before a paired device acts ([`DeviceRights`]).
+    pub fn set_device_rights(&self, rights: Arc<dyn DeviceRights>) {
+        self.lock_core().device_rights = Some(rights);
+    }
+
+    /// Whether `caller` may act now: the desktop always, a device while it keeps its right. The
+    /// rights are asked outside the engine's lock.
+    pub fn device_allowed(&self, caller: &Caller) -> bool {
+        let Caller::Device { id } = caller else {
+            return true;
+        };
+        let rights = self.lock_core().device_rights.clone();
+        rights.is_none_or(|rights| rights.allowed(id))
     }
 
     /// Runs a closure against the underlying store under the engine's order lock.

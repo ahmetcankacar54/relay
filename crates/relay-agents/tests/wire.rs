@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use relay_agents::api::{
     AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, LimitsGetAnswer,
-    SearchAnswer, SearchMessage, ThreadImportAnswer, ThreadOpenAnswer,
+    PairAnswer, PairedDevice, SearchAnswer, SearchMessage, ThreadImportAnswer, ThreadOpenAnswer,
 };
 use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
 use relay_agents::model::{
@@ -64,6 +64,7 @@ struct WireSamples {
     limits_get: LimitsGetAnswer,
     search: SearchAnswer,
     thread_open_around: ThreadOpenAnswer,
+    pair: PairAnswer,
 }
 
 /// A `limits.get` answer: a Claude account with both windows and a hit naming its renewal, a
@@ -670,6 +671,13 @@ fn samples() -> WireSamples {
         limits_get: limits_sample(),
         search,
         thread_open_around,
+        // `POST /api/v2/pair`; the cookie comes in `Set-Cookie` only.
+        pair: PairAnswer {
+            device: PairedDevice {
+                id: "a1b2c3d4".to_string(),
+                name: "iPhone".to_string(),
+            },
+        },
     }
 }
 

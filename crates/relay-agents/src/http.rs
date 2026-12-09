@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::api::{ApiCode, ApiError};
+use crate::api::{ApiCode, ApiError, PairAnswer};
 use crate::engine::{Engine, Replay, Subscription, SubscriptionEnded};
 use crate::model::{Caller, Cursor, Envelope};
 
@@ -35,6 +35,10 @@ pub const MARKER_HEADER: &str = "x-relay-sessions";
 pub const MAX_CALL_BODY: usize = 1024 * 1024;
 /// Maximum time allowed for a `POST /api/v2/call` body to arrive.
 pub const CALL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum accepted request body size for `POST /api/v2/pair` (a code and a name).
+pub const MAX_PAIR_BODY: usize = 4 * 1024;
+/// The route a device pairs through.
+pub const PAIR_PATH: &str = "/api/v2/pair";
 /// Header of `POST /api/v2/attachments` naming the thread the image is for.
 pub const THREAD_HEADER: &str = "x-relay-thread";
 /// Header of `POST /api/v2/attachments` carrying the image's name, percent-encoded UTF-8.
@@ -84,9 +88,42 @@ pub struct Refusal {
     pub message: &'static str,
 }
 
+/// What a [`Gate`] lets a request do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Any route of the API, as this caller.
+    Caller(Caller),
+    /// One of the page's public files (`GET /`, `GET /pair`, `GET /assets/<name>`), served without
+    /// a caller.
+    PageFile,
+    /// `POST /api/v2/pair`: its body is read and handed to [`Gate::pair`].
+    Pair,
+}
+
+/// A device [`Gate::pair`] paired: the answer's body and the whole `Set-Cookie` value, the only
+/// answer that ever carries one.
+pub struct Paired {
+    pub answer: PairAnswer,
+    pub set_cookie: String,
+}
+
 /// Decides who a request is from. Called for every request, before anything else is read.
 pub trait Gate: Send + Sync {
     fn caller(&self, head: &Head<'_>) -> Result<Caller, Refusal>;
+
+    /// What the request may do. Every route needs a caller unless the gate says otherwise.
+    fn admit(&self, head: &Head<'_>) -> Result<Admission, Refusal> {
+        self.caller(head).map(Admission::Caller)
+    }
+
+    /// Pairs a device with a one-time code, for a request [`Gate::admit`] answered with
+    /// [`Admission::Pair`]. Runs off the async threads: it may wait for a lock.
+    fn pair(&self, _head: &Head<'_>, _code: &str, _name: &str) -> Result<Paired, Refusal> {
+        Err(Refusal {
+            status: 404,
+            message: "Not found.",
+        })
+    }
 }
 
 /// Bearer-token gate for local development and tests **only**.
@@ -94,7 +131,8 @@ pub trait Gate: Send + Sync {
 /// Do not use this gate to expose the engine beyond loopback: it grants full [`Caller::Desktop`]
 /// access to any request carrying the configured token, the `x-relay-sessions` marker header, and
 /// a loopback `Host` header matching the listening port (`127.0.0.1:<port>`, `localhost:<port>`,
-/// or `[::1]:<port>`).
+/// or `[::1]:<port>`). Never put it behind `tailscale serve` or any other proxy: a paired phone
+/// passes [`crate::devices::DeviceGate`] only.
 pub struct TokenGate {
     port: u16,
     token: String,
@@ -152,7 +190,7 @@ impl Gate for TokenGate {
     }
 }
 
-fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
     let mut diff = (expected.len() ^ actual.len()) as u64;
     for (i, &expected_byte) in expected.iter().enumerate() {
         let actual_byte = actual.get(i).copied().unwrap_or(0);
@@ -244,6 +282,19 @@ impl SseBody {
             .as_mut()
             .reset(tokio::time::Instant::now() + self.ping_interval);
     }
+
+    /// Whether the caller lost its right to act (a removed device): then the stream ends, and
+    /// every other stream of that device with it.
+    fn revoked(&mut self) -> bool {
+        if self.engine.device_allowed(&self.caller) {
+            return false;
+        }
+        if let Caller::Device { id } = &self.caller {
+            self.engine.drop_device(id);
+        }
+        self.done = true;
+        true
+    }
 }
 
 impl Body for SseBody {
@@ -262,9 +313,15 @@ impl Body for SseBody {
             this.done = true;
             return Poll::Ready(None);
         }
-        if let Some(frame) = this.pending_frames.pop_front() {
-            this.reset_ping();
-            return Poll::Ready(Some(Ok(Frame::data(frame))));
+        if !this.pending_frames.is_empty() {
+            // The replay goes out only while the caller keeps its right.
+            if this.revoked() {
+                return Poll::Ready(None);
+            }
+            if let Some(frame) = this.pending_frames.pop_front() {
+                this.reset_ping();
+                return Poll::Ready(Some(Ok(Frame::data(frame))));
+            }
         }
 
         loop {
@@ -279,11 +336,18 @@ impl Body for SseBody {
                     if batch.is_empty() {
                         continue;
                     }
+                    // Each batch goes out only while the caller keeps its right.
+                    if this.revoked() {
+                        return Poll::Ready(None);
+                    }
                     let frame = format_data_batch(&batch);
                     this.reset_ping();
                     return Poll::Ready(Some(Ok(Frame::data(frame))));
                 }
                 Poll::Ready(Err(SubscriptionEnded::Lagged)) => {
+                    if this.revoked() {
+                        return Poll::Ready(None);
+                    }
                     this.sub = this.engine.subscribe(this.caller.clone());
                     this.skip_up_to = 0;
                     this.reset_ping();
@@ -298,6 +362,9 @@ impl Body for SseBody {
         }
 
         if this.ping.as_mut().poll(cx).is_ready() {
+            if this.revoked() {
+                return Poll::Ready(None);
+            }
             this.reset_ping();
             return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(PING_COMMENT)))));
         }
@@ -727,6 +794,9 @@ fn handle_events(
         Ok(cursor) => cursor,
         Err(err) => return api_error_response(err),
     };
+    if !engine.device_allowed(&caller) {
+        return api_error_response(ApiError::forbidden(crate::engine::DEVICE_GONE_TEXT));
+    }
     // Subscribe before returning the response head so any snapshot fetched once the head
     // arrives cannot miss a live operation.
     let sub = engine.subscribe(caller.clone());
@@ -758,6 +828,86 @@ fn handle_events(
         .unwrap_or_else(|_| fallback_error_response())
 }
 
+/// The body of `POST /api/v2/pair`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairRequest {
+    code: String,
+    name: String,
+}
+
+/// A request head the pairing takes off the async threads.
+struct OwnedHead {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    cookie: Option<String>,
+    marker: bool,
+}
+
+impl OwnedHead {
+    fn of(head: &Head<'_>) -> Self {
+        Self {
+            method: head.method.to_owned(),
+            path: head.path.to_owned(),
+            host: head.host.map(str::to_owned),
+            origin: head.origin.map(str::to_owned),
+            cookie: head.cookie.map(str::to_owned),
+            marker: head.marker,
+        }
+    }
+
+    fn head(&self) -> Head<'_> {
+        Head {
+            method: &self.method,
+            path: &self.path,
+            host: self.host.as_deref(),
+            origin: self.origin.as_deref(),
+            authorization: None,
+            cookie: self.cookie.as_deref(),
+            marker: self.marker,
+        }
+    }
+}
+
+/// `POST /api/v2/pair { code, name }`: the code comes in the body only, never in the request line,
+/// and neither it nor the body is repeated in an answer.
+async fn handle_pair(gate: Arc<dyn Gate>, head: OwnedHead, body: Incoming) -> Response<HttpBody> {
+    let read = tokio::time::timeout(
+        CALL_BODY_TIMEOUT,
+        Limited::new(body, MAX_PAIR_BODY).collect(),
+    )
+    .await;
+    let Ok(Ok(collected)) = read else {
+        return too_large_response("The request is too large or too slow.".to_owned());
+    };
+    let Ok(request) = serde_json::from_slice::<PairRequest>(&collected.to_bytes()) else {
+        return api_error_response(ApiError::invalid(
+            "The request must carry a pairing code and a name.",
+        ));
+    };
+    let paired =
+        tokio::task::spawn_blocking(move || gate.pair(&head.head(), &request.code, &request.name))
+            .await;
+    match paired {
+        Ok(Ok(paired)) => {
+            let mut response = json_response(200, &json!({ "result": paired.answer }));
+            match hyper::header::HeaderValue::from_str(&paired.set_cookie) {
+                Ok(value) => {
+                    response
+                        .headers_mut()
+                        .insert(hyper::header::SET_COOKIE, value);
+                    response
+                }
+                Err(_) => api_error_response(ApiError::internal("Internal server error.")),
+            }
+        }
+        Ok(Err(refusal)) => refusal_response(refusal),
+        Err(_) => api_error_response(ApiError::internal("Internal server error.")),
+    }
+}
+
 async fn handle_request(
     engine: Arc<Engine>,
     gate: Arc<dyn Gate>,
@@ -776,8 +926,14 @@ async fn handle_request(
         cookie: header("cookie"),
         marker: parts.headers.contains_key(MARKER_HEADER),
     };
-    let caller = match gate.caller(&head) {
-        Ok(caller) => caller,
+    let caller = match gate.admit(&head) {
+        Ok(Admission::Caller(caller)) => caller,
+        // The page's files are answered by a later stage; until then there are none.
+        Ok(Admission::PageFile) => return Ok(not_found_response()),
+        Ok(Admission::Pair) => {
+            let head = OwnedHead::of(&head);
+            return Ok(handle_pair(gate, head, body).await);
+        }
         Err(refusal) => return Ok(refusal_response(refusal)),
     };
 
