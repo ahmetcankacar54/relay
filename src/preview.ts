@@ -13,6 +13,7 @@ import { DEFAULT_MENU_BAR_ITEMS, menuBarItems } from "../shared/tray";
 import { resolveLocale } from "../shared/i18n/locales";
 import { acknowledgeRisks } from "../shared/feature-risk";
 import { remoteNotifyUrl } from "../shared/remote-notify";
+import { phoneSettings } from "../shared/phone-settings";
 import { enabledMeters, type MeterReading } from "../shared/meters";
 import { OVERFLOW_PRESETS, keyHint, overflowModel, type OverflowSettings, type OverflowStatus } from "../shared/overflow";
 import type { SessionsMethods } from "../shared/sessions";
@@ -24,6 +25,8 @@ import type {
   UpdateState,
   ExtensionStatus,
   MenuBarItem,
+  PhoneDevice,
+  PhoneStatus,
   ProxyClientId,
   ProxyRequestLog,
   ProxyStatus,
@@ -397,6 +400,8 @@ const state: Snapshot = {
       notify: { approval: true, answer: true, failure: true, finished: false },
       keepAwake: true,
     },
+    // Phone access on, the first (personal) account open to phones (Settings → Phone access).
+    phone: { enabled: true, accounts: [ids[0]] },
     riskAcknowledged: acknowledgeRisks({}, ["meter-copilot", "meter-cursor"]),
   },
   usage: Object.fromEntries(
@@ -498,6 +503,55 @@ const previewSetCliPath = (agent: SessionCliAgent, path: string | null): Session
   else next[agent] = path;
   state.settings.sessions = { ...rest, ...(Object.keys(next).length ? { cliPaths: next } : {}) };
   return { saved: true };
+};
+/**
+ * Phone access (Settings → Phone access): on, with a ready tailnet name whose `tailscale serve`
+ * does not forward to Relay yet, and two paired devices, one seen since Relay started. Made-up
+ * names and codes; nothing listens.
+ */
+const PREVIEW_TAILNET = "demo-mac.example-tailnet.ts.net";
+const previewDevices: PhoneDevice[] = [
+  {
+    id: "d1a2b3c4e5f6a7b8c9d0e1f2",
+    name: "iPhone",
+    pairedAt: Date.now() - 6 * 86_400_000,
+    lastSeen: Date.now() - 20 * 60_000,
+    fullAccess: false,
+  },
+  {
+    id: "a9b8c7d6e5f4a3b2c1d0e9f8",
+    name: "iPad",
+    pairedAt: Date.now() - 31 * 86_400_000,
+    lastSeen: null,
+    fullAccess: true,
+  },
+];
+const previewPhoneStatus = (): PhoneStatus => {
+  const { enabled, port } = phoneSettings(state.settings);
+  return {
+    enabled,
+    listening: enabled,
+    problem: null,
+    port,
+    localAddress: `http://127.0.0.1:${port}/`,
+    address: `https://${PREVIEW_TAILNET}/`,
+    tailscale: { state: "ready", name: PREVIEW_TAILNET },
+    serve: {
+      forwarding: false,
+      funnel: false,
+      command: `tailscale serve --bg --https=443 http://127.0.0.1:${port}`,
+    },
+  };
+};
+const previewPhoneDevice = (id: string) => {
+  const device = previewDevices.find((d) => d.id === id);
+  if (!device) throw new Error("That device is not paired.");
+  return device;
+};
+/** A made-up one-time code of 20 letters and digits, as the app's codes are. */
+const previewPairCode = () => {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => alphabet[b % alphabet.length]).join("");
 };
 const desktopOnly = async (): Promise<never> => {
   throw new Error(
@@ -1373,8 +1427,11 @@ export const previewApi: RelayAPI = {
   updateSettings: async (patch) => {
     // As the app's store: the Sessions group is replaced whole, except its CLI paths.
     const cliPaths = state.settings.sessions?.cliPaths;
+    // A patch of phone access carries its port only; what opens something to phones is kept.
+    const phone = state.settings.phone;
     Object.assign(state.settings, patch);
     if (patch.sessions && cliPaths) state.settings.sessions = { ...patch.sessions, cliPaths };
+    if (patch.phone) state.settings.phone = { ...phone, ...patch.phone };
     state.autoSwitch =
       state.settings.autoSwitchMode === "off"
         ? { status: "off", reason: "disabled" }
@@ -1592,14 +1649,49 @@ export const previewApi: RelayAPI = {
     return path === null ? null : previewSetCliPath(agent, path.trim());
   },
   sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
-  // Phone access runs a server on this Mac: the preview has none (Settings → Phone access, C1b-2).
-  phoneStatus: desktopOnly,
-  phoneSetEnabled: desktopOnly,
-  phonePair: desktopOnly,
-  phoneDevices: desktopOnly,
-  phoneRemoveDevice: desktopOnly,
-  phoneSetDeviceFullAccess: desktopOnly,
-  phoneSetAccount: desktopOnly,
-  phoneSetCliLimits: desktopOnly,
+  // Phone access with demo data: nothing listens and no Tailscale is read. A moment to read, so
+  // "Checking…" can be seen.
+  phoneStatus: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return previewPhoneStatus();
+  },
+  phoneSetEnabled: async (on) => {
+    state.settings.phone = { ...state.settings.phone, enabled: on || undefined };
+    return previewPhoneStatus();
+  },
+  phonePair: async () => {
+    if (!phoneSettings(state.settings).enabled)
+      throw new Error("Turn on phone access before pairing a device.");
+    const code = previewPairCode();
+    return {
+      code,
+      address: `https://${PREVIEW_TAILNET}/pair#${code}`,
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+  },
+  phoneDevices: async () => structuredClone(previewDevices),
+  phoneRemoveDevice: async (id) => {
+    previewDevices.splice(previewDevices.indexOf(previewPhoneDevice(id)), 1);
+    return structuredClone(previewDevices);
+  },
+  phoneSetDeviceFullAccess: async (id, on) => {
+    previewPhoneDevice(id).fullAccess = on;
+    return structuredClone(previewDevices);
+  },
+  // As the app: a work account opens only when the page says the owner confirmed it.
+  phoneSetAccount: async (id, open, confirmWork) => {
+    const account = accounts.find((a) => a.id === id && (a.provider ?? "claude") === "claude");
+    if (!account) throw new Error("Select an existing Claude account.");
+    if (open && account.kind === "work" && confirmWork !== true)
+      return { saved: false, refused: "work-account" };
+    const opened = phoneSettings(state.settings).accounts.filter((a) => a !== id);
+    if (open) opened.push(id);
+    state.settings.phone = { ...state.settings.phone, accounts: opened.length ? opened : undefined };
+    return { saved: true, settings: structuredClone(state.settings) };
+  },
+  phoneSetCliLimits: async (on) => {
+    state.settings.phone = { ...state.settings.phone, cliLimits: on || undefined };
+    return structuredClone(state.settings);
+  },
   onSessions: (listener) => previewSessions.subscribe(listener),
 };

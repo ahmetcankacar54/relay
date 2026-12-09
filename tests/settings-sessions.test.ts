@@ -116,10 +116,8 @@ test("General has a Sessions group after General, before Notifications and the m
   );
   assert.ok(at("settings-notifications") > at("settings-sessions"));
   assert.ok(at("settings-menu-bar") > at("settings-sessions"));
-  const group = html.slice(
-    at("settings-sessions"),
-    at("settings-notifications"),
-  );
+  // The group ends where Phone access, the next group, starts.
+  const group = html.slice(at("settings-sessions"), at("settings-phone"));
   for (const re of [
     />Sessions</,
     /for="sessions-default-access"[^>]*>Default access for new sessions</,

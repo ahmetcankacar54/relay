@@ -2929,6 +2929,151 @@ for (const viewport of SIZES) {
   });
 }
 
+/**
+ * Every control of `surface` that Tab can reach, in the page's Tab order from `first`: each must
+ * be reached, none skipped. Returns the controls it did not reach.
+ */
+async function tabMisses(page: Page, surface: Locator, first: Locator) {
+  const ids = await surface.evaluate((root) => {
+    const controls = [
+      ...root.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [role="switch"]:not([disabled]), a[href]',
+      ),
+    ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0);
+    controls.forEach((el, i) => el.setAttribute("data-tab-check", String(i)));
+    return controls.map((_, i) => String(i));
+  });
+  await first.focus();
+  const reached = new Set<string>();
+  for (let i = 0; i < ids.length * 2 + 4 && reached.size < ids.length; i += 1) {
+    const at = await page.evaluate(() =>
+      document.activeElement?.getAttribute("data-tab-check"),
+    );
+    if (at) reached.add(at);
+    await page.keyboard.press("Tab");
+  }
+  return ids.filter((id) => !reached.has(id));
+}
+
+/** The QR code's drawing: its modules and its size on screen. */
+async function qrDrawn(qr: Locator) {
+  const path = (await qr.locator("path").getAttribute("d")) ?? "";
+  const box = await qr.boundingBox();
+  return { runs: (path.match(/M/g) ?? []).length, width: box?.width ?? 0 };
+}
+
+for (const viewport of SIZES) {
+  test(`settings phone: the Phone access group fits with nothing cut, its QR codes are drawn, every control is reached by Tab, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/ayarlar/genel", "Settings");
+    const group = page.locator('section[aria-labelledby="settings-phone"]');
+    await group.scrollIntoViewIfNeeded();
+    await expect(group).toBeVisible();
+    // Tailscale is read when the group is shown: checking, then the sample's ready name.
+    await expect(group.locator('[data-slot="phone-checking"]')).toHaveCount(0);
+    await expect(group.locator('[data-slot="phone-tailscale"]')).toHaveText(
+      "Tailscale runs, and this Mac’s name is demo-mac.example-tailnet.ts.net.",
+    );
+    await expect(group.locator('[data-slot="phone-address"]')).toHaveText(
+      "https://demo-mac.example-tailnet.ts.net/",
+    );
+    await expect(group.locator('[data-slot="phone-serve-command"]')).toHaveText(
+      "tailscale serve --bg --https=443 http://127.0.0.1:8318",
+    );
+    await expect(group.locator('[data-slot="phone-device"]')).toHaveCount(2);
+    await expect(
+      group.locator('[data-slot="phone-project"]').first(),
+    ).toBeVisible();
+    // The address's QR code: drawn, and large enough to scan.
+    const qr = group.locator('[data-slot="qr-code"]');
+    await expect(qr).toHaveCount(1);
+    await expect(qr).toHaveAttribute(
+      "aria-label",
+      "QR code of the address for your phone",
+    );
+    const drawn = await qrDrawn(qr);
+    expect(drawn.runs, JSON.stringify(drawn)).toBeGreaterThan(50);
+    expect(drawn.width, JSON.stringify(drawn)).toBeGreaterThanOrEqual(150);
+    await expectNothingCut(group, "phone group");
+    const size = await narrowest(group);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Pair a device: the code, the address with it, a countdown and a second QR code.
+    await group.locator('[data-slot="phone-pair"]').click();
+    const pairing = group.locator('[data-slot="phone-pairing"]');
+    await expect(pairing).toBeVisible();
+    await expect(pairing.locator('[data-slot="phone-code"]')).toHaveText(
+      /^[A-Z2-9]{20}$/,
+    );
+    const code =
+      (await pairing.locator('[data-slot="phone-code"]').textContent()) ?? "";
+    await expect(
+      pairing.locator('[data-slot="phone-pair-address"]'),
+    ).toHaveText(`https://demo-mac.example-tailnet.ts.net/pair#${code}`);
+    // The clock is held still: the countdown stays at its start.
+    await expect(pairing.locator('[data-slot="phone-countdown"]')).toHaveText(
+      "Ends in 5:00",
+    );
+    await expect(qr).toHaveCount(2);
+    const pairQr = await qrDrawn(qr.nth(1));
+    expect(pairQr.runs, JSON.stringify(pairQr)).toBeGreaterThan(50);
+    expect(pairQr.width, JSON.stringify(pairQr)).toBeGreaterThanOrEqual(150);
+    await expect(group.locator('[data-slot="phone-pair"]')).toHaveText(
+      "New code",
+    );
+    await expectNothingCut(group, "phone group with a code");
+    const withCode = await seriousViolations(page);
+    expect(withCode, JSON.stringify(withCode, null, 2)).toEqual([]);
+
+    // Every control of the group is reached by Tab.
+    const missed = await tabMisses(page, group, page.locator("#phone-enabled"));
+    expect(missed, "controls Tab did not reach").toEqual([]);
+
+    // A work account asks first; Cancel leaves it closed, yes opens it.
+    const work = group.locator('[data-slot="phone-account"]', {
+      hasText: "Studio",
+    });
+    const workSwitch = work.locator('[role="switch"]');
+    await expect(workSwitch).toHaveAttribute("aria-checked", "false");
+    await workSwitch.click();
+    const question = page.locator('[data-slot="phone-work-dialog"]');
+    await expect(question).toBeVisible();
+    await expect(question).toContainText(
+      "This is a work account. Using it from a phone may need your organisation’s agreement.",
+    );
+    expect(
+      inside(await settledBox(question), { x: 0, y: 0, ...viewport }),
+    ).toBe(true);
+    const inDialog = await seriousViolations(page);
+    expect(inDialog, JSON.stringify(inDialog, null, 2)).toEqual([]);
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await expect(question).toHaveCount(0);
+    await expect(workSwitch).toHaveAttribute("aria-checked", "false");
+    await workSwitch.click();
+    await page.locator('[data-slot="phone-work-confirm"]').click();
+    await expect(question).toHaveCount(0);
+    await expect(workSwitch).toHaveAttribute("aria-checked", "true");
+
+    // Remove asks first.
+    await group.getByRole("button", { name: "Remove iPhone" }).click();
+    const remove = page.locator('[data-slot="phone-remove-dialog"]');
+    await expect(remove).toBeVisible();
+    await expect(remove).toContainText("Remove iPhone?");
+    await remove.getByRole("button", { name: "Cancel" }).click();
+    await expect(remove).toHaveCount(0);
+    await expect(group.locator('[data-slot="phone-device"]')).toHaveCount(2);
+    // The group never needs more width than the page has (Settings → General as a whole is 2 px
+    // too wide at 390 px without this group too: see the report).
+    expect(await pageScrollsSideways(page)).toBe(false);
+    const after = await narrowest(group);
+    expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
+  });
+}
+
 test("sessions settings: Session settings… in the list's menu opens Settings → General at its Sessions group", async ({
   page,
 }) => {

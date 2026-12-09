@@ -25,6 +25,7 @@ import { DataGroups } from "./settings/DataSettings";
 import { ShortcutGroup } from "./settings/ShortcutSettings";
 import { MeterGroup } from "./settings/MeterSettings";
 import { SessionCliRows, SessionsGroup } from "./settings/SessionSettings";
+import { PhoneGroup } from "./settings/PhoneSettings";
 import { Disclosure } from "@/components/Disclosure";
 import { localizeError } from "../../shared/error-text";
 import { updateShown, updateTitle } from "@/lib/update-text";
@@ -346,6 +347,7 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
               <RefreshIntervalRow />
             </SettingGroup>
             <SessionsGroup />
+            <PhoneGroup />
             <NotificationGroup />
             <ShortcutGroup />
             <MeterGroup />

@@ -10,6 +10,10 @@ export interface PhoneChoices {
 
 /** The loopback port phone access listens on unless the owner chose another. */
 export const DEFAULT_PHONE_PORT = 8318;
+/** The lowest port the owner may choose: below it a port is the system's (`MIN_PHONE_PORT`). */
+export const MIN_PHONE_PORT = 1024;
+/** The highest port there is. */
+export const MAX_PHONE_PORT = 65535;
 
 /**
  * What a registry from before phone access reads as: off, on port 8318, no Claude account open to

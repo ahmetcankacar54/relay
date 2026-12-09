@@ -56,6 +56,9 @@
   --warn-foreground: #854d0e;
   /* Also full-limit text: 4.9:1 on a tinted card, where #dc2626 read 4.1:1. */
   --crit: #c81e1e;
+  /* A QR code: dark modules on white in both schemes, the contrast a phone's camera reads. */
+  --qr-light: #ffffff;
+  --qr-dark: #000000;
   /* Timeline rows, one colour per planned account (cycled). */
   --tone-1: #ea580c;
   --tone-2: #2563eb;
@@ -204,6 +207,8 @@
   --color-warn: var(--warn);
   --color-warn-foreground: var(--warn-foreground);
   --color-crit: var(--crit);
+  --color-qr-light: var(--qr-light);
+  --color-qr-dark: var(--qr-dark);
   --color-tone-1: var(--tone-1);
   --color-tone-2: var(--tone-2);
   --color-tone-3: var(--tone-3);
