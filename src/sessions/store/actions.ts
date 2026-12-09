@@ -58,11 +58,14 @@ export function createThreadActions({
 
   async function resume(
     threadId: string,
-    options: { full?: boolean } = {},
+    options: { full?: boolean; messageId?: string } = {},
   ): Promise<void> {
     await client.call("thread.resume", {
       id: threadId,
       ...(options.full ? { full: true } : {}),
+      ...(options.full && options.messageId !== undefined
+        ? { messageId: options.messageId }
+        : {}),
     });
   }
 

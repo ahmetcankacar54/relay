@@ -20,6 +20,11 @@ export interface LimitsSlice {
 export interface LimitsController {
   /** Asks for what the engine knows, without a refresh; a call while one runs joins it. */
   load(): Promise<Limits[]>;
+  /**
+   * Asks again now, without a refresh, even while a load is on its way (`agents-changed`): the
+   * answer replaces the list, so the entries of a replaced CLI or a removed account go.
+   */
+  reload(): Promise<Limits[]>;
   /** The Limits popover opened or closed: refreshes run only while it is open. */
   setOpen(open: boolean): void;
   /** Notes an envelope about to be applied, so an answer that started before it keeps it. */
@@ -75,6 +80,10 @@ export function createLimitsController<S extends LimitsSlice>({
   /** Entries a `limits-changed` touched while a request was on its way: the operation is newer. */
   const touched = new Set<string>();
   let requests = 0;
+  /** Numbers the requests in the order they were sent: one sent before an answer that landed is
+   * older than what is shown, and is dropped. */
+  let sent = 0;
+  let landed = 0;
 
   function cancelTimer(): void {
     if (timer === undefined) return;
@@ -84,6 +93,7 @@ export function createLimitsController<S extends LimitsSlice>({
 
   function request(refresh: boolean): Promise<Limits[]> {
     const startedIn = epoch;
+    const order = ++sent;
     if (requests === 0) touched.clear();
     requests += 1;
     const done = () => {
@@ -95,6 +105,8 @@ export function createLimitsController<S extends LimitsSlice>({
         const answered = entriesOf(result);
         if (!live() || epoch !== startedIn) return answered;
         const current = getState().limits;
+        if (order < landed) return current;
+        landed = order;
         const next = answered.map((entry) => {
           const key = limitsKey(entry);
           if (!touched.has(key)) return entry;
@@ -170,6 +182,15 @@ export function createLimitsController<S extends LimitsSlice>({
     }
   }
 
+  /** Asks again now even when a load is on its way (it began before what changed). */
+  function reload(): Promise<Limits[]> {
+    const p = request(false).finally(() => {
+      if (loading === p) loading = undefined;
+    });
+    loading = p;
+    return p;
+  }
+
   function dispose(): void {
     epoch += 1;
     open = false;
@@ -180,5 +201,5 @@ export function createLimitsController<S extends LimitsSlice>({
     cancelTimer();
   }
 
-  return { load, setOpen, observe, dispose };
+  return { load, reload, setOpen, observe, dispose };
 }

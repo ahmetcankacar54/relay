@@ -466,8 +466,11 @@ export interface SessionsMethods {
     result: Record<string, never>;
   };
   "thread.resume": {
-    /** `full`: the owner confirmed full access again for a waiting message that asks for it. */
-    params: { id: string; full?: boolean };
+    /** `full`: the owner confirmed full access again for the waiting message `messageId`, the one
+     * the page showed. Refused (`invalid`) when that message is no longer the first waiting one,
+     * or no longer asks for full access; refused without `messageId` when the first waiting
+     * message asks for full access. */
+    params: { id: string; full?: boolean; messageId?: string };
     result: Record<string, never>;
   };
   "thread.remove": {

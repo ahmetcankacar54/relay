@@ -159,6 +159,11 @@ export interface DiffBlockProps {
   foldable?: boolean;
   /** Read by screen readers instead of the figures; the minus is then a true minus sign. */
   countsLabel?: string;
+  /**
+   * The path exactly as the engine sent it (an approval's): nothing trimmed, resolved or written
+   * with `~`, and never cut; a long one wraps. Otherwise the path is shown the friendly way.
+   */
+  pathAsSent?: boolean;
   slot?: string;
 }
 
@@ -170,11 +175,14 @@ export function DiffBlock({
   lines = "capped",
   foldable = false,
   countsLabel,
+  pathAsSent = false,
   slot = "step-diff",
 }: DiffBlockProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
+  const formatted = pathAsSent
+    ? { display: diff.path, tooltip: diff.path }
+    : formatDisplayPath(diff.path, projectPath, homeDir);
   const rows = useMemo(() => patchRows(diff.patch), [diff.patch]);
   const cut = isCutPatch(rows, diff);
   const header = (
@@ -192,7 +200,9 @@ export function DiffBlock({
         data-slot="diff-path"
         title={formatted.tooltip ?? formatted.display}
         className={cn(
-          "min-w-0 truncate font-mono text-foreground",
+          pathAsSent
+            ? "min-w-0 font-mono whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]"
+            : "min-w-0 truncate font-mono text-foreground",
           foldable && "flex-1",
         )}
       >

@@ -16,11 +16,14 @@ import {
 } from "../src/sessions/client/types";
 import {
   WAITING_FULL_ACCESS_REFUSAL,
+  WAITING_MESSAGE_CHANGED,
   isWaitingFullAccessRefusal,
+  isWaitingMessageChangedRefusal,
   quoteStart,
   waitingFullAccessMessage,
 } from "../src/sessions/lib/full-access";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
+import { APPROVAL_CLICK_GUARD_MS } from "../src/sessions/view/useClickGuard";
 import { find, textOf, type Fake } from "./fake-dom";
 import { i18nValue, testT } from "./i18n";
 import { attr, collect, importWithDocument, mountRadixDom } from "./radix-dom";
@@ -265,6 +268,8 @@ test("the message that runs next asks for full access only when it is first in t
     isWaitingFullAccessRefusal(`invalid: ${WAITING_FULL_ACCESS_REFUSAL}`),
   );
   assert.ok(!isWaitingFullAccessRefusal("Still disconnected."));
+  assert.ok(isWaitingMessageChangedRefusal(WAITING_MESSAGE_CHANGED));
+  assert.ok(!isWaitingMessageChangedRefusal(WAITING_FULL_ACCESS_REFUSAL));
 
   assert.equal(quoteStart("  short  "), "short");
   const long = "é".repeat(130);
@@ -300,7 +305,11 @@ test("Continue with a waiting full-access message asks to confirm first: Cancel 
 
     await view.click(view.slot("interrupted-continue"));
     await view.click(view.slot("full-access-confirm"));
-    assert.deepEqual(script.resumeCalls, [{ id: "t1", full: true }]);
+    assert.deepEqual(
+      script.resumeCalls,
+      [{ id: "t1", full: true, messageId: "m-full" }],
+      "the confirm is for the message it showed",
+    );
     assert.equal(view.slot("full-access-dialog"), undefined);
   } finally {
     await view.unmount();
@@ -391,14 +400,20 @@ test("a queued message that asks for full access carries a Full access tag in th
 
 test("the engine's refusal is shown in the page's words, for a send and for a Continue, and the next Continue asks to confirm", async () => {
   // The page has not seen the waiting full-access message (another device queued it).
+  const queued = [makeMessage("m-edit", "say next", "edit")];
   const script = makeClient({
     thread: makeThread({ state: "interrupted" }),
-    queued: [makeMessage("m-edit", "say next", "edit")],
+    queued,
     onSend: () => {
       throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
     },
     onResume: (params) => {
       if (!params.full) {
+        // Another device has put a full-access message first by now; the page learns it when it
+        // reads the thread again.
+        if (queued[0].id !== "m-full") {
+          queued.unshift(makeMessage("m-full", "run cargo clean", "full"));
+        }
         throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
       }
     },
@@ -426,11 +441,20 @@ test("the engine's refusal is shown in the page's words, for a send and for a Co
       "no raw English",
     );
 
+    // The thread was read again: the next Continue asks first, about the message it now knows.
     await view.click(view.slot("interrupted-continue"));
     assert.ok(view.slot("full-access-dialog"), "the next Continue asks first");
+    assert.equal(
+      textOf(view.slot("full-access-quote")),
+      `${testT("tr")("sessions.fullAccessWaitingMessage")}run cargo clean`,
+    );
     assert.equal(script.resumeCalls.length, 1);
     await view.click(view.slot("full-access-confirm"));
-    assert.deepEqual(script.resumeCalls[1], { id: "t1", full: true });
+    assert.deepEqual(script.resumeCalls[1], {
+      id: "t1",
+      full: true,
+      messageId: "m-full",
+    });
   } finally {
     await view.unmount();
   }
@@ -467,6 +491,163 @@ test("after the engine's refusal the open thread is read again, so the queue row
       textOf(view.slot("full-access-quote")),
       "Waiting messagerun cargo clean",
     );
+  } finally {
+    await view.unmount();
+  }
+});
+
+/** Lets the answers and reads a click started land. */
+async function settle() {
+  await act(async () => {
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  });
+}
+
+test("when the waiting message changed before the confirm reached the engine, the dialog says so and shows the new one, whose Confirm waits a moment and is for it alone", async () => {
+  const queued = [makeMessage("m-full-1", "run cargo clean", "full")];
+  const script = makeClient({
+    thread: makeThread({ state: "interrupted" }),
+    queued,
+    onResume: (params) => {
+      if (params.messageId === "m-full-1") {
+        // Another device removed it and queued another full-access message first.
+        queued.splice(
+          0,
+          queued.length,
+          makeMessage("m-full-2", "delete the build folder", "full"),
+        );
+        throw new SessionsError("invalid", WAITING_MESSAGE_CHANGED);
+      }
+    },
+  });
+  const view = await mountThread(script.client);
+  try {
+    await view.click(view.slot("interrupted-continue"));
+    assert.equal(view.slot("full-access-changed"), undefined);
+    assert.equal(
+      textOf(view.slot("full-access-quote")),
+      "Waiting messagerun cargo clean",
+    );
+    await view.click(view.slot("full-access-confirm"));
+    await settle();
+    assert.deepEqual(script.resumeCalls, [
+      { id: "t1", full: true, messageId: "m-full-1" },
+    ]);
+
+    const dialog = view.slot("full-access-dialog");
+    assert.ok(dialog, "the confirm is shown again instead of confirming");
+    assert.equal(
+      textOf(view.slot("full-access-changed", dialog)),
+      testT("en")("sessions.fullAccessChanged"),
+    );
+    assert.equal(
+      textOf(view.slot("full-access-quote", dialog)),
+      "Waiting messagedelete the build folder",
+    );
+    assert.equal(
+      view.slot("action-error-banner"),
+      undefined,
+      "the dialog says it; no line under it",
+    );
+
+    // A click right away (one aimed at the earlier message) confirms nothing.
+    const confirm = () => view.slot("full-access-confirm");
+    assert.equal(attr(confirm(), "data-armed"), "false");
+    await view.click(confirm());
+    assert.equal(script.resumeCalls.length, 1, "guarded");
+    assert.ok(view.slot("full-access-dialog"), "still open");
+
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, APPROVAL_CLICK_GUARD_MS + 50),
+      );
+    });
+    assert.equal(attr(confirm(), "data-armed"), "true");
+    await view.click(confirm());
+    await settle();
+    assert.deepEqual(script.resumeCalls[1], {
+      id: "t1",
+      full: true,
+      messageId: "m-full-2",
+    });
+    assert.equal(view.slot("full-access-dialog"), undefined);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("when no full-access message waits any more after the refusal, the confirm closes and the page says the waiting message changed", async () => {
+  const queued = [makeMessage("m-full", "run cargo clean", "full")];
+  const script = makeClient({
+    thread: makeThread({ state: "interrupted" }),
+    queued,
+    onResume: (params) => {
+      if (params.full) {
+        queued.splice(
+          0,
+          queued.length,
+          makeMessage("m-edit", "say hi", "edit"),
+        );
+        throw new SessionsError("invalid", WAITING_MESSAGE_CHANGED);
+      }
+    },
+  });
+  const view = await mountThread(script.client, "tr");
+  try {
+    await view.click(view.slot("interrupted-continue"));
+    await view.click(view.slot("full-access-confirm"));
+    await settle();
+    assert.equal(view.slot("full-access-dialog"), undefined);
+    assert.ok(
+      textOf(view.slot("action-error-banner")).includes(
+        testT("tr")("sessions.engine.waitingMessageChanged"),
+      ),
+      "in the page's words",
+    );
+    assert.equal(
+      attr(view.slot("queued-item"), "data-message-id"),
+      "m-edit",
+      "the thread was read again",
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("while the confirm is open it follows the queue: another full-access message in its place is shown as changed, none closes it", async () => {
+  const queued = [makeMessage("m-full-1", "run cargo clean", "full")];
+  const script = makeClient({
+    thread: makeThread({ state: "interrupted" }),
+    queued,
+  });
+  const view = await mountThread(script.client);
+  try {
+    await view.click(view.slot("interrupted-continue"));
+    assert.ok(view.slot("full-access-dialog"));
+
+    queued.splice(
+      0,
+      queued.length,
+      makeMessage("m-full-2", "delete the build folder", "full"),
+    );
+    await act(async () => {
+      await view.store.openThread("t1");
+    });
+    assert.ok(view.slot("full-access-changed"));
+    assert.equal(
+      textOf(view.slot("full-access-quote")),
+      "Waiting messagedelete the build folder",
+    );
+
+    queued.splice(0, queued.length);
+    await act(async () => {
+      await view.store.openThread("t1");
+    });
+    await settle();
+    assert.equal(view.slot("full-access-dialog"), undefined);
+    assert.equal(script.resumeCalls.length, 0, "nothing was confirmed");
   } finally {
     await view.unmount();
   }

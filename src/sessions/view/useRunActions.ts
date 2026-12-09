@@ -2,6 +2,7 @@
 // waiting message asks for it) and taking a waiting message off the queue.
 
 import { useCallback, useEffect, useState, type RefObject } from "react";
+import { isWaitingMessageChangedRefusal } from "../lib/full-access";
 import type { SessionsStore } from "../store";
 import { errorText } from "./useSendActions";
 import type { ThreadActionKind } from "./useThreadActions";
@@ -74,18 +75,28 @@ export function useRunActions({
     };
   }, [stopActionRef, handleStop]);
 
-  /** `full`: the owner confirmed full access again. Gives the engine's error text when it refused. */
-  async function handleResume(full = false): Promise<string | undefined> {
+  /**
+   * `full`: the owner confirmed full access again for the waiting message `messageId`. Gives the
+   * engine's error text when it refused. A refusal because that message changed is left to the
+   * confirm, which shows the new one; any other is shown on the page.
+   */
+  async function handleResume(
+    full = false,
+    messageId?: string,
+  ): Promise<string | undefined> {
     if (!threadId || resuming) return undefined;
     const targetThreadId = threadId;
     setResuming(true);
     try {
-      await store.resume(targetThreadId, full ? { full: true } : {});
+      await store.resume(targetThreadId, full ? { full: true, messageId } : {});
       clearActionErrorFor("resume");
       return undefined;
     } catch (error) {
-      reportActionError("resume", error, targetThreadId);
-      return errorText(error);
+      const text = errorText(error);
+      if (!(full && isWaitingMessageChangedRefusal(text))) {
+        reportActionError("resume", error, targetThreadId);
+      }
+      return text;
     } finally {
       setResuming(false);
     }

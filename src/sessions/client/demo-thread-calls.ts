@@ -7,7 +7,10 @@ import type {
   Thread,
   TurnOptions,
 } from "../../../shared/sessions";
-import { WAITING_FULL_ACCESS_REFUSAL } from "../lib/full-access";
+import {
+  WAITING_FULL_ACCESS_REFUSAL,
+  WAITING_MESSAGE_CHANGED,
+} from "../lib/full-access";
 import { accountsFor, capabilitiesFor } from "./demo-agents";
 import {
   DEFAULT_OPEN_LIMIT,
@@ -286,10 +289,23 @@ export function createDemoThreadCalls(
           return {} as SessionsMethods[M]["result"];
         }
         const queue = queuedByThread.get(p.id);
-        if (!queue || queue.length === 0) {
+        const head = queue?.[0];
+        // Full access is confirmed for one message: the one the page showed, which must still be
+        // the first waiting one and still ask for it.
+        if (
+          p.full === true &&
+          p.messageId !== undefined &&
+          (head?.id !== p.messageId || head.options.access !== "full")
+        ) {
+          throw new SessionsError("invalid", WAITING_MESSAGE_CHANGED);
+        }
+        if (!queue || !head) {
           return {} as SessionsMethods[M]["result"];
         }
-        if (queue[0].options.access === "full" && p.full !== true) {
+        if (
+          head.options.access === "full" &&
+          (p.full !== true || p.messageId === undefined)
+        ) {
           throw new SessionsError("invalid", WAITING_FULL_ACCESS_REFUSAL);
         }
         if (running.size >= MAX_RUNNING) {

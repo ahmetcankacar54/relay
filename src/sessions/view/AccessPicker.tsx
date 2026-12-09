@@ -14,6 +14,7 @@ import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { accessModeLabel, accessOfferNote } from "./labels";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
+import { useClickGuard } from "./useClickGuard";
 import { useReturnFocus } from "./useReturnFocus";
 
 export interface AccessPickerContentProps {
@@ -113,6 +114,16 @@ export interface FullAccessDialogProps {
   returnMode: AccessMode;
   /** The start of a waiting message that will run once confirmed (shown as text). */
   quote?: string;
+  /**
+   * The waiting message changed since the confirm first showed one: it says so, and `quote` is
+   * the one that waits now. Confirm then takes no click for a moment, so one aimed at the earlier
+   * message never confirms this one.
+   */
+  changed?: boolean;
+  /** The id of the message `quote` is from (when `changed`, the moment counts from its showing). */
+  messageId?: string;
+  /** Confirmed, the answer still to come: Confirm takes no click. */
+  busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
   /** Where the focus goes back when the control that opened it is gone (Continue, once it ran). */
@@ -123,6 +134,9 @@ export function FullAccessDialog({
   open,
   returnMode,
   quote,
+  changed = false,
+  messageId,
+  busy = false,
   onCancel,
   onConfirm,
   returnFocusTo,
@@ -130,6 +144,18 @@ export function FullAccessDialog({
   const { t } = useI18n();
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const focus = useReturnFocus(returnFocusTo);
+  const guarded = open && changed;
+  const guard = useClickGuard(messageId ?? "", guarded);
+
+  // Another message in place of the one shown: the focus goes to Cancel, as when it opened.
+  useEffect(() => {
+    if (guarded) cancelRef.current?.focus();
+  }, [guarded, messageId]);
+
+  function confirm() {
+    if (busy || (guarded && !guard.canClick())) return;
+    onConfirm();
+  }
 
   return (
     <Dialog
@@ -154,6 +180,15 @@ export function FullAccessDialog({
             })}
           </DialogDescription>
         </DialogHeader>
+        {changed && (
+          <p
+            role="status"
+            data-slot="full-access-changed"
+            className="rounded-sm border border-warn/35 bg-warn/8 px-3 py-2 text-xs text-warn-foreground"
+          >
+            {t("sessions.fullAccessChanged")}
+          </p>
+        )}
         {quote !== undefined && (
           <div data-slot="full-access-quote" className="flex flex-col gap-1">
             <span className="text-2xs font-medium text-muted-foreground">
@@ -179,7 +214,9 @@ export function FullAccessDialog({
             type="button"
             variant="destructive"
             data-slot="full-access-confirm"
-            onClick={onConfirm}
+            disabled={busy}
+            data-armed={guarded ? (guard.armed ? "true" : "false") : undefined}
+            onClick={confirm}
           >
             {t("sessions.useFullAccess")}
           </Button>

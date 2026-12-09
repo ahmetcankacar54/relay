@@ -4,8 +4,9 @@
 // - the "relay" project: a handful of conversations, one per agent, one already a thread here
 //   (it carries the seeded thread's native id), one that looks open in another program, and one
 //   with a very long title;
-// - the "storefront" project: a long list (to see it scroll inside the dialog), and Codex named
-//   in `failed`;
+// - the "storefront" project: a long list (to see it scroll inside the dialog) holding more Claude
+//   conversations than are listed of one agent (so the dialog says only the most recent show),
+//   and Codex named in `failed`;
 // - any other project: nothing.
 
 import type { Agent, ExternalSession } from "../../../shared/sessions";
@@ -99,7 +100,8 @@ const LONG_TOPICS = [
 
 function longList(): DemoExternalEntry[] {
   const entries: DemoExternalEntry[] = [];
-  for (let n = 0; n < 44; n++) {
+  // 80: more Claude conversations (54) than the engine lists of one agent.
+  for (let n = 0; n < 80; n++) {
     const agent: Agent = n % 3 === 2 ? "antigravity" : "claude";
     entries.push({
       agent,

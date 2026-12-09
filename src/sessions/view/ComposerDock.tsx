@@ -68,9 +68,6 @@ export interface ComposerDockProps {
   onResume: () => void;
   onOpenAccounts?: () => void;
   onTryAgain?: () => void;
-  /** For the paths of an approval's diffs. */
-  projectPath?: string;
-  homeDir?: string;
 }
 
 /**
@@ -101,8 +98,6 @@ export function ComposerDock({
   onResume,
   onOpenAccounts,
   onTryAgain,
-  projectPath,
-  homeDir,
 }: ComposerDockProps) {
   const { t, language } = useI18n();
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
@@ -263,8 +258,6 @@ export function ComposerDock({
               locked={approvalLockedFor(oldestApproval.id)}
               error={approvalErrorFor(oldestApproval.id)}
               onDecide={onDecideApproval}
-              projectPath={projectPath}
-              homeDir={homeDir}
             />
           </div>
         )}

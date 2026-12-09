@@ -10,7 +10,6 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { approvalFields } from "../lib/approval-fields";
-import { formatDisplayPath } from "../lib/paths";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import { DiffBlock, DiffCounts } from "./DiffBlock";
 import { approvalChoiceLabel, approvalDecisionLabel } from "./labels";
@@ -29,17 +28,10 @@ export function hasApprovalContent(item: ApprovalItem): boolean {
 
 /**
  * The approval's text, then each diff with every line. While it waits nothing folds; once it is
- * answered each diff folds to its header line and can be opened again.
+ * answered each diff folds to its header line and can be opened again. Each diff's path is the
+ * one the engine sent, as it sent it.
  */
-export function ApprovalContent({
-  item,
-  projectPath,
-  homeDir,
-}: {
-  item: ApprovalItem;
-  projectPath?: string;
-  homeDir?: string;
-}) {
+export function ApprovalContent({ item }: { item: ApprovalItem }) {
   const { t } = useI18n();
   const waiting = item.status === "in-progress";
   return (
@@ -55,8 +47,7 @@ export function ApprovalContent({
           key={`${index}:${diff.path}`}
           slot="approval-diff"
           diff={diff}
-          projectPath={projectPath}
-          homeDir={homeDir}
+          pathAsSent
           lines="all"
           foldable={!waiting}
           countsLabel={t("sessions.changes.lineCounts", {
@@ -137,16 +128,11 @@ export function ApprovalDetail({
   );
 }
 
-/** The bar's short form of an approval with diffs: the paths and the summed counts. */
-export function ApprovalDiffSummary({
-  diffs,
-  projectPath,
-  homeDir,
-}: {
-  diffs: readonly FileDiff[];
-  projectPath?: string;
-  homeDir?: string;
-}) {
+/**
+ * The bar's short form of an approval with diffs: the paths and the summed counts. Each path is
+ * the one the engine sent, whole and as it sent it (a long one wraps).
+ */
+export function ApprovalDiffSummary({ diffs }: { diffs: readonly FileDiff[] }) {
   const { t } = useI18n();
   const added = diffs.reduce((sum, diff) => sum + diff.added, 0);
   const removed = diffs.reduce((sum, diff) => sum + diff.removed, 0);
@@ -156,19 +142,16 @@ export function ApprovalDiffSummary({
       className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-2xs"
     >
       <ul className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
-        {diffs.map((diff, index) => {
-          const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
-          return (
-            <li
-              key={`${index}:${diff.path}`}
-              data-slot="approval-summary-path"
-              title={formatted.tooltip}
-              className="max-w-full min-w-0 truncate font-mono text-foreground"
-            >
-              {formatted.display}
-            </li>
-          );
-        })}
+        {diffs.map((diff, index) => (
+          <li
+            key={`${index}:${diff.path}`}
+            data-slot="approval-summary-path"
+            title={diff.path}
+            className="max-w-full min-w-0 font-mono whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]"
+          >
+            {diff.path}
+          </li>
+        ))}
       </ul>
       <span data-slot="approval-summary-counts">
         <DiffCounts

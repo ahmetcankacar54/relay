@@ -141,6 +141,8 @@ function makeClient(items: Item[]) {
       }
     },
     addAttachment: () => Promise.reject(new Error("No images in this test.")),
+    // A home folder, so a path written with `~` (anywhere it may be) would show.
+    homeDir: "/Users/someone",
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -310,6 +312,72 @@ test("an answered card's diffs are folded to their header lines and open again",
     await view.click(toggles[0]);
     assert.equal(lineCount(), 3, "the first diff opened again");
     assert.equal(attr(toggles[0], "aria-expanded"), "true");
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("an approval shows each path exactly as the engine sent it, in its card, its bar, its dialog and once answered", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const sent = [
+    // `..` is not collapsed (a symlink can change what it reaches), nor made relative.
+    "src/a/../b/config.ts",
+    // Spaces before and after are part of the path.
+    "  /tmp/relay/notes.txt ",
+    // A hidden character the engine wrote out stays as written.
+    "/tmp/relay/tab\\u{9}name.ts",
+    // Inside the home folder and very long: no `~`, no cut.
+    `/Users/someone/${"deep-folder/".repeat(20)}file.ts`,
+  ];
+  const diffs = sent.map((path) => longDiff(path, 1));
+  const view = await mount([makeApproval({ diffs })]);
+  const paths = (root: Fake, slot: string) =>
+    collect(root).filter((n) => attr(n, "data-slot") === slot);
+  const expectSent = (nodes: Fake[], where: string) => {
+    assert.deepEqual(
+      nodes.map((n) => textOf(n)),
+      sent,
+      `${where}: the text is the path as sent`,
+    );
+    assert.deepEqual(
+      nodes.map((n) => attr(n, "title")),
+      sent,
+      `${where}: the tooltip is the path as sent`,
+    );
+    for (const node of nodes) {
+      const cls = attr(node, "class") ?? "";
+      assert.doesNotMatch(cls, /\btruncate\b/, `${where}: never cut`);
+      assert.match(cls, /whitespace-pre-wrap/, `${where}: spaces kept`);
+      assert.match(cls, /overflow-wrap:anywhere/, `${where}: a long one wraps`);
+    }
+  };
+  try {
+    expectSent(paths(view.card()!, "diff-path"), "card");
+    const bar = view.slot("approval-bar", view.env.rootEl)!;
+    expectSent(paths(bar, "approval-summary-path"), "bar");
+
+    await view.click(view.slot("approval-review", bar));
+    const dialog = view.dialog()!;
+    assert.ok(dialog, "Review opens the dialog");
+    expectSent(paths(dialog, "diff-path"), "dialog");
+    await act(async () => {
+      view.env.pressKey("Escape");
+      await Promise.resolve();
+    });
+
+    // Answered, each diff folds to its header line: the path in it is still as sent.
+    await act(async () => {
+      view.script.emit({
+        op: "item-upsert",
+        item: makeApproval({
+          diffs,
+          status: "completed",
+          decision: "allow-once",
+        }),
+      });
+    });
+    assert.equal(paths(view.card()!, "diff-toggle").length, sent.length);
+    expectSent(paths(view.card()!, "diff-path"), "answered card");
   } finally {
     await view.unmount();
   }

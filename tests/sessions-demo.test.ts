@@ -819,6 +819,10 @@ const refusedForFull = (error: unknown) =>
   error instanceof SessionsError &&
   error.code === "invalid" &&
   error.message === FULL_REFUSAL;
+const refusedAsChanged = (error: unknown) =>
+  error instanceof SessionsError &&
+  error.code === "invalid" &&
+  error.message === "The waiting message changed; look at it again.";
 
 test("a waiting message that asks for full access: resume needs full, a send behind it is refused and not queued, and it starts by itself after a completed turn", async () => {
   const client = createDemoClient({ stepMs: 1, seed: false });
@@ -879,13 +883,30 @@ test("a waiting message that asks for full access: resume needs full, a send beh
       ["m-full"],
     );
 
-    // Resume without the confirmation is refused; with it the message runs.
+    // Resume without the confirmation is refused, and so is one that names no message or
+    // another one; confirmed for the waiting message, it runs.
     await assert.rejects(
       client.call("thread.resume", { id: thread.id }),
       refusedForFull,
     );
+    await assert.rejects(
+      client.call("thread.resume", { id: thread.id, full: true }),
+      refusedForFull,
+    );
+    await assert.rejects(
+      client.call("thread.resume", {
+        id: thread.id,
+        full: true,
+        messageId: "m-other",
+      }),
+      refusedAsChanged,
+    );
     const resumeMark = sub.mark();
-    await client.call("thread.resume", { id: thread.id, full: true });
+    await client.call("thread.resume", {
+      id: thread.id,
+      full: true,
+      messageId: queuedFull.message.id,
+    });
     await sub.waitFor(
       (e) =>
         e.op === "item-upsert" &&
@@ -952,6 +973,7 @@ test("the seeded stopped thread waits with a full-access message: resume and a n
     await client.call("thread.resume", {
       id: "demo-thread-full-waiting",
       full: true,
+      messageId: opened.queued[0].id,
     });
     const after = await client.call("thread.open", {
       id: "demo-thread-full-waiting",

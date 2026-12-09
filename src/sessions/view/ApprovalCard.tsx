@@ -33,9 +33,6 @@ export interface ApprovalCardProps {
   /** Quiet error line shown under the card when answering failed. */
   error?: string;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
-  /** For the paths of the approval's diffs. */
-  projectPath?: string;
-  homeDir?: string;
 }
 
 export function ApprovalCard({
@@ -46,8 +43,6 @@ export function ApprovalCard({
   locked = false,
   error,
   onDecide,
-  projectPath,
-  homeDir,
 }: ApprovalCardProps) {
   const { t, language } = useI18n();
   const isWaiting = item.status === "in-progress";
@@ -69,13 +64,7 @@ export function ApprovalCard({
     // The bar repeats a waiting approval: for a file change it names the files and opens the
     // whole change in the dialog; the card in the timeline shows it in full too.
     // It allows nothing itself: allowing happens where the whole change is on screen.
-    body = (
-      <ApprovalDiffSummary
-        diffs={diffs}
-        projectPath={projectPath}
-        homeDir={homeDir}
-      />
-    );
+    body = <ApprovalDiffSummary diffs={diffs} />;
   } else if (placement === "bar") {
     body = (
       <ApprovalDetail
@@ -95,11 +84,7 @@ export function ApprovalCard({
         tabIndex={0}
         className="max-h-80 space-y-2 overflow-auto rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
       >
-        <ApprovalContent
-          item={item}
-          projectPath={projectPath}
-          homeDir={homeDir}
-        />
+        <ApprovalContent item={item} />
       </div>
     );
   }
@@ -235,8 +220,6 @@ export function ApprovalCard({
           locked={locked}
           error={error}
           onDecide={onDecide}
-          projectPath={projectPath}
-          homeDir={homeDir}
         />
       )}
     </div>

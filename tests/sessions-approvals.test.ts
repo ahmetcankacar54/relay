@@ -1616,7 +1616,7 @@ const allSlots = (root: Fake, name: string) =>
 const contains = (outer: Fake, inner: Fake) =>
   collect(outer).some((n) => n === inner);
 
-test("B1c: the timeline card shows the detail and every diff in one scroller, the buttons outside it, paths relative to the project", async (t) => {
+test("B1c: the timeline card shows the detail and every diff in one scroller, the buttons outside it, paths as the engine sent them", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   const p = makeProject("p1", "relay");
   const one = makeApproval("ap1", "t1", 1, {
@@ -1680,10 +1680,11 @@ test("B1c: the timeline card shows the detail and every diff in one scroller, th
     );
 
     assert.equal(textOf(find(cards[0], slotOf("approval-detail"))), one.detail);
+    // An approval's paths are the ones the engine sent, not made relative to the project.
     const paths = allSlots(cards[1], "diff-path").map((n) => textOf(n));
     assert.deepEqual(paths, [
-      "src/a.ts",
-      "src/b.ts",
+      "/tmp/relay/src/a.ts",
+      "/tmp/relay/src/b.ts",
       "/Users/someone/elsewhere/c.ts",
     ]);
     const firstDiff = allSlots(cards[0], "approval-diff")[0];
@@ -1784,7 +1785,7 @@ test("B1c: the bar above the composer names the files and their summed counts wi
     const summary = find(bar, slotOf("approval-diff-summary"))!;
     assert.deepEqual(
       allSlots(summary, "approval-summary-path").map((n) => textOf(n)),
-      ["src/a.ts", "src/b.ts"],
+      ["/tmp/relay/src/a.ts", "/tmp/relay/src/b.ts"],
     );
     assert.match(
       textOf(find(summary, slotOf("approval-summary-counts"))),
@@ -1844,7 +1845,6 @@ test("B1c: an answered card keeps what was chosen and folds its diffs to their h
             makeDiff("/tmp/relay/src/b.ts", ["-also-folded"]),
           ],
         }),
-        projectPath: "/tmp/relay",
         onDecide: () => {},
       }),
     ),

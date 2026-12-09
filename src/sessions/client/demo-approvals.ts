@@ -150,13 +150,32 @@ function rawDiff(path: string, lines: string[]): FileDiff {
  * - `part`: Claude Code's `Edit`, a part of a file that ends with a line break;
  * - `agy-edit`: an Antigravity edit: its input as indented JSON of short texts, and a diff whose
  *   `---`/`+++` lines (a deep absolute path) are longer than the card is wide;
- * - `cut`: a change the engine cut at 256 KiB: fewer lines than the counts say, and one with none.
+ * - `cut`: a change the engine cut at 256 KiB: fewer lines than the counts say, and one with none;
+ * - `paths`: a Codex change (hunks only) to files whose paths must be shown exactly as sent: one
+ *   with `..` in it, one with spaces before and after, one with a hidden character the engine
+ *   wrote out (`\u{9}`), and a very long one.
  */
 export function demoRealApproval(
   shape: string,
   root: string,
 ): DemoEditApproval | undefined {
   switch (shape) {
+    case "paths": {
+      const change = hunk(1, 1, ["-old", "+new"]);
+      return {
+        tool: "Edit files",
+        detail: "",
+        diffs: [
+          rawDiff("src/a/../b/config.ts", change),
+          rawDiff(`  ${root}/notes.txt `, change),
+          rawDiff(`${root}/tab\\u{9}name.ts`, change),
+          rawDiff(
+            `${root}/${"very-long-folder-name/".repeat(8)}and-a-file-name-that-goes-on-and-on.ts`,
+            change,
+          ),
+        ],
+      };
+    }
     case "codex-edit": {
       const path = `${root}/src/server/routes.ts`;
       return {

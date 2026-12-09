@@ -12,6 +12,13 @@ import { isActiveThreadState } from "./threads";
 export const WAITING_FULL_ACCESS_REFUSAL =
   "The next message asks for full access. Confirm full access again to run it.";
 
+/**
+ * The engine's sentence when `thread.resume { full: true, messageId }` names a message that is no
+ * longer the first waiting one asking for full access: the confirm was for another message.
+ */
+export const WAITING_MESSAGE_CHANGED =
+  "The waiting message changed; look at it again.";
+
 /** How many characters of the waiting message the confirm quotes. */
 export const WAITING_QUOTE_CHARS = 120;
 
@@ -33,6 +40,11 @@ export function waitingFullAccessMessage(
 /** Whether an error's text is the engine's refusal for a waiting full-access message. */
 export function isWaitingFullAccessRefusal(message: string): boolean {
   return message.includes(WAITING_FULL_ACCESS_REFUSAL);
+}
+
+/** Whether an error's text is the engine's refusal for a confirm whose message changed. */
+export function isWaitingMessageChangedRefusal(message: string): boolean {
+  return message.includes(WAITING_MESSAGE_CHANGED);
 }
 
 /** The first `max` characters of a message (whole code points), with "…" when there is more. */

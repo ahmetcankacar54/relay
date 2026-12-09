@@ -166,8 +166,12 @@ export interface SessionsStore {
   retrySend(threadId: string, clientMsgId: string): Promise<SendResult>;
   dismissPending(threadId: string, clientMsgId: string): void;
   stop(threadId: string): Promise<void>;
-  /** `full`: the owner confirmed full access again for the waiting message that runs next. */
-  resume(threadId: string, options?: { full?: boolean }): Promise<void>;
+  /** `full`: the owner confirmed full access again for the waiting message `messageId`, the one
+   * the confirm showed. */
+  resume(
+    threadId: string,
+    options?: { full?: boolean; messageId?: string },
+  ): Promise<void>;
   answerApproval(
     threadId: string,
     itemId: string,

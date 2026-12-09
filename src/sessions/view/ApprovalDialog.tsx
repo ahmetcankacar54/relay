@@ -24,8 +24,6 @@ export interface ApprovalDialogProps {
   locked: boolean;
   error?: string;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
-  projectPath?: string;
-  homeDir?: string;
 }
 
 /**
@@ -64,8 +62,6 @@ function ApprovalDialogBody({
   locked,
   error,
   onDecide,
-  projectPath,
-  homeDir,
 }: Omit<ApprovalDialogProps, "open" | "onOpenChange"> & {
   onClose: () => void;
 }) {
@@ -100,11 +96,7 @@ function ApprovalDialogBody({
           tabIndex={0}
           className="min-h-0 flex-1 space-y-2 overflow-auto rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         >
-          <ApprovalContent
-            item={item}
-            projectPath={projectPath}
-            homeDir={homeDir}
-          />
+          <ApprovalContent item={item} />
         </div>
       )}
       {waiting ? (

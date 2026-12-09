@@ -227,10 +227,18 @@ export function ThreadView({
     images: composerImages.bridge,
   });
 
+  const reportActionError = actions.reportActionError;
+  const reportResumeError = useCallback(
+    (error: string, forThreadId: string) =>
+      reportActionError("resume", new Error(error), forThreadId),
+    [reportActionError],
+  );
   const resumeConfirm = useResumeConfirm({
+    store,
     threadId,
     waiting: waitingFull.waiting,
     resume: actions.handleResume,
+    reportError: reportResumeError,
   });
 
   const rename = useRenameInPlace({
@@ -441,8 +449,6 @@ export function ThreadView({
             ? () => void actions.handleTryAgainFailure()
             : undefined
         }
-        projectPath={project?.path}
-        homeDir={store.client.homeDir}
       />
 
       <ThreadComposer
@@ -471,6 +477,9 @@ export function ThreadView({
         open={resumeConfirm.open}
         returnMode={composerOptions.threadReturnMode}
         quote={resumeConfirm.quote}
+        changed={resumeConfirm.changed}
+        messageId={resumeConfirm.messageId}
+        busy={resumeConfirm.sending}
         returnFocusTo={composerElement}
         onCancel={resumeConfirm.onCancel}
         onConfirm={resumeConfirm.onConfirm}

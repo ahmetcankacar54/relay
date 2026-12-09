@@ -10,6 +10,7 @@ import { applyOpenOp, classifyEnvelope, upsertById } from "./envelopes";
 import type { ImageCache } from "./images";
 import { reconcilePendingWithItems } from "./pending";
 import { errorText, type StateView, type StoreRun } from "./run";
+import { withoutSearchThread } from "./search";
 import type { OpenThreadState, SessionsState } from "./store";
 
 export type ClearThreadState = (
@@ -18,7 +19,10 @@ export type ClearThreadState = (
   cursor?: Cursor,
 ) => SessionsState;
 
-/** What the store does when a thread is removed: its draft, changes and pending messages go. */
+/**
+ * What the store does when a thread is removed: its draft, changes and pending messages go, and
+ * it leaves the search results.
+ */
 export function createThreadClearer({
   changes,
   images,
@@ -56,6 +60,7 @@ export function createThreadClearer({
       ...(cursor ? { cursor } : {}),
       threads,
       pending,
+      search: withoutSearchThread(current.search, id),
       ...(removingOpen
         ? { openThreadId: undefined, openThread: undefined }
         : {}),

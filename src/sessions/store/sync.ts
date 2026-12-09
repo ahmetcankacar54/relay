@@ -143,6 +143,7 @@ export function createSyncController({
       if (globalAction === "apply") {
         changes.observe(env, next);
         limits.observe(env);
+        search.observe(env);
         next = applyGlobalOp(next, env);
         changed = true;
         if (env.op === "agents-changed") agentsChanged = true;
@@ -173,10 +174,12 @@ export function createSyncController({
 
     if (changed) setState(next);
     // Once per batch, however many it held: the page's model lists go (the engine dropped its
-    // own) and the engine's agents are read again.
+    // own) and the engine's agents are read again, and so are the limits (the entries of a
+    // replaced CLI or a removed account go with the answer).
     if (agentsChanged) {
       dropModels();
       void reloadAgents();
+      limits.reload().catch(() => {});
     }
   }
 

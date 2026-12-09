@@ -414,7 +414,8 @@ for (const viewport of [
     const dialog = page.locator('[data-slot="continue-dialog"]');
     await expect(dialog).toBeVisible();
     const rows = dialog.locator('[data-slot="continue-row"]');
-    await expect(rows).toHaveCount(44);
+    // 54 Claude conversations, of which the engine lists the 50 most recent, and 26 of Antigravity.
+    await expect(rows).toHaveCount(76);
     const dialogBox = await settledBox(dialog);
     expect(inside(dialogBox, window)).toBe(true);
     if (viewport.width < 720) {
@@ -424,18 +425,23 @@ for (const viewport of [
       expect(dialogBox!.width).toBeCloseTo(560, 0);
     }
 
-    // The list scrolls inside the dialog to its last row; the search field, the failed line with
-    // Try again, and Close stay in view.
+    // The list scrolls inside the dialog to its last row; the search field, the line that says
+    // only the most recent show, the failed line with Try again, and Close stay in view.
     const scroller = dialog.locator('[data-slot="continue-scroller"]');
     const scrolls = await scroller.evaluate(
       (el) => el.scrollHeight > el.clientHeight,
     );
     expect(scrolls).toBe(true);
     const search = dialog.locator('[data-slot="continue-search"]');
+    const capped = dialog.locator('[data-slot="continue-capped"]');
+    await expect(capped).toHaveText(
+      "Showing the 50 most recent of each agent.",
+    );
     const failed = dialog.locator('[data-slot="continue-failed"]');
     await expect(failed).toHaveText(/Could not read Codex sessions/);
     const fixed = [
       search,
+      capped,
       failed,
       failed.getByRole("button", { name: "Try again" }),
       dialog.getByRole("button", { name: "Close" }),
@@ -1656,6 +1662,188 @@ for (const viewport of SIZES) {
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => hasFocus(resume)).toBe(true);
+  });
+
+  test(`sessions full access: when the waiting message changed before Confirm reached the engine, the confirm says so and shows the new one, fits, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Clean build caches/);
+    await expect(
+      page.locator('[data-slot="queued-item"]').first(),
+    ).toHaveAttribute("data-message-id", "seed-msg-7b-queued");
+    // Elsewhere (as from another device, which the page is not told about): the waiting
+    // message is taken off the queue and another one that asks for full access waits first.
+    await page.evaluate(async () => {
+      // The page's own instance of the module: the dev server may have given its address a
+      // version (`?t=`), and another address would be another instance with its own engine. The
+      // module that loads it names the address the server gives out now.
+      const importer = await (await fetch("/src/data/useRelay.ts")).text();
+      const address = /import\("(\/src\/preview\.ts[^"]*)"\)/.exec(
+        importer,
+      )?.[1];
+      if (!address)
+        throw new Error("The preview module's address is not found.");
+      const { previewApi } = (await import(/* @vite-ignore */ address)) as {
+        previewApi: {
+          sessionsCall: (method: string, params: unknown) => Promise<unknown>;
+        };
+      };
+      const call = previewApi.sessionsCall;
+      const id = "demo-thread-full-waiting";
+      await call("queue.remove", {
+        threadId: id,
+        messageId: "seed-msg-7b-queued",
+      });
+      await call("thread.send", {
+        id,
+        clientMsgId: "e2e-run-first",
+        text: "say one two three four five six seven eight",
+      });
+      await call("thread.send", {
+        id,
+        clientMsgId: "e2e-full-next",
+        text: "delete the build folder and every cache under it",
+        options: { access: "full" },
+      });
+      await call("thread.stop", { id });
+    });
+    // Stopped, the thread shows Continue again; the page still holds the queue it read.
+    const resume = page.locator(
+      '[data-slot="interrupted-continue"], [data-slot="queued-continue"]',
+    );
+    await expect(resume).toBeVisible();
+    await expect(
+      page.locator('[data-slot="queued-item"]').first(),
+    ).toHaveAttribute("data-message-id", "seed-msg-7b-queued");
+    await resume.click();
+    const dialog = page.locator('[data-slot="full-access-dialog"]');
+    await expect(
+      dialog.locator('[data-slot="full-access-quote"]'),
+    ).toContainText("run cargo clean");
+    await dialog.locator('[data-slot="full-access-confirm"]').click();
+
+    // The engine refused: the confirm is shown again, about the message that waits now.
+    const changed = dialog.locator('[data-slot="full-access-changed"]');
+    await expect(changed).toHaveText(
+      "The waiting message changed. This is the one waiting now: read it before you confirm.",
+    );
+    await expect(
+      dialog.locator('[data-slot="full-access-quote"]'),
+    ).toContainText("delete the build folder and every cache under it");
+    const window = { x: 0, y: 0, ...viewport };
+    const box = await settledBox(dialog);
+    expect(inside(box, window)).toBe(true);
+    for (const part of [
+      changed,
+      dialog.locator('[data-slot="full-access-quote"]'),
+      dialog.locator('[data-slot="full-access-cancel"]'),
+      dialog.locator('[data-slot="full-access-confirm"]'),
+    ]) {
+      expect(inside(await part.boundingBox(), box!)).toBe(true);
+    }
+    await expectNothingCut(dialog, "full access changed");
+    await expect(
+      dialog.locator('[data-slot="full-access-cancel"]'),
+    ).toBeFocused();
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Confirmed, it is the new message that runs.
+    const confirm = dialog.locator('[data-slot="full-access-confirm"]');
+    await expect(confirm).toHaveAttribute("data-armed", "true");
+    await confirm.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.locator('[data-slot="user-message"]').last(),
+    ).toContainText("delete the build folder and every cache under it");
+  });
+
+  test(`sessions approvals: each path is drawn exactly as the engine sent it and whole, in the card, the bar and the dialog, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    await sendMessage(page, "ask paths");
+    const root = "/Users/demo/projects/relay";
+    const sent = [
+      "src/a/../b/config.ts",
+      `  ${root}/notes.txt `,
+      `${root}/tab\\u{9}name.ts`,
+      `${root}/${"very-long-folder-name/".repeat(8)}and-a-file-name-that-goes-on-and-on.ts`,
+    ];
+    /** The paths in `surface`: their text, tooltip, whether any is cut, and the width of the
+     * two spaces the second one starts with. */
+    const drawn = (surface: Locator, slot: string) =>
+      surface.locator(`[data-slot="${slot}"]`).evaluateAll((els) =>
+        els.map((el) => {
+          const text = el.firstChild!;
+          const range = document.createRange();
+          range.setStart(text, 0);
+          range.setEnd(text, Math.min(2, text.textContent!.length));
+          return {
+            text: el.textContent,
+            title: el.getAttribute("title"),
+            cut:
+              el.scrollWidth > el.clientWidth + 1 ||
+              getComputedStyle(el).textOverflow === "ellipsis",
+            lead: range.getBoundingClientRect().width,
+          };
+        }),
+      );
+    const expectSent = async (surface: Locator, slot: string, what: string) => {
+      const paths = await drawn(surface, slot);
+      expect(
+        paths.map((p) => p.text),
+        what,
+      ).toEqual(sent);
+      expect(
+        paths.map((p) => p.title),
+        what,
+      ).toEqual(sent);
+      expect(
+        paths.every((p) => !p.cut),
+        `${what}: ${JSON.stringify(paths)}`,
+      ).toBe(true);
+      // The spaces before the second path take room: they are drawn, not dropped.
+      expect(paths[1].lead, what).toBeGreaterThan(4);
+    };
+
+    const card = page
+      .locator('[data-slot="approval-card"][data-status="in-progress"]')
+      .last();
+    await expect(card).toBeVisible();
+    await card.scrollIntoViewIfNeeded();
+    await expectSent(card, "diff-path", "card");
+    await expectNothingCut(card, "paths card");
+
+    const bar = page.locator('[data-slot="approval-bar"]');
+    await expectSent(bar, "approval-summary-path", "bar");
+    await expectNothingCut(bar, "paths bar");
+
+    await bar.locator('[data-slot="approval-review"]').click();
+    const dialog = page.locator('[data-slot="approval-dialog"]');
+    await expect(dialog).toBeVisible();
+    await expectSent(dialog, "diff-path", "dialog");
+    await expectNothingCut(dialog, "paths dialog");
+    expect(inside(await settledBox(dialog), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    // The last path, the longest, is reached in the dialog's scroller by keyboard.
+    const scroller = dialog.locator('[data-slot="approval-dialog-scroller"]');
+    await scroller.focus();
+    await page.keyboard.press("End");
+    expect(
+      await insideScroller(
+        dialog.locator('[data-slot="diff-path"]').last(),
+        scroller,
+      ),
+    ).toBe(true);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
   });
 
   test(`sessions empty: no project and a project with no session each say what to do, with the action that fills them, at ${viewport.width} px`, async ({

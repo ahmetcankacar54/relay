@@ -185,6 +185,10 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     (_, t) => t("sessions.engine.confirmFullAgain"),
   ],
   [
+    /^The waiting message changed; look at it again\.$/,
+    (_, t) => t("sessions.engine.waitingMessageChanged"),
+  ],
+  [
     /^No provider is registered for this agent\.$/,
     (_, t) => t("sessions.engine.noProvider"),
   ],

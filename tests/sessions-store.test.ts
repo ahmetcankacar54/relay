@@ -16,6 +16,7 @@ import type {
   Limits,
   Message,
   Model,
+  Op,
   Project,
   SessionsMethods,
   Thread,
@@ -2222,6 +2223,70 @@ test("limits: an operation that arrives while a request is on its way is not und
   }
 });
 
+test("limits: agents-changed reads them again, so the entries of a removed account or a replaced CLI go, and a read that began before it does not bring them back", async () => {
+  const run = limitsScript();
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    await store.start();
+    await flush();
+    run.script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        prev: 5,
+        op: "limits-changed",
+        limits: { agent: "codex", source: "cli", windows: [], stale: false },
+      },
+    ]);
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => `${e.agent}:${e.accountId ?? ""}`),
+      ["claude:a1", "claude:a2", "codex:"],
+    );
+
+    // A read that began before the change answers last, with the old entries.
+    let releaseOld: () => void = () => {};
+    run.script.on(
+      "limits.get",
+      () =>
+        new Promise((resolve) => {
+          releaseOld = () =>
+            resolve({
+              limits: [
+                limitsEntry("a1", 10),
+                limitsEntry("a2", 20),
+                { agent: "codex", source: "cli", windows: [], stale: false },
+              ],
+            });
+        }),
+    );
+    const before = store.loadLimits();
+    await flush();
+
+    // The account a2 was removed and Codex's CLI replaced (its entry is gone until it reads).
+    run.script.on("limits.get", () => ({ limits: [limitsEntry("a1", 12)] }));
+    run.script.push([{ epoch: "e1", seq: 7, prev: 6, op: "agents-changed" }]);
+    await flush();
+    await flush();
+    assert.equal(run.limitCalls().length, 3, "read again on agents-changed");
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => `${e.agent}:${e.accountId ?? ""}`),
+      ["claude:a1"],
+    );
+
+    releaseOld();
+    await before;
+    assert.deepEqual(
+      store.getSnapshot().limits.map((e) => `${e.agent}:${e.accountId ?? ""}`),
+      ["claude:a1"],
+      "the older answer does not bring them back",
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
 test("limits: a refresh is asked for only while the popover is open, at most every 5 minutes, and never after it closes", async () => {
   const run = limitsScript();
   const time = fakeClock();
@@ -2424,6 +2489,202 @@ test("search: under three characters asks nothing; the engine is asked 250 ms af
     // A stopped store keeps no timer.
     store.setSearchQuery("needles again");
     store.dispose();
+    assert.equal(time.pending(), 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+function searchItem(
+  id: string,
+  threadId: string,
+  type: "user-message" | "tool-call",
+): Item {
+  const base = {
+    id,
+    threadId,
+    seq: 1,
+    turn: 1,
+    status: "completed" as const,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  return type === "user-message"
+    ? { ...base, type, text: "a new needle", attachments: [] }
+    : {
+        ...base,
+        type,
+        tool: "command",
+        title: "ls",
+        truncated: false,
+        diffs: [],
+      };
+}
+
+test("search: a removed thread leaves the shown results at once, its archived copy too, and an answer on its way that still names it leaves it out", async () => {
+  const run = b6Script([
+    makeThread("t1", "p1"),
+    makeThread("t2", "p1"),
+    makeThread("t9", "p1", { title: "Old notes", archived: true }),
+  ]);
+  const pending: Array<(answer: SessionsMethods["search"]["result"]) => void> =
+    [];
+  run.script.on(
+    "search",
+    () =>
+      new Promise((resolve) => {
+        pending.push(resolve);
+      }),
+  );
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  try {
+    store.setSearchQuery("notes");
+    time.advance(250);
+    pending.shift()!({
+      threads: ["t9"],
+      messages: [
+        { threadId: "t1", itemId: "i1", snippet: "notes", at: 2 },
+        { threadId: "t9", itemId: "i9", snippet: "old notes", at: 1 },
+      ],
+    });
+    await settle();
+    await settle();
+    let found = store.getSnapshot().search;
+    assert.deepEqual(found.threads, ["t9"]);
+    assert.ok(found.extra.t9, "the archived thread was read for the results");
+
+    run.script.push([
+      { epoch: "e1", seq: 6, prev: 5, op: "thread-remove", id: "t9" },
+    ]);
+    found = store.getSnapshot().search;
+    assert.deepEqual(found.threads, [], "its title match went");
+    assert.deepEqual(
+      found.messages.map((m) => m.itemId),
+      ["i1"],
+      "its messages went",
+    );
+    assert.equal(found.extra.t9, undefined, "its read copy went");
+
+    // An answer that left the engine before t2's removal reached the page.
+    store.setSearchQuery("notes again");
+    time.advance(250);
+    run.script.push([
+      { epoch: "e1", seq: 7, prev: 6, op: "thread-remove", id: "t2" },
+    ]);
+    pending.shift()!({
+      threads: ["t2"],
+      messages: [
+        { threadId: "t2", itemId: "i2", snippet: "notes again", at: 3 },
+        { threadId: "t1", itemId: "i3", snippet: "notes again", at: 2 },
+      ],
+    });
+    await settle();
+    await settle();
+    found = store.getSnapshot().search;
+    assert.deepEqual(found.threads, []);
+    assert.deepEqual(
+      found.messages.map((m) => m.itemId),
+      ["i3"],
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("search: shown results are asked for again when an operation touches a thread in them, a new message arrives or a title now holds the words, at most once every 2 seconds; a failure then keeps them", async () => {
+  const run = b6Script([
+    makeThread("t1", "p1"),
+    makeThread("t2", "p1"),
+    makeThread("t3", "p1"),
+  ]);
+  let answer: SessionsMethods["search"]["result"] = {
+    threads: [],
+    messages: [{ threadId: "t1", itemId: "i1", snippet: "needle", at: 1 }],
+  };
+  run.script.on("search", () => answer);
+  const time = fakeClock();
+  const store = createSessionsStore(run.script.client, { clock: time.clock });
+  await store.start();
+  const searches = () =>
+    run.script.calls.filter((call) => call.method === "search").length;
+  let seq = 5;
+  const push = (op: Op) => {
+    seq += 1;
+    run.script.push([{ epoch: "e1", seq, prev: seq - 1, ...op }]);
+  };
+  try {
+    store.setSearchQuery("needle");
+    time.advance(250);
+    await settle();
+    assert.equal(searches(), 1);
+
+    // Nothing the results hold or could hold: not asked again.
+    push({ op: "item-upsert", item: searchItem("x1", "t2", "tool-call") });
+    push({ op: "thread-upsert", thread: makeThread("t2", "p1") });
+    time.advance(5_000);
+    assert.equal(searches(), 1);
+
+    // A change to a thread in the results: asked again, at once (the last ask is long ago).
+    push({
+      op: "thread-upsert",
+      thread: makeThread("t1", "p1", { title: "Renamed" }),
+    });
+    time.advance(0);
+    await settle();
+    assert.equal(searches(), 2);
+
+    // A new message anywhere, twice: one ask, 2 seconds after the last one.
+    answer = {
+      threads: [],
+      messages: [
+        { threadId: "t3", itemId: "i3", snippet: "a new needle", at: 2 },
+        { threadId: "t1", itemId: "i1", snippet: "needle", at: 1 },
+      ],
+    };
+    push({ op: "item-upsert", item: searchItem("i3", "t3", "user-message") });
+    push({ op: "item-upsert", item: searchItem("i4", "t3", "user-message") });
+    time.advance(1_999);
+    assert.equal(searches(), 2, "not within 2 seconds of the last ask");
+    time.advance(1);
+    await settle();
+    assert.equal(searches(), 3, "once for both");
+    assert.deepEqual(
+      store.getSnapshot().search.messages.map((m) => m.itemId),
+      ["i3", "i1"],
+      "the new match shows",
+    );
+
+    // A thread whose title now holds the words (an archived one is found only by the engine).
+    push({
+      op: "thread-upsert",
+      thread: makeThread("t2", "p1", { title: "Needle work", archived: true }),
+    });
+    time.advance(2_000);
+    await settle();
+    assert.equal(searches(), 4);
+
+    // Asking again fails: what is shown stays.
+    run.script.on("search", () => {
+      throw new SessionsError("busy", "The sessions store is busy.");
+    });
+    push({ op: "item-remove", threadId: "t1", itemId: "i1" });
+    time.advance(2_000);
+    await settle();
+    assert.equal(searches(), 5);
+    const found = store.getSnapshot().search;
+    assert.equal(found.status, "ready");
+    assert.deepEqual(
+      found.messages.map((m) => m.itemId),
+      ["i3", "i1"],
+    );
+
+    // Cleared: nothing is asked again, and no timer is left.
+    store.setSearchQuery("");
+    push({ op: "item-upsert", item: searchItem("i5", "t3", "user-message") });
+    time.advance(5_000);
+    assert.equal(searches(), 5);
     assert.equal(time.pending(), 0);
   } finally {
     store.dispose();

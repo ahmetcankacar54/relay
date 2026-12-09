@@ -28,6 +28,10 @@ import { i18nValue } from "./i18n";
 import { makeStorage, mountRadixDom } from "./radix-dom";
 import { PROJECT_DEFAULTS_STORAGE_KEY } from "../src/sessions/lib/pickers";
 import type { ThreadListProps } from "../src/sessions/view/ThreadList";
+import {
+  EXTERNAL_PER_AGENT,
+  cappedAgents,
+} from "../src/sessions/view/useContinueSession";
 
 // `@radix-ui/react-use-layout-effect` checks `globalThis.document` once at module import time.
 // Load Radix-backed view components lazily after `globalThis.document` exists so portals mount.
@@ -2753,6 +2757,52 @@ test("continue a session: skeleton rows, then one row per conversation with its 
     assert.match(textOf(h.dialog()!), /No matching sessions\./);
     await h.type("");
     assert.equal(h.rows().length, 5);
+  } finally {
+    await h.unmount();
+  }
+});
+
+test("continue a session: when an agent answered as many conversations as it may, the dialog says only the most recent show, under the list and while a search finds none", async () => {
+  const session = (agent: "claude" | "codex", n: number) => ({
+    agent,
+    nativeId: `${agent}-${n}`,
+    title: `${agent} ${n}`,
+    updatedAt: n,
+    live: false,
+  });
+  const fifty = Array.from({ length: EXTERNAL_PER_AGENT }, (_, n) =>
+    session("claude", n),
+  );
+  assert.deepEqual(cappedAgents([...fifty, session("codex", 1)]), ["claude"]);
+  assert.deepEqual(cappedAgents(fifty.slice(1)), []);
+  assert.deepEqual(cappedAgents([]), []);
+
+  const h = await continueHarness();
+  try {
+    await h.openDialog("relay");
+    await h.settle();
+    assert.equal(h.rows().length, 5);
+    assert.equal(
+      h.slot("continue-capped"),
+      undefined,
+      "a short list says nothing",
+    );
+    await h.escape();
+
+    // The storefront folder holds 54 Claude conversations; the engine lists 50 of them.
+    await h.openDialog("storefront");
+    await h.settle();
+    assert.equal(h.rows().length, 76);
+    const capped = h.slot("continue-capped")!;
+    assert.equal(textOf(capped), "Showing the 50 most recent of each agent.");
+    const scroller = h.slot("continue-scroller")!;
+    assert.ok(
+      !collect(scroller).includes(capped),
+      "under the list, not in its scroller",
+    );
+    await h.type("nothing like this");
+    assert.equal(h.rows().length, 0);
+    assert.ok(h.slot("continue-capped"), "still said when a search finds none");
   } finally {
     await h.unmount();
   }

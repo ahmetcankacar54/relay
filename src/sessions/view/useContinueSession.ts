@@ -17,6 +17,21 @@ interface ListState {
 
 const LOADING: ListState = { status: "loading", sessions: [], failed: [] };
 
+/** The most conversations `external.list` answers of one agent, its most recent ones (the
+ * engine's `EXTERNAL_PER_AGENT`, crates/relay-agents/src/external.rs). */
+export const EXTERNAL_PER_AGENT = 50;
+
+/** The agents that answered as many conversations as they may: older ones were left out. */
+export function cappedAgents(sessions: readonly ExternalSession[]): Agent[] {
+  const counts = new Map<Agent, number>();
+  for (const session of sessions) {
+    counts.set(session.agent, (counts.get(session.agent) ?? 0) + 1);
+  }
+  return [...counts]
+    .filter(([, count]) => count >= EXTERNAL_PER_AGENT)
+    .map(([agent]) => agent);
+}
+
 /** One key per conversation: for Claude the account is part of it. */
 export function externalSessionKey(session: ExternalSession): string {
   return `${session.agent}:${session.accountId ?? ""}:${session.nativeId}`;
@@ -107,6 +122,7 @@ export function useContinueSession({
     () => filterExternalSessions(list.sessions, query, language),
     [list.sessions, query, language],
   );
+  const capped = useMemo(() => cappedAgents(list.sessions), [list.sessions]);
   const clampedIndex =
     rows.length === 0
       ? -1
@@ -173,6 +189,8 @@ export function useContinueSession({
     status: list.status,
     sessions: list.sessions,
     failed: list.failed,
+    /** Agents whose list holds only their most recent conversations. */
+    capped,
     rows,
     query,
     setQuery: changeQuery,

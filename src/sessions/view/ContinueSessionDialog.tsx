@@ -27,7 +27,11 @@ import { EmptyState } from "./EmptyState";
 import { agentLabel } from "./labels";
 import { SessionSpinner } from "./StateMark";
 import { useReturnFocus } from "./useReturnFocus";
-import { externalSessionKey, useContinueSession } from "./useContinueSession";
+import {
+  EXTERNAL_PER_AGENT,
+  externalSessionKey,
+  useContinueSession,
+} from "./useContinueSession";
 
 /** The folder under the title is cut in the middle past this many characters. */
 const FOLDER_MAX_CHARS = 44;
@@ -384,6 +388,15 @@ export function ContinueSessionDialog({
                 </div>
               )}
             </div>
+
+            {state.status === "ready" && state.capped.length > 0 && (
+              <p
+                data-slot="continue-capped"
+                className="shrink-0 text-2xs text-muted-foreground"
+              >
+                {t("sessions.elsewhere.capped", { max: EXTERNAL_PER_AGENT })}
+              </p>
+            )}
 
             {state.status === "ready" && state.failed.length > 0 && (
               <div
