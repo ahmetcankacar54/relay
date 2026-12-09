@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ComponentType } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
@@ -11,9 +11,13 @@ import { useVisualViewport } from "./viewport";
 
 type Phase =
   | { kind: "checking" }
-  | { kind: "pair"; gone: boolean }
+  /** `forget`: what the page kept is still to be cleared, once the Sessions page has gone. */
+  | { kind: "pair"; gone: boolean; forget?: boolean }
   | { kind: "failed"; text?: string }
   | { kind: "ready"; client: SessionsClient };
+
+/** The Sessions page as the phone shows it; tests give a stand-in. */
+export type SessionsView = ComponentType<{ client: SessionsClient }>;
 
 export interface PhoneAppProps {
   /** A new client of the engine (an HTTP client on `/api/v2`, carrying the device's cookie). */
@@ -28,13 +32,16 @@ export interface PhoneAppProps {
   client?: SessionsClient;
   /** The app's icon for the pairing screen. */
   icon?: string;
+  /** The Sessions page (the real one unless a test gives a stand-in). */
+  sessions?: SessionsView;
 }
 
 /**
  * The phone page without the app's shell: it asks the engine once whether this browser is a
  * paired device, then shows the Sessions page, or the pairing screen. The page holds the
- * device's view only: when the engine says the device is not paired (any more) the page drops
- * the Sessions page and what it kept, and asks to pair again.
+ * device's view only: when the engine says the device is not paired (any more) the page first
+ * takes the Sessions page away (so nothing it holds, a draft being typed say, is written back),
+ * then clears what it kept, and asks to pair again.
  */
 export function PhoneApp({
   makeClient,
@@ -43,6 +50,7 @@ export function PhoneApp({
   forget,
   client,
   icon,
+  sessions: Sessions = SessionsPage,
 }: PhoneAppProps) {
   const { t, language } = useI18n();
   useVisualViewport();
@@ -61,8 +69,7 @@ export function PhoneApp({
       setPhase({ kind: "ready", client: next });
     } catch (error) {
       if (next.connection?.get() === "unpaired") {
-        forget();
-        setPhase({ kind: "pair", gone: false });
+        setPhase({ kind: "pair", gone: false, forget: true });
         return;
       }
       const message = error instanceof Error ? error.message : "";
@@ -73,7 +80,7 @@ export function PhoneApp({
     }
     // `t` and `language` only word a failure; a change of language does not ask again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [makeClient, forget]);
+  }, [makeClient]);
 
   useEffect(() => {
     if (client) return;
@@ -81,15 +88,12 @@ export function PhoneApp({
   }, [check, client]);
 
   // Once the Sessions page shows, a refusal as not paired (the device was removed on the Mac)
-  // takes it away at once.
+  // takes it away at once; what it kept is cleared after it has gone (below).
   const readyClient = phase.kind === "ready" ? phase.client : undefined;
   useEffect(() => {
     const connection = readyClient?.connection;
     if (!connection) return;
-    const leave = () => {
-      forget();
-      setPhase({ kind: "pair", gone: true });
-    };
+    const leave = () => setPhase({ kind: "pair", gone: true, forget: true });
     if (connection.get() === "unpaired") {
       leave();
       return;
@@ -97,7 +101,20 @@ export function PhoneApp({
     return connection.subscribe((next) => {
       if (next === "unpaired") leave();
     });
-  }, [readyClient, forget]);
+  }, [readyClient]);
+
+  // The Sessions page is gone by now: its own cleanup (a draft written back as it unmounts) ran
+  // before this effect, so the storage is cleared after it, not before.
+  const forgetNow = phase.kind === "pair" && phase.forget === true;
+  useEffect(() => {
+    if (!forgetNow) return;
+    forget();
+    setPhase((current) =>
+      current.kind === "pair" && current.forget
+        ? { kind: "pair", gone: current.gone }
+        : current,
+    );
+  }, [forgetNow, forget]);
 
   return (
     <div
@@ -105,7 +122,7 @@ export function PhoneApp({
       className="flex flex-col overflow-hidden bg-background text-foreground"
     >
       {phase.kind === "ready" ? (
-        <SessionsPage client={phase.client} />
+        <Sessions client={phase.client} />
       ) : phase.kind === "pair" ? (
         <PairScreen
           icon={icon}

@@ -19,7 +19,8 @@
 //! leaves this Mac, so it says only the kind of event ("A session needs your approval"), in the
 //! app's language; the thread's title, cleaned as above, is added only for a project the owner
 //! listed under "Include the session's title", and never for a session the owner kept from phones
-//! (a topic is usually read on the phone). It is held back as the local notification is
+//! (a topic is usually read on the phone), as the engine holds the session when the post is built
+//! (each try of it), not as the event said. It is held back as the local notification is
 //! (while the main window has the thread in view, and by the same [`RAISE_EVERY`] per thread and
 //! kind), whether or not the local switch is on.
 
@@ -114,8 +115,12 @@ pub trait NoticeHost {
     fn remote(&self) -> RemoteSessionChoices;
     /// The words a post of `kind` says ([`NoticeKind::remote_message_id`]), in the app's language.
     fn remote_text(&self, kind: NoticeKind) -> String;
-    /// Posts `notice` to the owner's ntfy topic or webhook.
-    fn post_remote(&self, notice: RemoteNotice);
+    /// Whether thread `thread_id` is kept from phones now, as the engine holds it (not as the
+    /// event that raised the notice said); a thread the engine no longer has counts as kept.
+    fn kept_from_phones(&self, thread_id: &str) -> bool;
+    /// Posts `notice`, about thread `thread_id`, to the owner's ntfy topic or webhook. A title it
+    /// carries goes only while the thread is still not kept from phones when the post is built.
+    fn post_remote(&self, notice: RemoteNotice, thread_id: &str);
 }
 
 /// What was last seen of a thread.
@@ -285,11 +290,15 @@ impl<C: Clock> SessionNotices<C> {
         }
         if to_remote {
             // A topic is usually read on the phone: a session kept from phones never sends its
-            // title, whatever its project allows.
-            let title = (remote.titles(&thread.project_id) && !thread.not_for_phones)
+            // title, whatever its project allows. Whether it is kept is read from the engine now,
+            // not from the event: the owner may have kept it from phones since.
+            let title = (remote.titles(&thread.project_id) && !host.kept_from_phones(&thread.id))
                 .then(|| notice_title(&thread.title))
                 .flatten();
-            host.post_remote(remote_notice(kind, host.remote_text(kind), title));
+            host.post_remote(
+                remote_notice(kind, host.remote_text(kind), title),
+                &thread.id,
+            );
         }
     }
 }
@@ -383,6 +392,10 @@ mod tests {
         /// The saved `remoteNotify` group; `None` as in a registry without one.
         remote: RefCell<Option<RemoteNotifySettings>>,
         remote_posted: RefCell<Vec<RemoteNotice>>,
+        /// The threads the engine keeps from phones now.
+        kept: RefCell<HashSet<String>>,
+        /// The thread each remote post was about.
+        remote_threads: RefCell<Vec<String>>,
     }
 
     impl Recorder {
@@ -393,6 +406,8 @@ mod tests {
                 in_view: RefCell::new(None),
                 remote: RefCell::new(None),
                 remote_posted: RefCell::new(Vec::new()),
+                kept: RefCell::new(HashSet::new()),
+                remote_threads: RefCell::new(Vec::new()),
             }
         }
 
@@ -444,8 +459,13 @@ mod tests {
             relay_i18n::translate(Locale::En, kind.remote_message_id(), &Args::new())
         }
 
-        fn post_remote(&self, notice: RemoteNotice) {
+        fn kept_from_phones(&self, thread_id: &str) -> bool {
+            self.kept.borrow().contains(thread_id)
+        }
+
+        fn post_remote(&self, notice: RemoteNotice, thread_id: &str) {
             self.remote_posted.borrow_mut().push(notice);
+            self.remote_threads.borrow_mut().push(thread_id.to_owned());
         }
     }
 
@@ -1035,6 +1055,7 @@ mod tests {
         };
         let (mut notices, _clock, host) = notices();
         *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &["p"]));
+        host.kept.borrow_mut().insert(T1.to_owned());
         notices.observe(
             &host,
             &[
@@ -1067,6 +1088,49 @@ mod tests {
         assert_eq!(
             host.take_remote()[0].session_title.as_deref(),
             Some("Fix the build")
+        );
+        assert_eq!(*host.remote_threads.borrow(), [T1, T2]);
+    }
+
+    /// Whether a session is kept from phones is read from the engine when the post is built, not
+    /// from the event that raised it: an event queued before the owner kept the session from
+    /// phones sends no title, and one queued before the owner showed it again sends it.
+    #[test]
+    fn a_post_asks_the_engine_whether_the_session_is_kept_from_phones_now() {
+        let (mut notices, clock, host) = notices();
+        *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &["p"]));
+        // The events still say it is shown on phones; the engine keeps it from them now.
+        host.kept.borrow_mut().insert(T1.to_owned());
+        notices.observe(
+            &host,
+            &[
+                upsert(T1, "Payroll export", ThreadState::Running, 1),
+                upsert(T1, "Payroll export", ThreadState::WaitingApproval, 1),
+            ],
+        );
+        assert_eq!(host.take_remote()[0].session_title, None);
+
+        // Shown on phones again since an event that still says kept.
+        host.kept.borrow_mut().clear();
+        clock.advance(RAISE_EVERY);
+        let kept = |state: ThreadState| {
+            env(Op::ThreadUpsert {
+                thread: Thread {
+                    not_for_phones: true,
+                    ..thread(T1, "Payroll export", state, 2)
+                },
+            })
+        };
+        notices.observe(
+            &host,
+            &[
+                kept(ThreadState::Running),
+                kept(ThreadState::WaitingApproval),
+            ],
+        );
+        assert_eq!(
+            host.take_remote()[0].session_title.as_deref(),
+            Some("Payroll export")
         );
     }
 

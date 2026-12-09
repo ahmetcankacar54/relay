@@ -1359,6 +1359,7 @@ export const previewApi: RelayAPI = {
     skipped: mode === "merge" ? state.accounts.length : 0,
     signIns: mode === "replace" ? state.accounts.length : 0,
     signInsFailed: 0,
+    phoneAccountsClosed: 0,
     ...(mode === "replace" ? { before: "before-import-2026-11-23.relaybackup" } : {}),
   }),
   cancelBackup: async () => {},

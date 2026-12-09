@@ -384,6 +384,12 @@ export function ThreadView({
         onToggleArchive={() => void actions.handleToggleArchive()}
         onMarkUnread={() => void actions.handleMarkUnread()}
         onRemove={() => setRemoving(thread)}
+        onTogglePhones={
+          // Only the desktop changes it, and only where phones could see the thread at all.
+          store.client.desktop === true && project?.phone
+            ? () => void actions.handleTogglePhones()
+            : undefined
+        }
       />
 
       <Timeline

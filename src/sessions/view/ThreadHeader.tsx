@@ -26,6 +26,11 @@ export interface ThreadHeaderProps {
   onToggleArchive: () => void;
   onMarkUnread: () => void;
   onRemove: () => void;
+  /**
+   * Shows the thread on paired phones again, or keeps it from them. Given only on the desktop and
+   * while the thread's project is open to phones: without it the menu offers neither.
+   */
+  onTogglePhones?: () => void;
 }
 
 export function ThreadHeader({
@@ -37,6 +42,7 @@ export function ThreadHeader({
   onToggleArchive,
   onMarkUnread,
   onRemove,
+  onTogglePhones,
 }: ThreadHeaderProps) {
   const { t, language } = useI18n();
   const actionsRef = useRef<HTMLButtonElement | null>(null);
@@ -171,6 +177,25 @@ export function ThreadHeader({
                 ? t("sessions.unarchive")
                 : t("sessions.archive")}
             </DropdownMenuItem>
+            {onTogglePhones && (
+              <DropdownMenuItem
+                data-slot="thread-phones"
+                onSelect={onTogglePhones}
+              >
+                <span className="grid">
+                  <span>
+                    {thread.notForPhones
+                      ? t("sessions.showOnPhones")
+                      : t("sessions.keepFromPhones")}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    {thread.notForPhones
+                      ? t("sessions.showOnPhonesNote")
+                      : t("sessions.keepFromPhonesNote")}
+                  </span>
+                </span>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onRemove}>
               {t("sessions.remove")}

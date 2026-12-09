@@ -1666,6 +1666,131 @@ test("G3 #6: paths inside project show relative, paths outside show real path wi
   }
 });
 
+test("the desktop's thread menu shows a kept session on phones or keeps it from them, only in a project open to phones; a phone has no such item", async () => {
+  const { ThreadView } = await loadViews();
+  /** Opens the header's menu for `thread` and answers its phones item, if any. */
+  async function phonesItem(options: {
+    desktop: boolean;
+    projectOpen: boolean;
+    notForPhones?: boolean;
+  }) {
+    const project = {
+      ...makeProject("p1", "relay"),
+      phone: options.projectOpen,
+    };
+    const thread = makeThread("t1", project.id, {
+      title: "Imported work",
+      ...(options.notForPhones ? { notForPhones: true } : {}),
+    });
+    const updates: Array<SessionsMethods["thread.update"]["params"]> = [];
+    const script = makeScriptedClient({
+      projects: [project],
+      threads: [thread],
+      onUpdate: (params) => {
+        updates.push(params);
+        const next = { ...thread };
+        if (params.notForPhones) next.notForPhones = true;
+        else delete next.notForPhones;
+        return next;
+      },
+    });
+    const client: SessionsClient = {
+      ...script.client,
+      ...(options.desktop ? { desktop: true } : {}),
+    };
+    const store = createSessionsStore(client);
+    await store.start();
+    await store.openThread("t1");
+    const env = mountRadixDom();
+    let root: { unmount(): void } | undefined;
+    try {
+      const { createRoot } = await import("react-dom/client");
+      const mounted = createRoot(env.rootEl as unknown as Element);
+      root = mounted;
+      await act(async () => {
+        mounted.render(
+          createElement(
+            I18nContext.Provider,
+            { value: i18nValue("en") },
+            createElement(
+              SessionsProvider,
+              { store },
+              createElement(ThreadView),
+            ),
+          ),
+        );
+      });
+      const trigger = find(
+        env.rootEl,
+        (n) => attr(n, "aria-label") === "Session actions",
+      )!;
+      assert.ok(trigger, "the thread's menu is drawn");
+      await act(async () => {
+        env.dispatch(trigger, "pointerdown", {
+          button: 0,
+          ctrlKey: false,
+          pointerType: "mouse",
+        });
+      });
+      assert.ok(
+        find(
+          env.body,
+          (n) => attr(n, "role") === "menuitem" && textOf(n).trim() === "Pin",
+        ),
+        "the menu is open",
+      );
+      const item = find(
+        env.body,
+        (n) =>
+          attr(n, "role") === "menuitem" &&
+          attr(n, "data-slot") === "thread-phones",
+      );
+      const text = item ? textOf(item) : undefined;
+      if (item) {
+        await act(async () => {
+          env.dispatch(item, "click", { detail: 1 });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+      return { text, updates };
+    } finally {
+      if (root) await act(async () => root!.unmount());
+      env.uninstall();
+      store.dispose();
+    }
+  }
+
+  // A kept session in a project open to phones: "Show on phones", saying what it does.
+  const kept = await phonesItem({
+    desktop: true,
+    projectOpen: true,
+    notForPhones: true,
+  });
+  assert.equal(
+    kept.text,
+    "Show on phonesIts messages then reach your paired phones.",
+  );
+  assert.deepEqual(kept.updates, [{ id: "t1", notForPhones: false }]);
+
+  // A session shown on phones: "Keep from phones".
+  const shown = await phonesItem({ desktop: true, projectOpen: true });
+  assert.equal(
+    shown.text,
+    "Keep from phonesYour paired phones no longer see this session.",
+  );
+  assert.deepEqual(shown.updates, [{ id: "t1", notForPhones: true }]);
+
+  // A project closed to phones, and the phone's own page: no such item.
+  for (const options of [
+    { desktop: true, projectOpen: false, notForPhones: true },
+    { desktop: false, projectOpen: true },
+  ]) {
+    const none = await phonesItem(options);
+    assert.equal(none.text, undefined, JSON.stringify(options));
+    assert.deepEqual(none.updates, []);
+  }
+});
+
 test("G3-fix1 #1 & #2: only edit/read step titles rewrite paths, and tooltips appear only when they differ from shown text", async () => {
   const { formatDisplayPath, formatStepTitle } =
     await import("../src/sessions/lib/paths");

@@ -52,6 +52,12 @@ export interface SessionsClient {
   /** How the stream to the engine stands; absent where there is no stream to lose (the app's own
    * window). */
   connection?: ConnectionSource;
+  /**
+   * The page could not apply what the stream delivered (a resync failed): the stream forgets
+   * where it was, so its next connection starts from a fresh snapshot, never from a cursor past
+   * operations the page did not apply. Absent where the stream keeps no cursor of its own.
+   */
+  forgetCursor?(): void;
 }
 
 export class SessionsError extends Error {

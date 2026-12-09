@@ -321,6 +321,41 @@ test("subscribe reconnects with the last cursor after the server ends the stream
   }
 });
 
+test("a stream told to forget its cursor reconnects from a fresh snapshot, never past what the page dropped", async () => {
+  const env1 = makeEnvelope("epoch-42", 7, 0, "p1");
+  const server = await startServer((_req, res, _body, index) => {
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store",
+    });
+    if (index === 0) {
+      res.write(`data: ${JSON.stringify([env1])}\n\n`);
+      res.end();
+      return;
+    }
+    res.write(": ping\n\n");
+  });
+  const received: Batch[] = [];
+  const client = createHttpClient({ base: server.base });
+  const off = client.subscribe((batch) => {
+    received.push(batch);
+    // The page could not apply what came (its resync failed, say).
+    if (Array.isArray(batch)) client.forgetCursor?.();
+  });
+  try {
+    await waitFor(
+      () => received.length === 3,
+      2_500,
+      "the reconnect's own resync",
+    );
+    assert.deepEqual(received, [{ resync: true }, [env1], { resync: true }]);
+    assert.equal(server.requests[1].url, "/api/v2/events");
+  } finally {
+    off();
+    await server.close();
+  }
+});
+
 test("subscribe hands on resync events and resyncs on reconnect with no cursor", async () => {
   const server = await startServer((_req, res, _body, index) => {
     res.writeHead(200, {

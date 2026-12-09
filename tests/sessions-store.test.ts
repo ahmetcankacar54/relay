@@ -3248,3 +3248,138 @@ test("a phone's view: a project closed to phones goes with all its threads at on
     store.dispose();
   }
 });
+
+test("a resync keeps only what its snapshot holds: search results, the open thread and what is kept for a thread it lacks go, even when the removal never came", async () => {
+  const p1 = makeProject("p1");
+  let visible = [
+    makeThread("t1", "p1"),
+    makeThread("t2", "p1", { title: "Payroll" }),
+  ];
+  const script = scriptedClient();
+  script.on("state.get", () => ({
+    projects: [p1],
+    threads: visible,
+    cursor: { epoch: "e1", seq: 5 },
+  }));
+  script.on("thread.open", ({ id }) => {
+    const thread = visible.find((t) => t.id === id);
+    if (!thread) throw new SessionsError("not-found", "Not found.");
+    return {
+      thread,
+      items: [],
+      queued: [],
+      more: false,
+      cursor: { epoch: "e1", seq: 5 },
+    };
+  });
+  script.on("thread.focus", () => ({}));
+  // A message on its way that never gets an answer: it stays pending.
+  script.on("thread.send", () => new Promise(() => {}));
+  const found = (threadIds: string[]) => ({
+    threads: threadIds.includes("t2") ? ["t2"] : [],
+    messages: threadIds.map((threadId, at) => ({
+      threadId,
+      itemId: `i-${threadId}`,
+      snippet: "payroll",
+      at,
+    })),
+  });
+  script.on("search", () => found(["t1", "t2"]));
+  const time = fakeClock();
+  const store = createSessionsStore(script.client, { clock: time.clock });
+  await store.start();
+  const searches = () =>
+    script.calls.filter((call) => call.method === "search").length;
+  try {
+    await store.openThread("t2");
+    void store.send("t2", "The March numbers");
+    store.setSearchQuery("payroll");
+    time.advance(250);
+    await settle();
+    await settle();
+    let state = store.getSnapshot();
+    assert.deepEqual(state.search.threads, ["t2"]);
+    assert.equal(state.pending.t2?.length, 1);
+    assert.equal(state.openThread?.id, "t2");
+    assert.equal(searches(), 1);
+
+    // t2 is no longer this page's to see, and its removal never reached it: only a resync.
+    visible = [visible[0]];
+    script.on("search", () => found(["t1"]));
+    script.push({ resync: true });
+    await settle();
+    await settle();
+    state = store.getSnapshot();
+    assert.deepEqual(
+      state.threads.map((t) => t.id),
+      ["t1"],
+    );
+    assert.equal(state.openThread, undefined);
+    assert.equal(state.openThreadId, undefined);
+    assert.deepEqual(state.search.threads, [], "its title match went");
+    assert.deepEqual(
+      state.search.messages.map((m) => m.threadId),
+      ["t1"],
+      "its messages went",
+    );
+    assert.equal(state.pending.t2, undefined, "its message on its way went");
+    // The engine is asked again for what is still found.
+    assert.equal(searches(), 2);
+    await settle();
+    await settle();
+    assert.deepEqual(
+      store.getSnapshot().search.messages.map((m) => m.threadId),
+      ["t1"],
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("a resync that fails applies nothing it buffered and has the stream start from a fresh snapshot", async () => {
+  const p1 = makeProject("p1");
+  const script = scriptedClient();
+  let answer: Promise<SessionsMethods["state.get"]["result"]> = Promise.resolve(
+    {
+      projects: [p1],
+      threads: [makeThread("t1", "p1", { title: "Before" })],
+      cursor: { epoch: "e1", seq: 5 },
+    },
+  );
+  script.on("state.get", () => answer);
+  let forgot = 0;
+  const client: SessionsClient = {
+    ...script.client,
+    forgetCursor() {
+      forgot += 1;
+    },
+  };
+  const store = createSessionsStore(client);
+  await store.start();
+  try {
+    let fail!: (error: Error) => void;
+    answer = new Promise((_, reject) => {
+      fail = reject;
+    });
+    script.push({ resync: true });
+    // Arrives while the snapshot is asked for: buffered.
+    script.push([
+      {
+        epoch: "e1",
+        seq: 6,
+        prev: 5,
+        op: "thread-upsert",
+        thread: makeThread("t1", "p1", { title: "Buffered" }),
+      },
+    ]);
+    fail(new SessionsError("busy", "Relay is busy."));
+    await settle();
+    await settle();
+    const state = store.getSnapshot();
+    assert.equal(state.error, "Relay is busy.");
+    assert.equal(state.threads[0].title, "Before", "nothing buffered applied");
+    assert.equal(forgot, 1, "the stream forgets its cursor");
+  } finally {
+    store.dispose();
+  }
+});

@@ -229,8 +229,9 @@ fn merged_gateway(gateway: relay_core::backup::BackupGateway) -> ProxyConfig {
 }
 
 /// Import, last step, under the Desktop lock: brings the opened backup in (relay_core::backup),
-/// then applies a replace's gateway settings through the gateway's own path and lets go of the
-/// accounts a replace took out of the list.
+/// with the phones' policy taking what it left open to them in the same step, then applies a
+/// replace's gateway settings through the gateway's own path and lets go of the accounts a
+/// replace took out of the list.
 pub fn apply_backup(mode: BackupImportMode) -> Result<BackupImportResult, String> {
     let opened = lock(&PENDING_BACKUP)
         .as_mut()
@@ -238,11 +239,15 @@ pub fn apply_backup(mode: BackupImportMode) -> Result<BackupImportResult, String
         .ok_or_else(|| say("dataBackup.errorNoFile"))?;
     let service = STATE.service();
     let before: Vec<String> = STATE.accounts().into_iter().map(|a| a.id).collect();
-    let imported = with_context(|context| {
-        manual_desktop_lock(|| {
-            service.transaction(|| {
-                import_backup(&opened, mode, &service.store, &proxy_settings(), context)
-                    .map_err(failure)
+    // The import may close Claude accounts to phones: the engine's policy takes the settings it
+    // leaves in the same step.
+    let imported = crate::services::phone::change_what_is_open(|| {
+        with_context(|context| {
+            manual_desktop_lock(|| {
+                service.transaction(|| {
+                    import_backup(&opened, mode, &service.store, &proxy_settings(), context)
+                        .map_err(failure)
+                })
             })
         })
     });

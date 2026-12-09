@@ -26,6 +26,33 @@ import { errorText, type StateView, type StoreRun } from "./run";
 import type { SearchController } from "./search";
 import type { SessionsState } from "./store";
 
+/**
+ * `state` without what it keeps for threads not in `known` (a fresh snapshot's, and the open
+ * thread): their Changes, the open Changes panels, the messages being sent and the answers known
+ * not passed on.
+ */
+export function keepKnownThreads(
+  state: SessionsState,
+  known: ReadonlySet<string>,
+): SessionsState {
+  function keep<V>(
+    record: Record<string, V>,
+    threadOf: (key: string) => string = (key) => key,
+  ): Record<string, V> {
+    const entries = Object.entries(record);
+    const kept = entries.filter(([key]) => known.has(threadOf(key)));
+    return kept.length === entries.length ? record : Object.fromEntries(kept);
+  }
+  return {
+    ...state,
+    changes: keep(state.changes),
+    changesOpen: keep(state.changesOpen),
+    pending: keep(state.pending),
+    // `threadId:itemId`; the engine's thread ids hold no colon.
+    notPassedOn: keep(state.notPassedOn, (key) => key.split(":")[0]),
+  };
+}
+
 export function createSyncController({
   client,
   view,
@@ -303,23 +330,39 @@ export function createSyncController({
         }
       }
 
-      setState({
-        ...view.state,
-        ready: true,
-        loading: false,
-        error: undefined,
-        projects: stateRes.projects,
-        threads: stateRes.threads,
-        cursor: stateRes.cursor,
-        // A read after `agents-changed` that began later wins over this one.
-        agents:
-          agentsRes && agentsAt === agentsGen
-            ? agentsRes.agents
-            : view.state.agents,
-        openThreadId: nextOpenThreadId,
-        openThread: nextOpenThread,
-        pending: nextPending,
-      });
+      // Only what the snapshot holds stays: a thread it lacks (removed, or no longer this
+      // device's to see) leaves the search results and every cache, even when its removal never
+      // came. The open thread stays when the engine answered it (an archived one, say).
+      const known = new Set(stateRes.threads.map((thread) => thread.id));
+      if (nextOpenThread) known.add(nextOpenThread.id);
+      for (const id of Object.keys(view.state.changes)) {
+        if (!known.has(id)) changes.forget(id);
+      }
+      if (view.state.openThread && !nextOpenThread) images.clear();
+
+      setState(
+        keepKnownThreads(
+          {
+            ...view.state,
+            ready: true,
+            loading: false,
+            error: undefined,
+            projects: stateRes.projects,
+            threads: stateRes.threads,
+            cursor: stateRes.cursor,
+            // A read after `agents-changed` that began later wins over this one.
+            agents:
+              agentsRes && agentsAt === agentsGen
+                ? agentsRes.agents
+                : view.state.agents,
+            openThreadId: nextOpenThreadId,
+            openThread: nextOpenThread,
+            pending: nextPending,
+          },
+          known,
+        ),
+      );
+      search.resynced(known);
 
       // The engine may hold a new subscription after a resync: it is told again what is in view.
       focus.resend();
@@ -341,8 +384,11 @@ export function createSyncController({
     } catch (error) {
       if (gen !== syncGen || !run.started) return;
       syncing = false;
+      // Nothing buffered is applied without its snapshot, and the stream forgets where it was:
+      // its next connection takes a fresh snapshot rather than continuing past what was dropped.
       syncBuffer = [];
       resyncAgain = false;
+      client.forgetCursor?.();
       setState({
         ...view.state,
         loading: false,

@@ -55,6 +55,12 @@ export interface SearchController {
    * a new message, or a thread whose title now holds the words), the engine is asked again.
    */
   observe(env: Envelope): void;
+  /**
+   * The store took a fresh snapshot: results that name a thread it does not hold (`known`) go at
+   * once, with every thread read for them, an answer on its way is dropped, and the engine is
+   * asked again (an archived thread still found comes back with that answer).
+   */
+  resynced(known: ReadonlySet<string>): void;
   /** The store stopped: the timer ends and answers on their way are dropped. */
   dispose(): void;
 }
@@ -274,6 +280,17 @@ export function createSearchController<S extends SearchSlice>({
       const words = askedWords();
       if (words === undefined || !live()) return;
       if (touchesResults(env, getState().search, words)) scheduleRerun();
+    },
+    resynced(known) {
+      cancelRerun();
+      const search = getState().search;
+      patch({
+        threads: search.threads.filter((id) => known.has(id)),
+        messages: search.messages.filter((m) => known.has(m.threadId)),
+        extra: {},
+      });
+      // Asked again at once (an answer on its way is dropped), unless typed words are about to be.
+      rerun();
     },
     dispose() {
       generation += 1;

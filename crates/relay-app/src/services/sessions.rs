@@ -383,9 +383,27 @@ impl NoticeHost for AppNoticeHost<'_> {
         say(kind.remote_message_id())
     }
 
-    fn post_remote(&self, notice: RemoteNotice) {
-        crate::services::notifications::remote_session(notice);
+    fn kept_from_phones(&self, thread_id: &str) -> bool {
+        kept_from_phones(self.engine, thread_id)
     }
+
+    fn post_remote(&self, notice: RemoteNotice, thread_id: &str) {
+        let thread_id = thread_id.to_owned();
+        // Asked again on the post's own thread, each time its request is built.
+        let title_allowed =
+            Arc::new(move || engine().is_some_and(|engine| !kept_from_phones(&engine, &thread_id)));
+        crate::services::notifications::remote_session(notice, title_allowed);
+    }
+}
+
+/// Whether the engine keeps thread `thread_id` from phones now; a thread it does not have (or
+/// cannot read) counts as kept.
+fn kept_from_phones(engine: &Engine, thread_id: &str) -> bool {
+    engine
+        .with_store(|store| store.thread(thread_id))
+        .ok()
+        .flatten()
+        .is_none_or(|thread| thread.not_for_phones)
 }
 
 /// The forwarder of the running app: it tells which subscription the page is, and raises the

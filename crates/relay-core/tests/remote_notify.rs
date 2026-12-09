@@ -568,6 +568,83 @@ fn a_session_post_carries_the_session_s_title_only_when_given_and_scrubbed() {
     assert_eq!(json["session"], serde_json::Value::Null);
 }
 
+/// The session's title is asked for each time a post is built: a session kept from phones after
+/// its post was queued sends no title, neither on the first try nor on the retry of one that
+/// failed while it was still allowed.
+#[test]
+fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
+    use relay_core::remote_notify::{TitleCheck, post_remote_notice_checked};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (event, text, _) = SESSION_EVENTS[0];
+    let titled = RemoteNotice {
+        session_title: Some("Payroll export".into()),
+        ..notice(event, text, "")
+    };
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check: TitleCheck = Arc::new({
+        let allowed = Arc::clone(&allowed);
+        move || allowed.load(Ordering::SeqCst)
+    });
+    // The first try fails while the title is allowed; the session is kept from phones before
+    // the retry.
+    for kind in [RemoteNotifyKind::Ntfy, RemoteNotifyKind::Webhook] {
+        allowed.store(true, Ordering::SeqCst);
+        let (calls, fetch) = recorder(vec![Answer::Status(503), Answer::Status(200)]);
+        let sleeps: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let deps = RemoteDeps {
+            sleep: Some(Arc::new({
+                let allowed = Arc::clone(&allowed);
+                move |ms| {
+                    sleeps.lock().unwrap().push(ms);
+                    allowed.store(false, Ordering::SeqCst);
+                }
+            })),
+            ..quiet(fetch)
+        };
+        let result = post_remote_notice_checked(
+            target("https://ntfy.sh/relay", kind),
+            &titled,
+            &deps,
+            Some(&check),
+        );
+        assert_eq!(result, ok(200.0));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].body.contains("Payroll export"),
+            "{}",
+            calls[0].body
+        );
+        assert!(
+            !calls[1].body.contains("Payroll export"),
+            "{}",
+            calls[1].body
+        );
+    }
+    // Kept from phones before it was built: no title from the start, the post still goes out.
+    let (calls, fetch) = recorder(vec![Answer::Status(200)]);
+    let notifier = RemoteNotifier::new(quiet(fetch), || {
+        Some(RemoteNotifySettings {
+            url: Some("https://ntfy.sh/relay".into()),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                session_approval: Some(true),
+                ..RemoteNotifyEvents::default()
+            },
+            session_title_projects: None,
+        })
+    });
+    let kept: TitleCheck = Arc::new(|| false);
+    notifier
+        .notify_checked(titled.clone(), Some(kept))
+        .expect("posted")
+        .join()
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, text);
+}
+
 // A one-route HTTP server on 127.0.0.1 for the default fetch.
 
 #[derive(Clone, Copy)]

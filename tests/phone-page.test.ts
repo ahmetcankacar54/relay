@@ -195,6 +195,92 @@ test("a page that is not paired forgets what it kept, also when a storage refuse
   assert.deepEqual(cleared, ["local", "session"]);
 });
 
+test("a device removed while a draft is being typed keeps nothing: the Sessions page goes first, then the storage is cleared", async () => {
+  const { act, useRef } = await import("react");
+  const { attr, collect, importWithDocument, makeStorage, mountRadixDom } =
+    await import("./radix-dom");
+  const { PhoneApp } = await importWithDocument(
+    () => import("../src/phone/PhoneApp"),
+  );
+  const { useThreadDraft } =
+    await import("../src/sessions/view/useThreadDraft");
+  const { DRAFTS_STORAGE_KEY } = await import("../src/sessions/lib/drafts");
+  type Connection = import("../src/sessions/client/types").Connection;
+  type SessionsClient = import("../src/sessions/client/types").SessionsClient;
+
+  // The device's stream: the engine says "unpaired" when the Mac removed the device.
+  let connection: Connection = "open";
+  const listeners = new Set<(next: Connection) => void>();
+  const client = {
+    connection: {
+      get: () => connection,
+      subscribe(listener: (next: Connection) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+  } as unknown as SessionsClient;
+  // A stand-in Sessions page with the real draft keeping: it writes a draft being typed back to
+  // the storage as it unmounts.
+  let type: (text: string) => void = () => {};
+  function Drafting() {
+    const composer = useRef<HTMLTextAreaElement | null>(null);
+    const draft = useThreadDraft({
+      draftKey: "t1",
+      thread: undefined,
+      activeComposerRef: composer,
+    });
+    type = draft.handleComposerEdit;
+    return createElement("p", { "data-slot": "drafting" }, draft.draft);
+  }
+
+  const storage = makeStorage();
+  const env = mountRadixDom({ storage });
+  const forget = () => storage.clear();
+  let root: { unmount(): void } | undefined;
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const mounted = createRoot(env.rootEl as unknown as Element);
+    root = mounted;
+    await act(async () => {
+      mounted.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(PhoneApp, {
+            makeClient: () => client,
+            pair: () => Promise.reject(new Error("not in this test")),
+            forget,
+            client,
+            sessions: Drafting,
+          }),
+        ),
+      );
+    });
+    const slot = (name: string) =>
+      collect(env.rootEl).filter((n) => attr(n, "data-slot") === name);
+    assert.equal(slot("drafting").length, 1);
+    // Typed twice within the half second between writes: the second is still waiting to be
+    // written when the device is removed.
+    await act(async () => type("Payroll"));
+    assert.match(storage.getItem(DRAFTS_STORAGE_KEY) ?? "", /Payroll/);
+    await act(async () => type("Payroll numbers for March"));
+    assert.doesNotMatch(storage.getItem(DRAFTS_STORAGE_KEY) ?? "", /March/);
+
+    await act(async () => {
+      connection = "unpaired";
+      for (const listener of [...listeners]) listener("unpaired");
+    });
+    assert.equal(slot("drafting").length, 0, "the Sessions page went");
+    assert.equal(slot("phone-gone").length, 1, "it asks to pair again");
+    assert.equal(storage.length, 0, "nothing is left in the storage");
+    assert.equal(storage.getItem(DRAFTS_STORAGE_KEY), null);
+  } finally {
+    if (root) await act(async () => root!.unmount());
+    env.uninstall();
+  }
+});
+
 test("every refusal of the device gate and the removed device's sentence are worded in the page's languages", () => {
   const refusals = gateRefusals();
   // The gate's refusals a phone can see (devices.rs); a missing one fails here.

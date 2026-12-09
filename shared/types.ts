@@ -1130,6 +1130,9 @@ export interface PhoneOldServerNote {
   launchAgentRemoved: boolean;
   imported: number;
   skipped: number;
+  /** The old server still answered: nothing was brought in yet, Relay tries again at its next
+   * start. Missing from an older app. */
+  stillRunning?: boolean;
 }
 export interface PhonePairing {
   /** The one-time code. */

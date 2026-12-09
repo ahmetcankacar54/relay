@@ -347,6 +347,8 @@ export function createHttpClient({
   /** Calls waiting for the stream to be open again. */
   const waiting = new Set<() => void>();
   let liveSubscriptions = 0;
+  /** Each open subscription's way to forget its cursor (`forgetCursor`). */
+  const cursorForgetters = new Set<() => void>();
 
   function releaseWaiting(): void {
     for (const release of [...waiting]) release();
@@ -437,6 +439,10 @@ export function createHttpClient({
       return subscribeStream(listener);
     },
 
+    forgetCursor(): void {
+      for (const forget of [...cursorForgetters]) forget();
+    },
+
     openExternal(url: string): void {
       if (typeof window === "undefined" || typeof window.open !== "function") {
         return;
@@ -462,6 +468,10 @@ export function createHttpClient({
   ): () => void {
     let closed = false;
     let lastCursor: Cursor | undefined;
+    const forgetCursor = () => {
+      lastCursor = undefined;
+    };
+    cursorForgetters.add(forgetCursor);
     let delayMs = INITIAL_RECONNECT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
@@ -730,6 +740,7 @@ export function createHttpClient({
     return () => {
       if (closed) return;
       closed = true;
+      cursorForgetters.delete(forgetCursor);
       gen += 1;
       clearTimer();
       clearWatchdog();

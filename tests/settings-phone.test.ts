@@ -939,6 +939,21 @@ test("what Relay did about the old phone server is said in the group when the ap
   } finally {
     await g.done();
   }
+  // The old server still answered: its sessions come in at a later start, said once.
+  assert.deepEqual(
+    phone.oldServerText(
+      {
+        launchAgentRemoved: false,
+        imported: 0,
+        skipped: 0,
+        stillRunning: true,
+      },
+      en,
+    ),
+    [
+      "The old phone server still answers on this Mac, so its sessions were not brought in yet. Stop it (quit relay remote start where it runs); Relay tries again at its next start.",
+    ],
+  );
   // Nothing to say, or an app that does not say it: no note.
   for (const oldServer of [null, undefined]) {
     const quiet = await mountGroup({ status: { ...READY, oldServer } });
@@ -948,4 +963,30 @@ test("what Relay did about the old phone server is said in the group when the ap
       await quiet.done();
     }
   }
+});
+
+test("an import says how many Claude accounts it closed to phones, and nothing when it closed none", async () => {
+  const { importedText } = await importWithDocument(
+    () => import("../src/pages/settings/DataSettings"),
+  );
+  const result = {
+    mode: "replace" as const,
+    added: 2,
+    skipped: 0,
+    signIns: 2,
+    signInsFailed: 0,
+    phoneAccountsClosed: 1,
+  };
+  assert.equal(
+    importedText(result, testT("en")),
+    "Imported: 2 accounts added, 0 skipped, 2 sign-ins put back. 1 Claude account is no longer open to phones: open it again in Settings → Phone access if you want.",
+  );
+  assert.match(
+    importedText({ ...result, phoneAccountsClosed: 3 }, testT("tr")),
+    /3 Claude hesabı artık telefonlara kapalı/,
+  );
+  assert.doesNotMatch(
+    importedText({ ...result, phoneAccountsClosed: 0 }, testT("en")),
+    /phones/,
+  );
 });

@@ -1,4 +1,5 @@
-// The thread menu's actions on the open thread: pin, archive, mark as unread.
+// The thread menu's actions on the open thread: pin, archive, mark as unread, and (the desktop's
+// only) show on phones or keep from them.
 
 import type { Thread } from "../../../shared/sessions";
 import type { SessionsStore } from "../store";
@@ -55,5 +56,25 @@ export function useMenuActions({
     }
   }
 
-  return { handleTogglePin, handleToggleArchive, handleMarkUnread };
+  /** The desktop's only: shows the thread on paired phones again, or keeps it from them. */
+  async function handleTogglePhones() {
+    if (!thread) return;
+    const targetThreadId = thread.id;
+    try {
+      await store.updateThread({
+        id: targetThreadId,
+        notForPhones: !thread.notForPhones,
+      });
+      clearActionErrorFor("phones");
+    } catch (error) {
+      reportActionError("phones", error, targetThreadId);
+    }
+  }
+
+  return {
+    handleTogglePin,
+    handleToggleArchive,
+    handleMarkUnread,
+    handleTogglePhones,
+  };
 }

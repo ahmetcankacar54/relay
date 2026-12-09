@@ -12,6 +12,7 @@ export type ThreadActionKind =
   | "pin"
   | "archive"
   | "unread"
+  | "phones"
   | "rename"
   | "stop"
   | "resume"
@@ -84,5 +85,6 @@ export function useThreadActions({
     handleTogglePin: menu.handleTogglePin,
     handleToggleArchive: menu.handleToggleArchive,
     handleMarkUnread: menu.handleMarkUnread,
+    handleTogglePhones: menu.handleTogglePhones,
   };
 }

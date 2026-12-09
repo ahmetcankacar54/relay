@@ -307,6 +307,8 @@ struct OpenToPhones {
 pub struct AppPolicy {
     files: DeviceFiles,
     open: Mutex<OpenToPhones>,
+    /// Held by each change of what is open to phones, from writing the settings to taking them.
+    changing: Mutex<()>,
 }
 
 impl AppPolicy {
@@ -314,6 +316,7 @@ impl AppPolicy {
         let policy = AppPolicy {
             files,
             open: Mutex::new(OpenToPhones::default()),
+            changing: Mutex::new(()),
         };
         policy.set(choices);
         policy
@@ -325,6 +328,17 @@ impl AppPolicy {
             accounts: choices.accounts.iter().cloned().collect(),
             cli_limits: choices.cli_limits,
         };
+    }
+
+    /// One change of what is open to phones, as one step: `write` saves the settings, then the
+    /// policy takes the choices `read` finds in them, both under one lock. Two changes at once
+    /// run one after the other, so the policy is never left older than the settings. The policy
+    /// takes the settings also when `write` failed (nothing changed then).
+    pub fn change<T>(&self, write: impl FnOnce() -> T, read: impl FnOnce() -> PhoneChoices) -> T {
+        let _one = lock(&self.changing);
+        let done = write();
+        self.set(&read());
+        done
     }
 }
 
@@ -911,6 +925,13 @@ pub fn policy() -> Arc<AppPolicy> {
     Arc::clone(POLICY.get_or_init(|| Arc::new(AppPolicy::new(device_files(), &choices()))))
 }
 
+/// The loopback address this app's phone server listens on now, if it does.
+pub fn listening_address() -> Option<SocketAddr> {
+    access()
+        .listening_port()
+        .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
 /// Starts phone access at boot when the owner left it on.
 pub fn start() {
     if !choices().enabled {
@@ -1145,14 +1166,17 @@ pub fn set_device_full_access(id: &str, on: bool) -> Result<Vec<PhoneDevice>, St
     Ok(devices())
 }
 
-/// The engine takes what the owner opened to phones now, and tells every device at once: a
-/// session or limits entry that left a phone's view is removed for it, one that entered arrives.
-fn opened_changed() {
-    policy().set(&choices());
+/// Runs `write`, which saves a change of what is open to phones in the settings, and has the
+/// engine's policy take the settings it left as one step ([`AppPolicy::change`]); then every
+/// device is told at once: a session or limits entry that left a phone's view is removed for it,
+/// one that entered arrives. A backup import runs through it too, since it may close accounts.
+pub fn change_what_is_open<T>(write: impl FnOnce() -> T) -> T {
+    let done = policy().change(write, choices);
     if let Some(engine) = crate::services::sessions::engine() {
         engine.phone_policy_changed();
     }
     crate::events::changed();
+    done
 }
 
 /// What `phone:set-account` answers: saved, with the settings now, or the code of the refusal
@@ -1175,41 +1199,46 @@ pub fn set_account(
     open: bool,
     confirm_work: bool,
 ) -> Result<PhoneAccountAnswer, String> {
-    let accounts = STATE.accounts();
-    let claude = |provider: Option<AccountProvider>| {
-        provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude
-    };
-    let account = accounts
-        .iter()
-        .find(|account| account.id == account_id && claude(account.provider))
-        .ok_or_else(|| NOT_A_CLAUDE_ACCOUNT.to_owned())?;
-    if open && account.kind == AccountKind::Work && !confirm_work {
+    let refused = change_what_is_open(|| -> Result<bool, String> {
+        let accounts = STATE.accounts();
+        let claude = |provider: Option<AccountProvider>| {
+            provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude
+        };
+        let account = accounts
+            .iter()
+            .find(|account| account.id == account_id && claude(account.provider))
+            .ok_or_else(|| NOT_A_CLAUDE_ACCOUNT.to_owned())?;
+        if open && account.kind == AccountKind::Work && !confirm_work {
+            return Ok(true);
+        }
+        let existing: HashSet<&str> = accounts
+            .iter()
+            .filter(|account| claude(account.provider))
+            .map(|account| account.id.as_str())
+            .collect();
+        STATE
+            .service()
+            .store
+            .update(|state| {
+                write_phone(&mut state.settings, |phone| {
+                    let mut ids = phone.accounts.take().unwrap_or_default();
+                    ids.retain(|id| id != account_id && existing.contains(id.as_str()));
+                    if open {
+                        ids.push(account_id.to_owned());
+                    }
+                    phone.accounts = (!ids.is_empty()).then_some(ids);
+                })
+            })
+            .msg()?;
+        Ok(false)
+    })?;
+    if refused {
         return Ok(PhoneAccountAnswer {
             saved: false,
             refused: Some("work-account"),
             settings: None,
         });
     }
-    let existing: HashSet<&str> = accounts
-        .iter()
-        .filter(|account| claude(account.provider))
-        .map(|account| account.id.as_str())
-        .collect();
-    STATE
-        .service()
-        .store
-        .update(|state| {
-            write_phone(&mut state.settings, |phone| {
-                let mut ids = phone.accounts.take().unwrap_or_default();
-                ids.retain(|id| id != account_id && existing.contains(id.as_str()));
-                if open {
-                    ids.push(account_id.to_owned());
-                }
-                phone.accounts = (!ids.is_empty()).then_some(ids);
-            })
-        })
-        .msg()?;
-    opened_changed();
     Ok(PhoneAccountAnswer {
         saved: true,
         refused: None,
@@ -1220,16 +1249,17 @@ pub fn set_account(
 /// `phone:set-cli-limits`: whether phones see the limits of the accounts the Codex and
 /// Antigravity CLIs are signed in with.
 pub fn set_cli_limits(on: bool) -> Result<RelaySettings, String> {
-    STATE
-        .service()
-        .store
-        .update(|state| {
-            write_phone(&mut state.settings, |phone| {
-                phone.cli_limits = on.then_some(true);
+    change_what_is_open(|| {
+        STATE
+            .service()
+            .store
+            .update(|state| {
+                write_phone(&mut state.settings, |phone| {
+                    phone.cli_limits = on.then_some(true);
+                })
             })
-        })
-        .msg()?;
-    opened_changed();
+            .msg()
+    })?;
     Ok(STATE.settings())
 }
 
@@ -1508,6 +1538,59 @@ mod tests {
         assert!(policy.full_on_phone(&device.id));
         files.remove(&device.id).unwrap();
         assert!(!policy.full_on_phone(&device.id));
+    }
+
+    /// Two changes of what is open to phones at once: the first reads the settings, the second
+    /// writes and applies its own before the first applies what it read. The first change holds
+    /// the policy's lock until it applied, so the second waits and the policy ends as the settings
+    /// do, never older.
+    #[test]
+    fn two_changes_at_once_never_leave_the_policy_older_than_the_settings() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Arc::new(AppPolicy::new(files(dir.path()), &default_phone_settings()));
+        // The settings: the accounts open to phones.
+        let saved: Arc<Mutex<Vec<String>>> = Arc::default();
+        let read = {
+            let saved = Arc::clone(&saved);
+            move || PhoneChoices {
+                accounts: lock(&saved).clone(),
+                ..default_phone_settings()
+            }
+        };
+        let (first_read, wait_first) = mpsc::channel::<()>();
+        let (second_done, wait_second) = mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let (policy, saved, read) = (Arc::clone(&policy), Arc::clone(&saved), read.clone());
+            move || {
+                policy.change(
+                    || lock(&saved).push("a".into()),
+                    || {
+                        let choices = read();
+                        first_read.send(()).unwrap();
+                        // Gives the second change its chance to run in between.
+                        let _ = wait_second.recv_timeout(Duration::from_millis(300));
+                        choices
+                    },
+                )
+            }
+        });
+        wait_first.recv().unwrap();
+        let second = std::thread::spawn({
+            let (policy, saved) = (Arc::clone(&policy), Arc::clone(&saved));
+            move || {
+                policy.change(|| lock(&saved).push("b".into()), read);
+                let _ = second_done.send(());
+            }
+        });
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(*lock(&saved), ["a", "b"]);
+        assert!(policy.account_on_phone("a"));
+        assert!(
+            policy.account_on_phone("b"),
+            "the policy is older than the settings"
+        );
     }
 
     #[test]

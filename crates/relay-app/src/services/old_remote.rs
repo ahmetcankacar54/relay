@@ -5,23 +5,31 @@
 //!
 //! 1. The launch agent, when its file is there, is stopped (`launchctl bootout`), checked to be
 //!    gone, and then its file is removed. It would only start a command that no longer exists.
-//! 2. The old sessions are brought into the sessions engine
+//!    Each `launchctl` call is ended after [`LAUNCHCTL_WAIT`]; one that did not finish counts as
+//!    "not stopped", never as "absent".
+//! 2. Nothing may answer on the address the old server wrote in `remote/serving` (one started by
+//!    hand has no launch agent): while something does, nothing is brought in, the next start
+//!    tries again, and Settings says so once.
+//! 3. The old sessions are brought into the sessions engine
 //!    ([`Engine::import_old_remote_sessions`]): kept from phones, each old id recorded with its
-//!    thread so nothing comes in twice. The file is kept, renamed `sessions.json.imported`.
-//! 3. What was done is recorded in `remote/old-server.json`; Settings → Phone access shows it once
-//!    (through [`note`]), during the run of the app in which it is first asked for.
+//!    thread so nothing comes in twice.
+//! 4. What was done is recorded in `remote/old-server.json`, and only then is the old file moved
+//!    aside (renamed `sessions.json.imported`); a move that fails leaves it where it is, logged,
+//!    and the record keeps it from being read again. Settings → Phone access shows the record
+//!    once (through [`note`]), during the run of the app in which it is first asked for.
 //!
-//! When the launch agent cannot be stopped, or the sessions cannot be brought in now (no engine,
-//! a file that cannot be read, a store that fails), nothing is recorded and the next start tries
-//! again; the old server could still be writing its file meanwhile. `launchctl` is only run when
-//! the launch agent's file exists; tests give a stand-in for it.
+//! When the launch agent cannot be stopped, the old server still answers, or the sessions cannot
+//! be brought in now (no engine, a file that cannot be read, a store that fails), nothing is
+//! recorded as done and the next start tries again. `launchctl` is only run when the launch
+//! agent's file exists; tests give a stand-in for it.
 
 use std::fs;
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relay_agents::engine::Engine;
 use relay_core::fs_util::{create_new_private, create_private_dir_all};
@@ -40,8 +48,15 @@ pub const RECORD_FILE: &str = "old-server.json";
 pub const SESSIONS_FILE: &str = "sessions.json";
 /// The name the old sessions file is kept under once brought in.
 pub const IMPORTED_FILE: &str = "sessions.json.imported";
+/// Where the old server wrote the address it answered on (`host:port`), in Relay's `remote`
+/// folder.
+pub const SERVING_FILE: &str = "serving";
 /// How many times, a quarter second apart, a stopped launch agent is looked for again.
 const GONE_CHECKS: u32 = 8;
+/// How long one `launchctl` call may take before it is ended.
+pub const LAUNCHCTL_WAIT: Duration = Duration::from_secs(5);
+/// How long a connection to the old server's address is tried.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
 
 /// The old server's launch agent: its file and where launchd keeps it.
 pub struct LaunchAgent {
@@ -51,6 +66,8 @@ pub struct LaunchAgent {
     pub file: PathBuf,
     /// The launchd domain it was started in (`gui/<uid>`).
     pub domain: String,
+    /// How long one `launchctl` call may take ([`LAUNCHCTL_WAIT`] in the app).
+    pub wait: Duration,
 }
 
 /// What became of the launch agent.
@@ -69,38 +86,60 @@ impl LaunchAgent {
         format!("{}/{AGENT_LABEL}", self.domain)
     }
 
-    fn launchctl(&self, args: &[&str]) -> bool {
-        Command::new(&self.launchctl)
+    /// Whether `launchctl <args>` succeeded; `None` when it could not be started or did not
+    /// finish within [`LaunchAgent::wait`] (it is ended then).
+    fn launchctl(&self, args: &[&str]) -> Option<bool> {
+        let mut child = Command::new(&self.launchctl)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + self.wait;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status.success()),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
     }
 
-    /// Whether launchd has the job loaded (`launchctl print` answers for it).
-    fn loaded(&self) -> bool {
+    /// Whether launchd has the job loaded (`launchctl print` answers for it); `None` when that
+    /// could not be told.
+    fn loaded(&self) -> Option<bool> {
         self.launchctl(&["print", &self.target()])
     }
 
-    /// Stops the job when it is loaded, checks that it is gone, then removes its file.
+    /// Stops the job when it is loaded, checks that it is gone, then removes its file. A
+    /// `launchctl` call that did not finish leaves everything as it is ([`AgentOutcome::Failed`]).
     pub fn retire(&self, pause: Duration) -> AgentOutcome {
         if fs::symlink_metadata(&self.file).is_err() {
             return AgentOutcome::Absent;
         }
-        if self.loaded() {
-            self.launchctl(&["bootout", &self.target()]);
-            let mut gone = !self.loaded();
-            for _ in 1..GONE_CHECKS {
-                if gone {
-                    break;
+        match self.loaded() {
+            None => return AgentOutcome::Failed,
+            Some(false) => {}
+            Some(true) => {
+                if self.launchctl(&["bootout", &self.target()]).is_none() {
+                    return AgentOutcome::Failed;
                 }
-                std::thread::sleep(pause);
-                gone = !self.loaded();
-            }
-            if !gone {
-                return AgentOutcome::Failed;
+                let mut checks = 0;
+                loop {
+                    checks += 1;
+                    match self.loaded() {
+                        Some(false) => break,
+                        Some(true) if checks < GONE_CHECKS => std::thread::sleep(pause),
+                        _ => return AgentOutcome::Failed,
+                    }
+                }
             }
         }
         match fs::remove_file(&self.file) {
@@ -126,6 +165,10 @@ pub struct Retired {
     /// Settings has shown it.
     #[serde(default)]
     pub shown: bool,
+    /// Not done yet: the old server still answered at its address, so nothing was brought in;
+    /// the next start tries again. Settings says so once (`shown` carries over to each retry).
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 /// What Settings → Phone access says once about the old server.
@@ -135,6 +178,61 @@ pub struct OldServerNote {
     pub launch_agent_removed: bool,
     pub imported: usize,
     pub skipped: usize,
+    /// The old server still answers: its sessions come in at a later start, once it stopped.
+    pub still_running: bool,
+}
+
+/// The addresses to look at for what the old server wrote (`127.0.0.1:8318`, `[::1]:8318`,
+/// `localhost:8318`, a tailnet address): both loopback addresses for `localhost`, the loopback one
+/// for an unspecified address; none for anything else.
+fn serving_addresses(text: &str) -> Vec<SocketAddr> {
+    let Some((host, port)) = text.trim().rsplit_once(':') else {
+        return Vec::new();
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Vec::new();
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ips: Vec<IpAddr> = if host.eq_ignore_ascii_case("localhost") {
+        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+    } else {
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) if ip.is_unspecified() => vec![Ipv4Addr::LOCALHOST.into()],
+            Ok(IpAddr::V6(ip)) if ip.is_unspecified() => vec![Ipv6Addr::LOCALHOST.into()],
+            Ok(ip) => vec![ip],
+            Err(_) => Vec::new(),
+        }
+    };
+    ips.into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
+}
+
+/// Whether something answers on the address the old server wrote in `remote/serving`. This app's
+/// own phone server (`own`, on loopback) is not it: the old one cannot listen on the same address
+/// and port. An address that is not this computer's (a tailnet address it no longer has) cannot be
+/// listened on here. A connection that neither opens nor is refused in time counts as answering.
+pub fn old_server_answers(remote: &Path, own: Option<SocketAddr>) -> bool {
+    let Ok(text) = fs::read_to_string(remote.join(SERVING_FILE)) else {
+        return false;
+    };
+    serving_addresses(&text).into_iter().any(|address| {
+        if Some(address) == own {
+            return false;
+        }
+        let here =
+            address.ip().is_loopback() || UdpSocket::bind(SocketAddr::new(address.ip(), 0)).is_ok();
+        if !here {
+            return false;
+        }
+        match TcpStream::connect_timeout(&address, PROBE_WAIT) {
+            Ok(_) => true,
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+        }
+    })
 }
 
 fn read_record(remote: &Path) -> Option<Retired> {
@@ -157,42 +255,64 @@ fn write_record(remote: &Path, record: &Retired) -> io::Result<()> {
     written
 }
 
-/// Retires the old server once, as the module says. `remote` is Relay's `remote` folder; `agent`
-/// is the launch agent to look for (none off macOS). The record when it was done now or before;
+/// Where [`retire`] looks and what it is given.
+pub struct Retiring<'a> {
+    /// Relay's `remote` folder.
+    pub remote: &'a Path,
+    /// The launch agent to look for (none off macOS).
+    pub agent: Option<&'a LaunchAgent>,
+    pub engine: Option<&'a Engine>,
+    /// The address this app's own phone server listens on now, if it does.
+    pub own: Option<SocketAddr>,
+    /// Takes what went wrong without stopping the retirement (a move that failed).
+    pub log: &'a dyn Fn(&str),
+}
+
+/// Retires the old server once, as the module says. The record when it was done now or before;
 /// an error when it is to be tried again at the next start.
-pub fn retire(
-    remote: &Path,
-    agent: Option<&LaunchAgent>,
-    engine: Option<&Engine>,
-    now: i64,
-    pause: Duration,
-) -> Result<Retired, String> {
-    if let Some(record) = read_record(remote) {
-        return Ok(record);
+pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, String> {
+    let remote = at.remote;
+    let before = read_record(remote);
+    if let Some(record) = before.as_ref().filter(|record| !record.waiting) {
+        return Ok(record.clone());
     }
     // First the server goes, so it no longer writes the file brought in below.
-    let launch_agent_removed = match agent.map(|agent| agent.retire(pause)) {
+    let launch_agent_removed = match at.agent.map(|agent| agent.retire(pause)) {
         Some(AgentOutcome::Failed) => {
             return Err("The old phone server's login item could not be stopped.".to_owned());
         }
         Some(AgentOutcome::Removed) => true,
         Some(AgentOutcome::Absent) | None => false,
-    };
+    } || before
+        .as_ref()
+        .is_some_and(|record| record.launch_agent_removed);
+    // One started by hand has no launch agent: while it answers, it may still write the file.
+    if old_server_answers(remote, at.own) {
+        let waiting = Retired {
+            at: now,
+            launch_agent_removed,
+            imported: 0,
+            skipped: 0,
+            // Said once, however many starts it takes.
+            shown: before.as_ref().is_some_and(|record| record.shown),
+            waiting: true,
+        };
+        write_record(remote, &waiting).map_err(|error| error.to_string())?;
+        return Err(
+            "The old phone server still answers at its address: its sessions are brought in at a later start."
+                .to_owned(),
+        );
+    }
     let file = remote.join(SESSIONS_FILE);
-    let (imported, skipped) = match fs::read_to_string(&file) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (0, 0),
+    let (imported, skipped, read) = match fs::read_to_string(&file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (0, 0, false),
         Err(error) => return Err(format!("The old sessions could not be read: {error}")),
         Ok(text) => {
-            let engine = engine.ok_or("The sessions engine is not running.")?;
+            let engine = at.engine.ok_or("The sessions engine is not running.")?;
             let done = engine
                 .import_old_remote_sessions(&text)
                 .map_err(|error| error.to_string())?;
-            // Kept as it is (the owner's copy), under a name nothing reads; never over another.
-            let kept = remote.join(IMPORTED_FILE);
-            if fs::symlink_metadata(&kept).is_err() {
-                let _ = fs::rename(&file, &kept);
-            }
-            (done.imported, done.skipped)
+            (done.imported, done.skipped, true)
         }
     };
     let record = Retired {
@@ -201,9 +321,32 @@ pub fn retire(
         imported,
         skipped,
         shown: false,
+        waiting: false,
     };
+    // Recorded before the file is moved: once recorded, nothing reads the file again, wherever
+    // it is; a record that could not be written leaves the file for the next start.
     write_record(remote, &record).map_err(|error| error.to_string())?;
+    if read {
+        move_aside(remote, &file, at.log);
+    }
     Ok(record)
+}
+
+/// Keeps the old sessions file as it is (the owner's copy) under a name nothing reads, never over
+/// another; when it cannot be moved it stays where it is, and that is logged.
+fn move_aside(remote: &Path, file: &Path, log: &dyn Fn(&str)) {
+    let kept = remote.join(IMPORTED_FILE);
+    if fs::symlink_metadata(&kept).is_ok() {
+        log(&format!(
+            "The old sessions file stays as it is: {IMPORTED_FILE} is already there."
+        ));
+        return;
+    }
+    if let Err(error) = fs::rename(file, &kept) {
+        log(&format!(
+            "The old sessions file could not be renamed and stays as it is: {error}"
+        ));
+    }
 }
 
 /// What Settings says about the old server: something to say that it has not shown before, or
@@ -211,7 +354,11 @@ pub fn retire(
 /// answered it is recorded as shown.
 pub fn note_in(remote: &Path, shown_this_run: &AtomicBool) -> Option<OldServerNote> {
     let mut record = read_record(remote)?;
-    if !record.launch_agent_removed && record.imported == 0 && record.skipped == 0 {
+    if !record.waiting
+        && !record.launch_agent_removed
+        && record.imported == 0
+        && record.skipped == 0
+    {
         return None;
     }
     if record.shown && !shown_this_run.load(Ordering::Acquire) {
@@ -228,6 +375,7 @@ pub fn note_in(remote: &Path, shown_this_run: &AtomicBool) -> Option<OldServerNo
         launch_agent_removed: record.launch_agent_removed,
         imported: record.imported,
         skipped: record.skipped,
+        still_running: record.waiting,
     })
 }
 
@@ -250,6 +398,7 @@ fn real_agent() -> Option<LaunchAgent> {
         launchctl: PathBuf::from(LAUNCHCTL),
         file,
         domain: format!("gui/{uid}"),
+        wait: LAUNCHCTL_WAIT,
     })
 }
 
@@ -265,10 +414,16 @@ pub fn start() {
         .spawn(|| {
             let engine = crate::services::sessions::engine();
             let agent = real_agent();
+            let remote = remote_dir();
+            let log = |line: &str| crate::services::errors::record_main_error("old-remote", line);
             let done = retire(
-                &remote_dir(),
-                agent.as_ref(),
-                engine.as_deref(),
+                &Retiring {
+                    remote: &remote,
+                    agent: agent.as_ref(),
+                    engine: engine.as_deref(),
+                    own: crate::services::phone::listening_address(),
+                    log: &log,
+                },
                 relay_core::clock::now_ms(),
                 Duration::from_millis(250),
             );
@@ -302,15 +457,19 @@ mod tests {
     use super::*;
 
     const PAUSE: Duration = Duration::from_millis(1);
+    /// A stand-in's wait where the test is not about the wait: long, so a busy computer never
+    /// ends a call that would finish.
+    const TEST_WAIT: Duration = Duration::from_secs(30);
 
     /// A stand-in `launchctl` beside its own state: it logs each call to `calls`; `print` answers
-    /// while `loaded` exists; `bootout` removes `loaded` unless `stubborn` exists.
+    /// while `loaded` exists, and never while `hang` exists (it becomes a long `sleep`, which
+    /// ending the call ends); `bootout` removes `loaded` unless `stubborn` exists.
     fn stand_in(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join("launchctl");
         fs::write(
             &script,
-            "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$*\" >> \"$here/calls\"\ncase \"$1\" in\n  print) [ -f \"$here/loaded\" ] ;;\n  bootout) [ -f \"$here/stubborn\" ] || rm -f \"$here/loaded\" ;;\n  *) exit 64 ;;\nesac\n",
+            "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$*\" >> \"$here/calls\"\ncase \"$1\" in\n  print) [ -f \"$here/hang\" ] && exec sleep 30; [ -f \"$here/loaded\" ] ;;\n  bootout) [ -f \"$here/stubborn\" ] || rm -f \"$here/loaded\" ;;\n  *) exit 64 ;;\nesac\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -348,7 +507,12 @@ mod tests {
             launchctl: stand_in(&bin),
             file: agents.join(format!("{AGENT_LABEL}.plist")),
             domain: "gui/501".to_owned(),
+            wait: TEST_WAIT,
         };
+        // Run once before the test: macOS may check a new program at its first start, which can
+        // take seconds on a busy computer.
+        let _ = Command::new(&agent.launchctl).arg("warm").status();
+        let _ = fs::remove_file(bin.join("calls"));
         let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
         providers.insert(
             Agent::Codex,
@@ -364,6 +528,48 @@ mod tests {
             project,
             agent,
             engine,
+        }
+    }
+
+    impl Rig {
+        fn retire(
+            &self,
+            agent: Option<&LaunchAgent>,
+            engine: Option<&Engine>,
+            now: i64,
+        ) -> Result<Retired, String> {
+            self.retire_with(agent, engine, None, now, &|_| {})
+        }
+
+        fn retire_with(
+            &self,
+            agent: Option<&LaunchAgent>,
+            engine: Option<&Engine>,
+            own: Option<SocketAddr>,
+            now: i64,
+            log: &dyn Fn(&str),
+        ) -> Result<Retired, String> {
+            let at = Retiring {
+                remote: &self.remote,
+                agent,
+                engine,
+                own,
+                log,
+            };
+            retire(&at, now, PAUSE)
+        }
+
+        fn threads(&self) -> usize {
+            self.engine
+                .call(
+                    &relay_agents::model::Caller::Desktop,
+                    "state.get",
+                    json!({}),
+                )
+                .unwrap()["threads"]
+                .as_array()
+                .unwrap()
+                .len()
         }
     }
 
@@ -387,7 +593,7 @@ mod tests {
         let text = old_sessions(&rig.project);
         fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
 
-        let done = retire(&rig.remote, Some(&rig.agent), Some(&rig.engine), 7, PAUSE).unwrap();
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 7).unwrap();
         assert_eq!(
             done,
             Retired {
@@ -396,6 +602,7 @@ mod tests {
                 imported: 1,
                 skipped: 1,
                 shown: false,
+                waiting: false,
             }
         );
         // Stopped, then looked for, before its file went.
@@ -427,7 +634,7 @@ mod tests {
         // that came back.
         fs::write(&rig.agent.file, "<plist/>").unwrap();
         fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
-        let again = retire(&rig.remote, Some(&rig.agent), Some(&rig.engine), 9, PAUSE).unwrap();
+        let again = rig.retire(Some(&rig.agent), Some(&rig.engine), 9).unwrap();
         assert_eq!(again, done);
         assert_eq!(calls(&rig.bin).len(), 3);
         assert!(rig.agent.file.exists());
@@ -451,7 +658,7 @@ mod tests {
         fs::write(rig.bin.join("stubborn"), "").unwrap();
         fs::write(rig.remote.join(SESSIONS_FILE), old_sessions(&rig.project)).unwrap();
 
-        assert!(retire(&rig.remote, Some(&rig.agent), Some(&rig.engine), 7, PAUSE).is_err());
+        assert!(rig.retire(Some(&rig.agent), Some(&rig.engine), 7).is_err());
         assert!(rig.agent.file.exists());
         assert!(rig.remote.join(SESSIONS_FILE).exists());
         assert!(!rig.remote.join(RECORD_FILE).exists());
@@ -461,7 +668,7 @@ mod tests {
 
         // Next start it stops: done then.
         fs::remove_file(rig.bin.join("stubborn")).unwrap();
-        let done = retire(&rig.remote, Some(&rig.agent), Some(&rig.engine), 8, PAUSE).unwrap();
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 8).unwrap();
         assert!(done.launch_agent_removed);
         assert_eq!(done.imported, 1);
         rig.engine.shutdown();
@@ -472,7 +679,7 @@ mod tests {
         let rig = rig();
         // Loaded or not, no file means no old login item of Relay's to remove.
         fs::write(rig.bin.join("loaded"), "").unwrap();
-        let done = retire(&rig.remote, Some(&rig.agent), Some(&rig.engine), 7, PAUSE).unwrap();
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 7).unwrap();
         assert_eq!(
             done,
             Retired {
@@ -486,7 +693,7 @@ mod tests {
         // A launch agent that is not loaded only loses its file.
         let rig = self::rig();
         fs::write(&rig.agent.file, "<plist/>").unwrap();
-        let done = retire(&rig.remote, Some(&rig.agent), None, 7, PAUSE).unwrap();
+        let done = rig.retire(Some(&rig.agent), None, 7).unwrap();
         assert!(done.launch_agent_removed);
         assert_eq!(calls(&rig.bin), ["print gui/501/app.relay.remote"]);
         assert!(!rig.agent.file.exists());
@@ -498,9 +705,9 @@ mod tests {
         let rig = rig();
         fs::write(rig.remote.join(SESSIONS_FILE), "not json").unwrap();
         // No engine: tried again next start, the file untouched.
-        assert!(retire(&rig.remote, None, None, 7, PAUSE).is_err());
+        assert!(rig.retire(None, None, 7).is_err());
         assert!(rig.remote.join(SESSIONS_FILE).exists());
-        let done = retire(&rig.remote, None, Some(&rig.engine), 8, PAUSE).unwrap();
+        let done = rig.retire(None, Some(&rig.engine), 8).unwrap();
         assert_eq!((done.imported, done.skipped), (0, 1));
         assert!(rig.remote.join(IMPORTED_FILE).exists());
         rig.engine.shutdown();
@@ -531,6 +738,7 @@ mod tests {
                 imported: 3,
                 skipped: 1,
                 shown: false,
+                waiting: false,
             },
         )
         .unwrap();
@@ -538,6 +746,7 @@ mod tests {
             launch_agent_removed: true,
             imported: 3,
             skipped: 1,
+            still_running: false,
         };
         assert_eq!(note_in(&remote, &run), Some(note.clone()));
         assert!(read_record(&remote).unwrap().shown);
@@ -545,5 +754,170 @@ mod tests {
         assert_eq!(note_in(&remote, &run), Some(note));
         // In a later run of the app: gone.
         assert_eq!(note_in(&remote, &AtomicBool::new(false)), None);
+    }
+
+    /// An old server started by hand has no launch agent: while something answers on the address
+    /// it wrote, nothing is brought in, the next start tries again, and Settings says so once
+    /// however many starts it takes. This app's own phone server on that address is not it.
+    #[test]
+    fn an_old_server_still_answering_puts_the_import_off_and_settings_says_so_once() {
+        let rig = rig();
+        let text = old_sessions(&rig.project);
+        fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        fs::write(rig.remote.join(SERVING_FILE), address.to_string()).unwrap();
+        // The launch agent goes first, and that is kept for the note that comes later.
+        fs::write(&rig.agent.file, "<plist/>").unwrap();
+
+        let refused = rig.retire(Some(&rig.agent), Some(&rig.engine), 7);
+        assert!(refused.unwrap_err().contains("still answers"));
+        assert_eq!(rig.threads(), 0);
+        assert!(rig.remote.join(SESSIONS_FILE).exists());
+        assert!(!rig.remote.join(IMPORTED_FILE).exists());
+        assert!(!rig.agent.file.exists());
+        let run = AtomicBool::new(false);
+        let waiting = OldServerNote {
+            launch_agent_removed: true,
+            imported: 0,
+            skipped: 0,
+            still_running: true,
+        };
+        assert_eq!(note_in(&rig.remote, &run), Some(waiting.clone()));
+        assert_eq!(note_in(&rig.remote, &run), Some(waiting));
+        // A later start, still answering: tried again, not said again.
+        assert!(rig.retire(Some(&rig.agent), Some(&rig.engine), 8).is_err());
+        assert_eq!(rig.threads(), 0);
+        assert_eq!(note_in(&rig.remote, &AtomicBool::new(false)), None);
+
+        // This app's own phone server answering there is not the old one.
+        let own = rig.retire_with(None, Some(&rig.engine), Some(address), 9, &|_| {});
+        assert_eq!(own.unwrap().imported, 1);
+        rig.engine.shutdown();
+
+        // Once it stopped: brought in, recorded, said once (the launch agent's removal too).
+        let rig = self::rig();
+        fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
+        fs::write(rig.remote.join(SERVING_FILE), address.to_string()).unwrap();
+        fs::write(&rig.agent.file, "<plist/>").unwrap();
+        let refused = rig.retire(Some(&rig.agent), Some(&rig.engine), 7);
+        assert!(refused.unwrap_err().contains("still answers"));
+        assert!(note_in(&rig.remote, &AtomicBool::new(false)).is_some());
+        drop(listener);
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 8).unwrap();
+        assert_eq!((done.imported, done.waiting), (1, false));
+        assert!(done.launch_agent_removed);
+        assert_eq!(rig.threads(), 1);
+        let note = note_in(&rig.remote, &AtomicBool::new(false)).unwrap();
+        assert_eq!((note.imported, note.still_running), (1, false));
+        rig.engine.shutdown();
+    }
+
+    #[test]
+    fn the_old_servers_address_is_read_as_it_wrote_it() {
+        let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let v6 = |port| SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        assert_eq!(serving_addresses("127.0.0.1:8318\n"), [v4(8318)]);
+        assert_eq!(serving_addresses("[::1]:9000"), [v6(9000)]);
+        assert_eq!(serving_addresses("localhost:8318"), [v4(8318), v6(8318)]);
+        assert_eq!(serving_addresses("0.0.0.0:8318"), [v4(8318)]);
+        assert_eq!(
+            serving_addresses("100.101.102.103:8318"),
+            [SocketAddr::from(([100, 101, 102, 103], 8318))]
+        );
+        for nothing in ["", "8318", "127.0.0.1", "127.0.0.1:x", "host.example:8318"] {
+            assert!(serving_addresses(nothing).is_empty(), "{nothing}");
+        }
+        // Nothing listens there, or the address is not this computer's: nothing answers.
+        let temp = tempfile::tempdir().unwrap();
+        // A port held by a connection's own end, where nothing listens and no other test binds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let free = held.local_addr().unwrap();
+        for text in [free.to_string(), "192.0.2.1:8318".to_owned()] {
+            fs::write(temp.path().join(SERVING_FILE), &text).unwrap();
+            assert!(!old_server_answers(temp.path(), None), "{text}");
+        }
+        assert!(!old_server_answers(&temp.path().join("none"), None));
+    }
+
+    /// A `launchctl` call that does not finish is ended after its wait and counts as "not
+    /// stopped": nothing is removed, imported or recorded, and the next start tries again. One
+    /// that cannot be started counts the same, never as "absent".
+    #[test]
+    fn a_launchctl_call_that_does_not_finish_counts_as_not_stopped() {
+        let mut rig = rig();
+        rig.agent.wait = Duration::from_millis(200);
+        fs::write(&rig.agent.file, "<plist/>").unwrap();
+        fs::write(rig.bin.join("loaded"), "").unwrap();
+        fs::write(rig.bin.join("hang"), "").unwrap();
+        fs::write(rig.remote.join(SESSIONS_FILE), old_sessions(&rig.project)).unwrap();
+        let started = Instant::now();
+        assert!(rig.retire(Some(&rig.agent), Some(&rig.engine), 7).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(rig.agent.file.exists());
+        assert!(rig.remote.join(SESSIONS_FILE).exists());
+        assert!(!rig.remote.join(RECORD_FILE).exists());
+        assert_eq!(rig.threads(), 0);
+
+        let missing = LaunchAgent {
+            launchctl: rig.bin.join("no-launchctl"),
+            file: rig.agent.file.clone(),
+            domain: rig.agent.domain.clone(),
+            wait: rig.agent.wait,
+        };
+        assert_eq!(missing.retire(PAUSE), AgentOutcome::Failed);
+        assert!(rig.agent.file.exists());
+
+        // Answering again: done then.
+        fs::remove_file(rig.bin.join("hang")).unwrap();
+        rig.agent.wait = TEST_WAIT;
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 8).unwrap();
+        assert!(done.launch_agent_removed);
+        assert_eq!(done.imported, 1);
+        rig.engine.shutdown();
+    }
+
+    /// The record is written before the file is moved: a record that cannot be written leaves
+    /// the file where it was for the next start, and a move that fails leaves it where it is,
+    /// logged, never read again.
+    #[test]
+    fn the_record_is_written_before_the_old_file_is_moved() {
+        let rig = rig();
+        let text = old_sessions(&rig.project);
+        fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
+        // A folder where the record goes: it cannot be written.
+        fs::create_dir(rig.remote.join(RECORD_FILE)).unwrap();
+        assert!(rig.retire(None, Some(&rig.engine), 7).is_err());
+        assert_eq!(
+            fs::read_to_string(rig.remote.join(SESSIONS_FILE)).unwrap(),
+            text
+        );
+        assert!(!rig.remote.join(IMPORTED_FILE).exists());
+        fs::remove_dir(rig.remote.join(RECORD_FILE)).unwrap();
+
+        // A file already under the kept name: the old one stays where it is, and that is logged.
+        fs::write(rig.remote.join(IMPORTED_FILE), "someone else's").unwrap();
+        let logged = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |line: &str| logged.borrow_mut().push(line.to_owned());
+        let done = rig
+            .retire_with(None, Some(&rig.engine), None, 8, &log)
+            .unwrap();
+        assert_eq!(read_record(&rig.remote), Some(done.clone()));
+        assert_eq!(
+            fs::read_to_string(rig.remote.join(SESSIONS_FILE)).unwrap(),
+            text
+        );
+        assert_eq!(
+            fs::read_to_string(rig.remote.join(IMPORTED_FILE)).unwrap(),
+            "someone else's"
+        );
+        assert_eq!(logged.borrow().len(), 1, "{:?}", logged.borrow());
+        // Recorded: the next start reads nothing.
+        let again = rig.retire_with(None, None, None, 9, &log).unwrap();
+        assert_eq!(again, done);
+        assert_eq!(logged.borrow().len(), 1);
+        assert_eq!(rig.threads(), 1);
+        rig.engine.shutdown();
     }
 }

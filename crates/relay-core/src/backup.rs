@@ -29,7 +29,7 @@ use crate::shared::backup::{
 use crate::shared::feature_risk::{FeatureRiskId, needs_risk_ack};
 use crate::shared::proxy_types::{ProxyConfig, RoutingStrategy};
 use crate::shared::types::js::JsMap;
-use crate::shared::types::{Account, AccountProvider, RelaySettings};
+use crate::shared::types::{Account, AccountProvider, PhoneSettings, RelaySettings};
 use crate::store::schema::{
     IssueCode, NumberRule, Schema, SchemaError, StringRule, array, boolean, datetime, enumeration,
     literal, number, object, record, string, unknown, uuid,
@@ -485,9 +485,11 @@ fn vault_of(host: &BackupHost<'_>) -> PathBuf {
 
 /// Every setting but the gateway (it travels apart), the accepted risk notes (each computer asks
 /// once), the login item (the system's, set on each computer), phone access (this computer's
-/// paired phones and what the owner opened to them here) and the Sessions CLI paths (files on this
-/// computer, kept only through the main window's checked call); the rest of the Sessions settings
-/// travels.
+/// paired phones and what the owner opened to them here), the Sessions CLI paths (files on this
+/// computer, kept only through the main window's checked call) and what the sessions post to the
+/// owner's ntfy topic or webhook (their four events and the projects whose posts carry the
+/// session's title: chosen on this computer, like phone access); the rest of the Sessions settings
+/// and of the remote notifications travels.
 fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     let mut rest = match serde_json::to_value(settings) {
         Ok(Value::Object(map)) => map,
@@ -495,6 +497,14 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     };
     for key in ["proxy", "riskAcknowledged", "launchAtLogin", "phone"] {
         rest.shift_remove(key);
+    }
+    if let Some(Value::Object(remote)) = rest.get_mut("remoteNotify") {
+        remote.shift_remove(SESSION_TITLE_PROJECTS);
+        if let Some(Value::Object(events)) = remote.get_mut("events") {
+            for key in SESSION_EVENTS {
+                events.shift_remove(key);
+            }
+        }
     }
     let sessions_left = match rest.get_mut("sessions") {
         Some(Value::Object(sessions)) => {
@@ -536,6 +546,106 @@ fn keep_own_cli_paths(value: &mut Map<String, Value>, current: &RelaySettings) {
             }
         }
     }
+}
+
+/// The sessions' four events in `remoteNotify.events`.
+const SESSION_EVENTS: [&str; 4] = [
+    "sessionApproval",
+    "sessionAnswer",
+    "sessionFailure",
+    "sessionFinished",
+];
+/// The projects whose sessions' posts carry the session's title, in `remoteNotify`.
+const SESSION_TITLE_PROJECTS: &str = "sessionTitleProjects";
+
+/// `value` (settings as JSON) with what `current` posts for the sessions, whatever `value` had:
+/// each of the four events and the projects whose posts carry the session's title set where
+/// `current` has them, gone where it has none. A backup never turns a session's post on, nor adds
+/// a session's title to one, nor turns either off here.
+fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySettings) {
+    let own = current
+        .remote_notify
+        .as_ref()
+        .and_then(|remote| serde_json::to_value(remote).ok());
+    let own_projects = own
+        .as_ref()
+        .and_then(|own| own.get(SESSION_TITLE_PROJECTS))
+        .cloned();
+    let own_event = |name: &str| {
+        own.as_ref()
+            .and_then(|own| own.get("events"))
+            .and_then(|events| events.get(name))
+            .cloned()
+    };
+    // A file with something else than an object here is refused by the schema below.
+    let Some(Value::Object(remote)) = value.get_mut("remoteNotify") else {
+        return;
+    };
+    match own_projects {
+        Some(projects) => {
+            remote.insert(SESSION_TITLE_PROJECTS.into(), projects);
+        }
+        None => {
+            remote.shift_remove(SESSION_TITLE_PROJECTS);
+        }
+    }
+    if let Some(Value::Object(events)) = remote.get_mut("events") {
+        for key in SESSION_EVENTS {
+            match own_event(key) {
+                Some(on) => {
+                    events.insert(key.into(), on);
+                }
+                None => {
+                    events.shift_remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// The Claude accounts open to phones (`ids`) that still name the account they named before an
+/// import: a Claude account here before (`before`) and after (`after`), of the same kind, signed
+/// in as the same Claude account. A record left as it was keeps its id; one that changed keeps it
+/// only when both records say which Claude account they are signed in with (its account and
+/// organization, from Claude Code's sign-in and the Claude app's) and say the same. An id that
+/// named no account before (one removed since) is dropped, whatever the import brought under it.
+pub fn phone_accounts_kept(ids: &[String], before: &[Account], after: &[Account]) -> Vec<String> {
+    type SignIn = [Option<String>; 4];
+    fn claude(account: &Account) -> bool {
+        account.provider.unwrap_or(AccountProvider::Claude) == AccountProvider::Claude
+    }
+    fn known(text: Option<&str>) -> Option<String> {
+        text.map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase)
+    }
+    fn sign_in(account: &Account) -> SignIn {
+        let auth = account.auth.as_ref();
+        let desktop = account.desktop.as_ref();
+        [
+            known(auth.and_then(|a| a.account_uuid.as_deref())),
+            known(auth.and_then(|a| a.org_id.as_deref())),
+            known(desktop.map(|d| d.account_uuid.as_str())),
+            known(desktop.map(|d| d.org_id.as_str())),
+        ]
+    }
+    let find = |list: &[Account], id: &str| -> Option<Account> {
+        list.iter().find(|a| a.id == id && claude(a)).cloned()
+    };
+    ids.iter()
+        .filter(|id| match (find(before, id), find(after, id)) {
+            (Some(was), Some(now)) => {
+                if was == now {
+                    return true;
+                }
+                let told = sign_in(&was);
+                let known = told[0].is_some() || told[2].is_some();
+                was.kind == now.kind && known && told == sign_in(&now)
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect()
 }
 
 fn portable_gateway(config: &ProxyConfig, with_key: bool) -> Result<BackupGateway, SchemaError> {
@@ -794,9 +904,11 @@ fn restore_sign_ins(
 
 /// Parses settings a backup carries over this computer's, so a field an older Relay never wrote
 /// keeps its value here; a field a newer Relay wrote and this one does not know is dropped. The
-/// gateway, the accepted risk notes, the login item, phone access and the Sessions CLI paths stay
-/// this computer's (a backup never turns phone access on, opens anything to a phone or points an
-/// agent's CLI at a file), and early start comes over off until its risk was accepted here.
+/// gateway, the accepted risk notes, the login item, phone access, the Sessions CLI paths and what
+/// the sessions post to the owner's ntfy topic or webhook (their events and the projects whose
+/// posts carry the session's title) stay this computer's (a backup never turns phone access on,
+/// opens anything to a phone, points an agent's CLI at a file or sends a session's moments off
+/// this computer), and early start comes over off until its risk was accepted here.
 pub fn imported_settings(
     saved: &Map<String, Value>,
     current: &RelaySettings,
@@ -843,6 +955,7 @@ pub fn imported_settings(
         &mut value,
     );
     keep_own_cli_paths(&mut value, current);
+    keep_own_session_posts(&mut value, current);
     let schema = settings_schema();
     let mut value = Value::Object(value);
     for _ in 0..20 {
@@ -889,6 +1002,11 @@ pub struct BackupImport {
 /// is here as a backup sealed with the same passphrase (`relay-backups/` in Relay's folder,
 /// sign-ins included), then takes the file's accounts and settings; the files of accounts it
 /// drops stay on disk, so importing that copy brings them back whole.
+///
+/// Phone access follows the account, not its id: a replace closes every Claude account to phones
+/// (the accounts it brings may reuse an id with another sign-in), and a merge keeps an id open
+/// only while it names the same account as before ([`phone_accounts_kept`]). The result counts
+/// the accounts it closed, so the owner can open them again themselves.
 pub fn import_backup(
     opened: &OpenedBackup,
     mode: BackupImportMode,
@@ -962,14 +1080,29 @@ pub fn import_backup(
         }
     }
     let added = accounts.len();
-    store.try_update(|state| -> Result<(), BackupFailure> {
+    let phone_accounts_closed = store.try_update(|state| -> Result<usize, BackupFailure> {
+        let before = state.accounts.clone();
         if mode == BackupImportMode::Replace {
             state.settings = imported_settings(&payload.settings, &state.settings)?;
             state.accounts = accounts;
         } else {
             state.accounts.extend(accounts);
         }
-        Ok(())
+        let Some(phone) = state.settings.phone.as_mut() else {
+            return Ok(0);
+        };
+        let open = phone.accounts.take().unwrap_or_default();
+        let kept = if mode == BackupImportMode::Replace {
+            Vec::new()
+        } else {
+            phone_accounts_kept(&open, &before, &state.accounts)
+        };
+        let closed = open.len() - kept.len();
+        phone.accounts = (!kept.is_empty()).then_some(kept);
+        if *phone == PhoneSettings::default() {
+            state.settings.phone = None;
+        }
+        Ok(closed)
     })?;
     Ok(BackupImport {
         result: BackupImportResult {
@@ -978,6 +1111,7 @@ pub fn import_backup(
             skipped: skipped as f64,
             sign_ins: restored as f64,
             sign_ins_failed: failed as f64,
+            phone_accounts_closed: phone_accounts_closed as f64,
             before,
         },
         gateway: if mode == BackupImportMode::Replace {

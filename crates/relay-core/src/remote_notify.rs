@@ -376,6 +376,33 @@ fn failed(status: Option<f64>, error: Option<String>) -> RemoteNotifyResult {
     }
 }
 
+/// Whether a session's post may still carry the session's title, asked each time the post is
+/// built (before each try): the session may have been kept from phones since the post was queued.
+pub type TitleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The request a try sends for `notice`.
+fn remote_request(
+    kind: RemoteNotifyKind,
+    notice: &RemoteNotice,
+    deps: &RemoteDeps,
+) -> RemoteRequest {
+    match kind {
+        RemoteNotifyKind::Ntfy => ntfy_request(notice),
+        RemoteNotifyKind::Webhook => {
+            let now = deps
+                .now
+                .as_ref()
+                .map_or_else(|| crate::clock::now_ms() as f64, |now| now());
+            let version = (deps.version)();
+            RemoteRequest {
+                body: serde_json::to_string(&webhook_payload(notice, now, &version))
+                    .unwrap_or_default(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+            }
+        }
+    }
+}
+
 /// Posts one event to `target`, at most twice: a network failure, a timeout, a 429 or a 5xx is
 /// tried once more after `retry_ms`. Each try ends after `timeout_ms`; redirects are refused, so
 /// an https URL never lands on plain http. Never fails: the outcome says what happened.
@@ -383,6 +410,18 @@ pub fn post_remote_notice(
     target: RemoteTarget<'_>,
     notice: &RemoteNotice,
     deps: &RemoteDeps,
+) -> RemoteNotifyResult {
+    post_remote_notice_checked(target, notice, deps, None)
+}
+
+/// [`post_remote_notice`], with the session's title asked for again (`title_allowed`) each time
+/// the request is built, before each try: once it is refused the title stays out, the retry
+/// included.
+pub fn post_remote_notice_checked(
+    target: RemoteTarget<'_>,
+    notice: &RemoteNotice,
+    deps: &RemoteDeps,
+    title_allowed: Option<&TitleCheck>,
 ) -> RemoteNotifyResult {
     let refused = |reason| RemoteNotifyResult::Failed {
         ok: false,
@@ -399,21 +438,7 @@ pub fn post_remote_notice(
     let Some(url) = remote_notify_url(target.url) else {
         return refused(RemoteNotifyFailure::InvalidUrl);
     };
-    let request = match target.kind {
-        RemoteNotifyKind::Ntfy => ntfy_request(notice),
-        RemoteNotifyKind::Webhook => {
-            let now = deps
-                .now
-                .as_ref()
-                .map_or_else(|| crate::clock::now_ms() as f64, |now| now());
-            let version = (deps.version)();
-            RemoteRequest {
-                body: serde_json::to_string(&webhook_payload(notice, now, &version))
-                    .unwrap_or_default(),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-            }
-        }
-    };
+    let mut notice = notice.clone();
     let timeout = Duration::from_millis(deps.timeout_ms.unwrap_or(REMOTE_NOTIFY_TIMEOUT_MS));
     let mut result = failed(None, None);
     for attempt in 0..2 {
@@ -424,6 +449,10 @@ pub fn post_remote_notice(
                 None => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
+        if notice.session_title.is_some() && title_allowed.is_some_and(|allowed| !allowed()) {
+            notice.session_title = None;
+        }
+        let request = remote_request(target.kind, &notice, deps);
         let req = FetchRequest {
             url: &url,
             request: &request,
@@ -490,6 +519,16 @@ impl RemoteNotifier {
     /// Posts `notice` in the background when its event is on. The thread is returned so a caller
     /// may wait for it (the TS returns nothing); `None` when nothing was posted.
     pub fn notify(&self, notice: RemoteNotice) -> Option<JoinHandle<()>> {
+        self.notify_checked(notice, None)
+    }
+
+    /// [`RemoteNotifier::notify`] for a session's post: its title goes only while
+    /// `title_allowed` says so when the request is built ([`post_remote_notice_checked`]).
+    pub fn notify_checked(
+        &self,
+        notice: RemoteNotice,
+        title_allowed: Option<TitleCheck>,
+    ) -> Option<JoinHandle<()>> {
         let settings = remote_notify_settings((self.settings)().as_ref());
         let url = settings.url.as_deref().filter(|u| !u.is_empty())?;
         if !event_choice(notice.event, &settings.events)? {
@@ -517,7 +556,7 @@ impl RemoteNotifier {
                     url: Some(&url),
                     kind,
                 };
-                post_remote_notice(target, &notice, &deps);
+                post_remote_notice_checked(target, &notice, &deps, title_allowed.as_ref());
                 in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         match handle {

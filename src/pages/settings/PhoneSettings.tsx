@@ -119,11 +119,13 @@ export function tailscaleText(
 
 /**
  * What Relay did about the CLI's old phone server, one sentence for each thing it did: its login
- * item removed, its sessions brought in (kept from phones), and those it could not read.
+ * item removed, its sessions brought in (kept from phones), those it could not read, and, while
+ * it still answers, that its sessions come in at a later start.
  */
 export function oldServerText(note: PhoneOldServerNote, t: T): string[] {
   const lines: string[] = [];
   if (note.launchAgentRemoved) lines.push(t("settings.phone.oldServerAgent"));
+  if (note.stillRunning) lines.push(t("settings.phone.oldServerStillRunning"));
   if (note.imported > 0)
     lines.push(t("settings.phone.oldServerImported", { count: note.imported }));
   if (note.skipped > 0)

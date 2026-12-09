@@ -320,9 +320,10 @@ fn remote(event: RemoteEventName, account_name: &str, title: &str, message: &str
 }
 
 /// Posts a session's event (built by `session_notices::remote_notice`) to the saved ntfy topic or
-/// webhook, when its event is on.
-pub fn remote_session(notice: RemoteNotice) {
-    REMOTE_NOTIFIER.notify(notice);
+/// webhook, when its event is on. Its session's title, when it carries one, goes only while
+/// `title_allowed` says so each time the request is built (the retry included).
+pub fn remote_session(notice: RemoteNotice, title_allowed: relay_core::remote_notify::TitleCheck) {
+    REMOTE_NOTIFIER.notify_checked(notice, Some(title_allowed));
 }
 
 /// Weekday names as `Intl` prints `{ weekday: "long" }` in each format locale, Sunday first.
