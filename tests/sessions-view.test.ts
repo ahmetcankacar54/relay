@@ -1818,14 +1818,16 @@ test("a step's diff in the timeline renders the same elements, classes and text 
     ),
   );
   const block = html.slice(html.indexOf('<div data-slot="step-diff"'));
-  // What the block drew before it moved to `DiffBlock.tsx` (its last, empty line aside).
+  // What the block drew before it moved to `DiffBlock.tsx` (its last, empty line aside), with
+  // what B8b-1 added on purpose: the path's whole text as its title (it may be cut), and the
+  // focus ring of lines that scroll (they take the focus while they do).
   const before =
     '<div data-slot="step-diff" class="overflow-hidden rounded-sm border border-border bg-card">' +
     '<div class="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">' +
-    '<span data-slot="diff-path" class="min-w-0 truncate font-mono text-foreground">src/a.ts</span>' +
+    '<span data-slot="diff-path" title="src/a.ts" class="min-w-0 truncate font-mono text-foreground">src/a.ts</span>' +
     '<span class="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">' +
     '<span class="text-ok-foreground">+1</span><span class="text-crit">-1</span></span></div>' +
-    '<pre class="max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground">' +
+    '<pre class="max-h-80 overflow-auto p-2 font-mono text-2xs leading-relaxed whitespace-pre text-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:ring-inset">' +
     '<span class="block px-1">--- a/src/a.ts</span>' +
     '<span class="block px-1">+++ b/src/a.ts</span>' +
     '<span class="block px-1 text-muted-foreground">@@ -1,3 +1,3 @@</span>' +
@@ -3227,8 +3229,28 @@ test("images: an agent that takes none turns the paperclip, paste and drop off w
   try {
     const attach = h.slot("composer-attach", h.env.rootEl);
     assert.ok(attach);
-    assert.equal(attr(attach, "disabled"), "");
+    // It stays in the Tab order and says why it does nothing, by its description.
+    assert.equal(attr(attach, "disabled"), undefined);
+    assert.equal(attr(attach, "aria-disabled"), "true");
     assert.equal(attr(attach, "aria-label"), "Attach images");
+    const reason = collect(h.env.rootEl).find(
+      (n) => attr(n, "id") === attr(attach, "aria-describedby"),
+    );
+    assert.ok(reason);
+    assert.equal(attr(reason, "data-slot"), "composer-attach-reason");
+    assert.equal(textOf(reason), "This agent does not take images.");
+    // A click (or Enter, Space) opens no chooser.
+    const input = h.slot("composer-file-input", h.env.rootEl)!;
+    let chooserOpened = false;
+    Object.assign(input, {
+      click: () => {
+        chooserOpened = true;
+      },
+    });
+    await act(async () => {
+      h.env.dispatch(attach, "click", { detail: 1 });
+    });
+    assert.equal(chooserOpened, false);
     await h.paste([pngFile("pasted.png")]);
     assert.equal(h.thumbnails().length, 0);
     assert.equal(h.notice(), "This agent does not take images.");
@@ -4523,11 +4545,27 @@ test("search: nothing found for the words names them", async () => {
       h.time.advance(250);
     });
     await h.settle();
-    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zzzz”");
+    const sentence = () =>
+      textOf(
+        collect(h.slot("search-nothing")!).find((n) => n.tagName === "p")!,
+      );
+    assert.equal(sentence(), "Nothing found for “zzzz”");
     // Two characters: titles only, so nothing found at once.
     await h.type(h.slot("thread-search")!, "zq");
-    assert.equal(textOf(h.slot("search-nothing")!), "Nothing found for “zq”");
+    assert.equal(sentence(), "Nothing found for “zq”");
     assert.deepEqual(h.methodCalls("search"), [{ query: "zzzz" }]);
+
+    // The way out: Clear search empties the field and gives it the focus.
+    const clear = h.slot("search-clear", h.slot("search-nothing"))!;
+    assert.equal(textOf(clear), "Clear search");
+    await act(async () => {
+      h.env.dispatch(clear, "click", { detail: 1 });
+    });
+    await h.settle();
+    const field = h.slot("thread-search")!;
+    assert.equal((field as unknown as { value: string }).value, "");
+    assert.equal(h.slot("search-nothing"), undefined);
+    assert.equal(document.activeElement, field as unknown as Element);
   } finally {
     await h.unmount();
   }

@@ -19,6 +19,7 @@ import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { SCROLL_FOCUS_CLASS, useScrollFocus } from "./use-scroll-focus";
 
 const MAX_LINK_LEN = 2048;
 const COPIED_RESET_MS = 1500;
@@ -162,6 +163,7 @@ function CodeBlock({
   codeBlockLabel: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const scrollFocus = useScrollFocus<HTMLPreElement>();
   const { language, rawCode } = codeMetaFromPre(node);
 
   useEffect(() => {
@@ -211,10 +213,35 @@ function CodeBlock({
         </Button>
       </div>
       <InsidePreContext.Provider value={true}>
-        <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed whitespace-pre text-foreground">
+        <pre
+          ref={scrollFocus}
+          className={cn(
+            "overflow-x-auto p-3 font-mono text-xs leading-relaxed whitespace-pre text-foreground",
+            SCROLL_FOCUS_CLASS,
+          )}
+        >
           {children}
         </pre>
       </InsidePreContext.Provider>
+    </div>
+  );
+}
+
+/** A table, scrolling sideways in its own box when it is wider than the message. */
+function MarkdownTable({ children }: ComponentProps<"table"> & ExtraProps) {
+  const scrollFocus = useScrollFocus<HTMLDivElement>();
+  return (
+    <div
+      ref={scrollFocus}
+      data-slot="markdown-table"
+      className={cn(
+        "my-2 w-full overflow-x-auto rounded-lg border border-border first:mt-0 last:mb-0",
+        SCROLL_FOCUS_CLASS,
+      )}
+    >
+      <table className="w-full border-collapse text-left text-xs">
+        {children}
+      </table>
     </div>
   );
 }
@@ -343,18 +370,7 @@ export function MarkdownContent({
         );
       },
       code: InlineOrBlockCode,
-      table({ children }) {
-        return (
-          <div
-            data-slot="markdown-table"
-            className="my-2 w-full overflow-x-auto rounded-lg border border-border first:mt-0 last:mb-0"
-          >
-            <table className="w-full border-collapse text-left text-xs">
-              {children}
-            </table>
-          </div>
-        );
-      },
+      table: MarkdownTable,
       thead({ children }) {
         return (
           <thead className="border-b border-border bg-muted/60">

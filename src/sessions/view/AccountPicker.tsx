@@ -389,18 +389,24 @@ export function AccountReadOnlyChip({
   accountName?: string;
   accounts?: readonly AccountInfo[];
 }) {
+  const { t } = useI18n();
   const label = accountName ?? accountId;
   if (!label) return null;
   const idx =
     accountId && accounts
       ? accounts.findIndex((a) => a.id === accountId)
       : undefined;
+  // It changes nothing, but Tab still reaches it: in a chips row too narrow for every chip, that
+  // is how a keyboard brings it into view.
   return (
     <span
       data-slot="account-chip"
       data-readonly="true"
-      className="inline-flex h-7 max-w-[200px] shrink-0 items-center gap-1.5 rounded-sm bg-secondary px-2 text-xs font-medium text-muted-foreground"
+      tabIndex={0}
+      title={`${t("sessions.account")}: ${label}`}
+      className="inline-flex h-7 max-w-[200px] shrink-0 items-center gap-1.5 rounded-sm bg-secondary px-2 text-xs font-medium text-muted-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
+      <span className="sr-only">{t("sessions.account")}: </span>
       <AccountDot
         color={accountDotColor(
           accountId,

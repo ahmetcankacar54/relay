@@ -57,6 +57,8 @@ export interface DemoClientOptions {
   /** Whether the engine sees this client as the computer's own app (default true); a device may
    * not list or take over sessions started elsewhere. */
   desktop?: boolean;
+  /** `fail`: `limits.get` is refused, as by an engine that does not answer it yet. */
+  limits?: "fail";
 }
 
 export interface DemoSessionsClient extends SessionsClient {
@@ -408,6 +410,9 @@ export function createDemoClient(
       }
 
       case "limits.get": {
+        if (options.limits === "fail") {
+          throw new SessionsError("invalid", "Unknown method: limits.get");
+        }
         // A refresh answers at once with what is known; the demo reads nothing new, so its
         // stale Antigravity entry stays stale (a `limit` line sends a change instead).
         return { limits: clone(limitsList) } as SessionsMethods[M]["result"];

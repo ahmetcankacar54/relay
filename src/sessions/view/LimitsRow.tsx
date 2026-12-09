@@ -176,6 +176,7 @@ export function LimitsRow() {
   const { t } = useI18n();
   const store = useSessionsStore();
   const limits = useSessions((s) => s.limits);
+  const limitsRead = useSessions((s) => s.limitsRead);
   const threads = useSessions((s) => s.threads);
   const isNarrow = useMediaQuery("(max-width: 719px)");
   const [open, setOpen] = useState(false);
@@ -189,8 +190,9 @@ export function LimitsRow() {
   }, [store, open]);
   useEffect(() => () => store.setLimitsOpen(false), [store]);
 
-  // Nothing in use: no row (every account's limits are on the Accounts page).
-  if (inUse.length === 0) return null;
+  // Nothing in use: no row (every account's limits are on the Accounts page). Nothing read yet
+  // (`limits.get` failed, or the engine does not answer it): no row of empty rings either.
+  if (!limitsRead || inUse.length === 0) return null;
 
   const title = t("sessions.limits.title");
   const onOpenAccounts = store.client.openPage

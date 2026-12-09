@@ -14,6 +14,7 @@ import {
   type ApprovalItem,
 } from "./ApprovalParts";
 import { useClickGuard } from "./useClickGuard";
+import { useReturnFocus } from "./useReturnFocus";
 
 export interface ApprovalDialogProps {
   item: ApprovalItem;
@@ -36,11 +37,13 @@ export function ApprovalDialog({
   onOpenChange,
   ...rest
 }: ApprovalDialogProps) {
+  const focus = useReturnFocus();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-slot="approval-dialog"
         aria-describedby={undefined}
+        onCloseAutoFocus={focus.restore}
         className="flex max-h-[80dvh] flex-col sm:max-w-[min(720px,calc(100%-2rem))]"
       >
         {/* Mounted only while open, so the click guard counts from opening. */}

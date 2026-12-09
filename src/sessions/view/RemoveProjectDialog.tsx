@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { T } from "@/data/i18n";
+import { useReturnFocus } from "./useReturnFocus";
 
 /** Asks before a project leaves the list (its threads go with it). */
 export function RemoveProjectDialog({
@@ -24,6 +25,7 @@ export function RemoveProjectDialog({
   onClose: () => void;
   confirmRemoveProject: () => Promise<void>;
 }) {
+  const focus = useReturnFocus();
   return (
     <Dialog
       open={Boolean(removingProject)}
@@ -31,7 +33,7 @@ export function RemoveProjectDialog({
         if (!open) onClose();
       }}
     >
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={focus.restore}>
         <DialogHeader>
           <DialogTitle>{t("sessions.removeProject")}</DialogTitle>
           <DialogDescription>

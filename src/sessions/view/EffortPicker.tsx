@@ -85,7 +85,14 @@ export function EffortPicker({
       data-slot="effort-chip"
       className={pickerChipClass}
     >
-      <span className="text-muted-foreground">{t("sessions.effort")}</span>{" "}
+      {/* In a chips row too narrow for every chip whole, only the value is drawn; the label
+          stays in the chip's name. */}
+      <span
+        data-slot="effort-chip-label"
+        className="text-muted-foreground group-data-[compact]/chips:sr-only"
+      >
+        {t("sessions.effort")}
+      </span>{" "}
       <span className="truncate">{display}</span>
       <ChevronDown
         aria-hidden="true"

@@ -3,7 +3,7 @@ import { AlertCircle, AlertTriangle, Info } from "lucide-react";
 import type { Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import type { T } from "@/data/i18n";
-import { formatDuration, noticeText } from "../lib/timeline";
+import { formatDuration, isImageOnly, noticeText } from "../lib/timeline";
 import type { PendingMessage } from "../store";
 import { SessionSpinner } from "./StateMark";
 
@@ -64,9 +64,11 @@ export function PendingRow({
   return (
     <div className="flex justify-end">
       <div className="max-w-[85%] rounded-lg border border-dashed border-border bg-muted/60 px-3.5 py-2.5">
-        <p className="text-sm whitespace-pre-wrap break-words text-foreground">
-          {entry.text}
-        </p>
+        {!isImageOnly(entry, t("sessions.images.imageOnly")) && (
+          <p className="text-sm whitespace-pre-wrap break-words text-foreground">
+            {entry.text}
+          </p>
+        )}
         {entry.status === "sending" && (
           <p className="mt-1 text-2xs text-muted-foreground">
             {t("sessions.sending")}

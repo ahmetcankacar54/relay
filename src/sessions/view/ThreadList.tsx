@@ -17,6 +17,7 @@ import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
 import { useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
+import { EmptyState } from "./EmptyState";
 import { ProjectSections } from "./ProjectSections";
 import { RemoveProjectDialog } from "./RemoveProjectDialog";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
@@ -349,35 +350,48 @@ export function ThreadList({
         )}
 
         {ready && projects.length === 0 && (
-          <div
-            data-slot="thread-list-empty"
-            className="flex flex-col items-center gap-3 px-3 py-8 text-center"
+          <EmptyState
+            slot="thread-list-empty"
+            action={
+              canPickFolder && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void handleAddProject()}
+                >
+                  <PlusIcon className="size-3.5" />
+                  <span>{t("sessions.addProject")}</span>
+                </Button>
+              )
+            }
           >
-            <p className="text-xs text-muted-foreground">
-              {t("sessions.noProjects")}
-            </p>
-            {canPickFolder && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => void handleAddProject()}
-              >
-                <PlusIcon className="size-3.5" />
-                <span>{t("sessions.addProject")}</span>
-              </Button>
-            )}
-          </div>
+            {t("sessions.noProjects")}
+          </EmptyState>
         )}
 
         {ready && projects.length > 0 && nothingFound && (
-          <p
-            data-slot="search-nothing"
-            className="px-2 py-6 text-center text-xs break-words text-muted-foreground [overflow-wrap:anywhere]"
+          <EmptyState
+            slot="search-nothing"
+            action={
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                data-slot="search-clear"
+                className="h-auto px-0"
+                onClick={() => {
+                  setQuery("");
+                  fieldRef.current?.focus();
+                }}
+              >
+                {t("sessions.search.clear")}
+              </Button>
+            }
           >
             {t("sessions.search.nothingFound", { query: found.words })}
-          </p>
+          </EmptyState>
         )}
 
         <ProjectSections

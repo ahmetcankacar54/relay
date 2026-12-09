@@ -14,6 +14,7 @@ import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { accessModeLabel, accessOfferNote } from "./labels";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
+import { useReturnFocus } from "./useReturnFocus";
 
 export interface AccessPickerContentProps {
   agent: Agent;
@@ -114,6 +115,8 @@ export interface FullAccessDialogProps {
   quote?: string;
   onCancel: () => void;
   onConfirm: () => void;
+  /** Where the focus goes back when the control that opened it is gone (Continue, once it ran). */
+  returnFocusTo?: () => HTMLElement | null;
 }
 
 export function FullAccessDialog({
@@ -122,9 +125,11 @@ export function FullAccessDialog({
   quote,
   onCancel,
   onConfirm,
+  returnFocusTo,
 }: FullAccessDialogProps) {
   const { t } = useI18n();
   const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const focus = useReturnFocus(returnFocusTo);
 
   return (
     <Dialog
@@ -139,6 +144,7 @@ export function FullAccessDialog({
           event.preventDefault();
           cancelRef.current?.focus();
         }}
+        onCloseAutoFocus={focus.restore}
       >
         <DialogHeader>
           <DialogTitle>{t("sessions.fullAccessConfirmTitle")}</DialogTitle>

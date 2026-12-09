@@ -6,9 +6,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { MarkdownContent } from "../lib/markdown";
-import { groupTimelineItems } from "../lib/timeline";
+import { groupTimelineItems, isImageOnly } from "../lib/timeline";
 import type { OpenThreadState, PendingMessage } from "../store";
 import { ApprovalCard } from "./ApprovalCard";
+import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
 import { QuestionCard } from "./QuestionCard";
 import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
@@ -52,6 +53,7 @@ export function Timeline({
   onRetryPending,
 }: TimelineProps) {
   const { t } = useI18n();
+  const imageOnlyText = t("sessions.images.imageOnly");
   const activeThreadId = thread.id;
   const entries = useMemo(
     () => groupTimelineItems(items, thread),
@@ -97,6 +99,19 @@ export function Timeline({
             </div>
           )}
 
+          {openThread?.id === activeThreadId &&
+            !openThread.loading &&
+            !openThread.error &&
+            !openThread.more &&
+            openThread.queued.length === 0 &&
+            items.length === 0 &&
+            pending.length === 0 &&
+            !showWorkingRow && (
+              <EmptyState slot="thread-empty">
+                {t("sessions.emptyThread")}
+              </EmptyState>
+            )}
+
           {openThread?.more && (
             <div className="flex justify-center">
               <Button
@@ -136,9 +151,14 @@ export function Timeline({
                       JUMP_MARK_CLASS,
                     )}
                   >
-                    <div className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground">
-                      {item.text}
-                    </div>
+                    {!isImageOnly(item, imageOnlyText) && (
+                      <div
+                        data-slot="user-message-text"
+                        className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground"
+                      >
+                        {item.text}
+                      </div>
+                    )}
                     <MessageImages ids={item.attachments} />
                   </div>
                 );

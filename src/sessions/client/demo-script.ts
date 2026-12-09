@@ -8,7 +8,11 @@ import type {
   Limits,
   Thread,
 } from "../../../shared/sessions";
-import { demoEditApproval, demoEditsApproval } from "./demo-approvals";
+import {
+  demoEditApproval,
+  demoEditsApproval,
+  demoRealApproval,
+} from "./demo-approvals";
 import {
   clone,
   newId,
@@ -190,7 +194,8 @@ export function createDemoScript(
         }));
       } else if (line.startsWith("ask ")) {
         const arg = line.slice(4).trim();
-        // `ask edit` and `ask edits` ask for a file change, with its diffs.
+        // `ask edit` and `ask edits` ask for a file change, with its diffs; `ask codex-edit`,
+        // `codex-new`, `write`, `part`, `agy-edit` and `cut` for one shaped as real agents send.
         const root =
           projects.get(threads.get(active.threadId)?.projectId ?? "")?.path ??
           "/tmp/demo";
@@ -199,7 +204,7 @@ export function createDemoScript(
             ? demoEditApproval(root)
             : arg === "edits"
               ? demoEditsApproval(root)
-              : undefined;
+              : demoRealApproval(arg, root);
         const tool = change?.tool ?? arg;
         const item = appendItem(
           active.threadId,

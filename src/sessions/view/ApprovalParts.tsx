@@ -3,13 +3,15 @@
 // reach the screen as text nodes only, and all of it is drawn (nothing shortened or folded) while
 // a button that allows the action is on screen.
 
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Check, X } from "lucide-react";
 import type { ApprovalChoice, FileDiff, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
+import { approvalFields } from "../lib/approval-fields";
 import { formatDisplayPath } from "../lib/paths";
+import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import { DiffBlock, DiffCounts } from "./DiffBlock";
 import { approvalChoiceLabel, approvalDecisionLabel } from "./labels";
 
@@ -43,15 +45,10 @@ export function ApprovalContent({
   return (
     <>
       {item.detail.length > 0 && (
-        <pre
-          data-slot="approval-detail"
-          className={cn(
-            "shrink-0 rounded-sm border border-border p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground",
-            waiting ? "bg-card" : "bg-muted",
-          )}
-        >
-          {item.detail}
-        </pre>
+        <ApprovalDetail
+          detail={item.detail}
+          className={cn("shrink-0", waiting ? "bg-card" : "bg-muted")}
+        />
       )}
       {approvalDiffs(item).map((diff, index) => (
         <DiffBlock
@@ -69,6 +66,74 @@ export function ApprovalContent({
         />
       ))}
     </>
+  );
+}
+
+const DETAIL_CLASS =
+  "rounded-sm border border-border p-2 font-mono text-2xs leading-relaxed text-foreground";
+
+/**
+ * An approval's text: as labelled lines (`Path: …`) when it is one flat object of short text
+ * values, otherwise exactly as it came. Either way every character of it is on screen.
+ */
+export function ApprovalDetail({
+  detail,
+  className,
+}: {
+  detail: string;
+  className?: string;
+}) {
+  const shaped = useMemo(() => approvalFields(detail), [detail]);
+  // In the bar it has a height of its own and may scroll.
+  const scrollFocus = useScrollFocus<HTMLElement>();
+  if (!shaped) {
+    return (
+      <pre
+        ref={scrollFocus}
+        data-slot="approval-detail"
+        className={cn(
+          DETAIL_CLASS,
+          "whitespace-pre-wrap break-words",
+          SCROLL_FOCUS_CLASS,
+          className,
+        )}
+      >
+        {detail}
+      </pre>
+    );
+  }
+  return (
+    <div
+      ref={scrollFocus}
+      data-slot="approval-detail"
+      data-shape="fields"
+      className={cn(
+        DETAIL_CLASS,
+        "flex flex-col gap-0.5",
+        SCROLL_FOCUS_CLASS,
+        className,
+      )}
+    >
+      {shaped.lead.map((line, index) => (
+        <p key={index} className="break-words [overflow-wrap:anywhere]">
+          {line}
+        </p>
+      ))}
+      <dl data-slot="approval-fields" className="flex flex-col gap-0.5">
+        {shaped.fields.map((field) => (
+          <div
+            key={field.name}
+            data-slot="approval-field"
+            className="flex min-w-0 flex-wrap gap-x-1"
+          >
+            <dt className="shrink-0 text-muted-foreground">{field.name}:</dt>
+            <dd className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
+              {field.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }
 

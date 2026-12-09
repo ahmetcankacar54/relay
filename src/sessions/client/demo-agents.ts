@@ -103,5 +103,14 @@ export function modelsFor(): Model[] {
         { effort: "high", id: "fake-think-high" },
       ],
     },
+    {
+      // As long as a real agent's note (Codex): wider than the picker, so it is cut.
+      id: "fake-long",
+      name: "Fake Long",
+      note: "Our most capable model for complex coding and professional work.",
+      efforts: [],
+      isDefault: false,
+      variants: [],
+    },
   ];
 }

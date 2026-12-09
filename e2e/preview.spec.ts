@@ -16,15 +16,15 @@ const PAGES = [
   { name: "settings-general", hash: "#/ayarlar/genel", title: "Settings" },
 ] as const;
 
-/** Loads a page of the preview with its 50 sample accounts. */
-async function load(page: Page, hash: string) {
+/** Loads a page of the preview with its 50 sample accounts; `query` adds to the address. */
+async function load(page: Page, hash: string, query = "") {
   await page.clock.setFixedTime(NOW);
-  await page.goto(`/?demo=50${hash}`);
+  await page.goto(`/?demo=50${query}${hash}`);
 }
 
 /** Opens a page settled for a screenshot or a scan. */
-async function open(page: Page, hash: string, title: string) {
-  await load(page, hash);
+async function open(page: Page, hash: string, title: string, query = "") {
+  await load(page, hash, query);
   // The sample settings have risky features on from before the consent existed, so once the first
   // snapshot is in, the shell asks about all of them in one dialog (src/components/RiskConsent.tsx).
   // Waiting for it is also waiting for the data. Accept, as a user keeping them would.
@@ -326,7 +326,8 @@ for (const viewport of [
 
     // Each opens in a dialog: the picture fits inside the window and Close is in view.
     for (const name of ["login-desktop.png", "login-phone.png"]) {
-      await page.getByRole("button", { name: `Open ${name}` }).click();
+      const opener = page.getByRole("button", { name: `Open ${name}` });
+      await opener.click();
       const dialog = page.locator('[data-slot="image-dialog"]');
       await expect(dialog).toBeVisible();
       await expect(
@@ -344,6 +345,8 @@ for (const viewport of [
       expect(await pageScrollsSideways(page)).toBe(false);
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
+      // Focus is back on the picture that opened it.
+      await expect(opener).toBeFocused();
     }
 
     // Five thumbnails above the text: none cut off, Send still in view, no sideways scroll.
@@ -437,6 +440,7 @@ for (const viewport of [
     for (const element of fixed) {
       expect(inside(await element.boundingBox(), dialogBox!)).toBe(true);
     }
+    await expectNothingCut(dialog, "import dialog");
 
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
@@ -628,12 +632,16 @@ test("sessions images: four images of about 8 MB each are sent, stay drawn and t
   ).toHaveCount(4, { timeout: 30_000 });
   await page.locator('[data-slot="composer-send"]').click();
 
+  // A message of images only: its images, and no bubble with the word sent in place of a text.
   const sent = page
     .locator('[data-slot="user-message"]')
-    .filter({ hasText: "(image)" });
+    .filter({ has: page.locator('[data-slot="message-images"]') })
+    .last();
   await expect(
     sent.locator('[data-slot="message-image"][data-status="ready"]'),
   ).toHaveCount(4, { timeout: 10_000 });
+  await expect(sent.locator('[data-slot="user-message-text"]')).toHaveCount(0);
+  await expect(sent).not.toContainText("(image)");
   expect(await answers(page, 2_000)).toBe(true);
 
   // The same four pictures stay drawn: nothing is dropped and loaded again.
@@ -760,10 +768,12 @@ for (const viewport of [
     expect(
       await scroller.evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBeLessThanOrEqual(1);
+    await expectNothingCut(surface, "limits popover");
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
     await page.keyboard.press("Escape");
     await expect(surface).toHaveCount(0);
+    await expect(row).toBeFocused();
     expect(await pageScrollsSideways(page)).toBe(false);
 
     // The thread on the account near its limit: one slim line above the chips, Send in view.
@@ -922,6 +932,7 @@ for (const viewport of [
     ).toBe(true);
     // Markup in a snippet is text.
     await expect(rows.filter({ hasText: "<b>needle</b>" })).toHaveCount(1);
+    await expectNothingCut(list, "search results");
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
 
@@ -1062,6 +1073,8 @@ for (const viewport of [
       apart: true,
       rowSpills: false,
     });
+    // The whole list, sixty rows and the archived ones: it reaches its end, nothing cut unseen.
+    await expectNothingCut(list, "thread list");
 
     // The menu of a row at the bottom of the list, from the keyboard: inside the window.
     const scroller = list.locator(".overflow-y-auto").first();
@@ -1150,4 +1163,768 @@ test("sessions address: #/oturumlar/<thread id> opens that thread, from another 
   });
   await page.clock.runFor(500);
   await expect(title).toHaveText("Choose cache backend");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Nothing cut off, every state reachable (B8b-1). The fake DOM of the unit tests has no layout:
+// what is seen and reached is checked here, in a real browser, at 1280 × 800 and 390 × 844.
+
+const SIZES = [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+] as const;
+
+/** What `audit` found in a surface: its scrollers, and what is cut without a way to reach it. */
+interface Audit {
+  /** Each scroller in the surface (the surface too, when it scrolls), scrolled to its end. */
+  scrollers: { name: string; scrolls: boolean; endInside: boolean }[];
+  /** Boxes that hide part of their content and do not scroll (an ellipsis or a clamp is not one). */
+  clipped: string[];
+  /** Text cut with an ellipsis and no `title` that holds its whole text. */
+  cutWithoutTitle: string[];
+}
+
+/**
+ * Goes through a surface (a popover, a sheet, a dialog, a panel): every scroller in it is
+ * scrolled to its end, down and sideways, and its content must then end inside its box; no box
+ * may hide part of its content without scrolling, except text cut with an ellipsis (which must
+ * carry its whole text as a `title`) or a line clamp. A part drawn for screen readers only
+ * (`sr-only`) is not looked at.
+ */
+async function audit(surface: Locator): Promise<Audit> {
+  return surface.evaluate(async (root) => {
+    const frame = () =>
+      new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+    const scrolling = (v: string) => v === "auto" || v === "scroll";
+    const clipping = (v: string) => v === "hidden" || v === "clip";
+    const name = (el: Element) => {
+      const slot = el.getAttribute("data-slot");
+      const text = (el.textContent ?? "").trim().slice(0, 48);
+      return `${el.tagName.toLowerCase()}${slot ? `[${slot}]` : ""} “${text}”`;
+    };
+    const hidden = (style: CSSStyleDeclaration) =>
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      (style.position === "absolute" && style.clipPath !== "none");
+    const all = [root, ...root.querySelectorAll("*")].filter(
+      (el) => !hidden(getComputedStyle(el)),
+    );
+    const scrollers = all.filter((el) => {
+      const style = getComputedStyle(el);
+      return scrolling(style.overflowY) || scrolling(style.overflowX);
+    });
+    const result: {
+      scrollers: { name: string; scrolls: boolean; endInside: boolean }[];
+      clipped: string[];
+      cutWithoutTitle: string[];
+    } = { scrollers: [], clipped: [], cutWithoutTitle: [] };
+    for (const el of scrollers) {
+      const scrolls =
+        el.scrollHeight > el.clientHeight + 1 ||
+        el.scrollWidth > el.clientWidth + 1;
+      el.scrollTop = el.scrollHeight;
+      el.scrollLeft = el.scrollWidth;
+      await frame();
+      const box = el.getBoundingClientRect();
+      // The far end of what the scroller holds, not going into the scrollers inside it.
+      let bottom = -Infinity;
+      let right = -Infinity;
+      const walk = (node: Element) => {
+        for (const child of node.children) {
+          const style = getComputedStyle(child);
+          if (hidden(style)) continue;
+          const rect = child.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            bottom = Math.max(bottom, rect.bottom);
+            right = Math.max(right, rect.right);
+          }
+          if (scrolling(style.overflowY) || scrolling(style.overflowX)) {
+            continue;
+          }
+          walk(child);
+        }
+      };
+      walk(el);
+      result.scrollers.push({
+        name: name(el),
+        scrolls,
+        endInside: bottom <= box.bottom + 1 && right <= box.right + 1,
+      });
+    }
+    for (const el of all) {
+      const style = getComputedStyle(el);
+      const overX = el.scrollWidth > el.clientWidth + 1;
+      const overY = el.scrollHeight > el.clientHeight + 1;
+      if (clipping(style.overflowX) && overX) {
+        if (style.textOverflow !== "ellipsis") result.clipped.push(name(el));
+        else if (!el.closest("[title]")) result.cutWithoutTitle.push(name(el));
+      }
+      if (
+        clipping(style.overflowY) &&
+        overY &&
+        style.webkitLineClamp === "none" &&
+        style.textOverflow !== "ellipsis"
+      ) {
+        result.clipped.push(name(el));
+      }
+    }
+    return result;
+  });
+}
+
+/** Every scroller of `surface` reaches its end, and nothing in it is cut without a way to reach it. */
+async function expectNothingCut(surface: Locator, what: string) {
+  const found = await audit(surface);
+  const detail = `${what}: ${JSON.stringify(found, null, 2)}`;
+  expect(
+    found.scrollers.every((s) => s.endInside),
+    detail,
+  ).toBe(true);
+  expect(found.clipped, detail).toEqual([]);
+  expect(found.cutWithoutTitle, detail).toEqual([]);
+  return found;
+}
+
+/** Opens a seeded thread from the list (from the drawer below 720 px). */
+async function openThread(page: Page, title: RegExp) {
+  if ((page.viewportSize()?.width ?? 1280) < 720) {
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+  }
+  await page.getByRole("link", { name: title }).click();
+  await expect(page.locator('[data-slot="thread-header"]')).toBeVisible();
+}
+
+/** Sends `text` from the open thread's composer. */
+async function sendMessage(page: Page, text: string) {
+  const textarea = page.locator('[data-slot="composer"] textarea');
+  await textarea.fill(text);
+  await textarea.press("Enter");
+}
+
+/** Whether the element that has the focus is the one `target` finds. */
+async function hasFocus(target: Locator) {
+  return target.evaluate((el) => el === document.activeElement);
+}
+
+for (const viewport of SIZES) {
+  test(`sessions pickers: each picker's list reaches its end, a long model note is cut with its whole text as a title, axe finds nothing, and focus comes back to the chip at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    const composer = page.locator('[data-slot="composer"]');
+
+    /** Opens the picker of `chip`, checks it, closes it with Esc. */
+    async function check(chip: Locator, picker: string) {
+      await chip.click();
+      const surface = page.locator(`[data-picker="${picker}"]`);
+      await expect(surface).toBeVisible();
+      expect(inside(await settledBox(surface), window), picker).toBe(true);
+      await expectNothingCut(surface, picker);
+      const serious = await seriousViolations(page);
+      expect(serious, `${picker}: ${JSON.stringify(serious, null, 2)}`).toEqual(
+        [],
+      );
+      await page.keyboard.press("Escape");
+      await expect(surface).toHaveCount(0);
+      // Focus is given back to the chip that opened it.
+      await expect.poll(() => hasFocus(chip), picker).toBe(true);
+    }
+
+    // A new session: the model picker with its agents, then effort, access and account.
+    await expect(composer).toBeVisible();
+    const modelChip = composer.locator('[data-slot="model-chip"]');
+    await modelChip.click();
+    const models = page.locator('[data-picker="model-picker"]');
+    await expect(models).toBeVisible();
+    const long = models
+      .locator('[data-slot="model-row"]')
+      .filter({ hasText: "Fake Long" });
+    await expect(long).toHaveCount(1);
+    const note = long.locator('[data-slot="model-row-note"]');
+    await expect(note).toHaveAttribute(
+      "title",
+      "Our most capable model for complex coding and professional work.",
+    );
+    const cut = await note.evaluate((el) => {
+      const row = el.closest('[data-slot="model-row"]')!;
+      const view = el.closest('[data-slot="scroll-area-viewport"]')!;
+      return {
+        cut: el.scrollWidth > el.clientWidth,
+        ellipsis: getComputedStyle(el).textOverflow,
+        rowRight: row.getBoundingClientRect().right,
+        viewRight: view.getBoundingClientRect().right,
+      };
+    });
+    // Cut with an ellipsis, inside a row that is no wider than the list's view.
+    expect(cut.cut, JSON.stringify(cut)).toBe(true);
+    expect(cut.ellipsis).toBe("ellipsis");
+    expect(cut.rowRight).toBeLessThanOrEqual(cut.viewRight + 1);
+    // A search that matches nothing: the field controls no list then, and axe finds nothing.
+    await models.locator('[data-slot="model-picker-search"]').fill("zzzz");
+    await expect(models.locator('[data-slot="model-row"]')).toHaveCount(0);
+    const unmatched = await seriousViolations(page);
+    expect(unmatched, JSON.stringify(unmatched, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(models).toHaveCount(0);
+
+    await check(modelChip, "model-picker");
+    await check(composer.locator('[data-slot="effort-chip"]'), "effort-picker");
+    await check(composer.locator('[data-slot="access-chip"]'), "access-picker");
+    await check(
+      composer.locator('[data-slot="account-chip"]'),
+      "account-picker",
+    );
+
+    // An open thread: axe on the page, then its model, effort and access pickers.
+    await openThread(page, /Add sessions client and store/);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await check(composer.locator('[data-slot="model-chip"]'), "model-picker");
+    await check(composer.locator('[data-slot="effort-chip"]'), "effort-picker");
+    await check(composer.locator('[data-slot="access-chip"]'), "access-picker");
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions approvals: each shape real agents send fits its card and its dialog with every line in reach, the input as labelled lines, and focus comes back at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Add sessions client and store/);
+    const shapes = [
+      "codex-edit",
+      "codex-new",
+      "write",
+      "part",
+      "agy-edit",
+      "cut",
+    ] as const;
+    await sendMessage(page, shapes.map((shape) => `ask ${shape}`).join("\n"));
+
+    for (const shape of shapes) {
+      const card = page
+        .locator('[data-slot="approval-card"][data-status="in-progress"]')
+        .last();
+      await expect(card, shape).toBeVisible();
+      await card.scrollIntoViewIfNeeded();
+      const scroller = card.locator('[data-slot="approval-scroller"]');
+      await expectNothingCut(card, `${shape} card`);
+      // Every diff block keeps its lines; the last line of the last one can be reached.
+      const lines = await reachLines(scroller);
+      expect(lines.blocks, shape).toBeGreaterThan(0);
+      expect(
+        lines.clipped.every((gap) => gap <= 1),
+        `${shape}: ${JSON.stringify(lines)}`,
+      ).toBe(true);
+      if (shape !== "cut") expect(lines.lastInside, shape).toBe(true);
+
+      const detail = card.locator('[data-slot="approval-detail"]');
+      if (shape === "codex-edit" || shape === "cut") {
+        // Only diffs: no text box above them.
+        await expect(detail).toHaveCount(0);
+      } else if (shape === "agy-edit") {
+        await expect(detail).toHaveAttribute("data-shape", "fields");
+        const fields = detail.locator('[data-slot="approval-field"]');
+        await expect(fields).toHaveCount(2);
+        await expect(fields.first()).toHaveText(
+          /^Path:\/Users\/demo\/projects\/relay\/docs\/meeting-notes\/.*\.txt$/,
+        );
+        await expect(fields.last()).toHaveText(
+          "Instruction:Add the action items from today",
+        );
+      } else if (shape === "write") {
+        await expect(detail).toHaveAttribute("data-shape", "fields");
+        await expect(detail).toContainText(
+          "Replaces the file that is there now; what it holds now is not shown.",
+        );
+        await expect(
+          detail.locator('[data-slot="approval-field"]'),
+        ).toHaveCount(1);
+        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+      } else if (shape === "codex-new") {
+        await expect(detail).toContainText("reason: Add the cache settings");
+        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+      } else if (shape === "part") {
+        // A boolean in it: the input stays as it came.
+        await expect(detail).not.toHaveAttribute("data-shape", "fields");
+        await expect(detail).toContainText('"replace_all": false');
+        await expect(card).toContainText("\\ Ends with a line break");
+      }
+      if (shape === "cut") {
+        const cutLines = card.locator('[data-slot="diff-cut"]');
+        await expect(cutLines).toHaveCount(2);
+        await expect(cutLines.first()).toHaveText(
+          "The rest of this change is not shown",
+        );
+        // Each is in reach in the card's scroller.
+        for (const line of await cutLines.all()) {
+          await line.scrollIntoViewIfNeeded();
+          expect(await insideScroller(line, scroller)).toBe(true);
+        }
+      }
+      if (shape === "agy-edit") {
+        // The `---` and `+++` lines stay whole: the block scrolls sideways to their end.
+        const pre = card.locator('[data-slot="approval-diff"] pre').first();
+        const sideways = await pre.evaluate(async (el) => {
+          const scrolls = el.scrollWidth > el.clientWidth;
+          el.scrollLeft = el.scrollWidth;
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => resolve(null)),
+          );
+          const first = el.querySelector("span")!;
+          const range = document.createRange();
+          range.selectNodeContents(first);
+          const text = range.getBoundingClientRect();
+          const box = el.getBoundingClientRect();
+          return {
+            scrolls,
+            starts: first.textContent!.startsWith("--- a/Users/"),
+            endInside: text.right <= box.right + 1,
+          };
+        });
+        expect(sideways, JSON.stringify(sideways)).toEqual({
+          scrolls: true,
+          starts: true,
+          endInside: true,
+        });
+      }
+      // The answer buttons are on screen, under the scroller, never in it.
+      expect(
+        await buttonsInView(
+          page,
+          card.locator('[data-slot="approval-actions"]'),
+          scroller,
+        ),
+        shape,
+      ).toEqual({ inViewport: true, inScroller: false });
+      // Waiting, with the bar above the composer: nothing serious for axe.
+      const waiting = await seriousViolations(page);
+      expect(waiting, `${shape}: ${JSON.stringify(waiting, null, 2)}`).toEqual(
+        [],
+      );
+
+      // The larger dialog: inside the window, all of it reachable, nothing serious for axe.
+      const openLarger = card.locator('[data-slot="approval-open-larger"]');
+      await openLarger.click();
+      const dialog = page.locator('[data-slot="approval-dialog"]');
+      await expect(dialog).toBeVisible();
+      expect(inside(await settledBox(dialog), window), shape).toBe(true);
+      await expectNothingCut(dialog, `${shape} dialog`);
+      const dialogScroller = dialog.locator(
+        '[data-slot="approval-dialog-scroller"]',
+      );
+      const inDialog = await reachLines(dialogScroller);
+      expect(
+        inDialog.clipped.every((gap) => gap <= 1),
+        shape,
+      ).toBe(true);
+      expect(
+        await buttonsInView(
+          page,
+          dialog.locator('[data-slot="approval-actions"]'),
+          dialogScroller,
+        ),
+        shape,
+      ).toEqual({ inViewport: true, inScroller: false });
+      const serious = await seriousViolations(page);
+      expect(serious, `${shape}: ${JSON.stringify(serious, null, 2)}`).toEqual(
+        [],
+      );
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+      await expect.poll(() => hasFocus(openLarger), shape).toBe(true);
+
+      // Allowed, the next one comes.
+      await page.clock.runFor(1000);
+      await card
+        .locator('[data-slot="approval-option"][data-choice="allow-once"]')
+        .click();
+      await expect(card).toHaveCount(0);
+    }
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions changes: the panel and its file list reach their ends, axe finds nothing, and Close gives the focus back to Changes at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    const button = page.locator('[data-slot="changes-button"]');
+    await button.click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    await expect(panel).toBeVisible();
+    await expect(panel.locator('[data-slot="changes-list"]')).toBeVisible();
+    expect(inside(await settledBox(panel), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    const found = await expectNothingCut(panel, "changes panel");
+    expect(found.scrollers.length).toBeGreaterThan(0);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await panel.locator('[data-slot="changes-close"]').click();
+    await expect(panel).toHaveCount(0);
+    await expect.poll(() => hasFocus(button)).toBe(true);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions work and queue: a step's long output scrolls to its end, the queue popover holds every waiting message in reach, and focus comes back at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+
+    // A command with 64 KiB of output: the output scrolls inside its step.
+    const groups = page.locator('[data-slot="work-group"]');
+    const before = await groups.count();
+    await sendMessage(page, "big 64");
+    await expect(groups).toHaveCount(before + 1);
+    const group = groups.nth(before);
+    await expect(group).toHaveAttribute("data-finished", "true");
+    if ((await group.getAttribute("data-state")) !== "open") {
+      await group.getByRole("button").first().click();
+    }
+    const step = group.locator('[data-slot="step-row"]').last();
+    await expect(step).toContainText("big 64");
+    if ((await step.getAttribute("data-state")) !== "open") {
+      await step.getByRole("button").first().click();
+    }
+    const output = step.locator("pre").last();
+    await expect(output).toBeVisible();
+    await expect
+      .poll(() => output.evaluate((el) => el.textContent?.length ?? 0))
+      .toBeGreaterThan(60_000);
+    const found = await expectNothingCut(group, "work group");
+    expect(found.scrollers.some((s) => s.scrolls)).toBe(true);
+
+    // A turn that waits, and five messages behind it: three chips, then "+2 more".
+    await sendMessage(page, "wait");
+    await expect(page.locator('[data-slot="working-row"]')).toBeVisible();
+    const long = `say ${"a long queued message that does not fit ".repeat(4)}`;
+    for (const text of ["say one", "say two", "say three", long, "say five"]) {
+      await sendMessage(page, text);
+    }
+    const more = page.locator('[data-slot="queued-more"]');
+    await expect(more).toHaveText("+2 more");
+    await more.click();
+    const popover = page.locator('[data-slot="queued-popover"]');
+    await expect(popover).toBeVisible();
+    await expect(
+      popover.locator('[data-slot="queued-popover-item"]'),
+    ).toHaveCount(5);
+    expect(inside(await settledBox(popover), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(popover, "queue popover");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await expect.poll(() => hasFocus(more)).toBe(true);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions full access: the confirm on Continue fits, axe finds nothing, and Esc gives the focus back at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Clean build caches/);
+    const resume = page.locator('[data-slot="interrupted-continue"]');
+    await resume.click();
+    const dialog = page.locator('[data-slot="full-access-dialog"]');
+    await expect(dialog).toBeVisible();
+    expect(inside(await settledBox(dialog), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(dialog, "full access");
+    await expect(
+      dialog.locator('[data-slot="full-access-cancel"]'),
+    ).toBeFocused();
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => hasFocus(resume)).toBe(true);
+  });
+
+  test(`sessions empty: no project and a project with no session each say what to do, with the action that fills them, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions", "&sessions=empty");
+    const narrow = viewport.width < 720;
+    const window = { x: 0, y: 0, ...viewport };
+    await expect(page.locator('[data-slot="new-session-empty"]')).toContainText(
+      "Add a project folder to start.",
+    );
+    if (narrow) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    const list = page.locator('[data-slot="thread-list-empty"]');
+    await expect(list).toContainText("Add a project folder to start.");
+    expect(inside(await settledBox(list), window)).toBe(true);
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Add project fills it: the project, with no session yet, offers one.
+    await list.getByRole("button", { name: "Add project" }).click();
+    if (narrow) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    const project = page.locator('[data-slot="project-empty"]');
+    await expect(project).toContainText("No sessions yet.");
+    const start = project.getByRole("button", {
+      name: "New session in sample",
+    });
+    await expect(start).toBeVisible();
+    expect(inside(await settledBox(start), window)).toBe(true);
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await start.click();
+    await expect(page.locator('[data-slot="composer"] textarea')).toBeFocused();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions empty: a session with no message, its Changes panel with nothing changed and a folder with no session elsewhere each say so at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    // As a session stays when its first message was refused: there, with nothing in it.
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions", "&sessions=empty-thread");
+    await openThread(page, /Sample/);
+    const empty = page.locator('[data-slot="thread-empty"]');
+    await expect(empty).toHaveText(
+      "Send a message below to start this session.",
+    );
+    expect(inside(await empty.boundingBox(), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Nothing changed in its folder: the Changes panel says so.
+    const changes = page.locator('[data-slot="changes-button"]');
+    await changes.click();
+    const none = page.locator('[data-slot="changes-none"]');
+    await expect(none).toHaveText("No changes since the last commit");
+    expect(inside(await settledBox(none), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.locator('[data-slot="changes-close"]').click();
+    await expect.poll(() => hasFocus(changes)).toBe(true);
+
+    // No session elsewhere to continue in its folder: the dialog says so; Esc gives the focus
+    // back to the project's menu button.
+    if (viewport.width < 720) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    const menu = page.getByRole("button", { name: "sample actions" });
+    await menu.click();
+    await page
+      .getByRole("menuitem", { name: "Continue a session…", exact: true })
+      .click();
+    const nothing = page.locator('[data-slot="continue-empty"]');
+    await expect(nothing).toHaveText("No sessions found for this folder");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(page.locator('[data-slot="continue-dialog"]')).toHaveCount(0);
+    await expect.poll(() => hasFocus(menu)).toBe(true);
+    if (viewport.width < 720) {
+      await page.keyboard.press("Escape");
+      await expect(page.locator('[data-slot="thread-list"]')).toHaveCount(0);
+    }
+
+    // A message fills it.
+    await sendMessage(page, "say Hello.");
+    await expect(page.locator('[data-slot="assistant-message"]')).toHaveText(
+      "Hello.",
+    );
+    await expect(empty).toHaveCount(0);
+  });
+
+  test(`sessions limits: with no answer to limits.get the list has no Limits row at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions", "&sessions=no-limits");
+    if (viewport.width < 720) {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+    }
+    const list = page.locator('[data-slot="thread-list"]');
+    await expect(
+      list.locator('[data-slot="thread-row"]').first(),
+    ).toBeVisible();
+    await page.clock.runFor(1000);
+    await expect(list.locator('[data-slot="limits-row"]')).toHaveCount(0);
+    await expect(list.locator('[data-slot="limits-ring"]')).toHaveCount(0);
+  });
+}
+
+test("sessions chips: in Turkish at 390 px the effort chip draws its value only, a fade marks the edge with more, and Tab brings every chip clear into view", async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem("relay-language", "tr"));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, "#/oturumlar", "Oturumlar");
+  await page.getByRole("button", { name: "Oturum listesini aç" }).click();
+  await page
+    .getByRole("link", { name: /Add sessions client and store/ })
+    .click();
+  const row = page.locator('[data-slot="composer-chips"]');
+  await expect(row).toBeVisible();
+  // Model, effort, access, and the account (a label in an open session, which Tab reaches too).
+  const chips = row.locator('button, [tabindex="0"]');
+  await expect(chips).toHaveCount(4);
+
+  // Too narrow for every chip whole: the effort chip keeps its value and its name.
+  await expect(row).toHaveAttribute("data-compact", "");
+  const effort = row.locator('[data-slot="effort-chip"]');
+  const label = effort.locator('[data-slot="effort-chip-label"]');
+  expect(
+    await label.evaluate((el) => el.getBoundingClientRect().width),
+  ).toBeLessThanOrEqual(1);
+  await expect(effort).toHaveAccessibleName(/^Düşünme düzeyi \S+/);
+
+  // Still wider than the row: the end that has more fades.
+  const state = () =>
+    row.evaluate((el) => ({
+      scrolls: el.scrollWidth > el.clientWidth,
+      start: el.hasAttribute("data-more-start"),
+      end: el.hasAttribute("data-more-end"),
+      mask: getComputedStyle(el).maskImage,
+    }));
+  const before = await state();
+  expect(before).toMatchObject({ scrolls: true, start: false, end: true });
+  expect(before.mask).toContain("linear-gradient");
+
+  // Tab reaches every chip, each brought into view clear of the fades.
+  const count = await chips.count();
+  await chips.first().focus();
+  for (let i = 0; i < count; i++) {
+    const chip = chips.nth(i);
+    if (i > 0) await page.keyboard.press("Tab");
+    await expect(chip).toBeFocused();
+    const placed = await chip.evaluate(async (el) => {
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => resolve(null)),
+      );
+      const holder = el.closest('[data-slot="composer-chips"]')!;
+      const box = holder.getBoundingClientRect();
+      const own = el.getBoundingClientRect();
+      const fade = (side: string) =>
+        holder.hasAttribute(`data-more-${side}`) ? 24 : 0;
+      return {
+        left: own.left >= box.left + fade("start") - 1,
+        right: own.right <= box.right - fade("end") + 1,
+      };
+    });
+    expect(placed, `chip ${i}`).toEqual({ left: true, right: true });
+  }
+  // At the last chip the row is at its end: the fade has moved to the start.
+  expect(await state()).toMatchObject({ start: true, end: false });
+  expect(await pageScrollsSideways(page)).toBe(false);
+});
+
+test("sessions chips: at 1280 px in English the row fits whole, every label drawn and no fade", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page
+    .getByRole("link", { name: /Add sessions client and store/ })
+    .click();
+  const row = page.locator('[data-slot="composer-chips"]');
+  await expect(row).toBeVisible();
+  await expect(row).not.toHaveAttribute("data-compact", "");
+  await expect(row).not.toHaveAttribute("data-more-end", "");
+  await expect(row.locator('[data-slot="effort-chip-label"]')).toBeVisible();
+});
+
+test("sessions images: the paperclip of an agent that takes no images is reached by Tab, says why on screen and to screen readers, and opens no chooser", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("link", { name: /Scan workspace diagnostics/ }).click();
+  const attach = page.locator('[data-slot="composer-attach"]');
+  await expect(attach).toHaveAttribute("aria-disabled", "true");
+  await expect(attach).toHaveAccessibleDescription(
+    "This agent does not take images.",
+  );
+  const reason = page.locator('[data-slot="composer-attach-reason"]');
+  await expect(reason).toBeHidden();
+  // From the message box, Tab lands on it.
+  await page.locator('[data-slot="composer"] textarea').focus();
+  await page.keyboard.press("Tab");
+  await expect(attach).toBeFocused();
+  await expect(reason).toBeVisible();
+  await expect(reason).toHaveText("This agent does not take images.");
+  expect(
+    inside(await reason.boundingBox(), {
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 800,
+    }),
+  ).toBe(true);
+  let chooser = false;
+  page.on("filechooser", () => {
+    chooser = true;
+  });
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Space");
+  // A pointer too (forced: an `aria-disabled` control is one Playwright will not click).
+  await attach.click({ force: true });
+  await page.waitForTimeout(200);
+  expect(chooser).toBe(false);
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+});
+
+test("sessions images: a placeholder far from the view stays still", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await openImageSession(page);
+  // A message with an image, then enough text after it that it is far above the view.
+  await page.locator('[data-slot="composer-file-input"]').setInputFiles({
+    name: "far.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(demoSwatch(3, 48)),
+  });
+  await expect(
+    page.locator('[data-slot="composer-image"][data-status="ready"]'),
+  ).toHaveCount(1);
+  await sendMessage(page, "say with an image");
+  await sendMessage(
+    page,
+    Array.from(
+      { length: 12 },
+      (_, i) =>
+        `say Part ${i + 1}. ${"A long answer goes on and on here. ".repeat(18)}`,
+    ).join("\n"),
+  );
+  await expect(
+    page.locator('[data-slot="assistant-message"]').last(),
+  ).toContainText("Part 12.", { timeout: 15_000 });
+  // Opened again, its images load only near the view.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  await page
+    .getByRole("link", { name: /Match the login page to the mock-ups/ })
+    .click();
+  const far = page.locator(
+    '[data-slot="message-image-loading"][data-near="false"]',
+  );
+  await expect(far.first()).toBeAttached();
+  const animations = await far.evaluateAll((els) =>
+    els.map((el) => getComputedStyle(el).animationName),
+  );
+  expect(animations.length).toBeGreaterThan(0);
+  expect(animations.every((name) => name === "none")).toBe(true);
 });

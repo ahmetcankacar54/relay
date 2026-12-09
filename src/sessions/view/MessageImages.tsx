@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { useSessionsStore, type MessageImage as Loaded } from "../store";
+import { useReturnFocus } from "./useReturnFocus";
 
 /** How far outside the view a message's images start loading, and are let go of beyond. */
 const NEAR_VIEW_MARGIN = "400px 0px";
@@ -27,6 +28,7 @@ export function MessageImages({ ids }: { ids: readonly string[] }) {
   const store = useSessionsStore();
   const [opened, setOpened] = useState<OpenedImage>();
   const openedId = opened?.id;
+  const focus = useReturnFocus();
 
   // The larger view holds its image too while it is open.
   useEffect(() => {
@@ -56,6 +58,7 @@ export function MessageImages({ ids }: { ids: readonly string[] }) {
           <DialogContent
             data-slot="image-dialog"
             aria-describedby={undefined}
+            onCloseAutoFocus={focus.restore}
             showCloseButton={false}
             className="w-fit max-w-[calc(100vw-2rem)] sm:max-w-[calc(100vw-2rem)]"
           >
@@ -180,10 +183,16 @@ function MessageImageTile({
           <span>{t("sessions.images.couldNotLoad")}</span>
         </div>
       ) : (
+        // Far from the view the placeholder stays still: nothing on screen moves for it.
         <Skeleton
           data-slot="message-image-loading"
+          data-near={near ? "true" : "false"}
           style={placeholderSize}
-          className={cn("rounded-md", !placeholderSize && "size-[120px]")}
+          className={cn(
+            "rounded-md",
+            !placeholderSize && "size-[120px]",
+            !near && "animate-none",
+          )}
         />
       )}
     </li>

@@ -305,8 +305,10 @@ export function ModelPickerContent({
     }
   }
 
+  /** The list is drawn only with rows in it: the field controls it only then. */
+  const listShown = rows.length > 0;
   const activeOptionId =
-    clampedActiveIndex >= 0
+    listShown && clampedActiveIndex >= 0
       ? `${listboxId}-opt-${clampedActiveIndex}`
       : undefined;
 
@@ -350,7 +352,10 @@ export function ModelPickerContent({
                   <div className="truncate text-xs font-medium text-foreground">
                     {agentLabel(info.agent, t)}
                   </div>
-                  <div className="truncate text-2xs text-muted-foreground">
+                  <div
+                    title={status}
+                    className="truncate text-2xs text-muted-foreground"
+                  >
                     {status}
                   </div>
                 </div>
@@ -386,7 +391,10 @@ export function ModelPickerContent({
                 <div className="truncate text-xs font-medium text-foreground">
                   {agentLabel(info.agent, t)}
                 </div>
-                <div className="truncate text-2xs text-muted-foreground">
+                <div
+                  title={status}
+                  className="truncate text-2xs text-muted-foreground"
+                >
                   {status}
                 </div>
               </div>
@@ -406,8 +414,8 @@ export function ModelPickerContent({
               ref={searchRef}
               type="search"
               role="combobox"
-              aria-expanded="true"
-              aria-controls={listboxId}
+              aria-expanded={listShown}
+              aria-controls={listShown ? listboxId : undefined}
               aria-activedescendant={activeOptionId}
               aria-label={t("sessions.searchModels")}
               placeholder={t("sessions.searchModels")}
@@ -497,7 +505,11 @@ export function ModelPickerContent({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-medium text-foreground">
+                          <span
+                            data-slot="model-row-name"
+                            title={row.label}
+                            className="truncate text-xs font-medium text-foreground"
+                          >
                             {row.label}
                           </span>
                           {row.badge === "default" && (
@@ -512,7 +524,11 @@ export function ModelPickerContent({
                           )}
                         </div>
                         {row.note && (
-                          <p className="mt-0.5 truncate text-2xs text-muted-foreground">
+                          <p
+                            data-slot="model-row-note"
+                            title={row.note}
+                            className="mt-0.5 truncate text-2xs text-muted-foreground"
+                          >
                             {row.note}
                           </p>
                         )}

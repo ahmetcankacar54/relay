@@ -56,6 +56,7 @@ export function ThreadRow({
         <ProviderLogo provider={thread.agent} size="lg" />
         <span
           data-slot="thread-row-title"
+          title={thread.title || untitled}
           className={cn(
             "min-w-0 flex-1 truncate",
             thread.unread && "font-medium",

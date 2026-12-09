@@ -22,8 +22,10 @@ import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { formatDisplayPath } from "../lib/paths";
 import { formatShortRelativeTime } from "../lib/threads";
+import { EmptyState } from "./EmptyState";
 import { agentLabel } from "./labels";
 import { SessionSpinner } from "./StateMark";
+import { useReturnFocus } from "./useReturnFocus";
 import { externalSessionKey, useContinueSession } from "./useContinueSession";
 
 /** The folder under the title is cut in the middle past this many characters. */
@@ -67,6 +69,7 @@ export function ContinueSessionDialog({
   const state = useContinueSession({ project, language, onOpened });
   const listboxId = useId();
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const focus = useReturnFocus();
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const rowRefs = useRef(new Map<number, HTMLButtonElement>());
   const busy = state.importingKey !== undefined;
@@ -109,8 +112,15 @@ export function ContinueSessionDialog({
   const folder = project
     ? formatDisplayPath(project.path, undefined, homeDir, FOLDER_MAX_CHARS)
     : undefined;
+  /** Whether the list of sessions is on screen: the field controls it only then. */
+  const listShown =
+    state.status !== "loading" &&
+    state.status !== "error" &&
+    state.rows.length > 0;
   const activeOptionId =
-    state.activeIndex >= 0 ? `${listboxId}-${state.activeIndex}` : undefined;
+    listShown && state.activeIndex >= 0
+      ? `${listboxId}-${state.activeIndex}`
+      : undefined;
 
   return (
     <Dialog
@@ -132,6 +142,7 @@ export function ContinueSessionDialog({
           event.preventDefault();
           searchRef.current?.focus();
         }}
+        onCloseAutoFocus={focus.restore}
         className="flex max-h-[min(40rem,calc(100dvh-2rem))] w-full max-w-[calc(100%-1rem)] flex-col gap-3 overflow-hidden sm:max-w-[calc(100%-1rem)] min-[720px]:w-[560px]"
       >
         <DialogHeader className="min-w-0 pr-8">
@@ -196,8 +207,8 @@ export function ContinueSessionDialog({
                 ref={searchRef}
                 type="search"
                 role="combobox"
-                aria-expanded="true"
-                aria-controls={listboxId}
+                aria-expanded={listShown}
+                aria-controls={listShown ? listboxId : undefined}
                 aria-activedescendant={activeOptionId}
                 aria-label={t("sessions.elsewhere.search")}
                 placeholder={t("sessions.elsewhere.search")}
@@ -210,9 +221,11 @@ export function ContinueSessionDialog({
               />
             </div>
 
+            {/* `relative`: the rows' screen-reader text is placed in the list, not in the
+                dialog, which would otherwise hold (and could be scrolled to) the list's height. */}
             <div
               data-slot="continue-scroller"
-              className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1"
+              className="relative -mx-1 min-h-0 flex-1 overflow-y-auto px-1"
             >
               {state.status === "loading" ? (
                 <div
@@ -253,12 +266,9 @@ export function ContinueSessionDialog({
                   </Button>
                 </div>
               ) : state.sessions.length === 0 ? (
-                <p
-                  data-slot="continue-empty"
-                  className="px-3 py-6 text-center text-xs text-muted-foreground"
-                >
+                <EmptyState slot="continue-empty">
                   {t("sessions.elsewhere.empty")}
-                </p>
+                </EmptyState>
               ) : state.rows.length === 0 ? (
                 <p className="px-3 py-6 text-center text-xs text-muted-foreground">
                   {t("sessions.noMatches")}

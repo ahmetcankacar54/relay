@@ -31,6 +31,7 @@ import {
   patchRows,
   type DiffRow,
 } from "./DiffBlock";
+import { EmptyState } from "./EmptyState";
 
 const STATUS_MARK: Record<
   ChangeStatus,
@@ -241,9 +242,9 @@ export function RepositoryChanges({ changes }: { changes: Changes }) {
   if (entries.length === 0) {
     return (
       <div className="flex flex-col gap-2">
-        <p className="text-xs text-muted-foreground">
+        <EmptyState slot="changes-none">
           {t("sessions.changes.none")}
-        </p>
+        </EmptyState>
         {changes.truncated && <CutLine t={t} />}
       </div>
     );
@@ -387,9 +388,9 @@ export function SessionEdits({
         {t("sessions.changes.editedInSession")}
       </h3>
       {files.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
+        <EmptyState slot="changes-no-edits">
           {t("sessions.changes.noEdits")}
-        </p>
+        </EmptyState>
       ) : (
         files.map((file, index) => {
           const key = `${index}:${file.path.full}`;

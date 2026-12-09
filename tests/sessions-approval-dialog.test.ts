@@ -217,10 +217,10 @@ test("Open larger shows the same approval in a dialog: every line, the buttons u
 
     const scroller = view.slot("approval-dialog-scroller", dialog)!;
     assert.ok(scroller);
-    assert.equal(
-      textOf(view.slot("approval-detail", scroller)),
-      '{\n  "file_path": "/tmp/relay/src/retry.ts"\n}',
-    );
+    // A flat object of one short text reads as a labelled line, every character of it.
+    const detail = view.slot("approval-detail", scroller)!;
+    assert.equal(attr(detail, "data-shape"), "fields");
+    assert.equal(textOf(detail), "file_path:/tmp/relay/src/retry.ts");
     const lines = collect(scroller).filter(
       (n) => n.tagName === "span" && /^\+line \d+$/.test(textOf(n)),
     );

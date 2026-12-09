@@ -100,6 +100,11 @@ export interface SessionsState {
   changesOpen: Record<string, boolean>;
   /** What `limits.get` and `limits-changed` say, one entry per agent and account. */
   limits: Limits[];
+  /**
+   * Whether `limits.get` has answered once. Until it does (an engine without it, or a call that
+   * fails), nothing is known about any limit and the Limits row is not drawn.
+   */
+  limitsRead: boolean;
   /** The search field's words and what the engine found inside messages. */
   search: SearchState;
 }
@@ -203,6 +208,7 @@ export function createSessionsStore(
     changes: {},
     changesOpen: {},
     limits: [],
+    limitsRead: false,
     search: EMPTY_SEARCH,
   };
 

@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/data/i18n";
+import { useReturnFocus } from "./useReturnFocus";
 
 export interface OpenLinkDialogProps {
   pendingLink: string | null;
@@ -21,6 +22,7 @@ export function OpenLinkDialog({
   onConfirm,
 }: OpenLinkDialogProps) {
   const { t } = useI18n();
+  const focus = useReturnFocus();
   return (
     <Dialog
       open={pendingLink !== null}
@@ -28,7 +30,7 @@ export function OpenLinkDialog({
         if (!open) onClose();
       }}
     >
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={focus.restore}>
         <DialogHeader>
           <DialogTitle>{t("sessions.openLinkTitle")}</DialogTitle>
           <DialogDescription className="sr-only">

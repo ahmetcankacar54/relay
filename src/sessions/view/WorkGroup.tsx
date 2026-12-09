@@ -23,6 +23,7 @@ import {
 import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { formatStepTitle } from "../lib/paths";
+import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import {
   formatWorkSummary,
   type WorkGroupEntry,
@@ -31,6 +32,22 @@ import {
 import { DiffBlock } from "./DiffBlock";
 import { itemStatusLabel, planStatusLabel } from "./labels";
 import { SessionSpinner } from "./StateMark";
+
+/** A step's input or output: at most 320 px tall, scrolling (and then focusable) past that. */
+function StepText({ text }: { text: string }) {
+  const scrollFocus = useScrollFocus<HTMLPreElement>();
+  return (
+    <pre
+      ref={scrollFocus}
+      className={cn(
+        "max-h-80 overflow-auto rounded-sm border border-border bg-card p-2 font-mono text-2xs whitespace-pre-wrap break-words text-foreground",
+        SCROLL_FOCUS_CLASS,
+      )}
+    >
+      {text}
+    </pre>
+  );
+}
 
 function ToolKindIcon({ tool }: { tool: ToolKind }) {
   const cls = "size-3.5 shrink-0 text-muted-foreground";
@@ -185,9 +202,7 @@ export function StepRow({
             <span className="text-2xs font-medium text-muted-foreground">
               {t("sessions.input")}
             </span>
-            <pre className="max-h-80 overflow-auto rounded-sm border border-border bg-card p-2 font-mono text-2xs whitespace-pre-wrap break-words text-foreground">
-              {item.input}
-            </pre>
+            <StepText text={item.input ?? ""} />
           </div>
         )}
         {hasOutput && (
@@ -195,9 +210,7 @@ export function StepRow({
             <span className="text-2xs font-medium text-muted-foreground">
               {t("sessions.output")}
             </span>
-            <pre className="max-h-80 overflow-auto rounded-sm border border-border bg-card p-2 font-mono text-2xs whitespace-pre-wrap break-words text-foreground">
-              {item.output}
-            </pre>
+            <StepText text={item.output ?? ""} />
           </div>
         )}
         {item.truncated && (

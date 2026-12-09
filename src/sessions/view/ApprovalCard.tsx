@@ -9,6 +9,7 @@ import { ApprovalDialog } from "./ApprovalDialog";
 import {
   ApprovalActions,
   ApprovalContent,
+  ApprovalDetail,
   ApprovalDiffSummary,
   ApprovalResult,
   approvalDiffs,
@@ -76,15 +77,13 @@ export function ApprovalCard({
     );
   } else if (placement === "bar") {
     body = (
-      <pre
-        data-slot="approval-detail"
+      <ApprovalDetail
+        detail={item.detail}
         className={cn(
-          "max-h-[240px] overflow-auto rounded-sm border border-border p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground",
+          "max-h-[240px] overflow-auto",
           isWaiting ? "bg-card" : "bg-muted",
         )}
-      >
-        {item.detail}
-      </pre>
+      />
     );
   } else if (hasApprovalContent(item)) {
     body = (

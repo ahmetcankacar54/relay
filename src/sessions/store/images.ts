@@ -155,8 +155,12 @@ export function createImageCache({
 
   function hold(id: string): () => void {
     const heldIn = generation;
+    const firstHold = !isHeld(id);
     holds.set(id, (holds.get(id) ?? 0) + 1);
-    if (entries.has(id)) {
+    // A load that failed is tried once more when the image is held again after nobody held it
+    // (its tile comes near the view again), never while it stays held.
+    const retry = firstHold && entries.get(id)?.status === "failed";
+    if (entries.has(id) && !retry) {
       touch(id);
     } else {
       put(id, { status: "loading" });

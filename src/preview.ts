@@ -1003,7 +1003,23 @@ const previewProxyStatus = (): ProxyStatus => ({
   })),
 });
 
-const previewSessions = createDemoClient();
+// `?sessions=empty`: the Sessions page with nothing yet, where "Add project" adds a sample folder;
+// `?sessions=empty-thread`: that folder with one session and no message in it (as a session whose
+// first message was refused stays); `?sessions=no-limits`: an engine that does not answer
+// `limits.get`.
+const previewSessionsMode = new URLSearchParams(location.search).get("sessions");
+const EMPTY_SESSIONS_FOLDER = "/Users/demo/Projects/sample";
+const previewSessions = createDemoClient({
+  ...(previewSessionsMode === "empty" || previewSessionsMode === "empty-thread" ? { seed: false } : {}),
+  ...(previewSessionsMode === "no-limits" ? { limits: "fail" as const } : {}),
+});
+if (previewSessionsMode === "empty-thread") {
+  void previewSessions
+    .call("project.add", { path: EMPTY_SESSIONS_FOLDER })
+    .then(({ project }) =>
+      previewSessions.call("thread.create", { projectId: project.id, agent: "claude", access: "ask", title: "Sample" }),
+    );
+}
 
 export const previewApi: RelayAPI = {
   proxyStatus: async () => previewProxyStatus(),
@@ -1473,7 +1489,7 @@ export const previewApi: RelayAPI = {
   onAuth: () => () => {},
   launch: desktopOnly,
   switchAccount: desktopOnly,
-  pickFolder: desktopOnly,
+  pickFolder: previewSessionsMode === "empty" ? async () => EMPTY_SESSIONS_FOLDER : desktopOnly,
   pickExecutable: desktopOnly,
   pickClaudeApp: desktopOnly,
   importHistory: desktopOnly,

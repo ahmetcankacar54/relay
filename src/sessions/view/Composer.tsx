@@ -38,6 +38,76 @@ function setCaret(el: HTMLTextAreaElement, position: number): void {
   }
 }
 
+/**
+ * The chips row scrolls sideways when it is wider than the composer. A 24 px fade marks each edge
+ * with more beyond it, and a chip reached by Tab scrolls clear of the fade (`scroll-px-6`). The
+ * 3 px of padding (taken back by the margin) keep a focused chip's ring inside the row.
+ */
+const CHIPS_ROW_CLASS = [
+  "group/chips -m-[3px] flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto p-[3px] scroll-px-6",
+  "data-[more-end]:[mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
+  "data-[more-start]:[mask-image:linear-gradient(to_left,black_calc(100%-24px),transparent)]",
+  "data-[more-start]:data-[more-end]:[mask-image:linear-gradient(to_right,transparent,black_24px,black_calc(100%-24px),transparent)]",
+].join(" ");
+
+function toggleAttribute(el: HTMLElement, name: string, on: boolean): void {
+  if (on) el.setAttribute(name, "");
+  else el.removeAttribute(name);
+}
+
+/** Marks the edges of the row that have more beyond them. */
+function markChipEdges(row: HTMLElement): void {
+  const hidden = row.scrollWidth - row.clientWidth;
+  const scrolled = Math.abs(row.scrollLeft);
+  toggleAttribute(row, "data-more-start", hidden > 1 && scrolled > 1);
+  toggleAttribute(row, "data-more-end", hidden > 1 && hidden - scrolled > 1);
+}
+
+/**
+ * Fits the chips row: when the chips are wider than the row, it is `data-compact` (the effort
+ * chip then draws its value only, and keeps its label for screen readers); then its edges are
+ * marked. Measured with the labels shown each time, so the row goes back as soon as they fit.
+ */
+function fitChipsRow(row: HTMLElement | null): void {
+  if (!row || typeof row.scrollWidth !== "number") return;
+  row.removeAttribute("data-compact");
+  toggleAttribute(row, "data-compact", row.scrollWidth > row.clientWidth + 1);
+  markChipEdges(row);
+}
+
+/** Keeps the chips row fitted after each render, on resize, and its fade on scroll. */
+function useChipsRow(rowRef: RefObject<HTMLDivElement | null>): void {
+  useLayoutEffect(() => fitChipsRow(rowRef.current));
+  useEffect(() => {
+    const row = rowRef.current;
+    if (!row || typeof row.addEventListener !== "function") return;
+    const onScroll = () => markChipEdges(row);
+    // A chip reached by Tab comes into view clear of the fades (the row's scroll padding).
+    const onFocus = (event: FocusEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        target !== row &&
+        typeof target.scrollIntoView === "function"
+      ) {
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+    row.addEventListener("scroll", onScroll, { passive: true });
+    row.addEventListener("focusin", onFocus);
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? undefined
+        : new ResizeObserver(() => fitChipsRow(row));
+    observer?.observe(row);
+    return () => {
+      row.removeEventListener("scroll", onScroll);
+      row.removeEventListener("focusin", onFocus);
+      observer?.disconnect();
+    };
+  }, [rowRef]);
+}
+
 /** Images in the message: the paperclip, paste and drop, and what to show above and under the text. */
 export interface ComposerAttach {
   /** The agent takes images; otherwise paste and drop only say it does not. */
@@ -109,6 +179,8 @@ export function Composer({
   const { t } = useI18n();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chipsRef = useRef<HTMLDivElement | null>(null);
+  useChipsRow(chipsRef);
   const composingRef = useRef(false);
   const historySessionRef = useRef<HistorySession | null>(null);
   const lastRecalledRef = useRef<string | null>(null);
@@ -312,31 +384,53 @@ export function Composer({
                   attach.onFiles(files);
                 }}
               />
-              <span
-                className="shrink-0"
-                title={
-                  attach.enabled
-                    ? t("sessions.images.attach")
-                    : t("sessions.images.noImages")
-                }
-              >
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  data-slot="composer-attach"
-                  aria-label={t("sessions.images.attach")}
-                  disabled={!attach.enabled}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Paperclip aria-hidden="true" className="size-4" />
-                </Button>
-              </span>
+              {attach.enabled ? (
+                <span className="shrink-0" title={t("sessions.images.attach")}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    data-slot="composer-attach"
+                    aria-label={t("sessions.images.attach")}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Paperclip aria-hidden="true" className="size-4" />
+                  </Button>
+                </span>
+              ) : (
+                // The agent takes no images: the paperclip stays in the Tab order, opens nothing,
+                // and says why: to screen readers as its description, on screen while it is
+                // hovered or has the keyboard's focus.
+                <span className="relative shrink-0">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    data-slot="composer-attach"
+                    aria-label={t("sessions.images.attach")}
+                    aria-disabled="true"
+                    aria-describedby={`${id}-attach-reason`}
+                    onClick={(event) => event.preventDefault()}
+                    className="peer opacity-50 hover:bg-transparent active:bg-transparent"
+                  >
+                    <Paperclip aria-hidden="true" className="size-4" />
+                  </Button>
+                  <span
+                    id={`${id}-attach-reason`}
+                    role="tooltip"
+                    data-slot="composer-attach-reason"
+                    className="pointer-events-none absolute bottom-full left-0 z-20 mb-1.5 hidden w-max max-w-60 rounded-sm border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md peer-hover:block peer-focus-visible:block"
+                  >
+                    {t("sessions.images.noImages")}
+                  </span>
+                </span>
+              )}
             </>
           )}
           <div
+            ref={chipsRef}
             data-slot="composer-chips"
-            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+            className={CHIPS_ROW_CLASS}
           >
             {chips}
           </div>

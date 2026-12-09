@@ -13,6 +13,8 @@ export const LIMITS_REFRESH_MS = 5 * 60_000;
 export interface LimitsSlice {
   /** One entry per agent and account, in the engine's order. */
   limits: Limits[];
+  /** Whether `limits.get` has answered once. */
+  limitsRead: boolean;
 }
 
 export interface LimitsController {
@@ -108,7 +110,7 @@ export function createLimitsController<S extends LimitsSlice>({
             next.push(known);
           }
         }
-        setState({ ...getState(), limits: next });
+        setState({ ...getState(), limits: next, limitsRead: true });
         return next;
       },
       (error: unknown) => {

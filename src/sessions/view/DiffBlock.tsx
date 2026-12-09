@@ -1,7 +1,7 @@
 // The one diff block of the Sessions page: a step's diff in the timeline and each file in the
 // Changes panel. Every line is untrusted text and reaches the screen as a text node only.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { FileDiff } from "../../../shared/sessions";
 import {
@@ -9,6 +9,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import {
   classifyPatchLines,
@@ -16,6 +17,7 @@ import {
   type ParsedFile,
 } from "../lib/diff";
 import { formatDisplayPath } from "../lib/paths";
+import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 
 export interface DiffRow {
   kind: DiffLineKind;
@@ -40,6 +42,23 @@ export function patchRows(patch: string): DiffRow[] {
     kind: kinds[index]?.kind ?? "meta",
     text: line.endsWith("\r") ? line.slice(0, -1) : line,
   }));
+}
+
+/**
+ * Whether a patch holds fewer added or removed lines than its counts say: the engine cut it (one
+ * step's diffs are cut at 256 KiB together), so the rest of the change is not in it.
+ */
+export function isCutPatch(
+  rows: readonly DiffRow[],
+  diff: Pick<FileDiff, "added" | "removed">,
+): boolean {
+  let added = 0;
+  let removed = 0;
+  for (const row of rows) {
+    if (row.kind === "added") added += 1;
+    else if (row.kind === "removed") removed += 1;
+  }
+  return added < diff.added || removed < diff.removed;
 }
 
 /** The rows of one file from a parsed `git diff`, with each line's sign put back. */
@@ -83,8 +102,12 @@ export function DiffLines({
   rows: readonly DiffRow[];
   size?: keyof typeof LINES_CLASS;
 }) {
+  const scrollFocus = useScrollFocus<HTMLPreElement>();
   return (
-    <pre className={LINES_CLASS[size]}>
+    <pre
+      ref={scrollFocus}
+      className={cn(LINES_CLASS[size], SCROLL_FOCUS_CLASS)}
+    >
       {rows.map((row, index) => (
         <span key={index} className={cn("block px-1", ROW_TONE[row.kind])}>
           {row.text}
@@ -149,8 +172,11 @@ export function DiffBlock({
   countsLabel,
   slot = "step-diff",
 }: DiffBlockProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const formatted = formatDisplayPath(diff.path, projectPath, homeDir);
+  const rows = useMemo(() => patchRows(diff.patch), [diff.patch]);
+  const cut = isCutPatch(rows, diff);
   const header = (
     <>
       {foldable && (
@@ -164,7 +190,7 @@ export function DiffBlock({
       )}
       <span
         data-slot="diff-path"
-        title={formatted.tooltip}
+        title={formatted.tooltip ?? formatted.display}
         className={cn(
           "min-w-0 truncate font-mono text-foreground",
           foldable && "flex-1",
@@ -180,10 +206,17 @@ export function DiffBlock({
     </>
   );
   const body = (
-    <DiffLines
-      rows={patchRows(diff.patch)}
-      size={lines === "all" ? "whole" : "step"}
-    />
+    <>
+      <DiffLines rows={rows} size={lines === "all" ? "whole" : "step"} />
+      {cut && (
+        <p
+          data-slot="diff-cut"
+          className="border-t border-border px-2.5 py-1 text-2xs text-muted-foreground"
+        >
+          {t("sessions.diffCut")}
+        </p>
+      )}
+    </>
   );
 
   if (!foldable) {

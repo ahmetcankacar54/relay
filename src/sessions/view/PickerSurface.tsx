@@ -82,20 +82,26 @@ export function PickerSurface({
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      {/* No taller than the room the window has on its side: past that, the list scrolls and
+          the note under it stays. */}
       <PopoverContent
         side="top"
         align="start"
         sideOffset={6}
+        collisionPadding={8}
         onCloseAutoFocus={onCloseAutoFocus}
         aria-label={title}
         data-picker={slot}
         data-picker-mode="popover"
-        className={cn("overflow-hidden p-0", popoverClassName)}
+        className={cn(
+          "flex max-h-[var(--radix-popover-content-available-height)] flex-col overflow-hidden p-0",
+          popoverClassName,
+        )}
       >
-        {children}
+        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
         <div
           data-slot="picker-applies-note"
-          className="border-t border-border px-3 py-2 text-2xs text-muted-foreground"
+          className="shrink-0 border-t border-border px-3 py-2 text-2xs text-muted-foreground"
         >
           {appliesNote}
         </div>

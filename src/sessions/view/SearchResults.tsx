@@ -135,6 +135,7 @@ export function SearchResults({
                     <ProviderLogo provider={thread.agent} size="lg" />
                     <span
                       data-slot="search-message-title"
+                      title={thread.title || t("sessions.untitled")}
                       className="min-w-0 flex-1 truncate"
                     >
                       {thread.title || t("sessions.untitled")}

@@ -22,6 +22,7 @@ import { AccessPicker } from "./AccessPicker";
 import { AccountPicker } from "./AccountPicker";
 import { Composer, type ComposerAttach } from "./Composer";
 import { EffortPicker } from "./EffortPicker";
+import { EmptyState } from "./EmptyState";
 import { ModelPicker } from "./ModelPicker";
 import type { ComposerOptionsState } from "./useComposerOptions";
 import type { ThreadDraftState } from "./useThreadDraft";
@@ -147,22 +148,24 @@ export function NewSessionView({
           )}
 
           {ready && projects.length === 0 ? (
-            <div className="flex flex-col items-center gap-3 py-4 text-center">
-              <p className="text-sm text-muted-foreground">
-                {t("sessions.noProjects")}
-              </p>
-              {canPickFolder && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={creating}
-                  onClick={onAddProject}
-                >
-                  <PlusIcon className="size-4" />
-                  <span>{t("sessions.addProject")}</span>
-                </Button>
-              )}
-            </div>
+            <EmptyState
+              slot="new-session-empty"
+              action={
+                canPickFolder && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={creating}
+                    onClick={onAddProject}
+                  >
+                    <PlusIcon className="size-4" />
+                    <span>{t("sessions.addProject")}</span>
+                  </Button>
+                )
+              }
+            >
+              {t("sessions.noProjects")}
+            </EmptyState>
           ) : (
             <>
               <div className="flex items-center justify-center gap-2">

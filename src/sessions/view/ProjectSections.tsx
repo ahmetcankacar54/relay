@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { T } from "@/data/i18n";
 import type { GroupedThreads } from "../lib/threads";
+import { EmptyState } from "./EmptyState";
 
 /** The pinned threads, then each project with its threads, a New session button and its menu. */
 export function ProjectSections({
@@ -117,9 +118,27 @@ export function ProjectSections({
           </div>
 
           {projectThreads.length === 0 ? (
-            <p className="px-2 py-1 text-2xs text-muted-foreground">
+            <EmptyState
+              slot="project-empty"
+              className="mx-1 py-3"
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-slot="project-empty-new"
+                  aria-label={t("sessions.newSessionInProject", {
+                    project: project.name,
+                  })}
+                  onClick={() => startNewSession(project.id)}
+                >
+                  <PlusIcon className="size-3" />
+                  <span>{t("sessions.newSession")}</span>
+                </Button>
+              }
+            >
               {t("sessions.noThreads")}
-            </p>
+            </EmptyState>
           ) : (
             <ul className="flex flex-col gap-0.5">
               {projectThreads.map(renderThreadRow)}

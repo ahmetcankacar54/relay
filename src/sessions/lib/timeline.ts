@@ -29,6 +29,17 @@ export interface StandaloneEntry {
 
 export type TimelineEntry = WorkGroupEntry | StandaloneEntry;
 
+/**
+ * A message of images only: the page sends the engine a word in place of the text it has not got
+ * (`sessions.images.imageOnly`, "(image)"); its images are the message, so that word is not drawn.
+ */
+export function isImageOnly(
+  message: { text: string; attachments: readonly string[] },
+  imageOnlyText: string,
+): boolean {
+  return message.attachments.length > 0 && message.text === imageOnlyText;
+}
+
 function isWorkItem(item: Item): item is WorkItem {
   return (
     item.type === "reasoning" ||

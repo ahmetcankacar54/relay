@@ -110,6 +110,11 @@ export function ThreadView({
 
   const internalComposerRef = useRef<HTMLTextAreaElement | null>(null);
   const activeComposerRef = composerRef ?? internalComposerRef;
+  /** Where focus goes after the Full access confirm when Continue is gone (it ran). */
+  const composerElement = useCallback(
+    () => activeComposerRef.current,
+    [activeComposerRef],
+  );
 
   const draftState = useThreadDraft({
     draftKey,
@@ -466,6 +471,7 @@ export function ThreadView({
         open={resumeConfirm.open}
         returnMode={composerOptions.threadReturnMode}
         quote={resumeConfirm.quote}
+        returnFocusTo={composerElement}
         onCancel={resumeConfirm.onCancel}
         onConfirm={resumeConfirm.onConfirm}
       />

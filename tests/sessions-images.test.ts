@@ -376,6 +376,63 @@ test("an attachment whose bytes are not one of the four types never gets an addr
   );
 });
 
+test("an image whose load failed is tried once more when it is held again after nobody held it, never while it stays held", async () => {
+  const png = twoColourPng(3, 3, [0, 0, 0], [9, 9, 9], () => true);
+  let calls = 0;
+  let fail = true;
+  const cache = createImageCache({
+    client: {
+      async call(method: string, params: unknown) {
+        assert.equal(method, "attachment.get");
+        calls += 1;
+        if (fail) throw new Error("not readable now");
+        const { id } = params as { id: string };
+        return {
+          attachment: {
+            id,
+            threadId: "t1",
+            name: "shot.png",
+            mime: "image/png",
+            bytes: png.length,
+          },
+          data: bytesToBase64(png),
+        };
+      },
+      addAttachment: () => Promise.reject(new Error("unused")),
+      subscribe: () => () => {},
+    } as never,
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // The tile near the view holds it; the load fails.
+  const tile = cache.hold("a");
+  await settle();
+  assert.deepEqual(cache.get("a"), { status: "failed" });
+  assert.equal(calls, 1);
+  // Held a second time (the larger view) while the tile still holds it: no new try.
+  const other = cache.hold("a");
+  await settle();
+  other();
+  assert.equal(calls, 1);
+  assert.equal(cache.get("a")?.status, "failed");
+
+  // The tile went out of view and comes near again: one more try, which works now.
+  tile();
+  fail = false;
+  const again = cache.hold("a");
+  assert.deepEqual(cache.get("a"), { status: "loading" });
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(cache.get("a")?.status, "ready");
+  again();
+
+  // Ready, it is not asked for again when it comes back.
+  const back = cache.hold("a");
+  await settle();
+  assert.equal(calls, 2);
+  back();
+});
+
 test("the demo client applies the engine's refusals and ownership rules", async () => {
   const client = createDemoClient({ stepMs: 0, seed: false });
   try {

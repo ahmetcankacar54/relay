@@ -2132,6 +2132,37 @@ test("limits: the page loads what is known without a refresh, a limits-changed o
   }
 });
 
+test("limits: nothing is read until limits.get answers; a call that fails leaves it so, and the first answer reads", async () => {
+  const run = limitsScript();
+  let fail = true;
+  run.script.on("limits.get", () => {
+    if (fail) throw new SessionsError("invalid", "Unknown method: limits.get");
+    return { limits: [limitsEntry("a1", 10)] };
+  });
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  try {
+    assert.equal(store.getSnapshot().limitsRead, false);
+    await store.start();
+    await flush();
+    assert.deepEqual(run.limitCalls(), [{}]);
+    assert.equal(store.getSnapshot().limitsRead, false);
+    assert.deepEqual(store.getSnapshot().limits, []);
+
+    fail = false;
+    await store.loadLimits();
+    assert.equal(store.getSnapshot().limitsRead, true);
+    // Read once, it stays read: a later failure keeps the figures it had.
+    fail = true;
+    await assert.rejects(store.loadLimits());
+    assert.equal(store.getSnapshot().limitsRead, true);
+    assert.equal(store.getSnapshot().limits.length, 1);
+  } finally {
+    store.dispose();
+  }
+});
+
 test("limits: an operation that arrives while a request is on its way is not undone by the older answer", async () => {
   const run = limitsScript();
   let release: () => void = () => {};
