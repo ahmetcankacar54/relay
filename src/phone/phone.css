@@ -82,6 +82,19 @@
   min-width: 44px;
 }
 
+/* A diff line's number in the Changes panel picks the line for a comment. A row 44 px tall for
+   every line would leave a few lines on the screen: the lines get a little more room instead,
+   and the number keeps the width of a finger. */
+:root[data-phone] button[data-slot="line-pick"] {
+  min-height: 0;
+  align-self: stretch;
+}
+
+:root[data-phone] [data-slot="diff-row"] {
+  min-height: 28px;
+  align-items: center;
+}
+
 /* Text in a field never below 16 px: smaller makes the browser zoom the page on focus. */
 :root[data-phone]
   :is(

@@ -1,6 +1,7 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import type { Item, Thread } from "../../../shared/sessions";
 import type { SessionsStore } from "../store";
+import type { ThreadCommentsBridge } from "./useComposerComments";
 import type { ThreadImagesBridge } from "./useComposerImages";
 import type { ComposerOptionsState } from "./useComposerOptions";
 import { useMenuActions } from "./useMenuActions";
@@ -46,6 +47,8 @@ export interface UseThreadActionsParams {
   describeError?: (message: string) => string;
   /** The composer's images, sent with the message. */
   images?: ThreadImagesBridge;
+  /** The comments on lines of the Changes, sent after the message's text. */
+  comments?: ThreadCommentsBridge;
 }
 
 /** The thread's actions: sending (with the error banner), the run and its queue, the menu. The

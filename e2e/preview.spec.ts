@@ -1715,6 +1715,146 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
+  test(`sessions comments: a comment on lines of the demo diff shows under them and in the tray, goes with the next message, nothing is cut and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    const button = page.locator('[data-slot="changes-button"]');
+    await button.click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    const file = panel
+      .locator('[data-slot="changes-file"]')
+      .filter({ hasText: "format-time.ts" });
+    // One line number is a Tab stop; the others are reached with the arrow keys.
+    await expect(
+      file.locator('[data-slot="line-pick"][tabindex="0"]'),
+    ).toHaveCount(1);
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await file
+      .getByRole("button", { name: "New line 2", exact: true })
+      .click({ modifiers: ["Shift"] });
+    await expect(panel.locator('[data-slot="comment-pick-bar"]')).toContainText(
+      "new lines 1–2",
+    );
+    await panel.locator('[data-slot="comment-start"]').click();
+    const box = panel.getByRole("textbox", {
+      name: "Comment on new lines 1–2",
+    });
+    await expect(box).toBeFocused();
+    await box.fill("Keep the old name: other files still import formatTime.");
+    await panel.locator('[data-slot="comment-save"]').click();
+    await expect(file.locator('[data-slot="diff-comment"]')).toContainText(
+      "Keep the old name",
+    );
+    expect(inside(await settledBox(panel), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(panel, "changes panel with a comment");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await panel.locator('[data-slot="changes-close"]').click();
+    await expect(panel).toHaveCount(0);
+    const tray = page.locator('[data-slot="comment-tray"]');
+    await expect(tray).toContainText("1 comment goes with your next message");
+    await expect(tray.locator('[data-slot="tray-show"]')).toContainText(
+      "src/lib/format-time.ts",
+    );
+    expect(inside(await settledBox(tray), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(tray, "comment tray");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Its entry opens Changes at the comment.
+    await tray.locator('[data-slot="tray-show"]').click();
+    await expect.poll(() => hasFocus(file.locator('[data-slot="diff-comment"]'))).toBe(true);
+    await panel.locator('[data-slot="changes-close"]').click();
+
+    await sendMessage(page, "Please look at my comment.");
+    await expect(tray).toHaveCount(0);
+    const sent = page.locator('[data-slot="user-message"]').last();
+    await expect(sent).toContainText("Please look at my comment.");
+    await expect(sent).toContainText("src/lib/format-time.ts, new lines 1–2");
+    await expect(sent).toContainText(
+      "export function formatClockTime(ms: number): string {",
+    );
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions comments: when the agent changes the commented lines the comment is detached, listed in Changes and the tray, Send asks first, and Reattach takes new lines at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    // The demo's turn waits a moment, then edits the file the comment is about.
+    await sendMessage(page, "pause 3000\nedit src/lib/format-time.ts");
+    await page.locator('[data-slot="changes-button"]').click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    const file = panel
+      .locator('[data-slot="changes-file"]')
+      .filter({ hasText: "format-time.ts" });
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await panel.locator('[data-slot="comment-start"]').click();
+    await panel
+      .getByRole("textbox", { name: "Comment on new line 1" })
+      .fill("Keep the old name.");
+    await panel.locator('[data-slot="comment-save"]').click();
+
+    const detached = panel.locator('[data-slot="comments-detached"]');
+    await expect(detached).toContainText("Comments whose lines changed", {
+      timeout: 15_000,
+    });
+    await expect(detached).toContainText("Keep the old name.");
+    await expectNothingCut(panel, "changes panel with a detached comment");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await panel.locator('[data-slot="changes-close"]').click();
+    const tray = page.locator('[data-slot="comment-tray"]');
+    await expect(tray.locator('[data-slot="tray-lines-changed"]')).toHaveText(
+      "Lines changed",
+    );
+    // Send asks before anything goes.
+    const textarea = page.locator('[data-slot="composer"] textarea');
+    await textarea.fill("Rename it back");
+    await textarea.press("Enter");
+    await expect(tray.locator('[data-slot="comment-ask"]')).toContainText(
+      "1 comment lost its lines",
+    );
+    await expect(textarea).toHaveValue("Rename it back");
+    await expectNothingCut(tray, "comment tray asking");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Reattach from the tray: Changes opens with the comment waiting for its lines.
+    await tray.locator('[data-slot="tray-reattach"]').click();
+    await expect(panel.locator('[data-slot="reattach-hint"]')).toBeVisible();
+    // The edited file is the last block now (folded): its row opens it.
+    await panel
+      .locator('[data-slot="changes-row"]')
+      .filter({ hasText: "format-time.ts" })
+      .click();
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await panel.locator('[data-slot="comment-attach"]').click();
+    await expect(detached).toHaveCount(0);
+    await expect(file.locator('[data-slot="diff-comment"]')).toContainText(
+      "Keep the old name.",
+    );
+    await expect(tray.locator('[data-slot="comment-ask"]')).toHaveCount(0);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
   test(`sessions work and queue: a step's long output scrolls to its end, the queue popover holds every waiting message in reach, and focus comes back at ${viewport.width} px`, async ({
     page,
   }) => {

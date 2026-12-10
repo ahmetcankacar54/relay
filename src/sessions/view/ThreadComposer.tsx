@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import type { Agent, AgentInfo, Thread } from "../../../shared/sessions";
 import { useI18n } from "@/data/i18n";
 import {
@@ -33,6 +33,10 @@ export interface ThreadComposerProps {
   composerOptions: ComposerOptionsState;
   onSend: () => void;
   onStop: () => void;
+  /** The comments on lines that go with the next message (the tray above the composer). */
+  commentTray?: ReactNode;
+  /** How many comments wait: Send works without text then. */
+  commentCount?: number;
 }
 
 /** The open thread's message box with its pickers (model, effort, access, account). */
@@ -51,6 +55,8 @@ export function ThreadComposer({
   composerOptions,
   onSend,
   onStop,
+  commentTray,
+  commentCount = 0,
 }: ThreadComposerProps) {
   const { t } = useI18n();
   const activeThreadId = thread.id;
@@ -69,7 +75,9 @@ export function ThreadComposer({
   return (
     <div className="shrink-0 bg-background px-4 pt-2 pb-4 min-[720px]:px-6">
       <div className="mx-auto w-full max-w-[760px]">
+        {commentTray}
         <Composer
+          comments={commentCount}
           id="sessions-composer"
           value={draftState.draft}
           onChange={draftState.handleComposerEdit}

@@ -9,6 +9,7 @@ import type {
   Thread,
 } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
+import { deleteThreadComments } from "../lib/comment-store";
 import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import type { StateView } from "./run";
@@ -50,6 +51,7 @@ export function createThreadActions({
   async function removeThread(id: string): Promise<void> {
     await client.call("thread.remove", { id });
     deleteDraft(threadDraftKey(id));
+    deleteThreadComments(id);
     if (loadLastThreadId() === id) clearLastThreadId();
   }
 

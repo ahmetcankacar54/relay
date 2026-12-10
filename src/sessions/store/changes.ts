@@ -3,6 +3,7 @@
 
 import type { Changes, Envelope, Item, Thread } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
+import { reanchorThreadComments } from "../lib/comment-store";
 import { isActiveThreadState } from "../lib/threads";
 
 export type ChangesStatus = "idle" | "loading" | "ready" | "failed";
@@ -136,6 +137,8 @@ export function createChangesController<S extends ChangesSlice>({
       (result) => {
         if (inflight.get(threadId) === request) inflight.delete(threadId);
         if (current()) {
+          // The thread's comments on lines are checked against the new diff before it is drawn.
+          reanchorThreadComments(threadId, result);
           putEntry(threadId, {
             status: "ready",
             result,

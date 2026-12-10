@@ -16,6 +16,7 @@ import { useMediaQuery } from "../lib/use-media-query";
 import { useSessions, useSessionsStore, type PendingMessage } from "../store";
 import { FullAccessDialog } from "./AccessPicker";
 import type { ComposerAttach } from "./Composer";
+import { CommentTray } from "./CommentTray";
 import { ComposerDock } from "./ComposerDock";
 import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
 import { NewSessionView } from "./NewSessionView";
@@ -24,6 +25,7 @@ import { ThreadComposer } from "./ThreadComposer";
 import { OpenLinkDialog } from "./ThreadDialogs";
 import { ThreadHeader } from "./ThreadHeader";
 import { Timeline } from "./Timeline";
+import { useComposerComments } from "./useComposerComments";
 import { useComposerOptions } from "./useComposerOptions";
 import { useComposerImages } from "./useComposerImages";
 import { useRenameInPlace } from "./useRenameInPlace";
@@ -210,6 +212,18 @@ export function ThreadView({
     ),
   };
 
+  // The comments on lines of the Changes that go with the next message; "Send them as they
+  // were" sends as Send does (the action is made below, so it is reached through a ref).
+  const sendOpenThreadRef = useRef<(() => void) | null>(null);
+  const sendFromTray = useCallback(() => sendOpenThreadRef.current?.(), []);
+  const composerComments = useComposerComments({
+    store,
+    threadId: openThreadId,
+    t,
+    language,
+    send: sendFromTray,
+  });
+
   const actions = useThreadActions({
     store,
     threadId,
@@ -225,7 +239,12 @@ export function ThreadView({
     sendBlockedReason: waitingFull.sendBlockedReason,
     describeError: waitingFull.describeError,
     images: composerImages.bridge,
+    comments: composerComments.bridge,
   });
+  const handleSendOpenThread = actions.handleSendOpenThread;
+  useEffect(() => {
+    sendOpenThreadRef.current = () => void handleSendOpenThread();
+  }, [handleSendOpenThread]);
 
   const reportActionError = actions.reportActionError;
   const reportResumeError = useCallback(
@@ -481,6 +500,8 @@ export function ThreadView({
         composerOptions={composerOptions}
         onSend={() => void actions.handleSendOpenThread()}
         onStop={() => void actions.handleStop()}
+        commentTray={<CommentTray state={composerComments} />}
+        commentCount={composerComments.comments.length}
       />
 
       <RemoveThreadDialog
