@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Movido",
   "sessions.comments.newLine": "línea nueva {start}",
   "sessions.comments.newLines": "líneas nuevas {start}–{end}",
+  "sessions.comments.notKept": "Relay no pudo guardar el comentario: el almacenamiento de esta página está lleno o no está disponible.",
   "sessions.comments.oldLine": "línea antigua {start}",
   "sessions.comments.oldLines": "líneas antiguas {start}–{end}",
   "sessions.comments.pickNew": "Línea nueva {line}",

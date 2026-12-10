@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Spostato",
   "sessions.comments.newLine": "riga nuova {start}",
   "sessions.comments.newLines": "righe nuove {start}–{end}",
+  "sessions.comments.notKept": "Relay non è riuscito a salvare il commento: lo spazio di archiviazione di questa pagina è pieno o non disponibile.",
   "sessions.comments.oldLine": "riga vecchia {start}",
   "sessions.comments.oldLines": "righe vecchie {start}–{end}",
   "sessions.comments.pickNew": "Riga nuova {line}",

@@ -577,7 +577,7 @@ fn a_session_post_carries_the_session_s_title_only_when_given_and_scrubbed() {
 /// failed while it was still allowed.
 #[test]
 fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
-    use relay_core::remote_notify::{TitleCheck, post_remote_notice_checked};
+    use relay_core::remote_notify::{SessionChecks, TitleCheck, post_remote_notice_checked};
     use std::sync::atomic::{AtomicBool, Ordering};
     let (event, text, _) = SESSION_EVENTS[0];
     let titled = RemoteNotice {
@@ -609,7 +609,10 @@ fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
             target("https://ntfy.sh/relay", kind),
             &titled,
             &deps,
-            Some(&check),
+            &SessionChecks {
+                title_allowed: Some(Arc::clone(&check)),
+                link_allowed: None,
+            },
         );
         assert_eq!(result, ok(200.0));
         let calls = calls.lock().unwrap();
@@ -641,12 +644,109 @@ fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
     });
     let kept: TitleCheck = Arc::new(|| false);
     notifier
-        .notify_checked(titled.clone(), Some(kept))
+        .notify_checked(
+            titled.clone(),
+            SessionChecks {
+                title_allowed: Some(kept),
+                link_allowed: None,
+            },
+        )
         .expect("posted")
         .join()
         .unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, text);
+}
+
+/// The link to the phone page is asked for each time a post is built, as the title is: a post
+/// queued, or a retry, after the owner turned "Link to the phone page" off (or once the phone
+/// server stopped answering the name it links to) goes without it; the post itself still goes.
+#[test]
+fn a_session_post_asks_for_its_link_again_each_time_it_is_built() {
+    use relay_core::remote_notify::{LinkCheck, SessionChecks, post_remote_notice_checked};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LINK: &str = "https://mac.tail-1234.ts.net/";
+    let (event, text, _) = SESSION_EVENTS[0];
+    let linked = RemoteNotice {
+        click: Some(LINK.into()),
+        ..notice(event, text, "")
+    };
+    let on = Arc::new(AtomicBool::new(true));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let check: LinkCheck = Arc::new({
+        let on = Arc::clone(&on);
+        let asked = Arc::clone(&asked);
+        move |link: &str| {
+            asked.lock().unwrap().push(link.to_owned());
+            on.load(Ordering::SeqCst)
+        }
+    });
+    let has_link = |call: &Call, kind: RemoteNotifyKind| match kind {
+        RemoteNotifyKind::Ntfy => call.headers.iter().any(|(k, v)| k == "Click" && v == LINK),
+        RemoteNotifyKind::Webhook => call.body.contains(LINK),
+    };
+    // The first try fails while the link is allowed; the owner turns it off before the retry.
+    for kind in [RemoteNotifyKind::Ntfy, RemoteNotifyKind::Webhook] {
+        on.store(true, Ordering::SeqCst);
+        asked.lock().unwrap().clear();
+        let (calls, fetch) = recorder(vec![Answer::Status(503), Answer::Status(200)]);
+        let deps = RemoteDeps {
+            sleep: Some(Arc::new({
+                let on = Arc::clone(&on);
+                move |_| on.store(false, Ordering::SeqCst)
+            })),
+            ..quiet(fetch)
+        };
+        let result = post_remote_notice_checked(
+            target("https://ntfy.sh/relay", kind),
+            &linked,
+            &deps,
+            &SessionChecks {
+                title_allowed: None,
+                link_allowed: Some(Arc::clone(&check)),
+            },
+        );
+        assert_eq!(result, ok(200.0));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(has_link(&calls[0], kind), "{kind:?}: {:?}", calls[0]);
+        assert!(!has_link(&calls[1], kind), "{kind:?}: {:?}", calls[1]);
+        // Asked with the link it would carry, before each try.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![LINK.to_owned(), LINK.to_owned()]
+        );
+    }
+    // Turned off before the queued post was built: no link from the start, the post still goes.
+    let (calls, fetch) = recorder(vec![Answer::Status(200)]);
+    let notifier = RemoteNotifier::new(quiet(fetch), || {
+        Some(RemoteNotifySettings {
+            url: Some("https://ntfy.sh/relay".into()),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                session_approval: Some(true),
+                ..RemoteNotifyEvents::default()
+            },
+            session_title_projects: None,
+            phone_link: Some(false),
+        })
+    });
+    let off: LinkCheck = Arc::new(|_: &str| false);
+    notifier
+        .notify_checked(
+            linked.clone(),
+            SessionChecks {
+                title_allowed: None,
+                link_allowed: Some(off),
+            },
+        )
+        .expect("posted")
+        .join()
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].header("Click"), None);
     assert_eq!(calls[0].body, text);
 }
 

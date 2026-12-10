@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Перемещён",
   "sessions.comments.newLine": "новая строка {start}",
   "sessions.comments.newLines": "новые строки {start}–{end}",
+  "sessions.comments.notKept": "Relay не удалось сохранить комментарий: хранилище этой страницы заполнено или недоступно.",
   "sessions.comments.oldLine": "старая строка {start}",
   "sessions.comments.oldLines": "старые строки {start}–{end}",
   "sessions.comments.pickNew": "Новая строка {line}",

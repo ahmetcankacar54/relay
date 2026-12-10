@@ -322,9 +322,27 @@ fn remote(event: RemoteEventName, account_name: &str, title: &str, message: &str
 
 /// Posts a session's event (built by `session_notices::remote_notice`) to the saved ntfy topic or
 /// webhook, when its event is on. Its session's title, when it carries one, goes only while
-/// `title_allowed` says so each time the request is built (the retry included).
+/// `title_allowed` says so each time the request is built (the retry included); so does its link
+/// to the phone page, only while "Link to the phone page" is still on and the phone server still
+/// answers the name it links to (`session_notices::link_still_allowed`).
 pub fn remote_session(notice: RemoteNotice, title_allowed: relay_core::remote_notify::TitleCheck) {
-    REMOTE_NOTIFIER.notify_checked(notice, Some(title_allowed));
+    let link_allowed: relay_core::remote_notify::LinkCheck = Arc::new(|link: &str| {
+        let remote = relay_core::shared::remote_notify::remote_session_choices(
+            STATE.settings().remote_notify.as_ref(),
+        );
+        crate::services::session_notices::link_still_allowed(
+            &remote,
+            crate::services::phone::answered_name().as_deref(),
+            link,
+        )
+    });
+    REMOTE_NOTIFIER.notify_checked(
+        notice,
+        relay_core::remote_notify::SessionChecks {
+            title_allowed: Some(title_allowed),
+            link_allowed: Some(link_allowed),
+        },
+    );
 }
 
 /// Weekday names as `Intl` prints `{ weekday: "long" }` in each format locale, Sunday first.

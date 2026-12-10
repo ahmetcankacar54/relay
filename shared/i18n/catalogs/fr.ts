@@ -2291,6 +2291,7 @@ export default {
   "sessions.comments.moved": "Déplacé",
   "sessions.comments.newLine": "nouvelle ligne {start}",
   "sessions.comments.newLines": "nouvelles lignes {start}–{end}",
+  "sessions.comments.notKept": "Relay n’a pas pu enregistrer le commentaire : le stockage de cette page est plein ou indisponible.",
   "sessions.comments.oldLine": "ancienne ligne {start}",
   "sessions.comments.oldLines": "anciennes lignes {start}–{end}",
   "sessions.comments.pickNew": "Nouvelle ligne {line}",

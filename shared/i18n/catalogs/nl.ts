@@ -2290,6 +2290,7 @@ export default {
   "sessions.comments.moved": "Verplaatst",
   "sessions.comments.newLine": "nieuwe regel {start}",
   "sessions.comments.newLines": "nieuwe regels {start}–{end}",
+  "sessions.comments.notKept": "Relay kon de opmerking niet opslaan: de opslag van deze pagina is vol of niet beschikbaar.",
   "sessions.comments.oldLine": "oude regel {start}",
   "sessions.comments.oldLines": "oude regels {start}–{end}",
   "sessions.comments.pickNew": "Nieuwe regel {line}",

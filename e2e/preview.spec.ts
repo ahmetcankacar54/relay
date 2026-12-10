@@ -1780,7 +1780,12 @@ for (const viewport of SIZES) {
     await expect(tray).toHaveCount(0);
     const sent = page.locator('[data-slot="user-message"]').last();
     await expect(sent).toContainText("Please look at my comment.");
-    await expect(sent).toContainText("src/lib/format-time.ts, new lines 1–2");
+    await expect(sent).toContainText(
+      "1. `src/lib/format-time.ts`, new lines 1–2",
+    );
+    await expect(sent).toContainText(
+      "> Keep the old name: other files still import formatTime.",
+    );
     await expect(sent).toContainText(
       "export function formatClockTime(ms: number): string {",
     );

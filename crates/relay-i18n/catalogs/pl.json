@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Przeniesiony",
   "sessions.comments.newLine": "nowy wiersz {start}",
   "sessions.comments.newLines": "nowe wiersze {start}–{end}",
+  "sessions.comments.notKept": "Relay nie mógł zapisać komentarza: pamięć tej strony jest pełna lub niedostępna.",
   "sessions.comments.oldLine": "stary wiersz {start}",
   "sessions.comments.oldLines": "stare wiersze {start}–{end}",
   "sessions.comments.pickNew": "Nowy wiersz {line}",

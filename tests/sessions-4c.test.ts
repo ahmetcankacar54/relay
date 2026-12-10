@@ -110,35 +110,60 @@ test("the continue command: Codex resumes, with the chosen CLI when there is one
   );
 });
 
-test("the continue command: Claude runs through relay run with the account's profile", () => {
+const ACCOUNT_ID = "3f2c8a51-7d4e-4b1a-9c6f-0e8d2b7a4c19";
+
+test("the continue command: Claude runs through relay run with the account's profile, named by its stable id", () => {
+  // The id, never the name: a rename (and another account taking the old name) cannot change
+  // which profile it runs, and a name that begins with a dash cannot read as an option.
   assert.equal(
     continueCommand(
-      { agent: "claude", nativeId: "3f2c", accountName: "Kişisel 2 · Claude" },
+      {
+        agent: "claude",
+        nativeId: "3f2c",
+        accountId: ACCOUNT_ID,
+        accountName: "Kişisel 2 · Claude",
+      } as Parameters<typeof continueCommand>[0],
       { path: "/Users/demo/my docs" },
     ),
-    "cd '/Users/demo/my docs' && relay run 'Kişisel 2 · Claude' -- --resume 3f2c",
+    `cd '/Users/demo/my docs' && relay run ${ACCOUNT_ID} -- --resume 3f2c`,
   );
   assert.equal(
     continueCommand(
-      { agent: "claude", nativeId: "5f1c", accountName: "Alice's work" },
+      {
+        agent: "claude",
+        nativeId: "5f1c",
+        accountId: ACCOUNT_ID,
+        accountName: "--help",
+      } as Parameters<typeof continueCommand>[0],
       { path: "/Users/alice/it's here" },
     ),
-    "cd '/Users/alice/it'\\''s here' && relay run 'Alice'\\''s work' -- --resume 5f1c",
+    `cd '/Users/alice/it'\\''s here' && relay run ${ACCOUNT_ID} -- --resume 5f1c`,
   );
+  // An id from data is quoted when the shell would read it otherwise.
   assert.equal(
     continueCommand(
-      { agent: "claude", nativeId: "5f1c", accountName: "Work" },
+      { agent: "claude", nativeId: "5f1c", accountId: "a b" },
       { path: "/Users/demo/relay" },
     ),
-    "cd /Users/demo/relay && relay run Work -- --resume 5f1c",
+    "cd /Users/demo/relay && relay run 'a b' -- --resume 5f1c",
   );
 });
 
-test("the continue command is left out with no session id, no account name, no project or Antigravity", () => {
+test("the continue command is left out with no session id, no account id, no project or Antigravity", () => {
   const project = { path: "/p" };
   assert.equal(continueCommand({ agent: "codex" }, project), undefined);
   assert.equal(
     continueCommand({ agent: "codex", nativeId: " " }, project),
+    undefined,
+  );
+  // A Claude thread with only its account's name has no command: the name is not stable.
+  assert.equal(
+    continueCommand(
+      { agent: "claude", nativeId: "5f1c", accountName: "Work" } as Parameters<
+        typeof continueCommand
+      >[0],
+      project,
+    ),
     undefined,
   );
   assert.equal(
@@ -147,7 +172,14 @@ test("the continue command is left out with no session id, no account name, no p
   );
   assert.equal(
     continueCommand(
-      { agent: "claude", nativeId: "5f1c", accountName: "" },
+      { agent: "claude", nativeId: "5f1c", accountId: " " },
+      project,
+    ),
+    undefined,
+  );
+  assert.equal(
+    continueCommand(
+      { agent: "claude", nativeId: "5f1c", accountId: "-x" },
       project,
     ),
     undefined,
@@ -367,6 +399,7 @@ const THREADS = [
   makeThread("t4", "p2", {
     title: "Tidy the header",
     agent: "claude",
+    accountId: "3f2c8a51-7d4e-4b1a-9c6f-0e8d2b7a4c19",
     accountName: "Work",
     nativeId: "5f1c",
   }),

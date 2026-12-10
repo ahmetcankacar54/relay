@@ -429,6 +429,38 @@ fn failed(status: Option<f64>, error: Option<String>) -> RemoteNotifyResult {
 /// built (before each try): the session may have been kept from phones since the post was queued.
 pub type TitleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Whether a session's post may still carry its link to the phone page (the link given), asked
+/// each time the post is built (before each try): the owner may have turned "Link to the phone
+/// page" off since the post was queued, or the phone server may no longer answer that name.
+pub type LinkCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a session's post asks again each time it is built. Each check that is given and refuses
+/// takes its part out of the post for good, the retry included; one not given changes nothing.
+#[derive(Clone, Default)]
+pub struct SessionChecks {
+    pub title_allowed: Option<TitleCheck>,
+    pub link_allowed: Option<LinkCheck>,
+}
+
+impl SessionChecks {
+    /// Takes out of `notice` what may no longer go with it.
+    fn apply(&self, notice: &mut RemoteNotice) {
+        if notice.session_title.is_some()
+            && self
+                .title_allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed())
+        {
+            notice.session_title = None;
+        }
+        if let (Some(click), Some(allowed)) = (notice.click.as_deref(), &self.link_allowed)
+            && !allowed(click)
+        {
+            notice.click = None;
+        }
+    }
+}
+
 /// The request a try sends for `notice`.
 fn remote_request(
     kind: RemoteNotifyKind,
@@ -460,17 +492,17 @@ pub fn post_remote_notice(
     notice: &RemoteNotice,
     deps: &RemoteDeps,
 ) -> RemoteNotifyResult {
-    post_remote_notice_checked(target, notice, deps, None)
+    post_remote_notice_checked(target, notice, deps, &SessionChecks::default())
 }
 
-/// [`post_remote_notice`], with the session's title asked for again (`title_allowed`) each time
-/// the request is built, before each try: once it is refused the title stays out, the retry
-/// included.
+/// [`post_remote_notice`], with the session's title and its link to the phone page asked for
+/// again (`checks`) each time the request is built, before each try: once one is refused it stays
+/// out, the retry included.
 pub fn post_remote_notice_checked(
     target: RemoteTarget<'_>,
     notice: &RemoteNotice,
     deps: &RemoteDeps,
-    title_allowed: Option<&TitleCheck>,
+    checks: &SessionChecks,
 ) -> RemoteNotifyResult {
     let refused = |reason| RemoteNotifyResult::Failed {
         ok: false,
@@ -498,9 +530,7 @@ pub fn post_remote_notice_checked(
                 None => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
-        if notice.session_title.is_some() && title_allowed.is_some_and(|allowed| !allowed()) {
-            notice.session_title = None;
-        }
+        checks.apply(&mut notice);
         let request = remote_request(target.kind, &notice, deps);
         let req = FetchRequest {
             url: &url,
@@ -568,15 +598,15 @@ impl RemoteNotifier {
     /// Posts `notice` in the background when its event is on. The thread is returned so a caller
     /// may wait for it (the TS returns nothing); `None` when nothing was posted.
     pub fn notify(&self, notice: RemoteNotice) -> Option<JoinHandle<()>> {
-        self.notify_checked(notice, None)
+        self.notify_checked(notice, SessionChecks::default())
     }
 
-    /// [`RemoteNotifier::notify`] for a session's post: its title goes only while
-    /// `title_allowed` says so when the request is built ([`post_remote_notice_checked`]).
+    /// [`RemoteNotifier::notify`] for a session's post: its title and its link go only while
+    /// `checks` say so when the request is built ([`post_remote_notice_checked`]).
     pub fn notify_checked(
         &self,
         notice: RemoteNotice,
-        title_allowed: Option<TitleCheck>,
+        checks: SessionChecks,
     ) -> Option<JoinHandle<()>> {
         let settings = remote_notify_settings((self.settings)().as_ref());
         let url = settings.url.as_deref().filter(|u| !u.is_empty())?;
@@ -605,7 +635,7 @@ impl RemoteNotifier {
                     url: Some(&url),
                     kind,
                 };
-                post_remote_notice_checked(target, &notice, &deps, title_allowed.as_ref());
+                post_remote_notice_checked(target, &notice, &deps, &checks);
                 in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         match handle {

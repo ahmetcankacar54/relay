@@ -7,7 +7,9 @@ import type { Changes } from "../../../shared/sessions";
 import { MAX_DRAFT_CHARS } from "./drafts";
 import {
   MAX_RANGE_LINES,
+  reanchor,
   reanchorAll,
+  type CommentFile,
   type CommentSide,
   type DiffComment,
 } from "./comments";
@@ -192,15 +194,25 @@ function snapshot(storage?: Storage): typeof cache | undefined {
   return cache;
 }
 
-function write(target: Storage, map: StoredMap): void {
+/** Writes the map; false when storage refused it (full or unavailable), so nothing changed. */
+function write(target: Storage, map: StoredMap): boolean {
+  let kept = true;
   try {
     if (Object.keys(map).length === 0) target.removeItem(COMMENTS_STORAGE_KEY);
     else target.setItem(COMMENTS_STORAGE_KEY, JSON.stringify(capThreads(map)));
   } catch {
-    // Storage may be unavailable or full; fail quietly, as the drafts do.
+    // Storage may be unavailable or full: the comments stay as they were, and the caller says so.
+    kept = false;
   }
   notify();
+  return kept;
 }
+
+/**
+ * What a change to the stored comments came to: kept; nothing to change; the comment it names
+ * is gone; or storage refused it (full or unavailable), so the comments are as they were.
+ */
+export type CommentWrite = "kept" | "unchanged" | "missing" | "not-kept";
 
 /** A thread's comments, in the order they were made; the same array while nothing changed. */
 export function threadComments(
@@ -217,25 +229,26 @@ export function threadComments(
   return comments;
 }
 
+/** Applies `update` to a thread's stored comments; `update` returns undefined to change nothing. */
 function change(
   threadId: string,
   update: (comments: DiffComment[]) => DiffComment[] | undefined,
   options: { storage?: Storage; now?: number } = {},
-): void {
-  if (!threadId) return;
+): "kept" | "unchanged" | "not-kept" {
+  if (!threadId) return "unchanged";
   const target = browserStorage(options.storage);
-  if (!target) return;
+  if (!target) return "not-kept";
   const map = { ...parseStoredComments(readRaw(target)) };
   const before = map[threadId]?.comments ?? [];
   const after = update([...before]);
-  if (!after) return;
+  if (!after) return "unchanged";
   if (after.length === 0) delete map[threadId];
   else
     map[threadId] = {
       comments: capComments(after),
       updatedAt: options.now ?? Date.now(),
     };
-  write(target, map);
+  return write(target, map) ? "kept" : "not-kept";
 }
 
 function newCommentId(): string {
@@ -250,30 +263,54 @@ export type NewComment = Omit<
   "id" | "createdAt" | "moved" | "detached"
 >;
 
-/** Adds a comment; undefined when the thread already holds `MAX_THREAD_COMMENTS`. */
+/** The lines a comment is on: what a pick takes when its box opens, and what Reattach sets. */
+export type CommentLinesCopy = Pick<
+  DiffComment,
+  "path" | "side" | "start" | "end" | "quote" | "fingerprint"
+>;
+
+/** What Add came to: the comment as kept, or why there is none. */
+export type AddResult =
+  | { ok: true; comment: DiffComment }
+  /** `full`: the thread holds `MAX_THREAD_COMMENTS`; `not-kept`: storage refused it. */
+  | { ok: false; reason: "full" | "not-kept" };
+
+/**
+ * Adds a comment. With `check` (the diff shown now, by file) it is checked against it first, so
+ * lines that changed since they were picked make it moved or detached at once.
+ */
 export function addComment(
   threadId: string,
   comment: NewComment,
-  options: { storage?: Storage; now?: number } = {},
-): DiffComment | undefined {
+  options: {
+    storage?: Storage;
+    now?: number;
+    check?: ReadonlyMap<string, CommentFile>;
+  } = {},
+): AddResult {
   const now = options.now ?? Date.now();
-  const made: DiffComment = {
+  const fresh: DiffComment = {
     ...comment,
     text: [...comment.text.trim()].slice(0, MAX_COMMENT_CHARS).join(""),
     id: newCommentId(),
     createdAt: now,
   };
-  let added = false;
-  change(
+  const made = options.check ? reanchor(fresh, options.check) : fresh;
+  let full = false;
+  const result = change(
     threadId,
     (comments) => {
-      if (comments.length >= MAX_THREAD_COMMENTS) return undefined;
-      added = true;
+      if (comments.length >= MAX_THREAD_COMMENTS) {
+        full = true;
+        return undefined;
+      }
       return [...comments, made];
     },
-    { ...options, now },
+    { storage: options.storage, now },
   );
-  return added ? made : undefined;
+  if (full) return { ok: false, reason: "full" };
+  if (result !== "kept") return { ok: false, reason: "not-kept" };
+  return { ok: true, comment: made };
 }
 
 /** A comment's new text. */
@@ -282,36 +319,42 @@ export function editComment(
   id: string,
   text: string,
   options: { storage?: Storage; now?: number } = {},
-): void {
+): CommentWrite {
   const trimmed = [...text.trim()].slice(0, MAX_COMMENT_CHARS).join("");
-  if (!trimmed) return;
-  change(
+  if (!trimmed) return "unchanged";
+  let missing = false;
+  const result = change(
     threadId,
     (comments) => {
       const at = comments.findIndex((comment) => comment.id === id);
-      if (at < 0) return undefined;
+      if (at < 0) {
+        missing = true;
+        return undefined;
+      }
       comments[at] = { ...comments[at], text: trimmed };
       return comments;
     },
     options,
   );
+  return missing ? "missing" : result;
 }
 
 /** A comment takes new lines (Reattach): the range, quote and fingerprint the owner picked. */
 export function reattachComment(
   threadId: string,
   id: string,
-  lines: Pick<
-    DiffComment,
-    "path" | "side" | "start" | "end" | "quote" | "fingerprint"
-  >,
+  lines: CommentLinesCopy,
   options: { storage?: Storage; now?: number } = {},
-): void {
-  change(
+): CommentWrite {
+  let missing = false;
+  const result = change(
     threadId,
     (comments) => {
       const at = comments.findIndex((comment) => comment.id === id);
-      if (at < 0) return undefined;
+      if (at < 0) {
+        missing = true;
+        return undefined;
+      }
       const next: DiffComment = { ...comments[at], ...lines };
       delete next.detached;
       delete next.moved;
@@ -320,6 +363,7 @@ export function reattachComment(
     },
     options,
   );
+  return missing ? "missing" : result;
 }
 
 /** Removes the comments with these ids (Remove, or the send that carried them was accepted). */
@@ -334,6 +378,42 @@ export function removeComments(
     threadId,
     (comments) => {
       const kept = comments.filter((comment) => !gone.has(comment.id));
+      return kept.length === comments.length ? undefined : kept;
+    },
+    { storage },
+  );
+}
+
+/** Whether a comment still says what it said when `sent` was taken: its text and its lines. */
+function unchangedSince(comment: DiffComment, sent: DiffComment): boolean {
+  return (
+    comment.text === sent.text &&
+    comment.path === sent.path &&
+    comment.side === sent.side &&
+    comment.quote.length === sent.quote.length &&
+    comment.quote.every((line, index) => line === sent.quote[index])
+  );
+}
+
+/**
+ * The engine accepted the message that carried `sent` (the comments as they were when it was
+ * composed): each goes unless it was edited or given other lines since; such a comment stays,
+ * as it is now, for the next message.
+ */
+export function removeSentComments(
+  threadId: string,
+  sent: readonly DiffComment[],
+  storage?: Storage,
+): void {
+  if (sent.length === 0) return;
+  const byId = new Map(sent.map((comment) => [comment.id, comment]));
+  change(
+    threadId,
+    (comments) => {
+      const kept = comments.filter((comment) => {
+        const was = byId.get(comment.id);
+        return !was || !unchangedSince(comment, was);
+      });
       return kept.length === comments.length ? undefined : kept;
     },
     { storage },

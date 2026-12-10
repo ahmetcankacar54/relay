@@ -233,6 +233,33 @@ fn turkish_names_fold_dotted_and_dotless_i_to_i_and_keep_s_cedilla() {
     assert_eq!(resolve_account_en(&same, "abcdef12").unwrap().id, by_id.id);
 }
 
+/// The Sessions page copies `relay run <account id> -- --resume <id>`: a whole id names exactly
+/// that account, even when another account's name is that id or begins with it.
+#[test]
+fn a_whole_id_resolves_to_exactly_that_account() {
+    const ID: &str = "3f2c8a51-7d4e-4b1a-9c6f-0e8d2b7a4c19";
+    let work = Account::new(ID, "Work");
+    let named = |name: &str| Account::new("0b9d7e3c-1111-4222-8333-444455556666", name);
+    for other in [
+        named(ID),
+        named(&format!("{ID} old")),
+        named(&ID.to_uppercase()),
+    ] {
+        let accounts = vec![other.clone(), work.clone()];
+        for q in [ID.to_owned(), ID.to_uppercase(), format!("  {ID} ")] {
+            assert_eq!(
+                resolve_account_en(&accounts, &q).unwrap().id,
+                ID,
+                "{q:?} with {:?}",
+                other.name
+            );
+        }
+    }
+    // A name still wins over a part of an id.
+    let accounts = vec![named("3f2c"), work.clone()];
+    assert_eq!(resolve_account_en(&accounts, "3f2c").unwrap().name, "3f2c");
+}
+
 #[test]
 fn a_confirmation_without_a_tty_and_without_yes_exits_4() {
     let io = answering(false, Some("y"));

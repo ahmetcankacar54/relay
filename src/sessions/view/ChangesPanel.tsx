@@ -2,10 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
-import type { Item } from "../../../shared/sessions";
+import type { Changes, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useI18n } from "@/data/i18n";
+import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import {
   MAX_THREAD_COMMENTS,
@@ -13,20 +13,32 @@ import {
   useCommentReveal,
   useThreadComments,
 } from "../lib/comment-store";
+import { commentFiles, rangeText, type CommentFile } from "../lib/comments";
 import { useSessions, useSessionsStore } from "../store";
 import {
   RepositoryChanges,
   SessionEdits,
   type ChangesComments,
 } from "./ChangesFiles";
-import type {
-  CommentEditor,
-  PickSelection,
-  PickerActions,
+import {
+  CommentBox,
+  saveEditedComment,
+  saveNewComment,
+  type CommentEditor,
+  type PickSelection,
+  type PickerActions,
 } from "./CommentLines";
 import { DetachedComments } from "./DetachedComments";
 
 const NO_ITEMS: Item[] = [];
+const NO_FILES: ReadonlyMap<string, CommentFile> = new Map();
+
+/** The files of an answer that show their lines, by the path their comments are kept under. */
+function shownFiles(
+  result: Changes | undefined,
+): ReadonlyMap<string, CommentFile> {
+  return result?.repository && !result.hidden ? commentFiles(result) : NO_FILES;
+}
 
 /** Runs after the next frame, once what changed is drawn. */
 function afterFrame(run: () => void): void {
@@ -38,7 +50,7 @@ function afterFrame(run: () => void): void {
  * The panel's comments on lines: the thread's comments, what is picked, the text box, the comment
  * being reattached, and the requests from the composer's tray to show one.
  */
-function usePanelComments(threadId: string) {
+function usePanelComments(threadId: string, result: Changes | undefined) {
   const comments = useThreadComments(threadId);
   const detached = useMemo(
     () => comments.filter((c) => c.detached),
@@ -56,6 +68,27 @@ function usePanelComments(threadId: string) {
     () => ({ setSelection, setEditor, setReattach, draft }),
     [],
   );
+
+  // A pick with no box open goes when its file's diff changes under it: its rows would name
+  // other lines now.
+  useEffect(() => {
+    if (!selection || editor?.mode === "new") return;
+    if (
+      shownFiles(result).get(selection.fileKey)?.fingerprint !==
+      selection.fingerprint
+    )
+      setSelection(undefined);
+    // Only a new answer is checked.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
+
+  // A comment whose box is open goes (its message was sent, or it was removed from the tray):
+  // the text in the box waits as a new comment on its lines.
+  useEffect(() => {
+    if (editor?.mode !== "edit") return;
+    if (comments.some((c) => c.id === editor.id)) return;
+    setEditor({ mode: "new", lines: editor.lines });
+  }, [comments, editor]);
   // Only a comment that still waits for its lines can take new ones.
   const reattachId =
     reattachChosen && detached.some((c) => c.id === reattachChosen)
@@ -108,6 +141,11 @@ function usePanelComments(threadId: string) {
     reattachId,
     sectionRef,
     forLines,
+    editor,
+    endBox() {
+      setEditor(undefined);
+      setSelection(undefined);
+    },
     reattach(id: string) {
       setReattach(id);
       setEditor(undefined);
@@ -119,6 +157,78 @@ function usePanelComments(threadId: string) {
       if (id) focusDetached(id);
     },
   };
+}
+
+/**
+ * The open box when the lines it belongs to are not drawn: a new comment's file left the diff,
+ * or the comment being edited lost its lines. It stays at the top of the panel with its text.
+ */
+function AwayBox({
+  threadId,
+  editor,
+  detachedIds,
+  reattaching,
+  result,
+  draft,
+  onDone,
+  t,
+}: {
+  threadId: string;
+  editor: CommentEditor | undefined;
+  detachedIds: readonly string[];
+  reattaching: boolean;
+  result: Changes | undefined;
+  draft: { current: string };
+  onDone: () => void;
+  t: T;
+}) {
+  const check = useMemo(
+    () => (editor ? shownFiles(result) : NO_FILES),
+    [editor, result],
+  );
+  if (!editor || reattaching) return null;
+  const away =
+    editor.mode === "new"
+      ? !check.has(editor.lines.path)
+      : detachedIds.includes(editor.id);
+  if (!away) return null;
+  const where = `${editor.lines.path}, ${rangeText(editor.lines, t)}`;
+  return (
+    <div
+      data-slot="comment-away"
+      className="min-w-0 rounded-sm border border-border"
+    >
+      <CommentBox
+        key={editor.mode === "new" ? "new" : `edit-${editor.id}`}
+        where={where}
+        draft={draft}
+        onSave={(text) => {
+          const error =
+            editor.mode === "new"
+              ? saveNewComment(
+                  threadId,
+                  editor.lines,
+                  text,
+                  check,
+                  t,
+                  MAX_THREAD_COMMENTS,
+                )
+              : saveEditedComment(
+                  threadId,
+                  editor,
+                  text,
+                  check,
+                  t,
+                  MAX_THREAD_COMMENTS,
+                );
+          if (!error) onDone();
+          return error;
+        }}
+        onCancel={onDone}
+        t={t}
+      />
+    </div>
+  );
 }
 
 function SkeletonRows() {
@@ -153,12 +263,12 @@ export function ChangesPanel({
       : undefined;
   });
 
-  const comments = usePanelComments(threadId);
+  const result = entry?.result;
+  const comments = usePanelComments(threadId, result);
 
   const loading =
     !entry || entry.status === "idle" || entry.status === "loading";
   const failed = entry?.status === "failed";
-  const result = entry?.result;
   const refresh = () => {
     store.loadChanges(threadId).catch(() => {});
   };
@@ -231,6 +341,16 @@ export function ChangesPanel({
       </header>
       <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3">
         <div ref={comments.sectionRef} className="flex min-w-0 flex-col gap-3">
+          <AwayBox
+            threadId={threadId}
+            editor={comments.editor}
+            detachedIds={comments.detached.map((c) => c.id)}
+            reattaching={comments.reattachId !== undefined}
+            result={result}
+            draft={comments.forLines.actions.draft}
+            onDone={comments.endBox}
+            t={t}
+          />
           <DetachedComments
             threadId={threadId}
             comments={comments.detached}

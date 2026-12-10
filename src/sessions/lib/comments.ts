@@ -313,20 +313,75 @@ export function fenceFor(lines: readonly string[]): string {
   return "`".repeat(Math.max(3, longest + 1));
 }
 
+/** The control characters `oneLine` writes out by name. */
+const WRITTEN_OUT: Record<string, string> = {
+  "\n": "\\n",
+  "\r": "\\r",
+  "\t": "\\t",
+};
+
+/**
+ * `text` on one line: a newline, a return and a tab written as `\n`, `\r` and `\t`, and every
+ * other control character (C0, DEL, C1) and the Unicode line and paragraph separators as
+ * `\u{…}`, so no character of it can start a new line of the block.
+ */
+export function oneLine(text: string): string {
+  let out = "";
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const named = WRITTEN_OUT[char];
+    if (named) out += named;
+    else if (
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      out += `\\u{${code.toString(16)}}`;
+    } else out += char;
+  }
+  return out;
+}
+
+/** `text` as a code span: in more backticks than any run of them in it (a space inside the
+ * backticks when it begins or ends with one, as Markdown asks). */
+export function codeSpan(text: string): string {
+  let longest = 0;
+  for (const run of text.match(/`+/g) ?? []) {
+    longest = Math.max(longest, run.length);
+  }
+  const ticks = "`".repeat(longest + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return `${ticks}${pad}${text}${pad}${ticks}`;
+}
+
+/** A comment's own text with every line marked `> ` (a blank one `>`), so the next record can
+ * never read as part of it. */
+export function quotedText(text: string): string {
+  return text
+    .trim()
+    .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)
+    .map((line) => (line ? `> ${line}` : ">"))
+    .join("\n");
+}
+
 /**
  * The block the comments go to the agent in, after the owner's text: what the sides mean once,
- * then for each comment its file and range, its quoted lines in a fence, and its text. A
- * detached comment sent as it was says its quote is from an earlier version of the diff.
+ * then each comment numbered, with its file (on one line, in a code span) and range, its quoted
+ * lines in a fence, and its text with every line marked `> `. A detached comment sent as it was
+ * says its quote is from an earlier version of the diff.
  */
 export function commentsBlock(comments: readonly DiffComment[], t: T): string {
   const parts = [t("sessions.comments.blockTitle")];
-  for (const comment of comments) {
+  comments.forEach((comment, index) => {
     const fence = fenceFor(comment.quote);
-    const lines = [`${comment.path}, ${rangeText(comment, t)}`];
+    const lines = [
+      `${index + 1}. ${codeSpan(oneLine(comment.path))}, ${rangeText(comment, t)}`,
+    ];
     if (comment.detached) lines.push(t("sessions.comments.blockEarlier"));
-    lines.push(fence, ...comment.quote, fence, comment.text.trim());
+    lines.push(fence, ...comment.quote, fence, quotedText(comment.text));
     parts.push(lines.join("\n"));
-  }
+  });
   return parts.join("\n\n");
 }
 

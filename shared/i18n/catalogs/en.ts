@@ -2286,6 +2286,7 @@ export const en = {
   "sessions.comments.moved": "Moved",
   "sessions.comments.newLine": "new line {start}",
   "sessions.comments.newLines": "new lines {start}–{end}",
+  "sessions.comments.notKept": "Relay could not save the comment: this page’s storage is full or unavailable.",
   "sessions.comments.oldLine": "old line {start}",
   "sessions.comments.oldLines": "old lines {start}–{end}",
   "sessions.comments.pickNew": "New line {line}",

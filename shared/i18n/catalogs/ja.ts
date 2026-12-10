@@ -2289,6 +2289,7 @@ export default {
   "sessions.comments.moved": "移動済み",
   "sessions.comments.newLine": "新 {start} 行",
   "sessions.comments.newLines": "新 {start}–{end} 行",
+  "sessions.comments.notKept": "Relay はコメントを保存できませんでした。このページのストレージがいっぱいか、使用できません。",
   "sessions.comments.oldLine": "旧 {start} 行",
   "sessions.comments.oldLines": "旧 {start}–{end} 行",
   "sessions.comments.pickNew": "新 {line} 行",

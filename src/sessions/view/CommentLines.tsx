@@ -25,12 +25,17 @@ import {
   quoteLength,
   reattachComment,
   removeComments,
+  type AddResult,
+  type CommentLinesCopy,
 } from "../lib/comment-store";
 import {
+  commentFile,
   pickRows,
   pickedRange,
   rangeText,
   reachTo,
+  reanchor,
+  type CommentFile,
   type DiffComment,
   type PickRow,
   type PickedRange,
@@ -39,15 +44,72 @@ import type { DiffLine } from "../lib/diff";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import type { DiffRow } from "./DiffBlock";
 
-/** The lines picked in one file: from the row picked first to the row the pick reaches. */
+/**
+ * The lines picked in one file: from the row picked first to the row the pick reaches, in the
+ * file's diff as it was when they were picked (its fingerprint): a pick is cleared when the diff
+ * changes under it.
+ */
 export interface PickSelection {
   fileKey: string;
+  fingerprint: string;
   anchor: number;
   focus: number;
 }
 
-/** The text box: a new comment on the picked lines, or a saved comment being edited. */
-export type CommentEditor = { mode: "new" } | { mode: "edit"; id: string };
+/**
+ * The text box: a new comment on the lines it was opened for (a copy taken then, so a diff that
+ * changes while it is open cannot change them), or a saved comment being edited (with a copy of
+ * its lines, so its text is not lost if the comment goes while the box is open).
+ */
+export type CommentEditor =
+  | { mode: "new"; lines: CommentLinesCopy }
+  | { mode: "edit"; id: string; lines: CommentLinesCopy };
+
+/** A comment's lines, copied. */
+export function linesOf(comment: CommentLinesCopy): CommentLinesCopy {
+  return {
+    path: comment.path,
+    side: comment.side,
+    start: comment.start,
+    end: comment.end,
+    quote: comment.quote,
+    fingerprint: comment.fingerprint,
+  };
+}
+
+/** Adds the box's text as a new comment on `lines`, checked against `check` (the diff shown now);
+ * the sentence to show when it could not be kept. */
+export function saveNewComment(
+  threadId: string,
+  lines: CommentLinesCopy,
+  text: string,
+  check: ReadonlyMap<string, CommentFile>,
+  t: T,
+  max: number,
+): string | undefined {
+  const result: AddResult = addComment(threadId, { ...lines, text }, { check });
+  if (result.ok) return undefined;
+  return result.reason === "full"
+    ? t("sessions.comments.full", { max })
+    : t("sessions.comments.notKept");
+}
+
+/** Saves an edited comment's text; when the comment went while the box was open (its message
+ * was sent), the text is kept as a new comment on its lines. The sentence to show when it could
+ * not be kept. */
+export function saveEditedComment(
+  threadId: string,
+  editor: { id: string; lines: CommentLinesCopy },
+  text: string,
+  check: ReadonlyMap<string, CommentFile>,
+  t: T,
+  max: number,
+): string | undefined {
+  const result = editComment(threadId, editor.id, text);
+  if (result === "missing")
+    return saveNewComment(threadId, editor.lines, text, check, t, max);
+  return result === "not-kept" ? t("sessions.comments.notKept") : undefined;
+}
 
 /** The panel's picking state, set from any file's lines. */
 export interface PickerActions {
@@ -109,8 +171,11 @@ function Segment({ children }: { children: ReactNode }) {
   );
 }
 
-/** The box a comment is written in, with Save and Cancel. */
-function CommentBox({
+/**
+ * The box a comment is written in, with Save and Cancel. `onSave` returns a sentence when the
+ * comment could not be kept: the box stays open with it, and the text stays in it.
+ */
+export function CommentBox({
   where,
   draft,
   onSave,
@@ -120,12 +185,14 @@ function CommentBox({
   /** The lines in words ("new lines 3–5"). */
   where: string;
   draft: { current: string };
-  onSave: (text: string) => void;
+  onSave: (text: string) => string | undefined;
   onCancel: () => void;
   t: T;
 }) {
   const [text, setText] = useState(() => draft.current);
+  const [error, setError] = useState<string>();
   const canSave = text.trim().length > 0;
+  const save = () => setError(onSave(text));
   const boxRef = useRef<HTMLTextAreaElement | null>(null);
   // The box takes the focus once, when it opens.
   useEffect(() => {
@@ -157,11 +224,20 @@ function CommentBox({
             canSave
           ) {
             event.preventDefault();
-            onSave(text);
+            save();
           }
         }}
         className="min-h-16 resize-y bg-background text-sm"
       />
+      {error && (
+        <p
+          role="alert"
+          data-slot="comment-not-kept"
+          className="text-2xs text-crit"
+        >
+          {error}
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <span className="min-w-0 flex-1 text-2xs text-muted-foreground">
           {where}
@@ -180,7 +256,7 @@ function CommentBox({
           size="xs"
           data-slot="comment-save"
           disabled={!canSave}
-          onClick={() => onSave(text)}
+          onClick={save}
         >
           {t("sessions.comments.save")}
         </Button>
@@ -259,6 +335,7 @@ function PickBar({
   reattaching,
   atCap,
   max,
+  error,
   onComment,
   onAttach,
   onCancel,
@@ -268,6 +345,8 @@ function PickBar({
   reattaching: boolean;
   atCap: boolean;
   max: number;
+  /** Attach here could not be kept: the sentence that says so. */
+  error?: string;
   onComment: () => void;
   onAttach: () => void;
   onCancel: () => void;
@@ -285,6 +364,15 @@ function PickBar({
       <span className="min-w-0 flex-1 text-2xs text-muted-foreground">
         {rangeText(range, t)}
         {note && <span className="block text-crit">{note}</span>}
+        {!note && error && (
+          <span
+            role="alert"
+            data-slot="comment-not-kept"
+            className="block text-crit"
+          >
+            {error}
+          </span>
+        )}
       </span>
       <Button
         type="button"
@@ -393,15 +481,57 @@ export const CommentLines = memo(function CommentLines({
       ? activeRow
       : pickable[0];
 
+  // The file as comments see it now, while a box is open: what its comment is checked against
+  // when it is saved.
+  const boxOpen = editor !== undefined;
+  const shownFile = useMemo<ReadonlyMap<string, CommentFile>>(
+    () =>
+      boxOpen ? new Map([[fileKey, commentFile(fileKey, lines)]]) : new Map(),
+    [boxOpen, fileKey, lines],
+  );
+
+  // An open box keeps the lines it was opened for: they are drawn where they are now (moved with
+  // the diff), or, once they are gone from it, under the last line shown.
+  const boxLines =
+    editor?.mode === "new" && !reattachId ? editor.lines : undefined;
+  const box = useMemo(() => {
+    if (!boxLines) return undefined;
+    const here = reanchor(
+      { ...boxLines, id: "", text: "", createdAt: 0 },
+      shownFile,
+    );
+    const firstRow = here.detached
+      ? undefined
+      : rowOf.get(`${here.side}:${here.start}`);
+    const lastRow = here.detached
+      ? undefined
+      : rowOf.get(`${here.side}:${here.end}`);
+    const fallback = shown - 1;
+    const row =
+      lastRow === undefined || lastRow > fallback ? fallback : lastRow;
+    return {
+      row,
+      start: firstRow === undefined ? undefined : here.start,
+      end: lastRow === undefined ? undefined : here.end,
+      side: here.side,
+    };
+  }, [boxLines, shownFile, rowOf, shown]);
+
   const anchor = selection?.anchor;
   const focus = selection?.focus;
   const range = useMemo(
     () =>
-      anchor === undefined || focus === undefined
+      boxLines || anchor === undefined || focus === undefined
         ? undefined
         : pickedRange(lines, picks, anchor, focus),
-    [lines, picks, anchor, focus],
+    [boxLines, lines, picks, anchor, focus],
   );
+  // Attach here that could not be kept, for the pick it was tried on.
+  const pickKey = `${anchor}:${focus}:${reattachId ?? ""}`;
+  const [attachError, setAttachError] = useState<{
+    pick: string;
+    text: string;
+  }>();
 
   // Comments that have their lines here, under their last line; and the rows they cover.
   const placed = useMemo(() => {
@@ -422,9 +552,17 @@ export const CommentLines = memo(function CommentLines({
     return { byRow, covered };
   }, [comments, rowOf, shown]);
 
-  // The rows the pick covers.
+  // The rows the pick covers (or the open box's lines, where they are now).
   const pickedRows = useMemo(() => {
     const set = new Set<number>();
+    if (box) {
+      if (box.start === undefined || box.end === undefined) return set;
+      for (let no = box.start; no <= box.end; no++) {
+        const row = rowOf.get(`${box.side}:${no}`);
+        if (row !== undefined) set.add(row);
+      }
+      return set;
+    }
     if (!range) return set;
     for (let index = range.firstRow; index <= range.lastRow; index++) {
       const pick = picks[index];
@@ -437,7 +575,7 @@ export const CommentLines = memo(function CommentLines({
         set.add(index);
     }
     return set;
-  }, [range, picks]);
+  }, [box, range, picks, rowOf]);
 
   function pick(row: number, extend: boolean) {
     const touch = pointerRef.current === "touch";
@@ -457,6 +595,7 @@ export const CommentLines = memo(function CommentLines({
       if (extend || tapExtends) {
         actions.setSelection({
           fileKey,
+          fingerprint,
           anchor: selection.anchor,
           focus: reachTo(picks, selection.anchor, row),
         });
@@ -467,7 +606,7 @@ export const CommentLines = memo(function CommentLines({
         return;
       }
     }
-    actions.setSelection({ fileKey, anchor: row, focus: row });
+    actions.setSelection({ fileKey, fingerprint, anchor: row, focus: row });
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, row: number) {
@@ -495,6 +634,7 @@ export const CommentLines = memo(function CommentLines({
       const start = selection?.anchor ?? row;
       actions.setSelection({
         fileKey,
+        fingerprint,
         anchor: start,
         focus: reachTo(picks, start, next),
       });
@@ -512,23 +652,24 @@ export const CommentLines = memo(function CommentLines({
     }
   };
 
-  function save(text: string) {
-    if (!range || editor?.mode !== "new") return;
-    const made = addComment(threadId, {
-      path: fileKey,
-      side: range.side,
-      start: range.start,
-      end: range.end,
-      quote: range.quote,
-      fingerprint,
+  /** Save on the new comment's box: its copied lines, never the rows picked now. */
+  function save(text: string): string | undefined {
+    if (editor?.mode !== "new") return undefined;
+    const error = saveNewComment(
+      threadId,
+      editor.lines,
       text,
-    });
-    if (made) endPick(range.lastRow);
+      shownFile,
+      t,
+      maxComments,
+    );
+    if (!error) endPick(box?.row);
+    return error;
   }
 
   function attach() {
     if (!range || !reattachId) return;
-    reattachComment(threadId, reattachId, {
+    const result = reattachComment(threadId, reattachId, {
       path: fileKey,
       side: range.side,
       start: range.start,
@@ -536,6 +677,10 @@ export const CommentLines = memo(function CommentLines({
       quote: range.quote,
       fingerprint,
     });
+    if (result === "not-kept") {
+      setAttachError({ pick: pickKey, text: t("sessions.comments.notKept") });
+      return;
+    }
     actions.setReattach(undefined);
     endPick(range.lastRow);
   }
@@ -545,14 +690,23 @@ export const CommentLines = memo(function CommentLines({
     for (const comment of placed.byRow.get(row) ?? []) {
       if (editor?.mode === "edit" && editor.id === comment.id) {
         const lastRow = row;
+        const editing = editor;
         out.push(
           <CommentBox
             key={`edit-${comment.id}`}
             where={rangeText(comment, t)}
             draft={actions.draft}
             onSave={(text) => {
-              editComment(threadId, comment.id, text);
-              endPick(lastRow);
+              const error = saveEditedComment(
+                threadId,
+                editing,
+                text,
+                shownFile,
+                t,
+                maxComments,
+              );
+              if (!error) endPick(lastRow);
+              return error;
             }}
             onCancel={() => endPick(lastRow)}
             t={t}
@@ -566,7 +720,11 @@ export const CommentLines = memo(function CommentLines({
             onEdit={() => {
               actions.setSelection(undefined);
               actions.draft.current = comment.text;
-              actions.setEditor({ mode: "edit", id: comment.id });
+              actions.setEditor({
+                mode: "edit",
+                id: comment.id,
+                lines: linesOf(comment),
+              });
             }}
             onRemove={() => {
               removeComments(threadId, [comment.id]);
@@ -580,37 +738,48 @@ export const CommentLines = memo(function CommentLines({
         );
       }
     }
-    if (range && range.lastRow === row) {
+    if (boxLines && box && box.row === row) {
+      out.push(
+        <CommentBox
+          key="new"
+          where={rangeText(boxLines, t)}
+          draft={actions.draft}
+          onSave={save}
+          onCancel={() => endPick(row)}
+          t={t}
+        />,
+      );
+    } else if (range && range.lastRow === row) {
       const lastRow = range.lastRow;
-      if (editor?.mode === "new" && !reattachId) {
-        out.push(
-          <CommentBox
-            key="new"
-            where={rangeText(range, t)}
-            draft={actions.draft}
-            onSave={save}
-            onCancel={() => endPick(lastRow)}
-            t={t}
-          />,
-        );
-      } else {
-        out.push(
-          <PickBar
-            key="pick"
-            range={range}
-            reattaching={Boolean(reattachId)}
-            atCap={atCap}
-            max={maxComments}
-            onComment={() => {
-              actions.draft.current = "";
-              actions.setEditor({ mode: "new" });
-            }}
-            onAttach={attach}
-            onCancel={() => endPick(lastRow)}
-            t={t}
-          />,
-        );
-      }
+      const picked = range;
+      out.push(
+        <PickBar
+          key="pick"
+          range={range}
+          reattaching={Boolean(reattachId)}
+          atCap={atCap}
+          max={maxComments}
+          error={attachError?.pick === pickKey ? attachError.text : undefined}
+          onComment={() => {
+            actions.draft.current = "";
+            // The box keeps a copy of the lines picked now.
+            actions.setEditor({
+              mode: "new",
+              lines: {
+                path: fileKey,
+                side: picked.side,
+                start: picked.start,
+                end: picked.end,
+                quote: picked.quote,
+                fingerprint,
+              },
+            });
+          }}
+          onAttach={attach}
+          onCancel={() => endPick(lastRow)}
+          t={t}
+        />,
+      );
     }
     return out;
   };

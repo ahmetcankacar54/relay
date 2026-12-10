@@ -6,6 +6,8 @@ import {
   PanelSessions,
   PanelSessionsView,
   SUMMARY_REFETCH_MS,
+  useSessionsSummary,
+  type SummaryClock,
 } from "../src/panel/PanelSessions";
 import {
   demoSessionsSummary,
@@ -263,7 +265,7 @@ test("Open passes the session's id, and the more button opens the Sessions page"
   }
 });
 
-test("the summary is read when the page loads and each time the panel is shown, and a change is read only while it is shown", async () => {
+test("the summary is read when the page loads, each time the panel is shown, and on a change the app reports", async () => {
   const waiting = summary({ waiting: 1, rows: [row(ID1)] });
   // The owner answered: the row leaves.
   const answered = summary({ running: 1 });
@@ -284,18 +286,14 @@ test("the summary is read when the page loads and each time the panel is shown, 
       ).length;
     assert.equal(fake.calls.summary, 1, "read once as the page loads");
     assert.equal(rows(), 1);
-    // Hidden: a change is not read.
-    await act(async () => {
-      fake.change();
-      await wait(SUMMARY_REFETCH_MS + 30);
-    });
-    assert.equal(fake.calls.summary, 1);
     // Shown: read at once.
-    await act(async () => fake.show(true));
-    assert.equal(fake.calls.summary, 2);
-    // Changes while shown are read once, a moment later.
     await act(async () => {
-      fake.change();
+      await wait(SUMMARY_REFETCH_MS + 30);
+      fake.show(true);
+    });
+    assert.equal(fake.calls.summary, 2);
+    // A change the app reports is read, a moment later at most.
+    await act(async () => {
       fake.change();
       fake.change();
       await wait(SUMMARY_REFETCH_MS + 30);
@@ -307,13 +305,95 @@ test("the summary is read when the page loads and each time the panel is shown, 
         (n) => n.attributes.get("data-slot") === "panel-sessions-counts",
       ),
     );
-    // Hidden again: a change waiting to be read is dropped.
-    await act(async () => {
-      fake.change();
-      fake.show(false);
-      await wait(SUMMARY_REFETCH_MS + 30);
-    });
+  });
+});
+
+/** Time the test moves by hand, with the timers it runs when they are due. */
+function manualClock(start = 1_000) {
+  let now = start;
+  let next = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const clock: SummaryClock = {
+    now: () => now,
+    setTimeout: (run, ms) => {
+      next += 1;
+      timers.set(next, { at: now + ms, run });
+      return next;
+    },
+    clearTimeout: (handle) => void timers.delete(handle as number),
+  };
+  return {
+    clock,
+    pending: () => timers.size,
+    advance(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= end)
+          .sort(([, a], [, b]) => a.at - b.at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+      }
+      now = end;
+    },
+  };
+}
+
+/** The hook alone, with a hand-moved clock. */
+async function mountHook(
+  fake: ReturnType<typeof fakeApi>,
+  clock: SummaryClock,
+  run: () => Promise<void>,
+) {
+  function Probe() {
+    useSessionsSummary(fake.api, clock);
+    return null;
+  }
+  await mount(createElement(Probe), run);
+}
+
+test("every change the app reports is read, even when the panel never heard it was shown", async () => {
+  const fake = fakeApi([summary()]);
+  const time = manualClock();
+  await mountHook(fake, time.clock, async () => {
+    assert.equal(fake.calls.summary, 1, "read once as the page loads");
+    // No show event reached the page (it subscribed too late): a change is still read.
+    time.advance(SUMMARY_REFETCH_MS);
+    await act(async () => fake.change());
+    assert.equal(fake.calls.summary, 2, "read at once: none for a while");
+    time.advance(SUMMARY_REFETCH_MS * 4);
+    await act(async () => fake.change());
     assert.equal(fake.calls.summary, 3);
+    // Shown: read at once, as before.
+    await act(async () => fake.show(true));
+    assert.equal(fake.calls.summary, 4);
+  });
+});
+
+test(`a burst of changes is read at most every ${SUMMARY_REFETCH_MS} ms, with one read after the last`, async () => {
+  const fake = fakeApi([summary()]);
+  const time = manualClock();
+  await mountHook(fake, time.clock, async () => {
+    assert.equal(fake.calls.summary, 1);
+    // A change every 50 ms for a second: a debounce would never read until it stopped.
+    for (let ms = 0; ms < 1_000; ms += 50) {
+      await act(async () => fake.change());
+      time.advance(50);
+    }
+    // 1,000 ms in steps of 150 ms: the reads keep coming during the burst.
+    assert.ok(
+      fake.calls.summary >= 1 + 6 && fake.calls.summary <= 1 + 8,
+      String(fake.calls.summary),
+    );
+    const during = fake.calls.summary;
+    // The last change is read once more after the burst, and then nothing is due.
+    time.advance(SUMMARY_REFETCH_MS);
+    assert.equal(fake.calls.summary, during + 1);
+    assert.equal(time.pending(), 0);
+    time.advance(SUMMARY_REFETCH_MS * 3);
+    assert.equal(fake.calls.summary, during + 1);
   });
 });
 

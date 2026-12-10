@@ -26,7 +26,9 @@
 //! (while the main window has the thread in view, and by the same [`RAISE_EVERY`] per thread and
 //! kind), whether or not the local switch is on. With the owner's "Link to the phone page" on, a
 //! post also carries the phone page's root (`https://<tailnet name>/`, never a session's address)
-//! while the phone server answers this Mac's tailnet name.
+//! while the phone server answers this Mac's tailnet name. Like the title, the link is asked for
+//! again each time the post is built ([`link_still_allowed`]): a post queued, or retried, after
+//! the owner turned the link off or the phone server stopped answering that name goes without it.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -322,6 +324,18 @@ impl<C: Clock> SessionNotices<C> {
             );
         }
     }
+}
+
+/// Whether a session's post queued with `link` may still carry it when it is built (each try):
+/// only while "Link to the phone page" is still on and the phone server still answers the name
+/// the link was made from. Asked again as the title is ([`NoticeHost::kept_from_phones`]); once
+/// it is refused the post goes without its link.
+pub fn link_still_allowed(
+    remote: &RemoteSessionChoices,
+    answered: Option<&str>,
+    link: &str,
+) -> bool {
+    remote.phone_link && answered.and_then(phone_page_link).as_deref() == Some(link)
 }
 
 /// A session's post to the owner's ntfy topic or webhook: `text`, the kind of event, as its title,
@@ -1383,5 +1397,85 @@ mod tests {
         *host.phone_name.borrow_mut() = Some(NAME.to_owned());
         notices.observe(&host, &every_kind());
         assert!(host.take_remote().is_empty());
+    }
+
+    /// A post is queued with the link; before each try the app asks again whether "Link to the
+    /// phone page" is on and the phone server answers the name it links to. A retry after the
+    /// owner turned the link off, or after the server stopped answering that name, goes without
+    /// it; the post itself still goes.
+    #[test]
+    fn a_retry_after_the_link_was_turned_off_goes_without_it() {
+        use relay_core::remote_notify::{LinkCheck, SessionChecks, post_remote_notice_checked};
+
+        const NAME: &str = "mac.tail-1234.ts.net";
+        let link = phone_page_link(NAME).unwrap();
+        let on = |phone_link: Option<bool>| {
+            remote_session_choices(Some(&RemoteNotifySettings {
+                phone_link,
+                ..remote_group(Some(NTFY), ALL_ON, &[])
+            }))
+        };
+        assert!(link_still_allowed(&on(Some(true)), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(Some(false)), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(None), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(Some(true)), None, &link));
+        assert!(!link_still_allowed(
+            &on(Some(true)),
+            Some("other.tail-1234.ts.net"),
+            &link
+        ));
+
+        // The settings and the answered name as the app holds them, changed between the tries.
+        type Now = (Option<bool>, Option<&'static str>);
+        let cases: [Now; 2] = [(Some(false), Some(NAME)), (Some(true), None)];
+        for between in cases {
+            let now: Arc<Mutex<Now>> = Arc::new(Mutex::new((Some(true), Some(NAME))));
+            let check: LinkCheck = Arc::new({
+                let now = Arc::clone(&now);
+                move |link: &str| {
+                    let (phone_link, name) = *now.lock().unwrap();
+                    link_still_allowed(&on(phone_link), name, link)
+                }
+            });
+            let calls: Arc<Mutex<Vec<RemoteRequest>>> = Arc::default();
+            let fetch: Fetch = Arc::new({
+                let calls = Arc::clone(&calls);
+                move |req| {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(req.request.clone());
+                    Ok(if calls.len() == 1 { 503 } else { 200 })
+                }
+            });
+            let deps = RemoteDeps {
+                fetch: Some(fetch),
+                sleep: Some(Arc::new({
+                    let now = Arc::clone(&now);
+                    move |_| *now.lock().unwrap() = between
+                })),
+                ..RemoteDeps::new(|| "0.0.0".into())
+            };
+            let notice = remote_notice(
+                NoticeKind::Approval,
+                "A session needs your approval".into(),
+                None,
+                Some(link.clone()),
+            );
+            post_remote_notice_checked(
+                relay_core::remote_notify::RemoteTarget {
+                    url: Some(NTFY),
+                    kind: RemoteNotifyKind::Ntfy,
+                },
+                &notice,
+                &deps,
+                &SessionChecks {
+                    title_allowed: None,
+                    link_allowed: Some(check),
+                },
+            );
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{between:?}");
+            assert_eq!(calls[0].header("Click"), Some(link.as_str()));
+            assert_eq!(calls[1].header("Click"), None, "{between:?}");
+        }
     }
 }

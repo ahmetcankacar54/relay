@@ -28,16 +28,21 @@ import {
   editComment,
   parseStoredComments,
   reanchorThreadComments,
+  reattachComment,
   removeComments,
+  removeSentComments,
   threadComments,
+  type AddResult,
 } from "../src/sessions/lib/comment-store";
 import {
   MAX_RANGE_LINES,
+  codeSpan,
   commentFiles,
   commentsBlock,
   diffFingerprint,
   fenceFor,
   messageWithComments,
+  oneLine,
   pickRows,
   pickedRange,
   reachTo,
@@ -113,6 +118,36 @@ function comment(overrides: Partial<DiffComment> = {}): DiffComment {
     createdAt: 1,
     ...overrides,
   };
+}
+
+/** The comment Add kept (the test fails when it kept none). */
+function added(result: AddResult): DiffComment {
+  assert.ok(result.ok, `added: ${JSON.stringify(result)}`);
+  return result.comment;
+}
+
+/** A storage that refuses every write, as a full or unavailable one does; reads still work. */
+function refusingStorage(from: Storage = makeStorage()): Storage & {
+  refuse: boolean;
+} {
+  const target = {
+    refuse: true,
+    get length() {
+      return from.length;
+    },
+    key: (index: number) => from.key(index),
+    getItem: (key: string) => from.getItem(key),
+    setItem(key: string, value: string) {
+      if (target.refuse) throw new Error("QuotaExceededError");
+      from.setItem(key, value);
+    },
+    removeItem(key: string) {
+      if (target.refuse) throw new Error("QuotaExceededError");
+      from.removeItem(key);
+    },
+    clear: () => from.clear(),
+  };
+  return target;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -324,18 +359,18 @@ test("block: each comment has its file, side and range, its quote in a fence lon
       "",
       "Comments on lines of the diff (old: before the change, new: after it):",
       "",
-      "src/a.ts, new lines 2–3",
+      "1. `src/a.ts`, new lines 2–3",
       "````",
       "const b = 3;",
       'const c = "```";',
       "````",
-      "Use a constant here.",
+      "> Use a constant here.",
       "",
-      "docs/old.md, old line 3",
+      "2. `docs/old.md`, old line 3",
       "```",
       "Delete this file.",
       "```",
-      "Why does this go?",
+      "> Why does this go?",
     ].join("\n"),
   );
   // No text: the block alone; no comment: the text alone.
@@ -359,21 +394,76 @@ test("block: its fixed words are in the page's language, and a detached comment 
     [
       "Farktaki satırlara yorumlar (eski: değişiklikten önce, yeni: sonra):",
       "",
-      "src/a.ts, yeni satırlar 2–3",
+      "1. `src/a.ts`, yeni satırlar 2–3",
       "Farkın önceki bir sürümünden alıntı: bu satırlar o zamandan beri değişti.",
       "````",
       "const b = 3;",
       'const c = "```";',
       "````",
-      "Use a constant here.",
+      "> Use a constant here.",
       "",
-      "src/a.ts, yeni satır 1",
+      "2. `src/a.ts`, yeni satır 1",
       "```",
       "const a = 1;",
       "```",
-      "Use a constant here.",
+      "> Use a constant here.",
     ].join("\n"),
   );
+});
+
+test("block: a path with a newline, a tab, an escape or backticks stays on its own line, in a code span longer than its backticks", () => {
+  assert.equal(
+    oneLine("a\nb\tc\rd\u001be\u0085f\u2028g\u007f"),
+    "a\\nb\\tc\\rd\\u{1b}e\\u{85}f\\u{2028}g\\u{7f}",
+  );
+  assert.equal(oneLine("src/ok-ü.ts"), "src/ok-ü.ts");
+  assert.equal(codeSpan("plain"), "`plain`");
+  assert.equal(codeSpan("a`b``c"), "```a`b``c```");
+  assert.equal(codeSpan("`edge"), "`` `edge ``");
+
+  const path = "src/evil\n2. `x.ts`, new line 1\n```";
+  const block = commentsBlock(
+    [comment({ path, start: 1, end: 1, quote: ["const a = 1;"] })],
+    en,
+  );
+  const lines = block.split("\n");
+  // The title, a blank line, then the one record: its header is one line, never two.
+  assert.equal(
+    lines[2],
+    "1. ```` src/evil\\n2. `x.ts`, new line 1\\n``` ````, new line 1",
+  );
+  assert.equal(lines.filter((line) => /^\d+\. /.test(line)).length, 1);
+  assert.deepEqual(lines.slice(3), [
+    "```",
+    "const a = 1;",
+    "```",
+    "> Use a constant here.",
+  ]);
+});
+
+test("block: every line of a comment's text is marked, blank ones too, so the next record never reads as part of it", () => {
+  const block = commentsBlock(
+    [
+      comment({
+        text: "First thought.\n\n2. `b.ts`, new line 9\r\nStill mine.",
+      }),
+      comment({ id: "c2", path: "b.ts", start: 1, end: 1, quote: ["x"] }),
+    ],
+    en,
+  );
+  const lines = block.split("\n");
+  const first = lines.indexOf("> First thought.");
+  assert.deepEqual(lines.slice(first, first + 4), [
+    "> First thought.",
+    ">",
+    "> 2. `b.ts`, new line 9",
+    "> Still mine.",
+  ]);
+  // The next record starts after one blank line, with its own number.
+  assert.deepEqual(lines.slice(first + 4, first + 6), [
+    "",
+    "2. `b.ts`, new line 1",
+  ]);
 });
 
 test("size: characters are counted as the engine counts them (Unicode scalar values)", () => {
@@ -387,11 +477,9 @@ test("size: characters are counted as the engine counts them (Unicode scalar val
 
 test("storage: comments are kept per thread across a reload, edited, removed, and dropped with their thread", () => {
   const storage = makeStorage();
-  const made = addComment(
-    "t1",
-    { ...comment(), text: "  First  " },
-    { storage, now: 10 },
-  )!;
+  const made = added(
+    addComment("t1", { ...comment(), text: "  First  " }, { storage, now: 10 }),
+  );
   assert.equal(made.text, "First");
   addComment("t2", comment(), { storage, now: 11 });
   const raw = storage.getItem(COMMENTS_STORAGE_KEY);
@@ -412,9 +500,12 @@ test("storage: comments are kept per thread across a reload, edited, removed, an
 test(`storage: at most ${MAX_THREAD_COMMENTS} comments a thread and ${MAX_COMMENT_THREADS} threads; a comment's text is cut at ${MAX_COMMENT_CHARS} characters; what is not a comment is dropped`, () => {
   const storage = makeStorage();
   for (let i = 0; i < MAX_THREAD_COMMENTS; i++) {
-    assert.ok(addComment("full", { ...comment(), text: `n${i}` }, { storage }));
+    added(addComment("full", { ...comment(), text: `n${i}` }, { storage }));
   }
-  assert.equal(addComment("full", comment(), { storage }), undefined);
+  assert.deepEqual(addComment("full", comment(), { storage }), {
+    ok: false,
+    reason: "full",
+  });
   assert.equal(threadComments("full", storage).length, MAX_THREAD_COMMENTS);
 
   const many = makeStorage();
@@ -425,11 +516,13 @@ test(`storage: at most ${MAX_THREAD_COMMENTS} comments a thread and ${MAX_COMMEN
   assert.equal(Object.keys(kept).length, MAX_COMMENT_THREADS);
   assert.equal("t0" in kept, false, "the thread changed longest ago goes");
 
-  const long = addComment(
-    "long",
-    { ...comment(), text: "x".repeat(MAX_COMMENT_CHARS + 10) },
-    { storage },
-  )!;
+  const long = added(
+    addComment(
+      "long",
+      { ...comment(), text: "x".repeat(MAX_COMMENT_CHARS + 10) },
+      { storage },
+    ),
+  );
   assert.equal(long.text.length, MAX_COMMENT_CHARS);
 
   const parsed = parseStoredComments(
@@ -453,6 +546,76 @@ test(`storage: at most ${MAX_THREAD_COMMENTS} comments a thread and ${MAX_COMMEN
   );
   assert.equal("t2" in parsed, false);
   assert.deepEqual(parseStoredComments("{not json"), {});
+});
+
+test("storage: a write storage refuses is reported, and the comments stay as they were", () => {
+  const storage = refusingStorage();
+  storage.refuse = false;
+  const first = added(addComment("t1", comment(), { storage }));
+  storage.refuse = true;
+  assert.deepEqual(addComment("t1", comment({ id: "x" }), { storage }), {
+    ok: false,
+    reason: "not-kept",
+  });
+  assert.equal(
+    editComment("t1", first.id, "New words", { storage }),
+    "not-kept",
+  );
+  assert.equal(
+    reattachComment(
+      "t1",
+      first.id,
+      { ...comment(), start: 1, end: 1, quote: ["const a = 1;"] },
+      { storage },
+    ),
+    "not-kept",
+  );
+  assert.deepEqual(threadComments("t1", storage), [first]);
+  // Kept again once storage takes it; a comment that is gone says so.
+  storage.refuse = false;
+  assert.equal(editComment("t1", first.id, "New words", { storage }), "kept");
+  assert.equal(editComment("t1", "gone", "Words", { storage }), "missing");
+  assert.equal(threadComments("t1", storage)[0].text, "New words");
+});
+
+test("storage: a new comment is checked against the diff shown now, so lines that changed since the box opened make it moved or detached", () => {
+  const storage = makeStorage();
+  const now = commentFiles(
+    changesOf(
+      gitFile("src/a.ts", [
+        "@@ -1,3 +1,5 @@",
+        "+// header",
+        " const a = 1;",
+        "-const b = 2;",
+        "+const b = 3;",
+        '+const c = "```";',
+        " const d = 4;",
+      ]),
+    ),
+  );
+  const moved = added(addComment("t1", comment(), { storage, check: now }));
+  assert.deepEqual([moved.start, moved.end, moved.moved], [3, 4, true]);
+  const gone = added(
+    addComment("t1", comment(), { storage, check: new Map() }),
+  );
+  assert.equal(gone.detached, true);
+  assert.deepEqual([gone.start, gone.quote], [2, comment().quote]);
+});
+
+test("storage: the send's acknowledgement removes only the comments unchanged since the message was composed", () => {
+  const storage = makeStorage();
+  const a = added(addComment("t1", { ...comment(), text: "One" }, { storage }));
+  const b = added(addComment("t1", { ...comment(), text: "Two" }, { storage }));
+  const sent = threadComments("t1", storage);
+  // While the send is on its way, the owner edits the second comment.
+  editComment("t1", b.id, "Two, said better", { storage });
+  removeSentComments("t1", sent, storage);
+  const left = threadComments("t1", storage);
+  assert.deepEqual(
+    left.map((c) => [c.id, c.text]),
+    [[b.id, "Two, said better"]],
+  );
+  assert.ok(!left.some((c) => c.id === a.id));
 });
 
 test("storage: a new changes.get answer checks the thread's comments again", () => {
@@ -517,6 +680,9 @@ function makeClient(diff: string) {
   let seq = 1;
   let changes = changesOf(diff);
   let refuseSend: string | undefined;
+  let failChanges = false;
+  let changesAsked = 0;
+  let hold: Promise<void> | undefined;
   let thread = makeThread();
   const sent: Array<SessionsMethods["thread.send"]["params"]> = [];
   const removed: string[] = [];
@@ -573,9 +739,12 @@ function makeClient(diff: string) {
             cursor: { epoch: "e1", seq },
           });
         case "changes.get":
+          changesAsked += 1;
+          if (failChanges) throw new SessionsError("internal", "No changes.");
           return answer(changes);
         case "thread.send": {
           const p = params as SessionsMethods["thread.send"]["params"];
+          if (hold) await hold;
           if (refuseSend) throw new SessionsError("internal", refuseSend);
           sent.push(p);
           thread = { ...thread, updatedAt: Date.now() };
@@ -619,6 +788,21 @@ function makeClient(diff: string) {
     refuse(message: string | undefined) {
       refuseSend = message;
     },
+    failChanges(fail: boolean) {
+      failChanges = fail;
+    },
+    changesAsked: () => changesAsked,
+    /** Holds the next sends until the returned function is called. */
+    holdSends(): () => void {
+      let release = () => {};
+      hold = new Promise<void>((resolve) => {
+        release = () => {
+          hold = undefined;
+          resolve();
+        };
+      });
+      return release;
+    },
   };
 }
 
@@ -630,9 +814,9 @@ const views = importWithDocument(() =>
 );
 
 /** The thread and its Changes panel side by side, as the page lays them out. */
-async function mountPage(client: SessionsClient) {
+async function mountPage(client: SessionsClient, storage?: Storage) {
   const [{ ThreadView }, { ChangesPanel }] = await views;
-  const env = mountRadixDom();
+  const env = mountRadixDom({ storage });
   const store = createSessionsStore(client);
   await store.start();
   await store.openThread("t1");
@@ -741,12 +925,12 @@ async function commentOnLines(
 const SENT_BLOCK = [
   "Comments on lines of the diff (old: before the change, new: after it):",
   "",
-  "src/a.ts, new lines 2–3",
+  "1. `src/a.ts`, new lines 2–3",
   "````",
   "const b = 3;",
   'const c = "```";',
   "````",
-  "Use a constant here.",
+  "> Use a constant here.",
 ].join("\n");
 
 test("page: pick lines, comment, see the tray, and send: the message carries the comment after the text, and the comment goes", async () => {
@@ -948,11 +1132,11 @@ test("page: a comment whose lines changed is listed at the top of Changes and in
         "",
         "Comments on lines of the diff (old: before the change, new: after it):",
         "",
-        "src/a.ts, new line 2",
+        "1. `src/a.ts`, new line 2",
         "```",
         "const b = 30;",
         "```",
-        "Use a constant here.",
+        "> Use a constant here.",
       ].join("\n"),
     );
   } finally {
@@ -989,13 +1173,13 @@ test("page: a failed send keeps the comments; Send them as they were sends the o
         "",
         "Comments on lines of the diff (old: before the change, new: after it):",
         "",
-        "src/a.ts, new lines 2–3",
+        "1. `src/a.ts`, new lines 2–3",
         "Quoted from an earlier version of the diff: these lines have changed since.",
         "````",
         "const b = 3;",
         'const c = "```";',
         "````",
-        "Use a constant here.",
+        "> Use a constant here.",
       ].join("\n"),
     );
     assert.equal(threadComments("t1").length, 0);
@@ -1018,6 +1202,265 @@ test("page: a message over the limit with its comments says so and sends nothing
       `With its comments this message has ${total.toLocaleString("en")} characters; a message can have at most 20,000.`,
     );
     assert.equal(threadComments("t1").length, 1);
+  } finally {
+    await view.unmount();
+  }
+});
+
+/** What a text box holds: typed into (`value`), or as React first drew it (`defaultValue`). */
+function fieldValue(node: Fake | undefined): string | undefined {
+  const box = node as unknown as { value?: string; defaultValue?: string };
+  return box?.value ?? box?.defaultValue;
+}
+
+/** A diff of src/a.ts with a line added at the top: every new line one further down. */
+const SHIFTED_BODY = [
+  "@@ -1,3 +1,5 @@",
+  "+// header",
+  " const a = 1;",
+  "-const b = 2;",
+  "+const b = 3;",
+  '+const c = "```";',
+  " const d = 4;",
+];
+
+/** The agent changes the file and the panel reads the changes again. */
+async function changeDiff(
+  view: Awaited<ReturnType<typeof mountPage>>,
+  script: ReturnType<typeof makeClient>,
+  body: string[],
+) {
+  script.setDiff(gitFile("src/a.ts", body));
+  await act(async () => {
+    await view.store.loadChanges("t1");
+  });
+  await view.settle();
+}
+
+test("page: the diff changing while the box is open never changes the lines the comment was written for", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await view.click(view.byLabel("New line 2"));
+    await view.click(view.byLabel("New line 3"), { shiftKey: true });
+    await view.click(view.slot("comment-start"));
+    const box = view.byLabel("Comment on new lines 2–3");
+    await view.type(box, "Use a constant here.");
+
+    // The agent adds a line at the top: the rows picked now hold other lines.
+    await changeDiff(view, script, SHIFTED_BODY);
+    const still = view.byLabel("Comment on new lines 2–3");
+    assert.ok(still, "the box stays open, for the lines it was opened for");
+    assert.equal(fieldValue(still), "Use a constant here.");
+    // Its lines are marked where they are now.
+    assert.equal(attr(view.byLabel("New line 3"), "aria-pressed"), "true");
+    assert.equal(attr(view.byLabel("New line 4"), "aria-pressed"), "true");
+    assert.equal(attr(view.byLabel("New line 2"), "aria-pressed"), "false");
+
+    await view.click(view.slot("comment-save"));
+    const [saved] = threadComments("t1");
+    assert.deepEqual(
+      [saved.text, saved.quote, saved.start, saved.end, saved.moved],
+      [
+        "Use a constant here.",
+        ["const b = 3;", 'const c = "```";'],
+        3,
+        4,
+        true,
+      ],
+    );
+    assert.equal(view.slot("comment-editor"), undefined);
+
+    // Opened again, and the lines go before Save: the comment is saved detached, its text kept.
+    await view.click(view.byLabel("New line 1"));
+    await view.click(view.slot("comment-start"));
+    await view.type(view.byLabel("Comment on new line 1"), "And this one.");
+    await changeDiff(view, script, ["@@ -1 +1 @@", "-x", "+y"]);
+    await view.click(view.slot("comment-save"));
+    const second = threadComments("t1").find((c) => c.text === "And this one.");
+    assert.ok(second);
+    assert.deepEqual(
+      [second.detached, second.quote, second.start],
+      [true, ["// header"], 1],
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: a pick with no box open is cleared when its file's diff changes, and kept when it does not", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await view.click(view.byLabel("New line 2"));
+    assert.ok(view.slot("comment-pick-bar"));
+    // The same diff read again: the pick stays.
+    await changeDiff(view, script, A_BODY);
+    assert.match(textOf(view.slot("comment-pick-bar")), /new line 2/);
+
+    await changeDiff(view, script, SHIFTED_BODY);
+    assert.equal(view.slot("comment-pick-bar"), undefined);
+    assert.equal(
+      view.slots("line-pick").filter((n) => attr(n, "aria-pressed") === "true")
+        .length,
+      0,
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: Send reads the changes again, even with the panel closed, and asks first about a comment that lost its lines", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await commentOnLines(view, "Use a constant here.");
+    await act(async () => view.store.setChangesOpen("t1", false));
+    // The agent changes the file while the panel is closed: nothing reads it yet.
+    script.setDiff(gitFile("src/a.ts", ["@@ -1 +1 @@", "-x", "+y"]));
+    const before = script.changesAsked();
+    assert.equal(threadComments("t1")[0].detached, undefined);
+
+    await view.send("Please fix");
+    assert.equal(script.changesAsked(), before + 1, "Send read the changes");
+    assert.equal(script.sent.length, 0, "nothing went");
+    assert.equal(threadComments("t1")[0].detached, true);
+    assert.match(
+      textOf(view.slot("comment-ask")),
+      /1 comment lost its lines: reattach or remove it, or send it as it was\./,
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: when the read at Send fails, the comments go with their lines as they are", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await commentOnLines(view, "Use a constant here.");
+    script.failChanges(true);
+    await view.send("Please fix");
+    assert.equal(script.sent.length, 1);
+    assert.equal(script.sent[0].text, `Please fix\n\n${SENT_BLOCK}`);
+    assert.equal(threadComments("t1").length, 0);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: a comment storage refuses keeps its box open with its text and says it could not be kept; Edit and Attach here say so too", async () => {
+  const storage = refusingStorage();
+  storage.refuse = false;
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client, storage);
+  const notKept =
+    "Relay could not save the comment: this page’s storage is full or unavailable.";
+  try {
+    await view.click(view.byLabel("New line 2"));
+    await view.click(view.slot("comment-start"));
+    await view.type(view.byLabel("Comment on new line 2"), "Keep me.");
+    storage.refuse = true;
+    await view.click(view.slot("comment-save"));
+    const box = view.byLabel("Comment on new line 2");
+    assert.ok(box, "the box stays open");
+    assert.equal(fieldValue(box), "Keep me.");
+    assert.equal(textOf(view.slot("comment-not-kept")), notKept);
+    assert.equal(attr(view.slot("comment-not-kept"), "role"), "alert");
+    assert.equal(threadComments("t1").length, 0);
+
+    // Storage takes it again: Save keeps it.
+    storage.refuse = false;
+    await view.click(view.slot("comment-save"));
+    assert.equal(view.slot("comment-editor"), undefined);
+    assert.equal(threadComments("t1")[0].text, "Keep me.");
+
+    // Edit refused: the box stays with the new text.
+    await view.click(view.slot("comment-edit"));
+    await view.type(view.byLabel("Comment on new line 2"), "Better words.");
+    storage.refuse = true;
+    await view.click(view.slot("comment-save"));
+    assert.equal(
+      fieldValue(view.byLabel("Comment on new line 2")),
+      "Better words.",
+    );
+    assert.equal(textOf(view.slot("comment-not-kept")), notKept);
+    assert.equal(threadComments("t1")[0].text, "Keep me.");
+    await view.click(view.slot("comment-cancel"));
+
+    // Reattach refused: the pick stays and says so.
+    storage.refuse = false;
+    await changeDiff(view, script, ["@@ -1 +1 @@", "-x", "+y"]);
+    await view.click(view.slot("detached-reattach"));
+    await view.click(view.byLabel("New line 1"));
+    storage.refuse = true;
+    await view.click(view.slot("comment-attach"));
+    assert.ok(view.slot("comment-pick-bar"));
+    assert.equal(textOf(view.slot("comment-not-kept")), notKept);
+    assert.equal(threadComments("t1")[0].detached, true);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: a comment edited while its send is on its way stays, with its new text, for the next message", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await commentOnLines(view, "Use a constant here.");
+    const release = script.holdSends();
+    await view.send("Please fix");
+    assert.equal(script.sent.length, 0, "the send is on its way");
+    // The owner edits the comment meanwhile.
+    await view.click(view.slot("comment-edit"));
+    await view.type(
+      view.byLabel("Comment on new lines 2–3"),
+      "Use a named constant.",
+    );
+    await view.click(view.slot("comment-save"));
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    assert.equal(script.sent.length, 1);
+    assert.equal(script.sent[0].text, `Please fix\n\n${SENT_BLOCK}`);
+    const left = threadComments("t1");
+    assert.deepEqual(
+      left.map((c) => c.text),
+      ["Use a named constant."],
+    );
+    assert.ok(view.slot("comment-tray"), "it waits for the next message");
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: a comment whose box is open when its send is accepted keeps the text in the box as a new comment", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await commentOnLines(view, "Use a constant here.");
+    const release = script.holdSends();
+    await view.send("Please fix");
+    await view.click(view.slot("comment-edit"));
+    await view.type(
+      view.byLabel("Comment on new lines 2–3"),
+      "One more thought.",
+    );
+    // Accepted with the box still open: the sent comment goes, the box and its text stay.
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    assert.equal(script.sent.length, 1);
+    const box = view.byLabel("Comment on new lines 2–3");
+    assert.ok(box, "the box stays open");
+    assert.equal(fieldValue(box), "One more thought.");
+    await view.click(view.slot("comment-save"));
+    assert.deepEqual(
+      threadComments("t1").map((c) => [c.text, c.start, c.end]),
+      [["One more thought.", 2, 3]],
+    );
   } finally {
     await view.unmount();
   }

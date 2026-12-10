@@ -2288,6 +2288,7 @@ export default {
   "sessions.comments.moved": "이동됨",
   "sessions.comments.newLine": "새 {start}번 줄",
   "sessions.comments.newLines": "새 {start}–{end}번 줄",
+  "sessions.comments.notKept": "Relay가 코멘트를 저장하지 못했어요. 이 페이지의 저장 공간이 가득 찼거나 사용할 수 없어요.",
   "sessions.comments.oldLine": "이전 {start}번 줄",
   "sessions.comments.oldLines": "이전 {start}–{end}번 줄",
   "sessions.comments.pickNew": "새 {line}번 줄",

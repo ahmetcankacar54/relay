@@ -2290,6 +2290,7 @@ export default {
   "sessions.comments.moved": "已移动",
   "sessions.comments.newLine": "新第 {start} 行",
   "sessions.comments.newLines": "新第 {start}–{end} 行",
+  "sessions.comments.notKept": "Relay 无法保存评论：此页面的存储空间已满或不可用。",
   "sessions.comments.oldLine": "旧第 {start} 行",
   "sessions.comments.oldLines": "旧第 {start}–{end} 行",
   "sessions.comments.pickNew": "新第 {line} 行",

@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Verschoben",
   "sessions.comments.newLine": "neue Zeile {start}",
   "sessions.comments.newLines": "neue Zeilen {start}–{end}",
+  "sessions.comments.notKept": "Relay konnte den Kommentar nicht speichern: Der Speicher dieser Seite ist voll oder nicht verfügbar.",
   "sessions.comments.oldLine": "alte Zeile {start}",
   "sessions.comments.oldLines": "alte Zeilen {start}–{end}",
   "sessions.comments.pickNew": "Neue Zeile {line}",

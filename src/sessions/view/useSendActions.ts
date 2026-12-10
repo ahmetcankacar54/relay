@@ -61,6 +61,8 @@ export function useSendActions({
   const errorSeqRef = useRef(0);
   const [actionError, setActionError] = useState<ActionError>();
   const sendingRef = useRef(false);
+  /** Send is putting the message together (reading the changes for its comments). */
+  const composingRef = useRef(false);
   const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
   const [retryingFailure, setRetryingFailure] = useState(false);
@@ -230,12 +232,17 @@ export function useSendActions({
       return;
     }
     const attachments = images?.readyIds() ?? [];
+    if (composingRef.current || sendingRef.current) return;
     // The comments on lines go after the owner's text, as one block (alone when there is none).
-    const composed: ComposedMessage = comments?.compose(rawDraft.trim()) ?? {
-      kind: "send",
-      text: rawDraft.trim(),
-      ids: [],
-    };
+    let composed: ComposedMessage;
+    composingRef.current = true;
+    try {
+      composed = comments
+        ? await comments.compose(rawDraft.trim())
+        : { kind: "send", text: rawDraft.trim(), sent: [] };
+    } finally {
+      composingRef.current = false;
+    }
     if (composed.kind === "asked") return;
     if (composed.kind === "too-long") {
       setComposerError(composed.error);
@@ -247,8 +254,9 @@ export function useSendActions({
     if (!text) return;
     if (await sendOpenThreadMessage({ text, rawDraft, attachments })) {
       images?.sent(attachments);
-      // Accepted by the engine: the comments it carried go. A failed send keeps them.
-      if (composed.ids.length > 0) comments?.sent(composed.ids);
+      // Accepted by the engine: the comments it carried go (unless edited since). A failed send
+      // keeps them.
+      if (composed.sent.length > 0) comments?.sent(composed.sent);
     }
   }, [draft, images, comments, setComposerError, sendOpenThreadMessage]);
 

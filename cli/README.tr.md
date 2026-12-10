@@ -178,7 +178,7 @@ Bulduğu `relay`'in yolunu yazar; relay kurulu değilken kapalı kalır ve kurul
 | `relay reset-vault [--yes]` | Keychain anahtarı kaybolduysa kasayı baştan başlat. |
 
 Hesap adlarında büyük/küçük harf fark etmez. `İ`, `I` ve `ı` aynı harf sayılır. Adın ya da hesap
-kimliğinin tek bir hesaba uyan başı da yeterlidir.
+kimliğinin tek bir hesaba uyan başı da yeterlidir. Hesap kimliğinin tamamı her zaman o hesabı seçer.
 
 Bu seçenekler her komutta çalışır:
 - `--yes` (`-y`)

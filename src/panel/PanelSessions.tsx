@@ -13,7 +13,7 @@ import type {
 } from "../../shared/types";
 import { panelCard, panelEyebrow } from "./PanelActiveCard";
 
-/** How long the panel waits after a change before it reads the summary again. */
+/** During a burst of changes the panel reads the summary at most this often. */
 export const SUMMARY_REFETCH_MS = 150;
 
 type SummaryApi = Pick<
@@ -21,26 +21,44 @@ type SummaryApi = Pick<
   "sessionsSummary" | "onPanelVisibility" | "onSessionsSummaryChanged"
 >;
 
+/** Time and timers, so tests can drive them. */
+export interface SummaryClock {
+  now(): number;
+  setTimeout(run: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const systemClock: SummaryClock = {
+  now: () => Date.now(),
+  setTimeout: (run, ms) => globalThis.setTimeout(run, ms),
+  clearTimeout: (handle) =>
+    globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /**
  * The sessions summary as the app reads it: once when the panel's page loads, again each time
- * the panel is shown, and a moment after each change the app reports while it is shown (never
- * while it is hidden). An answer that comes after a newer request is dropped.
+ * the panel is shown, and on each change the app reports (it reports them only while the panel is
+ * open, so the page does not track whether it is shown). During a burst of changes it reads at
+ * most every `SUMMARY_REFETCH_MS`, with one read after the last change: a burst never puts the
+ * read off. An answer that comes after a newer request is dropped.
  */
 export function useSessionsSummary(
   api: SummaryApi,
+  clock: SummaryClock = systemClock,
 ): SessionsSummary | undefined {
   const [summary, setSummary] = useState<SessionsSummary>();
   useEffect(() => {
     let alive = true;
-    let shown = false;
     let asked = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastRead = Number.NEGATIVE_INFINITY;
+    let timer: unknown;
     const stop = () => {
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) clock.clearTimeout(timer);
       timer = undefined;
     };
     const read = () => {
       stop();
+      lastRead = clock.now();
       const request = ++asked;
       api.sessionsSummary().then(
         (next) => {
@@ -51,15 +69,16 @@ export function useSessionsSummary(
       );
     };
     read();
-    const offVisibility = api.onPanelVisibility((next) => {
-      shown = next;
-      if (next) read();
+    const offVisibility = api.onPanelVisibility((shown) => {
+      if (shown) read();
       else stop();
     });
     const offChanged = api.onSessionsSummaryChanged(() => {
-      if (!shown) return;
-      stop();
-      timer = setTimeout(read, SUMMARY_REFETCH_MS);
+      // A read is already due: it reads this change too.
+      if (timer !== undefined) return;
+      const wait = lastRead + SUMMARY_REFETCH_MS - clock.now();
+      if (wait <= 0) read();
+      else timer = clock.setTimeout(read, wait);
     });
     return () => {
       alive = false;
@@ -67,7 +86,7 @@ export function useSessionsSummary(
       offVisibility();
       offChanged();
     };
-  }, [api]);
+  }, [api, clock]);
   return summary;
 }
 

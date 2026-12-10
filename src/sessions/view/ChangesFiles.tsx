@@ -443,7 +443,7 @@ export function RepositoryChanges({
             const editor = comments?.editor;
             const ownsEditor =
               editor?.mode === "new"
-                ? comments?.selection?.fileKey === file.fileKey
+                ? editor.lines.path === file.fileKey
                 : editor?.mode === "edit" &&
                   fileComments.some((comment) => comment.id === editor.id);
             const selection =

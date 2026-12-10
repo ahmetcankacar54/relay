@@ -2291,6 +2291,7 @@ export default {
   "sessions.comments.moved": "Переміщено",
   "sessions.comments.newLine": "новий рядок {start}",
   "sessions.comments.newLines": "нові рядки {start}–{end}",
+  "sessions.comments.notKept": "Relay не вдалося зберегти коментар: сховище цієї сторінки заповнене або недоступне.",
   "sessions.comments.oldLine": "старий рядок {start}",
   "sessions.comments.oldLines": "старі рядки {start}–{end}",
   "sessions.comments.pickNew": "Новий рядок {line}",

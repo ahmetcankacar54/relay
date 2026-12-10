@@ -2282,6 +2282,7 @@
   "sessions.comments.moved": "Movido",
   "sessions.comments.newLine": "linha nova {start}",
   "sessions.comments.newLines": "linhas novas {start}–{end}",
+  "sessions.comments.notKept": "O Relay não conseguiu salvar o comentário: o armazenamento desta página está cheio ou indisponível.",
   "sessions.comments.oldLine": "linha antiga {start}",
   "sessions.comments.oldLines": "linhas antigas {start}–{end}",
   "sessions.comments.pickNew": "Linha nova {line}",

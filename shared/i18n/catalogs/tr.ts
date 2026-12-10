@@ -2284,6 +2284,7 @@ export default {
   "sessions.comments.moved": "Taşındı",
   "sessions.comments.newLine": "yeni satır {start}",
   "sessions.comments.newLines": "yeni satırlar {start}–{end}",
+  "sessions.comments.notKept": "Relay yorumu kaydedemedi: bu sayfanın depolama alanı dolu ya da kullanılamıyor.",
   "sessions.comments.oldLine": "eski satır {start}",
   "sessions.comments.oldLines": "eski satırlar {start}–{end}",
   "sessions.comments.pickNew": "Yeni satır {line}",
