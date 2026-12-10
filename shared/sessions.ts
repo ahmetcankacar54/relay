@@ -61,7 +61,8 @@ export interface Thread {
   notForPhones?: boolean;
   /** How many commands the thread's last turn left running in the background (a development
    * server, a watcher), as the agent last said: Codex reports them. Absent when none is known; the
-   * engine reads it again every 5 s while it is above 0, and `thread.stopCommands` ends them. */
+   * engine reads it again every 5 s while it is above 0 (a reading that fails keeps it, and the
+   * next one waits longer, up to 30 s), and `thread.stopCommands` ends them. */
   backgroundCommands?: number;
   /** Unix ms at which the thread continues by itself (`thread.continueAt`): the renewal of the
    * usage limit its last turn hit. A later message, Stop, the start of any turn, the thread's
@@ -519,8 +520,10 @@ export interface SessionsMethods {
    * Refused (`invalid`) unless that turn stopped at a limit naming its renewal ("This session did
    * not stop at a usage limit that says when it renews.") and something can run then ("Nothing in
    * this session waits to continue."). `full` with `messageId` confirms full access again for the
-   * waiting message that would run, as `thread.resume` does. A renewal already past continues at
-   * once. */
+   * waiting message that would run, as `thread.resume` does; that confirmation lasts as long as
+   * the continuation. At its time it runs exactly what would have run when it was asked for, once:
+   * when that message is gone or no longer next, nothing runs and a `continue-failed` notice says
+   * why. A renewal already past continues at once. */
   "thread.continueAt": {
     params: { id: string; full?: boolean; messageId?: string };
     result: { thread: Thread };
@@ -531,7 +534,9 @@ export interface SessionsMethods {
     result: { thread: Thread };
   };
   /** Ends the commands the thread's last turn left running; refused while a turn runs or waits
-   * ("A turn is running in this session. Stop it to end its commands."). */
+   * ("A turn is running in this session. Stop it to end its commands."), and `invalid` with one
+   * sentence when the agent could not end them without ending other sessions' work. No turn of the
+   * thread starts meanwhile: a message sent then waits. */
   "thread.stopCommands": {
     params: { id: string };
     result: Record<string, never>;

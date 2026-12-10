@@ -660,6 +660,9 @@ impl Provider for AntigravityProvider {
             external::IMPORT_MESSAGE_CHARS,
         )
         .ok_or_else(|| READ_FAILED_TEXT.to_owned())?;
+        // The transcript names no time for its messages (nor the listing a start): an imported
+        // thread is created and last active at the listing's last change, and its messages take
+        // that time (`engine::external::import_times`).
         Ok(said
             .into_iter()
             .map(|(role, text)| ExternalMessage {

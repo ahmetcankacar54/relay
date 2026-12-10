@@ -979,7 +979,9 @@ fn last(mut all: Vec<Said>, most: usize) -> Vec<Said> {
 
 /// What the user and the agent said in one turn, in order, each cut to `chars` characters.
 /// The commands, file changes, reasoning and the rest of a turn's items are not messages and
-/// are left out.
+/// are left out. Each is dated by when the turn started (its items name no time of their own),
+/// which is earlier than when the agent answered: an import takes the thread's last activity
+/// from the record's last change when that is later.
 fn messages(turn: &Value, chars: usize) -> Vec<Said> {
     let at = turn["startedAt"]
         .as_i64()

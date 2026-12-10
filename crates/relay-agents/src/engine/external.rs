@@ -151,9 +151,16 @@ fn history(
 
 /// The times of a thread brought in from elsewhere, from the agent's record, and of each of its
 /// items: created when the conversation started (the record's start, or its first message
-/// read, whichever is earlier), last active at its last message read (else when the record
-/// last changed). An item without a time of its own takes the time of the one before it (the
-/// first ones the thread's start); the notice is written `now`. With nothing known, `now`.
+/// read, whichever is earlier), last active at the later of its last message read and the
+/// record's last change. A message's time may be only when its turn started (Codex dates both
+/// the owner's and the agent's words of a turn by the turn's start), so it never makes the
+/// conversation look older than its record says. An item without a time of its own takes the
+/// time of the one before it (the first ones the thread's start); the notice is written `now`.
+/// With nothing known, `now`.
+///
+/// Antigravity gives no times on this path (neither the record's start nor its messages'): such a
+/// thread is created and last active at the record's last change, and every message takes that
+/// time.
 fn import_times(
     found: &ExternalSession,
     history: Vec<(ItemKind, Option<i64>)>,
@@ -169,8 +176,10 @@ fn import_times(
         .min()
         .or(listed(found.updated_at))
         .unwrap_or(now);
-    let updated = last
-        .or(listed(found.updated_at))
+    let updated = [last, listed(found.updated_at)]
+        .into_iter()
+        .flatten()
+        .max()
         .unwrap_or(created)
         .max(created);
     let mut before = created;
@@ -607,18 +616,30 @@ mod tests {
                 items.into_iter().map(|(_, at)| at).collect::<Vec<_>>(),
             )
         };
-        // Every message dated: created at the first, last active at the last; the notice now.
+        // Every message dated: created at the first, last active at the last when the record
+        // says no later change; the notice now.
         let dated = vec![
             timed(true, "a", Some(1_000)),
             timed(false, "b", Some(1_500)),
             timed(true, "c", Some(2_000)),
         ];
         assert_eq!(
-            times(&session(0, 3_000), dated.clone()),
+            times(&session(0, 1_800), dated.clone()),
             ((1_000, 2_000), vec![1_000, 1_500, 2_000, now])
         );
-        // The record's own start comes first when it is earlier than the first message read.
-        assert_eq!(times(&session(500, 3_000), dated).0, (500, 2_000));
+        // The record's own start comes first when it is earlier than the first message read, and
+        // its last change when it is later than the last message read.
+        assert_eq!(times(&session(500, 3_000), dated).0, (500, 3_000));
+        // A long turn: Codex dates both its messages by the turn's start, so they never make the
+        // conversation look older than its record's last change.
+        let one_turn = vec![
+            timed(true, "a", Some(1_000)),
+            timed(false, "b", Some(1_000)),
+        ];
+        assert_eq!(
+            times(&session(1_000, 5_000), one_turn),
+            ((1_000, 5_000), vec![1_000, 1_000, now])
+        );
         // A message without a time takes the one before it; the first ones the start.
         let gaps = vec![
             timed(true, "a", None),
@@ -626,7 +647,7 @@ mod tests {
             timed(true, "c", None),
         ];
         assert_eq!(
-            times(&session(800, 3_000), gaps),
+            times(&session(800, 1_200), gaps),
             ((800, 1_500), vec![800, 1_500, 1_500, now])
         );
         // No message dated (Antigravity): the record's last change for both.

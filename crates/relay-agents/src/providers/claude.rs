@@ -2570,17 +2570,78 @@ const MAX_TRANSCRIPT_LINE_BYTES: usize = 3 * 2 * 1024 * 1024;
 /// characters, with the time its record names (`timestamp`). The messages are the ones
 /// `relay_core::sessions::read_transcript_last` reads: the user's and the assistant's text, not
 /// meta or side-chain records. The transcript must still lie inside its profile, with no link on
-/// the way to it.
+/// the way to it, and be a regular file: the file read is the one that was checked
+/// ([`open_transcript`]), and at most [`MAX_TRANSCRIPT_BYTES`] of it are read, however it grows.
 fn transcript_last(
     session: &IndexedSession,
     limit: usize,
     max_chars: usize,
 ) -> Result<Vec<ExternalMessage>, relay_core::sessions::SessionError> {
-    assert_contained(&session.root, &session.file)?;
-    if std::fs::metadata(&session.file)?.len() > MAX_TRANSCRIPT_BYTES {
-        return Err(relay_core::sessions::SessionError::PreviewLimit);
+    let file = open_transcript(&session.root, &session.file)?;
+    transcript_messages(file, MAX_TRANSCRIPT_BYTES, limit, max_chars)
+}
+
+/// Opens transcript `file` of the profile at `root` for reading, never through a link at its last
+/// part (`O_NOFOLLOW`), and only when the opened file is a regular file that is the very file at
+/// `file`, checked to lie inside `root` with no link on the way after it was opened: its device
+/// and inode are those of the path's entry.
+fn open_transcript(
+    root: &Path,
+    file: &Path,
+) -> Result<std::fs::File, relay_core::sessions::SessionError> {
+    use relay_core::sessions::SessionError;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A link at the last part fails to open; a pipe never blocks the open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, std::fs::File::open(&session.file)?);
+    let opened = match options.open(file) {
+        Ok(opened) => opened,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(SessionError::SymbolicLink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    checked_transcript(root, file, opened)
+}
+
+/// `opened`, when it is a regular file and the very file at `file` (same device and inode),
+/// which lies inside `root` with no link on the way, as checked now.
+fn checked_transcript(
+    root: &Path,
+    file: &Path,
+    opened: std::fs::File,
+) -> Result<std::fs::File, relay_core::sessions::SessionError> {
+    use relay_core::fs_util::FileId;
+    use relay_core::sessions::SessionError;
+
+    if !opened.metadata()?.is_file() {
+        return Err(SessionError::UnsupportedRecord);
+    }
+    assert_contained(root, file)?;
+    if FileId::of_file(&opened)? != FileId::of_path(file)? {
+        return Err(SessionError::OutsideProfile);
+    }
+    Ok(opened)
+}
+
+/// The messages [`transcript_last`] keeps, read from `file`: at most `cap` bytes of it are read,
+/// and a transcript longer than that is [`PreviewLimit`], however long it was when it was opened.
+///
+/// [`PreviewLimit`]: relay_core::sessions::SessionError::PreviewLimit
+fn transcript_messages(
+    file: impl Read,
+    cap: u64,
+    limit: usize,
+    max_chars: usize,
+) -> Result<Vec<ExternalMessage>, relay_core::sessions::SessionError> {
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(cap.saturating_add(1)));
+    let mut total: u64 = 0;
     let mut messages = std::collections::VecDeque::new();
     let mut line = Vec::new();
     loop {
@@ -2591,6 +2652,10 @@ fn transcript_last(
         if read == 0 {
             break;
         }
+        total = total.saturating_add(read as u64);
+        if total > cap {
+            return Err(relay_core::sessions::SessionError::PreviewLimit);
+        }
         if line.len() > MAX_TRANSCRIPT_LINE_BYTES && !line.ends_with(b"\n") {
             // Too long: the rest of the line is skipped.
             let mut rest = Vec::new();
@@ -2599,6 +2664,10 @@ fn transcript_last(
                 let more = (&mut reader)
                     .take(MAX_TRANSCRIPT_LINE_BYTES as u64)
                     .read_until(b'\n', &mut rest)?;
+                total = total.saturating_add(more as u64);
+                if total > cap {
+                    return Err(relay_core::sessions::SessionError::PreviewLimit);
+                }
                 if more == 0 || rest.ends_with(b"\n") {
                     break;
                 }
@@ -2967,5 +3036,87 @@ mod tests {
         assert_eq!(bash(unsandboxed.clone()), pretty(&unsandboxed));
         let odd = json!({ "cmd": "ls" });
         assert_eq!(bash(odd.clone()), pretty(&odd));
+    }
+
+    /// A record line of a transcript, as Claude Code writes the owner's message.
+    fn owner_line(text: &str) -> String {
+        format!(
+            "{}\n",
+            json!({ "type": "user", "message": { "role": "user", "content": text } })
+        )
+    }
+
+    /// At most the cap is read from the opened file, even when it grows past it after it was
+    /// opened and checked: the cap is on the handle, not on the size seen before.
+    #[test]
+    fn a_transcript_that_grows_past_the_cap_after_it_was_opened_is_refused() {
+        use relay_core::sessions::SessionError;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("session.jsonl");
+        std::fs::write(&file, owner_line("hello")).unwrap();
+        let cap = 4096;
+
+        let opened = open_transcript(root.path(), &file).unwrap();
+        let read = transcript_messages(opened, cap, 10, 100).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].text, "hello");
+
+        let opened = open_transcript(root.path(), &file).unwrap();
+        // It grows after the open: many more records than the cap holds.
+        let mut more = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        for _ in 0..200 {
+            std::io::Write::write_all(&mut more, owner_line(&"x".repeat(100)).as_bytes()).unwrap();
+        }
+        drop(more);
+        assert!(std::fs::metadata(&file).unwrap().len() > cap);
+        assert!(matches!(
+            transcript_messages(opened, cap, 10, 100),
+            Err(SessionError::PreviewLimit)
+        ));
+        // A line longer than the cap, skipped in parts, is counted too.
+        let long = format!("{}\n", "y".repeat(MAX_TRANSCRIPT_LINE_BYTES * 2));
+        assert!(matches!(
+            transcript_messages(long.as_bytes(), cap, 10, 100),
+            Err(SessionError::PreviewLimit)
+        ));
+    }
+
+    /// A transcript that is a link (even one inside the profile), or not a regular file, is never
+    /// opened; one replaced after it was opened is not the file whose place was checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_irregular_or_replaced_transcript_is_never_read() {
+        use relay_core::sessions::SessionError;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real.jsonl");
+        std::fs::write(&real, owner_line("hello")).unwrap();
+        let link = root.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(
+            open_transcript(root.path(), &link),
+            Err(SessionError::SymbolicLink)
+        ));
+
+        let folder = root.path().join("folder.jsonl");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            open_transcript(root.path(), &folder),
+            Err(SessionError::UnsupportedRecord)
+        ));
+
+        // The file at the path is replaced between the open and the check.
+        let opened = std::fs::File::open(&real).unwrap();
+        let other = root.path().join("other.jsonl");
+        std::fs::write(&other, owner_line("elsewhere")).unwrap();
+        std::fs::rename(&other, &real).unwrap();
+        assert!(matches!(
+            checked_transcript(root.path(), &real, opened),
+            Err(SessionError::OutsideProfile)
+        ));
+        let opened = std::fs::File::open(&real).unwrap();
+        assert!(checked_transcript(root.path(), &real, opened).is_ok());
     }
 }

@@ -439,16 +439,20 @@ pub trait Provider: Send + Sync {
     fn forget_thread(&self, _native_id: &str) {}
     /// The commands the turns of thread `native_id` left running in the background, as the agent
     /// lists them now. Empty when there are none, when the agent keeps none between turns (the
-    /// default), or when it cannot be asked (nothing that held the thread runs any more). It never
-    /// starts anything to find out, and answers within a few seconds. Called outside the engine's
-    /// lock.
-    fn background_commands(&self, _native_id: &str) -> Vec<BackgroundCommand> {
-        Vec::new()
+    /// default), or when nothing that held the thread runs any more. `None` when they could not
+    /// be listed completely (an error, a refusal, or no answer in time, on any page): the engine
+    /// then keeps what it knew. It never starts anything to find out, and answers within a few
+    /// seconds. Called outside the engine's lock.
+    fn background_commands(&self, _native_id: &str) -> Option<Vec<BackgroundCommand>> {
+        Some(Vec::new())
     }
     /// Ends the commands the turns of thread `native_id` left running in the background (the
     /// owner's `thread.stopCommands`). Called outside the engine's lock, while no turn of the
-    /// thread runs; returns within a few seconds. Nothing by default.
-    fn stop_commands(&self, _native_id: &str) {}
+    /// thread runs or starts; returns within a few seconds. Never ends work of another thread: when
+    /// they cannot be ended without that, `Err` says so in one plain sentence. Nothing by default.
+    fn stop_commands(&self, _native_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Ends everything it started. Called once when the engine shuts down.
     fn shutdown(&self) {}
 }

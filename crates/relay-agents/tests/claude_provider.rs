@@ -2792,10 +2792,13 @@ fn an_imported_claude_session_keeps_its_account_and_continues_in_place() {
     assert_eq!(thread.account_name.as_deref(), Some("Work"));
     assert_eq!(thread.native_id.as_deref(), Some(ID_A));
     // The conversation's own times: created at its first message (earlier than the file, written
-    // just now), last active at its last; each message at its own, the notice now.
+    // just now), last active at the later of its last message and the file's last change (here
+    // the file, written after the messages' dates); each message at its own, the notice now.
+    let file_changed = listed["sessions"][0]["updatedAt"].as_i64().unwrap();
+    assert!(file_changed > written_ms(1));
     assert_eq!(
         (thread.created_at, thread.updated_at),
-        (written_ms(0), written_ms(1))
+        (written_ms(0), file_changed)
     );
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 10))

@@ -6,10 +6,11 @@
 //! engine: `relay:sessions-summary` (what needs the owner, as the app reads it) and
 //! `relay:sessions-open-thread` (the main window with that session open). The Sessions page's
 //! command palette has `relay:sessions-open-folder`, main window only: a project's folder, found
-//! by the project's id in the engine, opened in Finder (the file manager) or, on macOS, Terminal.
+//! by the project's id in the engine and checked by it, shown in Finder (the file manager) or, on
+//! macOS, opened in Terminal.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use relay_agents::api::ApiError;
@@ -28,7 +29,6 @@ const MAX_METHOD_LEN: usize = 64;
 const MAX_LINK_LEN: usize = 2048;
 /// A project id is the engine's (32 hexadecimal characters); anything longer names no project.
 const MAX_PROJECT_ID_LEN: usize = 64;
-const FOLDER_NOT_OPENED: &str = "Relay could not open the project folder.";
 const TERMINAL_NOT_OPENED: &str = "Relay could not open Terminal.";
 const TERMINAL_MAC_ONLY: &str = "Terminal can open the folder only on macOS.";
 /// What Terminal's shells get from Relay's environment, when it is set.
@@ -101,19 +101,36 @@ fn terminal_command(folder: &Path, var: impl Fn(&str) -> Option<OsString>) -> Co
     command
 }
 
-/// Opens a project's folder in Finder (the file manager elsewhere) or in Terminal.
+/// What the palette does with a project's folder, built before anything runs.
+#[derive(Debug)]
+enum FolderAction {
+    /// Show the folder in Finder (the file manager elsewhere), selected in the folder around it:
+    /// it is revealed, never opened, so a folder that is a package (an `.app`) never launches.
+    Reveal(PathBuf),
+    /// Run Terminal in the folder ([`terminal_command`]).
+    Terminal(Command),
+}
+
+/// The action for `app` on `folder`, the folder as the engine resolved and checked it.
+fn folder_action(
+    folder: PathBuf,
+    app: FolderApp,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> FolderAction {
+    match app {
+        FolderApp::Finder => FolderAction::Reveal(folder),
+        FolderApp::Terminal => FolderAction::Terminal(terminal_command(&folder, var)),
+    }
+}
+
+/// Shows a project's folder in Finder (the file manager elsewhere) or opens it in Terminal.
 fn sessions_open_folder(call: &Call) -> IpcResult {
     let (id, app) = open_folder_args(call, cfg!(target_os = "macos"))?;
     let folder = crate::services::sessions::project_folder(&id)?;
-    match app {
-        FolderApp::Finder => STATE
-            .shell()
-            .open_path(&folder)
-            .map_err(|_| FOLDER_NOT_OPENED.to_owned())?,
-        FolderApp::Terminal => {
-            let opened = terminal_command(&folder, |key| std::env::var_os(key))
-                .status()
-                .is_ok_and(|status| status.success());
+    match folder_action(folder, app, |key| std::env::var_os(key)) {
+        FolderAction::Reveal(folder) => STATE.shell().show_item_in_folder(&folder),
+        FolderAction::Terminal(mut command) => {
+            let opened = command.status().is_ok_and(|status| status.success());
             if !opened {
                 return Err(TERMINAL_NOT_OPENED.to_owned());
             }
@@ -408,6 +425,25 @@ mod tests {
         let written = format!("{command:?}");
         assert!(written.starts_with("env -i "), "{written}");
         assert!(!written.contains("from-relay"), "{written}");
+    }
+
+    /// Finder reveals the folder the engine checked, never opens it (a folder that is a package
+    /// would launch); Terminal gets the same folder. Built, not run.
+    #[test]
+    fn finder_reveals_the_checked_folder_and_terminal_opens_it() {
+        let folder = PathBuf::from("/Users/alice/Tools.app");
+        let none = |_: &str| None;
+        match folder_action(folder.clone(), FolderApp::Finder, none) {
+            FolderAction::Reveal(shown) => assert_eq!(shown, folder),
+            other => panic!("Finder must reveal the folder: {other:?}"),
+        }
+        match folder_action(folder, FolderApp::Terminal, none) {
+            FolderAction::Terminal(command) => {
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args, ["-a", "Terminal", "/Users/alice/Tools.app"]);
+            }
+            other => panic!("Terminal must run in the folder: {other:?}"),
+        }
     }
 
     #[test]

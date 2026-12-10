@@ -7,7 +7,9 @@ use relay_agents::model::{
     AccessMode, Agent, Failure, FailureClass, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
     Message, MessageState, NoticeLevel, Thread, ThreadState, TurnOptions, capped,
 };
-use relay_agents::store::{Imported, NewThread, Store, StoreError, TurnEnding};
+use relay_agents::store::{
+    Continuation, ContinueTarget, Imported, NewThread, Store, StoreError, TurnEnding,
+};
 use relay_core::process_lock::LockBy;
 use tempfile::tempdir;
 
@@ -162,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '9' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '10' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 9,
-                supported: 8
+                found: 10,
+                supported: 9
             }
         ),
         "unexpected error: {err:?}"
@@ -365,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "8");
+        assert_eq!(found, "9");
     }
 }
 
@@ -415,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "8");
+    assert_eq!(version, "9");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1441,6 +1443,18 @@ fn a_store_of_version_6_folds_its_search_text_again_by_the_one_rule() {
     );
 }
 
+/// A continuation a phone asked for that runs the waiting message `m-1` with full access
+/// confirmed.
+fn continuation(thread_id: &str) -> Continuation {
+    Continuation {
+        thread_id: thread_id.to_string(),
+        at: 1_750_000_600_000,
+        by: Some("phone-1".to_string()),
+        target: ContinueTarget::Waiting("m-1".to_string()),
+        full: true,
+    }
+}
+
 #[test]
 fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
     let tmp = tempdir().unwrap();
@@ -1454,12 +1468,15 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             .unwrap()
             .id
     };
-    // As version 7 kept a thread: without the three columns.
+    // As version 7 kept a thread: without the three columns, nor the three of version 9.
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute_batch(
         "ALTER TABLE threads DROP COLUMN background_commands;
          ALTER TABLE threads DROP COLUMN continue_at;
          ALTER TABLE threads DROP COLUMN continue_by;
+         ALTER TABLE threads DROP COLUMN continue_message;
+         ALTER TABLE threads DROP COLUMN continue_retry;
+         ALTER TABLE threads DROP COLUMN continue_full;
          UPDATE meta SET value = '7' WHERE key = 'schema_version';",
     )
     .unwrap();
@@ -1476,7 +1493,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
         let counted = store.set_background_commands(&thread_id, 2).unwrap();
         assert_eq!(counted.background_commands, 2);
         let waiting = store
-            .set_continuation(&thread_id, Some((1_750_000_600_000, Some("phone-1"))))
+            .set_continuation(&thread_id, Some(&continuation(&thread_id)))
             .unwrap();
         assert_eq!(waiting.continue_at, Some(1_750_000_600_000));
         let mut renamed = waiting.clone();
@@ -1493,17 +1510,17 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
         ));
     }
 
-    // The continuation survives a restart, with who asked for it; the commands ended with the
-    // agents' processes.
+    // The continuation survives a restart, with who asked for it and what it runs; the commands
+    // ended with the agents' processes.
     let store = open_test_store(&dir);
     store.recover().unwrap();
     assert_eq!(
         store.continuations().unwrap(),
-        vec![(
-            thread_id.clone(),
-            1_750_000_600_000,
-            Some("phone-1".to_string())
-        )]
+        vec![continuation(&thread_id)]
+    );
+    assert_eq!(
+        store.continuation(&thread_id).unwrap(),
+        Some(continuation(&thread_id))
     );
     let thread = store.thread(&thread_id).unwrap().unwrap();
     assert_eq!(thread.background_commands, 0);
@@ -1516,7 +1533,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "8");
+    assert_eq!(version, "9");
     drop(db);
 
     // A turn that starts takes both away, in the same step.
@@ -1595,4 +1612,110 @@ fn an_imported_thread_and_its_items_keep_the_times_given() {
         .map(|i| i.created_at)
         .collect();
     assert_eq!(read, vec![1_000, 3_000]);
+}
+
+#[test]
+fn a_continuation_that_sends_a_message_again_queues_it_and_runs_it_in_one_step() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(&dir);
+    let project = store.add_project(tmp.path().join("p")).unwrap();
+    let thread_id = store
+        .create_thread(new_thread(&project.id, Agent::Codex, "Limited"))
+        .unwrap()
+        .id;
+    let retry = Continuation {
+        thread_id: thread_id.clone(),
+        at: 1_750_000_600_000,
+        by: None,
+        target: ContinueTarget::Retry("m-failed".to_string()),
+        full: false,
+    };
+    store.set_continuation(&thread_id, Some(&retry)).unwrap();
+
+    // Another time, or another target, is not this continuation: nothing is written.
+    let again = sample_message("m-again", &thread_id, "go on", 0);
+    assert_eq!(
+        store
+            .take_retry_continuation(&thread_id, 1, "m-failed", again.clone())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .take_retry_continuation(&thread_id, retry.at, "m-other", again.clone())
+            .unwrap(),
+        None
+    );
+    assert!(store.queued(&thread_id).unwrap().is_empty());
+
+    // A failure inside the step leaves both as they were.
+    store.fail_steps_after(0, 1);
+    assert!(
+        store
+            .take_retry_continuation(&thread_id, retry.at, "m-failed", again.clone())
+            .is_err()
+    );
+    assert!(store.queued(&thread_id).unwrap().is_empty());
+    assert_eq!(store.continuation(&thread_id).unwrap(), Some(retry.clone()));
+
+    // The message is queued, and the continuation runs it from then on: a restart runs it once.
+    let queued = store
+        .take_retry_continuation(&thread_id, retry.at, "m-failed", again)
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.id, "m-again");
+    drop(store);
+    let store = open_test_store(&dir);
+    assert_eq!(
+        store
+            .queued(&thread_id)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["m-again"]
+    );
+    assert_eq!(
+        store.continuation(&thread_id).unwrap(),
+        Some(Continuation {
+            target: ContinueTarget::Waiting("m-again".to_string()),
+            ..retry
+        })
+    );
+}
+
+#[test]
+fn a_continuation_kept_by_version_8_says_nothing_of_what_it_runs_and_is_taken_away() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let thread_id = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Old thread"))
+            .unwrap()
+            .id
+    };
+    // As version 8 kept a continuation: a time and who asked, nothing of what it runs.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN continue_message;
+         ALTER TABLE threads DROP COLUMN continue_retry;
+         ALTER TABLE threads DROP COLUMN continue_full;
+         UPDATE meta SET value = '8' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE threads SET continue_at = 1750000600000, continue_by = 'phone-1' WHERE id = ?1",
+        [&thread_id],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    assert!(store.continuations().unwrap().is_empty());
+    assert_eq!(store.thread(&thread_id).unwrap().unwrap().continue_at, None);
 }

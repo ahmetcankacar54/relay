@@ -470,9 +470,7 @@ impl Engine {
             load_visible_thread(&core, caller, thread_id)?;
 
             core.removing.insert(thread_id.to_owned());
-            if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
-                core.wait_queue.remove(pos);
-            }
+            core.unwait(thread_id);
             super::messages::halt_full(&mut core, thread_id);
 
             let stop_grace = core.stop_grace;

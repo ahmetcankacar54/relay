@@ -44,15 +44,19 @@ pub use attachments::{
     ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
-pub use commands::{COMMANDS_EVERY, COMMANDS_TURN_RUNNING_TEXT};
+pub use commands::{
+    COMMANDS_BACKOFF_MAX, COMMANDS_EVERY, COMMANDS_NOT_ENDED_TEXT, COMMANDS_READS_AT_ONCE,
+    COMMANDS_TURN_RUNNING_TEXT,
+};
 pub use continuation::{
-    CONTINUE_CHECK_EVERY, CONTINUE_FAILED_CODE, CONTINUE_FAILED_TEXT, NOT_AT_LIMIT_TEXT,
+    CONTINUE_BUSY_TEXT, CONTINUE_CHECK_EVERY, CONTINUE_FAILED_CODE, CONTINUE_FAILED_TEXT,
+    CONTINUE_GONE_TEXT, CONTINUE_NOT_NEXT_TEXT, CONTINUE_RETRY_GONE_TEXT, NOT_AT_LIMIT_TEXT,
     NOTHING_TO_CONTINUE_TEXT,
 };
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
 pub use messages::{
-    HELD_FULL_CONFIRMED_TEXT, HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_UNCHECKED_TEXT,
-    SENDER_GONE_TEXT,
+    HELD_FULL_CONFIRMED_TEXT, HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_RESUMER_TEXT,
+    HELD_UNCHECKED_TEXT, SENDER_GONE_TEXT,
 };
 pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
@@ -222,6 +226,19 @@ pub struct ThreadPatch {
     pub not_for_phones: Option<bool>,
 }
 
+/// A thread that waits for a free slot ([`MAX_RUNNING`]) or for `thread.stopCommands` to end its
+/// commands, and who asked for its run.
+pub(super) struct Waiting {
+    pub(super) thread_id: String,
+    /// Who asked for the run (`thread.resume`, a send, a continuation): their rights are asked
+    /// again when it would start. `None`: nobody in particular (the thread's queue going on after
+    /// a completed turn).
+    pub(super) by: Option<Caller>,
+    /// The time of the continuation this run is, when it is one ([`continuation`]): it starts
+    /// only the message that continuation runs, and only while it is still there.
+    pub(super) continuation: Option<i64>,
+}
+
 pub(crate) struct StateSnapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
@@ -315,7 +332,7 @@ struct Core {
     /// Providers [`Engine::set_provider`] replaced while workers still ran on them, with their
     /// agent: each is shut down once its last worker has returned.
     retiring: Vec<(Agent, Arc<dyn Provider>)>,
-    wait_queue: VecDeque<String>,
+    wait_queue: VecDeque<Waiting>,
     /// By thread, the waiting messages that ask for full access and may start without a new
     /// confirmation: the owner chose full access for them when sending, or confirmed it again,
     /// and their queue has not halted since (`messages::halt_full`). Kept in memory only: after
@@ -360,7 +377,7 @@ impl Core {
             .continuations()
             .unwrap_or_default()
             .into_iter()
-            .map(|(id, at, _)| (id, at))
+            .map(|c| (c.thread_id, c.at))
             .collect();
         Self {
             epoch: new_id(),
@@ -425,6 +442,44 @@ impl Core {
         self.device_rights
             .as_ref()
             .is_some_and(|rights| rights.known())
+    }
+
+    /// Whether thread `thread_id` waits for a free slot.
+    pub(super) fn is_waiting(&self, thread_id: &str) -> bool {
+        self.wait_queue.iter().any(|w| w.thread_id == thread_id)
+    }
+
+    /// Thread `thread_id` no longer waits for a free slot: its wait, when it had one.
+    pub(super) fn unwait(&mut self, thread_id: &str) -> Option<Waiting> {
+        let pos = self
+            .wait_queue
+            .iter()
+            .position(|w| w.thread_id == thread_id)?;
+        self.wait_queue.remove(pos)
+    }
+
+    /// Thread `thread_id` waits for a free slot, last, as `by` asked (see [`Waiting`]); a thread
+    /// that waits already keeps its place.
+    pub(super) fn wait_for_slot(
+        &mut self,
+        thread_id: &str,
+        by: Option<Caller>,
+        continuation: Option<i64>,
+    ) {
+        if self.is_waiting(thread_id) {
+            return;
+        }
+        self.wait_queue.push_back(Waiting {
+            thread_id: thread_id.to_owned(),
+            by,
+            continuation,
+        });
+    }
+
+    /// Whether a turn of thread `thread_id` may start now: a slot is free and no
+    /// `thread.stopCommands` ends its commands ([`commands`]).
+    pub(super) fn may_start_now(&self, thread_id: &str) -> bool {
+        self.running.len() < MAX_RUNNING && !self.commands.ending(thread_id)
     }
 
     fn store(&self) -> Result<&Store, EngineError> {

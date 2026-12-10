@@ -47,7 +47,8 @@ fn process_alive(pid: &str) -> bool {
 /// their own, kept as the thread's background terminals, as the real server does: a
 /// `turn/interrupt` does not end them, `thread/backgroundTerminals/clean` does, and so does a
 /// SIGTERM to the server (a SIGKILL would leave them behind). Each one's PID is appended to
-/// `bg.pids` in the log's folder. A `clean-mode` file there makes the clean `refuse` or `hang`;
+/// `bg.pids` in the log's folder. A `clean-mode` file there makes the clean `refuse` (and the
+/// list), `hang`, or `refuse-clean` alone, or the list alone (`refuse-list`);
 /// a `release` file there completes the turns that `hold` keeps open.
 const STANDIN_SERVER: &str = r#"#!/usr/bin/env python3
 import json
@@ -216,7 +217,7 @@ while True:
 
     if method == "thread/backgroundTerminals/clean":
         mode = clean_mode()
-        if mode == "refuse":
+        if mode in ("refuse", "refuse-clean"):
             send({"id": req_id, "error": {"code": -32600, "message": "thread/backgroundTerminals/clean requires experimentalApi capability"}})
             continue
         if mode == "hang":
@@ -230,7 +231,7 @@ while True:
         continue
 
     if method == "thread/backgroundTerminals/list":
-        if clean_mode() == "refuse":
+        if clean_mode() in ("refuse", "refuse-list"):
             send({"id": req_id, "error": {"code": -32600, "message": "thread/backgroundTerminals/list requires experimentalApi capability"}})
             continue
         tid = params.get("threadId", "")
@@ -2736,7 +2737,8 @@ impl Harness {
         self.log.parent().unwrap().to_path_buf()
     }
 
-    /// `refuse` or `hang` makes the stand-in's `thread/backgroundTerminals/clean` fail.
+    /// `refuse` or `hang` makes the stand-in's `thread/backgroundTerminals/clean` fail (`refuse`
+    /// its list too); `refuse-clean` the clean alone, `refuse-list` the list alone.
     fn set_clean_mode(&self, mode: &str) {
         std::fs::write(self.root().join("clean-mode"), mode).unwrap();
     }
@@ -2954,7 +2956,13 @@ fn a_turn_that_ends_by_itself_cleans_nothing_and_forget_thread_ends_what_it_left
     });
     assert!(process_alive(&h.pids()[0]));
 
-    // When the clean is refused and no turn runs, the server is closed, which ends the command.
+    // When the clean is refused and no other work is on the server (no turn runs, and the other
+    // threads it holds were listed with no command left), the server is closed, which ends the
+    // command. A thread never listed may have some: it keeps the server.
+    assert_eq!(
+        provider.background_commands("codex-thread-1"),
+        Some(Vec::new())
+    );
     h.set_clean_mode("refuse");
     let sink2 = RecordingSink::new();
     assert_eq!(
@@ -3019,7 +3027,7 @@ fn a_refused_clean_with_no_other_turn_closes_the_server_and_the_next_turn_resume
 }
 
 #[test]
-fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server_after_it() {
+fn a_refused_clean_while_another_turn_runs_leaves_the_server_and_its_work_alone() {
     let h = Harness::new();
     let _reap = Reaper(&h);
     h.set_clean_mode("refuse");
@@ -3072,7 +3080,8 @@ fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server
             .any(|m| m["method"] == "turn/interrupt" && m["params"]["threadId"] != native.as_str())
     );
 
-    // When it completes, the server is closed, and the command with it.
+    // When it completes, the server is not closed after it: what the other thread may have left
+    // running goes on.
     h.release_held();
     assert_eq!(
         done_rx
@@ -3081,14 +3090,12 @@ fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server
         TurnEnd::Completed
     );
     other.join().unwrap();
-    wait_for("the server to end", Duration::from_secs(5), || {
-        !process_alive(&server)
-    });
-    wait_for("the command to end", Duration::from_secs(5), || {
-        !process_alive(&bg)
-    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(process_alive(&server));
+    assert!(process_alive(&bg));
 
-    // The stopped thread's next message starts a new server and resumes it.
+    // The stopped thread's next message runs on the same server, which ends the command when
+    // asked again.
     h.set_clean_mode("");
     assert_eq!(
         provider.run_turn(
@@ -3098,12 +3105,79 @@ fn a_refused_clean_while_another_turn_runs_leaves_it_alone_and_closes_the_server
         ),
         TurnEnd::Completed
     );
-    assert_eq!(h.pids().len(), 2);
+    assert_eq!(h.pids().len(), 1);
+    assert_eq!(provider.stop_commands(&native), Ok(()));
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg)
+    });
+    provider.shutdown();
+}
+
+/// A clean that fails never closes the server while another thread on it left commands running,
+/// as last listed: neither after a stopped turn nor on `thread.stopCommands`, which says so.
+#[test]
+fn a_failed_clean_never_ends_the_commands_another_thread_left_running() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+
+    // Another thread left a command running, and it was listed.
+    let other = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("leave-cmd", None, AccessMode::Read),
+            &other,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let other_native = native_of(&other);
+    assert_eq!(
+        provider.background_commands(&other_native).map(|c| c.len()),
+        Some(1)
+    );
+    let other_bg = h.bg_pids()[0].clone();
+
+    // A turn stopped while its command runs, whose clean is refused: the server stays.
+    h.set_clean_mode("refuse-clean");
+    let stop = Stop::new();
+    let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
+    let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
+    assert_eq!(end, TurnEnd::Interrupted);
+    let native = native_of(&sink);
+    assert_eq!(stop_left_running_notices(&sink).len(), 1);
+    let server = h.pids()[0].clone();
+    thread::sleep(Duration::from_millis(300));
+    assert!(process_alive(&server));
+    assert!(process_alive(&other_bg));
+
+    // Ending its commands on request fails the same way, and says so in one sentence.
+    assert_eq!(
+        provider.stop_commands(&native),
+        Err("Relay could not end the commands this session left running in Codex.".to_owned())
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(process_alive(&server));
+    assert!(process_alive(&other_bg));
+    assert_eq!(h.pids().len(), 1);
+
+    // Once the other thread's commands are gone (listed as none), a failed clean may close the
+    // server: no other work is on it.
+    h.set_clean_mode("");
+    assert_eq!(provider.stop_commands(&other_native), Ok(()));
+    wait_for("the other command to end", Duration::from_secs(5), || {
+        !process_alive(&other_bg)
+    });
+    h.set_clean_mode("refuse-clean");
+    assert_eq!(provider.stop_commands(&native), Ok(()));
+    wait_for("the server to end", Duration::from_secs(5), || {
+        !process_alive(&server)
+    });
     provider.shutdown();
 }
 
 #[test]
-fn a_server_taken_out_of_use_is_still_found_by_forget_and_by_shutdown() {
+fn a_server_left_running_after_a_refused_clean_is_found_by_forget_and_by_shutdown() {
     let h = Harness::new();
     let _reap = Reaper(&h);
     h.set_clean_mode("refuse");
@@ -3129,7 +3203,7 @@ fn a_server_taken_out_of_use_is_still_found_by_forget_and_by_shutdown() {
         .recv_timeout(WAIT)
         .expect("the other turn never ran");
 
-    // A stopped turn whose clean is refused takes the server out of use, its command running.
+    // A stopped turn whose clean is refused leaves the server running, with its command.
     let stop = Stop::new();
     let sink = stop_at_command(&stop, Arc::new(Mutex::new(None)));
     let end = provider.run_turn(&h.request("run-cmd", None, AccessMode::Read), &sink, &stop);
@@ -3603,9 +3677,14 @@ fn an_imported_codex_session_continues_in_place_on_the_next_message() {
         .clone();
     let thread: Thread = serde_json::from_value(thread).unwrap();
     assert_eq!(thread.title, "Started in a terminal");
-    // The conversation's own times: created when Codex says (900 s), last active at the start of
-    // its last turn (1001 s); its messages at the start of their turns, the notice now.
-    assert_eq!((thread.created_at, thread.updated_at), (900_000, 1_001_000));
+    // The conversation's own times: created when Codex says (900 s), last active when Codex last
+    // changed it (an hour ago), which is later than the start of its last turn (1001 s): a long
+    // turn never looks as if it ended when it started. Its messages at the start of their turns,
+    // the notice now.
+    assert_eq!(
+        (thread.created_at, thread.updated_at),
+        (900_000, (now - 3_600) * 1000)
+    );
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 50))
         .unwrap();
@@ -3781,29 +3860,28 @@ fn the_commands_a_turn_left_running_are_listed_and_ended_on_request() {
     let native = native_of(&sink);
     assert_eq!(
         provider.background_commands(&native),
-        vec![BackgroundCommand {
+        Some(vec![BackgroundCommand {
             command: "sleep 60".to_owned(),
             cwd: "/tmp".to_owned(),
-        }]
+        }])
     );
     assert_eq!(h.lists().len(), 1);
     assert_eq!(h.lists()[0]["params"]["threadId"], native.as_str());
     // A thread the server never held is not asked about.
-    assert!(
-        provider
-            .background_commands("codex-thread-unknown")
-            .is_empty()
+    assert_eq!(
+        provider.background_commands("codex-thread-unknown"),
+        Some(Vec::new())
     );
     assert_eq!(h.lists().len(), 1);
 
     // Ending them on request: one clean, the command is gone, the server stays.
-    provider.stop_commands(&native);
+    assert_eq!(provider.stop_commands(&native), Ok(()));
     assert_eq!(h.cleans().len(), 1);
     let bg = h.bg_pids();
     wait_for("the command to end", Duration::from_secs(5), || {
         !process_alive(&bg[0])
     });
-    assert!(provider.background_commands(&native).is_empty());
+    assert_eq!(provider.background_commands(&native), Some(Vec::new()));
     assert!(process_alive(&h.pids()[0]));
 
     // One that ends by itself leaves the list.
@@ -3817,14 +3895,17 @@ fn the_commands_a_turn_left_running_are_listed_and_ended_on_request() {
         TurnEnd::Completed
     );
     let short_native = native_of(&short);
-    assert_eq!(provider.background_commands(&short_native).len(), 1);
+    assert_eq!(
+        provider.background_commands(&short_native).map(|c| c.len()),
+        Some(1)
+    );
     wait_for(
         "the command to end by itself",
         Duration::from_secs(5),
-        || provider.background_commands(&short_native).is_empty(),
+        || provider.background_commands(&short_native) == Some(Vec::new()),
     );
 
-    // A server that refuses to list them runs none, as far as Relay can tell.
+    // A server that refuses to list them gives no list: what was known stays.
     let left = RecordingSink::new();
     provider.run_turn(
         &h.request("leave-cmd", None, AccessMode::Read),
@@ -3832,7 +3913,7 @@ fn the_commands_a_turn_left_running_are_listed_and_ended_on_request() {
         &Stop::new(),
     );
     h.set_clean_mode("refuse");
-    assert!(provider.background_commands(&native_of(&left)).is_empty());
+    assert_eq!(provider.background_commands(&native_of(&left)), None);
     provider.shutdown();
 }
 
