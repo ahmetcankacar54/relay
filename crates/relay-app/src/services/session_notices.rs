@@ -544,6 +544,8 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             not_for_phones: false,
+            background_commands: 0,
+            continue_at: None,
         }
     }
 
