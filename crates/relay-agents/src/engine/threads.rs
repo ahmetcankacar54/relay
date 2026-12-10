@@ -530,6 +530,7 @@ impl Engine {
             };
             core.fallback_titles.remove(thread_id);
             core.held_said.remove(thread_id);
+            core.continuations.remove(thread_id);
             let devices_saw_it = core.forget_on_phone(thread_id);
             core.emit_op(
                 Op::ThreadRemove {

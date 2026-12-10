@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, FileDiff, ItemKind,
-    ItemStatus, Limits, Model, Thread, TurnOptions, TurnUsage,
+    Agent, AppendField, ApprovalChoice, ApprovalOption, BackgroundCommand, Capabilities, Failure,
+    FileDiff, ItemKind, ItemStatus, Limits, Model, Thread, TurnOptions, TurnUsage,
 };
 
 pub use crate::model::AccountInfo;
@@ -353,6 +353,9 @@ pub struct ExternalSession {
     pub title: String,
     /// Unix ms; 0 when the agent does not say.
     pub updated_at: i64,
+    /// Unix ms it started (its first message, or the creation of the file that keeps it); 0 when
+    /// the agent does not say.
+    pub created_at: i64,
     /// Claude only: the Relay account whose profile keeps it.
     pub account_id: Option<String>,
     pub account_name: Option<String>,
@@ -434,6 +437,18 @@ pub trait Provider: Send + Sync {
     /// or commands its turns left running. Called with the thread's native id once its turn has
     /// ended, outside the engine's lock; the engine does not wait for it beyond a short limit.
     fn forget_thread(&self, _native_id: &str) {}
+    /// The commands the turns of thread `native_id` left running in the background, as the agent
+    /// lists them now. Empty when there are none, when the agent keeps none between turns (the
+    /// default), or when it cannot be asked (nothing that held the thread runs any more). It never
+    /// starts anything to find out, and answers within a few seconds. Called outside the engine's
+    /// lock.
+    fn background_commands(&self, _native_id: &str) -> Vec<BackgroundCommand> {
+        Vec::new()
+    }
+    /// Ends the commands the turns of thread `native_id` left running in the background (the
+    /// owner's `thread.stopCommands`). Called outside the engine's lock, while no turn of the
+    /// thread runs; returns within a few seconds. Nothing by default.
+    fn stop_commands(&self, _native_id: &str) {}
     /// Ends everything it started. Called once when the engine shuts down.
     fn shutdown(&self) {}
 }

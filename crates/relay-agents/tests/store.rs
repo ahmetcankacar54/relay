@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '9' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 8,
-                supported: 7
+                found: 9,
+                supported: 8
             }
         ),
         "unexpected error: {err:?}"
@@ -365,7 +365,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "7");
+        assert_eq!(found, "8");
     }
 }
 
@@ -415,7 +415,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "7");
+    assert_eq!(version, "8");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1439,4 +1439,160 @@ fn a_store_of_version_6_folds_its_search_text_again_by_the_one_rule() {
             .messages
             .is_empty()
     );
+}
+
+#[test]
+fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let thread_id = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Old thread"))
+            .unwrap()
+            .id
+    };
+    // As version 7 kept a thread: without the three columns.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN background_commands;
+         ALTER TABLE threads DROP COLUMN continue_at;
+         ALTER TABLE threads DROP COLUMN continue_by;
+         UPDATE meta SET value = '7' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    {
+        let store = open_test_store(&dir);
+        let thread = store.thread(&thread_id).unwrap().unwrap();
+        assert_eq!(thread.background_commands, 0);
+        assert_eq!(thread.continue_at, None);
+        assert!(store.continuations().unwrap().is_empty());
+
+        // Each is kept by its own setter; saving the thread changes neither.
+        let counted = store.set_background_commands(&thread_id, 2).unwrap();
+        assert_eq!(counted.background_commands, 2);
+        let waiting = store
+            .set_continuation(&thread_id, Some((1_750_000_600_000, Some("phone-1"))))
+            .unwrap();
+        assert_eq!(waiting.continue_at, Some(1_750_000_600_000));
+        let mut renamed = waiting.clone();
+        renamed.title = "Renamed".to_string();
+        renamed.background_commands = 0;
+        renamed.continue_at = None;
+        let saved = store.save_thread(&renamed).unwrap();
+        assert_eq!(saved.title, "Renamed");
+        assert_eq!(saved.background_commands, 2);
+        assert_eq!(saved.continue_at, Some(1_750_000_600_000));
+        assert!(matches!(
+            store.set_continuation("missing", None),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    // The continuation survives a restart, with who asked for it; the commands ended with the
+    // agents' processes.
+    let store = open_test_store(&dir);
+    store.recover().unwrap();
+    assert_eq!(
+        store.continuations().unwrap(),
+        vec![(
+            thread_id.clone(),
+            1_750_000_600_000,
+            Some("phone-1".to_string())
+        )]
+    );
+    let thread = store.thread(&thread_id).unwrap().unwrap();
+    assert_eq!(thread.background_commands, 0);
+    assert_eq!(thread.continue_at, Some(1_750_000_600_000));
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    let version: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "8");
+    drop(db);
+
+    // A turn that starts takes both away, in the same step.
+    store
+        .enqueue(sample_message("m-1", &thread_id, "go on", 1))
+        .unwrap();
+    store.set_background_commands(&thread_id, 1).unwrap();
+    let mut running = thread.clone();
+    running.state = ThreadState::Running;
+    running.turn = 1;
+    let started = store
+        .start_turn(
+            &running,
+            "m-1",
+            ItemKind::UserMessage {
+                text: "go on".to_string(),
+                attachments: vec![],
+                client_msg_id: Some("m-1".to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(started.thread.continue_at, None);
+    assert_eq!(started.thread.background_commands, 0);
+    assert!(store.continuations().unwrap().is_empty());
+    assert_eq!(
+        store.last_started(&thread_id).unwrap().map(|m| m.id),
+        Some("m-1".to_string())
+    );
+}
+
+#[test]
+fn an_imported_thread_and_its_items_keep_the_times_given() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(&tmp.path().join("store"));
+    let project = store.add_project(tmp.path().join("p")).unwrap();
+    let mut new = new_thread(&project.id, Agent::Codex, "Elsewhere");
+    new.account_id = None;
+    new.account_name = None;
+    new.native_id = Some("codex-1".to_string());
+    let imported = store
+        .import_thread_at(
+            new,
+            (1_000, 3_000),
+            vec![
+                (
+                    ItemKind::UserMessage {
+                        text: "first".to_string(),
+                        attachments: vec![],
+                        client_msg_id: None,
+                    },
+                    1_000,
+                ),
+                (
+                    ItemKind::AssistantMessage {
+                        text: "second".to_string(),
+                        truncated: false,
+                    },
+                    3_000,
+                ),
+            ],
+        )
+        .unwrap();
+    let Imported::Created { thread, items } = imported else {
+        panic!("not created");
+    };
+    assert_eq!((thread.created_at, thread.updated_at), (1_000, 3_000));
+    let stored = store.thread(&thread.id).unwrap().unwrap();
+    assert_eq!((stored.created_at, stored.updated_at), (1_000, 3_000));
+    let times: Vec<(i64, i64)> = items.iter().map(|i| (i.created_at, i.updated_at)).collect();
+    assert_eq!(times, vec![(1_000, 1_000), (3_000, 3_000)]);
+    let read: Vec<i64> = store
+        .items(&thread.id, None, 10)
+        .unwrap()
+        .iter()
+        .map(|i| i.created_at)
+        .collect();
+    assert_eq!(read, vec![1_000, 3_000]);
 }

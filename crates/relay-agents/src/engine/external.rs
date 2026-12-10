@@ -102,10 +102,14 @@ pub(super) fn import_access(caps: &Capabilities) -> AccessMode {
         .unwrap_or(AccessMode::Ask)
 }
 
-/// The items of an imported thread's history: its messages, oldest first, each capped as an
-/// item is (an empty one is left out), then the notice. With no messages read, only the notice
-/// that says so.
-fn history(agent: Agent, messages: Result<Vec<ExternalMessage>, String>) -> Vec<ItemKind> {
+/// The items of an imported thread's history, each with the time the agent's record gives it
+/// (Unix ms, when it does): its messages, oldest first, each capped as an item is (an empty one
+/// is left out), then the notice (no time: it is written now). With no messages read, only the
+/// notice that says so.
+fn history(
+    agent: Agent,
+    messages: Result<Vec<ExternalMessage>, String>,
+) -> Vec<(ItemKind, Option<i64>)> {
     let mut items = Vec::new();
     let notice = match messages {
         Ok(messages) => {
@@ -115,15 +119,19 @@ fn history(agent: Agent, messages: Result<Vec<ExternalMessage>, String>) -> Vec<
                     continue;
                 }
                 let (text, truncated) = capped(&message.text, MAX_TEXT);
-                items.push(if message.from_owner {
-                    ItemKind::UserMessage {
-                        text,
-                        attachments: Vec::new(),
-                        client_msg_id: None,
-                    }
-                } else {
-                    ItemKind::AssistantMessage { text, truncated }
-                });
+                let at = message.at.filter(|at| *at > 0);
+                items.push((
+                    if message.from_owner {
+                        ItemKind::UserMessage {
+                            text,
+                            attachments: Vec::new(),
+                            client_msg_id: None,
+                        }
+                    } else {
+                        ItemKind::AssistantMessage { text, truncated }
+                    },
+                    at,
+                ));
             }
             ItemKind::Notice {
                 level: NoticeLevel::Info,
@@ -137,8 +145,48 @@ fn history(agent: Agent, messages: Result<Vec<ExternalMessage>, String>) -> Vec<
             text: imported_unread_text(agent),
         },
     };
-    items.push(notice);
+    items.push((notice, None));
     items
+}
+
+/// The times of a thread brought in from elsewhere, from the agent's record, and of each of its
+/// items: created when the conversation started (the record's start, or its first message
+/// read, whichever is earlier), last active at its last message read (else when the record
+/// last changed). An item without a time of its own takes the time of the one before it (the
+/// first ones the thread's start); the notice is written `now`. With nothing known, `now`.
+fn import_times(
+    found: &ExternalSession,
+    history: Vec<(ItemKind, Option<i64>)>,
+    now: i64,
+) -> ((i64, i64), Vec<(ItemKind, i64)>) {
+    let messages = history.len().saturating_sub(1);
+    let first = history.iter().take(messages).find_map(|(_, at)| *at);
+    let last = history.iter().take(messages).rev().find_map(|(_, at)| *at);
+    let listed = |at: i64| (at > 0).then_some(at);
+    let created = [listed(found.created_at), first]
+        .into_iter()
+        .flatten()
+        .min()
+        .or(listed(found.updated_at))
+        .unwrap_or(now);
+    let updated = last
+        .or(listed(found.updated_at))
+        .unwrap_or(created)
+        .max(created);
+    let mut before = created;
+    let items = history
+        .into_iter()
+        .enumerate()
+        .map(|(index, (kind, at))| {
+            if index >= messages {
+                return (kind, now);
+            }
+            let at = at.unwrap_or(before);
+            before = at;
+            (kind, at)
+        })
+        .collect();
+    ((created, updated), items)
 }
 
 /// The title of an imported thread: the agent's, cut as a thread's own title is, else the first
@@ -438,16 +486,19 @@ impl Engine {
             .ok_or(EngineError::NotFound)?;
         let messages =
             provider.external_messages(&folder, &native_id, account_id.as_deref(), IMPORT_MESSAGES);
-        let items = history(agent, messages);
-        let title = import_title(&found.title, &items);
+        let history = history(agent, messages);
+        let kinds: Vec<ItemKind> = history.iter().map(|(kind, _)| kind.clone()).collect();
+        let title = import_title(&found.title, &kinds);
 
         let mut core = self.lock_core();
         if core.removing_projects.contains(&project_id) {
             return Err(EngineError::NotFound);
         }
+        // The thread and its messages keep the conversation's own times.
+        let (times, items) = import_times(&found, history, core.store()?.now());
         let imported = core
             .store()?
-            .import_thread(
+            .import_thread_at(
                 NewThread {
                     project_id,
                     agent,
@@ -459,6 +510,7 @@ impl Engine {
                     effort: None,
                     access: import_access(&caps),
                 },
+                times,
                 items,
             )
             .map_err(map_store_err)?;
@@ -497,7 +549,10 @@ mod tests {
             .collect();
         messages.push(message(false, "  "));
         messages.push(message(false, &"x".repeat(MAX_TEXT + 1)));
-        let items = history(Agent::Codex, Ok(messages));
+        let items: Vec<ItemKind> = history(Agent::Codex, Ok(messages))
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
         // 200 kept, the blank one left out, then the notice.
         assert_eq!(items.len(), IMPORT_MESSAGES);
         assert!(matches!(&items[0], ItemKind::AssistantMessage { text, .. } if text == "m7"));
@@ -518,8 +573,82 @@ mod tests {
         let unread = history(Agent::Claude, Err("gone".to_owned()));
         assert!(matches!(
             unread.as_slice(),
-            [ItemKind::Notice { level: NoticeLevel::Warning, code, .. }] if code == "imported-unread"
+            [(ItemKind::Notice { level: NoticeLevel::Warning, code, .. }, None)] if code == "imported-unread"
         ));
+    }
+
+    fn session(created_at: i64, updated_at: i64) -> ExternalSession {
+        ExternalSession {
+            native_id: "n-1".to_owned(),
+            title: String::new(),
+            updated_at,
+            created_at,
+            account_id: None,
+            account_name: None,
+            live: false,
+        }
+    }
+
+    fn timed(from_owner: bool, text: &str, at: Option<i64>) -> ExternalMessage {
+        ExternalMessage {
+            from_owner,
+            text: text.to_owned(),
+            at,
+        }
+    }
+
+    #[test]
+    fn an_imported_thread_takes_the_times_of_its_conversation() {
+        let now = 9_000;
+        let times = |found: &ExternalSession, messages: Vec<ExternalMessage>| {
+            let (thread, items) = import_times(found, history(Agent::Codex, Ok(messages)), now);
+            (
+                thread,
+                items.into_iter().map(|(_, at)| at).collect::<Vec<_>>(),
+            )
+        };
+        // Every message dated: created at the first, last active at the last; the notice now.
+        let dated = vec![
+            timed(true, "a", Some(1_000)),
+            timed(false, "b", Some(1_500)),
+            timed(true, "c", Some(2_000)),
+        ];
+        assert_eq!(
+            times(&session(0, 3_000), dated.clone()),
+            ((1_000, 2_000), vec![1_000, 1_500, 2_000, now])
+        );
+        // The record's own start comes first when it is earlier than the first message read.
+        assert_eq!(times(&session(500, 3_000), dated).0, (500, 2_000));
+        // A message without a time takes the one before it; the first ones the start.
+        let gaps = vec![
+            timed(true, "a", None),
+            timed(false, "b", Some(1_500)),
+            timed(true, "c", None),
+        ];
+        assert_eq!(
+            times(&session(800, 3_000), gaps),
+            ((800, 1_500), vec![800, 1_500, 1_500, now])
+        );
+        // No message dated (Antigravity): the record's last change for both.
+        let undated = vec![timed(true, "a", None), timed(false, "b", None)];
+        assert_eq!(
+            times(&session(0, 3_000), undated),
+            ((3_000, 3_000), vec![3_000, 3_000, now])
+        );
+        // Nothing known at all: now.
+        assert_eq!(
+            times(&session(0, 0), vec![timed(true, "a", None)]),
+            ((now, now), vec![now, now])
+        );
+        // Nothing read: only the notice, now; the thread keeps the record's times.
+        let (thread, items) = import_times(
+            &session(700, 3_000),
+            history(Agent::Claude, Err("gone".to_owned())),
+            now,
+        );
+        assert_eq!(thread, (700, 3_000));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1, now);
     }
 
     #[test]

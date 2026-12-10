@@ -813,23 +813,31 @@ pub(crate) fn list_threads(
     Some(listed)
 }
 
-/// The thread `id` as the server keeps it, when its folder is `folder`. `Some(None)` when the
-/// server has no such thread there; `None` when it could not be asked.
+/// The thread `id` as the server keeps it, when its folder is `folder`, with when it was created
+/// (Unix ms; 0 when the server does not say). `Some(None)` when the server has no such thread
+/// there; `None` when it could not be asked.
 pub(crate) fn find_thread(
     call: &mut dyn FnMut(&str, Value) -> Asked,
     id: &str,
     folder: &Path,
-) -> Option<Option<Listed>> {
+) -> Option<Option<(Listed, i64)>> {
     let in_folder =
         |thread: &Listed| thread.id == id && crate::external::same_folder(&thread.folder, folder);
     let params = json!({ "threadId": id, "includeTurns": false });
     match call("thread/read", params) {
-        Asked::Answer(result) => Some(listed_thread(&result["thread"]).filter(in_folder)),
+        Asked::Answer(result) => {
+            let created = crate::external::listed_ms(&when(&result["thread"]["createdAt"]));
+            Some(
+                listed_thread(&result["thread"])
+                    .filter(in_folder)
+                    .map(|listed| (listed, created)),
+            )
+        }
         // A server without the request, or one that does not have the thread: the folder's
-        // listing says which.
+        // listing says which (and not when it was created).
         Asked::Refused => {
             let listed = list_threads(call, Some(folder), LISTED * PAGES)?;
-            Some(listed.into_iter().find(in_folder))
+            Some(listed.into_iter().find(in_folder).map(|listed| (listed, 0)))
         }
         Asked::Failed => None,
     }

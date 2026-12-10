@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use relay_core::sessions::{IndexedSession, read_transcript_last, scan_sessions};
-use relay_core::shared::types::TranscriptRole;
+use relay_core::sessions::{IndexedSession, assert_contained, scan_sessions};
 use serde_json::{Value, json};
 
 use crate::approval;
@@ -188,14 +187,21 @@ impl ClaudeProvider {
                 is_session_id(&session.id) && external::same_folder(&session.project_dir, folder)
             })
             .map(|session| {
-                let updated_at = std::fs::metadata(&session.file)
-                    .ok()
-                    .and_then(|meta| relay_core::fs_util::mtime_ms(&meta).ok())
+                let meta = std::fs::metadata(&session.file).ok();
+                let updated_at = meta
+                    .as_ref()
+                    .and_then(|meta| relay_core::fs_util::mtime_ms(meta).ok())
                     .map_or(0, |ms| ms as i64);
+                // When the file that keeps it was made, where the system says.
+                let created_at = meta
+                    .and_then(|meta| meta.created().ok())
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0));
                 let listed = ExternalSession {
                     native_id: session.id.clone(),
                     title: crate::codex_app::one_line(&session.title),
                     updated_at,
+                    created_at,
                     account_id: Some(account.id.clone()),
                     account_name: Some(account.name.clone()),
                     live: external::looks_live(updated_at, now),
@@ -308,19 +314,12 @@ impl Provider for ClaudeProvider {
                 session.id == native_id && external::same_folder(&session.project_dir, folder)
             })
             .ok_or_else(|| EXTERNAL_NOT_IN_FOLDER_TEXT.to_owned())?;
-        let messages = read_transcript_last(&session, limit, external::IMPORT_MESSAGE_CHARS)
-            .map_err(|err| {
+        let messages =
+            transcript_last(&session, limit, external::IMPORT_MESSAGE_CHARS).map_err(|err| {
                 format!("Claude Code's record of this session could not be read: {err}")
             });
         drop(opened);
-        Ok(messages?
-            .into_iter()
-            .map(|message| ExternalMessage {
-                from_owner: message.role == TranscriptRole::User,
-                text: message.text,
-                at: None,
-            })
-            .collect())
+        messages
     }
 
     fn models(&self, account_id: Option<&str>) -> Vec<Model> {
@@ -2560,6 +2559,96 @@ fn extract_resets_at(value: &Value) -> Option<i64> {
         }
     }
     None
+}
+
+/// The largest transcript read back, as `relay_core::sessions` reads them.
+const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+/// A line of a transcript longer than this is skipped, as `relay_core::sessions` skips it.
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 3 * 2 * 1024 * 1024;
+
+/// The last `limit` messages of a Claude Code transcript, oldest first, each cut to `max_chars`
+/// characters, with the time its record names (`timestamp`). The messages are the ones
+/// `relay_core::sessions::read_transcript_last` reads: the user's and the assistant's text, not
+/// meta or side-chain records. The transcript must still lie inside its profile, with no link on
+/// the way to it.
+fn transcript_last(
+    session: &IndexedSession,
+    limit: usize,
+    max_chars: usize,
+) -> Result<Vec<ExternalMessage>, relay_core::sessions::SessionError> {
+    assert_contained(&session.root, &session.file)?;
+    if std::fs::metadata(&session.file)?.len() > MAX_TRANSCRIPT_BYTES {
+        return Err(relay_core::sessions::SessionError::PreviewLimit);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, std::fs::File::open(&session.file)?);
+    let mut messages = std::collections::VecDeque::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_TRANSCRIPT_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_TRANSCRIPT_LINE_BYTES && !line.ends_with(b"\n") {
+            // Too long: the rest of the line is skipped.
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                let more = (&mut reader)
+                    .take(MAX_TRANSCRIPT_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut rest)?;
+                if more == 0 || rest.ends_with(b"\n") {
+                    break;
+                }
+            }
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let from_owner = match row.get("type").and_then(Value::as_str) {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => continue,
+        };
+        let flagged = |key: &str| {
+            row.get(key)
+                .is_some_and(relay_core::desktop_files::js_truthy)
+        };
+        if flagged("isMeta") || flagged("isSidechain") {
+            continue;
+        }
+        let text = transcript_text(&row);
+        if text.is_empty() || limit == 0 {
+            continue;
+        }
+        messages.push_back(ExternalMessage {
+            from_owner,
+            text: text.chars().take(max_chars).collect(),
+            at: row.get("timestamp").and_then(parse_timestamp_ms),
+        });
+        if messages.len() > limit {
+            messages.pop_front();
+        }
+    }
+    Ok(messages.into())
+}
+
+/// The text of a transcript record's message: its content when that is text, else its text parts
+/// joined by new lines.
+fn transcript_text(row: &Value) -> String {
+    match row.get("message").and_then(|m| m.get("content")) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn parse_timestamp_ms(value: &Value) -> Option<i64> {

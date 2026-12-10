@@ -2766,6 +2766,7 @@ fn elsewhere(native_id: &str, title: &str, updated_at: i64) -> ExternalSession {
         native_id: native_id.to_owned(),
         title: title.to_owned(),
         updated_at,
+        created_at: 0,
         account_id: None,
         account_name: None,
         live: false,

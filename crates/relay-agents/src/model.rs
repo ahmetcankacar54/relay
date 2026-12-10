@@ -146,6 +146,30 @@ pub struct Thread {
     /// the desktop: a device never receives a thread that has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_for_phones: bool,
+    /// How many commands its last turn left running in the background (a development server, a
+    /// watcher), as the agent last said; 0, and not sent, when none is known. Read when a turn
+    /// ends and again while it is above 0; `thread.stopCommands` ends them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub background_commands: u32,
+    /// Unix ms at which the thread continues by itself (`thread.continueAt`): the renewal of the
+    /// usage limit its last turn hit. Kept across restarts; a later message, Stop, a start of
+    /// any turn or `thread.continueCancel` takes it away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_at: Option<i64>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// A command a thread's turn left running in the background, as the agent lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCommand {
+    /// The command line, as the agent shows it.
+    pub command: String,
+    /// The folder it runs in; empty when the agent does not say.
+    pub cwd: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
