@@ -182,6 +182,18 @@ struct ThreadResumeParams {
     message_id: Option<String>,
 }
 
+/// `thread.continueAt`: as `thread.resume`, the owner may confirm full access again for the
+/// waiting message `message_id` that would run then.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadContinueAtParams {
+    id: String,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectPhoneParams {
@@ -494,6 +506,9 @@ pub const METHODS: &[&str] = &[
     "thread.send",
     "thread.stop",
     "thread.resume",
+    "thread.continueAt",
+    "thread.continueCancel",
+    "thread.stopCommands",
     "thread.remove",
     "thread.update",
     "approval.answer",
@@ -721,6 +736,27 @@ impl Engine {
                 let p: ThreadResumeParams = parse_params(method, params)?;
                 let full_for = p.message_id.as_deref().filter(|_| p.full);
                 self.resume_for(caller, &p.id, full_for)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "thread.continueAt" => {
+                let p: ThreadContinueAtParams = parse_params(method, params)?;
+                let full_for = p.message_id.as_deref().filter(|_| p.full);
+                let thread = self
+                    .continue_at_for(caller, &p.id, full_for)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "thread.continueCancel" => {
+                let p: IdParams = parse_params(method, params)?;
+                let thread = self
+                    .continue_cancel_for(caller, &p.id)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "thread.stopCommands" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.stop_commands_for(caller, &p.id)
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
             }

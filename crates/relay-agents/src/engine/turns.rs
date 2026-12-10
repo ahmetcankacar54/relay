@@ -70,6 +70,10 @@ impl Engine {
         {
             let mut core = self.lock_core();
             let mut thread = load_visible_thread(&core, caller, thread_id)?;
+            // Stop also takes away a continuation the thread waited for.
+            if let Some(saved) = core.cancel_continuation(thread_id)? {
+                thread = saved;
+            }
 
             let stop_grace = core.stop_grace;
             if let Some(active) = core.running.get_mut(thread_id) {
@@ -243,6 +247,12 @@ impl Engine {
         let mut launches = Vec::new();
         if core.shutting_down {
             return launches;
+        }
+
+        // What the turn left running in the background is read now, outside the lock.
+        if !core.removing.contains(thread_id) {
+            core.read_commands_soon(thread_id);
+            self.wake_timer();
         }
 
         // Rule 7: after a completed turn, this thread's next queued message runs automatically.
@@ -614,8 +624,10 @@ pub(super) fn start_turn_locked(
         .get(&thread.agent)
         .cloned()
         .ok_or(EngineError::NoProvider)?;
-    // The message starts now: a confirmation of full access it had is used up.
+    // The message starts now: a confirmation of full access it had is used up, and so is a
+    // continuation the thread waited for (the store takes it away with the start).
     full_started(core, &thread.id, &message.id);
+    core.continuations.remove(&thread.id);
 
     // The project's folder is resolved again: one that no longer leads where it led when the
     // project was added runs nothing, nor one that overlaps Relay's own data folder for a message

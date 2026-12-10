@@ -19,9 +19,10 @@ use crate::delegate::{is_effort, is_model, is_session_id};
 use crate::env::Env;
 use crate::external;
 use crate::model::{
-    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, LimitSource, LimitWindow,
-    Limits, MAX_OUTPUT, MAX_TEXT, Model, NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, BackgroundCommand,
+    Capabilities, Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, LimitSource,
+    LimitWindow, Limits, MAX_OUTPUT, MAX_TEXT, Model, NoticeLevel, PlanEntry, PlanStatus, ToolKind,
+    TurnUsage,
 };
 use crate::provider::{
     ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider, ProviderEvent,
@@ -57,6 +58,14 @@ const FORGET_CLEAN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Ends the commands (Codex calls them background terminals) a thread started. Needs the
 /// experimental API.
 const CLEAN_METHOD: &str = "thread/backgroundTerminals/clean";
+/// Lists the commands a thread left running (`{ data: [{ itemId, processId, command, cwd, osPid,
+/// cpuPercent, rssKb }], nextCursor }`, probed live with codex-cli 0.167.0). Needs the
+/// experimental API.
+const LIST_METHOD: &str = "thread/backgroundTerminals/list";
+/// Longest wait for the list of a thread's commands, all its pages together.
+const LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The most pages of that list read, should the server never say there are no more.
+const LIST_PAGES: usize = 10;
 /// How long the app-server may sit idle with no running turns before being ended.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Polling interval inside the turn loop for non-blocking prompt answers and stop checks.
@@ -1081,6 +1090,60 @@ impl CodexProvider {
         }
     }
 
+    /// The servers that hold thread `native_id` and are still open.
+    fn servers_holding(&self, native_id: &str) -> Vec<Arc<ServerSession>> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down {
+            return Vec::new();
+        }
+        state.detached.retain(|s| !s.inner.rpc.is_closed());
+        state
+            .server
+            .iter()
+            .chain(state.detached.iter())
+            .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
+            .map(Arc::clone)
+            .collect()
+    }
+
+    /// Ends the commands thread `native_id` left running on every server that holds it. Where the
+    /// clean cannot be done, the server is closed (which ends its commands) once no turn runs on
+    /// it, as after a stopped turn.
+    fn end_commands(&self, native_id: &str) {
+        let held: Vec<(Arc<ServerSession>, ActiveOpGuard)> = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return;
+            }
+            state.detached.retain(|s| !s.inner.rpc.is_closed());
+            // Without a server, or on one that never held the thread, nothing of it runs.
+            let servers: Vec<Arc<ServerSession>> = state
+                .server
+                .iter()
+                .chain(state.detached.iter())
+                .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
+                .map(Arc::clone)
+                .collect();
+            servers
+                .into_iter()
+                .map(|server| {
+                    let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
+                    (server, guard)
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
+        for (server, _op_guard) in held {
+            match self.clean_terminals(&server, native_id, deadline) {
+                Cleaned::Done => {}
+                Cleaned::ServerGone => self.reset_server(&server),
+                Cleaned::Failed => {
+                    self.close_or_defer(&server, 0);
+                }
+            }
+        }
+    }
+
     fn shutting_down(&self) -> bool {
         self.shared
             .state
@@ -1268,7 +1331,15 @@ impl Provider for CodexProvider {
         let found = self.browse(LIST_FAILED_TEXT, |call| {
             codex_app::find_thread(call, native_id, folder)
         })?;
-        Ok(external::of_folder(found.into_iter().collect(), folder, now_ms()).pop())
+        let Some((listed, created_at)) = found else {
+            return Ok(None);
+        };
+        Ok(external::of_folder(vec![listed], folder, now_ms())
+            .pop()
+            .map(|session| ExternalSession {
+                created_at,
+                ..session
+            }))
     }
 
     fn external_messages(
@@ -1574,38 +1645,27 @@ impl Provider for CodexProvider {
     /// Ends the commands a removed thread left running, so nothing it started outlives it: on the
     /// running server and on every server taken out of use whose turns still run.
     fn forget_thread(&self, native_id: &str) {
-        let held: Vec<(Arc<ServerSession>, ActiveOpGuard)> = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutting_down {
-                return;
-            }
-            state.detached.retain(|s| !s.inner.rpc.is_closed());
-            // Without a server, or on one that never held the thread, nothing of it runs.
-            let servers: Vec<Arc<ServerSession>> = state
-                .server
-                .iter()
-                .chain(state.detached.iter())
-                .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
-                .map(Arc::clone)
-                .collect();
-            servers
-                .into_iter()
-                .map(|server| {
-                    let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
-                    (server, guard)
-                })
-                .collect()
-        };
-        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
-        for (server, _op_guard) in held {
-            match self.clean_terminals(&server, native_id, deadline) {
-                Cleaned::Done => {}
-                Cleaned::ServerGone => self.reset_server(&server),
-                Cleaned::Failed => {
-                    self.close_or_defer(&server, 0);
-                }
-            }
+        self.end_commands(native_id);
+    }
+
+    /// The commands thread `native_id` left running, on every server that holds it (the running
+    /// one, and those taken out of use whose turns still run). Asking is not counted as use of a
+    /// server: the idle limit still closes it, which ends its commands, as before. A server that
+    /// cannot list them (it refuses the method, or does not answer within [`LIST_TIMEOUT`]) is
+    /// taken to run none.
+    fn background_commands(&self, native_id: &str) -> Vec<BackgroundCommand> {
+        let servers = self.servers_holding(native_id);
+        let deadline = Instant::now() + LIST_TIMEOUT;
+        let mut out = Vec::new();
+        for server in servers {
+            out.extend(list_terminals(&server, native_id, deadline));
         }
+        out
+    }
+
+    /// Ends the commands thread `native_id` left running, as the removal of the thread does.
+    fn stop_commands(&self, native_id: &str) {
+        self.end_commands(native_id);
     }
 
     fn shutdown(&self) {
@@ -1790,6 +1850,49 @@ fn respond_cancelled(rpc: &RpcClient, id: Value, method: &str) {
 struct TurnEnding {
     end: TurnEnd,
     clean_by: Option<Instant>,
+}
+
+/// The commands thread `thread_id` left running on `server`, all pages of them, asked until
+/// `deadline`. Empty when the server refuses the request, closes or does not answer in time.
+fn list_terminals(
+    server: &Arc<ServerSession>,
+    thread_id: &str,
+    deadline: Instant,
+) -> Vec<BackgroundCommand> {
+    let mut out = Vec::new();
+    let mut cursor = Value::Null;
+    for _ in 0..LIST_PAGES {
+        let mut params = json!({ "threadId": thread_id });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Vec::new();
+        }
+        let answer = request_in_background(&server.inner, LIST_METHOD, params, left);
+        let Ok(Ok(result)) = answer.recv_timeout(left) else {
+            return Vec::new();
+        };
+        out.extend(
+            result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|terminal| BackgroundCommand {
+                    command: terminal["command"]
+                        .as_str()
+                        .map(one_line)
+                        .unwrap_or_default(),
+                    cwd: terminal["cwd"].as_str().unwrap_or_default().to_owned(),
+                }),
+        );
+        cursor = result["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    out
 }
 
 /// Sends `method` from a thread of its own, so a write to a server that stopped reading never

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
-use crate::model::{AppendField, Item, Op};
+use crate::model::{AppendField, Caller, Item, Op};
 use crate::provider::TurnEnd;
 
 use super::attachments::{remove_files, unsent_cutoff};
@@ -128,12 +128,16 @@ impl Core {
 }
 
 impl Engine {
-    /// One pass of the timer: whether it should end, when it is due again, the turns to start and
-    /// the files of swept unsent images to remove (outside the engine's lock).
-    fn tick_maintenance(&self) -> (bool, Option<Instant>, Vec<TurnLaunch>, Vec<PathBuf>) {
+    /// One pass of the timer: whether it should end, when it is due again, the turns to start,
+    /// the files of swept unsent images to remove, the threads whose commands to read and the
+    /// threads to continue (each done outside the engine's lock).
+    fn tick_maintenance(&self) -> Tick {
         let mut core = self.lock_core();
         if core.shutting_down || core.store.is_none() {
-            return (true, None, Vec::new(), Vec::new());
+            return Tick {
+                stop: true,
+                ..Tick::default()
+            };
         }
 
         // 0. Sweep unsent images older than a day, once every `sweep_every`. Only rows go here;
@@ -207,10 +211,21 @@ impl Engine {
         // 4. Send the limits changes held back until now, and what time alone changed.
         let limits_due = core.tick_limits(now);
 
-        // 5. Compute the earliest remaining deadline across dirty items, coalescing buffers,
-        //    stopping turns and limits entries.
+        // 5. The commands to read, and the threads whose time to continue has come.
+        let commands = core.take_due_commands(now);
+        let wall = core.store.as_ref().unwrap().now();
+        let continuations = core.take_due_continuations(wall);
+
+        // 6. Compute the earliest remaining deadline across dirty items, coalescing buffers,
+        //    stopping turns, limits entries, commands to read and threads to continue.
         let mut next_deadline: Option<Instant> = Some(core.next_sweep);
         if let Some(due) = limits_due {
+            next_deadline = min_deadline(next_deadline, due);
+        }
+        if let Some(due) = core.commands.deadline() {
+            next_deadline = min_deadline(next_deadline, due);
+        }
+        if let Some(due) = core.continuations_deadline(wall, now) {
             next_deadline = min_deadline(next_deadline, due);
         }
         for active in core.running.values() {
@@ -227,8 +242,26 @@ impl Engine {
             }
         }
 
-        (false, next_deadline, launches, swept)
+        Tick {
+            stop: false,
+            deadline: next_deadline,
+            launches,
+            swept,
+            commands,
+            continuations,
+        }
     }
+}
+
+/// What one pass of the timer leaves to do outside the engine's lock.
+#[derive(Default)]
+struct Tick {
+    stop: bool,
+    deadline: Option<Instant>,
+    launches: Vec<TurnLaunch>,
+    swept: Vec<PathBuf>,
+    commands: Vec<String>,
+    continuations: Vec<(String, Caller)>,
 }
 
 pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Condvar)>) {
@@ -256,9 +289,20 @@ pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Con
         let Some(engine) = engine_weak.upgrade() else {
             return;
         };
-        let (stop_loop, deadline, launches, swept) = engine.tick_maintenance();
+        let Tick {
+            stop: stop_loop,
+            deadline,
+            launches,
+            swept,
+            commands,
+            continuations,
+        } = engine.tick_maintenance();
         // A turn the engine ended or failed here no longer waits for the owner.
         engine.publish_activity();
+        if !commands.is_empty() {
+            engine.read_commands_in_background(commands);
+        }
+        engine.run_continuations(continuations);
         // Drop the strong Engine reference BEFORE sleeping so dropping the caller's Arc<Engine>
         // can immediately tear down the engine without being kept alive by this timer thread.
         drop(engine);

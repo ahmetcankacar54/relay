@@ -449,6 +449,15 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
                 Expect::NotFound,
             ),
         ],
+        "thread.continueAt" => vec![
+            (json!({ "id": thread }), Expect::NotFound),
+            (
+                json!({ "id": thread, "full": true, "messageId": "m" }),
+                Expect::NotFound,
+            ),
+        ],
+        "thread.continueCancel" => one(json!({ "id": thread }), Expect::NotFound),
+        "thread.stopCommands" => one(json!({ "id": thread }), Expect::NotFound),
         "thread.remove" => one(json!({ "id": thread }), Expect::NotFound),
         "thread.update" => one(
             json!({ "id": thread, "title": "Renamed by a phone" }),
@@ -1260,7 +1269,8 @@ fn running(env: &Envelope, thread: &str) -> bool {
 }
 
 /// A desktop full-access message waits for a slot after `PHONE` confirmed it, and `lose` takes
-/// that phone's full access away (or the phone itself) before a slot frees.
+/// that phone's full access away (or the phone itself) before a slot frees: the message, written
+/// on the desktop, waits with the sentence about a confirmation made from a phone.
 fn a_phone_confirmed_full_launch(lose: impl Fn(&World)) {
     let w = World::new();
     w.policy.full.store(true, Ordering::SeqCst);
@@ -1308,7 +1318,8 @@ fn a_phone_confirmed_full_launch(lose: impl Fn(&World)) {
     let seen = recv_until(&w.desk, |env| {
         matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == thread
             && matches!(&item.kind, ItemKind::Notice { code, text, .. }
-                if code == "held-full" && text == relay_agents::engine::HELD_FULL_TEXT))
+                if code == "held-full-confirmed"
+                    && text == relay_agents::engine::HELD_FULL_CONFIRMED_TEXT))
     });
     assert!(
         !seen.iter().any(|env| running(env, &thread)),

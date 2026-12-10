@@ -10,12 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use relay_agents::delegate::find_executable;
-use relay_agents::engine::{Engine, NewMessage, NewThread, STOP_GRACE};
+use relay_agents::engine::{COMMANDS_TURN_RUNNING_TEXT, Engine, NewMessage, NewThread, STOP_GRACE};
 use relay_agents::env::Env;
 use relay_agents::model::{
-    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, FailureClass,
-    FileDiff, ItemKind, ItemStatus, NoticeLevel, PlanEntry, PlanStatus, Thread, ThreadState,
-    ToolKind, TurnOptions, TurnUsage,
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, BackgroundCommand, Caller,
+    Enforcer, Envelope, FailureClass, FileDiff, ItemKind, ItemStatus, NoticeLevel, Op, PlanEntry,
+    PlanStatus, Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, ExternalMessage, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile,
@@ -148,8 +148,8 @@ def recv_main():
             return json.loads(line)
         release_held()
 
-def start_terminal(tid, turn_id, item_id):
-    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+def start_terminal(tid, turn_id, item_id, seconds="60"):
+    proc = subprocess.Popen(["sleep", seconds], start_new_session=True)
     terminals.setdefault(tid, []).append((proc, item_id))
     with open(os.path.join(root, "bg.pids"), "a") as f:
         f.write(f"{proc.pid}\n")
@@ -227,6 +227,15 @@ while True:
         send({"id": req_id, "result": {}})
         for _, item_id in ended:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": "gone", "completedAtMs": 9, "item": {"type": "commandExecution", "id": item_id, "command": "sleep 60", "cwd": "/tmp", "status": "failed", "commandActions": [], "aggregatedOutput": None, "exitCode": -1}}})
+        continue
+
+    if method == "thread/backgroundTerminals/list":
+        if clean_mode() == "refuse":
+            send({"id": req_id, "error": {"code": -32600, "message": "thread/backgroundTerminals/list requires experimentalApi capability"}})
+            continue
+        tid = params.get("threadId", "")
+        alive = [(proc, item_id) for proc, item_id in terminals.get(tid, []) if proc.poll() is None]
+        send({"id": req_id, "result": {"data": [{"itemId": item_id, "processId": str(proc.pid), "command": " ".join(proc.args), "cwd": "/tmp", "osPid": proc.pid, "cpuPercent": 0.0, "rssKb": 100} for proc, item_id in alive], "nextCursor": None}})
         continue
 
     if method == "initialize":
@@ -729,6 +738,12 @@ while True:
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": f"m-left-{turn_id}", "text": "server started"}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
+        elif scenario == "leave-short":
+            # Leaves a command running that ends by itself a second later.
+            start_terminal(tid, turn_id, f"cmd-short-{turn_id}", "1")
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": f"m-short-{turn_id}", "text": "started"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
         elif scenario == "late-interrupt":
             # A large message that never finishes; the turn stays open until turn/interrupt,
             # which is answered late.
@@ -867,6 +882,8 @@ impl Harness {
                 created_at: 1,
                 updated_at: 1,
                 not_for_phones: false,
+                background_commands: 0,
+                continue_at: None,
             },
             folder: self.work.clone(),
             message_id: "msg-client-1".to_owned(),
@@ -2677,6 +2694,8 @@ fn live_codex_models_and_read_turn() {
             created_at: 1,
             updated_at: 1,
             not_for_phones: false,
+            background_commands: 0,
+            continue_at: None,
         },
         folder: folder.path().canonicalize().unwrap(),
         message_id: "live-msg-1".to_owned(),
@@ -3372,7 +3391,7 @@ fn stored_thread(
         .collect();
     json!({
         "id": id, "cwd": cwd, "name": name, "preview": preview, "updatedAt": updated,
-        "createdAt": 1, "turns": turns,
+        "createdAt": 900, "turns": turns,
     })
 }
 
@@ -3584,9 +3603,15 @@ fn an_imported_codex_session_continues_in_place_on_the_next_message() {
         .clone();
     let thread: Thread = serde_json::from_value(thread).unwrap();
     assert_eq!(thread.title, "Started in a terminal");
+    // The conversation's own times: created when Codex says (900 s), last active at the start of
+    // its last turn (1001 s); its messages at the start of their turns, the notice now.
+    assert_eq!((thread.created_at, thread.updated_at), (900_000, 1_001_000));
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 50))
         .unwrap();
+    let times: Vec<i64> = items.iter().map(|i| i.created_at).collect();
+    assert_eq!(times[..4], [1_000_000, 1_000_000, 1_001_000, 1_001_000]);
+    assert!(times[4] >= (now - 60) * 1000, "{times:?}");
     let texts: Vec<String> = items
         .iter()
         .map(|i| match &i.kind {
@@ -3726,4 +3751,216 @@ fn rate_limit_notifications_of_the_app_server_become_the_cli_entry() {
     assert_eq!(entry.as_of, None);
 
     provider.shutdown();
+}
+
+// ---- The commands a turn left running: listed, ended on request, ending by themselves ----
+
+impl Harness {
+    fn lists(&self) -> Vec<Value> {
+        self.sent()
+            .into_iter()
+            .filter(|m| m["method"] == "thread/backgroundTerminals/list")
+            .collect()
+    }
+}
+
+#[test]
+fn the_commands_a_turn_left_running_are_listed_and_ended_on_request() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("leave-cmd", None, AccessMode::Read),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let native = native_of(&sink);
+    assert_eq!(
+        provider.background_commands(&native),
+        vec![BackgroundCommand {
+            command: "sleep 60".to_owned(),
+            cwd: "/tmp".to_owned(),
+        }]
+    );
+    assert_eq!(h.lists().len(), 1);
+    assert_eq!(h.lists()[0]["params"]["threadId"], native.as_str());
+    // A thread the server never held is not asked about.
+    assert!(
+        provider
+            .background_commands("codex-thread-unknown")
+            .is_empty()
+    );
+    assert_eq!(h.lists().len(), 1);
+
+    // Ending them on request: one clean, the command is gone, the server stays.
+    provider.stop_commands(&native);
+    assert_eq!(h.cleans().len(), 1);
+    let bg = h.bg_pids();
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg[0])
+    });
+    assert!(provider.background_commands(&native).is_empty());
+    assert!(process_alive(&h.pids()[0]));
+
+    // One that ends by itself leaves the list.
+    let short = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("leave-short", None, AccessMode::Read),
+            &short,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let short_native = native_of(&short);
+    assert_eq!(provider.background_commands(&short_native).len(), 1);
+    wait_for(
+        "the command to end by itself",
+        Duration::from_secs(5),
+        || provider.background_commands(&short_native).is_empty(),
+    );
+
+    // A server that refuses to list them runs none, as far as Relay can tell.
+    let left = RecordingSink::new();
+    provider.run_turn(
+        &h.request("leave-cmd", None, AccessMode::Read),
+        &left,
+        &Stop::new(),
+    );
+    h.set_clean_mode("refuse");
+    assert!(provider.background_commands(&native_of(&left)).is_empty());
+    provider.shutdown();
+}
+
+fn commands_of(env: &Envelope, thread: &str) -> Option<u32> {
+    match &env.op {
+        Op::ThreadUpsert { thread: t } if t.id == thread => Some(t.background_commands),
+        _ => None,
+    }
+}
+
+fn recv_until(
+    sub: &relay_agents::engine::Subscription,
+    what: &str,
+    mut done: impl FnMut(&Envelope) -> bool,
+) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("no {what}"));
+        let env = sub
+            .recv_timeout(left)
+            .unwrap_or_else(|err| panic!("no {what} ({err:?})"));
+        if done(&env) {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_thread_shows_the_commands_its_turn_left_and_stop_commands_ends_them() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(store_dir.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, Arc::new(h.provider()));
+    let engine = Engine::new(store, providers).unwrap();
+    engine.set_commands_every(Duration::from_millis(100));
+    let desk = engine.subscribe(Caller::Desktop);
+    let project = engine.add_project(&h.work).unwrap();
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project.id,
+            agent: Agent::Codex,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: String::new(),
+            model: None,
+            effort: None,
+            access: AccessMode::Read,
+        })
+        .unwrap()
+        .id;
+    let send = |id: &str, text: &str| {
+        engine
+            .call(
+                &Caller::Desktop,
+                "thread.send",
+                json!({ "id": thread, "clientMsgId": id, "text": text }),
+            )
+            .unwrap();
+    };
+
+    // A turn that completes leaving a command running: the thread says so.
+    send("m-1", "leave-cmd");
+    recv_until(&desk, "the command count", |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+    let snapshot = engine
+        .call(&Caller::Desktop, "thread.open", json!({ "id": thread }))
+        .unwrap();
+    assert_eq!(snapshot["thread"]["backgroundCommands"], 1);
+    let state = engine
+        .call(&Caller::Desktop, "state.get", json!({}))
+        .unwrap();
+    assert_eq!(state["threads"][0]["backgroundCommands"], 1);
+
+    // The owner ends it with no turn running.
+    let answer = engine
+        .call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            json!({ "id": thread }),
+        )
+        .unwrap();
+    assert_eq!(answer, json!({}));
+    recv_until(&desk, "no command left", |env| {
+        commands_of(env, &thread) == Some(0)
+    });
+    let bg = h.bg_pids();
+    wait_for("the command to end", Duration::from_secs(5), || {
+        !process_alive(&bg[0])
+    });
+    assert_eq!(h.cleans().len(), 1);
+    let saved = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(saved.background_commands, 0);
+
+    // One that ends by itself is seen going.
+    send("m-2", "leave-short");
+    recv_until(&desk, "the short command", |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+    recv_until(&desk, "the short command to end", |env| {
+        commands_of(env, &thread) == Some(0)
+    });
+
+    // While a turn runs, its own Stop ends them: stopCommands is refused.
+    send("m-3", "hold");
+    recv_until(
+        &desk,
+        "the held turn",
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Running),
+    );
+    let err = engine
+        .call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            json!({ "id": thread }),
+        )
+        .unwrap_err();
+    assert_eq!(err.message, COMMANDS_TURN_RUNNING_TEXT);
+    h.release_held();
+    recv_until(
+        &desk,
+        "the held turn to end",
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Idle && t.turn == 3),
+    );
+    engine.shutdown();
 }

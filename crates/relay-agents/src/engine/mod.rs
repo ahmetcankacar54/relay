@@ -7,6 +7,8 @@ mod agents;
 mod answers;
 mod attachments;
 mod coalesce;
+mod commands;
+mod continuation;
 mod events;
 mod external;
 mod limits;
@@ -42,8 +44,16 @@ pub use attachments::{
     ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
+pub use commands::{COMMANDS_EVERY, COMMANDS_TURN_RUNNING_TEXT};
+pub use continuation::{
+    CONTINUE_CHECK_EVERY, CONTINUE_FAILED_CODE, CONTINUE_FAILED_TEXT, NOT_AT_LIMIT_TEXT,
+    NOTHING_TO_CONTINUE_TEXT,
+};
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
-pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_UNCHECKED_TEXT, SENDER_GONE_TEXT};
+pub use messages::{
+    HELD_FULL_CONFIRMED_TEXT, HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_UNCHECKED_TEXT,
+    SENDER_GONE_TEXT,
+};
 pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
     DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
@@ -56,6 +66,7 @@ pub(crate) use external::ImportRequest;
 
 use activity::ActivityHub;
 use coalesce::timer_loop;
+use commands::CommandsBook;
 use external::Listings;
 use limits::{LimitsBook, LimitsWake};
 use phone::PhoneThread;
@@ -329,6 +340,11 @@ struct Core {
     external_wait: Duration,
     /// What is known of each limits entry, and what was last sent about it.
     limits: LimitsBook,
+    /// The threads whose commands left running are to be read, and when ([`commands`]).
+    commands: CommandsBook,
+    /// By thread, the time (Unix ms) it continues by itself ([`continuation`]), as the store
+    /// keeps it; checked against the store when it comes.
+    continuations: HashMap<String, i64>,
 }
 
 impl Core {
@@ -340,6 +356,12 @@ impl Core {
         phone_projects: HashSet<String>,
         timer: Arc<(Mutex<u64>, Condvar)>,
     ) -> Self {
+        let continuations = store
+            .continuations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, at, _)| (id, at))
+            .collect();
         Self {
             epoch: new_id(),
             seq: 0,
@@ -381,6 +403,8 @@ impl Core {
             next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
             external_wait: crate::external::EXTERNAL_WAIT,
             limits: LimitsBook::new(timer),
+            commands: CommandsBook::default(),
+            continuations,
         }
     }
 
@@ -525,6 +549,8 @@ impl Engine {
             .name("relay-engine-timer".to_owned())
             .spawn(move || timer_loop(timer_engine, timer_notify))?;
         engine.lock_core().timer_thread = Some(handle);
+        // A thread whose time to continue passed while Relay was closed continues at once.
+        engine.wake_timer();
         Ok(engine)
     }
 
@@ -566,6 +592,8 @@ impl Engine {
     /// Sets what every path asks before a paired device acts ([`DeviceRights`]).
     pub fn set_device_rights(&self, rights: Arc<dyn DeviceRights>) {
         self.lock_core().device_rights = Some(rights);
+        // A continuation a phone asked for may wait for them.
+        self.wake_timer();
     }
 
     /// Whether `caller` may act now: the desktop always, a device while it keeps its right (none

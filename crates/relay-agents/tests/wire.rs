@@ -172,6 +172,8 @@ fn samples() -> WireSamples {
         created_at: 1_750_000_001_000,
         updated_at: 1_750_000_009_000,
         not_for_phones: true,
+        background_commands: 2,
+        continue_at: Some(1_750_000_020_000),
     };
     let thread_minimal = Thread {
         id: "55555555666666667777777788888888".to_string(),
@@ -193,6 +195,8 @@ fn samples() -> WireSamples {
         created_at: 1_750_000_002_000,
         updated_at: 1_750_000_002_000,
         not_for_phones: false,
+        background_commands: 0,
+        continue_at: None,
     };
     let file_diff = FileDiff {
         path: "src/lib.rs".to_string(),
@@ -677,6 +681,8 @@ fn samples() -> WireSamples {
                 created_at: 1_750_000_030_000,
                 updated_at: 1_750_000_030_000,
                 not_for_phones: false,
+                background_commands: 0,
+                continue_at: None,
             },
         },
         limits_get: limits_sample(),

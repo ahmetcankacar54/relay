@@ -64,6 +64,8 @@ pub(crate) fn of_folder(listed: Vec<Listed>, folder: &Path, now: i64) -> Vec<Ext
                 native_id: row.id,
                 title: row.title,
                 updated_at,
+                // The listings name no start; a reader that knows it fills it in.
+                created_at: 0,
                 account_id: None,
                 account_name: None,
                 live: looks_live(updated_at, now),

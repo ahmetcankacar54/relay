@@ -24,7 +24,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -37,6 +37,7 @@ const MIGRATIONS: &[Migration] = &[
     (5, migrate_v5),
     (6, migrate_v6),
     (7, migrate_v7),
+    (8, migrate_v8),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -526,7 +527,8 @@ impl Store {
 
     pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            insert_thread_tx(tx, (self.clock)(), new_thread, false)
+            let now = (self.clock)();
+            insert_thread_tx(tx, (now, now), new_thread, false)
         })
     }
 
@@ -558,8 +560,29 @@ impl Store {
                 "an imported thread needs its native id".to_owned(),
             ));
         }
+        let now = (self.clock)();
+        let items = items.into_iter().map(|kind| (kind, now)).collect();
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            import_tx(tx, (self.clock)(), new_thread, items)
+            import_tx(tx, (now, now), new_thread, items)
+        })
+    }
+
+    /// [`Store::import_thread`] with the conversation's own times: the thread was created at
+    /// `times.0` and last active at `times.1`, and each item was written at the time beside it
+    /// (all Unix ms).
+    pub fn import_thread_at(
+        &self,
+        new_thread: NewThread,
+        times: (i64, i64),
+        items: Vec<(ItemKind, i64)>,
+    ) -> Result<Imported, StoreError> {
+        if new_thread.native_id.as_deref().is_none_or(str::is_empty) {
+            return Err(StoreError::Corrupt(
+                "an imported thread needs its native id".to_owned(),
+            ));
+        }
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            import_tx(tx, times, new_thread, items)
         })
     }
 
@@ -580,7 +603,8 @@ impl Store {
                 return Ok(None);
             }
             let now = (self.clock)();
-            let imported = import_tx(tx, now, new_thread, items)?;
+            let items = items.into_iter().map(|kind| (kind, now)).collect();
+            let imported = import_tx(tx, (now, now), new_thread, items)?;
             let thread_id = match &imported {
                 Imported::Created { thread, .. } => thread.id.as_str(),
                 Imported::Exists(id) => id.as_str(),
@@ -611,7 +635,8 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, agent, account_id, account_name, native_id,
                         title, model, effort, access, state, unread, pinned, archived,
-                        error_json, turn, created_at, updated_at, not_for_phones
+                        error_json, turn, created_at, updated_at, not_for_phones,
+                        background_commands, continue_at
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -628,6 +653,59 @@ impl Store {
     pub fn save_thread(&self, thread: &Thread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             save_thread_tx(tx, thread)
+        })
+    }
+
+    /// Keeps how many commands thread `id`'s last turn left running ([`Thread::background_commands`]),
+    /// and nothing else of it. [`Store::save_thread`] never changes it.
+    pub fn set_background_commands(&self, id: &str, count: u32) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET background_commands = ?2 WHERE id = ?1",
+                params![id, i64::from(count)],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Thread `id` continues by itself at `at` (Unix ms), as asked by the paired device `by` (none:
+    /// the desktop); with `None`, it does not ([`Thread::continue_at`]). Nothing else of it
+    /// changes. [`Store::save_thread`] never changes it.
+    pub fn set_continuation(
+        &self,
+        id: &str,
+        at: Option<(i64, Option<&str>)>,
+    ) -> Result<Thread, StoreError> {
+        let (at, by) = match at {
+            Some((at, by)) => (Some(at), by),
+            None => (None, None),
+        };
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET continue_at = ?2, continue_by = ?3 WHERE id = ?1",
+                params![id, at, by],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Every thread that continues by itself: its id, when (Unix ms) and the paired device that
+    /// asked (none: the desktop), the earliest first.
+    pub fn continuations(&self) -> Result<Vec<(String, i64, Option<String>)>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, continue_at, continue_by FROM threads
+                 WHERE continue_at IS NOT NULL
+                 ORDER BY continue_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
 }
@@ -655,9 +733,9 @@ fn thread_for_native_tx(
 /// written and that thread's id comes back.
 fn import_tx(
     tx: &Transaction<'_>,
-    now: i64,
+    times: (i64, i64),
     new_thread: NewThread,
-    items: Vec<ItemKind>,
+    items: Vec<(ItemKind, i64)>,
 ) -> Result<Imported, StoreError> {
     if let Some(native_id) = new_thread.native_id.as_deref().filter(|id| !id.is_empty())
         && let Some(existing) = thread_for_native_tx(
@@ -671,12 +749,12 @@ fn import_tx(
     }
     // A conversation brought in from elsewhere is not shared with phones because its project is:
     // the owner opens it to them.
-    let thread = insert_thread_tx(tx, now, new_thread, true)?;
+    let thread = insert_thread_tx(tx, times, new_thread, true)?;
     let mut saved = Vec::with_capacity(items.len());
-    for kind in items {
+    for (kind, at) in items {
         saved.push(append_item_tx(
             tx,
-            now,
+            at,
             &thread.id,
             0,
             kind,
@@ -700,10 +778,10 @@ fn old_remote_thread_tx(tx: &Transaction<'_>, old_id: &str) -> Result<Option<Str
     .map_err(StoreError::Sql)
 }
 
-/// Inserts a new idle thread at turn 0.
+/// Inserts a new idle thread at turn 0, created at `created_at` and last active at `updated_at`.
 fn insert_thread_tx(
     tx: &Transaction<'_>,
-    now: i64,
+    (created_at, updated_at): (i64, i64),
     new_thread: NewThread,
     not_for_phones: bool,
 ) -> Result<Thread, StoreError> {
@@ -725,9 +803,11 @@ fn insert_thread_tx(
         archived: false,
         error: None,
         turn: 0,
-        created_at: now,
-        updated_at: now,
+        created_at,
+        updated_at,
         not_for_phones,
+        background_commands: 0,
+        continue_at: None,
     };
     tx.execute(
         "INSERT INTO threads (
@@ -776,6 +856,14 @@ impl Store {
         user_message: ItemKind,
     ) -> Result<StartedTurn, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
+            // A turn that starts ends what waited for the thread: a continuation it had, and the
+            // count of the commands the last turn left (read again when this one ends).
+            tx.execute(
+                "UPDATE threads
+                 SET continue_at = NULL, continue_by = NULL, background_commands = 0
+                 WHERE id = ?1",
+                [&thread.id],
+            )?;
             let thread = save_thread_tx(tx, thread)?;
             self.step_faults.check()?;
             let item = append_item_tx(
@@ -981,6 +1069,26 @@ impl Store {
 
     pub fn message(&self, id: &str) -> Result<Option<Message>, StoreError> {
         self.with_tx(TransactionBehavior::Deferred, |tx| load_message(tx, id))
+    }
+
+    /// The message of thread `thread_id` that started last: the one of its latest turn.
+    pub fn last_started(&self, thread_id: &str) -> Result<Option<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM messages
+                     WHERE thread_id = ?1 AND started_at IS NOT NULL
+                     ORDER BY started_at DESC, queue_pos DESC
+                     LIMIT 1",
+                    [thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => load_message(tx, &id),
+                None => Ok(None),
+            }
+        })
     }
 
     pub fn mark_started(&self, id: &str, item_id: &str) -> Result<Message, StoreError> {
@@ -1396,6 +1504,11 @@ impl Store {
                  SET status = 'cancelled', updated_at = ?1
                  WHERE status = 'in-progress'",
                 [now],
+            )?;
+            // What ran in the background ended with the agents' processes.
+            tx.execute(
+                "UPDATE threads SET background_commands = 0 WHERE background_commands != 0",
+                [],
             )?;
             Ok(changed_threads)
         })
@@ -1840,6 +1953,29 @@ fn migrate_v7(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 8: a thread keeps how many commands its last turn left running in the background
+/// (`background_commands`, 0 for every earlier thread), and when it continues by itself after a
+/// usage limit renews (`continue_at`, Unix ms) with the paired device that asked for it
+/// (`continue_by`, none for the desktop); no earlier thread continues by itself.
+fn migrate_v8(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("background_commands", "INTEGER NOT NULL DEFAULT 0"),
+        ("continue_at", "INTEGER"),
+        ("continue_by", "TEXT"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
 /// folder.
 pub fn real_folder(path: &Path) -> Option<String> {
@@ -2170,7 +2306,8 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
     let mut stmt = tx.prepare(
         "SELECT id, project_id, agent, account_id, account_name, native_id,
                 title, model, effort, access, state, unread, pinned, archived,
-                error_json, turn, created_at, updated_at, not_for_phones
+                error_json, turn, created_at, updated_at, not_for_phones,
+                background_commands, continue_at
          FROM threads
          WHERE id = ?1",
     )?;
@@ -2217,6 +2354,8 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
         not_for_phones: row.get(18)?,
+        background_commands: u32::try_from(row.get::<_, i64>(19)?.max(0)).unwrap_or(u32::MAX),
+        continue_at: row.get(20)?,
     })
 }
 
