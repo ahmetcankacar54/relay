@@ -63,6 +63,11 @@ test("every notice code the engine sends is worded by the page, in English and i
       "Telefondan gönderilen bir mesaj tam erişim istiyor, ama o telefon şu an tam erişim kullanamıyor; bu yüzden mesaj burada bekliyor ve çalışmıyor. Mesajı kaldır ya da o telefonun tam erişim kullanmasına izin ver.",
     ],
     [
+      notice("held-unchecked", messages.HELD_UNCHECKED_TEXT),
+      messages.HELD_UNCHECKED_TEXT,
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü Relay o telefonun hâlâ eşli olduğunu henüz denetleyemiyor. Telefon erişimi açılınca oturuma devam et ya da mesajı kaldır.",
+    ],
+    [
       notice("sender-gone", messages.SENDER_GONE_TEXT),
       messages.SENDER_GONE_TEXT,
       "Bekleyen bir mesajı gönderen telefon artık eşli değil, bu yüzden mesaj çalışmadı.",
@@ -189,6 +194,17 @@ test("refused calls and failed turns the page knows are in its words; the rest s
       "Bu oturumda zaten gönderilmemiş 20 görsel var. Önce bazılarını gönder ya da kaldır.",
     ],
     ["Relay could not save this session.", "Relay bu oturumu kaydedemedi."],
+    ["That is not a model name.", "Bu bir model adı değil."],
+    ["That is not an effort level.", "Bu bir düşünme düzeyi değil."],
+    [
+      "Codex is still ending this session's previous turn. Try again in a moment.",
+      "Codex bu oturumun önceki turunu hâlâ bitiriyor. Biraz sonra yeniden dene.",
+    ],
+    // `thread.resume` refuses with the held notice's sentence.
+    [
+      "A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired. Continue the session once phone access is on, or remove it.",
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü Relay o telefonun hâlâ eşli olduğunu henüz denetleyemiyor. Telefon erişimi açılınca oturuma devam et ya da mesajı kaldır.",
+    ],
     [
       "Antigravity stopped because it reached the token limit (max_tokens).",
       "Antigravity token sınırına ulaştığı için durdu.",
@@ -239,7 +255,12 @@ test("refused calls and failed turns the page knows are in its words; the rest s
 
 test("the engine's own constants are the sentences the page words", () => {
   const sources = {
-    "engine/mod.rs": ["STORAGE_ERROR_TEXT", "LIVE_ITEMS_TEXT"],
+    "engine/mod.rs": [
+      "STORAGE_ERROR_TEXT",
+      "LIVE_ITEMS_TEXT",
+      "NOT_A_MODEL_TEXT",
+      "NOT_AN_EFFORT_TEXT",
+    ],
     "engine/messages.rs": [
       "RESUME_FULL_TEXT",
       "RESUME_CHANGED_TEXT",
@@ -247,6 +268,7 @@ test("the engine's own constants are the sentences the page words", () => {
       "FULL_NOT_ON_DEVICE_TEXT",
       "HELD_HIDDEN_TEXT",
       "HELD_FULL_TEXT",
+      "HELD_UNCHECKED_TEXT",
     ],
     "engine/phone.rs": [
       "DATA_FOLDER_TEXT",
@@ -266,7 +288,10 @@ test("the engine's own constants are the sentences the page words", () => {
       "MISSING_ACCOUNT_TEXT",
       "ALLOW_NOT_DELIVERED_TEXT",
     ],
-    "providers/codex.rs": ["ANSWER_NOT_DELIVERED_TEXT"],
+    "providers/codex.rs": [
+      "ANSWER_NOT_DELIVERED_TEXT",
+      "PREVIOUS_TURN_BUSY_TEXT",
+    ],
     "providers/antigravity.rs": [
       "MODE_MISMATCH_TEXT",
       "UNKNOWN_ASK_MODE_TEXT",

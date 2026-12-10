@@ -242,8 +242,9 @@ pub fn start_app_updates() {
         }),
         quit: Arc::new(|| {
             crate::lifecycle::quit();
-            // Still here a while later: the quit was cancelled (running terminals), so the
-            // update waits.
+            // Installing quits through the same question as any quit: while terminals run or
+            // agent sessions work, the owner is asked first. Still here a while later: the quit
+            // was cancelled, so the update waits.
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(20_000));
                 if let Some(updates) = app_updates() {

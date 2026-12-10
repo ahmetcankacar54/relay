@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use relay_agents::accounts::AccountUsageView;
+use relay_agents::devices::PairedDevices;
 use relay_agents::engine::{Accounts, Engine, Policy, Subscription, SubscriptionEnded};
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller, Envelope, Thread};
@@ -29,7 +30,8 @@ use relay_core::remote_notify::RemoteNotice;
 use relay_core::shared::remote_notify::{RemoteSessionChoices, remote_session_choices};
 use relay_core::shared::session_settings::session_settings;
 use relay_core::shared::types::{
-    Account, AccountProvider, AccountUsage, RelaySettings, SessionCliPaths, SessionSettings,
+    Account, AccountProvider, AccountUsage, RelaySettings, SessionAccess, SessionCliPaths,
+    SessionSettings,
 };
 use serde_json::{Map, Value, json};
 
@@ -320,21 +322,31 @@ fn open_engine_with_env(
             paths: SessionCliPaths::default(),
         },
         Arc::new(relay_agents::engine::DefaultPolicy),
+        PairedDevices::new(relay_agents::devices::DeviceFiles::new(
+            dir.join("remote"),
+            LockBy::App,
+        )),
     )
 }
 
-/// Opens the engine; `policy` decides what a paired phone may do (phone access's, in the app).
+/// Opens the engine; `policy` decides what a paired phone may do (phone access's, in the app),
+/// and `devices` answers each paired device's right from the start, also while no phone server
+/// runs: a message a phone queued is then checked, not held until a server starts.
 fn open_engine_from(
     dir: &Path,
     fake: bool,
     source: &ProviderSource,
     choices: &CliChoices,
     policy: Arc<dyn Policy>,
+    devices: Arc<PairedDevices>,
 ) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
     let providers = build_providers(fake, source, choices);
-    Engine::with_policy_and_accounts(store, providers, policy, Arc::clone(&source.accounts))
-        .map_err(|error| error.to_string())
+    let engine =
+        Engine::with_policy_and_accounts(store, providers, policy, Arc::clone(&source.accounts))
+            .map_err(|error| error.to_string())?;
+    engine.set_device_rights(devices);
+    Ok(engine)
 }
 
 /// The subscription the forwarder reads, which the main window's page is: its `thread.focus`
@@ -504,7 +516,9 @@ pub fn start() {
     let source = ProviderSource::new(std::env::vars().collect(), accounts, approver);
     let fake = fake_enabled();
     let policy: Arc<dyn Policy> = crate::services::phone::policy();
-    let engine = match open_engine_from(&dir, fake, &source, &clis, policy) {
+    // The one instance every phone server's gate is built on later.
+    let devices = crate::services::phone::paired_devices();
+    let engine = match open_engine_from(&dir, fake, &source, &clis, policy, devices) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
@@ -569,6 +583,21 @@ pub fn settings_changed(before: &RelaySettings, after: &RelaySettings) {
     if let Some(on) = keep_awake_after(before, after) {
         keep_awake::set_enabled(on);
     }
+    // The engine answers the new default at once (the policy reads the settings); paired phones
+    // read it again when their streams come back.
+    if default_access_after(before, after).is_some() {
+        crate::services::phone::default_access_changed();
+    }
+}
+
+/// "Default access for new sessions" as `after` has it, when it is not as `before` had it.
+pub fn default_access_after(
+    before: &RelaySettings,
+    after: &RelaySettings,
+) -> Option<SessionAccess> {
+    let was = session_settings(before.sessions.as_ref()).default_access;
+    let now = session_settings(after.sessions.as_ref()).default_access;
+    (was != now).then_some(now)
 }
 
 /// "Keep this Mac awake while an agent works" as `after` has it, when it is not as `before` had it.
@@ -797,6 +826,7 @@ pub fn pick_cli(agent: Agent) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relay_agents::devices::DeviceFiles;
     use relay_agents::engine::{AccountInfo, NoAccounts, SUBSCRIPTION_QUEUE};
     use relay_core::process_lock::ProcessLock;
     use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
@@ -805,6 +835,72 @@ mod tests {
 
     fn no_accounts() -> Arc<dyn Accounts> {
         Arc::new(NoAccounts)
+    }
+
+    fn no_devices(dir: &Path) -> Arc<PairedDevices> {
+        PairedDevices::new(DeviceFiles::new(dir.join("remote"), LockBy::App))
+    }
+
+    /// A patch or an import that changes "Default access for new sessions" is seen (paired
+    /// phones are then told); one that leaves it as it was is not.
+    #[test]
+    fn a_new_default_access_is_seen_and_an_unchanged_one_is_not() {
+        let access = |access: Option<SessionAccess>| RelaySettings {
+            sessions: Some(SessionSettings {
+                default_access: access,
+                ..SessionSettings::default()
+            }),
+            ..RelaySettings::default()
+        };
+        let never = RelaySettings::default();
+        assert_eq!(default_access_after(&never, &never), None);
+        // Never chosen reads as "edit": choosing "edit" changes nothing.
+        assert_eq!(
+            default_access_after(&never, &access(Some(SessionAccess::Edit))),
+            None
+        );
+        assert_eq!(
+            default_access_after(&never, &access(Some(SessionAccess::Auto))),
+            Some(SessionAccess::Auto)
+        );
+        assert_eq!(
+            default_access_after(&access(Some(SessionAccess::Read)), &never),
+            Some(SessionAccess::Edit)
+        );
+    }
+
+    /// The engine the app opens answers a paired device's right from the paired devices at once,
+    /// with no phone server running: a phone's waiting message is checked, not held for that.
+    #[test]
+    fn the_engine_answers_paired_devices_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = DeviceFiles::new(dir.path().join("remote"), LockBy::App);
+        let code = files.new_pairing(0).unwrap();
+        let id = files
+            .pair(&code, "Phone", 1, None, Some(false))
+            .unwrap()
+            .unwrap()
+            .device
+            .id;
+        let source = ProviderSource::new(Env::new(), no_accounts(), None);
+        let engine = open_engine_from(
+            &dir.path().join("sessions"),
+            true,
+            &source,
+            &CliChoices::default(),
+            Arc::new(relay_agents::engine::DefaultPolicy),
+            PairedDevices::new(files.clone()),
+        )
+        .unwrap();
+        let device = Caller::Device { id: id.clone() };
+        assert!(engine.device_allowed(&device));
+        assert!(!engine.device_allowed(&Caller::Device {
+            id: "never-paired".into()
+        }));
+        // A device removed from the files (by `relay remote revoke`, say) loses its right.
+        files.remove(&id).unwrap();
+        assert!(!engine.device_allowed(&device));
+        engine.shutdown();
     }
 
     #[test]
@@ -1860,6 +1956,7 @@ mod tests {
             &source,
             &CliChoices::default(),
             Arc::new(relay_agents::engine::DefaultPolicy),
+            no_devices(dir.path()),
         )
         .unwrap();
         let sub = engine.subscribe(Caller::Desktop);
@@ -1974,6 +2071,7 @@ mod tests {
             &source,
             &choices,
             Arc::new(relay_agents::engine::DefaultPolicy),
+            no_devices(dir.path()),
         )
         .unwrap();
         let sub = engine.subscribe(Caller::Desktop);

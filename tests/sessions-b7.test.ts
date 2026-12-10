@@ -14,6 +14,8 @@ import { createTauriClient } from "../src/sessions/client/tauri";
 import {
   SessionsError,
   type Batch,
+  type Connection,
+  type ConnectionSource,
   type SessionsClient,
   type SessionsPageLink,
 } from "../src/sessions/client/types";
@@ -103,6 +105,10 @@ function scriptedClient(
     threads?: Thread[];
     agents?: AgentInfo[];
     defaultAccess?: SessionAccess;
+    /** What the engine's `agents.get` answers as `defaultAccess` (a phone's page reads it there). */
+    engineDefaultAccess?: AccessMode;
+    /** The stream's connection, for a client that has one (HTTP). */
+    connection?: ConnectionSource;
     openPage?: (page: SessionsPageLink) => void;
   } = {},
 ) {
@@ -116,6 +122,7 @@ function scriptedClient(
     agentsGate: undefined as Promise<void> | undefined,
     /** The next `agents.get` fails. */
     agentsFail: false,
+    engineDefaultAccess: config.engineDefaultAccess,
     /** What `models.get` names its one model after (the CLI in use), and a hold on its answer. */
     cli: "old",
     modelsGate: undefined as Promise<void> | undefined,
@@ -140,8 +147,13 @@ function scriptedClient(
             state.agentsFail = false;
             throw new SessionsError("internal", "No agents now.");
           }
+          const defaultAccess = state.engineDefaultAccess;
           if (state.agentsGate) await state.agentsGate;
-          return { agents: answer } as SessionsMethods[M]["result"];
+          return (
+            defaultAccess
+              ? { agents: answer, defaultAccess }
+              : { agents: answer }
+          ) as SessionsMethods[M]["result"];
         }
         case "thread.open": {
           const id = (params as { id: string }).id;
@@ -180,6 +192,7 @@ function scriptedClient(
       return () => listeners.delete(listener);
     },
     ...(config.defaultAccess ? { defaultAccess: config.defaultAccess } : {}),
+    ...(config.connection ? { connection: config.connection } : {}),
     ...(config.openPage ? { openPage: config.openPage } : {}),
   };
   return {
@@ -381,6 +394,77 @@ test("a new session starts with the owner's default access; a project's remember
     ),
     "edit",
   );
+});
+
+test("a phone's new session starts with the owner's default access the engine answers; the client's own setting wins over it", async () => {
+  const all: AccessMode[] = ["read", "ask", "edit", "auto", "full"];
+  // The phone's client has no setting of its own: the engine's answer is the owner's choice.
+  for (const mode of ["read", "ask", "auto"] as const) {
+    assert.equal(
+      await newSessionAccess(
+        scriptedClient({
+          engineDefaultAccess: mode,
+          agents: [makeAgent("codex", all)],
+        }).client,
+      ),
+      mode,
+    );
+  }
+  // The desktop's own setting is read live and wins.
+  assert.equal(
+    await newSessionAccess(
+      scriptedClient({
+        defaultAccess: "read",
+        engineDefaultAccess: "auto",
+        agents: [makeAgent("codex", all)],
+      }).client,
+    ),
+    "read",
+  );
+});
+
+test("a stream that opens again reads the agents again: a phone learns a new default access without a reload", async () => {
+  let now: Connection = "open";
+  const heard = new Set<(next: Connection) => void>();
+  const connection: ConnectionSource = {
+    get: () => now,
+    subscribe(listener) {
+      heard.add(listener);
+      return () => heard.delete(listener);
+    },
+  };
+  const move = (next: Connection) => {
+    now = next;
+    for (const listener of [...heard]) listener(next);
+  };
+  const script = scriptedClient({ engineDefaultAccess: "edit", connection });
+  const store = createSessionsStore(script.client);
+  const agentsCalls = () =>
+    script.calls.filter((c) => c === "agents.get").length;
+  try {
+    await store.start();
+    assert.equal(store.getSnapshot().defaultAccess, "edit");
+    assert.equal(agentsCalls(), 1);
+    // The owner chose another default; the host ended the phone's stream, which comes back.
+    script.state.engineDefaultAccess = "auto";
+    move("reconnecting");
+    await tick();
+    assert.equal(agentsCalls(), 1);
+    move("open");
+    await tick();
+    assert.equal(agentsCalls(), 2);
+    assert.equal(store.getSnapshot().defaultAccess, "auto");
+    // An engine that names none leaves the page its own default.
+    script.state.engineDefaultAccess = undefined;
+    move("reconnecting");
+    move("open");
+    await tick();
+    assert.equal(store.getSnapshot().defaultAccess, undefined);
+  } finally {
+    store.dispose();
+  }
+  // A disposed store no longer listens.
+  assert.equal(heard.size, 0);
 });
 
 test("agents-changed reads the agents again and replaces them, keeping the open thread", async () => {

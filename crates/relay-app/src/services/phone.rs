@@ -34,15 +34,20 @@ use std::time::{Duration, Instant};
 
 use relay_agents::assets::{Assets, LIST_FILE, ListedAssets, NoAssets};
 use relay_agents::delegate::{fallback_dirs, find_executable_with_fallback};
-use relay_agents::devices::{Device, DeviceFiles, DeviceGate, PAIR_TTL_MS, tailnet_name};
+use relay_agents::devices::{
+    Device, DeviceFiles, DeviceGate, PAIR_TTL_MS, PairedDevices, tailnet_name,
+};
 use relay_agents::engine::{Engine, Policy};
 use relay_agents::env::Env;
 use relay_agents::http::{Admission, Gate, Head, Paired, Refusal, Stopper};
-use relay_agents::model::Caller;
+use relay_agents::model::{AccessMode, Caller};
 use relay_agents::providers::cli::cli_output;
 use relay_core::process_lock::LockBy;
 use relay_core::shared::phone_settings::{PHONE_ADDRESS_FILE, PhoneChoices, phone_settings};
-use relay_core::shared::types::{AccountKind, AccountProvider, PhoneSettings, RelaySettings};
+use relay_core::shared::session_settings::session_settings;
+use relay_core::shared::types::{
+    AccountKind, AccountProvider, PhoneSettings, RelaySettings, SessionAccess,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -302,8 +307,9 @@ struct OpenToPhones {
 }
 
 /// The engine's [`Policy`] from what the owner chose: the Claude accounts open to phones and the
-/// CLIs' limits (kept here, set from the settings at start and by this module's calls), and Full
-/// access per device (`devices.json`, read each time it is asked).
+/// CLIs' limits (kept here, set from the settings at start and by this module's calls), Full
+/// access per device (`devices.json`, read each time it is asked), and the access new sessions
+/// start with (the owner's "Default access for new sessions", read each time it is asked).
 pub struct AppPolicy {
     files: DeviceFiles,
     open: Mutex<OpenToPhones>,
@@ -312,6 +318,8 @@ pub struct AppPolicy {
     /// Whether an id is one of Relay's accounts now: an id left open after its account went is
     /// open to no phone.
     exists: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// The owner's "Default access for new sessions" now.
+    default_access: Box<dyn Fn() -> SessionAccess + Send + Sync>,
 }
 
 impl AppPolicy {
@@ -322,6 +330,7 @@ impl AppPolicy {
             open: Mutex::new(OpenToPhones::default()),
             changing: Mutex::new(()),
             exists: Box::new(|_| true),
+            default_access: Box::new(|| session_settings(None).default_access),
         };
         policy.set(choices);
         policy
@@ -330,6 +339,16 @@ impl AppPolicy {
     /// Opens to phones only the ids `exists` says are accounts now.
     pub fn with_accounts(mut self, exists: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
         self.exists = Box::new(exists);
+        self
+    }
+
+    /// Answers the owner's "Default access for new sessions" as `read` gives it each time it is
+    /// asked (else the default a registry without the setting reads as).
+    pub fn with_default_access(
+        mut self,
+        read: impl Fn() -> SessionAccess + Send + Sync + 'static,
+    ) -> Self {
+        self.default_access = Box::new(read);
         self
     }
 
@@ -364,6 +383,10 @@ impl Policy for AppPolicy {
 
     fn cli_limits_on_phone(&self) -> bool {
         lock(&self.open).cli_limits
+    }
+
+    fn default_access(&self) -> Option<AccessMode> {
+        AccessMode::parse((self.default_access)().as_str())
     }
 }
 
@@ -431,13 +454,14 @@ pub struct PhoneServer {
 }
 
 impl PhoneServer {
-    /// Listens on `127.0.0.1:port` (only there) and serves `engine` behind a [`DeviceGate`] that
-    /// answers `tailnet` too when given, and the phone page's files from `assets`. A port in use
-    /// is [`PhoneProblem::PortInUse`]; port 0 takes a free one, which [`PhoneServer::port`]
-    /// answers (Settings never pass 0).
+    /// Listens on `127.0.0.1:port` (only there) and serves `engine` behind a [`DeviceGate`] over
+    /// `devices` (the instance the engine was given when it started, so the gate and the engine
+    /// answer each device's right as one) that answers `tailnet` too when given, and the phone
+    /// page's files from `assets`. A port in use is [`PhoneProblem::PortInUse`]; port 0 takes a
+    /// free one, which [`PhoneServer::port`] answers (Settings never pass 0).
     pub fn start(
         engine: Arc<Engine>,
-        files: DeviceFiles,
+        devices: Arc<PairedDevices>,
         port: u16,
         tailnet: Option<&str>,
         seen: LastSeen,
@@ -459,10 +483,11 @@ impl PhoneServer {
         let tailnet = tailnet.and_then(tailnet_name);
         // A name the gate refuses is not answered: loopback only.
         let (inner, tailnet) =
-            match DeviceGate::new(&engine, files.clone(), port, tailnet.as_deref()) {
+            match DeviceGate::with_devices(&engine, Arc::clone(&devices), port, tailnet.as_deref())
+            {
                 Ok(gate) => (gate, tailnet),
                 Err(_) => (
-                    DeviceGate::new(&engine, files, port, None)
+                    DeviceGate::with_devices(&engine, devices, port, None)
                         .map_err(|_| PhoneProblem::CannotListen)?,
                     None,
                 ),
@@ -495,6 +520,11 @@ impl PhoneServer {
     /// The address it listens on: always `127.0.0.1`.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The paired devices its gate answers for.
+    pub fn devices(&self) -> &Arc<PairedDevices> {
+        self.gate.inner.devices()
     }
 
     /// The tailnet name the gate answers besides loopback.
@@ -595,8 +625,9 @@ pub trait PhoneHost: Send + Sync {
     fn choices(&self) -> PhoneChoices;
     /// The running sessions engine.
     fn engine(&self) -> Option<Arc<Engine>>;
-    /// The paired devices' files.
-    fn files(&self) -> DeviceFiles;
+    /// The paired devices, one instance for the app's whole run: the one the sessions engine was
+    /// given when it started, which every server's gate shares.
+    fn devices(&self) -> Arc<PairedDevices>;
     /// Tailscale on this Mac, read now.
     fn tailnet(&self, port: u16) -> TailnetReading;
     /// The phone page's files, read now.
@@ -615,8 +646,8 @@ impl PhoneHost for AppHost {
         crate::services::sessions::engine()
     }
 
-    fn files(&self) -> DeviceFiles {
-        device_files()
+    fn devices(&self) -> Arc<PairedDevices> {
+        paired_devices()
     }
 
     fn tailnet(&self, port: u16) -> TailnetReading {
@@ -745,7 +776,7 @@ impl PhoneAccess {
     /// phone opens (`https://<tailnet name>`) while it answers the tailnet name, no file
     /// otherwise. `relay remote pair` prints its link from it. The caller holds `ops`.
     fn note_address(&self) {
-        let dir = self.host.files().dir().to_path_buf();
+        let dir = self.host.devices().files().dir().to_path_buf();
         let file = dir.join(PHONE_ADDRESS_FILE);
         let written = match self.answered_name() {
             Some(name) => {
@@ -815,7 +846,7 @@ impl PhoneAccess {
         };
         let started = PhoneServer::start(
             engine,
-            self.host.files(),
+            self.host.devices(),
             choices.port,
             reading.usable_name(),
             Arc::clone(&self.seen),
@@ -932,6 +963,16 @@ impl PhoneAccess {
             .and_then(|server| server.tailnet().map(str::to_owned))
     }
 
+    /// Ends every open stream of every paired device while the server runs; each phone connects
+    /// again at once and reads the agents again (`agents.get`), as its page does whenever its
+    /// stream comes back.
+    pub fn end_device_streams(&self) {
+        let phone = lock(&self.phone);
+        if let Some(server) = phone.server.as_ref() {
+            server.end_device_streams();
+        }
+    }
+
     /// The port the running server listens on.
     pub fn listening_port(&self) -> Option<u16> {
         lock(&self.phone)
@@ -959,6 +1000,15 @@ fn device_files() -> DeviceFiles {
     DeviceFiles::new(STATE.paths().data_dir().join("remote"), LockBy::App)
 }
 
+static DEVICES: LazyLock<Arc<PairedDevices>> = LazyLock::new(|| PairedDevices::new(device_files()));
+
+/// The paired devices of this app, one instance for its whole run: the sessions engine is given
+/// it when it starts ([`Engine::set_device_rights`]), so a phone's waiting message is checked
+/// also while no phone server runs, and every phone server's gate is built on it.
+pub fn paired_devices() -> Arc<PairedDevices> {
+    Arc::clone(&DEVICES)
+}
+
 fn choices() -> PhoneChoices {
     phone_settings(STATE.settings().phone.as_ref())
 }
@@ -967,12 +1017,18 @@ fn choices() -> PhoneChoices {
 pub fn policy() -> Arc<AppPolicy> {
     Arc::clone(POLICY.get_or_init(|| {
         Arc::new(
-            AppPolicy::new(device_files(), &choices()).with_accounts(|id| {
-                STATE
-                    .service()
-                    .store
-                    .with_state(|state| state.accounts.iter().any(|account| account.id == id))
-            }),
+            AppPolicy::new(device_files(), &choices())
+                .with_accounts(|id| {
+                    STATE
+                        .service()
+                        .store
+                        .with_state(|state| state.accounts.iter().any(|account| account.id == id))
+                })
+                .with_default_access(|| {
+                    STATE.service().store.with_state(|state| {
+                        session_settings(state.settings.sessions.as_ref()).default_access
+                    })
+                }),
         )
     }))
 }
@@ -1015,6 +1071,13 @@ pub fn settings_changed(before: &RelaySettings, after: &RelaySettings) {
     let _ = std::thread::Builder::new()
         .name("relay-phone-port".into())
         .spawn(|| access().reconcile(None));
+}
+
+/// The owner's "Default access for new sessions" changed, which `agents.get` answers and no
+/// operation carries: every paired phone's stream ends, so each connects again and reads it anew
+/// without a reload.
+pub fn default_access_changed() {
+    access().end_device_streams();
 }
 
 /// `settings` with the phone group changed by `change`; a group left empty goes.
@@ -1205,7 +1268,12 @@ pub fn remove_device(id: &str) -> Result<Vec<PhoneDevice>, String> {
         let phone = lock(&access().phone);
         match phone.server.as_ref() {
             Some(server) => server.remove_device(id),
-            None => device_files().remove(id),
+            None => {
+                let removed = device_files().remove(id);
+                // Taken away also when the file could not be written: the owner asked for it.
+                paired_devices().revoke(id);
+                removed
+            }
         }
     }
     .msg()?;
@@ -1334,7 +1402,7 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
-    use relay_agents::engine::DefaultPolicy;
+    use relay_agents::engine::{DefaultPolicy, DeviceRights};
     use relay_agents::store::Store;
     use relay_core::shared::phone_settings::default_phone_settings;
 
@@ -1443,7 +1511,7 @@ mod tests {
         let seen = LastSeen::default();
         let server = PhoneServer::start(
             Arc::clone(&engine),
-            files.clone(),
+            PairedDevices::new(files.clone()),
             0,
             None,
             Arc::clone(&seen),
@@ -1483,7 +1551,7 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         let started = PhoneServer::start(
             Arc::clone(&engine),
-            files(dir.path()),
+            PairedDevices::new(files(dir.path())),
             port,
             None,
             LastSeen::default(),
@@ -1501,7 +1569,7 @@ mod tests {
         let files = files(dir.path());
         let server = PhoneServer::start(
             Arc::clone(&engine),
-            files.clone(),
+            PairedDevices::new(files.clone()),
             0,
             None,
             LastSeen::default(),
@@ -1530,7 +1598,7 @@ mod tests {
         let engine = engine(dir.path());
         let server = PhoneServer::start(
             Arc::clone(&engine),
-            files(dir.path()),
+            PairedDevices::new(files(dir.path())),
             0,
             Some("MAC.example-tailnet.ts.net."),
             LastSeen::default(),
@@ -1550,7 +1618,7 @@ mod tests {
         // A name that is not a tailnet name is not answered: loopback only.
         let server = PhoneServer::start(
             Arc::clone(&engine),
-            files(dir.path()),
+            PairedDevices::new(files(dir.path())),
             0,
             Some("example.com"),
             LastSeen::default(),
@@ -1597,6 +1665,76 @@ mod tests {
         assert!(policy.full_on_phone(&device.id));
         files.remove(&device.id).unwrap();
         assert!(!policy.full_on_phone(&device.id));
+    }
+
+    /// The policy answers the owner's "Default access for new sessions" as the settings hold it
+    /// each time it is asked, "edit" when the owner never chose; `agents.get` carries it to the
+    /// desktop and to a paired phone alike.
+    #[test]
+    fn the_policy_answers_the_owners_default_access_for_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path());
+        assert_eq!(
+            AppPolicy::new(files.clone(), &default_phone_settings()).default_access(),
+            Some(AccessMode::Edit)
+        );
+        let chosen = Arc::new(Mutex::new(SessionAccess::Read));
+        let policy =
+            AppPolicy::new(files.clone(), &default_phone_settings()).with_default_access({
+                let chosen = Arc::clone(&chosen);
+                move || *lock(&chosen)
+            });
+        assert_eq!(policy.default_access(), Some(AccessMode::Read));
+
+        let store = Store::open(&dir.path().join("sessions"), LockBy::App).unwrap();
+        let engine = Engine::with_policy_and_accounts(
+            store,
+            relay_agents::providers::fake(Duration::from_millis(5)),
+            Arc::new(policy),
+            Arc::new(relay_agents::engine::NoAccounts),
+        )
+        .unwrap();
+        let code = files.new_pairing(0).unwrap();
+        let id = files
+            .pair(&code, "Phone", 1, None, Some(false))
+            .unwrap()
+            .unwrap()
+            .device
+            .id;
+        engine.set_device_rights(PairedDevices::new(files.clone()));
+        let answered = |caller: &Caller| {
+            engine
+                .call(caller, "agents.get", serde_json::json!({}))
+                .unwrap()["defaultAccess"]
+                .clone()
+        };
+        let phone = Caller::Device { id };
+        assert_eq!(answered(&Caller::Desktop), "read");
+        assert_eq!(answered(&phone), "read");
+        *lock(&chosen) = SessionAccess::Auto;
+        assert_eq!(answered(&Caller::Desktop), "auto");
+        assert_eq!(answered(&phone), "auto");
+        engine.shutdown();
+    }
+
+    /// When the owner's default access changes, every paired phone's stream ends at once, so the
+    /// phone connects again and reads the agents (and that default) anew.
+    #[test]
+    fn ending_the_device_streams_ends_every_paired_phones_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let (access, port, _choices) = watched(dir.path(), bin.path(), &engine);
+        let cookie = pair_device(port, &files(dir.path()));
+        let mut stream = open_stream(port, &cookie);
+        access.end_device_streams();
+        assert!(ends_within(&mut stream, Duration::from_secs(5)));
+        // The server goes on listening: the phone connects again.
+        assert_eq!(access.listening_port(), Some(port));
+        let mut again = open_stream(port, &cookie);
+        access.shutdown();
+        assert!(ends_within(&mut again, Duration::from_secs(5)));
+        engine.shutdown();
     }
 
     /// An id still listed as open after its account went (an older registry, or a removal the
@@ -2113,7 +2251,7 @@ esac
     struct TestHost {
         choices: Choices,
         engine: Arc<Engine>,
-        files: DeviceFiles,
+        devices: Arc<PairedDevices>,
         env: Env,
         assets: Arc<dyn Assets>,
     }
@@ -2125,8 +2263,8 @@ esac
         fn engine(&self) -> Option<Arc<Engine>> {
             Some(Arc::clone(&self.engine))
         }
-        fn files(&self) -> DeviceFiles {
-            self.files.clone()
+        fn devices(&self) -> Arc<PairedDevices> {
+            Arc::clone(&self.devices)
         }
         fn tailnet(&self, port: u16) -> TailnetReading {
             read_tailnet(&self.env, &[], &[], port, Duration::from_secs(30))
@@ -2155,7 +2293,7 @@ esac
         let host = TestHost {
             choices: Arc::clone(&choices),
             engine: Arc::clone(engine),
-            files: files(dir),
+            devices: PairedDevices::new(files(dir)),
             env: path_env(bin),
             assets: Arc::new(NoAssets),
         };
@@ -2224,7 +2362,7 @@ esac
         let host = TestHost {
             choices: Arc::clone(&choices),
             engine: Arc::clone(&engine),
-            files: files(dir.path()),
+            devices: PairedDevices::new(files(dir.path())),
             env: path_env(bin.path()),
             assets: listed_assets(|path| page.get(path).cloned()),
         };
@@ -2297,6 +2435,67 @@ esac
         page.remove("assets/phone-AbCd1234.js");
         let assets = listed_assets(|path| page.get(path).cloned());
         assert!(assets.get("/").is_none());
+    }
+
+    /// The engine is given the paired devices when it starts, before any phone server runs; every
+    /// server phone access starts, also after a restart, builds its gate on that same instance, so
+    /// a device removed through one is refused by the engine at once.
+    #[test]
+    fn every_phone_server_shares_the_paired_devices_the_engine_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let files = files(dir.path());
+        let code = files.new_pairing(0).unwrap();
+        let paired = files.pair(&code, "Phone", 1, None, Some(false)).unwrap();
+        let id = paired.unwrap().device.id;
+        let devices = PairedDevices::new(files.clone());
+        engine.set_device_rights(Arc::clone(&devices) as Arc<dyn DeviceRights>);
+        let device = Caller::Device { id: id.clone() };
+        assert!(engine.device_allowed(&device));
+
+        let choices: Choices = Arc::new(Mutex::new(PhoneChoices {
+            enabled: true,
+            port: 0,
+            ..default_phone_settings()
+        }));
+        let host = TestHost {
+            choices: Arc::clone(&choices),
+            engine: Arc::clone(&engine),
+            devices: Arc::clone(&devices),
+            env: path_env(bin.path()),
+            assets: Arc::new(NoAssets),
+        };
+        let access = PhoneAccess::new(
+            Box::new(host),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let served = |access: &PhoneAccess| {
+            let phone = lock(&access.phone);
+            let server = phone.server.as_ref().expect("it listens");
+            (server.port(), Arc::clone(server.devices()))
+        };
+        access.reconcile(None);
+        let (first_port, first) = served(&access);
+        assert!(Arc::ptr_eq(&first, &devices));
+        // The owner chose another port (here: any other): the server starts again.
+        set_choices(&choices, |choices| choices.port = 0);
+        access.reconcile(None);
+        let (second_port, second) = served(&access);
+        assert_ne!(second_port, first_port);
+        assert!(Arc::ptr_eq(&second, &devices));
+
+        lock(&access.phone)
+            .server
+            .as_ref()
+            .unwrap()
+            .remove_device(&id)
+            .unwrap();
+        assert!(!devices.may_act(&id));
+        assert!(!engine.device_allowed(&device));
+        access.shutdown();
+        engine.shutdown();
     }
 
     #[test]

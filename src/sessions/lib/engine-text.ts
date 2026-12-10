@@ -105,6 +105,8 @@ export function noticeText(
       return t("sessions.noticeHeldHidden");
     case "held-full":
       return t("sessions.noticeHeldFull");
+    case "held-unchecked":
+      return t("sessions.noticeHeldUnchecked");
     case "sender-gone":
       return t("sessions.noticeSenderGone");
     case "compacted":
@@ -242,6 +244,10 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     (_, t) => t("sessions.noticeHeldFull"),
   ],
   [
+    /^A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired\. Continue the session once phone access is on, or remove it\.$/,
+    (_, t) => t("sessions.noticeHeldUnchecked"),
+  ],
+  [
     /^The next message asks for full access\. Confirm full access again to run it\.$/,
     (_, t) => t("sessions.engine.confirmFullAgain"),
   ],
@@ -280,6 +286,12 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     (_, t) => t("sessions.engine.noImport"),
   ],
   [/^That is not a session id\.$/, (_, t) => t("sessions.engine.notASession")],
+  // A model or effort that is not one (engine/mod.rs).
+  [/^That is not a model name\.$/, (_, t) => t("sessions.engine.notAModel")],
+  [
+    /^That is not an effort level\.$/,
+    (_, t) => t("sessions.engine.notAnEffort"),
+  ],
   [
     /^This session is already a thread here \([^)]*\)\.$/,
     (_, t) => t("sessions.engine.alreadyHere"),
@@ -414,6 +426,11 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^Antigravity stopped without a stop reason\.$/,
     (_, t) => t("sessions.engine.stopNoReason"),
+  ],
+  // A Codex turn that may not start while its thread's previous one still ends (providers/codex.rs).
+  [
+    /^Codex is still ending this session's previous turn\. Try again in a moment\.$/,
+    (_, t) => t("sessions.engine.codexPreviousTurn"),
   ],
   // Failed turns of class `transport` whose answer never reached the agent (providers/codex.rs,
   // providers/claude.rs): the page's general words for that class would say the agent stopped.

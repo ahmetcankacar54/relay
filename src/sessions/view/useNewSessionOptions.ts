@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type {
   AccessMode,
   AccessOffer,
@@ -100,9 +107,17 @@ export function useNewSessionOptions({
   }, [openThreadId, effectiveProjectId, agentsLoaded, availableAgents]);
 
   // The access a session starts with where the project has no remembered choice: the owner's
-  // setting, when the client has one and the agent offers it; else the page's own default, the
-  // same fallback a remembered mode the agent does not offer gets.
-  const settingAccess = store.client.defaultAccess;
+  // setting, when the agent offers it (the client's own where it has one, the desktop; else the
+  // engine's, a phone's); else the page's own default, the same fallback a remembered mode the
+  // agent does not offer gets.
+  const readEngineAccess = () => store.getSnapshot().defaultAccess;
+  const engineAccess = useSyncExternalStore(
+    store.subscribe,
+    readEngineAccess,
+    readEngineAccess,
+  );
+  const settingAccess: AccessMode | undefined =
+    store.client.defaultAccess ?? engineAccess;
   const startAccess = (offers: readonly AccessOffer[]) =>
     settingAccess && offers.some((o) => o.mode === settingAccess)
       ? settingAccess

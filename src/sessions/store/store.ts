@@ -1,4 +1,5 @@
 import type {
+  AccessMode,
   AccountInfo,
   Agent,
   AgentInfo,
@@ -92,6 +93,9 @@ export interface SessionsState {
   openThread?: OpenThreadState;
   pending: Record<string, PendingMessage[]>;
   agents: AgentInfo[];
+  /** The access a new session starts with where its project has no remembered choice, as the
+   * engine's `agents.get` last answered it (the owner's setting; absent when it names none). */
+  defaultAccess?: AccessMode;
   models: Record<string, ModelsCacheEntry>;
   accounts: Partial<Record<Agent, AccountsCacheEntry>>;
   /** What `changes.get` last answered, per thread. */

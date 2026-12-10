@@ -423,7 +423,10 @@ export interface SessionsMethods {
   };
   "agents.get": {
     params: Record<string, never>;
-    result: { agents: AgentInfo[] };
+    /** `defaultAccess`: the access a new session starts with where its project has no remembered
+     * choice (the owner's setting); absent when the host names none, and for a device when it
+     * may not use that mode. */
+    result: { agents: AgentInfo[]; defaultAccess?: AccessMode };
   };
   "accounts.get": {
     params: { agent: Agent };

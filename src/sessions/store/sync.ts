@@ -80,6 +80,7 @@ export function createSyncController({
   dropModels: () => void;
 }) {
   let unsubClient: (() => void) | undefined;
+  let unsubConnection: (() => void) | undefined;
   let syncGen = 0;
   let syncing = false;
   let syncBuffer: Batch[] = [];
@@ -244,12 +245,30 @@ export function createSyncController({
   async function reloadAgents(): Promise<void> {
     const gen = ++agentsGen;
     try {
-      const { agents } = await client.call("agents.get", {});
+      const { agents, defaultAccess } = await client.call("agents.get", {});
       if (gen !== agentsGen || !run.started) return;
-      setState({ ...view.state, agents });
+      setState({ ...view.state, agents, defaultAccess });
     } catch {
       // The next `agents-changed`, or the next start, reads them again.
     }
+  }
+
+  /**
+   * A stream that opens again after it broke reads the agents again: the host ends a device's
+   * streams when something `agents.get` answers changed without an operation of its own (the
+   * owner's default access), and the stream that comes back may continue from its cursor.
+   */
+  function watchConnection(): (() => void) | undefined {
+    const connection = client.connection;
+    if (!connection) return undefined;
+    let last = connection.get();
+    return connection.subscribe((next) => {
+      const was = last;
+      last = next;
+      if (next === "open" && was === "reconnecting" && !syncing) {
+        void reloadAgents();
+      }
+    });
   }
 
   async function runSync(): Promise<void> {
@@ -351,10 +370,12 @@ export function createSyncController({
             threads: stateRes.threads,
             cursor: stateRes.cursor,
             // A read after `agents-changed` that began later wins over this one.
-            agents:
-              agentsRes && agentsAt === agentsGen
-                ? agentsRes.agents
-                : view.state.agents,
+            ...(agentsRes && agentsAt === agentsGen
+              ? {
+                  agents: agentsRes.agents,
+                  defaultAccess: agentsRes.defaultAccess,
+                }
+              : {}),
             openThreadId: nextOpenThreadId,
             openThread: nextOpenThread,
             pending: nextPending,
@@ -402,6 +423,8 @@ export function createSyncController({
     run.started = true;
     unsubClient?.();
     unsubClient = client.subscribe(handleBatch);
+    unsubConnection?.();
+    unsubConnection = watchConnection();
     const p = runSync().finally(() => {
       if (syncPromise === p) syncPromise = undefined;
     });
@@ -426,6 +449,8 @@ export function createSyncController({
     syncPromise = undefined;
     unsubClient?.();
     unsubClient = undefined;
+    unsubConnection?.();
+    unsubConnection = undefined;
   }
 
   function resync(): Promise<void> {

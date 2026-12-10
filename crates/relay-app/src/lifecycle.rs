@@ -8,6 +8,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
+use relay_agents::engine::BusyTurns;
 use relay_core::host::{MessageBox, MessageKind};
 use relay_core::shared::types::RunStatus;
 use relay_i18n::Args;
@@ -24,6 +25,40 @@ pub const SHUTDOWN_GRACE_MS: i64 = 30_000;
 /// user cancelled does not lift the safeguards for later quits.
 pub fn system_shutting_down(shutdown_at: Option<i64>, now: i64) -> bool {
     shutdown_at.is_some_and(|at| now - at >= 0 && now - at < SHUTDOWN_GRACE_MS)
+}
+
+/// What a quit asks when it would end running work: the message, and the detail under it. `None`
+/// when no terminal runs and no agent session works, and Relay may quit without asking. One
+/// question covers both; sessions waiting for an approval or a question are said to lose it.
+fn quit_question(
+    terminals: usize,
+    sessions: BusyTurns,
+    word: impl Fn(&str, &Args) -> String,
+) -> Option<(String, Option<String>)> {
+    let count = |n: usize| Args::new().set("count", n as f64);
+    let mut lines = Vec::new();
+    if terminals > 0 {
+        lines.push(word("electronMain.terminalsRunning", &count(terminals)));
+    }
+    if sessions.running > 0 {
+        lines.push(word(
+            "electronMain.sessionsRunning",
+            &count(sessions.running),
+        ));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let detail = (sessions.waiting > 0)
+        .then(|| word("electronMain.sessionsWaitingLost", &count(sessions.waiting)));
+    Some((lines.join("\n"), detail))
+}
+
+/// The agent turns that run now in the sessions engine, if it runs.
+fn busy_sessions() -> BusyTurns {
+    crate::services::sessions::engine()
+        .map(|engine| engine.busy_turns())
+        .unwrap_or_default()
 }
 
 /// The least often a window gaining focus retries the drafts left for want of accessibility.
@@ -155,7 +190,7 @@ fn before_quit(app: &AppHandle) -> bool {
         .filter(|run| run.status == RunStatus::Running)
         .map(|run| run.id)
         .collect();
-    if active.is_empty() {
+    let Some((message, detail)) = quit_question(active.len(), busy_sessions(), say_with) else {
         if STATE.auth_busy() {
             let app = app.clone();
             let service = service.clone();
@@ -167,7 +202,7 @@ fn before_quit(app: &AppHandle) -> bool {
         }
         STATE.set_quitting(true);
         return true;
-    }
+    };
     let app = app.clone();
     let service = service.clone();
     std::thread::spawn(move || {
@@ -179,15 +214,15 @@ fn before_quit(app: &AppHandle) -> bool {
             ],
             default_id: 0,
             cancel_id: Some(0),
-            message: say_with(
-                "electronMain.terminalsRunning",
-                &Args::new().set("count", active.len() as f64),
-            ),
+            message,
+            detail,
             ..MessageBox::default()
         });
         if answer.response != 1 {
             return;
         }
+        // The terminals are stopped here; the sessions' turns end as stopped when the engine
+        // shuts down in `will_quit`.
         let stopped: Result<(), String> = active
             .iter()
             .try_for_each(|id| service.runner.stop(id).map_err(|e| e.to_string()));
@@ -245,6 +280,43 @@ fn will_quit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn english(id: &str, args: &Args) -> String {
+        relay_i18n::translate(relay_i18n::Locale::En, id, args)
+    }
+
+    fn busy(running: usize, waiting: usize) -> BusyTurns {
+        BusyTurns { running, waiting }
+    }
+
+    /// A quit asks before it ends running terminals or working agent sessions, in one question
+    /// when both run, and says when sessions wait for the owner; with nothing running it asks
+    /// nothing.
+    #[test]
+    fn a_quit_asks_before_it_ends_terminals_or_working_sessions() {
+        assert_eq!(quit_question(0, busy(0, 0), english), None);
+        assert_eq!(
+            quit_question(2, busy(0, 0), english),
+            Some(("2 terminals are running.".to_owned(), None))
+        );
+        assert_eq!(
+            quit_question(0, busy(1, 0), english),
+            Some(("1 agent session is working.".to_owned(), None))
+        );
+        assert_eq!(
+            quit_question(1, busy(3, 2), english),
+            Some((
+                "1 terminal is running.\n3 agent sessions are working.".to_owned(),
+                Some(
+                    "2 of them wait for an approval or an answer, which quitting drops.".to_owned()
+                )
+            ))
+        );
+        assert_eq!(
+            quit_question(0, busy(1, 1), english).and_then(|(_, detail)| detail),
+            Some("1 of them waits for an approval or an answer, which quitting drops.".to_owned())
+        );
+    }
 
     #[test]
     fn a_shutdown_signal_lifts_the_quit_safeguards_for_30_s_only() {
