@@ -1354,9 +1354,19 @@ fn the_upload_route_checks_an_image_as_the_method_does() {
         assert_eq!(error_of(&refused), ("invalid".to_owned(), text.to_owned()));
     }
 
-    // Over what the thread's agent takes: refused by `content-length`, with that limit.
-    let six = images::png_len(10, 10, 6 * 1024 * 1024);
-    let over_agent = upload(srv.port, Some(&claude), Some("six.png"), &[], &six);
+    // Over what the thread's agent takes: refused by `content-length`, with that limit, before a
+    // byte of the body is read. Only the head is sent, as in
+    // `an_upload_over_the_limit_is_refused_before_its_body_or_cut_off_at_the_limit`: a server that
+    // answers early and closes with megabytes unread resets the connection, and on Windows the
+    // client's read then fails even though the answer was sent.
+    let six = (6 * 1024 * 1024).to_string();
+    let over_agent = upload(
+        srv.port,
+        Some(&claude),
+        Some("six.png"),
+        &[("Content-Length", &six)],
+        &[],
+    );
     assert_eq!(over_agent.status, 413);
     assert_eq!(
         error_of(&over_agent),

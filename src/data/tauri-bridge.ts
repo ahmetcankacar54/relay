@@ -151,6 +151,8 @@ export const CHANNELS = {
   sessionsCliInfo: "relay:sessions-cli-info",
   sessionsPickCli: "relay:sessions-pick-cli",
   sessionsSetCliPath: "relay:sessions-set-cli-path",
+  sessionsSummary: "relay:sessions-summary",
+  openSessionThread: "relay:sessions-open-thread",
   phoneStatus: "relay:phone-status",
   phoneSetEnabled: "relay:phone-set-enabled",
   phonePair: "relay:phone-pair",
@@ -178,6 +180,7 @@ export const EVENT_CHANNELS = {
   onAuth: "relay:auth",
   onTerminal: "relay:terminal",
   onSessions: "relay:sessions",
+  onSessionsSummaryChanged: "relay:sessions-summary-changed",
 } as const satisfies Record<ListenerMethod, string>;
 
 /** The channel that hands Electron's localStorage over once (crates/relay-app legacy_storage). */

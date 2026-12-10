@@ -2,16 +2,20 @@
 //! `[method, params]` to `relay_agents::engine::Engine::call`) and `relay:sessions-open-link`
 //! (opening a validated `http` or `https` URL in the default browser), plus the Settings page's
 //! calls for the Codex and Antigravity CLIs: `relay:sessions-cli-info`, `relay:sessions-pick-cli`
-//! and `relay:sessions-set-cli-path`.
+//! and `relay:sessions-set-cli-path`. The menu bar panel has two of its own, read-only toward the
+//! engine: `relay:sessions-summary` (what needs the owner, as the app reads it) and
+//! `relay:sessions-open-thread` (the main window with that session open).
 
 use relay_agents::api::ApiError;
 use relay_agents::model::{Agent, Caller};
+use relay_core::shared::routes::{Destination, ThreadId};
 use relay_core::store::{SESSION_CLI_PATH_MAX, schema};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Call, Callers, IpcResult, Registry, done};
+use super::{Call, Callers, IpcResult, Registry, done, reply};
 use crate::state::STATE;
+use crate::windows::panel::TrayPanel;
 
 const MAX_METHOD_LEN: usize = 64;
 const MAX_LINK_LEN: usize = 2048;
@@ -27,6 +31,49 @@ pub fn register(registry: &mut Registry) {
         Callers::Main,
         sessions_set_cli_path,
     );
+    // The panel's only sessions calls: neither writes to the engine.
+    registry.handle_for("sessions-summary", Callers::Panel, sessions_summary);
+    registry.handle_for("sessions-open-thread", Callers::Panel, sessions_open_thread);
+}
+
+/// The panel's sessions summary, or `{ "available": false }` while no engine runs.
+fn sessions_summary(_call: &Call) -> IpcResult {
+    let Some(summary) = crate::services::sessions::summary() else {
+        return reply(json!({ "available": false }));
+    };
+    let mut value = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+    if let Value::Object(map) = &mut value {
+        map.insert("available".into(), Value::Bool(true));
+    }
+    Ok(value)
+}
+
+/// Where `[threadId]` opens: the Sessions page with that thread (`oturumlar/<id>`). The id must
+/// be one the engine makes (32 lowercase hexadecimal characters); whether the thread is still
+/// there is the page's to say, as for a notification's click.
+fn thread_target(call: &Call) -> Result<String, String> {
+    if call.args.len() != 1 {
+        return Err("Expected one session id.".to_owned());
+    }
+    let id = call
+        .arg(0)
+        .as_str()
+        .and_then(ThreadId::parse)
+        .ok_or_else(|| "Session id must be 32 lowercase hexadecimal characters.".to_owned())?;
+    Ok(Destination::SessionsThread(id).as_string())
+}
+
+/// Shows the main window with the session open, as a notification's click does, and hides the
+/// panel.
+fn sessions_open_thread(call: &Call) -> IpcResult {
+    let target = thread_target(call)?;
+    if let Some(app) = crate::state::app() {
+        crate::windows::main::open_page(app, &target, None);
+    }
+    if let Some(panel) = TrayPanel::current() {
+        panel.hide();
+    }
+    done()
 }
 
 /// The agent whose CLI a call names: `codex` or `antigravity`.
@@ -160,6 +207,28 @@ mod tests {
             assert_eq!(text, expected);
             let roundtrip: ApiError = serde_json::from_str(&text).unwrap();
             assert_eq!(roundtrip, error);
+        }
+    }
+
+    #[test]
+    fn the_open_thread_call_takes_one_engine_thread_id() {
+        const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let target = |args: Vec<Value>| thread_target(&Call::new(Sender::Panel, args));
+        assert_eq!(target(vec![json!(ID)]), Ok(format!("oturumlar/{ID}")));
+        for bad in [
+            vec![],
+            vec![json!(ID), json!("extra")],
+            vec![json!(ID.to_uppercase())],
+            vec![json!(&ID[..31])],
+            vec![json!(format!("{ID}0"))],
+            vec![json!("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")],
+            vec![json!(format!("ayarlar/{}", &ID[..24]))],
+            vec![json!("g".repeat(32))],
+            vec![json!(42)],
+            vec![Value::Null],
+        ] {
+            let error = target(bad.clone()).unwrap_err();
+            assert!(error.ends_with('.'), "{bad:?}: {error}");
         }
     }
 

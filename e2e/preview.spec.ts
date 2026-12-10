@@ -3906,3 +3906,63 @@ test.describe("phone pairing", () => {
     await expect(page.locator('[data-slot="sessions-layout"]')).toHaveCount(0);
   });
 });
+
+// The menu bar panel at its own 360 px width, with the demo engine's sessions: two wait for the
+// owner, three failed, one finished unread, and some work.
+for (const colorScheme of ["light", "dark"] as const) {
+  test.describe(`panel sessions (${colorScheme})`, () => {
+    test.use({ viewport: { width: 360, height: 900 }, colorScheme });
+
+    test("the sessions summary shows above the accounts, axe finds nothing, and nothing is cut at 360 px", async ({
+      page,
+    }) => {
+      await page.clock.setFixedTime(NOW);
+      await page.goto("/panel.html");
+      const section = page.locator('[data-slot="panel-sessions"]');
+      await expect(section).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready);
+      const counts = section.locator('[data-slot="panel-sessions-counts"]');
+      await expect(counts).toContainText("2 need you");
+      await expect(counts).toContainText("3 failed");
+      await expect(counts).toContainText("1 unread");
+      await expect(counts).toContainText("working");
+      // The waiting sessions first, then the failed ones; each Open names its session.
+      const rows = section.locator('[data-slot="panel-session-row"]');
+      await expect(rows).toHaveCount(5);
+      await expect(rows.first().locator("[data-state-mark]")).toHaveAttribute(
+        "data-state-mark",
+        /^waiting-/,
+      );
+      await expect(rows.last().locator("[data-state-mark]")).toHaveAttribute(
+        "data-state-mark",
+        "failed",
+      );
+      await expect(
+        section.getByRole("button", { name: /^Open .+/ }),
+      ).toHaveCount(5);
+      // It comes before the providers and their accounts.
+      const sectionBox = await settledBox(section);
+      const providers = await page.getByRole("tablist").first().boundingBox();
+      expect(providers).not.toBeNull();
+      expect(
+        (sectionBox?.y ?? 0) + (sectionBox?.height ?? 0),
+      ).toBeLessThanOrEqual(providers?.y ?? 0);
+      expect(
+        inside(sectionBox, { x: 0, y: 0, width: 360, height: 10_000 }),
+      ).toBe(true);
+      await expectNothingCut(section, "panel sessions");
+      // Every control in it is reached by the keyboard.
+      await rows.first().getByRole("button").focus();
+      await expect(rows.first().getByRole("button")).toBeFocused();
+      // The scan covers this section: the account rows below have findings of their own.
+      const { violations } = await new AxeBuilder({ page })
+        .include('[data-slot="panel-sessions"]')
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+        .analyze();
+      const serious = violations
+        .filter((v) => v.impact === "serious" || v.impact === "critical")
+        .map((v) => ({ rule: v.id, targets: v.nodes.map((n) => n.target) }));
+      expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    });
+  });
+}

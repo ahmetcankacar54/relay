@@ -17,9 +17,10 @@ import { PanelUpdate } from "./PanelUpdate";
 import { PanelExtension } from "./PanelExtension";
 import { PanelSidebar } from "./PanelSidebar";
 import { PanelProviders } from "./PanelProviders";
+import { PanelSessions } from "./PanelSessions";
 import { panelHead } from "./panel-head";
 
-/** The menu bar popover: active account, other accounts, automation. */
+/** The menu bar popover: the sessions that need the owner, active account, other accounts, automation. */
 export function Panel({
   now = Date.now(),
 }: {
@@ -123,6 +124,8 @@ export function Panel({
           ) : null}
         </div>
         <PanelUpdate />
+        {/* The sessions that need the owner come before the accounts. */}
+        <PanelSessions now={now} />
         <PanelProviders
           now={now}
           claude={

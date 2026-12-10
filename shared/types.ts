@@ -23,6 +23,7 @@ export type {
   ExtensionTarget,
 } from "./browser-extension";
 import type { Destination, PageId, PageIntent } from "../src/app/routes";
+import type { Agent as SessionAgent } from "./sessions";
 import type { LanguagePref, Locale } from "./i18n/locales";
 import type { FeatureRiskId, RiskAcknowledgements } from "./feature-risk";
 import type { MeterProvider, MeterReading } from "./meters";
@@ -891,6 +892,12 @@ export interface RelayAPI {
   phoneSetCliLimits(on: boolean): Promise<RelaySettings>;
   /** Subscribes to live batches of operations pushed from the sessions engine. */
   onSessions(listener: (batch: unknown) => void): () => void;
+  /** Menu bar panel only: the sessions that need the owner, as the app reads them now. */
+  sessionsSummary(): Promise<SessionsSummary>;
+  /** Menu bar panel only: shows the main window with the session open, and hides the panel. */
+  openSessionThread(threadId: string): Promise<void>;
+  /** Menu bar panel only: the sessions summary may have changed; read it again. */
+  onSessionsSummaryChanged(callback: () => void): () => void;
 }
 
 /** Desktop continuation's state, as the main window and the panel show it. */
@@ -1049,6 +1056,39 @@ export interface SessionCliInfo {
 export type SessionCliInfoAnswer = Record<SessionCliAgent, SessionCliInfo>;
 export type SessionCliPathAnswer =
   { saved: true } | { saved: false; refused: SessionCliPathRefusal };
+/** A session the menu bar panel lists: one that waits for the owner or failed. */
+export interface SessionsSummaryRow {
+  threadId: string;
+  agent: SessionAgent;
+  /** The project's name; empty when the engine has no such project. */
+  project: string;
+  /** As the thread has it; the panel words an empty one. */
+  title: string;
+  state: "waiting-approval" | "waiting-input" | "failed";
+  /** The thread's `updatedAt` (Unix ms). */
+  since: number;
+}
+/**
+ * The sessions as the menu bar panel shows them (crates/relay-app services/session_summary.rs),
+ * archived ones left out; `available: false` while no sessions engine runs.
+ */
+export type SessionsSummary =
+  | { available: false }
+  | {
+      available: true;
+      /** Waiting for an approval or an answer. */
+      waiting: number;
+      /** Failed. */
+      stuck: number;
+      /** Finished (idle or stopped midway) and not read. */
+      unread: number;
+      /** Working or queued. */
+      running: number;
+      /** The waiting and failed sessions, at most 5, in the Sessions list's order. */
+      rows: SessionsSummaryRow[];
+      /** How many more waiting and failed sessions there are than `rows` holds. */
+      more: number;
+    };
 export interface SessionSettings {
   /** Missing means "ask". */
   defaultAccess?: SessionAccess;

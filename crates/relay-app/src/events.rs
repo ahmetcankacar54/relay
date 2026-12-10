@@ -67,3 +67,9 @@ pub fn switch_scene(view: impl Serialize) {
 pub fn sessions(batch: impl Serialize) {
     emit(MAIN, "relay:sessions", vec![to_value(batch)]);
 }
+
+/// The sessions summary may have changed (a session started or stopped waiting, failed, was
+/// read, added or removed): the menu bar panel reads it again while it is shown. No payload.
+pub fn sessions_summary_changed() {
+    emit(PANEL, "relay:sessions-summary-changed", Vec::new());
+}
