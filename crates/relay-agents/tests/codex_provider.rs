@@ -625,10 +625,12 @@ while True:
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
         elif scenario == "answer-not-delivered":
-            # The server stops reading before the owner's answer comes: Relay cannot write it.
+            # The server stops reading before the owner's answer comes: Relay cannot write it. It
+            # stops before it asks, so the answer can never be written first (an answer written
+            # before the close would sit unread while this server sleeps).
             aid = next_req_id("and")
-            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-and", "startedAtMs": 1, "command": "touch made.txt", "cwd": "/tmp"}})
             os.close(0)
+            send({"id": aid, "method": "item/commandExecution/requestApproval", "params": {"kind": "command", "threadId": tid, "turnId": turn_id, "itemId": "cmd-and", "startedAtMs": 1, "command": "touch made.txt", "cwd": "/tmp"}})
             time.sleep(30)
 
         elif scenario == "stop-at-approval":
