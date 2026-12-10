@@ -66,6 +66,18 @@ export function sessionsDevProxy(
   };
 }
 
+/**
+ * What the dev server does not watch: this checkout's own `.claude/` (where nested checkouts and
+ * their build folders live) and its `target/`. Anchored at `root`: a checkout that itself sits
+ * under a `.claude/worktrees/` folder still watches its own files.
+ */
+export function watchIgnored(root: string): (file: string) => boolean {
+  const base = root.endsWith("/") ? root : `${root}/`;
+  const skipped = [`${base}.claude`, `${base}target`];
+  return (file) =>
+    skipped.some((folder) => file === folder || file.startsWith(`${folder}/`));
+}
+
 // Vite's built-in JSX transform avoids an inline React-refresh preamble, keeping the CSP strict in development too.
 export default defineConfig(({ command }) => {
   const proxy = sessionsDevProxy(command);
@@ -98,7 +110,9 @@ export default defineConfig(({ command }) => {
       port: devServerPort(),
       strictPort: true,
       // A nested checkout's `target/` can hold tens of GB: watching it stalls the first requests.
-      watch: { ignored: ["**/.claude/**", "**/target/**"] },
+      watch: {
+        ignored: watchIgnored(fileURLToPath(new URL(".", import.meta.url))),
+      },
       ...(proxy ? { cors: false, proxy } : {}),
     },
     build: {

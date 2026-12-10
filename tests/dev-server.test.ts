@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { UserConfig } from "vite";
-import viteConfig, { devServerPort, sessionsDevProxy } from "../vite.config";
+import viteConfig, {
+  devServerPort,
+  sessionsDevProxy,
+  watchIgnored,
+} from "../vite.config";
 import { readFileSync } from "node:fs";
 import playwrightConfig, {
   DEFAULT_E2E_PORT,
@@ -42,10 +46,23 @@ test("the dev server scans only the real entries and never watches nested checko
     "switch.html",
     "phone.html",
   ]);
-  const ignored = config.server?.watch?.ignored;
-  assert.ok(Array.isArray(ignored));
-  assert.ok(ignored.includes("**/.claude/**"));
-  assert.ok(ignored.includes("**/target/**"));
+  assert.equal(typeof config.server?.watch?.ignored, "function");
+});
+
+test("the dev server skips only its own .claude/ and target/, also from a checkout under .claude/worktrees", () => {
+  const root = "/Users/me/repo/.claude/worktrees/feature";
+  const ignored = watchIgnored(root);
+  assert.equal(
+    ignored(`${root}/.claude/worktrees/engine/target/debug/relay`),
+    true,
+  );
+  assert.equal(ignored(`${root}/.claude`), true);
+  assert.equal(ignored(`${root}/target/debug/build/x`), true);
+  // Its own files are watched though `.claude` is in the path above the checkout.
+  assert.equal(ignored(`${root}/src/main.tsx`), false);
+  assert.equal(ignored(`${root}/crates/relay-app/src/lib.rs`), false);
+  assert.equal(ignored(`${root}/.claudefile`), false);
+  assert.equal(ignored(`${root}/targets/x`), false);
 });
 
 test("the proxy lets in the pages of the port the server runs on, and only those", () => {
