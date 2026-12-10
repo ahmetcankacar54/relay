@@ -129,7 +129,10 @@ impl Engine {
             };
             if let Some(listener) = tell {
                 // A listener that panics never stops later deliveries.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(now)));
+                let _ =
+                    relay_core::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
+                        listener(now)
+                    }));
             }
             let mut hub = self.lock_activity();
             if !hub.again {

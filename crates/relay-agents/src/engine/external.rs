@@ -244,11 +244,12 @@ impl Listings {
                 if let Some(before) = running {
                     before.wait_until(None);
                 }
-                let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    this.provider
-                        .external_sessions(&this.folder, EXTERNAL_PER_AGENT)
-                }))
-                .unwrap_or_else(|_| Err(UNREADABLE_TEXT.to_owned()));
+                let listed =
+                    relay_core::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
+                        this.provider
+                            .external_sessions(&this.folder, EXTERNAL_PER_AGENT)
+                    }))
+                    .unwrap_or_else(|_| Err(UNREADABLE_TEXT.to_owned()));
                 this.finish(listed);
                 listings.forget(agent, &this);
             });

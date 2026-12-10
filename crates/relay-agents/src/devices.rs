@@ -548,6 +548,14 @@ impl PairedDevices {
         Self::holds(&known, id)
     }
 
+    /// Whether `devices.json` was read once (tried again now when it was not): until then no
+    /// device may act, yet nothing says that any was removed.
+    pub fn known(&self) -> bool {
+        let mut known = lock(&self.known);
+        let _ = self.refresh_locked(&mut known);
+        known.read
+    }
+
     fn holds(known: &Known, id: &str) -> bool {
         known
             .rights
@@ -568,6 +576,10 @@ impl PairedDevices {
 impl DeviceRights for PairedDevices {
     fn allowed(&self, device_id: &str) -> bool {
         self.may_act(device_id)
+    }
+
+    fn known(&self) -> bool {
+        PairedDevices::known(self)
     }
 }
 

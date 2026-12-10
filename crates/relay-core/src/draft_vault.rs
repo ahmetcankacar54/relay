@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -249,7 +249,7 @@ struct Loaded {
 
 /// Runs a diagnosis hook; one that panics changes nothing about the vault.
 fn tell(f: impl FnOnce()) {
-    let _ = catch_unwind(AssertUnwindSafe(f));
+    let _ = crate::panic_containment::contain(AssertUnwindSafe(f));
 }
 
 /// The drafts captured at switches, sealed with `seal` in `<vault>/drafts/pending.bin`.

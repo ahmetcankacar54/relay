@@ -2,7 +2,9 @@
 //! running from its first warm-up until work ends, starting at most one window per tick.
 
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
+
+use crate::panic_containment::contain;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -590,7 +592,7 @@ impl WindowKeeper {
             now: self.now(),
         };
         // A failing re-plan never stops the keep-alive.
-        let Ok(result) = catch_unwind(AssertUnwindSafe(|| inner.adaptive.update(&input))) else {
+        let Ok(result) = contain(AssertUnwindSafe(|| inner.adaptive.update(&input))) else {
             return (JsMap::new(), None);
         };
         let notice = result.notice.as_ref().map(|notice| AdaptedNotice {

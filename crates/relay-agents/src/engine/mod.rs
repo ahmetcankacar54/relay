@@ -152,6 +152,12 @@ pub trait Policy: Send + Sync {
 /// device, which turns `false` once and stays so when the device is removed.
 pub trait DeviceRights: Send + Sync {
     fn allowed(&self, device_id: &str) -> bool;
+    /// Whether the paired devices are known yet. Until they are, `allowed` is `false` for every
+    /// device, yet says nothing about whether a phone is still paired: a message a phone queued
+    /// waits instead of failing.
+    fn known(&self) -> bool {
+        true
+    }
 }
 
 /// What a device that was removed is told when it still tries to act.
@@ -388,10 +394,13 @@ impl Core {
         }
     }
 
-    /// Whether any [`DeviceRights`] are installed: until they are, no device's right can be
-    /// checked, so a message a phone queued waits instead of failing.
-    pub(super) fn device_rights_installed(&self) -> bool {
-        self.device_rights.is_some()
+    /// Whether a device's right can be checked now: [`DeviceRights`] are installed and know the
+    /// paired devices ([`DeviceRights::known`]). Until then a message a phone queued waits
+    /// instead of failing.
+    pub(super) fn device_rights_known(&self) -> bool {
+        self.device_rights
+            .as_ref()
+            .is_some_and(|rights| rights.known())
     }
 
     fn store(&self) -> Result<&Store, EngineError> {
@@ -744,9 +753,10 @@ fn forget_threads(list: Vec<Forget>) {
         let spawned = thread::Builder::new()
             .name("relay-forget-thread".to_owned())
             .spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    provider.forget_thread(&native_id);
-                }));
+                let _ =
+                    relay_core::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
+                        provider.forget_thread(&native_id);
+                    }));
                 let _ = done.send(());
             });
         if spawned.is_ok() {

@@ -153,7 +153,9 @@ impl DesktopWindows {
 
     fn log(&self, event: &str, fields: Value) {
         if let (Some(log), Value::Object(fields)) = (&self.deps.log, fields) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log(event, &fields)));
+            let _ = crate::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
+                log(event, &fields)
+            }));
         }
     }
 

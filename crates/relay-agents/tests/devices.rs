@@ -1911,6 +1911,59 @@ fn a_phone_s_waiting_message_waits_while_no_rights_are_installed_and_runs_once_t
     engine.shutdown();
 }
 
+#[test]
+fn a_phone_s_waiting_message_waits_while_the_device_file_was_never_read_and_runs_after_a_good_read()
+{
+    let dir = tempdir().unwrap();
+    let left = LeftWaiting::new(dir.path());
+    let good = std::fs::read_to_string(left.files.dir().join("devices.json")).unwrap();
+    // Relay starts while `devices.json` cannot be read: no list of devices was ever read.
+    write_devices_file(&left.files, "{ not json");
+    let engine = left.restart();
+    let devices = PairedDevices::new(left.files.clone());
+    assert!(!devices.known());
+    engine.set_device_rights(devices.clone());
+    let desktop = engine.subscribe(Caller::Desktop);
+    let phone = Caller::Device {
+        id: left.device.clone(),
+    };
+    // The device's own calls stay refused meanwhile.
+    assert_eq!(
+        engine
+            .call(&phone, "state.get", json!({}))
+            .unwrap_err()
+            .code,
+        ApiCode::Forbidden
+    );
+
+    // The phone's message is held, not failed as sent by a removed phone.
+    left.desktop_sends(&engine);
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let env = desktop.recv_timeout(TIMEOUT).unwrap();
+        if let Op::ItemUpsert { item } = &env.op
+            && let ItemKind::Notice { code, .. } = &item.kind
+        {
+            assert_eq!(code, "held-unchecked");
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    assert_eq!(message_state(&engine, "m-phone"), MessageState::Queued);
+    assert_eq!(message_state(&engine, "m-desktop"), MessageState::Queued);
+    let refused = engine.resume(&left.thread).unwrap_err();
+    assert_eq!(refused.to_string(), HELD_UNCHECKED_TEXT);
+    assert_eq!(message_state(&engine, "m-phone"), MessageState::Queued);
+
+    // A good read says the phone is still paired; the owner continues the session: both run.
+    write_devices_file(&left.files, &good);
+    assert!(devices.known());
+    engine.resume(&left.thread).unwrap();
+    wait_message(&engine, "m-phone", MessageState::Completed);
+    wait_message(&engine, "m-desktop", MessageState::Completed);
+    engine.shutdown();
+}
+
 /// Writes `text` as `devices.json` the way every writer does, by rename.
 fn write_devices_file(files: &DeviceFiles, text: &str) {
     let temp = files.dir().join(".devices.json.test");

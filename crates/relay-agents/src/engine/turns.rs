@@ -3,6 +3,8 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Instant;
 
+use relay_core::panic_containment::Contained;
+
 use crate::model::{
     AccessMode, Caller, Failure, FailureClass, Item, ItemKind, ItemStatus, Message, MessageState,
     NoticeLevel, Op, Thread, ThreadState, TurnUsage,
@@ -341,16 +343,19 @@ impl Drop for WorkerEnd {
     }
 }
 
+/// Fails the turn when its provider panics. While armed, the worker's thread is contained
+/// ([`Contained`]): such a panic unwinds only this thread and Relay goes on. Disarmed once the
+/// provider returned, so a panic after that ends Relay like any other.
 struct PanicGuard {
     engine: Weak<Engine>,
     thread_id: String,
     token: u64,
-    armed: bool,
+    armed: Option<Contained>,
 }
 
 impl Drop for PanicGuard {
     fn drop(&mut self) {
-        if self.armed
+        if self.armed.is_some()
             && let Some(engine) = self.engine.upgrade()
         {
             engine.finish_turn(
@@ -390,7 +395,7 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
             engine: engine.clone(),
             thread_id: thread_id.clone(),
             token,
-            armed: true,
+            armed: Some(Contained::enter()),
         };
         // Bind `request` after `guard` so its `OpenAccount` guard drops before `PanicGuard::drop`
         // notifies the engine if the provider panics.
@@ -402,7 +407,7 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
         };
         let end = provider.run_turn(&request, &sink, &stop);
         drop(request);
-        guard.armed = false;
+        guard.armed = None;
         if let Some(engine) = engine.upgrade() {
             engine.finish_turn(&thread_id, token, end);
         }
