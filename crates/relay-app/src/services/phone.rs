@@ -1947,6 +1947,7 @@ esac
 
     /// `tailscale serve status --json` forwarding HTTPS on the name to `port` (Tailscale's
     /// `ipn.ServeConfig`), with Funnel on or off.
+    #[cfg(unix)]
     fn serving(port: u16, funnel: bool) -> String {
         let funnel = if funnel {
             format!(r#", "AllowFunnel": {{"{NAME}:443": true}}"#)
@@ -1959,6 +1960,7 @@ esac
     }
 
     /// Reads the stand-in; a read that should succeed gets time to spare on a busy machine.
+    #[cfg(unix)]
     fn read(env: &Env, apps: &[PathBuf], port: u16) -> TailnetReading {
         read_tailnet(env, &[], apps, port, Duration::from_secs(30))
     }
@@ -2521,6 +2523,7 @@ esac
     }
 
     /// Waits up to `wait` for `done`.
+    #[cfg(unix)]
     fn eventually(wait: Duration, done: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {

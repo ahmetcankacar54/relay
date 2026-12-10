@@ -192,6 +192,7 @@ fn sessions_dev_starts_on_free_port_answers_state_get_and_stops_on_sigterm() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(5);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
