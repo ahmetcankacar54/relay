@@ -774,7 +774,7 @@ fn tagged(mut limits: UsageLimits, source: LimitSource, read_at: &str) -> UsageL
 
 /// Runs an injected callback as the TS's `try { … } catch {}`: a panic is its thrown error, None.
 fn quietly<R>(call: impl FnOnce() -> R) -> Option<R> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).ok()
+    crate::panic_containment::contain(std::panic::AssertUnwindSafe(call)).ok()
 }
 
 fn is_claude(account: &Account) -> bool {

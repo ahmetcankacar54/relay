@@ -1,6 +1,8 @@
 //! `relay`: switch the Claude desktop app between saved accounts from the terminal.
 
 fn main() {
+    // A panic outside a contained scope ends the process at once, as in Relay.app.
+    relay_core::panic_containment::install_abort_on_uncontained_panic();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // Claude Code runs `relay statusline` on every prompt: before any other set-up.
     if args.first().is_some_and(|a| a == "statusline")

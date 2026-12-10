@@ -527,9 +527,10 @@ fn verdict(core: &Core, thread: &Thread, message: &Message) -> Result<Verdict, E
     let Some(device_id) = message.device.as_deref() else {
         return Ok(Verdict::Run);
     };
-    // Before the host installed the devices' rights nothing tells whether the phone is still
-    // paired: the message waits, it is never failed for that.
-    if !core.device_rights_installed() {
+    // Before the host installed the devices' rights, or before they could read the paired
+    // devices once, nothing tells whether the phone is still paired: the message waits, it is
+    // never failed for that.
+    if !core.device_rights_known() {
         return Ok(Verdict::Hold(HELD_UNCHECKED_TEXT));
     }
     // A phone removed since it queued the message will never come back to it.

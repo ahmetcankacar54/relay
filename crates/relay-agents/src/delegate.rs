@@ -1230,7 +1230,7 @@ impl Delegates {
         let (this, job) = (self.clone(), id.clone());
         std::thread::spawn(move || {
             let run = std::panic::AssertUnwindSafe(|| this.run(&request));
-            let result = std::panic::catch_unwind(run).unwrap_or_else(
+            let result = relay_core::panic_containment::contain(run).unwrap_or_else(
                 |_| json!({ "ok": false, "error": "The task failed unexpectedly." }),
             );
             lock(&this.jobs).insert(job, Job::Done(result));

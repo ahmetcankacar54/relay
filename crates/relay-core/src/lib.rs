@@ -73,6 +73,7 @@ pub mod menu_bar_title;
 pub mod meters;
 pub mod oauth_callback_server;
 pub mod overflow_keys;
+pub mod panic_containment;
 pub mod process_lock;
 pub mod profile_auth;
 pub mod profile_identity;
