@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use relay_agents::accounts::AccountUsageView;
 use relay_agents::devices::PairedDevices;
-use relay_agents::engine::{Accounts, Engine, Policy, Subscription, SubscriptionEnded};
+use relay_agents::engine::{
+    Accounts, Engine, EngineError, Policy, Subscription, SubscriptionEnded,
+};
 use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller, Envelope, Thread};
 use relay_agents::provider::Provider;
@@ -529,37 +531,27 @@ pub fn summary() -> Option<SessionsSummary> {
 pub const NO_ENGINE_MESSAGE: &str = "Sessions are not available in this Relay process.";
 /// The project `id` is no longer in the engine.
 const PROJECT_GONE: &str = "This project is no longer in Relay.";
-/// The project's folder is gone, or is not a folder.
-const FOLDER_GONE: &str = "The project folder is gone or is not a folder.";
+/// The engine could not check the project's folder (its store could not be read).
+const FOLDER_NOT_CHECKED: &str = "Relay could not check the project folder.";
 
-/// The folder of the engine's project `id`, for the command palette to open: the path is only
-/// ever the engine's, never one a window sends, and it must still be an existing folder. Each
-/// refusal is one plain sentence.
+/// The folder of the engine's project `id`, for the command palette to show or open: the path is
+/// only ever the engine's, never one a window sends, checked as the start of a turn checks it
+/// (resolved now, and still leading where it led when the project was added), and given as
+/// resolved, never as stored. Each refusal is one plain sentence; a folder that moved or is gone
+/// is refused with the engine's own.
 pub fn project_folder(id: &str) -> Result<PathBuf, String> {
     let engine = engine().ok_or_else(|| NO_ENGINE_MESSAGE.to_owned())?;
-    let projects = projects_of(&engine).ok_or_else(|| NO_ENGINE_MESSAGE.to_owned())?;
-    folder_of(&projects, id)
+    folder_of(&engine, id)
 }
 
-/// Every project of the engine, from its `state.get` answer; `None` when it cannot be read.
-fn projects_of(engine: &Engine) -> Option<Vec<relay_agents::model::Project>> {
-    let answer = engine
-        .call(&Caller::Desktop, "state.get", json!({ "archived": true }))
-        .ok()?;
-    serde_json::from_value(answer.get("projects")?.clone()).ok()
-}
-
-/// The folder of the project `id` among `projects`, when it is still an existing folder.
-fn folder_of(projects: &[relay_agents::model::Project], id: &str) -> Result<PathBuf, String> {
-    let project = projects
-        .iter()
-        .find(|project| project.id == id)
-        .ok_or_else(|| PROJECT_GONE.to_owned())?;
-    let folder = PathBuf::from(&project.path);
-    if !folder.is_absolute() || !folder.is_dir() {
-        return Err(FOLDER_GONE.to_owned());
+/// The folder of the engine's project `id`, as [`project_folder`] answers it.
+fn folder_of(engine: &Engine, id: &str) -> Result<PathBuf, String> {
+    match engine.checked_project_folder(id) {
+        Ok(folder) => Ok(folder),
+        Err(EngineError::NotFound) => Err(PROJECT_GONE.to_owned()),
+        Err(EngineError::Invalid(why)) => Err(why),
+        Err(_) => Err(FOLDER_NOT_CHECKED.to_owned()),
     }
-    Ok(folder)
 }
 
 /// The summary of a `state.get` answer.
@@ -1030,18 +1022,8 @@ mod tests {
         engine.shutdown();
     }
 
-    fn project_at(id: &str, path: &Path) -> relay_agents::model::Project {
-        relay_agents::model::Project {
-            id: id.to_owned(),
-            path: path.to_string_lossy().into_owned(),
-            name: "docs".to_owned(),
-            phone: false,
-            created_at: 0,
-        }
-    }
-
-    /// The palette's folder is found by the project's id among the engine's projects, and only
-    /// while it is an existing folder.
+    /// The palette's folder is found by the project's id in the engine, as it resolves now, and
+    /// only while it still leads where it led when the project was added.
     #[test]
     fn a_project_folder_is_found_by_its_id_in_the_engine_and_must_be_a_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1061,36 +1043,64 @@ mod tests {
         )
         .unwrap();
         let added = engine.add_project(&folder).unwrap();
-        let projects = projects_of(&engine).unwrap();
         assert_eq!(
-            folder_of(&projects, &added.id).map(|found| found.canonicalize().unwrap()),
+            folder_of(&engine, &added.id),
             Ok(folder.canonicalize().unwrap())
         );
         // A path is never an id, and an id the engine does not have names nothing.
         assert_eq!(
-            folder_of(&projects, &folder.to_string_lossy()),
+            folder_of(&engine, &folder.to_string_lossy()),
             Err(PROJECT_GONE.to_owned())
         );
         assert_eq!(
-            folder_of(&projects, &"0".repeat(32)),
+            folder_of(&engine, &"0".repeat(32)),
             Err(PROJECT_GONE.to_owned())
         );
-        // The folder went away after the project was added.
+        // The folder went away after the project was added: the engine's own sentence.
         std::fs::remove_dir(&folder).unwrap();
         assert_eq!(
-            folder_of(&projects_of(&engine).unwrap(), &added.id),
-            Err(FOLDER_GONE.to_owned())
+            folder_of(&engine, &added.id),
+            Err(relay_agents::engine::FOLDER_MOVED_TEXT.to_owned())
         );
         engine.shutdown();
+    }
 
-        let file = dir.path().join("notes.txt");
-        std::fs::write(&file, "x").unwrap();
-        let listed = [
-            project_at("file", &file),
-            project_at("relative", Path::new("relative/docs")),
-        ];
-        assert_eq!(folder_of(&listed, "file"), Err(FOLDER_GONE.to_owned()));
-        assert_eq!(folder_of(&listed, "relative"), Err(FOLDER_GONE.to_owned()));
+    /// A project added through a link that now leads elsewhere is refused with the engine's own
+    /// sentence, although its stored path is still an existing folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_that_moved_is_refused_with_the_engines_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let link = dir.path().join("docs");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let source = ProviderSource::new(Env::new(), no_accounts(), None);
+        let engine = open_engine_from(
+            &dir.path().join("sessions"),
+            true,
+            &source,
+            &CliChoices::default(),
+            Arc::new(relay_agents::engine::DefaultPolicy),
+            no_devices(dir.path()),
+        )
+        .unwrap();
+        let added = engine.add_project(&link).unwrap();
+        assert_eq!(
+            folder_of(&engine, &added.id),
+            Ok(first.canonicalize().unwrap())
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        assert!(link.is_dir());
+        assert_eq!(
+            folder_of(&engine, &added.id),
+            Err(relay_agents::engine::FOLDER_MOVED_TEXT.to_owned())
+        );
+        engine.shutdown();
     }
 
     #[test]

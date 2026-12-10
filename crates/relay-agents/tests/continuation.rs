@@ -1,7 +1,9 @@
 //! Continuing a thread by itself once the usage limit its last turn hit renews
 //! (`thread.continueAt`, `thread.continueCancel`), with an injected clock: what runs then (the next
-//! waiting message, else the message that hit the limit again), what takes the continuation away,
-//! a restart, and a paired device that asked for it and is gone by then.
+//! waiting message, else the message that hit the limit again, and only that), what takes the
+//! continuation away (and the full access confirmed with it), a restart, races with the timer, and
+//! a paired device that asked for it, or for a resume waiting for a free slot, and is gone by
+//! then.
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +29,7 @@ use tempfile::{TempDir, tempdir};
 const WAIT: Duration = Duration::from_secs(10);
 
 /// One clock offset per test, so each moves only its own engine's time.
-static OFFSETS: [AtomicI64; 8] = [const { AtomicI64::new(0) }; 8];
+static OFFSETS: [AtomicI64; 16] = [const { AtomicI64::new(0) }; 16];
 
 fn clock<const N: usize>() -> i64 {
     now_ms() + OFFSETS[N].load(Ordering::SeqCst)
@@ -134,7 +136,18 @@ fn open(
     provider: &Arc<Limited>,
     phones: &Arc<Phones>,
 ) -> Arc<Engine> {
-    let store = Store::open_with(&dir.path().join("sessions"), LockBy::Cli, clock).unwrap();
+    // An engine dropped just before may still be letting its store go (a turn's worker ending).
+    let deadline = Instant::now() + WAIT;
+    let store = loop {
+        match Store::open_with(&dir.path().join("sessions"), LockBy::Cli, clock) {
+            Ok(store) => break store,
+            Err(err) if Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("the store did not open: {err}"),
+        }
+    };
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Codex, Arc::clone(provider) as Arc<dyn Provider>);
     let engine = Engine::with_policy_and_accounts(
@@ -257,11 +270,12 @@ fn a_thread_stopped_at_a_limit_continues_by_itself_when_it_renews() {
     // Every page learns when it continues.
     w.until("the continuation", |t| t.continue_at == Some(renews));
 
-    // At the renewal the message that hit the limit is sent again, and this time it runs.
+    // At the renewal the message that hit the limit is sent again, and this time it runs: the
+    // continuation goes with the start of that turn, in the same step.
     let seen = w.until("the second turn", completed_once_more);
     assert!(
-        seen.iter().any(|env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == w.thread && thread.continue_at.is_none() && thread.state == ThreadState::Failed)),
-        "the continuation is taken away before it runs: {seen:#?}"
+        seen.iter().any(|env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == w.thread && thread.continue_at.is_none() && thread.state == ThreadState::Running)),
+        "the continuation is taken away when its run starts: {seen:#?}"
     );
     assert!(clock::<0>() >= renews);
     let runs = w.provider.runs();
@@ -540,5 +554,453 @@ fn a_phone_may_not_continue_what_asks_for_full_access_it_may_not_use() {
         )
         .unwrap();
     assert_eq!(thread["thread"]["continueAt"], renews);
+    w.engine.shutdown();
+}
+
+// ---- Only what was scheduled runs, once ----
+
+impl World {
+    /// Sends `text` to a new thread of the same project, as the desktop.
+    fn other_thread(&self, title: &str) -> String {
+        let project = self
+            .engine
+            .with_store(|s| s.thread(&self.thread))
+            .unwrap()
+            .unwrap()
+            .project_id;
+        self.engine
+            .create_thread(NewThread {
+                project_id: project,
+                agent: Agent::Codex,
+                account_id: None,
+                account_name: None,
+                native_id: None,
+                title: title.to_owned(),
+                model: None,
+                effort: None,
+                access: AccessMode::Edit,
+            })
+            .unwrap()
+            .id
+    }
+
+    /// Fills every slot with a turn that runs until it is stopped: the threads.
+    fn fill_slots(&self) -> Vec<String> {
+        (0..relay_agents::engine::MAX_RUNNING)
+            .map(|n| {
+                let id = self.other_thread(&format!("Busy {n}"));
+                self.engine
+                    .call(
+                        &Caller::Desktop,
+                        "thread.send",
+                        json!({ "id": id, "clientMsgId": format!("busy-{n}"), "text": "wait" }),
+                    )
+                    .unwrap();
+                until(&self.desk, "a busy turn", |env| {
+                    matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == id && thread.state == ThreadState::Running)
+                });
+                id
+            })
+            .collect()
+    }
+
+    fn notices(&self, wanted: &str) -> Vec<String> {
+        let snapshot = self
+            .engine
+            .call(
+                &Caller::Desktop,
+                "thread.open",
+                json!({ "id": self.thread }),
+            )
+            .unwrap();
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "notice" && item["code"] == wanted)
+            .map(|item| item["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn message_state(&self, id: &str) -> MessageState {
+        self.engine
+            .with_store(|s| s.message(id))
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    /// Waits for the `continue-failed` notice of the thread.
+    fn until_continue_failed(&self) -> String {
+        let seen = until(&self.desk, "the continue-failed notice", |env| {
+            matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == self.thread
+                && matches!(&item.kind, ItemKind::Notice { code, .. } if code == CONTINUE_FAILED_CODE))
+        });
+        seen.iter()
+            .rev()
+            .find_map(|env| match &env.op {
+                Op::ItemUpsert { item } => match &item.kind {
+                    ItemKind::Notice { code, text, .. } if code == CONTINUE_FAILED_CODE => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// The clock jumps to past `renews` (as after the computer slept); the timer looks again.
+    fn pass(&self, offset: &AtomicI64, renews: i64, now: fn() -> i64) {
+        offset.fetch_add(renews - now() + 1_000, Ordering::SeqCst);
+        self.engine
+            .set_device_rights(Arc::clone(&self.phones) as Arc<dyn DeviceRights>);
+    }
+}
+
+/// A continuation runs the message that was next when it was asked for, and nothing else: when
+/// that message was removed, or another one waits before it, nothing runs and the thread says why.
+#[test]
+fn a_continuation_runs_its_own_message_or_nothing() {
+    let w = World::new(clock::<7>);
+    let renews = clock::<7>() + 3_600_000;
+    w.send(&Caller::Desktop, "m-1", &format!("slow-limit {renews}"));
+    assert_eq!(w.send(&Caller::Desktop, "m-2", "say two")["queued"], true);
+    assert_eq!(w.send(&Caller::Desktop, "m-3", "say three")["queued"], true);
+    w.failed_at_limit(renews);
+    w.continue_at(&Caller::Desktop).unwrap();
+
+    // The message it is to run is removed: at the renewal, the next one does not run instead.
+    w.engine
+        .call(
+            &Caller::Desktop,
+            "queue.remove",
+            json!({ "threadId": w.thread, "messageId": "m-2" }),
+        )
+        .unwrap();
+    w.pass(&OFFSETS[7], renews, clock::<7>);
+    let text = w.until_continue_failed();
+    assert_eq!(
+        text,
+        format!(
+            "{CONTINUE_FAILED_TEXT} {}",
+            relay_agents::engine::CONTINUE_GONE_TEXT
+        )
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.provider.runs(), vec![format!("slow-limit {renews}")]);
+    assert_eq!(w.message_state("m-3"), MessageState::Queued);
+    assert_eq!(w.thread().continue_at, None);
+    w.engine.shutdown();
+}
+
+#[test]
+fn a_continuation_whose_message_is_no_longer_next_runs_nothing() {
+    let w = World::new(clock::<8>);
+    let renews = clock::<8>() + 3_600_000;
+    w.send(&Caller::Desktop, "m-1", &format!("slow-limit {renews}"));
+    assert_eq!(w.send(&Caller::Desktop, "m-2", "say two")["queued"], true);
+    assert_eq!(w.send(&Caller::Desktop, "m-3", "say three")["queued"], true);
+    w.failed_at_limit(renews);
+    w.continue_at(&Caller::Desktop).unwrap();
+
+    // The queue is reordered behind the engine's back: another message now waits first.
+    let db = rusqlite::Connection::open(w.tmp.path().join("sessions").join("sessions.db")).unwrap();
+    db.execute("UPDATE messages SET queue_pos = -1 WHERE id = 'm-3'", [])
+        .unwrap();
+    drop(db);
+    w.pass(&OFFSETS[8], renews, clock::<8>);
+    let text = w.until_continue_failed();
+    assert_eq!(
+        text,
+        format!(
+            "{CONTINUE_FAILED_TEXT} {}",
+            relay_agents::engine::CONTINUE_NOT_NEXT_TEXT
+        )
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.provider.runs(), vec![format!("slow-limit {renews}")]);
+    assert_eq!(w.message_state("m-2"), MessageState::Queued);
+    assert_eq!(w.message_state("m-3"), MessageState::Queued);
+    w.engine.shutdown();
+}
+
+/// Cancel and the timer never both win: once a Cancel is answered while the thread has not
+/// started its run, the run never happens.
+#[test]
+fn a_cancel_racing_the_timer_never_runs_after_it_is_accepted() {
+    let w = World::new(clock::<9>);
+    let mut turn = 0;
+    for round in 0..15 {
+        let renews = clock::<9>() + 3_600_000;
+        w.send(
+            &Caller::Desktop,
+            &format!("m-{round}"),
+            &format!("limit {renews}"),
+        );
+        turn += 1;
+        w.until("the limit", |t| {
+            t.turn == turn && t.state == ThreadState::Failed
+        });
+        w.continue_at(&Caller::Desktop).unwrap();
+        let runs_before = w.provider.runs().len();
+        // The clock passes the renewal and the timer is woken, while Cancel is asked again and
+        // again.
+        OFFSETS[9].fetch_add(3_600_000 + 1_000, Ordering::SeqCst);
+        w.engine
+            .set_device_rights(Arc::clone(&w.phones) as Arc<dyn DeviceRights>);
+        let mut accepted_before_run = false;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            let answer = w
+                .engine
+                .call(
+                    &Caller::Desktop,
+                    "thread.continueCancel",
+                    json!({ "id": w.thread }),
+                )
+                .unwrap();
+            let t: Thread = serde_json::from_value(answer["thread"].clone()).unwrap();
+            if t.turn == turn {
+                assert_eq!(t.continue_at, None);
+                accepted_before_run = true;
+            } else {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let ran = w.provider.runs().len() > runs_before;
+        assert!(
+            !(accepted_before_run && ran),
+            "round {round}: a Cancel was accepted before the run, and it ran anyway"
+        );
+        if ran {
+            turn += 1;
+            w.until("the run", |t| {
+                t.turn == turn && t.state != ThreadState::Running
+            });
+        }
+    }
+    w.engine.shutdown();
+}
+
+/// A second `thread.continueAt` whose renewal is past, while the timer runs the first one, never
+/// makes the message run twice.
+#[test]
+fn a_past_due_second_continue_at_never_runs_the_message_twice() {
+    let w = World::new(clock::<10>);
+    let mut turn = 0;
+    for round in 0..10 {
+        let renews = clock::<10>() + 3_600_000;
+        w.send(
+            &Caller::Desktop,
+            &format!("m-{round}"),
+            &format!("limit {renews}"),
+        );
+        turn += 1;
+        w.until("the limit", |t| {
+            t.turn == turn && t.state == ThreadState::Failed
+        });
+        w.continue_at(&Caller::Desktop).unwrap();
+        let runs_before = w.provider.runs().len();
+        OFFSETS[10].fetch_add(3_600_000 + 1_000, Ordering::SeqCst);
+        // The timer is woken while the owner asks again, past the renewal.
+        w.engine
+            .set_device_rights(Arc::clone(&w.phones) as Arc<dyn DeviceRights>);
+        let _ = w.continue_at(&Caller::Desktop);
+        turn += 1;
+        w.until("the run", |t| {
+            t.turn == turn && t.state == ThreadState::Idle
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            w.provider.runs().len(),
+            runs_before + 1,
+            "round {round}: the message ran more than once"
+        );
+        assert_eq!(w.thread().turn, turn);
+    }
+    w.engine.shutdown();
+}
+
+/// The run of a continuation that waits for a free slot is kept by the store until it starts: a
+/// restart then runs the message sent again once, never twice and never not at all.
+#[test]
+fn a_restart_while_the_continuation_waits_for_a_slot_runs_it_once() {
+    let w = World::new(clock::<11>);
+    let renews = clock::<11>() + 3_600_000;
+    w.send(&Caller::Desktop, "m-1", &format!("limit {renews}"));
+    w.failed_at_limit(renews);
+    w.continue_at(&Caller::Desktop).unwrap();
+    let busy = w.fill_slots();
+    assert_eq!(busy.len(), 4);
+
+    // At the renewal every slot is taken: the message is sent again and waits.
+    w.pass(&OFFSETS[11], renews, clock::<11>);
+    w.until("the wait for a slot", |t| t.state == ThreadState::Queued);
+    let queued = w.engine.with_store(|s| s.queued(&w.thread)).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, format!("limit {renews}"));
+
+    // Relay ends abruptly.
+    let World {
+        tmp,
+        engine,
+        provider,
+        phones,
+        desk,
+        thread,
+    } = w;
+    drop(desk);
+    drop(engine);
+    let engine = open(&tmp, clock::<11>, &provider, &phones);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let t = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+        if t.turn == 2 && t.state == ThreadState::Idle {
+            assert_eq!(t.continue_at, None);
+            break;
+        }
+        assert!(Instant::now() < deadline, "it did not continue: {t:#?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let again = provider
+        .runs()
+        .iter()
+        .filter(|text| **text == format!("limit {renews}"))
+        .count();
+    assert_eq!(again, 2, "{:?}", provider.runs());
+    assert!(engine.with_store(|s| s.queued(&thread)).unwrap().is_empty());
+    assert!(engine.with_store(|s| s.continuations()).unwrap().is_empty());
+    engine.shutdown();
+}
+
+/// Full access confirmed when a continuation was asked for lasts as long as the continuation:
+/// cancelled, it is gone, and a later resume must confirm it again.
+#[test]
+fn cancelling_a_continuation_takes_its_full_access_confirmation_away() {
+    let w = World::new(clock::<12>);
+    let renews = clock::<12>() + 3_600_000;
+    w.send(&Caller::Desktop, "m-1", &format!("slow-limit {renews}"));
+    w.engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            json!({ "id": w.thread, "clientMsgId": "m-full", "text": "say full",
+                    "options": { "access": "full" } }),
+        )
+        .unwrap();
+    w.failed_at_limit(renews);
+    w.engine
+        .call(
+            &Caller::Desktop,
+            "thread.continueAt",
+            json!({ "id": w.thread, "full": true, "messageId": "m-full" }),
+        )
+        .unwrap();
+    w.engine
+        .call(
+            &Caller::Desktop,
+            "thread.continueCancel",
+            json!({ "id": w.thread }),
+        )
+        .unwrap();
+
+    // A resume without a new confirmation is refused, and nothing runs.
+    let err = w
+        .engine
+        .call(&Caller::Desktop, "thread.resume", json!({ "id": w.thread }))
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Invalid);
+    assert_eq!(
+        err.message,
+        "The next message asks for full access. Confirm full access again to run it."
+    );
+    // So is a new message, which would start it.
+    let err = w
+        .engine
+        .call(
+            &Caller::Desktop,
+            "thread.send",
+            json!({ "id": w.thread, "clientMsgId": "m-later", "text": "say later" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Invalid);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.provider.runs(), vec![format!("slow-limit {renews}")]);
+    assert_eq!(w.message_state("m-full"), MessageState::Queued);
+
+    // Stop takes it away too.
+    w.engine
+        .call(
+            &Caller::Desktop,
+            "thread.continueAt",
+            json!({ "id": w.thread, "full": true, "messageId": "m-full" }),
+        )
+        .unwrap();
+    w.engine
+        .call(&Caller::Desktop, "thread.stop", json!({ "id": w.thread }))
+        .unwrap();
+    let err = w
+        .engine
+        .call(&Caller::Desktop, "thread.resume", json!({ "id": w.thread }))
+        .unwrap_err();
+    assert_eq!(err.code, ApiCode::Invalid);
+    w.engine.shutdown();
+}
+
+/// A resume a phone asked for that waits for a free slot starts only while that phone may still
+/// run the message: once it is removed, the message waits as a held one does.
+#[test]
+fn a_resume_waiting_for_a_slot_does_not_start_once_its_phone_is_gone() {
+    let w = World::new(clock::<13>);
+    let phone = Caller::Device {
+        id: "phone-1".to_owned(),
+    };
+    // A message written on this computer waits behind a stopped turn.
+    w.send(&Caller::Desktop, "m-1", "wait");
+    w.until("the turn", |t| t.state == ThreadState::Running);
+    assert_eq!(
+        w.send(&Caller::Desktop, "m-2", "say queued")["queued"],
+        true
+    );
+    w.engine
+        .call(&Caller::Desktop, "thread.stop", json!({ "id": w.thread }))
+        .unwrap();
+    w.until("the stop", |t| t.state == ThreadState::Idle && t.turn == 1);
+    let busy = w.fill_slots();
+
+    // The phone resumes it: it waits for a slot.
+    w.engine
+        .call(&phone, "thread.resume", json!({ "id": w.thread }))
+        .unwrap();
+    w.until("the wait", |t| t.state == ThreadState::Queued);
+    // The phone is removed; then a slot frees.
+    w.phones.gone.lock().unwrap().insert("phone-1".to_owned());
+    w.engine
+        .call(&Caller::Desktop, "thread.stop", json!({ "id": busy[0] }))
+        .unwrap();
+    until(&w.desk, "the held notice", |env| {
+        matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == w.thread
+            && matches!(&item.kind, ItemKind::Notice { code, .. } if code == "held-resumer"))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!w.provider.runs().contains(&"say queued".to_owned()));
+    assert_eq!(w.message_state("m-2"), MessageState::Queued);
+    assert_eq!(w.thread().state, ThreadState::Idle);
+    assert_eq!(
+        w.notices("held-resumer"),
+        vec![relay_agents::engine::HELD_RESUMER_TEXT.to_owned()]
+    );
+
+    // On this computer it runs.
+    w.engine
+        .call(&Caller::Desktop, "thread.resume", json!({ "id": w.thread }))
+        .unwrap();
+    w.until("the message to run", |t| {
+        t.turn == 2 && t.state == ThreadState::Idle
+    });
+    assert!(w.provider.runs().contains(&"say queued".to_owned()));
     w.engine.shutdown();
 }

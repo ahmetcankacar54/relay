@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
-use crate::model::{AppendField, Caller, Item, Op};
+use crate::model::{AppendField, Item, Op};
 use crate::provider::TurnEnd;
 
 use super::attachments::{remove_files, unsent_cutoff};
@@ -211,10 +211,11 @@ impl Engine {
         // 4. Send the limits changes held back until now, and what time alone changed.
         let limits_due = core.tick_limits(now);
 
-        // 5. The commands to read, and the threads whose time to continue has come.
+        // 5. The commands to read, and the threads whose time to continue has come: each of
+        //    those runs here, in one step under the lock.
         let commands = core.take_due_commands(now);
         let wall = core.store.as_ref().unwrap().now();
-        let continuations = core.take_due_continuations(wall);
+        launches.extend(self.run_due_continuations_locked(&mut core, wall));
 
         // 6. Compute the earliest remaining deadline across dirty items, coalescing buffers,
         //    stopping turns, limits entries, commands to read and threads to continue.
@@ -248,7 +249,6 @@ impl Engine {
             launches,
             swept,
             commands,
-            continuations,
         }
     }
 }
@@ -261,7 +261,6 @@ struct Tick {
     launches: Vec<TurnLaunch>,
     swept: Vec<PathBuf>,
     commands: Vec<String>,
-    continuations: Vec<(String, Caller)>,
 }
 
 pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Condvar)>) {
@@ -295,14 +294,12 @@ pub(super) fn timer_loop(engine_weak: Weak<Engine>, notify: Arc<(Mutex<u64>, Con
             launches,
             swept,
             commands,
-            continuations,
         } = engine.tick_maintenance();
         // A turn the engine ended or failed here no longer waits for the owner.
         engine.publish_activity();
         if !commands.is_empty() {
             engine.read_commands_in_background(commands);
         }
-        engine.run_continuations(continuations);
         // Drop the strong Engine reference BEFORE sleeping so dropping the caller's Arc<Engine>
         // can immediately tear down the engine without being kept alive by this timer thread.
         drop(engine);

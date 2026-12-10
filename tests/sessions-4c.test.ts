@@ -754,7 +754,7 @@ test("with a session open: archive, changes, the folder in Finder and Terminal, 
       "Next session waiting for you",
       "Archive this session",
       "Show changes",
-      "Open the project’s folder in Finder",
+      "Show the project’s folder in Finder",
       "Open the project’s folder in Terminal",
       "Copy the command that continues this session in a terminal",
     ]);
@@ -824,13 +824,13 @@ test("off macOS the folder opens in the file manager and Terminal is left out; a
     await page.press("k", { ctrl: true });
     const labels = page.labels();
     assert.ok(labels.includes("New sessionCtrl+N"), JSON.stringify(labels));
-    assert.ok(labels.includes("Open the project’s folder in the file manager"));
+    assert.ok(labels.includes("Show the project’s folder in the file manager"));
     assert.ok(!labels.some((l) => l.includes("Terminal")));
     assert.ok(!labels.some((l) => l.includes("Finder")));
     // A Claude session with an account and an id: its command is offered (no clipboard here,
     // so it is left out).
     assert.ok(!labels.some((l) => l.startsWith("Copy")));
-    await page.run("Open the project’s folder in the file manager");
+    await page.run("Show the project’s folder in the file manager");
     assert.deepEqual(page.folders, [["p2", "finder"]]);
     const notice = page.slot("command-palette-notice");
     assert.match(

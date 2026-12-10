@@ -24,7 +24,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -38,6 +38,7 @@ const MIGRATIONS: &[Migration] = &[
     (6, migrate_v6),
     (7, migrate_v7),
     (8, migrate_v8),
+    (9, migrate_v9),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +130,28 @@ pub enum Imported {
     },
     /// A thread already carries that conversation: its id. Nothing was written.
     Exists(String),
+}
+
+/// What a thread that continues by itself runs at its time ([`Store::set_continuation`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContinueTarget {
+    /// The waiting message with this id runs, as `thread.resume` runs it.
+    Waiting(String),
+    /// The message with this id, whose turn hit the limit, is sent again with the thread's own
+    /// settings.
+    Retry(String),
+}
+
+/// A thread's continuation as the store keeps it: when, who asked (`by`, a paired device; none:
+/// the desktop), exactly what runs then, and whether full access was confirmed for it when it
+/// was asked for (that confirmation lasts as long as the continuation, never beyond).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Continuation {
+    pub thread_id: String,
+    pub at: i64,
+    pub by: Option<String>,
+    pub target: ContinueTarget,
+    pub full: bool,
 }
 
 /// What [`Store::start_turn`] saved.
@@ -671,22 +694,37 @@ impl Store {
         })
     }
 
-    /// Thread `id` continues by itself at `at` (Unix ms), as asked by the paired device `by` (none:
-    /// the desktop); with `None`, it does not ([`Thread::continue_at`]). Nothing else of it
-    /// changes. [`Store::save_thread`] never changes it.
+    /// Thread `id` continues by itself as `continuation` says (its `thread_id` is not looked at);
+    /// with `None`, it does not ([`Thread::continue_at`]). Nothing else of it changes.
+    /// [`Store::save_thread`] never changes it.
     pub fn set_continuation(
         &self,
         id: &str,
-        at: Option<(i64, Option<&str>)>,
+        continuation: Option<&Continuation>,
     ) -> Result<Thread, StoreError> {
-        let (at, by) = match at {
-            Some((at, by)) => (Some(at), by),
-            None => (None, None),
+        let (at, by, message, retry, full) = match continuation {
+            Some(c) => {
+                let (message, retry) = match &c.target {
+                    ContinueTarget::Waiting(message) => (message.as_str(), false),
+                    ContinueTarget::Retry(message) => (message.as_str(), true),
+                };
+                (
+                    Some(c.at),
+                    c.by.as_deref(),
+                    Some(message),
+                    Some(retry),
+                    Some(c.full),
+                )
+            }
+            None => (None, None, None, None, None),
         };
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             let changed = tx.execute(
-                "UPDATE threads SET continue_at = ?2, continue_by = ?3 WHERE id = ?1",
-                params![id, at, by],
+                "UPDATE threads
+                 SET continue_at = ?2, continue_by = ?3, continue_message = ?4,
+                     continue_retry = ?5, continue_full = ?6
+                 WHERE id = ?1",
+                params![id, at, by, message, retry, full],
             )?;
             if changed == 0 {
                 return Err(StoreError::NotFound("thread"));
@@ -695,19 +733,129 @@ impl Store {
         })
     }
 
-    /// Every thread that continues by itself: its id, when (Unix ms) and the paired device that
-    /// asked (none: the desktop), the earliest first.
-    pub fn continuations(&self) -> Result<Vec<(String, i64, Option<String>)>, StoreError> {
+    /// Every thread that continues by itself, the earliest first.
+    pub fn continuations(&self) -> Result<Vec<Continuation>, StoreError> {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             let mut stmt = tx.prepare(
-                "SELECT id, continue_at, continue_by FROM threads
-                 WHERE continue_at IS NOT NULL
+                "SELECT id, continue_at, continue_by, continue_message, continue_retry,
+                        continue_full
+                 FROM threads
+                 WHERE continue_at IS NOT NULL AND continue_message IS NOT NULL
                  ORDER BY continue_at ASC, rowid ASC",
             )?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let rows = stmt.query_map([], row_to_continuation)?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
+
+    /// Thread `id`'s continuation, when it has one.
+    pub fn continuation(&self, id: &str) -> Result<Option<Continuation>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| continuation_tx(tx, id))
+    }
+
+    /// The continuation of thread `thread_id` that sends message `failed` again takes its run, in
+    /// one transaction: only while it is still the one due at `at` that sends `failed` again,
+    /// `message` is queued and the continuation runs it from then on (its time and who asked
+    /// kept), so a restart after this runs that message once, and never sends `failed` again.
+    /// `None` when the continuation is no longer that one (nothing is written).
+    pub fn take_retry_continuation(
+        &self,
+        thread_id: &str,
+        at: i64,
+        failed: &str,
+        message: Message,
+    ) -> Result<Option<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let due = continuation_tx(tx, thread_id)?.is_some_and(|c| {
+                c.at == at && c.target == ContinueTarget::Retry(failed.to_owned())
+            });
+            if !due {
+                return Ok(None);
+            }
+            let (queued, _) = enqueue_tx(tx, message)?;
+            self.step_faults.check()?;
+            tx.execute(
+                "UPDATE threads SET continue_message = ?2, continue_retry = 0 WHERE id = ?1",
+                params![thread_id, queued.id],
+            )?;
+            self.step_faults.check()?;
+            Ok(Some(queued))
+        })
+    }
+}
+
+/// See [`Store::enqueue`]: a message whose id is known already is not queued again; that one
+/// comes back, with `false`.
+fn enqueue_tx(tx: &Transaction<'_>, message: Message) -> Result<(Message, bool), StoreError> {
+    if let Some(existing) = load_message(tx, &message.id)? {
+        return Ok((existing, false));
+    }
+    ensure_thread_exists(tx, &message.thread_id)?;
+    let queue_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(queue_pos), 0) + 1 FROM messages WHERE thread_id = ?1",
+        [&message.thread_id],
+        |row| row.get(0),
+    )?;
+    let attachments_json = serde_json::to_string(&message.attachments)?;
+    let options_json = serde_json::to_string(&message.options)?;
+    tx.execute(
+        "INSERT INTO messages (
+            id, thread_id, queue_pos, text, attachments_json, options_json,
+            state, item_id, device, created_at, started_at, ended_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            message.id,
+            message.thread_id,
+            queue_pos,
+            message.text,
+            attachments_json,
+            options_json,
+            message.state.as_str(),
+            message.item_id,
+            message.device,
+            message.created_at,
+            message.started_at,
+            message.ended_at,
+        ],
+    )?;
+    // The message carries its attachments from now on, in the same transaction.
+    for attachment_id in &message.attachments {
+        tx.execute(
+            "INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+             VALUES (?1, ?2)",
+            params![message.id, attachment_id],
+        )?;
+    }
+    Ok((message, true))
+}
+
+/// See [`Store::continuation`].
+fn continuation_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<Continuation>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT id, continue_at, continue_by, continue_message, continue_retry, continue_full
+             FROM threads
+             WHERE id = ?1 AND continue_at IS NOT NULL AND continue_message IS NOT NULL",
+            [id],
+            row_to_continuation,
+        )
+        .optional()?)
+}
+
+/// A thread's continuation from its row (`continue_at` and `continue_message` set).
+fn row_to_continuation(row: &Row<'_>) -> rusqlite::Result<Continuation> {
+    let message: String = row.get(3)?;
+    Ok(Continuation {
+        thread_id: row.get(0)?,
+        at: row.get(1)?,
+        by: row.get(2)?,
+        target: if row.get::<_, Option<bool>>(4)?.unwrap_or(false) {
+            ContinueTarget::Retry(message)
+        } else {
+            ContinueTarget::Waiting(message)
+        },
+        full: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+    })
 }
 
 /// See [`Store::thread_for_native`].
@@ -860,7 +1008,8 @@ impl Store {
             // count of the commands the last turn left (read again when this one ends).
             tx.execute(
                 "UPDATE threads
-                 SET continue_at = NULL, continue_by = NULL, background_commands = 0
+                 SET continue_at = NULL, continue_by = NULL, continue_message = NULL,
+                     continue_retry = NULL, continue_full = NULL, background_commands = 0
                  WHERE id = ?1",
                 [&thread.id],
             )?;
@@ -1005,48 +1154,7 @@ impl Store {
     }
 
     pub fn enqueue(&self, message: Message) -> Result<(Message, bool), StoreError> {
-        self.with_tx(TransactionBehavior::Immediate, |tx| {
-            if let Some(existing) = load_message(tx, &message.id)? {
-                return Ok((existing, false));
-            }
-            ensure_thread_exists(tx, &message.thread_id)?;
-            let queue_pos: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(queue_pos), 0) + 1 FROM messages WHERE thread_id = ?1",
-                [&message.thread_id],
-                |row| row.get(0),
-            )?;
-            let attachments_json = serde_json::to_string(&message.attachments)?;
-            let options_json = serde_json::to_string(&message.options)?;
-            tx.execute(
-                "INSERT INTO messages (
-                    id, thread_id, queue_pos, text, attachments_json, options_json,
-                    state, item_id, device, created_at, started_at, ended_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    message.id,
-                    message.thread_id,
-                    queue_pos,
-                    message.text,
-                    attachments_json,
-                    options_json,
-                    message.state.as_str(),
-                    message.item_id,
-                    message.device,
-                    message.created_at,
-                    message.started_at,
-                    message.ended_at,
-                ],
-            )?;
-            // The message carries its attachments from now on, in the same transaction.
-            for attachment_id in &message.attachments {
-                tx.execute(
-                    "INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
-                     VALUES (?1, ?2)",
-                    params![message.id, attachment_id],
-                )?;
-            }
-            Ok((message, true))
-        })
+        self.with_tx(TransactionBehavior::Immediate, |tx| enqueue_tx(tx, message))
     }
 
     pub fn queued(&self, thread_id: &str) -> Result<Vec<Message>, StoreError> {
@@ -1973,6 +2081,34 @@ fn migrate_v8(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
             tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
         }
     }
+    Ok(())
+}
+
+/// Version 9: a thread's continuation keeps exactly what it runs at its time
+/// (`continue_message`, with `continue_retry` set when that is the failed message sent again)
+/// and whether full access was confirmed for it when it was asked for (`continue_full`). One
+/// kept before does not say what it runs: it is taken away, and runs nothing.
+fn migrate_v9(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("continue_message", "TEXT"),
+        ("continue_retry", "INTEGER"),
+        ("continue_full", "INTEGER"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    tx.execute(
+        "UPDATE threads SET continue_at = NULL, continue_by = NULL
+         WHERE continue_at IS NOT NULL AND continue_message IS NULL",
+        [],
+    )?;
     Ok(())
 }
 

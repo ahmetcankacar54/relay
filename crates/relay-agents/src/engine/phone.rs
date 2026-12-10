@@ -319,6 +319,17 @@ impl Core {
 }
 
 impl Engine {
+    /// The folder of project `project_id` for the desktop to show or open, checked as the start
+    /// of a turn checks it: resolved now, every link followed, and only while it still leads where
+    /// it led when the project was added. A folder that moved, or is gone, is
+    /// [`EngineError::Invalid`] with [`FOLDER_MOVED_TEXT`]; a project the engine does not have is
+    /// [`EngineError::NotFound`]. The desktop's only: it says nothing of what a phone may see.
+    pub fn checked_project_folder(&self, project_id: &str) -> Result<PathBuf, EngineError> {
+        self.lock_core()
+            .checked_folder(project_id, false)?
+            .map_err(|why| EngineError::Invalid(why.to_owned()))
+    }
+
     /// Tells the engine that the host's answer to what phones may see changed: an account opened
     /// or closed to phones ([`Policy::account_on_phone`]), or the CLIs' limits shown to phones or
     /// not ([`Policy::cli_limits_on_phone`]). Every device's view follows at once: a thread or a

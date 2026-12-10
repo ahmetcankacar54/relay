@@ -35,6 +35,9 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const COMMANDS_TURN_RUNNING =
   "A turn is running in this session. Stop it to end its commands.";
+// providers/codex.rs `COMMANDS_NOT_ENDED_TEXT`.
+const COMMANDS_NOT_ENDED_CODEX =
+  "Relay could not end the commands this session left running in Codex.";
 const NOT_AT_LIMIT =
   "This session did not stop at a usage limit that says when it renews.";
 
@@ -359,6 +362,24 @@ test("a refused Stop for the commands shows the engine's sentence in the owner's
     assert.match(
       textOf(view.slot("action-error-banner")),
       /Bu oturumda bir tur çalışıyor\. Komutlarını sonlandırmak için turu durdur\./,
+    );
+    assert.ok(view.slot("background-commands"), "the count stays");
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a Stop for the commands that Codex could not end says so in the owner's language", async () => {
+  const script = makeClient({
+    thread: makeThread({ backgroundCommands: 1 }),
+    refuse: { "thread.stopCommands": COMMANDS_NOT_ENDED_CODEX },
+  });
+  const view = await mountThread(script.client, "tr");
+  try {
+    await view.click(view.slot("background-commands-stop"));
+    assert.match(
+      textOf(view.slot("action-error-banner")),
+      /Relay bu oturumun Codex’te çalışır bıraktığı komutları sonlandıramadı\./,
     );
     assert.ok(view.slot("background-commands"), "the count stays");
   } finally {

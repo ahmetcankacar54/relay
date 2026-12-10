@@ -16,7 +16,8 @@ use crate::store::{EndedTurn, StartedTurn, Store, StoreError, TurnEnding};
 
 use super::events::LiveItem;
 use super::messages::{
-    full_started, halt_full, left_queue, needs_full_confirmation, take_next_allowed_queued_message,
+    HELD_RESUMER_TEXT, confirmation_lost, full_started, halt_full, hold_queued_message, left_queue,
+    needs_full_confirmation, peek_next_allowed_queued_message, take_next_allowed_queued_message,
 };
 use super::threads::load_visible_thread;
 use super::{
@@ -85,8 +86,7 @@ impl Engine {
                     active.stop_deadline = Some(Instant::now() + stop_grace);
                 }
                 wake = true;
-            } else if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
-                core.wait_queue.remove(pos);
+            } else if core.unwait(thread_id).is_some() {
                 halt_full(&mut core, thread_id);
                 thread.state = ThreadState::Idle;
                 thread.updated_at = core.store()?.now();
@@ -278,23 +278,61 @@ impl Engine {
                 if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
                     core.emit_thread_upsert(saved);
                 }
-                if !core.wait_queue.iter().any(|id| id == thread_id) {
-                    core.wait_queue.push_back(thread_id.to_owned());
-                }
+                core.wait_for_slot(thread_id, None, None);
             }
         }
 
-        // Start waiting threads oldest-first while slots remain free.
+        launches.extend(self.launch_waiting_locked(core));
+        launches
+    }
+
+    /// Starts waiting threads oldest-first while slots remain free. A thread whose commands
+    /// `thread.stopCommands` ends now keeps its place. Who asked for a thread's run is asked
+    /// again: a paired device that may no longer run its next message ([`resumer_lost`]) starts
+    /// nothing, and the message waits as a held one does. A continuation's run starts only the
+    /// message it runs, as it would have at its time.
+    pub(super) fn launch_waiting_locked(&self, core: &mut Core) -> Vec<TurnLaunch> {
+        let mut launches = Vec::new();
+        if core.shutting_down || core.store.is_none() {
+            return launches;
+        }
+        let mut kept = Vec::new();
         while core.running.len() < MAX_RUNNING {
-            let Some(next_tid) = core.wait_queue.pop_front() else {
+            let Some(waiting) = core.wait_queue.pop_front() else {
                 break;
             };
+            let next_tid = waiting.thread_id.clone();
             if core.removing.contains(&next_tid) || core.running.contains_key(&next_tid) {
+                continue;
+            }
+            if core.commands.ending(&next_tid) {
+                kept.push(waiting);
                 continue;
             }
             let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(&next_tid) else {
                 continue;
             };
+            if let Some(at) = waiting.continuation {
+                match self.launch_waiting_continuation(core, thread, at, waiting.by) {
+                    Ok(launch) => launches.extend(launch),
+                    Err(err) => core.continuation_failed(&next_tid, err),
+                }
+                continue;
+            }
+            if let Some(by) = &waiting.by
+                && let Ok(Some(next)) = resumer_lost(core, by, &thread)
+            {
+                let _ = hold_queued_message(core, &thread, &next, HELD_RESUMER_TEXT);
+                halt_full(core, &next_tid);
+                if thread.state == ThreadState::Queued {
+                    thread.state = ThreadState::Idle;
+                    thread.updated_at = core.store.as_ref().unwrap().now();
+                    if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
+                        core.emit_thread_upsert(saved);
+                    }
+                }
+                continue;
+            }
             match take_next_allowed_queued_message(core, &thread) {
                 Ok(Some(next_msg)) if !needs_full_confirmation(core, &next_msg) => {
                     if let Ok((_, Some(launch))) =
@@ -319,9 +357,37 @@ impl Engine {
                 Err(_) => {}
             }
         }
-
+        // The threads that keep their place go back to the front, in their order.
+        for waiting in kept.into_iter().rev() {
+            core.wait_queue.push_front(waiting);
+        }
         launches
     }
+}
+
+/// The waiting message of `thread` that `by` (who asked for its run) may no longer start, when
+/// that is so: `by` is a paired device that is not paired any more, may not see the thread now,
+/// or may not use the full access the message asks for. The desktop may always.
+fn resumer_lost(core: &Core, by: &Caller, thread: &Thread) -> Result<Option<Message>, EngineError> {
+    let Caller::Device { id } = by else {
+        return Ok(None);
+    };
+    let Some((next, held)) = peek_next_allowed_queued_message(core, thread)? else {
+        return Ok(None);
+    };
+    // What taking the message holds back or fails by itself (a phone's own message, one held for
+    // its sender, a full access confirmation that no longer counts), it says so with its own
+    // notice.
+    if held.is_some()
+        || next.device.as_deref() == Some(id.as_str())
+        || confirmation_lost(core, &next)
+    {
+        return Ok(None);
+    }
+    let lost = !core.device_allowed(by)
+        || !core.device_may_see(thread)?
+        || (next.options.access == AccessMode::Full && !core.policy.full_on_phone(id));
+    Ok(lost.then_some(next))
 }
 
 struct TurnSink {
