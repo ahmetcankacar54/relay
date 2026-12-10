@@ -59,6 +59,14 @@ export interface Thread {
    * starts so, and the desktop sets and clears it with `thread.update`. Present only when set,
    * and only on the desktop: a phone never receives a thread that has it. */
   notForPhones?: boolean;
+  /** How many commands the thread's last turn left running in the background (a development
+   * server, a watcher), as the agent last said: Codex reports them. Absent when none is known; the
+   * engine reads it again every 5 s while it is above 0, and `thread.stopCommands` ends them. */
+  backgroundCommands?: number;
+  /** Unix ms at which the thread continues by itself (`thread.continueAt`): the renewal of the
+   * usage limit its last turn hit. A later message, Stop, the start of any turn, the thread's
+   * removal or `thread.continueCancel` takes it away. */
+  continueAt?: number;
 }
 
 export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
@@ -505,6 +513,27 @@ export interface SessionsMethods {
      * look at it again."). Without `messageId`, `full` confirms nothing, and a first waiting
      * message that asks for full access is refused. */
     params: { id: string; full?: boolean; messageId?: string };
+    result: Record<string, never>;
+  };
+  /** The thread continues by itself when the usage limit its last turn hit renews, as the caller.
+   * Refused (`invalid`) unless that turn stopped at a limit naming its renewal ("This session did
+   * not stop at a usage limit that says when it renews.") and something can run then ("Nothing in
+   * this session waits to continue."). `full` with `messageId` confirms full access again for the
+   * waiting message that would run, as `thread.resume` does. A renewal already past continues at
+   * once. */
+  "thread.continueAt": {
+    params: { id: string; full?: boolean; messageId?: string };
+    result: { thread: Thread };
+  };
+  /** The thread no longer continues by itself. */
+  "thread.continueCancel": {
+    params: { id: string };
+    result: { thread: Thread };
+  };
+  /** Ends the commands the thread's last turn left running; refused while a turn runs or waits
+   * ("A turn is running in this session. Stop it to end its commands."). */
+  "thread.stopCommands": {
+    params: { id: string };
     result: Record<string, never>;
   };
   "thread.remove": {

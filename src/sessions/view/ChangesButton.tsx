@@ -30,7 +30,8 @@ export function ChangesButton({ threadId }: { threadId: string }) {
       className={open ? "bg-accent" : undefined}
     >
       <FileDiff aria-hidden="true" />
-      <span>{t("sessions.changes.title")}</span>
+      {/* A narrow header keeps room for the title: the word stays for screen readers. */}
+      <span className="max-[719px]:sr-only">{t("sessions.changes.title")}</span>
       {count !== undefined && (
         <>
           <span

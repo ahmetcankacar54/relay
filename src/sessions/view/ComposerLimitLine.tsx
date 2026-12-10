@@ -1,4 +1,4 @@
-import { AlertCircle, AlertTriangle } from "lucide-react";
+import { AlertCircle, AlertTriangle, Info } from "lucide-react";
 import type { Limits, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
@@ -6,6 +6,7 @@ import { meterTone } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import {
   COMPOSER_LIMIT_FROM,
+  accountRemoved,
   activeHit,
   entryForThread,
   hitText,
@@ -26,12 +27,30 @@ export function ComposerLimitLine({
   entry,
   now,
   onOpenAccounts,
+  accountRemoved = false,
 }: {
   entry: Limits | undefined;
   now: number;
   onOpenAccounts?: () => void;
+  /** The thread's Claude account is no longer one of Relay's (`accounts.get` does not name it):
+   * the line says so in place of figures it can no longer have. */
+  accountRemoved?: boolean;
 }) {
   const { t, language } = useI18n();
+  if (accountRemoved) {
+    const said = t("sessions.limits.accountRemoved");
+    return (
+      <div
+        data-slot="composer-limit-line"
+        data-tone="removed"
+        title={said}
+        className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-muted-foreground"
+      >
+        <Info aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="min-w-0 break-words">{said}</span>
+      </div>
+    );
+  }
   if (!entry) return null;
 
   if (entry.agent === "claude" && entry.signedIn === false) {
@@ -97,6 +116,22 @@ export function ComposerLimitLine({
     }
   }
   if (!fullest) return null;
+  // Antigravity's windows are its model pools, and no source says which pool the session's model
+  // draws from: the line does not guess one. Each pool's figures stay in the Limits popover.
+  if (entry.agent === "antigravity") {
+    const said = t("sessions.limits.modelPoolUnknown");
+    return (
+      <div
+        data-slot="composer-limit-line"
+        data-tone="pool-unknown"
+        title={said}
+        className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-muted-foreground"
+      >
+        <Info aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="min-w-0 break-words">{said}</span>
+      </div>
+    );
+  }
   const window = entry.windows[fullest.index];
   const tone = meterTone(Math.min(100, fullest.used));
   const reading = t("sessions.limits.lineUsed", {
@@ -134,9 +169,11 @@ export function ThreadLimitLine({
 }) {
   const store = useSessionsStore();
   const entry = useSessions((s) => entryForThread(s.limits, thread));
+  const removed = useSessions((s) => accountRemoved(s.accounts.claude, thread));
   return (
     <ComposerLimitLine
       entry={entry}
+      accountRemoved={removed}
       now={Date.now()}
       onOpenAccounts={
         store.client.openPage

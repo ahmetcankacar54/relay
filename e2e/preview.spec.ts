@@ -922,14 +922,76 @@ for (const viewport of [
     await page.keyboard.press("Escape");
     await expect(surface).toHaveCount(0);
 
-    // The thread's composer no longer has a line for an entry that is gone.
+    // The entry went with its account, which `accounts.get` no longer names: the thread's composer
+    // says the account was removed from Relay instead of figures it can no longer have.
     if (narrow) await page.keyboard.press("Escape");
-    await expect(line).toHaveCount(0);
+    await expect(line).toHaveAttribute("data-tone", "removed");
+    await expect(line).toHaveText("This account was removed from Relay.");
+    expect(inside(await line.boundingBox(), window)).toBe(true);
     const send = page.locator('[data-slot="composer-send"]');
     expect(inside(await send.boundingBox(), window)).toBe(true);
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
     expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions: the commands a turn left running show in the thread header with Stop, and go when they end, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Review checkout layout/);
+    const header = page.locator('[data-slot="thread-header"]');
+    const commands = header.locator('[data-slot="background-commands"]');
+    await expect(commands).toBeVisible();
+    await expect(commands).toHaveAttribute("title", "2 commands still running");
+    const stop = commands.getByRole("button", {
+      name: "Stop the commands still running",
+    });
+    expect(inside(await commands.boundingBox(), window)).toBe(true);
+    expect(inside(await stop.boundingBox(), window)).toBe(true);
+    // The title keeps a place beside it.
+    const title = header.getByRole("heading", {
+      name: "Review checkout layout",
+    });
+    expect((await title.boundingBox())?.width ?? 0).toBeGreaterThan(24);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await stop.click();
+    await expect(commands).toHaveCount(0);
+  });
+
+  test(`sessions: a usage limit offers to continue when it renews, then says when with Cancel, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Generate product copy/);
+    const banner = page.locator('[data-slot="failure-banner"]');
+    await expect(banner).toContainText(/Usage limit reached\. · Renews at/);
+    const offer = banner.getByRole("button", {
+      name: "Continue when it renews",
+    });
+    await expect(offer).toBeVisible();
+    expect(inside(await offer.boundingBox(), window)).toBe(true);
+    await offer.click();
+
+    const scheduled = banner.locator('[data-slot="continue-at"]');
+    await expect(scheduled).toContainText(/^Continues at \d{2}:\d{2}/);
+    const cancel = scheduled.getByRole("button", { name: "Cancel" });
+    expect(inside(await cancel.boundingBox(), window)).toBe(true);
+    await expectNothingCut(banner, "a scheduled continuation");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await cancel.click();
+    await expect(scheduled).toHaveCount(0);
+    await expect(offer).toBeVisible();
   });
 }
 
@@ -3433,6 +3495,43 @@ for (const size of PHONE_SIZES) {
 
 test.describe("phone page", () => {
   test.use({ viewport: PHONE_SIZES[0], ...PHONE_DEVICE });
+
+  test("phone page: commands left running and a continuation at the renewal fit a finger, pass axe and are cut nowhere", async ({
+    page,
+  }) => {
+    await openPhone(page);
+    const root = page.locator('[data-slot="phone-root"]');
+    const openSession = async (name: RegExp) => {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+      const drawer = page.locator(
+        '[data-slot="sheet-content"][data-side="left"]',
+      );
+      await drawer.getByRole("link", { name }).click();
+      await expect(drawer).toHaveCount(0);
+    };
+
+    await openSession(/Review checkout layout/);
+    const commands = page.locator(
+      '[data-slot="thread-header"] [data-slot="background-commands"]',
+    );
+    await expect(commands).toBeVisible();
+    await expect(commands).toHaveAttribute("title", "2 commands still running");
+    await expectPhoneSurface(page, root, "commands left running");
+    await commands
+      .getByRole("button", { name: "Stop the commands still running" })
+      .click();
+    await expect(commands).toHaveCount(0);
+
+    await openSession(/Generate product copy/);
+    const banner = page.locator('[data-slot="failure-banner"]');
+    await banner
+      .getByRole("button", { name: "Continue when it renews" })
+      .click();
+    await expect(banner.locator('[data-slot="continue-at"]')).toContainText(
+      /^Continues at \d{2}:\d{2}/,
+    );
+    await expectPhoneSurface(page, root, "a scheduled continuation");
+  });
 
   test("phone page: a phone gets no adding or removing of projects, no folder picker, no continuing a session started elsewhere and no settings", async ({
     page,

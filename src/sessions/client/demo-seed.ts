@@ -475,6 +475,8 @@ export function seedDemoData(
     turn: 1,
     createdAt: now - 7_200_000,
     updatedAt: now - 300_000,
+    // Its turn left a development server and a watcher running.
+    backgroundCommands: 2,
   });
   appendItem(
     "demo-thread-unread",

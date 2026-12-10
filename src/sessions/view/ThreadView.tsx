@@ -229,8 +229,8 @@ export function ThreadView({
 
   const reportActionError = actions.reportActionError;
   const reportResumeError = useCallback(
-    (error: string, forThreadId: string) =>
-      reportActionError("resume", new Error(error), forThreadId),
+    (error: string, forThreadId: string, run: "resume" | "continue-at") =>
+      reportActionError(run, new Error(error), forThreadId),
     [reportActionError],
   );
   const resumeConfirm = useResumeConfirm({
@@ -238,6 +238,7 @@ export function ThreadView({
     threadId,
     waiting: waitingFull.waiting,
     resume: actions.handleResume,
+    continueAt: actions.handleContinueAt,
     reportError: reportResumeError,
   });
 
@@ -384,6 +385,9 @@ export function ThreadView({
         onToggleArchive={() => void actions.handleToggleArchive()}
         onMarkUnread={() => void actions.handleMarkUnread()}
         onRemove={() => setRemoving(thread)}
+        running={running}
+        stoppingCommands={actions.stoppingCommands}
+        onStopCommands={() => void actions.handleStopCommands()}
         onTogglePhones={
           // Only the desktop changes it, and only where phones could see the thread at all.
           store.client.desktop === true && project?.phone
@@ -412,6 +416,10 @@ export function ThreadView({
         threadState={thread.state}
         running={running}
         error={thread.error}
+        continueAt={thread.continueAt}
+        schedulingContinue={actions.schedulingContinue}
+        onContinueAt={resumeConfirm.onContinueAt}
+        onContinueCancel={() => void actions.handleContinueCancel()}
         actionError={actions.actionError}
         onDismissActionError={actions.dismissActionError}
         queued={queued}

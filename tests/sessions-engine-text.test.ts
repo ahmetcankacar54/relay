@@ -269,6 +269,7 @@ test("the engine's own constants are the sentences the page words", () => {
       "HELD_HIDDEN_TEXT",
       "HELD_FULL_TEXT",
       "HELD_UNCHECKED_TEXT",
+      "HELD_FULL_CONFIRMED_TEXT",
     ],
     "engine/phone.rs": [
       "DATA_FOLDER_TEXT",
@@ -277,6 +278,8 @@ test("the engine's own constants are the sentences the page words", () => {
       "PHONE_DATA_FOLDER_TEXT",
     ],
     "engine/answers.rs": ["NO_LONGER_OPEN_TEXT"],
+    "engine/commands.rs": ["COMMANDS_TURN_RUNNING_TEXT"],
+    "engine/continuation.rs": ["NOT_AT_LIMIT_TEXT", "NOTHING_TO_CONTINUE_TEXT"],
     "engine/external.rs": [
       "DESKTOP_ONLY_TEXT",
       "NO_IMPORT_TEXT",
@@ -305,5 +308,72 @@ test("the engine's own constants are the sentences the page words", () => {
       assert.ok(sentence, `${file}: ${name}`);
       assert.notEqual(engineText(sentence, tr, "tr"), sentence, name);
     }
+  }
+});
+
+test("the notices and refusals of commands left running and of continuing at a renewal are in the owner's language", () => {
+  const messages = engineConstants("engine/messages.rs");
+  const continuation = engineConstants("engine/continuation.rs");
+  const commands = engineConstants("engine/commands.rs");
+  assert.equal(continuation.CONTINUE_FAILED_CODE, "continue-failed");
+
+  const held = notice("held-full-confirmed", messages.HELD_FULL_CONFIRMED_TEXT);
+  assert.equal(noticeText(held, en), messages.HELD_FULL_CONFIRMED_TEXT);
+  assert.equal(
+    noticeText(held, tr),
+    "Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+  );
+
+  // The fixed start, then the reason as the engine's other refusals are worded.
+  const failed = (reason: string) =>
+    notice(
+      continuation.CONTINUE_FAILED_CODE,
+      `${continuation.CONTINUE_FAILED_TEXT} ${reason}`,
+    );
+  assert.equal(
+    noticeText(failed(messages.RESUME_FULL_TEXT), en),
+    `${continuation.CONTINUE_FAILED_TEXT} ${messages.RESUME_FULL_TEXT}`,
+  );
+  assert.equal(
+    noticeText(failed(messages.RESUME_FULL_TEXT), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Sıradaki mesaj tam erişim istiyor. Çalışması için tam erişimi yeniden onayla.",
+  );
+  assert.equal(
+    noticeText(failed(messages.HELD_FULL_CONFIRMED_TEXT), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+  );
+  // A reason the page does not know stays as the engine wrote it, after the page's start.
+  assert.equal(
+    noticeText(failed("Could not start Codex: os error 2"), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Could not start Codex: os error 2",
+  );
+  // A text that does not start as the engine's: shown as it came.
+  assert.equal(
+    noticeText(notice("continue-failed", "Something else."), tr),
+    "Something else.",
+  );
+
+  const refusals: Array<[string, string]> = [
+    [
+      commands.COMMANDS_TURN_RUNNING_TEXT,
+      "Bu oturumda bir tur çalışıyor. Komutlarını sonlandırmak için turu durdur.",
+    ],
+    [
+      continuation.NOT_AT_LIMIT_TEXT,
+      "Bu oturum, ne zaman yenileneceğini söyleyen bir limitte durmadı.",
+    ],
+    [
+      continuation.NOTHING_TO_CONTINUE_TEXT,
+      "Bu oturumda devam etmeyi bekleyen bir şey yok.",
+    ],
+    [
+      messages.HELD_FULL_CONFIRMED_TEXT,
+      "Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+    ],
+  ];
+  for (const [engine, turkish] of refusals) {
+    assert.ok(engine, "an engine constant");
+    assert.equal(engineText(engine, tr, "tr"), turkish, engine);
+    assert.equal(engineText(engine, en, "en"), engine, engine);
   }
 });

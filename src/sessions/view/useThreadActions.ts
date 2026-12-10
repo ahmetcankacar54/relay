@@ -16,6 +16,8 @@ export type ThreadActionKind =
   | "rename"
   | "stop"
   | "resume"
+  | "stop-commands"
+  | "continue-at"
   | "remove-queued"
   | "create"
   | "add-project";
@@ -81,6 +83,11 @@ export function useThreadActions({
     handleSendNewSession: send.handleSendNewSession,
     handleStop: run.handleStop,
     handleResume: run.handleResume,
+    stoppingCommands: run.stoppingCommands,
+    schedulingContinue: run.schedulingContinue,
+    handleStopCommands: run.handleStopCommands,
+    handleContinueAt: run.handleContinueAt,
+    handleContinueCancel: run.handleContinueCancel,
     handleAddProject: send.handleAddProject,
     handleTogglePin: menu.handleTogglePin,
     handleToggleArchive: menu.handleToggleArchive,

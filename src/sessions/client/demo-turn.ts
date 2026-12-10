@@ -313,6 +313,8 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
       delete updatedThread.effort;
     }
     delete updatedThread.error;
+    // The start of any turn takes a continuation away.
+    delete updatedThread.continueAt;
 
     threads.set(thread.id, updatedThread);
     emit({ op: "thread-upsert", thread: updatedThread });

@@ -123,13 +123,18 @@ export function createDemoClient(
     limitsList,
     subscribers,
     images: new Map(),
+    removedAccounts: new Set(),
     focused: null,
   };
   const records = createDemoRecords(s);
   const { cursor, emit, addImage, dropThreadAttachments, appendItem } = records;
   const turns = createDemoTurns(s, records);
   const { signalStop, finishTurn } = turns;
-  const { threadCall } = createDemoThreadCalls(s, records, turns);
+  const { threadCall, clearContinuations } = createDemoThreadCalls(
+    s,
+    records,
+    turns,
+  );
 
   if (options.seed !== false) {
     seedDemoData(s, records, turns);
@@ -168,7 +173,9 @@ export function createDemoClient(
       case "accounts.get": {
         const p = params as SessionsMethods["accounts.get"]["params"];
         return {
-          accounts: accountsFor(p.agent),
+          accounts: accountsFor(p.agent).filter(
+            (account) => !s.removedAccounts.has(account.id),
+          ),
         } as SessionsMethods[M]["result"];
       }
 
@@ -468,6 +475,7 @@ export function createDemoClient(
 
   function shutdown(): void {
     s.shutDown = true;
+    clearContinuations();
     for (const active of [...running.values()]) {
       signalStop(active);
     }

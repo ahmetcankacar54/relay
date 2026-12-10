@@ -59,6 +59,19 @@ export function entryForThread(
 }
 
 /**
+ * Whether a Claude thread's account is no longer one of Relay's: the accounts were read and do not
+ * name it. Not while they are unread, being read, or could not be read.
+ */
+export function accountRemoved(
+  accounts: { status: string; accounts: readonly { id: string }[] } | undefined,
+  thread: Pick<Thread, "agent" | "accountId">,
+): boolean {
+  if (thread.agent !== "claude" || thread.accountId === undefined) return false;
+  if (accounts?.status !== "ready") return false;
+  return !accounts.accounts.some((account) => account.id === thread.accountId);
+}
+
+/**
  * The entries in use, in the order Claude, Codex, Antigravity: each Claude account a thread runs
  * as, and an agent with at least one thread. One with no entry yet is still listed (no numbers).
  */
@@ -276,6 +289,38 @@ export function renewText(
     weekday: "long",
   }).format(renews);
   return t("sessions.limits.renewsOn", { day });
+}
+
+/**
+ * When a thread continues by itself: "Continues at 14:00" today, and beyond today the day as
+ * `renewText` names it, with the time: "Continues Thursday at 09:00", "Continues December 17 at
+ * 09:00". A time already past reads as today's (the engine continues it now).
+ */
+export function continueText(
+  at: number,
+  now: number,
+  language: Locale,
+  t: T,
+): string | undefined {
+  if (!Number.isFinite(at)) return undefined;
+  const clock = formatClock(at, language);
+  if (!clock) return undefined;
+  const time = { time: clock, timeLocative: clockLocative(clock) };
+  const when = new Date(at);
+  const today = new Date(now);
+  if (at <= now || when.toDateString() === today.toDateString()) {
+    return t("sessions.continuesAt", time);
+  }
+  const day =
+    when.getDay() === today.getDay() || at - now >= 6 * 86_400_000
+      ? new Intl.DateTimeFormat(FORMAT_LOCALE[language], {
+          month: "long",
+          day: "numeric",
+        }).format(when)
+      : new Intl.DateTimeFormat(FORMAT_LOCALE[language], {
+          weekday: "long",
+        }).format(when);
+  return t("sessions.continuesOn", { ...time, day });
 }
 
 /** What a ring says, for its tooltip and for screen readers. */

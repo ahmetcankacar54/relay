@@ -18,7 +18,8 @@ export function NoticeRow({
   agent: Agent;
   t: T;
 }) {
-  const text = noticeText(item, t, agent);
+  const { language } = useI18n();
+  const text = noticeText(item, t, agent, language);
   if (item.level === "error") {
     return (
       <div

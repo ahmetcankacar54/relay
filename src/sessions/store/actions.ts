@@ -1,5 +1,6 @@
 // The actions that are single calls to the engine: projects, a thread's settings and removal,
-// stop and resume, the answers to approvals and questions, and taking a message off the queue.
+// stop and resume, ending the commands a turn left running, continuing when a limit renews, the
+// answers to approvals and questions, and taking a message off the queue.
 
 import type {
   ApprovalChoice,
@@ -69,6 +70,32 @@ export function createThreadActions({
     });
   }
 
+  /** Ends the commands the thread's last turn left running; the count goes with the engine's
+   * `thread-upsert`. */
+  async function stopCommands(threadId: string): Promise<void> {
+    await client.call("thread.stopCommands", { id: threadId });
+  }
+
+  /** The thread continues by itself when its limit renews; `full` with `messageId` confirms full
+   * access again for the waiting message that would run then. The page follows the thread's
+   * `continueAt` as the engine's `thread-upsert` brings it. */
+  async function continueAt(
+    threadId: string,
+    options: { full?: boolean; messageId?: string } = {},
+  ): Promise<void> {
+    await client.call("thread.continueAt", {
+      id: threadId,
+      ...(options.full ? { full: true } : {}),
+      ...(options.full && options.messageId !== undefined
+        ? { messageId: options.messageId }
+        : {}),
+    });
+  }
+
+  async function continueCancel(threadId: string): Promise<void> {
+    await client.call("thread.continueCancel", { id: threadId });
+  }
+
   async function answerApproval(
     threadId: string,
     itemId: string,
@@ -111,6 +138,9 @@ export function createThreadActions({
     removeThread,
     stop,
     resume,
+    stopCommands,
+    continueAt,
+    continueCancel,
     answerApproval,
     answerQuestion,
     removeQueued,

@@ -115,6 +115,8 @@ const threadSchema = z.strictObject({
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
   notForPhones: z.boolean().optional(),
+  backgroundCommands: z.number().int().positive().optional(),
+  continueAt: z.number().int().optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -1278,4 +1280,79 @@ test("POST /api/v2/pair takes a code and a name and answers the device alone", (
   assert.throws(() =>
     pairResultSchema.parse({ device: { id: "a", name: "b" }, cookie: "x" }),
   );
+});
+
+// These follow R4a-1: a thread's commands left running, and continuing once a usage limit renews.
+const threadContinueAtParamsSchema = z.strictObject({
+  id: z.string(),
+  full: z.boolean().optional(),
+  messageId: z.string().optional(),
+});
+const threadIdParamsSchema = z.strictObject({ id: z.string() });
+const threadAnswerSchema = z.strictObject({ thread: threadSchema });
+const emptyResultSchema = z.strictObject({});
+
+const r4aParityChecks: [
+  MutuallyAssignable<
+    z.infer<typeof threadContinueAtParamsSchema>,
+    SessionsMethods["thread.continueAt"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["thread.continueAt"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadIdParamsSchema>,
+    SessionsMethods["thread.continueCancel"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["thread.continueCancel"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadIdParamsSchema>,
+    SessionsMethods["thread.stopCommands"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof emptyResultSchema>,
+    SessionsMethods["thread.stopCommands"]["result"]
+  >,
+] = [true, true, true, true, true, true];
+
+test("a thread carries its commands left running and when it continues, only when there are any", () => {
+  assert.ok(r4aParityChecks.every(Boolean));
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  const full = threadSchema.parse(raw.threadFull);
+  assert.equal(full.backgroundCommands, 2);
+  assert.equal(full.continueAt, 1_750_000_020_000);
+  // Left out when 0 and when nothing is scheduled, never sent as 0 or null.
+  const minimal = threadSchema.parse(raw.threadMinimal);
+  assert.equal("backgroundCommands" in minimal, false);
+  assert.equal("continueAt" in minimal, false);
+  assert.throws(() =>
+    threadSchema.parse({ ...minimal, backgroundCommands: 0 }),
+  );
+  assert.throws(() => threadSchema.parse({ ...minimal, continueAt: null }));
+
+  threadContinueAtParamsSchema.parse({ id: "th-1" });
+  threadContinueAtParamsSchema.parse({
+    id: "th-1",
+    full: true,
+    messageId: "m-9",
+  });
+  assert.throws(() =>
+    threadContinueAtParamsSchema.parse({ id: "th-1", at: 1 }),
+  );
+  threadIdParamsSchema.parse({ id: "th-1" });
+  assert.throws(() => threadIdParamsSchema.parse({ id: "th-1", full: true }));
+  threadAnswerSchema.parse({ thread: full });
+  emptyResultSchema.parse({});
 });

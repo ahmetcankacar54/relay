@@ -183,6 +183,17 @@ export interface SessionsStore {
     threadId: string,
     options?: { full?: boolean; messageId?: string },
   ): Promise<void>;
+  /** Ends the commands the thread's last turn left running (`thread.stopCommands`). */
+  stopCommands(threadId: string): Promise<void>;
+  /** The thread continues by itself when the usage limit its last turn hit renews
+   * (`thread.continueAt`); `full` confirms full access again for the waiting message
+   * `messageId`, as `resume` does. */
+  continueAt(
+    threadId: string,
+    options?: { full?: boolean; messageId?: string },
+  ): Promise<void>;
+  /** The thread no longer continues by itself (`thread.continueCancel`). */
+  continueCancel(threadId: string): Promise<void>;
   answerApproval(
     threadId: string,
     itemId: string,
@@ -289,11 +300,12 @@ export function createSessionsStore(
     },
   };
   const clearThreadState = createThreadClearer({ changes, images, run });
-  const { loadModels, loadAccounts, dropModels } = createCatalogController({
-    client,
-    view,
-    setState,
-  });
+  const { loadModels, loadAccounts, reloadAccounts, dropModels } =
+    createCatalogController({
+      client,
+      view,
+      setState,
+    });
   const { start, dispose, resync, setIncludeArchived } = createSyncController({
     client,
     view,
@@ -306,6 +318,7 @@ export function createSessionsStore(
     images,
     clearThreadState,
     dropModels,
+    reloadAccounts,
   });
   const { openThread, closeThread, loadEarlier, loadLater } =
     createOpenController({
@@ -332,6 +345,9 @@ export function createSessionsStore(
     removeThread,
     stop,
     resume,
+    stopCommands,
+    continueAt,
+    continueCancel,
     answerApproval,
     answerQuestion,
     removeQueued,
@@ -394,6 +410,9 @@ export function createSessionsStore(
     dismissPending,
     stop,
     resume,
+    stopCommands,
+    continueAt,
+    continueCancel,
     answerApproval,
     answerQuestion,
     removeQueued,

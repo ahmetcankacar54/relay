@@ -85,6 +85,10 @@ const APPROVAL_NO_ALLOW =
 const APPROVAL_FILE_CHANGE =
   "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking.";
 
+/** The start of a `continue-failed` notice's text; the engine's reason follows it
+ * (engine/continuation.rs `CONTINUE_FAILED_TEXT`). */
+const CONTINUE_FAILED = "This session did not continue when its limit renewed.";
+
 /**
  * A notice in the page's words, by its code. `agent` is the thread's: the engine names it in an
  * import's notice. An unknown code shows the engine's text.
@@ -93,9 +97,22 @@ export function noticeText(
   item: Extract<Item, { type: "notice" }>,
   t: T,
   agent?: Agent,
+  language = "en",
 ): string {
   const named = agent ?? noticeAgent(item.text);
   switch (item.code) {
+    // A message whose full access a phone confirmed, while that phone may not use it now.
+    case "held-full-confirmed":
+      return t("sessions.noticeHeldFullConfirmed");
+    // A continuation that could not run when the limit renewed: the page's start, then the
+    // engine's reason as the page words its other refusals.
+    case "continue-failed": {
+      const text = item.text.trim();
+      if (!text.startsWith(CONTINUE_FAILED)) return item.text;
+      const reason = text.slice(CONTINUE_FAILED.length).trim();
+      const start = t("sessions.noticeContinueFailed");
+      return reason ? `${start} ${engineText(reason, t, language)}` : start;
+    }
     case "stopped":
       return t("sessions.noticeStopped");
     case "not-allowed":
@@ -246,6 +263,24 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired\. Continue the session once phone access is on, or remove it\.$/,
     (_, t) => t("sessions.noticeHeldUnchecked"),
+  ],
+  [
+    /^A message whose full access was confirmed from a phone waits here and does not run, because that phone may not use full access now\. Confirm full access on this computer, or remove the message\.$/,
+    (_, t) => t("sessions.noticeHeldFullConfirmed"),
+  ],
+  // Commands a turn left running, and continuing when a limit renews (engine/commands.rs,
+  // engine/continuation.rs).
+  [
+    /^A turn is running in this session\. Stop it to end its commands\.$/,
+    (_, t) => t("sessions.engine.commandsTurnRunning"),
+  ],
+  [
+    /^This session did not stop at a usage limit that says when it renews\.$/,
+    (_, t) => t("sessions.engine.notAtLimit"),
+  ],
+  [
+    /^Nothing in this session waits to continue\.$/,
+    (_, t) => t("sessions.engine.nothingToContinue"),
   ],
   [
     /^The next message asks for full access\. Confirm full access again to run it\.$/,
