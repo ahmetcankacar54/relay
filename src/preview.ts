@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS } from "../shared/types";
-import { intentHash } from "./app/routes";
+import { intentHash, sessionsThreadHash } from "./app/routes";
 import { usageSample, type UsageSample } from "../shared/usage-statistics";
 import { foldSamples } from "../shared/usage-rollups";
 import { buildStatisticsView } from "../shared/usage-statistics-view";
@@ -18,6 +18,7 @@ import { enabledMeters, type MeterReading } from "../shared/meters";
 import { OVERFLOW_PRESETS, keyHint, overflowModel, type OverflowSettings, type OverflowStatus } from "../shared/overflow";
 import type { SessionsMethods } from "../shared/sessions";
 import { createDemoClient } from "./sessions/client/demo";
+import { demoSessionsSummary, demoSummaryMayChange } from "./sessions/client/demo-summary";
 import type {
   Account,
   AuthFlow,
@@ -1695,4 +1696,17 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings);
   },
   onSessions: (listener) => previewSessions.subscribe(listener),
+  // The panel's summary, read from the demo engine as the app reads its own.
+  sessionsSummary: async () => {
+    const { projects, threads } = await previewSessions.call("state.get", { archived: false });
+    return demoSessionsSummary(projects, threads);
+  },
+  // As `openPage`: the preview has one tab, so the address changes.
+  openSessionThread: async (threadId) => {
+    location.hash = sessionsThreadHash(threadId);
+  },
+  onSessionsSummaryChanged: (callback) =>
+    previewSessions.subscribe((batch) => {
+      if (demoSummaryMayChange(batch)) callback();
+    }),
 };

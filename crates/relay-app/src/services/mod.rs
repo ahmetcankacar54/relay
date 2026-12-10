@@ -19,6 +19,7 @@ pub mod notifications;
 pub mod old_remote;
 pub mod phone;
 pub mod session_notices;
+pub mod session_summary;
 pub mod sessions;
 pub mod sign_in_renewal;
 pub mod statusline;

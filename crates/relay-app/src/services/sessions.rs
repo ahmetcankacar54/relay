@@ -40,6 +40,7 @@ use crate::ipc::OrMessage;
 use crate::services::desktop_lock::profile_locks;
 use crate::services::keep_awake::{self, SystemClock};
 use crate::services::session_notices::{NoticeHost, NoticeKind, SessionNotices};
+use crate::services::session_summary::{SessionsSummary, SummaryWatch, summarize};
 use crate::state::{STATE, lock};
 
 /// Step delay for `FakeProvider` when `RELAY_SESSIONS_FAKE` is enabled.
@@ -484,10 +485,11 @@ fn kept_from_phones(engine: &Engine, thread_id: &str) -> bool {
         .is_none_or(|thread| thread.not_for_phones)
 }
 
-/// The forwarder of the running app: it tells which subscription the page is, and raises the
-/// notifications.
+/// The forwarder of the running app: it tells which subscription the page is, raises the
+/// notifications, and tells the menu bar panel when its sessions summary may have changed.
 struct AppWatch {
     notices: SessionNotices<SystemClock>,
+    summary: SummaryWatch,
 }
 
 impl ForwardWatch for AppWatch {
@@ -497,13 +499,38 @@ impl ForwardWatch for AppWatch {
 
     fn batch(&mut self, engine: &Engine, batch: &[Envelope]) {
         self.notices.observe(&AppNoticeHost { engine }, batch);
+        if self.summary.observe(batch) {
+            crate::events::sessions_summary_changed();
+        }
     }
 
     fn resynced(&mut self, engine: &Engine) {
-        if let Some(threads) = snapshot(engine) {
-            self.notices.resync(&AppNoticeHost { engine }, &threads);
+        let threads = snapshot(engine);
+        if let Some(threads) = &threads {
+            self.notices.resync(&AppNoticeHost { engine }, threads);
+        }
+        if self.summary.resync(threads.as_deref().unwrap_or_default()) {
+            crate::events::sessions_summary_changed();
         }
     }
+}
+
+/// The sessions summary of the menu bar panel, read now from the engine as the desktop reads it
+/// (archived threads left out); `None` while no engine runs or it cannot be read.
+pub fn summary() -> Option<SessionsSummary> {
+    let engine = engine()?;
+    let answer = engine
+        .call(&Caller::Desktop, "state.get", json!({ "archived": false }))
+        .ok()?;
+    summary_of(&answer)
+}
+
+/// The summary of a `state.get` answer.
+fn summary_of(answer: &Value) -> Option<SessionsSummary> {
+    let projects: Vec<relay_agents::model::Project> =
+        serde_json::from_value(answer.get("projects")?.clone()).ok()?;
+    let threads: Vec<Thread> = serde_json::from_value(answer.get("threads")?.clone()).ok()?;
+    Some(summarize(&projects, &threads))
 }
 
 /// Starts the local sessions engine once after the core is up. If the store is busy or cannot
@@ -544,9 +571,12 @@ pub fn start() {
     engine.set_activity_listener(Arc::new(keep_awake::activity));
     let sub = engine.subscribe(Caller::Desktop);
     // The threads as they are once the stream is read: nothing is raised for them.
+    let seen = snapshot(&engine).unwrap_or_default();
     let mut notices = SessionNotices::new(SystemClock);
-    notices.seed(&snapshot(&engine).unwrap_or_default());
-    let mut watch = AppWatch { notices };
+    notices.seed(&seen);
+    let mut summary = SummaryWatch::new();
+    summary.seed(&seen);
+    let mut watch = AppWatch { notices, summary };
     let thread_engine = Arc::clone(&engine);
     let forwarder = match std::thread::Builder::new()
         .name("relay-sessions".into())
@@ -566,6 +596,8 @@ pub fn start() {
         source: (!fake).then_some(source),
     });
     ENGINE_UP.store(true, Ordering::Release);
+    // The panel may have read "not available" before the engine was up.
+    crate::events::sessions_summary_changed();
 }
 
 /// The running sessions engine, or `None` if it was not opened or has shut down.
@@ -913,6 +945,51 @@ mod tests {
         // A device removed from the files (by `relay remote revoke`, say) loses its right.
         files.remove(&id).unwrap();
         assert!(!engine.device_allowed(&device));
+        engine.shutdown();
+    }
+
+    /// The panel's summary is read from the engine's own `state.get` answer, archived threads
+    /// left out.
+    #[test]
+    fn the_summary_reads_the_engines_state_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = ProviderSource::new(Env::new(), no_accounts(), None);
+        let engine = open_engine_from(
+            &dir.path().join("sessions"),
+            true,
+            &source,
+            &CliChoices::default(),
+            Arc::new(relay_agents::engine::DefaultPolicy),
+            PairedDevices::new(relay_agents::devices::DeviceFiles::new(
+                dir.path().join("remote"),
+                LockBy::App,
+            )),
+        )
+        .unwrap();
+        let project = engine
+            .call(
+                &Caller::Desktop,
+                "project.add",
+                json!({ "path": folder.to_string_lossy() }),
+            )
+            .unwrap();
+        let project_id = project["project"]["id"].as_str().unwrap().to_owned();
+        engine
+            .call(
+                &Caller::Desktop,
+                "thread.create",
+                json!({ "projectId": project_id, "agent": "codex", "access": "ask", "title": "A" }),
+            )
+            .unwrap();
+        let answer = engine
+            .call(&Caller::Desktop, "state.get", json!({ "archived": false }))
+            .unwrap();
+        assert_eq!(answer["threads"].as_array().map(Vec::len), Some(1));
+        // An idle, read session is in no count and on no row.
+        assert_eq!(summary_of(&answer), Some(SessionsSummary::default()));
+        assert_eq!(summary_of(&json!({})), None);
         engine.shutdown();
     }
 
