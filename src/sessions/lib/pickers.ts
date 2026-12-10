@@ -7,6 +7,7 @@ import type {
   TurnOptions,
 } from "../../../shared/sessions";
 import type { ModelsCacheEntry } from "../store";
+import { searchMatches } from "./search-fold";
 
 export const PROJECT_DEFAULTS_STORAGE_KEY = "relay.sessions.projectDefaults.v1";
 
@@ -280,18 +281,14 @@ export function resolveTurnOptions(params: {
   };
 }
 
-export function filterModels(
-  models: readonly Model[],
-  query: string,
-  locale: string,
-): Model[] {
-  const needle = query.trim().toLocaleLowerCase(locale);
+export function filterModels(models: readonly Model[], query: string): Model[] {
+  const needle = query.trim();
   if (!needle) return [...models];
   return models.filter(
     (model) =>
-      model.name.toLocaleLowerCase(locale).includes(needle) ||
-      model.id.toLocaleLowerCase(locale).includes(needle) ||
-      (model.note ?? "").toLocaleLowerCase(locale).includes(needle),
+      searchMatches(model.name, needle) ||
+      searchMatches(model.id, needle) ||
+      searchMatches(model.note ?? "", needle),
   );
 }
 

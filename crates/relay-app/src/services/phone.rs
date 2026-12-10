@@ -41,7 +41,7 @@ use relay_agents::http::{Admission, Gate, Head, Paired, Refusal, Stopper};
 use relay_agents::model::Caller;
 use relay_agents::providers::cli::cli_output;
 use relay_core::process_lock::LockBy;
-use relay_core::shared::phone_settings::{PhoneChoices, phone_settings};
+use relay_core::shared::phone_settings::{PHONE_ADDRESS_FILE, PhoneChoices, phone_settings};
 use relay_core::shared::types::{AccountKind, AccountProvider, PhoneSettings, RelaySettings};
 use serde::Serialize;
 use serde_json::Value;
@@ -309,17 +309,28 @@ pub struct AppPolicy {
     open: Mutex<OpenToPhones>,
     /// Held by each change of what is open to phones, from writing the settings to taking them.
     changing: Mutex<()>,
+    /// Whether an id is one of Relay's accounts now: an id left open after its account went is
+    /// open to no phone.
+    exists: Box<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl AppPolicy {
+    /// A policy for which every id is an account (see [`AppPolicy::with_accounts`]).
     pub fn new(files: DeviceFiles, choices: &PhoneChoices) -> Self {
         let policy = AppPolicy {
             files,
             open: Mutex::new(OpenToPhones::default()),
             changing: Mutex::new(()),
+            exists: Box::new(|_| true),
         };
         policy.set(choices);
         policy
+    }
+
+    /// Opens to phones only the ids `exists` says are accounts now.
+    pub fn with_accounts(mut self, exists: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.exists = Box::new(exists);
+        self
     }
 
     /// Takes what the owner chose now.
@@ -344,7 +355,7 @@ impl AppPolicy {
 
 impl Policy for AppPolicy {
     fn account_on_phone(&self, account_id: &str) -> bool {
-        lock(&self.open).accounts.contains(account_id)
+        lock(&self.open).accounts.contains(account_id) && (self.exists)(account_id)
     }
 
     fn full_on_phone(&self, device_id: &str) -> bool {
@@ -723,8 +734,39 @@ impl PhoneAccess {
     /// Brings the server to what the settings say, with `reading` (else Tailscale read now):
     /// stopped when phone access is off; left as it is when it already listens on the chosen port
     /// and answers the name that may be answered now; else started again. Then the watch runs
-    /// exactly while the server listens without a tailnet name. The caller holds `ops`.
+    /// exactly while the server listens without a tailnet name, and the address file says what
+    /// the server answers ([`PhoneAccess::note_address`]). The caller holds `ops`.
     fn apply(&self, reading: Option<&TailnetReading>) {
+        self.bring(reading);
+        self.note_address();
+    }
+
+    /// Keeps [`PHONE_ADDRESS_FILE`] in the devices' folder as the server is now: the address a
+    /// phone opens (`https://<tailnet name>`) while it answers the tailnet name, no file
+    /// otherwise. `relay remote pair` prints its link from it. The caller holds `ops`.
+    fn note_address(&self) {
+        let dir = self.host.files().dir().to_path_buf();
+        let file = dir.join(PHONE_ADDRESS_FILE);
+        let written = match self.answered_name() {
+            Some(name) => {
+                let text = format!("https://{name}\n");
+                if std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
+                    return;
+                }
+                relay_core::fs_util::create_private_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&file, text))
+            }
+            None => match std::fs::remove_file(&file) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                done => done,
+            },
+        };
+        if let Err(error) = written {
+            crate::services::errors::record_main_error("phone", &error.to_string());
+        }
+    }
+
+    fn bring(&self, reading: Option<&TailnetReading>) {
         let choices = self.host.choices();
         if !choices.enabled {
             let old = lock(&self.phone).server.take();
@@ -872,6 +914,7 @@ impl PhoneAccess {
         if let Some(server) = server {
             server.stop();
         }
+        self.note_address();
     }
 
     /// Runs `apply` now, holding `ops`.
@@ -922,7 +965,16 @@ fn choices() -> PhoneChoices {
 
 /// The engine's policy for paired phones, from the settings as they are when first asked.
 pub fn policy() -> Arc<AppPolicy> {
-    Arc::clone(POLICY.get_or_init(|| Arc::new(AppPolicy::new(device_files(), &choices()))))
+    Arc::clone(POLICY.get_or_init(|| {
+        Arc::new(
+            AppPolicy::new(device_files(), &choices()).with_accounts(|id| {
+                STATE
+                    .service()
+                    .store
+                    .with_state(|state| state.accounts.iter().any(|account| account.id == id))
+            }),
+        )
+    }))
 }
 
 /// The loopback address this app's phone server listens on now, if it does.
@@ -930,6 +982,13 @@ pub fn listening_address() -> Option<SocketAddr> {
     access()
         .listening_port()
         .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+/// Runs `probe` with [`listening_address`] read now; the server neither starts nor stops until
+/// `probe` returns (it holds phone access's `ops`, which every start and stop holds).
+pub fn with_listening_address<R>(probe: impl FnOnce(Option<SocketAddr>) -> R) -> R {
+    let _one = lock(&access().ops);
+    probe(listening_address())
 }
 
 /// Starts phone access at boot when the owner left it on.
@@ -1538,6 +1597,30 @@ mod tests {
         assert!(policy.full_on_phone(&device.id));
         files.remove(&device.id).unwrap();
         assert!(!policy.full_on_phone(&device.id));
+    }
+
+    /// An id still listed as open after its account went (an older registry, or a removal the
+    /// settings missed) opens nothing.
+    #[test]
+    fn an_id_that_is_no_account_is_open_to_no_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec!["a".into(), "b".into()]));
+        let policy = AppPolicy::new(
+            files(dir.path()),
+            &PhoneChoices {
+                accounts: vec!["a".into(), "b".into()],
+                ..default_phone_settings()
+            },
+        )
+        .with_accounts({
+            let accounts = Arc::clone(&accounts);
+            move |id| lock(&accounts).iter().any(|a| a == id)
+        });
+        assert!(policy.account_on_phone("a"));
+        assert!(policy.account_on_phone("b"));
+        lock(&accounts).retain(|a| a != "b");
+        assert!(policy.account_on_phone("a"));
+        assert!(!policy.account_on_phone("b"));
     }
 
     /// Two changes of what is open to phones at once: the first reads the settings, the second
@@ -2315,6 +2398,46 @@ esac
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(access.listening_port(), None);
         assert!(!access.watching());
+        access.shutdown();
+        engine.shutdown();
+    }
+
+    /// The address file says what the server answers: `https://<name>` while it answers the
+    /// tailnet name, nothing while it answers loopback only, is off or has stopped.
+    #[cfg(unix)]
+    #[test]
+    fn the_address_file_holds_the_tailnet_address_only_while_the_server_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let file = dir.path().join("remote").join(PHONE_ADDRESS_FILE);
+        tailscale(&bin, &running(true), "{}");
+        let engine = engine(dir.path());
+        let (access, _, choices) = watched(dir.path(), &bin, &engine);
+        assert_eq!(access.answered_name().as_deref(), Some(NAME));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("https://{NAME}\n")
+        );
+        // Turned off: gone.
+        set_choices(&choices, |choices| choices.enabled = false);
+        access.reconcile(None);
+        assert!(!file.exists());
+        // Back on: there again; shutdown takes it away.
+        set_choices(&choices, |choices| choices.enabled = true);
+        access.reconcile(None);
+        assert!(file.exists());
+        access.shutdown();
+        assert!(!file.exists());
+
+        // Loopback only (Tailscale not connected): no file.
+        tailscale(
+            &bin,
+            &format!(r#"{{"BackendState": "Stopped", "Self": {{"DNSName": "{NAME}."}}}}"#),
+            "{}",
+        );
+        let (access, _, _choices) = watched(dir.path(), &bin, &engine);
+        assert!(access.listening_port().is_some());
+        assert!(!file.exists());
         access.shutdown();
         engine.shutdown();
     }

@@ -71,7 +71,7 @@ export function ContinueSessionDialog({
   onOpened,
 }: ContinueSessionDialogProps) {
   const { t, language } = useI18n();
-  const state = useContinueSession({ project, language, onOpened });
+  const state = useContinueSession({ project, onOpened });
   const listboxId = useId();
   const searchRef = useRef<HTMLInputElement | null>(null);
   const focus = useReturnFocus();

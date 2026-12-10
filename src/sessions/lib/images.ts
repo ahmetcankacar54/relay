@@ -244,8 +244,9 @@ function skipSubBlocks(b: Uint8Array, at: number): number | undefined {
 
 /**
  * GIF: the screen descriptor (the width and the height) and its colour table, then every block to
- * the trailer: extensions (a label, then sub-blocks) and pictures (a descriptor, a colour table,
- * an LZW code size of at most 11, then sub-blocks), each whole within the file. Anything else
+ * the trailer: extensions (a label, then sub-blocks) and pictures (a descriptor whose picture is
+ * not empty and lies within the screen, a colour table, an LZW code size of at most 11, then
+ * sub-blocks), each whole within the file: the engine's rules (crates/relay-agents/src/images.rs). Anything else
  * where a block should start, a file that ends before the trailer, or bytes after it, and it is
  * not read. Exactly one picture is a still image; more is an animation.
  */
@@ -272,6 +273,20 @@ function gifSize(b: Uint8Array): Size | undefined {
       at = next;
     } else if (block === 0x2c) {
       if (at + 9 >= b.length) return undefined;
+      // The picture lies within the screen, as the engine requires: its offset and its own
+      // size, from the descriptor, never reach past the width and height read above.
+      const left = b[at + 1] | (b[at + 2] << 8);
+      const top = b[at + 3] | (b[at + 4] << 8);
+      const ownWidth = b[at + 5] | (b[at + 6] << 8);
+      const ownHeight = b[at + 7] | (b[at + 8] << 8);
+      if (
+        ownWidth === 0 ||
+        ownHeight === 0 ||
+        left + ownWidth > width ||
+        top + ownHeight > height
+      ) {
+        return undefined;
+      }
       const local = b[at + 9];
       at += 10;
       if (local & 0x80) at += 3 * (1 << ((local & 0x07) + 1));

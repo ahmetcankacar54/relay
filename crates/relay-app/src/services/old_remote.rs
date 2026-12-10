@@ -19,9 +19,11 @@
 //!    once (through [`note`]), during the run of the app in which it is first asked for.
 //!
 //! When the launch agent cannot be stopped, the old server still answers, or the sessions cannot
-//! be brought in now (no engine, a file that cannot be read, a store that fails), nothing is
-//! recorded as done and the next start tries again. `launchctl` is only run when the launch
-//! agent's file exists; tests give a stand-in for it.
+//! be brought in now (no engine, a file that cannot be read, a store that fails, a record that
+//! cannot be written), nothing is recorded as done and the next start tries again; a record that
+//! says so (`waiting`, `pending`) keeps that the launch agent was removed, which the next start
+//! can no longer see, so Settings still says it. `launchctl` is only run when the launch agent's
+//! file exists; tests give a stand-in for it.
 
 use std::fs;
 use std::io::{self, Write};
@@ -169,6 +171,11 @@ pub struct Retired {
     /// the next start tries again. Settings says so once (`shown` carries over to each retry).
     #[serde(default)]
     pub waiting: bool,
+    /// Not done yet for another reason (no engine, the sessions could not be read or brought
+    /// in, the record could not be written): the next start tries again. Kept so Settings says
+    /// the launch agent was removed.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// What Settings → Phone access says once about the old server.
@@ -235,6 +242,18 @@ pub fn old_server_answers(remote: &Path, own: Option<SocketAddr>) -> bool {
     })
 }
 
+/// The record of a step that is to be tried again at the next start (`pending`), with what was
+/// done so far.
+fn pending(now: i64, launch_agent_removed: bool, before: Option<&Retired>) -> Retired {
+    Retired {
+        at: now,
+        launch_agent_removed,
+        shown: before.is_some_and(|record| record.shown),
+        pending: true,
+        ..Retired::default()
+    }
+}
+
 fn read_record(remote: &Path) -> Option<Retired> {
     serde_json::from_slice(&fs::read(remote.join(RECORD_FILE)).ok()?).ok()
 }
@@ -255,6 +274,9 @@ fn write_record(remote: &Path, record: &Retired) -> io::Result<()> {
     written
 }
 
+/// The probe of the old server's address, given this app's own phone address (if it listens).
+pub type OwnProbe<'a> = &'a dyn Fn(Option<SocketAddr>) -> bool;
+
 /// Where [`retire`] looks and what it is given.
 pub struct Retiring<'a> {
     /// Relay's `remote` folder.
@@ -262,8 +284,9 @@ pub struct Retiring<'a> {
     /// The launch agent to look for (none off macOS).
     pub agent: Option<&'a LaunchAgent>,
     pub engine: Option<&'a Engine>,
-    /// The address this app's own phone server listens on now, if it does.
-    pub own: Option<SocketAddr>,
+    /// Runs the probe it is given with the address this app's own phone server listens on, if it
+    /// does, read when the probe runs; the server neither starts nor stops until it returns.
+    pub with_own: &'a dyn Fn(OwnProbe<'_>) -> bool,
     /// Takes what went wrong without stopping the retirement (a move that failed).
     pub log: &'a dyn Fn(&str),
 }
@@ -273,7 +296,10 @@ pub struct Retiring<'a> {
 pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, String> {
     let remote = at.remote;
     let before = read_record(remote);
-    if let Some(record) = before.as_ref().filter(|record| !record.waiting) {
+    if let Some(record) = before
+        .as_ref()
+        .filter(|record| !record.waiting && !record.pending)
+    {
         return Ok(record.clone());
     }
     // First the server goes, so it no longer writes the file brought in below.
@@ -287,7 +313,8 @@ pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, S
         .as_ref()
         .is_some_and(|record| record.launch_agent_removed);
     // One started by hand has no launch agent: while it answers, it may still write the file.
-    if old_server_answers(remote, at.own) {
+    // This app's own address is read as the probe runs: its server may have started since.
+    if (at.with_own)(&|own| old_server_answers(remote, own)) {
         let waiting = Retired {
             at: now,
             launch_agent_removed,
@@ -296,6 +323,7 @@ pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, S
             // Said once, however many starts it takes.
             shown: before.as_ref().is_some_and(|record| record.shown),
             waiting: true,
+            pending: false,
         };
         write_record(remote, &waiting).map_err(|error| error.to_string())?;
         return Err(
@@ -303,16 +331,30 @@ pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, S
                 .to_owned(),
         );
     }
+    // Tried again at the next start, with the launch agent's removal kept (the next start finds
+    // its file gone); a record that cannot be written is logged.
+    let again = |why: String| -> Result<Retired, String> {
+        if let Err(error) =
+            write_record(remote, &pending(now, launch_agent_removed, before.as_ref()))
+        {
+            (at.log)(&format!(
+                "The old server's record could not be written: {error}"
+            ));
+        }
+        Err(why)
+    };
     let file = remote.join(SESSIONS_FILE);
     let (imported, skipped, read) = match fs::read_to_string(&file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (0, 0, false),
-        Err(error) => return Err(format!("The old sessions could not be read: {error}")),
+        Err(error) => return again(format!("The old sessions could not be read: {error}")),
         Ok(text) => {
-            let engine = at.engine.ok_or("The sessions engine is not running.")?;
-            let done = engine
-                .import_old_remote_sessions(&text)
-                .map_err(|error| error.to_string())?;
-            (done.imported, done.skipped, true)
+            let Some(engine) = at.engine else {
+                return again("The sessions engine is not running.".to_owned());
+            };
+            match engine.import_old_remote_sessions(&text) {
+                Ok(done) => (done.imported, done.skipped, true),
+                Err(error) => return again(error.to_string()),
+            }
         }
     };
     let record = Retired {
@@ -322,10 +364,13 @@ pub fn retire(at: &Retiring<'_>, now: i64, pause: Duration) -> Result<Retired, S
         skipped,
         shown: false,
         waiting: false,
+        pending: false,
     };
     // Recorded before the file is moved: once recorded, nothing reads the file again, wherever
     // it is; a record that could not be written leaves the file for the next start.
-    write_record(remote, &record).map_err(|error| error.to_string())?;
+    if let Err(error) = write_record(remote, &record) {
+        return again(error.to_string());
+    }
     if read {
         move_aside(remote, &file, at.log);
     }
@@ -421,7 +466,7 @@ pub fn start() {
                     remote: &remote,
                     agent: agent.as_ref(),
                     engine: engine.as_deref(),
-                    own: crate::services::phone::listening_address(),
+                    with_own: &|probe| crate::services::phone::with_listening_address(probe),
                     log: &log,
                 },
                 relay_core::clock::now_ms(),
@@ -553,7 +598,7 @@ mod tests {
                 remote: &self.remote,
                 agent,
                 engine,
-                own,
+                with_own: &|probe| probe(own),
                 log,
             };
             retire(&at, now, PAUSE)
@@ -603,6 +648,7 @@ mod tests {
                 skipped: 1,
                 shown: false,
                 waiting: false,
+                pending: false,
             }
         );
         // Stopped, then looked for, before its file went.
@@ -739,6 +785,7 @@ mod tests {
                 skipped: 1,
                 shown: false,
                 waiting: false,
+                pending: false,
             },
         )
         .unwrap();
@@ -875,6 +922,89 @@ mod tests {
         let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 8).unwrap();
         assert!(done.launch_agent_removed);
         assert_eq!(done.imported, 1);
+        rig.engine.shutdown();
+    }
+
+    /// This app's own phone server may start after the retirement began (while the launch agent
+    /// is stopped): its address is read when the probe runs, after the launch agent's steps, so
+    /// its listener on the old server's address is not taken for the old server.
+    #[test]
+    fn the_apps_own_address_is_read_when_the_probe_runs() {
+        let rig = rig();
+        fs::write(rig.remote.join(SESSIONS_FILE), old_sessions(&rig.project)).unwrap();
+        fs::write(&rig.agent.file, "<plist/>").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        fs::write(rig.remote.join(SERVING_FILE), address.to_string()).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let with_own = |probe: OwnProbe<'_>| {
+            asked.set(asked.get() + 1);
+            // The launch agent's steps are over by then.
+            assert!(!rig.agent.file.exists());
+            probe(Some(address))
+        };
+        let done = retire(
+            &Retiring {
+                remote: &rig.remote,
+                agent: Some(&rig.agent),
+                engine: Some(&rig.engine),
+                with_own: &with_own,
+                log: &|_| {},
+            },
+            7,
+            PAUSE,
+        )
+        .unwrap();
+        assert_eq!(asked.get(), 1);
+        assert_eq!((done.imported, done.waiting), (1, false));
+        assert!(done.launch_agent_removed);
+        drop(listener);
+        rig.engine.shutdown();
+    }
+
+    /// A start that removed the launch agent but could not bring the sessions in (no engine, a
+    /// file it cannot read, a record it cannot write) records that, so the next start, which finds
+    /// the file gone, still says the login item was removed, and tries the sessions again.
+    #[test]
+    fn a_removed_launch_agent_is_recorded_when_the_sessions_must_wait() {
+        let rig = rig();
+        let text = old_sessions(&rig.project);
+        fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
+        fs::write(&rig.agent.file, "<plist/>").unwrap();
+
+        // No engine yet.
+        let refused = rig.retire(Some(&rig.agent), None, 7).unwrap_err();
+        assert!(refused.contains("not running"), "{refused}");
+        assert!(!rig.agent.file.exists());
+        let record = read_record(&rig.remote).unwrap();
+        assert!(record.pending && record.launch_agent_removed && !record.waiting);
+        let run = AtomicBool::new(false);
+        assert_eq!(
+            note_in(&rig.remote, &run),
+            Some(OldServerNote {
+                launch_agent_removed: true,
+                imported: 0,
+                skipped: 0,
+                still_running: false,
+            })
+        );
+
+        // A file that cannot be read: still pending, the removal still kept.
+        fs::remove_file(rig.remote.join(SESSIONS_FILE)).unwrap();
+        fs::create_dir(rig.remote.join(SESSIONS_FILE)).unwrap();
+        assert!(rig.retire(Some(&rig.agent), Some(&rig.engine), 8).is_err());
+        let record = read_record(&rig.remote).unwrap();
+        assert!(record.pending && record.launch_agent_removed && record.shown);
+        fs::remove_dir(rig.remote.join(SESSIONS_FILE)).unwrap();
+        fs::write(rig.remote.join(SESSIONS_FILE), &text).unwrap();
+
+        // The next start brings them in, and the removal is said with them.
+        let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 9).unwrap();
+        assert!(done.launch_agent_removed && !done.pending);
+        assert_eq!(done.imported, 1);
+        let note = note_in(&rig.remote, &AtomicBool::new(false)).unwrap();
+        assert!(note.launch_agent_removed);
+        assert_eq!(note.imported, 1);
         rig.engine.shutdown();
     }
 

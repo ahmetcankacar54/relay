@@ -58,3 +58,43 @@ pub fn keep_phone_choices(before: &RelaySettings, next: &mut RelaySettings) {
     };
     next.phone = (phone != PhoneSettings::default()).then_some(phone);
 }
+
+/// The file in Relay's `remote` folder where the app keeps the address a phone opens
+/// (`https://<tailnet name>`) while its phone server answers that name, and none otherwise;
+/// `relay remote pair` builds its link from it. (Rust only: the page never reads it.)
+pub const PHONE_ADDRESS_FILE: &str = "phone-address";
+
+/// The address [`PHONE_ADDRESS_FILE`] holds, when its text is one: `https://` and a host name
+/// (letters, digits, dots and dashes), nothing else.
+pub fn phone_address(text: &str) -> Option<&str> {
+    let address = text.trim();
+    let host = address.strip_prefix("https://")?;
+    let plain = host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    (!host.is_empty() && plain && !host.starts_with(['.', '-'])).then_some(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::phone_address;
+
+    #[test]
+    fn only_an_https_host_name_is_a_phone_address() {
+        assert_eq!(
+            phone_address("https://mac.tail-1234.ts.net\n"),
+            Some("https://mac.tail-1234.ts.net")
+        );
+        for not in [
+            "",
+            "https://",
+            "http://mac.tail-1234.ts.net",
+            "https://mac.tail-1234.ts.net/pair",
+            "https://mac.tail-1234.ts.net:8443",
+            "https://.example",
+            "https://user@mac.example",
+        ] {
+            assert_eq!(phone_address(not), None, "{not}");
+        }
+    }
+}

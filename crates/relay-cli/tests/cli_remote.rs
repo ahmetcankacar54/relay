@@ -9,11 +9,15 @@ use relay_agents::devices::DeviceFiles;
 use relay_core::process_lock::LockBy;
 
 const MOVED: &str = "relay: Phone access is now a switch in Relay’s Settings: open Relay, then Settings → Phone access.";
+const LOOPBACK_ONLY: &str = "This link opens on this Mac only. To pair a phone, turn on Settings → Phone access in Relay with Tailscale connected, then run this again.";
 
+/// Runs `relay` on the data folder `home`, with `HOME` its parent: `remote uninstall` never
+/// sees the login items of the account running the tests.
 fn relay(home: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_relay"))
         .args(args)
         .env("RELAY_HOME", home)
+        .env("HOME", home.parent().unwrap())
         .env("RELAY_LANG", "en")
         .output()
         .unwrap();
@@ -62,6 +66,7 @@ fn the_old_server_s_commands_print_one_line_and_touch_nothing() {
     let out = Command::new(env!("CARGO_BIN_EXE_relay"))
         .args(["remote", "start"])
         .env("RELAY_HOME", &home)
+        .env("HOME", temp.path())
         .env("RELAY_LANG", "tr")
         .output()
         .unwrap();
@@ -85,20 +90,50 @@ fn pair_devices_and_revoke_work_on_the_files_the_app_shares() {
     let home = temp.path().join("Relay");
     std::fs::create_dir_all(&home).unwrap();
 
-    // The link is the app's address on this Mac (its port unless the command names another).
+    // While the app does not serve phones on its tailnet name, the link is its address on this
+    // Mac (its port unless the command names another), said to work on this Mac only.
     let (code, out, err) = relay(&home, &["remote", "pair"]);
     assert_eq!(code, 0, "{err}");
-    let link = out.trim().rsplit(' ').next().unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    let link = lines[0].rsplit(' ').next().unwrap();
     let code_part = link
         .strip_prefix("http://127.0.0.1:8318/pair#")
         .unwrap_or_else(|| panic!("{out}"));
     assert_eq!(code_part.len(), 20);
+    assert_eq!(lines[1], LOOPBACK_ONLY);
     let (_, out, _) = relay(&home, &["remote", "pair", "--port", "9001"]);
     assert!(out.contains("http://127.0.0.1:9001/pair#"), "{out}");
+    assert!(!out.contains(LOOPBACK_ONLY), "{out}");
+
+    // While it does, the link is the one the app gives: its https address.
+    std::fs::write(
+        home.join("remote").join("phone-address"),
+        "https://mac.tail-1234.ts.net\n",
+    )
+    .unwrap();
+    let (code, out, _) = relay(&home, &["remote", "pair"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.trim()
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .starts_with("https://mac.tail-1234.ts.net/pair#"),
+        "{out}"
+    );
+    assert_eq!(out.lines().count(), 1, "{out}");
+    // A named address still wins, and a file that is not an address is not used.
+    let (_, out, _) = relay(&home, &["remote", "pair", "--host", "localhost"]);
+    assert!(out.contains("http://localhost:8318/pair#"), "{out}");
+    std::fs::write(home.join("remote").join("phone-address"), "http://x\n").unwrap();
+    let (_, out, _) = relay(&home, &["remote", "pair"]);
+    assert!(out.contains("http://127.0.0.1:8318/pair#"), "{out}");
+    std::fs::remove_file(home.join("remote").join("phone-address")).unwrap();
 
     // The newest code pairs a device through the files the app reads.
     let files = DeviceFiles::new(home.join("remote"), LockBy::App);
-    let code = out.trim().rsplit('#').next().unwrap();
+    let code = out.lines().next().unwrap().rsplit('#').next().unwrap();
     let paired = files
         .pair(code, "Phone", relay_core::clock::now_ms(), None, None)
         .unwrap()

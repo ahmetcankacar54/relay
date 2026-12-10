@@ -1,5 +1,6 @@
 import type { Project, Thread, ThreadState } from "../../../shared/sessions";
 import type { T } from "@/data/i18n";
+import { foldForSearch } from "./search-fold";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -33,16 +34,16 @@ export function sortThreads(threads: readonly Thread[]): Thread[] {
   });
 }
 
+/** The threads whose title (or `untitled`) holds `query`, compared as the engine compares. */
 export function filterThreads(
   threads: readonly Thread[],
   query: string,
   untitled: string,
-  locale: string,
 ): Thread[] {
-  const needle = query.trim().toLocaleLowerCase(locale);
+  const needle = foldForSearch(query.trim());
   if (!needle) return [...threads];
   return threads.filter((thread) =>
-    (thread.title || untitled).toLocaleLowerCase(locale).includes(needle),
+    foldForSearch(thread.title || untitled).includes(needle),
   );
 }
 
@@ -64,10 +65,9 @@ export function groupThreads(
   threads: readonly Thread[],
   query: string,
   untitled: string,
-  locale: string,
 ): GroupedThreads {
   const searching = query.trim().length > 0;
-  const filtered = filterThreads(threads, query, untitled, locale);
+  const filtered = filterThreads(threads, query, untitled);
   const pinned = sortThreads(filtered.filter((thread) => thread.pinned));
 
   const groups: ProjectThreadGroup[] = [];

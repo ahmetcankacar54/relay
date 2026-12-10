@@ -176,7 +176,7 @@ fn backup_golden() {
 }
 
 /// The TS registry opens in the Rust Store as schema 8 with its accounts, and a Rust write of it
-/// reads back through the same schema.
+/// reads back through this build's schema.
 #[test]
 fn a_ts_state_json_opens_in_the_rust_store_and_its_rust_rewrite_reads_back() {
     let root = tempfile::tempdir().unwrap();
@@ -186,7 +186,7 @@ fn a_ts_state_json_opens_in_the_rust_store_and_its_rust_rewrite_reads_back() {
     )
     .unwrap();
     let store = Store::open(root.path(), StoreOptions::cli()).unwrap();
-    assert_eq!(store.file_schema(), STATE_SCHEMA);
+    assert_eq!(store.file_schema(), 8);
     let names: Vec<String> = store.state().accounts.into_iter().map(|a| a.name).collect();
     assert_eq!(names, ["Personal", "Work", "Codex"]);
     let before = store.state();

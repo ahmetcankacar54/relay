@@ -130,8 +130,8 @@ export function ThreadList({
 
   const untitled = t("sessions.untitled");
   const grouped = useMemo(
-    () => groupThreads(projects, listThreads, query, untitled, language),
-    [projects, listThreads, query, untitled, language],
+    () => groupThreads(projects, listThreads, query, untitled),
+    [projects, listThreads, query, untitled],
   );
   /** Up and Down walk the thread rows, then the message rows under them. */
   const rowKeys = useMemo(

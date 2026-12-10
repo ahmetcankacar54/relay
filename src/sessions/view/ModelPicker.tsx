@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { filterModels, findModelById, resolveModelState } from "../lib/pickers";
+import { searchMatches } from "../lib/search-fold";
 import type { ModelsCacheEntry } from "../store";
 import { agentLabel } from "./labels";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
@@ -55,7 +56,7 @@ export function ModelPickerContent({
   onRequestModels,
   onSelect,
 }: ModelPickerContentProps) {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const listboxId = useId();
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [viewedAgent, setViewedAgent] = useState<Agent>(selectedAgent);
@@ -136,20 +137,17 @@ export function ModelPickerContent({
   const rows: ModelOptionRow[] = useMemo(() => {
     if (!isViewedAvailable || viewedEntry?.status !== "ready") return [];
     const list: ModelOptionRow[] = [];
-    const needle = search.trim().toLocaleLowerCase(language);
+    const needle = search.trim();
 
     if (
       isViewingSelectedAgent &&
       selectedState.isMissingModel &&
       selectedModelId
     ) {
-      const notInListText = t("sessions.modelNotInList").toLocaleLowerCase(
-        language,
-      );
       if (
         !needle ||
-        selectedModelId.toLocaleLowerCase(language).includes(needle) ||
-        notInListText.includes(needle)
+        searchMatches(selectedModelId, needle) ||
+        searchMatches(t("sessions.modelNotInList"), needle)
       ) {
         list.push({
           key: `missing:${selectedModelId}`,
@@ -168,8 +166,8 @@ export function ModelPickerContent({
       : t("sessions.defaultModelNote");
     if (
       !needle ||
-      defaultLabel.toLocaleLowerCase(language).includes(needle) ||
-      "default".includes(needle)
+      searchMatches(defaultLabel, needle) ||
+      searchMatches("default", needle)
     ) {
       list.push({
         key: "__default__",
@@ -185,7 +183,7 @@ export function ModelPickerContent({
       ? findModelById(viewedModels, selectedModelId)?.model.id
       : undefined;
 
-    for (const model of filterModels(viewedModels, search, language)) {
+    for (const model of filterModels(viewedModels, search)) {
       list.push({
         key: model.id,
         kind: "model",
@@ -203,7 +201,6 @@ export function ModelPickerContent({
     viewedEntry?.status,
     viewedModels,
     search,
-    language,
     isViewingSelectedAgent,
     selectedState.isMissingModel,
     selectedModelId,

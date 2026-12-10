@@ -238,7 +238,11 @@ export function usedText(used: number, language: Locale, t: T): string {
   return used >= 100 ? t("common.full") : formatUsed(used, language);
 }
 
-/** "Renews at 14:00" within a day, "Renews Thursday" beyond; nothing once it has passed. */
+/**
+ * "Renews at 14:00" within a day, "Renews Thursday" beyond, and "Renews December 17" when a
+ * weekday alone would read as this week's: the renewal falls on today's weekday (not today), or
+ * is 6 days or more away. Nothing once it has passed.
+ */
 export function renewText(
   resetsAt: number | undefined,
   now: number,
@@ -256,9 +260,21 @@ export function renewText(
       timeLocative: clockLocative(clock),
     });
   }
+  const renews = new Date(resetsAt);
+  const today = new Date(now);
+  const sameWeekday =
+    renews.getDay() === today.getDay() &&
+    renews.toDateString() !== today.toDateString();
+  if (sameWeekday || resetsAt - now >= 6 * 86_400_000) {
+    const date = new Intl.DateTimeFormat(FORMAT_LOCALE[language], {
+      month: "long",
+      day: "numeric",
+    }).format(renews);
+    return t("sessions.limits.renewsOnDate", { date });
+  }
   const day = new Intl.DateTimeFormat(FORMAT_LOCALE[language], {
     weekday: "long",
-  }).format(new Date(resetsAt));
+  }).format(renews);
   return t("sessions.limits.renewsOn", { day });
 }
 

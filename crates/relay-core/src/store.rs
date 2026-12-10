@@ -47,9 +47,11 @@ use crate::shared::types::{
     default_settings,
 };
 
-/// The registry layout this build writes (see the TS for each bump). A file without the field
-/// was written before 0.12 and counts as 1.
-pub const STATE_SCHEMA: i64 = 8;
+/// The registry layout this build writes (see the TS for bumps up to 8). A file without the field
+/// was written before 0.12 and counts as 1. 9 added `settings.sessions`, `settings.phone`, the
+/// session events of `remoteNotify.events` and `remoteNotify.sessionTitleProjects`: a schema-8
+/// build parses strictly, so it reads a 9 file through its newer-schema path and never writes it.
+pub const STATE_SCHEMA: i64 = 9;
 /// A new install starts with "same-group"; a saved registry that never wrote the mode shared
 /// across all accounts, and keeps doing so.
 const SAVED_WITHOUT_HISTORY_MODE: &str = "all";

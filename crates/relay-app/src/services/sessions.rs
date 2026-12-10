@@ -48,8 +48,8 @@ const MAX_BATCH: usize = 256;
 struct Running {
     engine: Arc<Engine>,
     forwarder: Option<JoinHandle<()>>,
-    /// How a provider is built again when its CLI path changes; `None` with
-    /// `RELAY_SESSIONS_FAKE`, whose fake providers stay.
+    /// How a provider is built again when its CLI changes; `None` with `RELAY_SESSIONS_FAKE`,
+    /// whose fake providers stay.
     source: Option<ProviderSource>,
 }
 
@@ -62,28 +62,81 @@ pub const CLI_AGENTS: [Agent; 2] = [Agent::Codex, Agent::Antigravity];
 /// At most one `--version` read per CLI at a time (in [`CLI_AGENTS`] order).
 static VERSION_READS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 
-/// What the engine's providers are built from, besides the chosen Codex and Antigravity paths.
+/// The CLIs the owner chose: Claude Code's file (`executable`) and the Codex and Antigravity
+/// paths of the Sessions settings. Read from the registry for each build, never kept from start.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CliChoices {
+    claude: Option<String>,
+    paths: SessionCliPaths,
+}
+
+impl CliChoices {
+    fn of(state: &relay_core::store::State) -> CliChoices {
+        CliChoices {
+            claude: state.executable.clone(),
+            paths: session_settings(state.settings.sessions.as_ref()).cli_paths,
+        }
+    }
+
+    /// As the registry is now.
+    fn now() -> CliChoices {
+        STATE.service().store.with_state(CliChoices::of)
+    }
+}
+
+/// What the engine's providers are built from, besides the CLIs chosen ([`CliChoices`]), and the
+/// CLI each provider was built with (shared by every copy).
 #[derive(Clone)]
 struct ProviderSource {
     env: Env,
     accounts: Arc<dyn Accounts>,
     approver: Option<PathBuf>,
-    claude_executable: Option<String>,
+    /// The file each agent's provider runs, as found when it was built; `None`: it has none.
+    built: Arc<Mutex<HashMap<Agent, Option<PathBuf>>>>,
 }
 
 impl ProviderSource {
-    fn options(&self, paths: &SessionCliPaths) -> InstalledOptions {
-        InstalledOptions {
-            accounts: Arc::clone(&self.accounts),
-            approver: self.approver.clone(),
-            claude_executable: self.claude_executable.clone(),
-            codex_executable: paths.codex.clone(),
-            antigravity_executable: paths.antigravity.clone(),
+    fn new(env: Env, accounts: Arc<dyn Accounts>, approver: Option<PathBuf>) -> ProviderSource {
+        ProviderSource {
+            env,
+            accounts,
+            approver,
+            built: Arc::default(),
         }
     }
 
-    fn provider(&self, agent: Agent, paths: &SessionCliPaths) -> Option<Arc<dyn Provider>> {
-        installed_agent(&self.env, agent, &self.options(paths))
+    fn options(&self, choices: &CliChoices) -> InstalledOptions {
+        InstalledOptions {
+            accounts: Arc::clone(&self.accounts),
+            approver: self.approver.clone(),
+            claude_executable: choices.claude.clone(),
+            codex_executable: choices.paths.codex.clone(),
+            antigravity_executable: choices.paths.antigravity.clone(),
+        }
+    }
+
+    /// The file `agent`'s CLI is found at now with `choices` (starts nothing).
+    fn found(&self, agent: Agent, choices: &CliChoices) -> Option<PathBuf> {
+        find_agent_executable(&self.env, agent, self.options(choices).chosen(agent))
+    }
+
+    /// Builds `agent`'s provider from `choices`, noting the CLI it runs.
+    fn provider(&self, agent: Agent, choices: &CliChoices) -> Option<Arc<dyn Provider>> {
+        let found = self.found(agent, choices);
+        let provider = installed_agent(&self.env, agent, &self.options(choices));
+        lock(&self.built).insert(agent, provider.as_ref().and(found));
+        provider
+    }
+
+    /// The CLI `agent`'s provider was last built with; `None` when it has none.
+    fn runs(&self, agent: Agent) -> Option<PathBuf> {
+        lock(&self.built).get(&agent).cloned().flatten()
+    }
+
+    /// Whether the CLI found for `agent` now is not the one its provider runs: another file, one
+    /// it had none of, or none where it had one.
+    fn changed(&self, agent: Agent, choices: &CliChoices) -> bool {
+        self.found(agent, choices) != self.runs(agent)
     }
 }
 
@@ -124,12 +177,15 @@ fn dev_approver_beside(exe_path: &Path) -> Option<PathBuf> {
 fn build_providers(
     fake: bool,
     source: &ProviderSource,
-    paths: &SessionCliPaths,
+    choices: &CliChoices,
 ) -> HashMap<Agent, Arc<dyn Provider>> {
     if fake {
         return relay_agents::providers::fake(FAKE_STEP);
     }
-    relay_agents::providers::installed(&source.env, source.options(paths))
+    [Agent::Claude, Agent::Codex, Agent::Antigravity]
+        .into_iter()
+        .filter_map(|agent| Some((agent, source.provider(agent, choices)?)))
+        .collect()
 }
 
 /// Accounts exposed to the sessions engine from Relay's saved account store.
@@ -254,17 +310,15 @@ fn open_engine_with_env(
     approver: Option<PathBuf>,
     claude_executable: Option<String>,
 ) -> Result<Arc<Engine>, String> {
-    let source = ProviderSource {
-        env: env.clone(),
-        accounts,
-        approver,
-        claude_executable,
-    };
+    let source = ProviderSource::new(env.clone(), accounts, approver);
     open_engine_from(
         dir,
         fake,
         &source,
-        &SessionCliPaths::default(),
+        &CliChoices {
+            claude: claude_executable,
+            paths: SessionCliPaths::default(),
+        },
         Arc::new(relay_agents::engine::DefaultPolicy),
     )
 }
@@ -274,11 +328,11 @@ fn open_engine_from(
     dir: &Path,
     fake: bool,
     source: &ProviderSource,
-    paths: &SessionCliPaths,
+    choices: &CliChoices,
     policy: Arc<dyn Policy>,
 ) -> Result<Arc<Engine>, String> {
     let store = Store::open(dir, LockBy::App).map_err(|error| error.to_string())?;
-    let providers = build_providers(fake, source, paths);
+    let providers = build_providers(fake, source, choices);
     Engine::with_policy_and_accounts(store, providers, policy, Arc::clone(&source.accounts))
         .map_err(|error| error.to_string())
 }
@@ -441,21 +495,16 @@ pub fn start() {
             .with_usage(Arc::new(AppUsage)),
     );
     let approver = resolve_approver(STATE.paths().as_ref());
-    let (claude_executable, choices) = STATE.service().store.with_state(|state| {
+    let (clis, choices) = STATE.service().store.with_state(|state| {
         (
-            state.executable.clone(),
+            CliChoices::of(state),
             session_settings(state.settings.sessions.as_ref()),
         )
     });
-    let source = ProviderSource {
-        env: std::env::vars().collect(),
-        accounts,
-        approver,
-        claude_executable,
-    };
+    let source = ProviderSource::new(std::env::vars().collect(), accounts, approver);
     let fake = fake_enabled();
     let policy: Arc<dyn Policy> = crate::services::phone::policy();
-    let engine = match open_engine_from(&dir, fake, &source, &choices.cli_paths, policy) {
+    let engine = match open_engine_from(&dir, fake, &source, &clis, policy) {
         Ok(engine) => engine,
         Err(error) => {
             crate::services::errors::record_main_error("sessions", &error);
@@ -517,11 +566,16 @@ pub fn shutdown() {
 /// effect at once. (A patch never changes a CLI path: only [`set_cli_path`] does, and it swaps the
 /// provider itself.)
 pub fn settings_changed(before: &RelaySettings, after: &RelaySettings) {
-    let was = session_settings(before.sessions.as_ref());
-    let now = session_settings(after.sessions.as_ref());
-    if was.keep_awake != now.keep_awake {
-        keep_awake::set_enabled(now.keep_awake);
+    if let Some(on) = keep_awake_after(before, after) {
+        keep_awake::set_enabled(on);
     }
+}
+
+/// "Keep this Mac awake while an agent works" as `after` has it, when it is not as `before` had it.
+pub fn keep_awake_after(before: &RelaySettings, after: &RelaySettings) -> Option<bool> {
+    let was = session_settings(before.sessions.as_ref()).keep_awake;
+    let now = session_settings(after.sessions.as_ref()).keep_awake;
+    (was != now).then_some(now)
 }
 
 fn chosen_path(paths: &SessionCliPaths, agent: Agent) -> Option<&str> {
@@ -533,32 +587,69 @@ fn chosen_path(paths: &SessionCliPaths, agent: Agent) -> Option<&str> {
     .filter(|path| !path.is_empty())
 }
 
-/// Gives `agent` the provider `paths` choose for it, for its future turns (a running turn ends on
-/// the one it started with). Without a source (the fake providers of `RELAY_SESSIONS_FAKE`)
+/// Gives `agent` the provider `choices` choose for it, for its future turns (a running turn ends
+/// on the one it started with). Without a source (the fake providers of `RELAY_SESSIONS_FAKE`)
 /// nothing is touched.
 fn swap_provider(
     engine: &Engine,
     source: Option<&ProviderSource>,
     agent: Agent,
-    paths: &SessionCliPaths,
+    choices: &CliChoices,
 ) {
     if let Some(source) = source {
-        engine.set_provider(agent, source.provider(agent, paths));
+        engine.set_provider(agent, source.provider(agent, choices));
     }
 }
 
-/// Swaps the running engine's provider for `agent` to the path saved now (a later choice may
-/// have been saved before this one got here), one swap at a time.
-fn swap_running(agent: Agent) {
-    let Some((engine, source)) = lock(&SESSIONS)
+/// Builds `agent`'s provider again when the CLI found for it now is not the one it runs; true
+/// when it did. Without a source nothing is touched.
+fn refresh_provider(
+    engine: &Engine,
+    source: Option<&ProviderSource>,
+    agent: Agent,
+    choices: &CliChoices,
+) -> bool {
+    let Some(source) = source.filter(|source| source.changed(agent, choices)) else {
+        return false;
+    };
+    swap_provider(engine, Some(source), agent, choices);
+    true
+}
+
+/// The running engine and how its providers are built, while it runs.
+fn running_source() -> Option<(Arc<Engine>, Option<ProviderSource>)> {
+    lock(&SESSIONS)
         .as_ref()
         .map(|running| (Arc::clone(&running.engine), running.source.clone()))
-    else {
+}
+
+/// Swaps the running engine's provider for `agent` to the CLI saved now (a later choice may
+/// have been saved before this one got here), one swap at a time.
+fn swap_running(agent: Agent) {
+    let Some((engine, source)) = running_source() else {
         return;
     };
     let _one_at_a_time = lock(&SWAPS);
-    let paths = session_settings(STATE.settings().sessions.as_ref()).cli_paths;
-    swap_provider(&engine, source.as_ref(), agent, &paths);
+    swap_provider(&engine, source.as_ref(), agent, &CliChoices::now());
+}
+
+/// Builds the running engine's provider again for each of `agents` whose CLI found now is not
+/// the one it runs (installed, moved or removed since), one swap at a time.
+fn refresh_running(agents: &[Agent]) {
+    let Some((engine, source)) = running_source() else {
+        return;
+    };
+    let _one_at_a_time = lock(&SWAPS);
+    let choices = CliChoices::now();
+    for agent in agents {
+        refresh_provider(&engine, source.as_ref(), *agent, &choices);
+    }
+}
+
+/// Claude Code's chosen file changed (Settings, "Choose…"): its provider is built again from
+/// it, for the turns that start from now.
+pub fn claude_path_changed() {
+    swap_running(Agent::Claude);
 }
 
 fn wire_name(agent: Agent) -> String {
@@ -612,9 +703,11 @@ fn cli_info_for(env: &Env, paths: &SessionCliPaths, wait: Duration) -> Value {
     Value::Object(answer)
 }
 
-/// `sessions:cli-info`: Codex and Antigravity as they are now. Their versions are read only
-/// here, never when Relay starts.
+/// `sessions:cli-info` ("Check again"): Codex and Antigravity as they are now. Their versions
+/// are read only here, never when Relay starts. A CLI found now that is not the one the engine
+/// runs (or one it had none of) has its provider built again first.
 pub fn cli_info() -> Value {
+    refresh_running(&CLI_AGENTS);
     let env: Env = std::env::vars().collect();
     let paths = session_settings(STATE.settings().sessions.as_ref()).cli_paths;
     cli_info_for(&env, &paths, VERSION_WAIT)
@@ -1572,11 +1665,13 @@ mod tests {
     }
 
     fn source(env: Env) -> ProviderSource {
-        ProviderSource {
-            env,
-            accounts: no_accounts(),
-            approver: None,
-            claude_executable: None,
+        ProviderSource::new(env, no_accounts(), None)
+    }
+
+    fn paths_only(paths: SessionCliPaths) -> CliChoices {
+        CliChoices {
+            claude: None,
+            paths,
         }
     }
 
@@ -1763,7 +1858,7 @@ mod tests {
             &dir.path().join("sessions"),
             false,
             &source,
-            &SessionCliPaths::default(),
+            &CliChoices::default(),
             Arc::new(relay_agents::engine::DefaultPolicy),
         )
         .unwrap();
@@ -1810,7 +1905,7 @@ mod tests {
         // As `set_cli_path` swaps once it has saved.
         let swap = |settings: &RelaySettings| {
             let paths = session_settings(settings.sessions.as_ref()).cli_paths;
-            swap_provider(&engine, Some(&source), Agent::Codex, &paths);
+            swap_provider(&engine, Some(&source), Agent::Codex, &paths_only(paths));
         };
         swap(&after);
         assert!(available(&engine, "codex"));
@@ -1847,6 +1942,110 @@ mod tests {
         engine.shutdown();
     }
 
+    /// "Check again" builds a provider again only when the CLI found now is not the one it runs;
+    /// Claude Code's chosen file is read at each build, never kept from start. (Chosen paths: a
+    /// CLI found on this Mac's own folders would make the test depend on what is installed.)
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_installed_moved_or_removed_since_start_is_built_again_and_claudes_file_is_read_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let log = dir.path().join("runs");
+        let env = Env::from([
+            (
+                "HOME".to_owned(),
+                dir.path().join("home").to_string_lossy().into_owned(),
+            ),
+            ("PATH".to_owned(), "/bin:/usr/bin".to_owned()),
+        ]);
+        let source = source(env);
+        let codex_at = |name: &str| CliChoices {
+            paths: SessionCliPaths {
+                codex: Some(chosen.join(name).to_string_lossy().into_owned()),
+                antigravity: None,
+            },
+            ..CliChoices::default()
+        };
+        let choices = codex_at("codex");
+        let engine = open_engine_from(
+            &dir.path().join("sessions"),
+            false,
+            &source,
+            &choices,
+            Arc::new(relay_agents::engine::DefaultPolicy),
+        )
+        .unwrap();
+        let sub = engine.subscribe(Caller::Desktop);
+        let agents_changed = || {
+            std::iter::from_fn(|| sub.try_recv().ok())
+                .any(|env| env.op == relay_agents::model::Op::AgentsChanged)
+        };
+        assert!(!available(&engine, "codex"));
+        assert_eq!(source.runs(Agent::Codex), None);
+        // Still not there: nothing is built.
+        assert!(!refresh_provider(
+            &engine,
+            Some(&source),
+            Agent::Codex,
+            &choices
+        ));
+
+        // Installed after Relay started: built on "Check again".
+        stand_in(&chosen, "codex", &log, "exit 0");
+        assert!(refresh_provider(
+            &engine,
+            Some(&source),
+            Agent::Codex,
+            &choices
+        ));
+        assert!(available(&engine, "codex"));
+        assert!(source.runs(Agent::Codex).unwrap().ends_with("chosen/codex"));
+        assert!(agents_changed());
+        // The same CLI again: left as it is.
+        assert!(!refresh_provider(
+            &engine,
+            Some(&source),
+            Agent::Codex,
+            &choices
+        ));
+        assert!(!agents_changed());
+
+        // Another file than the one it runs: built from it.
+        stand_in(&chosen, "codex-two", &log, "exit 0");
+        let two = codex_at("codex-two");
+        assert!(refresh_provider(&engine, Some(&source), Agent::Codex, &two));
+        assert!(
+            source
+                .runs(Agent::Codex)
+                .unwrap()
+                .ends_with("chosen/codex-two")
+        );
+
+        // Gone: the agent has none.
+        std::fs::remove_file(chosen.join("codex-two")).unwrap();
+        assert!(refresh_provider(&engine, Some(&source), Agent::Codex, &two));
+        assert!(!available(&engine, "codex"));
+        assert_eq!(source.runs(Agent::Codex), None);
+
+        // Claude Code: each build takes the file chosen then.
+        let one = stand_in(&chosen, "claude", &log, "exit 0");
+        let other = stand_in(&chosen, "claude-two", &log, "exit 0");
+        for file in [&one, &other] {
+            let choices = CliChoices {
+                claude: Some(file.to_string_lossy().into_owned()),
+                ..CliChoices::default()
+            };
+            assert!(source.changed(Agent::Claude, &choices));
+            swap_provider(&engine, Some(&source), Agent::Claude, &choices);
+            assert_eq!(source.runs(Agent::Claude).as_ref(), Some(file));
+            assert!(available(&engine, "claude"));
+            assert!(!source.changed(Agent::Claude, &choices));
+        }
+        assert!(runs(&log).is_empty(), "nothing was run: {:?}", runs(&log));
+        engine.shutdown();
+    }
+
     #[test]
     fn with_the_fake_providers_a_path_change_leaves_them_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1857,7 +2056,13 @@ mod tests {
             antigravity: Some("/nowhere/agy".to_owned()),
         };
         for agent in CLI_AGENTS {
-            swap_provider(&engine, None, agent, &paths);
+            swap_provider(&engine, None, agent, &paths_only(paths.clone()));
+            assert!(!refresh_provider(
+                &engine,
+                None,
+                agent,
+                &paths_only(paths.clone())
+            ));
         }
         assert!(available(&engine, "codex"));
         assert!(available(&engine, "antigravity"));

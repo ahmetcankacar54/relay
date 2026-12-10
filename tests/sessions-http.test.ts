@@ -11,6 +11,7 @@ import {
   STREAM_IDLE_TIMEOUT_MS,
   VISIBLE_STALE_MS,
   createHttpClient,
+  createSseParser,
   nextReconnectDelay,
   pairDevice,
 } from "../src/sessions/client/http";
@@ -1616,4 +1617,61 @@ test("pairing posts the code and the name in the body with the marker, and a ref
   } finally {
     await server.close();
   }
+});
+
+test("the stream parser reads a multi-megabyte data line in small chunks in bounded time", () => {
+  const events: Array<[string, string]> = [];
+  const parser = createSseParser({
+    onEvent: (type, data) => events.push([type, data]),
+    onComment: () => {},
+  });
+  const data = "x".repeat(4 * 1024 * 1024);
+  const text = `event: batch\ndata: ${data}\n\n`;
+  const started = performance.now();
+  for (let at = 0; at < text.length; at += 1024) {
+    parser.push(text.slice(at, at + 1024), false);
+  }
+  const took = performance.now() - started;
+  assert.equal(events.length, 1);
+  assert.equal(events[0][0], "batch");
+  assert.equal(events[0][1].length, data.length);
+  // Scanning the whole buffered line again for each chunk takes far longer than this.
+  assert.ok(took < 2_000, `${took} ms`);
+});
+
+test("the stream parser takes line ends split across chunks, CRLF included", () => {
+  const events: Array<[string, string]> = [];
+  let comments = 0;
+  const parser = createSseParser({
+    onEvent: (type, data) => events.push([type, data]),
+    onComment: () => {
+      comments += 1;
+    },
+  });
+  // "\r" ends one chunk and "\n" starts the next (an empty chunk between): one line end.
+  for (const chunk of [
+    "data: a\r",
+    "\ndata: b\r",
+    "",
+    "\n\r",
+    "\n",
+    ": ping\r\n",
+    "\r\n",
+  ]) {
+    parser.push(chunk, false);
+  }
+  assert.deepEqual(events, [["", "a\nb"]]);
+  assert.equal(comments, 1);
+  // A lone "\r" ends a line too, and a line split anywhere is joined once.
+  parser.push("da", false);
+  parser.push("ta: c", false);
+  parser.push("\r\r", false);
+  assert.deepEqual(events, [
+    ["", "a\nb"],
+    ["", "c"],
+  ]);
+  // A line the stream ended in the middle of is dropped.
+  parser.push("data: d", true);
+  parser.push("\n\n", false);
+  assert.equal(events.length, 2);
 });

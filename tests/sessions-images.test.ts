@@ -201,6 +201,36 @@ test("an image is taken only when its whole structure reads, as the engine reads
   // descriptor (10).
   badCodeSize[13 + 8 + 10] = 12;
   assert.deepEqual(check(badCodeSize), unreadable);
+  // The picture's descriptor, as the engine reads it: empty, or reaching off the screen, and the
+  // file is refused here as there. Its left, top, width and height follow the 0x2c at 13 + 8.
+  const descriptor = 13 + 8;
+  const withPicture = (at: number, value: number) => {
+    const bytes = still.slice();
+    bytes[descriptor + at] = value & 0xff;
+    bytes[descriptor + at + 1] = value >> 8;
+    return bytes;
+  };
+  assert.deepEqual(check(withPicture(5, 0)), unreadable, "no width");
+  assert.deepEqual(check(withPicture(7, 0)), unreadable, "no height");
+  assert.deepEqual(
+    check(withPicture(5, 31)),
+    unreadable,
+    "wider than the screen",
+  );
+  assert.deepEqual(
+    check(withPicture(7, 21)),
+    unreadable,
+    "taller than the screen",
+  );
+  assert.deepEqual(
+    check(withPicture(1, 1)),
+    unreadable,
+    "pushed off to the right",
+  );
+  assert.deepEqual(check(withPicture(3, 1)), unreadable, "pushed off below");
+  const inside = withPicture(5, 10);
+  inside.set([20, 0, 0, 0], descriptor + 1);
+  assert.deepEqual(kind(inside), ["gif", 30, 20], "a smaller picture inside");
 
   // PNG: IHDR first, an IDAT, IEND last with nothing after it; acTL makes it animated.
   const picture = png(40, 10);

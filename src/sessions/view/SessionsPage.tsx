@@ -58,7 +58,7 @@ export interface ThreadRequest {
 }
 
 function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
   const projects = useSessions((s) => s.projects);
@@ -90,8 +90,8 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
   const untitled = t("sessions.untitled");
   const grouped = useMemo(
-    () => groupThreads(projects, threads, search, untitled, language),
-    [projects, threads, search, untitled, language],
+    () => groupThreads(projects, threads, search, untitled),
+    [projects, threads, search, untitled],
   );
 
   const activeThread = openThreadId
@@ -144,8 +144,8 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   // Archiving the open thread while archived threads are hidden moves the page to the next thread
   // in the list (the one before it when it was last), or to a new session when none is left.
   const listOrder = useMemo(
-    () => groupThreads(projects, threads, "", untitled, language).orderedIds,
-    [projects, threads, untitled, language],
+    () => groupThreads(projects, threads, "", untitled).orderedIds,
+    [projects, threads, untitled],
   );
   const lastOrderRef = useRef<string[]>(listOrder);
   useEffect(() => {

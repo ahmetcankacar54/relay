@@ -5,6 +5,7 @@ import type {
   Project,
   Thread,
 } from "../../../shared/sessions";
+import { foldForSearch } from "../lib/search-fold";
 import { useSessionsStore } from "../store";
 
 export type ContinueListStatus = "loading" | "ready" | "error";
@@ -41,12 +42,11 @@ export function externalSessionKey(session: ExternalSession): string {
 export function filterExternalSessions(
   sessions: readonly ExternalSession[],
   query: string,
-  language: string,
 ): ExternalSession[] {
-  const words = query.trim().toLocaleLowerCase(language).split(/\s+/);
+  const words = foldForSearch(query.trim()).split(/\s+/);
   if (words.length === 1 && words[0] === "") return [...sessions];
   return sessions.filter((session) => {
-    const title = session.title.toLocaleLowerCase(language);
+    const title = foldForSearch(session.title);
     return words.every((word) => title.includes(word));
   });
 }
@@ -62,12 +62,10 @@ function errorText(error: unknown): string {
  */
 export function useContinueSession({
   project,
-  language,
   onOpened,
 }: {
   /** The project the dialog is open for; `undefined` while it is closed. */
   project: Project | undefined;
-  language: string;
   onOpened: (thread: Thread | undefined) => void;
 }) {
   const store = useSessionsStore();
@@ -119,8 +117,8 @@ export function useContinueSession({
   }, [projectId, load]);
 
   const rows = useMemo(
-    () => filterExternalSessions(list.sessions, query, language),
-    [list.sessions, query, language],
+    () => filterExternalSessions(list.sessions, query),
+    [list.sessions, query],
   );
   const capped = useMemo(() => cappedAgents(list.sessions), [list.sessions]);
   const clampedIndex =

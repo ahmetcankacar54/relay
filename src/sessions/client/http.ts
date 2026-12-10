@@ -107,11 +107,19 @@ function fallbackMessage(
   return statusMessage(status, statusText);
 }
 
-function createSseParser(handlers: {
+/**
+ * The event stream's parser. Each chunk is scanned once for line ends: the line it has not ended
+ * yet is kept as its parts, joined once when it ends, so a long `data:` line (a batch of up to 256
+ * envelopes) costs time in proportion to its length, however many chunks it comes in.
+ */
+export function createSseParser(handlers: {
   onEvent: (eventType: string, data: string) => void;
   onComment: () => void;
 }) {
-  let buffer = "";
+  /** The line not ended yet, in the pieces it came in. */
+  let parts: string[] = [];
+  /** The last chunk ended with "\r": a "\n" first in the next one ends no other line. */
+  let afterCr = false;
   let eventType = "";
   let dataLines: string[] = [];
 
@@ -148,35 +156,37 @@ function createSseParser(handlers: {
 
   return {
     push(chunk: string, flush: boolean): void {
-      buffer += chunk;
       let start = 0;
-      let i = 0;
-      while (i < buffer.length) {
-        const ch = buffer.charCodeAt(i);
-        if (ch === 10 /* \n */) {
-          processLine(buffer.slice(start, i));
-          i += 1;
-          start = i;
-        } else if (ch === 13 /* \r */) {
-          if (i + 1 < buffer.length) {
-            processLine(buffer.slice(start, i));
-            i += buffer.charCodeAt(i + 1) === 10 ? 2 : 1;
-            start = i;
-          } else if (flush) {
-            processLine(buffer.slice(start, i));
-            i += 1;
-            start = i;
-          } else {
-            break;
-          }
-        } else {
-          i += 1;
-        }
+      if (afterCr && chunk.length > 0) {
+        afterCr = false;
+        if (chunk.charCodeAt(0) === 10 /* \n */) start = 1;
       }
-      buffer = buffer.slice(start);
-      if (flush && buffer.length > 0) {
+      let i = start;
+      while (i < chunk.length) {
+        const ch = chunk.charCodeAt(i);
+        if (ch !== 10 /* \n */ && ch !== 13 /* \r */) {
+          i += 1;
+          continue;
+        }
+        parts.push(chunk.slice(start, i));
+        const line = parts.length === 1 ? parts[0] : parts.join("");
+        parts = [];
+        processLine(line);
+        i += 1;
+        if (ch === 13) {
+          if (i < chunk.length) {
+            if (chunk.charCodeAt(i) === 10) i += 1;
+          } else {
+            afterCr = true;
+          }
+        }
+        start = i;
+      }
+      if (start < chunk.length) parts.push(chunk.slice(start));
+      if (flush) {
         // Per the EventSource spec, an incomplete trailing event without a blank line is discarded.
-        buffer = "";
+        parts = [];
+        afterCr = false;
       }
     },
   };

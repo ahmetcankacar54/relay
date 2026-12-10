@@ -189,7 +189,10 @@ you turn it on, and stays as you left it across updates.
   the internet: while Funnel is on for it, Relay does not answer it.
 - **Pairing:** **Pair a device** in Settings makes a one-time code that pairs one device within five
   minutes, shown as an address with the code in it and as a QR code. `relay remote pair` makes one
-  from the terminal and prints the address on this Mac (`--host` and `--port` name another).
+  from the terminal and prints the same address Settings gives, `https://<machine>.<tailnet>.ts.net`,
+  while the app answers phones on that name. Otherwise it prints the address on this Mac
+  (`http://127.0.0.1:<port>`) and says that it opens on this Mac only; `--host` and `--port` name
+  another address.
 - **What a phone sees:** only the projects you open to phones, and in them only the sessions that
   are open to phones: a Claude session also needs its account open to phones (Settings → Phone
   access → Claude accounts). Projects and accounts start closed. Sessions brought in from elsewhere
@@ -212,7 +215,8 @@ you turn it on, and stays as you left it across updates.
   a webhook is not a paired device: removing a device does not stop them.
 
 `relay remote start`, `install` and `uninstall` (the CLI's own phone server before phone access
-moved into the app) are gone: they print where phone access is now. At its first start after the
+moved into the app) are gone: they print where phone access is now; `uninstall` still removes
+that server's login item first when it is there. At its first start after the
 update the app stops that server's login item and removes it, and brings the sessions of its old
 page into the Sessions page once, closed to phones; the old `remote/sessions.json` is kept in
 Relay's data folder as `remote/sessions.json.imported`.
