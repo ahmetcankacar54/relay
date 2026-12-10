@@ -3826,3 +3826,69 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
   });
 }
+
+// The Sessions page's command palette at desktop width, in both color schemes: ⌘K opens it over
+// the page, a session opens from it, and Esc gives the focus back.
+for (const colorScheme of ["light", "dark"] as const) {
+  test.describe(`sessions command palette (${colorScheme})`, () => {
+    test.use({ viewport: { width: 1280, height: 800 }, colorScheme });
+
+    test("the palette opens on ⌘K inside the window, axe finds nothing, nothing is cut, a session opens from it, and Esc gives the focus back", async ({
+      page,
+    }, testInfo) => {
+      await open(page, "#/oturumlar", "Sessions");
+      await openThread(page, /Add sessions client and store/);
+      const textarea = page.locator('[data-slot="composer"] textarea');
+      await textarea.focus();
+      await page.keyboard.press("ControlOrMeta+k");
+      const palette = page.locator('[data-slot="command-palette"]');
+      await expect(palette).toBeVisible();
+      const input = page.locator('[data-slot="command-palette-input"]');
+      await expect(input).toBeFocused();
+      const items = palette.locator('[data-slot="command-palette-item"]');
+      await expect(items.first()).toContainText("New session");
+      await expect(
+        palette.getByRole("option", { name: /Archive this session/ }),
+      ).toBeVisible();
+      expect(
+        inside(await settledBox(palette), {
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+        }),
+      ).toBe(true);
+      await expectNothingCut(palette, "command palette");
+      const serious = await seriousViolations(page);
+      expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+      await page.screenshot({
+        path: testInfo.outputPath(`command-palette-${colorScheme}.png`),
+      });
+
+      // Typed words find a session; Enter opens it.
+      await input.fill("clean build");
+      await expect(items.first()).toContainText("Clean build caches");
+      await expect(items.last()).toContainText(
+        "Search the sessions for “clean build”",
+      );
+      await page.keyboard.press("Enter");
+      await expect(palette).toHaveCount(0);
+      await expect(page.locator('[data-slot="thread-header"]')).toContainText(
+        "Clean build caches",
+      );
+
+      // Esc closes it and gives the focus back to where it was.
+      await textarea.focus();
+      await page.keyboard.press("ControlOrMeta+k");
+      await expect(palette).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(palette).toHaveCount(0);
+      await expect(textarea).toBeFocused();
+
+      // ⌘F focuses the list's search.
+      await page.keyboard.press("ControlOrMeta+f");
+      await expect(page.locator('[data-slot="thread-search"]')).toBeFocused();
+      expect(await pageScrollsSideways(page)).toBe(false);
+    });
+  });
+}

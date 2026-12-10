@@ -863,6 +863,12 @@ export interface RelayAPI {
     path: string | null,
   ): Promise<SessionCliPathAnswer>;
   /**
+   * Main window only (the Sessions page's command palette): opens the folder of the engine's
+   * project `projectId` in Finder (the file manager elsewhere) or, on macOS only, Terminal. The
+   * app finds the folder itself; a refusal is one plain sentence.
+   */
+  sessionsOpenFolder(projectId: string, how: SessionFolderApp): Promise<void>;
+  /**
    * Phone access as Settings shows it, with Tailscale read now (each command ends after 5 seconds):
    * on or off, listening or why not, the address a phone opens, the tailnet name or what is
    * missing, and whether `tailscale serve` forwards to Relay, with the command that would.
@@ -1041,6 +1047,8 @@ export interface SessionCliPaths {
 }
 /** The agents whose CLI Settings → Sessions may set (Claude Code's is `pickExecutable`). */
 export type SessionCliAgent = "codex" | "antigravity";
+/** What opens a project's folder: Finder (the file manager elsewhere), or Terminal on macOS. */
+export type SessionFolderApp = "finder" | "terminal";
 /** Why a CLI path was refused; the page words it. */
 export type SessionCliPathRefusal = "not-found" | "not-a-file" | "not-runnable";
 export interface SessionCliInfo {

@@ -477,6 +477,28 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended\.$/,
     (_, t) => t("sessions.engine.permissionNotPassedClaude"),
   ],
+  // The command palette's project folder, refused by the app (crates/relay-app ipc/sessions.rs,
+  // services/sessions.rs `project_folder`).
+  [
+    /^This project is no longer in Relay\.$/,
+    (_, t) => t("sessions.palette.projectGone"),
+  ],
+  [
+    /^The project folder is gone or is not a folder\.$/,
+    (_, t) => t("sessions.palette.folderGone"),
+  ],
+  [
+    /^Relay could not open the project folder\.$/,
+    (_, t) => t("sessions.palette.folderNotOpened"),
+  ],
+  [
+    /^Relay could not open Terminal\.$/,
+    (_, t) => t("sessions.palette.terminalNotOpened"),
+  ],
+  [
+    /^Terminal can open the folder only on macOS\.$/,
+    (_, t) => t("sessions.palette.terminalMacOnly"),
+  ],
 ];
 
 /**

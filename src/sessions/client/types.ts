@@ -4,7 +4,7 @@ import type {
   Envelope,
   SessionsMethods,
 } from "../../../shared/sessions";
-import type { SessionAccess } from "../../../shared/types";
+import type { SessionAccess, SessionFolderApp } from "../../../shared/types";
 
 export type Batch = Envelope[] | { resync: true };
 
@@ -49,6 +49,15 @@ export interface SessionsClient {
   /** True where the engine sees the caller as this computer's own app; a paired device may not
    * list or take over sessions started elsewhere, so the page does not offer it there. */
   desktop?: boolean;
+  /** Opens a project's folder in Finder (the file manager elsewhere) or, on macOS, Terminal; the
+   * app finds the folder by the project's id. Absent where the page cannot (a phone). A refusal
+   * rejects with one plain sentence. */
+  openFolder?(projectId: string, how: SessionFolderApp): Promise<void>;
+  /** The app's platform (`diagnostics.platform`): the words and the commands that differ by
+   * platform follow it. Absent outside the app, or before it is known. */
+  platform?: string;
+  /** The Codex CLI the owner chose in Settings → Sessions; absent when Relay finds it itself. */
+  codexPath?: string;
   /** How the stream to the engine stands; absent where there is no stream to lose (the app's own
    * window). */
   connection?: ConnectionSource;

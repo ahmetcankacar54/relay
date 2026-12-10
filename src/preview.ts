@@ -1651,6 +1651,18 @@ export const previewApi: RelayAPI = {
     return path === null ? null : previewSetCliPath(agent, path.trim());
   },
   sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
+  // No Finder or Terminal in a browser: the project is looked up and refused as the app does it,
+  // and nothing opens.
+  sessionsOpenFolder: async (projectId, how) => {
+    const { projects } = await previewSessions.call("state.get", { archived: true });
+    if (!projects.some((project) => project.id === projectId)) {
+      throw new Error("This project is no longer in Relay.");
+    }
+    const platform = state.diagnostics.platform;
+    if (how === "terminal" && platform !== "darwin" && platform !== "preview") {
+      throw new Error("Terminal can open the folder only on macOS.");
+    }
+  },
   // Phone access with demo data: nothing listens and no Tailscale is read. A moment to read, so
   // "Checking…" can be seen.
   phoneStatus: async () => {

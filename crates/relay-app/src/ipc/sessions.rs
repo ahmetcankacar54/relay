@@ -4,7 +4,13 @@
 //! calls for the Codex and Antigravity CLIs: `relay:sessions-cli-info`, `relay:sessions-pick-cli`
 //! and `relay:sessions-set-cli-path`. The menu bar panel has two of its own, read-only toward the
 //! engine: `relay:sessions-summary` (what needs the owner, as the app reads it) and
-//! `relay:sessions-open-thread` (the main window with that session open).
+//! `relay:sessions-open-thread` (the main window with that session open). The Sessions page's
+//! command palette has `relay:sessions-open-folder`, main window only: a project's folder, found
+//! by the project's id in the engine, opened in Finder (the file manager) or, on macOS, Terminal.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use relay_agents::api::ApiError;
 use relay_agents::model::{Agent, Caller};
@@ -14,12 +20,21 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{Call, Callers, IpcResult, Registry, done, reply};
+use crate::services::sessions::NO_ENGINE_MESSAGE;
 use crate::state::STATE;
 use crate::windows::panel::TrayPanel;
 
 const MAX_METHOD_LEN: usize = 64;
 const MAX_LINK_LEN: usize = 2048;
-const NO_ENGINE_MESSAGE: &str = "Sessions are not available in this Relay process.";
+/// A project id is the engine's (32 hexadecimal characters); anything longer names no project.
+const MAX_PROJECT_ID_LEN: usize = 64;
+const FOLDER_NOT_OPENED: &str = "Relay could not open the project folder.";
+const TERMINAL_NOT_OPENED: &str = "Relay could not open Terminal.";
+const TERMINAL_MAC_ONLY: &str = "Terminal can open the folder only on macOS.";
+/// What Terminal's shells get from Relay's environment, when it is set.
+const TERMINAL_KEPT_VARS: [&str; 5] = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG"];
+/// Terminal's PATH: the system's own folders, never Relay's.
+const TERMINAL_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 pub fn register(registry: &mut Registry) {
     registry.handle_for("sessions-call", Callers::Main, sessions_call);
@@ -34,6 +49,77 @@ pub fn register(registry: &mut Registry) {
     // The panel's only sessions calls: neither writes to the engine.
     registry.handle_for("sessions-summary", Callers::Panel, sessions_summary);
     registry.handle_for("sessions-open-thread", Callers::Panel, sessions_open_thread);
+    // The Sessions page's command palette: never the panel or any other window.
+    registry.handle_for("sessions-open-folder", Callers::Main, sessions_open_folder);
+}
+
+/// What opens a project's folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderApp {
+    /// Finder on macOS, the file manager elsewhere.
+    Finder,
+    /// Terminal, on macOS only.
+    Terminal,
+}
+
+/// `[projectId, "finder" | "terminal"]`, `terminal` only where `macos`; each refusal is one
+/// plain sentence.
+fn open_folder_args(call: &Call, macos: bool) -> Result<(String, FolderApp), String> {
+    if call.args.len() != 2 {
+        return Err("Expected a project id and what opens its folder.".to_owned());
+    }
+    let id = call
+        .arg(0)
+        .as_str()
+        .filter(|id| !id.is_empty() && id.chars().count() <= MAX_PROJECT_ID_LEN)
+        .ok_or_else(|| "A project id must be text of 1 to 64 characters.".to_owned())?;
+    let app = match call.arg(1).as_str() {
+        Some("finder") => FolderApp::Finder,
+        Some("terminal") if macos => FolderApp::Terminal,
+        Some("terminal") => return Err(TERMINAL_MAC_ONLY.to_owned()),
+        _ => return Err("The folder opens in “finder” or “terminal”.".to_owned()),
+    };
+    Ok((id.to_owned(), app))
+}
+
+/// `/usr/bin/open -a Terminal <folder>` with Relay's environment cleared: `open -a` hands the
+/// caller's environment to the app it starts, so Terminal's shells get only HOME, USER, LOGNAME,
+/// TMPDIR and LANG (when `var` has them) and the system's own PATH.
+fn terminal_command(folder: &Path, var: impl Fn(&str) -> Option<OsString>) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("-a").arg("Terminal").arg(folder).env_clear();
+    for key in TERMINAL_KEPT_VARS {
+        if let Some(value) = var(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("PATH", TERMINAL_PATH)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Opens a project's folder in Finder (the file manager elsewhere) or in Terminal.
+fn sessions_open_folder(call: &Call) -> IpcResult {
+    let (id, app) = open_folder_args(call, cfg!(target_os = "macos"))?;
+    let folder = crate::services::sessions::project_folder(&id)?;
+    match app {
+        FolderApp::Finder => STATE
+            .shell()
+            .open_path(&folder)
+            .map_err(|_| FOLDER_NOT_OPENED.to_owned())?,
+        FolderApp::Terminal => {
+            let opened = terminal_command(&folder, |key| std::env::var_os(key))
+                .status()
+                .is_ok_and(|status| status.success());
+            if !opened {
+                return Err(TERMINAL_NOT_OPENED.to_owned());
+            }
+        }
+    }
+    done()
 }
 
 /// The panel's sessions summary, or `{ "available": false }` while no engine runs.
@@ -230,6 +316,98 @@ mod tests {
             let error = target(bad.clone()).unwrap_err();
             assert!(error.ends_with('.'), "{bad:?}: {error}");
         }
+    }
+
+    #[test]
+    fn the_open_folder_call_takes_a_project_id_and_finder_or_terminal() {
+        const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let args = |values: Vec<Value>, macos: bool| {
+            open_folder_args(&Call::new(Sender::Main, values), macos)
+        };
+        for macos in [true, false] {
+            assert_eq!(
+                args(vec![json!(ID), json!("finder")], macos),
+                Ok((ID.to_owned(), FolderApp::Finder))
+            );
+        }
+        assert_eq!(
+            args(vec![json!(ID), json!("terminal")], true),
+            Ok((ID.to_owned(), FolderApp::Terminal))
+        );
+        for bad in [
+            vec![],
+            vec![json!(ID)],
+            vec![json!(ID), json!("finder"), json!("extra")],
+            vec![json!(""), json!("finder")],
+            vec![json!("a".repeat(MAX_PROJECT_ID_LEN + 1)), json!("finder")],
+            vec![json!(42), json!("finder")],
+            vec![json!(ID), json!("Finder")],
+            vec![json!(ID), json!("/Users/alice/docs")],
+            vec![json!(ID), Value::Null],
+        ] {
+            let error = args(bad.clone(), true).unwrap_err();
+            assert!(error.ends_with('.'), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn terminal_is_refused_off_macos() {
+        const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let call = Call::new(Sender::Main, vec![json!(ID), json!("terminal")]);
+        assert_eq!(
+            open_folder_args(&call, false),
+            Err(TERMINAL_MAC_ONLY.to_owned())
+        );
+        // The refusal comes before any project is looked up: this build, off macOS, says it so
+        // whatever the id.
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                sessions_open_folder(&call),
+                Err(TERMINAL_MAC_ONLY.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn the_terminal_command_clears_relays_environment() {
+        let folder = Path::new("/Users/alice/my docs");
+        let env = |key: &str| match key {
+            "HOME" => Some(OsString::from("/Users/alice")),
+            "USER" => Some(OsString::from("alice")),
+            "LANG" => Some(OsString::from("tr_TR.UTF-8")),
+            // Never passed on, set or not.
+            "RELAY_HOME" | "OPENAI_API_KEY" | "PATH" | "DYLD_INSERT_LIBRARIES" => {
+                Some(OsString::from("from-relay"))
+            }
+            _ => None,
+        };
+        let command = terminal_command(folder, env);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["-a", "Terminal", "/Users/alice/my docs"]);
+        let mut envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        envs.sort();
+        assert_eq!(
+            envs,
+            [
+                ("HOME".to_owned(), Some("/Users/alice".to_owned())),
+                ("LANG".to_owned(), Some("tr_TR.UTF-8".to_owned())),
+                ("PATH".to_owned(), Some(TERMINAL_PATH.to_owned())),
+                ("USER".to_owned(), Some("alice".to_owned())),
+            ]
+        );
+        // `get_envs` lists only what was set; the cleared start shows in the command as written.
+        let written = format!("{command:?}");
+        assert!(written.starts_with("env -i "), "{written}");
+        assert!(!written.contains("from-relay"), "{written}");
     }
 
     #[test]

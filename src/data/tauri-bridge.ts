@@ -151,6 +151,7 @@ export const CHANNELS = {
   sessionsCliInfo: "relay:sessions-cli-info",
   sessionsPickCli: "relay:sessions-pick-cli",
   sessionsSetCliPath: "relay:sessions-set-cli-path",
+  sessionsOpenFolder: "relay:sessions-open-folder",
   sessionsSummary: "relay:sessions-summary",
   openSessionThread: "relay:sessions-open-thread",
   phoneStatus: "relay:phone-status",

@@ -21,16 +21,10 @@ import {
   type SessionsStore,
 } from "../store";
 import { ChangesPanel } from "./ChangesPanel";
+import { CommandPalette, isDialogOpen } from "./CommandPalette";
 import { ConnectionLine } from "./ConnectionLine";
 import { ThreadList } from "./ThreadList";
 import { ThreadView, type RenameRequest } from "./ThreadView";
-
-function isDialogOpen(): boolean {
-  if (typeof document === "undefined" || !document.querySelector) return false;
-  return Boolean(
-    document.querySelector('[role="dialog"], [role="alertdialog"]'),
-  );
-}
 
 /** The search field or one of its result rows. */
 function inSearch(target: EventTarget | null): boolean {
@@ -163,8 +157,28 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
     else store.closeThread();
   }, [listOrder, openThreadId, openThread, includeArchived, store]);
 
+  // ⌘N (and the palette's New session): a new session, with the composer focused.
+  const startNewSession = () => {
+    mountChoiceHandledRef.current = true;
+    clearLastThreadId();
+    store.closeThread();
+    setDrawerOpen(false);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  };
+  // ⌘F: the list's search field, its words selected; the palette hands it words to search for.
+  const focusSearch = (text?: string) => {
+    if (text !== undefined) setSearch(text);
+    if (isNarrow) setDrawerOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      if (text === undefined) searchInputRef.current?.select();
+    });
+  };
+  const keyActionsRef = useRef({ startNewSession, focusSearch });
+  keyActionsRef.current = { startNewSession, focusSearch };
+
   // Global page shortcuts (UI.md section 8). Never fire while a dialog is open,
-  // and never take over the app's own ⌘1–⌘9 / ⌘, keys.
+  // and never take over the app's own ⌘1–⌘9 / ⌘, keys. ⌘K is the palette's (CommandPalette).
   useEffect(() => {
     if (typeof window === "undefined") return;
     function onKeyDown(event: KeyboardEvent) {
@@ -175,23 +189,13 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
       if (key === "n" && !event.shiftKey) {
         event.preventDefault();
-        mountChoiceHandledRef.current = true;
-        clearLastThreadId();
-        store.closeThread();
-        setDrawerOpen(false);
-        requestAnimationFrame(() => composerRef.current?.focus());
+        keyActionsRef.current.startNewSession();
         return;
       }
 
-      if (key === "k" && !event.shiftKey) {
+      if (key === "f" && !event.shiftKey) {
         event.preventDefault();
-        if (isNarrow) {
-          setDrawerOpen(true);
-        }
-        requestAnimationFrame(() => {
-          searchInputRef.current?.focus();
-          searchInputRef.current?.select();
-        });
+        keyActionsRef.current.focusSearch();
         return;
       }
 
@@ -234,7 +238,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, isNarrow, activeThread, grouped.orderedIds, openThreadId]);
+  }, [store, activeThread, grouped.orderedIds, openThreadId]);
 
   const list = (inDrawer: boolean) => (
     <ThreadList
@@ -323,6 +327,19 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
         stopActionRef={stopActionRef}
         renameRequest={renameRequest}
       />
+
+      {/* The command palette is the desktop window's: a phone has none. */}
+      {store.client.desktop === true && (
+        <CommandPalette
+          order={listOrder}
+          onNewSession={() => keyActionsRef.current.startNewSession()}
+          onSearch={(text) => keyActionsRef.current.focusSearch(text)}
+          onOpenThread={(id) => {
+            void store.openThread(id);
+            setDrawerOpen(false);
+          }}
+        />
+      )}
 
       {showSidePanel &&
         (isSidePanelSheet ? (
