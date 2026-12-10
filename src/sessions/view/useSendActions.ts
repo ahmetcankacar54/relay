@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { resolveTurnOptions } from "../lib/pickers";
+import type { ComposedMessage } from "./useComposerComments";
 import type {
   ActionError,
   ThreadActionKind,
@@ -28,6 +29,7 @@ export function useSendActions({
   sendBlockedReason,
   describeError = asIs,
   images,
+  comments,
 }: Omit<UseThreadActionsParams, "stopActionRef">) {
   const {
     draft,
@@ -228,14 +230,27 @@ export function useSendActions({
       return;
     }
     const attachments = images?.readyIds() ?? [];
+    // The comments on lines go after the owner's text, as one block (alone when there is none).
+    const composed: ComposedMessage = comments?.compose(rawDraft.trim()) ?? {
+      kind: "send",
+      text: rawDraft.trim(),
+      ids: [],
+    };
+    if (composed.kind === "asked") return;
+    if (composed.kind === "too-long") {
+      setComposerError(composed.error);
+      return;
+    }
     const text =
-      rawDraft.trim() ||
+      composed.text ||
       (attachments.length > 0 && images ? images.imageOnlyText : "");
     if (!text) return;
     if (await sendOpenThreadMessage({ text, rawDraft, attachments })) {
       images?.sent(attachments);
+      // Accepted by the engine: the comments it carried go. A failed send keeps them.
+      if (composed.ids.length > 0) comments?.sent(composed.ids);
     }
-  }, [draft, images, setComposerError, sendOpenThreadMessage]);
+  }, [draft, images, comments, setComposerError, sendOpenThreadMessage]);
 
   const handleSendNewSession = useCallback(async () => {
     const rawDraft = draft;
