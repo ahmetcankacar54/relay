@@ -1926,10 +1926,9 @@ esac
     }
 
     fn path_env(bin: &Path) -> Env {
-        Env::from([(
-            "PATH".to_owned(),
-            format!("{}:/bin:/usr/bin", bin.display()),
-        )])
+        // Joined with this system's separator (`;` on Windows).
+        let path = std::env::join_paths([bin, Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        Env::from([("PATH".to_owned(), path.to_string_lossy().into_owned())])
     }
 
     /// `tailscale status --json` of a running node, with or without HTTPS certificates (made-up

@@ -278,16 +278,22 @@ mod tests {
 
     #[test]
     fn a_session_without_an_id_an_agent_or_an_absolute_folder_cannot_be_read() {
+        // An absolute folder on this system: on Windows one names its drive.
+        let folder = if cfg!(windows) {
+            r"C:\work\app"
+        } else {
+            "/work/app"
+        };
         let base = serde_json::json!({
-            "id": "abc123", "agent": "codex", "folder": "/work/app", "messages": [],
+            "id": "abc123", "agent": "codex", "folder": folder, "messages": [],
         });
         assert!(readable(base.clone()).is_some());
         for broken in [
-            serde_json::json!({ "id": "", "agent": "codex", "folder": "/w", "messages": [] }),
-            serde_json::json!({ "id": "x".repeat(OLD_ID_MAX + 1), "agent": "codex", "folder": "/w", "messages": [] }),
-            serde_json::json!({ "id": "a", "agent": "gemini", "folder": "/w", "messages": [] }),
+            serde_json::json!({ "id": "", "agent": "codex", "folder": folder, "messages": [] }),
+            serde_json::json!({ "id": "x".repeat(OLD_ID_MAX + 1), "agent": "codex", "folder": folder, "messages": [] }),
+            serde_json::json!({ "id": "a", "agent": "gemini", "folder": folder, "messages": [] }),
             serde_json::json!({ "id": "a", "agent": "codex", "folder": "work/app", "messages": [] }),
-            serde_json::json!({ "id": "a", "agent": "codex", "folder": "/w" }),
+            serde_json::json!({ "id": "a", "agent": "codex", "folder": folder }),
             serde_json::json!("not a session"),
         ] {
             assert!(readable(broken.clone()).is_none(), "{broken}");

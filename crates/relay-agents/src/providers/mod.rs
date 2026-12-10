@@ -376,6 +376,9 @@ mod tests {
         assert!(!HeldBytes::default().reserve(1, 20, || true));
     }
 
+    // The macOS and Linux rule: a `:`-separated `PATH` and the usual Unix folders (none of them
+    // is absolute on Windows, which has its own test below).
+    #[cfg(unix)]
     #[test]
     fn provider_env_prepends_exe_dir_and_usual_places_deduplicated_and_drops_foreign_keys() {
         let env = Env::from([
@@ -430,6 +433,8 @@ mod tests {
         );
     }
 
+    // The `PATH` it expects is the macOS and Linux rule, as above.
+    #[cfg(unix)]
     #[test]
     fn claude_env_combines_cli_environment_with_path_rule() {
         let env = Env::from([
@@ -467,6 +472,48 @@ mod tests {
                 PathBuf::from("/usr/local/bin"),
                 PathBuf::from("/usr/bin"),
                 PathBuf::from("/bin"),
+            ]
+        );
+    }
+
+    // The Windows rule: a `;`-separated `Path` read in any case and written back under the
+    // name it had, the home from `USERPROFILE`, npm's folder in `APPDATA`, folders compared in
+    // any case, and the Unix folders left out (none is absolute here).
+    #[cfg(windows)]
+    #[test]
+    fn provider_env_on_windows_adds_the_home_and_npm_folders_and_keeps_the_path_variable_s_name() {
+        let env = Env::from([
+            ("USERPROFILE".to_owned(), r"C:\Users\tester".to_owned()),
+            (
+                "APPDATA".to_owned(),
+                r"C:\Users\tester\AppData\Roaming".to_owned(),
+            ),
+            (
+                "Path".to_owned(),
+                r"C:\Windows\system32;c:\tools\codex".to_owned(),
+            ),
+            ("OPENAI_API_KEY".to_owned(), "secret".to_owned()),
+            ("KEEP_ME".to_owned(), "yes".to_owned()),
+        ]);
+        let exe = PathBuf::from(r"C:\Tools\Codex\codex.exe");
+        let built = provider_env(&env, &exe);
+
+        assert!(!built.contains_key("OPENAI_API_KEY"));
+        assert_eq!(built.get("KEEP_ME").map(String::as_str), Some("yes"));
+        let names: Vec<&str> = built
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case("PATH"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["Path"]);
+        let parts: Vec<PathBuf> = std::env::split_paths(&built["Path"]).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from(r"C:\Tools\Codex"),
+                PathBuf::from(r"C:\Users\tester").join(".local/bin"),
+                PathBuf::from(r"C:\Users\tester\AppData\Roaming\npm"),
+                PathBuf::from(r"C:\Windows\system32"),
             ]
         );
     }
