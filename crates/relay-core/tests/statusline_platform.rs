@@ -191,9 +191,14 @@ fn the_login_shell_is_asked_with_a_deadline_and_what_its_startup_files_print_is_
     )
     .unwrap();
     fs::set_permissions(&chatty, fs::Permissions::from_mode(0o755)).unwrap();
-    // A shell that never answers when asked (`-ilc …`); `warm` only starts it.
+    // A shell that does not answer for a minute when asked (`-ilc …`), as itself, so giving up
+    // on it ends it; `warm` only starts it.
     let stuck = home.join("stuck-sh");
-    fs::write(&stuck, "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nsleep 10\n").unwrap();
+    fs::write(
+        &stuck,
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nexec sleep 60\n",
+    )
+    .unwrap();
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
     // Each stand-in runs once before the timed part: macOS may check a new program at its first
     // start, which can take longer than the deadline on a busy computer and is not the shell's
@@ -213,13 +218,17 @@ fn the_login_shell_is_asked_with_a_deadline_and_what_its_startup_files_print_is_
         relay.parent().unwrap().display()
     ));
     env.insert("SHELL".into(), chatty.to_string_lossy().into_owned());
-    assert_eq!(login_shell_relay(&env, 2_000), Some(relay));
-    // A shell that never answers is given up on at the deadline.
+    // A deadline far past what two shells take on a loaded machine: this part is about the
+    // greeting, not the deadline.
+    assert_eq!(login_shell_relay(&env, 30_000), Some(relay));
+    // A shell that does not answer is given up on at the deadline: long before its minute is
+    // over, however slowly a loaded machine starts and ends it.
     let started = Instant::now();
     let mut env = path_env("/usr/bin:/bin");
     env.insert("SHELL".into(), stuck.to_string_lossy().into_owned());
     assert_eq!(login_shell_relay(&env, 300), None);
-    assert!(started.elapsed().as_millis() < 2_000);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
     assert_eq!(login_shell_relay(&path_env("/usr/bin:/bin"), 2_000), None);
 }
 

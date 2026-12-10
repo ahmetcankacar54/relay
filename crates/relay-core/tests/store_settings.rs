@@ -353,6 +353,8 @@ mod session_settings {
             }
         );
         assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        // A notification shows the thread's title, as it did before the setting.
+        assert!(choices.notification_titles);
         assert!(choices.keep_awake);
         assert_eq!(choices.cli_paths, SessionCliPaths::default());
         assert_eq!(
@@ -385,6 +387,7 @@ mod session_settings {
         let sessions = json!({
             "defaultAccess": "auto",
             "notify": { "approval": false, "finished": true },
+            "notificationTitles": false,
             "keepAwake": false,
             "cliPaths": { "codex": "/opt/homebrew/bin/codex", "antigravity": "/Users/me/.local/bin/agy" },
         });
@@ -421,6 +424,7 @@ mod session_settings {
         assert!(!choices.notify.approval);
         assert!(choices.notify.answer);
         assert!(choices.notify.finished);
+        assert!(!choices.notification_titles);
         assert!(!choices.keep_awake);
         assert_eq!(
             choices.cli_paths.codex.as_deref(),
@@ -456,6 +460,8 @@ mod session_settings {
         }
         assert!(patch(json!({ "sessions": { "notify": { "always": true } } })).is_err());
         assert!(patch(json!({ "sessions": { "keepAwake": "yes" } })).is_err());
+        assert!(patch(json!({ "sessions": { "notificationTitles": "no" } })).is_err());
+        assert!(patch(json!({ "sessions": { "notificationTitles": false } })).is_ok());
         assert!(patch(json!({ "sessions": { "displayAwake": true } })).is_err());
     }
 
@@ -1107,6 +1113,15 @@ mod remote_notify {
         ] {
             assert!(patch(group(old.clone(), json!({ "sessionTitleProjects": list }))).is_err());
         }
+        // The link to the phone page: missing in an older group, a switch when there.
+        assert_eq!(parsed["remoteNotify"].get("phoneLink"), None);
+        let linked = patch(group(old.clone(), json!({ "phoneLink": true }))).unwrap();
+        assert_eq!(linked["remoteNotify"]["phoneLink"], json!(true));
+        let settings: relay_core::shared::types::RemoteNotifySettings =
+            serde_json::from_value(linked["remoteNotify"].clone()).unwrap();
+        assert_eq!(settings.phone_link, Some(true));
+        assert!(patch(group(old.clone(), json!({ "phoneLink": "yes" }))).is_err());
+        assert!(patch(group(old, json!({ "phoneLinks": true }))).is_err());
     }
 }
 

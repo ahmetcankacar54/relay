@@ -316,6 +316,7 @@ fn remote(event: RemoteEventName, account_name: &str, title: &str, message: &str
         title: title.to_owned(),
         message: message.to_owned(),
         session_title: None,
+        click: None,
     });
 }
 
@@ -501,6 +502,7 @@ fn notify_limit_near(account: &Account, kind: LimitWindowKind, window: &UsageWin
         title: title.clone(),
         message: body.clone(),
         session_title: None,
+        click: None,
     });
     show(title, body, Some("genel"));
 }
@@ -525,6 +527,7 @@ fn notify_limit_ready(account: &Account, kind: LimitWindowKind) {
         title: title.clone(),
         message: body.clone(),
         session_title: None,
+        click: None,
     });
     show(title, body, Some("genel"));
 }

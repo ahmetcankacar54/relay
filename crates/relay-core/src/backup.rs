@@ -487,9 +487,9 @@ fn vault_of(host: &BackupHost<'_>) -> PathBuf {
 /// once), the login item (the system's, set on each computer), phone access (this computer's
 /// paired phones and what the owner opened to them here), the Sessions CLI paths (files on this
 /// computer, kept only through the main window's checked call) and what the sessions post to the
-/// owner's ntfy topic or webhook (their four events and the projects whose posts carry the
-/// session's title: chosen on this computer, like phone access); the rest of the Sessions settings
-/// and of the remote notifications travels.
+/// owner's ntfy topic or webhook (their four events, the projects whose posts carry the session's
+/// title and the link to this computer's phone page: chosen on this computer, like phone access);
+/// the rest of the Sessions settings and of the remote notifications travels.
 fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     let mut rest = match serde_json::to_value(settings) {
         Ok(Value::Object(map)) => map,
@@ -500,6 +500,7 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     }
     if let Some(Value::Object(remote)) = rest.get_mut("remoteNotify") {
         remote.shift_remove(SESSION_TITLE_PROJECTS);
+        remote.shift_remove(PHONE_LINK);
         if let Some(Value::Object(events)) = remote.get_mut("events") {
             for key in SESSION_EVENTS {
                 events.shift_remove(key);
@@ -557,11 +558,13 @@ const SESSION_EVENTS: [&str; 4] = [
 ];
 /// The projects whose sessions' posts carry the session's title, in `remoteNotify`.
 const SESSION_TITLE_PROJECTS: &str = "sessionTitleProjects";
+/// Whether the sessions' posts link to this computer's phone page, in `remoteNotify`.
+const PHONE_LINK: &str = "phoneLink";
 
 /// `value` (settings as JSON) with what `current` posts for the sessions, whatever `value` had:
-/// each of the four events and the projects whose posts carry the session's title set where
-/// `current` has them, gone where it has none. A backup never turns a session's post on, nor adds
-/// a session's title to one, nor turns either off here.
+/// each of the four events, the projects whose posts carry the session's title and the phone
+/// page's link set where `current` has them, gone where it has none. A backup never turns a
+/// session's post on, nor adds a session's title or the link to one, nor turns any off here.
 fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySettings) {
     let own = current
         .remote_notify
@@ -571,6 +574,7 @@ fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySetting
         .as_ref()
         .and_then(|own| own.get(SESSION_TITLE_PROJECTS))
         .cloned();
+    let own_link = own.as_ref().and_then(|own| own.get(PHONE_LINK)).cloned();
     let own_event = |name: &str| {
         own.as_ref()
             .and_then(|own| own.get("events"))
@@ -587,6 +591,14 @@ fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySetting
         }
         None => {
             remote.shift_remove(SESSION_TITLE_PROJECTS);
+        }
+    }
+    match own_link {
+        Some(on) => {
+            remote.insert(PHONE_LINK.into(), on);
+        }
+        None => {
+            remote.shift_remove(PHONE_LINK);
         }
     }
     if let Some(Value::Object(events)) = remote.get_mut("events") {

@@ -1,15 +1,27 @@
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type ProxyOptions } from "vite";
 import tailwindcss from "@tailwindcss/vite";
-import { contentSecurityPolicyPlugin } from "./scripts/csp";
+import { contentSecurityPolicyPlugin, DEFAULT_DEV_PORT } from "./scripts/csp";
 import { phoneAssetsPlugin } from "./scripts/phone-assets";
 
 const DEV_SERVER_HOST = "127.0.0.1";
-const DEV_SERVER_PORT = 5173;
-const ALLOWED_DEV_ORIGINS = new Set([
-  `http://${DEV_SERVER_HOST}:${DEV_SERVER_PORT}`,
-  `http://localhost:${DEV_SERVER_PORT}`,
-]);
+
+/**
+ * The dev server's port: 5173 for people (`npm run dev:ui`, Tauri's `devUrl`); `RELAY_UI_PORT`
+ * moves it, as the browser tests do to run a server of their own (e2e/playwright.config.ts).
+ */
+export function devServerPort(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.RELAY_UI_PORT?.trim();
+  if (!raw) return DEFAULT_DEV_PORT;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1024 || port > 65_535)
+    throw new Error("RELAY_UI_PORT must be a port from 1024 to 65535.");
+  return port;
+}
+
+/** The pages the dev server serves, which may call the proxy below. */
+const allowedDevOrigins = (port: number) =>
+  new Set([`http://${DEV_SERVER_HOST}:${port}`, `http://localhost:${port}`]);
 
 /**
  * Proxies `/api/v2` to `relay __sessions-dev` during development when both env vars are set,
@@ -20,6 +32,7 @@ export function sessionsDevProxy(
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, ProxyOptions> | undefined {
   if (command !== "serve") return undefined;
+  const allowed = allowedDevOrigins(devServerPort(env));
   const rawUrl = env.RELAY_SESSIONS_DEV_URL?.trim();
   const token = env.RELAY_SESSIONS_DEV_TOKEN?.trim();
   if (!rawUrl || !token) return undefined;
@@ -38,7 +51,7 @@ export function sessionsDevProxy(
         const isOptions = req.method?.toUpperCase() === "OPTIONS";
         const foreignOrigin =
           origin !== undefined &&
-          (typeof origin !== "string" || !ALLOWED_DEV_ORIGINS.has(origin));
+          (typeof origin !== "string" || !allowed.has(origin));
         if (isOptions || foreignOrigin) {
           if (res) {
             res.writeHead(403, { "content-type": "text/plain" });
@@ -75,10 +88,17 @@ export default defineConfig(({ command }) => {
         ),
       },
     },
+    // The pages the dev server first scans for dependencies: the real entries only, so Vite never
+    // crawls a nested checkout (`.claude/worktrees/…`) or a build's `target/`.
+    optimizeDeps: {
+      entries: ["index.html", "panel.html", "switch.html", "phone.html"],
+    },
     server: {
       host: DEV_SERVER_HOST,
-      port: DEV_SERVER_PORT,
+      port: devServerPort(),
       strictPort: true,
+      // A nested checkout's `target/` can hold tens of GB: watching it stalls the first requests.
+      watch: { ignored: ["**/.claude/**", "**/target/**"] },
       ...(proxy ? { cors: false, proxy } : {}),
     },
     build: {

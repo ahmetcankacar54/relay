@@ -1053,6 +1053,11 @@ export interface SessionSettings {
   /** Missing means "ask". */
   defaultAccess?: SessionAccess;
   notify?: SessionNotifySettings;
+  /**
+   * A session's notification on this Mac shows its thread's title, which can be the first words
+   * of a prompt; off, it names the agent instead. Missing means on.
+   */
+  notificationTitles?: boolean;
   /** Keep this Mac awake while an agent works (never the display); missing means on. */
   keepAwake?: boolean;
   /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
@@ -1211,6 +1216,12 @@ export interface RemoteNotifySettings {
    * empty, a session's post says only the kind of event.
    */
   sessionTitleProjects?: string[];
+  /**
+   * A session's post carries a link to the phone page (`https://<tailnet name>/`, never a
+   * session's own address) while phone access answers this Mac's tailnet name; missing means off.
+   * The link shows that name to the ntfy server or the webhook's receiver.
+   */
+  phoneLink?: boolean;
 }
 /** A post's outcome; `error` is redacted and never names the URL. */
 export type RemoteNotifyResult =

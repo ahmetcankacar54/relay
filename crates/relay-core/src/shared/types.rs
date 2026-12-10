@@ -1158,6 +1158,9 @@ pub struct SessionSettings {
     pub default_access: Option<SessionAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<SessionNotifySettings>,
+    /// A session's notification on this Mac shows its thread's title; missing means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1173,6 +1176,8 @@ pub struct SessionSettingsPatch {
     pub default_access: Option<SessionAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<SessionNotifySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
 }
@@ -1294,6 +1299,10 @@ pub struct RemoteNotifySettings {
     /// empty, a session's post says only the kind of event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title_projects: Option<Vec<String>>,
+    /// A session's post carries a link to the phone page (`https://<tailnet name>/`) while the
+    /// phone server answers this Mac's tailnet name; missing means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_link: Option<bool>,
 }
 
 /// The argument of `testRemoteNotify`.

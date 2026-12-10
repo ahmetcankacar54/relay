@@ -425,6 +425,18 @@ impl NoticeHost for AppNoticeHost<'_> {
         session_settings(STATE.settings().sessions.as_ref()).notify
     }
 
+    fn notification_titles(&self) -> bool {
+        session_settings(STATE.settings().sessions.as_ref()).notification_titles
+    }
+
+    fn agent_name(&self, agent: relay_agents::model::Agent) -> String {
+        say(crate::services::session_notices::agent_message_id(agent))
+    }
+
+    fn phone_name(&self) -> Option<String> {
+        crate::services::phone::answered_name()
+    }
+
     fn in_view(&self, thread_id: &str) -> bool {
         crate::windows::main::is_front() && self.engine.in_focus(thread_id)
     }

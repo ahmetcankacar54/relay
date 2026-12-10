@@ -49,7 +49,8 @@ use crate::shared::types::{
 
 /// The registry layout this build writes (see the TS for bumps up to 8). A file without the field
 /// was written before 0.12 and counts as 1. 9 added `settings.sessions`, `settings.phone`, the
-/// session events of `remoteNotify.events` and `remoteNotify.sessionTitleProjects`: a schema-8
+/// session events of `remoteNotify.events`, `remoteNotify.sessionTitleProjects` and
+/// `remoteNotify.phoneLink`: a schema-8
 /// build parses strictly, so it reads a 9 file through its newer-schema path and never writes it.
 pub const STATE_SCHEMA: i64 = 9;
 /// A new install starts with "same-group"; a saved registry that never wrote the mode shared
@@ -424,6 +425,8 @@ pub fn settings_schema() -> Schema {
                     .refine(|list| unique_by(list, Value::clone), "Each project once.")
                     .optional(),
                 ),
+                // A session's post links to the phone page; missing means off.
+                ("phoneLink", boolean().optional()),
             ])
             .optional(),
         ),
@@ -496,6 +499,7 @@ fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema 
             ])
             .optional(),
         ),
+        ("notificationTitles", boolean().optional()),
         ("keepAwake", boolean().optional()),
     ];
     if let Some(cli_paths) = cli_paths {

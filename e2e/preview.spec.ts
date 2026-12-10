@@ -2813,6 +2813,14 @@ for (const viewport of SIZES) {
     await expect(
       group.getByText("Keep this Mac awake while an agent works"),
     ).toBeVisible();
+    // Titles in notifications: on by default, as notifications were before the setting.
+    await expect(
+      group.getByText("Show session titles in notifications"),
+    ).toBeVisible();
+    await expect(page.locator("#sessions-notification-titles")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
     await expectNothingCut(group, "sessions group");
     // The group never needs more width than the page has. (Settings → General as a whole can
     // still scroll sideways at 390 px because of other groups: see the report.)
@@ -3127,6 +3135,15 @@ for (const viewport of SIZES) {
       "An ntfy topic or a webhook is not a paired device: removing a device does not stop these posts. Only turning them off here does.",
     );
     await expect(titles).toHaveCount(0);
+    // The link to the phone page: off, and waiting for an address like the events.
+    const phoneLink = group.locator("#remote-notify-phone-link");
+    await expect(phoneLink).not.toBeChecked();
+    await expect(phoneLink).toBeDisabled();
+    await expect(
+      sessions.locator('[data-slot="remote-notify-phone-link"]'),
+    ).toContainText(
+      "The link shows this Mac’s Tailscale name to the ntfy server or the webhook’s receiver.",
+    );
     // An address saved (the preview's store keeps it), then one session event on.
     const url = group.locator("#remote-notify-url");
     await url.fill("https://ntfy.sh/relay-demo");
@@ -3140,6 +3157,9 @@ for (const viewport of SIZES) {
       group.locator("#remote-notify-sessionFinished"),
     ).not.toBeChecked();
     await expect(group.locator("#remote-notify-limit")).toBeChecked();
+    await expect(phoneLink).toBeEnabled();
+    await phoneLink.check();
+    await expect(phoneLink).toBeChecked();
     // The engine's projects, each with its switch, all off.
     await expect(titles).toBeVisible();
     await expect(titles.getByRole("heading")).toHaveText(

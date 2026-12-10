@@ -54,7 +54,7 @@ uses "sen". English uses curly apostrophes (’).
 | Thing | Türkçe | English | Notes |
 | --- | --- | --- | --- |
 | Sessions from the owner's own phones | Telefon erişimi | Phone access | The Settings group and its switch. Never "uzak oturumlar" / "remote sessions": that was the CLI's old server. |
-| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI's older strings say "eşleştirilmiş cihaz". |
+| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI says it the same way. |
 | Making a device paired | Cihaz eşle / Eşleştir | Pair a device / Pair | |
 | The code that pairs one device | Tek kullanımlık kod | One-time code | On the phone's own screen: "Eşleştirme kodu" / "Pairing code". Ends after five minutes. |
 | A project, session or Claude account a phone may see | Telefonlara açık | Open to phones | Everything starts closed; only the owner opens it. |

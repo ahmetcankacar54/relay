@@ -43,6 +43,7 @@ fn notice(event: RemoteEventName, title: &str, message: &str) -> RemoteNotice {
         title: title.into(),
         message: message.into(),
         session_title: None,
+        click: None,
     }
 }
 
@@ -402,6 +403,7 @@ fn the_notifier_posts_only_the_events_that_are_on_and_only_with_a_url() {
             ..RemoteNotifyEvents::default()
         },
         session_title_projects: None,
+        phone_link: None,
     });
     settle(notifier.notify(leaky()));
     settle(notifier.notify(notice(RemoteEventName::Test, "x", "")));
@@ -506,6 +508,7 @@ fn a_session_event_posts_once_only_while_its_switch_is_on_and_a_url_is_saved() {
                 ..RemoteNotifyEvents::default()
             },
             session_title_projects: None,
+            phone_link: None,
         });
         post_all();
         let calls = calls.lock().unwrap();
@@ -527,6 +530,7 @@ fn a_session_event_posts_once_only_while_its_switch_is_on_and_a_url_is_saved() {
             ..RemoteNotifyEvents::default()
         },
         session_title_projects: None,
+        phone_link: None,
     });
     post_all();
     assert_eq!(calls.lock().unwrap().len(), 0);
@@ -632,6 +636,7 @@ fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
                 ..RemoteNotifyEvents::default()
             },
             session_title_projects: None,
+            phone_link: None,
         })
     });
     let kept: TitleCheck = Arc::new(|| false);
@@ -731,4 +736,77 @@ fn read_request(stream: &TcpStream) -> Option<Seen> {
         head,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+#[test]
+fn a_session_post_links_to_the_phone_page_by_ntfy_s_click_header_or_the_webhook_s_url() {
+    use relay_core::remote_notify::phone_page_link;
+    const LINK: &str = "https://mac.tail-1234.ts.net/";
+    // Only a plain DNS name becomes a link, to its root.
+    assert_eq!(
+        phone_page_link("mac.tail-1234.ts.net").as_deref(),
+        Some(LINK)
+    );
+    assert_eq!(
+        phone_page_link("Mac.Tail-1234.ts.net.").as_deref(),
+        Some(LINK)
+    );
+    for bad in [
+        "",
+        "mac",
+        "mac.ts.net/x",
+        "mac.ts.net?x",
+        "mac.ts.net:443",
+        "user@mac.ts.net",
+        "mac..ts.net",
+        "-mac.ts.net",
+        "mac .ts.net",
+        "mac.ts.net\r\nX-Evil: 1",
+        "mäc.ts.net",
+    ] {
+        assert_eq!(phone_page_link(bad), None, "{bad:?}");
+    }
+    assert_eq!(phone_page_link(&format!("{}.ts.net", "a".repeat(64))), None);
+
+    for (event, text, _) in SESSION_EVENTS {
+        let linked = RemoteNotice {
+            click: Some(LINK.into()),
+            ..notice(event, text, "")
+        };
+        assert_eq!(ntfy_request(&linked).header("Click"), Some(LINK));
+        let json = serde_json::to_value(webhook_payload(&linked, now(), "0.29.0")).unwrap();
+        assert_eq!(json["url"], LINK);
+        // Without one: no header, and the webhook's body has no `url` key at all.
+        let plain = notice(event, text, "");
+        assert_eq!(ntfy_request(&plain).header("Click"), None);
+        let json = serde_json::to_value(webhook_payload(&plain, now(), "0.29.0")).unwrap();
+        assert!(json.get("url").is_none(), "{json}");
+    }
+    // Never on another event, and never a link that is not a phone page's root.
+    let account = RemoteNotice {
+        click: Some(LINK.into()),
+        ..notice(RemoteEventName::LimitNear, "Alto is at 91%", "")
+    };
+    assert_eq!(ntfy_request(&account).header("Click"), None);
+    assert!(
+        serde_json::to_value(webhook_payload(&account, now(), "0.29.0"))
+            .unwrap()
+            .get("url")
+            .is_none()
+    );
+    let (event, text, _) = SESSION_EVENTS[0];
+    for other in [
+        "https://mac.tail-1234.ts.net/oturumlar/0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "https://mac.tail-1234.ts.net/#/oturumlar",
+        "http://mac.tail-1234.ts.net/",
+        "https://mac.tail-1234.ts.net",
+    ] {
+        let bent = RemoteNotice {
+            click: Some(other.into()),
+            ..notice(event, text, "")
+        };
+        assert_eq!(ntfy_request(&bent).header("Click"), None, "{other}");
+        let json = serde_json::to_value(webhook_payload(&bent, now(), "0.29.0")).unwrap();
+        assert!(json.get("url").is_none(), "{other}");
+    }
 }

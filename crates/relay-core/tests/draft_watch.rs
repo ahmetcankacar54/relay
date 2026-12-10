@@ -904,9 +904,15 @@ fn script(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The first end a native watch said, waited for: its helper is a program started for the test,
+/// which a loaded machine can hold up far past the 5 s the other waits allow.
 #[cfg(unix)]
 fn ended(kept: &Kept) -> DesktopWatchEnd {
-    wait_until("the watch to end", || !kept.ends.lock().unwrap().is_empty());
+    wait_until_within(
+        "the watch to end",
+        std::time::Duration::from_secs(60),
+        || !kept.ends.lock().unwrap().is_empty(),
+    );
     kept.ends.lock().unwrap()[0]
 }
 

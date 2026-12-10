@@ -797,9 +797,9 @@ fn an_id_stays_open_to_phones_only_while_it_names_the_same_sign_in() {
 }
 
 /// What the sessions post to the owner's ntfy topic or webhook is chosen on this computer, like
-/// phone access: a backup carries none of the four session events nor the projects whose posts
-/// carry the session's title, and a file that carries them anyway changes neither here. The
-/// rest of the remote notifications travels.
+/// phone access: a backup carries none of the four session events, the projects whose posts
+/// carry the session's title or the link to this computer's phone page, and a file that carries
+/// them anyway changes none of them here. The rest of the remote notifications travels.
 #[test]
 fn the_sessions_posts_stay_this_computers_both_ways() {
     use relay_core::shared::types::{RemoteNotifyEvents, RemoteNotifyKind, RemoteNotifySettings};
@@ -819,6 +819,7 @@ fn the_sessions_posts_stay_this_computers_both_ways() {
                 session_finished: session,
             },
             session_title_projects: projects,
+            phone_link: session,
         };
     let theirs = group(
         Some(true),
@@ -881,5 +882,6 @@ fn the_sessions_posts_stay_this_computers_both_ways() {
             after.session_title_projects,
             own.and_then(|o| o.session_title_projects.clone())
         );
+        assert_eq!(after.phone_link, own.and_then(|o| o.phone_link));
     }
 }

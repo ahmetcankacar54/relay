@@ -37,6 +37,8 @@ pub struct SessionNotifyChoices {
 pub struct SessionChoices {
     pub default_access: SessionAccess,
     pub notify: SessionNotifyChoices,
+    /// A session's notification on this Mac shows its thread's title.
+    pub notification_titles: bool,
     pub keep_awake: bool,
     pub cli_paths: SessionCliPaths,
 }
@@ -51,13 +53,14 @@ pub const DEFAULT_SESSION_NOTIFY: SessionNotifyChoices = SessionNotifyChoices {
 };
 
 /// What a registry from before the Sessions settings reads as: a new session that can edit (as
-/// one started before the setting existed), the notifications above, the Mac kept awake while an
-/// agent works, and the CLIs Relay finds. A stored access word that is not offered is another
-/// matter: it reads as `ask` ([`SessionAccess::read`]).
+/// one started before the setting existed), the notifications above with the thread's title in
+/// them, the Mac kept awake while an agent works, and the CLIs Relay finds. A stored access word
+/// that is not offered is another matter: it reads as `ask` ([`SessionAccess::read`]).
 pub fn default_session_settings() -> SessionChoices {
     SessionChoices {
         default_access: SessionAccess::Edit,
         notify: DEFAULT_SESSION_NOTIFY,
+        notification_titles: true,
         keep_awake: true,
         cli_paths: SessionCliPaths::default(),
     }
@@ -79,6 +82,7 @@ pub fn session_settings(sessions: Option<&SessionSettings>) -> SessionChoices {
             failure: notify.failure.unwrap_or(d.notify.failure),
             finished: notify.finished.unwrap_or(d.notify.finished),
         },
+        notification_titles: s.notification_titles.unwrap_or(d.notification_titles),
         keep_awake: s.keep_awake.unwrap_or(d.keep_awake),
         cli_paths: SessionCliPaths {
             codex: path(cli_paths.codex),

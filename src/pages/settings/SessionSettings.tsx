@@ -72,24 +72,29 @@ const NOTIFY = [
 
 /**
  * What a change of the Sessions group sends: a patch of `sessions` replaces the whole group but
- * the CLI paths, so it always carries all three, the ones not changed as stored.
+ * the CLI paths, so it always carries all four, the ones not changed as stored.
  */
 export function sessionsPatch(
   current: SessionChoices,
   change: Partial<
-    Pick<SessionChoices, "defaultAccess" | "notify" | "keepAwake">
+    Pick<
+      SessionChoices,
+      "defaultAccess" | "notify" | "notificationTitles" | "keepAwake"
+    >
   >,
 ): SessionSettingsPatch {
   return {
     defaultAccess: change.defaultAccess ?? current.defaultAccess,
     notify: change.notify ?? current.notify,
+    notificationTitles: change.notificationTitles ?? current.notificationTitles,
     keepAwake: change.keepAwake ?? current.keepAwake,
   };
 }
 
 /**
  * Settings → General → Sessions: the access a new session starts with, which session events
- * notify, and (macOS) keeping the Mac awake while an agent works.
+ * notify and whether a notification shows the thread's title, and (macOS) keeping the Mac awake
+ * while an agent works.
  */
 export function SessionsGroup() {
   const { api, settings, busy, desktop, action, data } = useRelay();
@@ -156,6 +161,20 @@ export function SessionsGroup() {
           />
         </SettingRow>
       ))}
+      {/* A title can be the first words of a prompt, and the system may show a notification on
+          the lock screen: off, the agent's name stands in its place. */}
+      <SettingRow
+        label={t("settings.sessions.notificationTitles")}
+        htmlFor="sessions-notification-titles"
+        description={t("settings.sessions.notificationTitlesDescription")}
+      >
+        <Switch
+          id="sessions-notification-titles"
+          checked={current.notificationTitles}
+          disabled={disabled}
+          onCheckedChange={(notificationTitles) => save({ notificationTitles })}
+        />
+      </SettingRow>
       {data?.diagnostics.platform === "darwin" && (
         <SettingRow
           label={t("settings.sessions.keepAwake")}
