@@ -105,13 +105,7 @@ impl ApprovalDir {
                 "relay-claude-approvals-{}",
                 uuid::Uuid::new_v4().simple()
             ));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
+            match relay_core::fs_util::create_private_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),

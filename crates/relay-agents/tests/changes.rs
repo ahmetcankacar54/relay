@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 use relay_agents::changes::{self, ChangeStatus, ChangedFile, Changes, MAX_DIFF, MAX_FILES};
@@ -561,6 +562,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     out
 }
 
+#[cfg(unix)]
 fn real_git() -> PathBuf {
     relay_agents::delegate::find_executable(&env(), "git").expect("git is installed")
 }

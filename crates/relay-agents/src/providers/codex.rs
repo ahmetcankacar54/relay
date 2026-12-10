@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -68,6 +69,12 @@ const TURN_QUEUE: usize = 256;
 /// The most bytes (as the lines came) of server messages routed to one turn and not yet taken by
 /// it; the dispatcher waits past it, as past [`TURN_QUEUE`].
 const TURN_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// How many interrupt limits a new turn of a thread waits for the worker of its previous turn
+/// (which the engine may have ended before its worker returned) to finish, its clean included:
+/// that worker needs at most one limit after it was told to stop.
+const PREVIOUS_TURN_WAIT_FACTOR: u32 = 2;
+const PREVIOUS_TURN_BUSY_TEXT: &str =
+    "Codex is still ending this session's previous turn. Try again in a moment.";
 
 /// How long listing Codex's sessions, or reading one back, may take in all.
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -139,16 +146,38 @@ struct RunningTurns {
 struct SessionInner {
     rpc: RpcClient,
     loaded_threads: Mutex<HashSet<String>>,
-    turns: Mutex<HashMap<String, TurnQueue>>,
+    turns: Arc<TurnRegistry>,
     running: Mutex<RunningTurns>,
+}
+
+/// The turn registered for each thread of one server: at most one, from before its `turn/start`
+/// until its worker is done with the thread (its clean included).
+#[derive(Default)]
+struct TurnRegistry {
+    queues: Mutex<HashMap<String, TurnQueue>>,
+    /// Told whenever a registration goes.
+    gone: Condvar,
+    /// The identity the last registration got.
+    last: AtomicU64,
 }
 
 /// Where the dispatcher hands a running turn its server messages: each with the size of the line
 /// it came as, held to [`TURN_QUEUE`] messages and [`TURN_QUEUE_BYTES`] bytes.
 #[derive(Clone)]
 struct TurnQueue {
+    /// Which registration this is: only it takes itself away.
+    id: u64,
     tx: mpsc::SyncSender<(ServerMsg, usize)>,
     held: HeldBytes,
+}
+
+/// Why a turn could not register for its thread.
+#[derive(Debug, PartialEq, Eq)]
+enum Unregistered {
+    /// The turn was stopped while it waited.
+    Stopped,
+    /// The previous turn of the thread still held it at the end of the wait.
+    Busy,
 }
 
 /// A running turn's end of its [`TurnQueue`].
@@ -190,46 +219,107 @@ impl SessionInner {
     fn running(&self) -> std::sync::MutexGuard<'_, RunningTurns> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
 
-    fn register_turn(self: &Arc<Self>, thread_id: &str) -> (TurnInbox, TurnRegistration) {
+impl TurnRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, TurnQueue>> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The queue of the turn registered for `thread_id`.
+    fn queue(&self, thread_id: &str) -> Option<TurnQueue> {
+        self.lock().get(thread_id).cloned()
+    }
+
+    /// Takes every registration away (the server closed), and lets the turns waiting go on.
+    fn drain(&self) -> Vec<TurnQueue> {
+        let queues = self.lock().drain().map(|(_, queue)| queue).collect();
+        self.gone.notify_all();
+        queues
+    }
+
+    /// Registers a turn of `thread_id`. While another turn of the thread is registered (its
+    /// worker still ending it), this waits for that one to go, at most `wait`, and never takes
+    /// its place: past the wait it is [`Unregistered::Busy`], and [`Unregistered::Stopped`] as
+    /// soon as `stopped` says so.
+    fn register(
+        self: &Arc<Self>,
+        thread_id: &str,
+        wait: Duration,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(TurnInbox, TurnRegistration), Unregistered> {
+        let deadline = Instant::now() + wait;
+        let mut turns = self.lock();
+        while turns.contains_key(thread_id) {
+            if stopped() {
+                return Err(Unregistered::Stopped);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Unregistered::Busy);
+            };
+            turns = self
+                .gone
+                .wait_timeout(turns, left.min(LOOP_POLL))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::sync_channel(TURN_QUEUE);
         let held = HeldBytes::default();
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        turns.insert(
             thread_id.to_owned(),
             TurnQueue {
+                id,
                 tx,
                 held: held.clone(),
             },
         );
-        (
+        Ok((
             TurnInbox {
                 rx,
                 held: held.clone(),
             },
             TurnRegistration {
-                session: Arc::clone(self),
+                registry: Arc::clone(self),
                 thread_id: thread_id.to_owned(),
+                id,
                 held,
             },
-        )
+        ))
     }
 }
 
+/// A turn's hold on its thread's server messages. Dropped, it takes away its own registration
+/// only (never one made after it), and a turn waiting for the thread goes on.
 struct TurnRegistration {
-    session: Arc<SessionInner>,
+    registry: Arc<TurnRegistry>,
     thread_id: String,
+    id: u64,
     held: HeldBytes,
+}
+
+impl TurnRegistration {
+    /// The turn takes no more messages: what the server still sends for its thread is dropped
+    /// and its requests are cancelled, while the thread stays the turn's until it is dropped.
+    fn close(&self) {
+        // A dispatcher waiting for room in this turn's queue gives up.
+        self.held.close();
+    }
 }
 
 impl Drop for TurnRegistration {
     fn drop(&mut self) {
-        self.session
-            .turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.thread_id);
-        // A dispatcher waiting for room in this turn's queue gives up.
-        self.held.close();
+        {
+            let mut turns = self.registry.lock();
+            if turns
+                .get(&self.thread_id)
+                .is_some_and(|queue| queue.id == self.id)
+            {
+                turns.remove(&self.thread_id);
+            }
+        }
+        self.close();
+        self.registry.gone.notify_all();
     }
 }
 
@@ -256,8 +346,13 @@ impl ServerSession {
         }
     }
 
-    fn register_turn(&self, thread_id: &str) -> (TurnInbox, TurnRegistration) {
-        self.inner.register_turn(thread_id)
+    fn register_turn(
+        &self,
+        thread_id: &str,
+        wait: Duration,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(TurnInbox, TurnRegistration), Unregistered> {
+        self.inner.turns.register(thread_id, wait, stopped)
     }
 }
 
@@ -713,7 +808,7 @@ impl CodexProvider {
         let inner = Arc::new(SessionInner {
             rpc,
             loaded_threads: Mutex::new(HashSet::new()),
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::default(),
             running: Mutex::new(RunningTurns::default()),
         });
 
@@ -938,7 +1033,8 @@ impl CodexProvider {
                 None => LOOP_POLL,
             };
 
-            match rx.recv_timeout(wait) {
+            let polled = rx.recv_timeout(wait);
+            match polled {
                 Ok(ServerMsg::Notification { method, params }) => {
                     if let Some(end) = state.handle_notification(&method, &params, sink) {
                         // A turn that ends after Stop, however it ends, has its commands ended.
@@ -959,8 +1055,13 @@ impl CodexProvider {
                     );
                 }
                 Ok(ServerMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                    // A closed server has ended its commands.
-                    self.reset_server(server);
+                    let closed = matches!(polled, Ok(ServerMsg::Closed));
+                    // A closed server has ended its commands. A queue that is gone is never a
+                    // reason to end the server: other turns may run on it (one that did close is
+                    // let go by its dispatcher).
+                    if closed {
+                        self.reset_server(server);
+                    }
                     let end = if interrupt_deadline.is_some() {
                         TurnEnd::Interrupted
                     } else {
@@ -1349,8 +1450,24 @@ impl Provider for CodexProvider {
             return TurnEnd::Interrupted;
         }
 
-        // Register before `turn/start` so early notifications are buffered and never lost.
-        let (rx, turn_reg) = server.register_turn(&native_id);
+        // Register before `turn/start` so early notifications are buffered and never lost. The
+        // worker of the thread's previous turn may still be ending it (the engine can end a turn
+        // before its worker returns): this one waits for it, its clean included, and never takes
+        // its place.
+        let wait = self.interrupt_timeout * PREVIOUS_TURN_WAIT_FACTOR;
+        let (rx, turn_reg) = match server
+            .register_turn(&native_id, wait, || stop.is_set() || self.shutting_down())
+        {
+            Ok(registered) => registered,
+            Err(Unregistered::Stopped) => return TurnEnd::Interrupted,
+            Err(Unregistered::Busy) => {
+                return TurnEnd::Failed(Failure {
+                    class: FailureClass::Provider,
+                    text: PREVIOUS_TURN_BUSY_TEXT.to_owned(),
+                    resets_at: None,
+                });
+            }
+        };
 
         let mut turn_params = Map::new();
         turn_params.insert("threadId".to_owned(), json!(native_id));
@@ -1442,12 +1559,15 @@ impl Provider for CodexProvider {
             interrupt,
         );
         // The turn has returned: what the server still sends for its thread (the commands the
-        // clean ends complete as failed) is dropped quietly, and its requests are cancelled.
+        // clean ends complete as failed) is dropped quietly, and its requests are cancelled. The
+        // thread stays this turn's until its clean is done, so a next turn of it never has its
+        // commands ended by this clean.
         drop(rx);
-        drop(turn_reg);
+        turn_reg.close();
         if let Some(deadline) = ending.clean_by {
             self.clean_after_stop(&server, &state.thread_id, deadline, sink);
         }
+        drop(turn_reg);
         ending.end
     }
 
@@ -1548,14 +1668,7 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
         match incoming {
             Incoming::Timeout => continue,
             Incoming::Closed(_) => {
-                let queues: Vec<TurnQueue> = inner
-                    .turns
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain()
-                    .map(|(_, queue)| queue)
-                    .collect();
-                for queue in queues {
+                for queue in inner.turns.drain() {
                     // A turn whose queue is full learns it from the queue ending instead.
                     let _ = queue.tx.try_send((ServerMsg::Closed, 0));
                 }
@@ -1575,13 +1688,7 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                     inner.unmark_thread_loaded(tid);
                 }
                 if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
-                    let queue = inner
-                        .turns
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(tid)
-                        .cloned();
-                    if let Some(queue) = queue {
+                    if let Some(queue) = inner.turns.queue(tid) {
                         deliver(
                             &inner,
                             &queue,
@@ -1614,14 +1721,7 @@ fn dispatch_loop(inner: Arc<SessionInner>, shared: Arc<ProviderShared>) {
                     let routed = params
                         .get("threadId")
                         .and_then(Value::as_str)
-                        .and_then(|tid| {
-                            inner
-                                .turns
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(tid)
-                                .cloned()
-                        });
+                        .and_then(|tid| inner.turns.queue(tid));
                     if let Some(queue) = routed {
                         let request = ServerMsg::Request {
                             id: id.clone(),
@@ -3504,5 +3604,87 @@ fn parse_timestamp_ms(value: &Value) -> Option<i64> {
         raw.checked_mul(1000)
     } else {
         Some(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_WAIT: Duration = Duration::ZERO;
+
+    fn notify(queue: &TurnQueue, text: &str) {
+        queue
+            .tx
+            .try_send((
+                ServerMsg::Notification {
+                    method: text.to_owned(),
+                    params: Value::Null,
+                },
+                0,
+            ))
+            .unwrap();
+    }
+
+    fn method_of(inbox: &TurnInbox) -> String {
+        match inbox.recv_timeout(Duration::from_secs(1)) {
+            Ok(ServerMsg::Notification { method, .. }) => method,
+            _ => panic!("no notification"),
+        }
+    }
+
+    #[test]
+    fn a_registration_is_never_replaced_and_takes_away_only_itself() {
+        let registry = Arc::new(TurnRegistry::default());
+        let (first_inbox, first) = registry.register("t", NO_WAIT, || false).unwrap();
+
+        // A second turn of the thread does not take its place: past its wait it is busy, and a
+        // stopped one says so.
+        assert_eq!(
+            registry
+                .register("t", Duration::from_millis(30), || false)
+                .err(),
+            Some(Unregistered::Busy)
+        );
+        assert_eq!(
+            registry
+                .register("t", Duration::from_secs(5), || true)
+                .err(),
+            Some(Unregistered::Stopped)
+        );
+        notify(&registry.queue("t").unwrap(), "to-first");
+        assert_eq!(method_of(&first_inbox), "to-first");
+
+        // Closed, the first still holds the thread; another thread is free.
+        first.close();
+        assert!(registry.queue("t").is_some());
+        let (_other_inbox, _other) = registry.register("u", NO_WAIT, || false).unwrap();
+
+        // A turn waiting for the thread goes on once the first is dropped.
+        let waiting = {
+            let registry = Arc::clone(&registry);
+            thread::spawn(move || {
+                registry
+                    .register("t", Duration::from_secs(5), || false)
+                    .unwrap()
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished(), "the second turn did not wait");
+        drop(first);
+        let (second_inbox, second) = waiting.join().unwrap();
+        notify(&registry.queue("t").unwrap(), "to-second");
+        assert_eq!(method_of(&second_inbox), "to-second");
+
+        // A registration taken away (the server closed) and dropped later never takes away the
+        // one made after it.
+        assert_eq!(registry.drain().len(), 2);
+        let (third_inbox, _third) = registry.register("t", NO_WAIT, || false).unwrap();
+        drop(second);
+        notify(
+            &registry.queue("t").expect("the third is still there"),
+            "to-third",
+        );
+        assert_eq!(method_of(&third_inbox), "to-third");
     }
 }

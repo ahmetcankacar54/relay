@@ -41,6 +41,9 @@ pub const MARKER_HEADER: &str = "x-relay-sessions";
 /// Header `tailscale serve` adds to a request that came in from the internet through Funnel; the
 /// device gate refuses any request that carries it, whatever its value.
 pub const FUNNEL_HEADER: &str = "tailscale-funnel-request";
+/// Headers a proxy sets on what it forwards (`tailscale serve` sets both, over any value the
+/// client sent): a request that carries either did not come to the loopback port directly.
+pub const FORWARDED_HEADERS: [&str; 2] = ["x-forwarded-for", "x-forwarded-host"];
 /// Maximum accepted request body size for `POST /api/v2/call` (1 MiB).
 pub const MAX_CALL_BODY: usize = 1024 * 1024;
 /// Maximum time allowed for a `POST /api/v2/call` body to arrive.
@@ -168,6 +171,9 @@ pub struct Head<'a> {
     /// Whether the header `Tailscale-Funnel-Request` is present ([`FUNNEL_HEADER`]): the request
     /// came from the internet.
     pub funnel: bool,
+    /// Whether `X-Forwarded-For` or `X-Forwarded-Host` is present ([`FORWARDED_HEADERS`]): the
+    /// request came through a proxy.
+    pub forwarded: bool,
 }
 
 /// Refusal returned by a [`Gate`] before any request body is read.
@@ -1140,6 +1146,7 @@ struct OwnedHead {
     cookie: Option<String>,
     marker: bool,
     funnel: bool,
+    forwarded: bool,
 }
 
 impl OwnedHead {
@@ -1152,6 +1159,7 @@ impl OwnedHead {
             cookie: head.cookie.map(str::to_owned),
             marker: head.marker,
             funnel: head.funnel,
+            forwarded: head.forwarded,
         }
     }
 
@@ -1165,6 +1173,7 @@ impl OwnedHead {
             cookie: self.cookie.as_deref(),
             marker: self.marker,
             funnel: self.funnel,
+            forwarded: self.forwarded,
         }
     }
 }
@@ -1221,6 +1230,9 @@ async fn handle_request(
         cookie: header("cookie"),
         marker: parts.headers.contains_key(MARKER_HEADER),
         funnel: parts.headers.contains_key(FUNNEL_HEADER),
+        forwarded: FORWARDED_HEADERS
+            .iter()
+            .any(|name| parts.headers.contains_key(*name)),
     };
     let caller = match shared.gate.admit(&head) {
         Ok(Admission::Caller(caller)) => caller,
@@ -1388,6 +1400,7 @@ mod tests {
             cookie: None,
             marker: true,
             funnel: false,
+            forwarded: false,
         };
         assert_eq!(gate.caller(&base), Ok(Caller::Desktop));
         assert_eq!(

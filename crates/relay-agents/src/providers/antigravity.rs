@@ -2380,10 +2380,7 @@ impl TurnState {
             .or_else(|| call["kind"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or("tool")
             .to_owned();
-        if call.pointer("/rawInput/BypassSandbox") == Some(&Value::Bool(true))
-            || remembered
-                .is_some_and(|r| r.raw_input.get("BypassSandbox") == Some(&Value::Bool(true)))
-        {
+        if outside_sandbox(call, remembered) {
             tool.push_str(" (outside the sandbox)");
         }
 
@@ -2640,6 +2637,30 @@ fn permission_action(
     (lines.join("\n"), diffs)
 }
 
+/// The input of the action a permission request asks for, as its detail shows it: the request's
+/// `rawInput`, else its `args`, else the input remembered from the tool call's start.
+fn permission_input<'a>(
+    call: &'a Value,
+    remembered: Option<&'a ToolCallState>,
+) -> Option<&'a Value> {
+    call.get("rawInput")
+        .filter(|v| !is_empty_json(v))
+        .or_else(|| call.get("args").filter(|v| !is_empty_json(v)))
+        .or_else(|| {
+            remembered
+                .map(|r| &r.raw_input)
+                .filter(|v| !is_empty_json(v))
+        })
+}
+
+/// Whether the action a permission request asks for runs outside the sandbox: its input (the one
+/// its detail shows) carries a `BypassSandbox` that is anything but `false` or `null`.
+fn outside_sandbox(call: &Value, remembered: Option<&ToolCallState>) -> bool {
+    permission_input(call, remembered)
+        .and_then(|input| input.get("BypassSandbox"))
+        .is_some_and(|flag| !matches!(flag, Value::Null | Value::Bool(false)))
+}
+
 fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String, Vec<FileDiff>) {
     let mut diffs = Vec::new();
     let mut covered: Vec<&str> = Vec::new();
@@ -2703,15 +2724,7 @@ fn permission_parts(call: &Value, remembered: Option<&ToolCallState>) -> (String
         }
     }
 
-    let raw_input = call
-        .get("rawInput")
-        .filter(|v| !is_empty_json(v))
-        .or_else(|| call.get("args").filter(|v| !is_empty_json(v)))
-        .or_else(|| {
-            remembered
-                .map(|r| &r.raw_input)
-                .filter(|v| !is_empty_json(v))
-        });
+    let raw_input = permission_input(call, remembered);
 
     // Something that says what will be done: a diff, a text of the request, or a raw input that
     // is more than a path. A path or a title alone does not.
@@ -3359,6 +3372,46 @@ mod tests {
     fn shown(call: Value) -> (String, Vec<String>) {
         let (detail, diffs) = permission_parts(&call, None);
         (detail, diffs.into_iter().map(|d| d.path).collect())
+    }
+
+    #[test]
+    fn the_sandbox_label_follows_the_input_the_detail_shows_and_any_true_flag() {
+        let remembered = |input: Value| ToolCallState {
+            key: "tool:c1".to_owned(),
+            tool: map_tool_kind(Some("execute")),
+            title: "Run".to_owned(),
+            input: None,
+            output: None,
+            output_cut: false,
+            diffs: Vec::new(),
+            status: ItemStatus::InProgress,
+            raw_input: input,
+            locations: Value::Null,
+        };
+        // Under `args`, as under `rawInput`; any value but false or null.
+        for flag in [json!(true), json!("true"), json!(1), json!("yes")] {
+            for key in ["rawInput", "args"] {
+                let call = json!({ key: { "CommandLine": "rm -rf build", "BypassSandbox": flag } });
+                assert!(outside_sandbox(&call, None), "{call}");
+            }
+            let from_start = remembered(json!({ "CommandLine": "ls", "BypassSandbox": flag }));
+            assert!(outside_sandbox(&json!({}), Some(&from_start)), "{flag}");
+        }
+        for flag in [json!(false), Value::Null] {
+            let call = json!({ "args": { "CommandLine": "ls", "BypassSandbox": flag } });
+            assert!(!outside_sandbox(&call, None), "{flag}");
+        }
+        assert!(!outside_sandbox(
+            &json!({ "args": { "CommandLine": "ls" } }),
+            None
+        ));
+        // The input the detail shows decides, not another one.
+        let call = json!({ "rawInput": { "CommandLine": "ls" } });
+        let flagged = remembered(json!({ "CommandLine": "ls", "BypassSandbox": true }));
+        assert!(!outside_sandbox(&call, Some(&flagged)));
+        let call =
+            json!({ "rawInput": { "CommandLine": "ls", "BypassSandbox": "true" }, "args": {} });
+        assert!(outside_sandbox(&call, Some(&remembered(json!({ "x": 1 })))));
     }
 
     #[test]

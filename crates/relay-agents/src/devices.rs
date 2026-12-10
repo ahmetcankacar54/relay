@@ -226,17 +226,23 @@ impl DeviceFiles {
             self.dir
                 .join(format!(".{name}.{}", uuid::Uuid::new_v4().simple())),
         );
-        std::fs::write(
-            &temp,
-            serde_json::to_string_pretty(value).unwrap_or_default(),
-        )?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        let written = (|| {
+            std::fs::write(
+                &temp,
+                serde_json::to_string_pretty(value).unwrap_or_default(),
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&temp, file)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-        std::fs::rename(temp, file)
+        written
     }
 
     /// Runs `change` holding the lock every writer of these files takes.
@@ -257,7 +263,18 @@ impl DeviceFiles {
 
     /// The paired devices; none when the file is missing or cannot be read.
     pub fn devices(&self) -> Vec<Device> {
-        self.read(DEVICES_FILE).unwrap_or_default()
+        self.read_devices().unwrap_or_default()
+    }
+
+    /// The paired devices as `devices.json` holds them now: none when it is missing, the error
+    /// when it cannot be read or is not a list of devices (it may be one being restored).
+    pub fn read_devices(&self) -> io::Result<Vec<Device>> {
+        match std::fs::read_to_string(self.devices_path()) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn device(&self, id: &str) -> Option<Device> {
@@ -301,7 +318,9 @@ impl DeviceFiles {
     /// [`OLD_DEVICE_FULL_ACCESS`]). A name with nothing left once cleaned ([`device_name`]) is
     /// refused before the code is looked at (`InvalidInput`). Fails closed: a wrong try whose
     /// count cannot be written ends the pairing (as far as it can be removed), and a right code
-    /// whose pairing cannot be removed pairs nothing and answers the error.
+    /// whose pairing cannot be removed pairs nothing and answers the error. A right code while
+    /// `devices.json` cannot be read, or whose device cannot be written, pairs nothing, answers
+    /// the error and leaves the code as it was, so it works on the next try.
     pub fn pair(
         &self,
         code: &str,
@@ -333,9 +352,11 @@ impl DeviceFiles {
                 }
                 return Ok(None);
             }
+            // The list a new device joins must be the one in the file: one that cannot be read
+            // pairs nothing (the code stays for a later try), so no device is written away.
+            let mut devices = self.read_devices()?;
             // A code is used once: one that cannot be taken away pairs nothing.
-            std::fs::remove_file(file)?;
-            let mut devices = self.devices();
+            std::fs::remove_file(&file)?;
             let id = loop {
                 let id = secret()[..8].to_string();
                 if !devices.iter().any(|d| d.id == id) {
@@ -352,7 +373,12 @@ impl DeviceFiles {
                 full_access,
             };
             devices.push(device.clone());
-            self.write(DEVICES_FILE, &devices)?;
+            if let Err(err) = self.write(DEVICES_FILE, &devices) {
+                // Nothing was paired: the code is put back as it was, so the phone that is told
+                // to try again can, with the same code.
+                let _ = self.write(PAIRING_FILE, &pairing);
+                return Err(err);
+            }
             Ok(Some(NewDevice {
                 device,
                 cookie: format!("{id}.{secret}"),
@@ -360,14 +386,15 @@ impl DeviceFiles {
         })
     }
 
-    /// Changes one device's record; `None` when no device has that id.
+    /// Changes one device's record; `None` when no device has that id. Writes nothing when
+    /// `devices.json` cannot be read.
     fn change_device(
         &self,
         id: &str,
         change: impl FnOnce(&mut Device),
     ) -> io::Result<Option<Device>> {
         self.locked(|| {
-            let mut devices = self.devices();
+            let mut devices = self.read_devices()?;
             let Some(device) = devices.iter_mut().find(|d| d.id == id) else {
                 return Ok(None);
             };
@@ -378,11 +405,11 @@ impl DeviceFiles {
         })
     }
 
-    /// Removes a device; `None` when no device has that id. A running server learns it at its
-    /// next request or stream batch.
+    /// Removes a device; `None` when no device has that id. Writes nothing when `devices.json`
+    /// cannot be read. A running server learns it at its next request or stream batch.
     pub fn remove(&self, id: &str) -> io::Result<Option<Device>> {
         self.locked(|| {
-            let mut devices = self.devices();
+            let mut devices = self.read_devices()?;
             let Some(at) = devices.iter().position(|d| d.id == id) else {
                 return Ok(None);
             };
@@ -448,12 +475,16 @@ pub struct PairedDevices {
 }
 
 impl PairedDevices {
+    /// The devices of `files`, read once now. One instance may serve every gate the host starts
+    /// ([`DeviceGate::with_devices`]); installed in the engine when it starts
+    /// ([`Engine::set_device_rights`]), it answers each device's right from the files also while
+    /// no server runs.
     pub fn new(files: DeviceFiles) -> Arc<Self> {
         let devices = Arc::new(Self {
             files,
             known: Mutex::new(Known::default()),
         });
-        devices.load();
+        let _ = devices.load();
         devices
     }
 
@@ -461,32 +492,37 @@ impl PairedDevices {
         &self.files
     }
 
-    /// Reads `devices.json` now: the devices in it, and the ids that just lost their right.
-    pub fn load(&self) -> (Vec<Device>, Vec<String>) {
+    /// Reads `devices.json` now: the devices in it, and the ids that just lost their right. When
+    /// it cannot be read, the error; the last list read and every right stay as they were.
+    pub fn load(&self) -> io::Result<(Vec<Device>, Vec<String>)> {
         let mut known = lock(&self.known);
-        let removed = self.read_into(&mut known);
-        (known.devices.clone(), removed)
+        let removed = self.read_into(&mut known)?;
+        Ok((known.devices.clone(), removed))
     }
 
     /// Reads `devices.json` again only when its stamp changed; the ids that just lost their right.
-    pub fn refresh(&self) -> Vec<String> {
+    /// When it cannot be read, the error, with nothing changed.
+    pub fn refresh(&self) -> io::Result<Vec<String>> {
         let mut known = lock(&self.known);
         self.refresh_locked(&mut known)
     }
 
-    fn refresh_locked(&self, known: &mut Known) -> Vec<String> {
+    fn refresh_locked(&self, known: &mut Known) -> io::Result<Vec<String>> {
         if known.read && stamp_of(&self.files.devices_path()) == known.stamp {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.read_into(known)
     }
 
     /// Reads the file into `known`. Reads are made one at a time under the lock of `known`, and
     /// the stamp is taken before the read, so a change made while reading is read again next time.
-    fn read_into(&self, known: &mut Known) -> Vec<String> {
-        known.stamp = stamp_of(&self.files.devices_path());
+    /// A missing file is no devices; a file that cannot be read or is not a list of devices
+    /// changes nothing (it is read again next time): one bad read never takes a right away.
+    fn read_into(&self, known: &mut Known) -> io::Result<Vec<String>> {
+        let stamp = stamp_of(&self.files.devices_path());
+        let devices = self.files.read_devices()?;
+        known.stamp = stamp;
         known.read = true;
-        let devices = self.files.devices();
         let mut removed = Vec::new();
         for (id, right) in &known.rights {
             if !devices.iter().any(|d| &d.id == id) && right.swap(false, Ordering::SeqCst) {
@@ -500,14 +536,15 @@ impl PairedDevices {
                 .or_insert_with(|| Arc::new(AtomicBool::new(true)));
         }
         known.devices = devices;
-        removed
+        Ok(removed)
     }
 
-    /// Whether device `id` may act now: it is in `devices.json` (checked by the file's stamp) and
-    /// was not removed.
+    /// Whether device `id` may act now: it is in `devices.json` as the file is now (read again
+    /// whenever its stamp changed, also when no request came in) and was not removed. While the
+    /// file cannot be read, as the last list read says.
     pub fn may_act(&self, id: &str) -> bool {
         let mut known = lock(&self.known);
-        self.refresh_locked(&mut known);
+        let _ = self.refresh_locked(&mut known);
         Self::holds(&known, id)
     }
 
@@ -591,10 +628,23 @@ pub struct DeviceGate {
 
 impl DeviceGate {
     /// A gate for a server on loopback `port`, answering also `tailnet` (`<machine>.<tailnet>
-    /// .ts.net`) when given. It makes `engine` ask the devices' rights before a device acts.
+    /// .ts.net`) when given, with devices of its own read from `files`. It makes `engine` ask
+    /// those devices' rights before a device acts. For the CLI's development server and tests;
+    /// the app uses [`DeviceGate::with_devices`].
     pub fn new(
         engine: &Arc<Engine>,
         files: DeviceFiles,
+        port: u16,
+        tailnet: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::with_devices(engine, PairedDevices::new(files), port, tailnet)
+    }
+
+    /// As [`DeviceGate::new`], with `devices` the host installed in `engine` when it started
+    /// (or installs now), so every gate and the engine share one answer for each device's right.
+    pub fn with_devices(
+        engine: &Arc<Engine>,
+        devices: Arc<PairedDevices>,
         port: u16,
         tailnet: Option<&str>,
     ) -> io::Result<Self> {
@@ -607,7 +657,6 @@ impl DeviceGate {
             })?),
             None => None,
         };
-        let devices = PairedDevices::new(files);
         engine.set_device_rights(Arc::clone(&devices) as Arc<dyn DeviceRights>);
         Ok(Self {
             devices,
@@ -649,14 +698,20 @@ impl DeviceGate {
         }
     }
 
-    /// Where a request with this `Host` came in, and the page's own origin there.
-    fn place(&self, host: Option<&str>) -> Option<(Place, String)> {
-        let host = host?.trim();
+    /// Where a request came in, by its `Host`, and the page's own origin there. `tailscale serve`
+    /// forwards the client's `Host` unchanged to loopback and sets `X-Forwarded-For` and
+    /// `X-Forwarded-Host` itself: a request that carries either came through a proxy and is never
+    /// placed on loopback, whatever its `Host` says.
+    fn place(&self, head: &Head<'_>) -> Option<(Place, String)> {
+        let host = head.host?.trim();
         if let Some(tailnet) = &self.tailnet {
             let name = host.strip_suffix(":443").unwrap_or(host);
             if name.eq_ignore_ascii_case(tailnet) {
                 return Some((Place::Tailnet, format!("https://{tailnet}")));
             }
+        }
+        if head.forwarded {
+            return None;
         }
         let port = self.port;
         let loopback = host == format!("127.0.0.1:{port}")
@@ -685,7 +740,7 @@ impl Gate for DeviceGate {
         if head.funnel {
             return Err(NOT_SERVED);
         }
-        let (place, own) = self.place(head.host).ok_or(NOT_SERVED)?;
+        let (place, own) = self.place(head).ok_or(NOT_SERVED)?;
         // An origin, when there is one, is the page's own; a GET from another site (the event
         // stream too) is refused like any other request.
         if head
@@ -705,8 +760,9 @@ impl Gate for DeviceGate {
         if head.method == "POST" && head.path == PAIR_PATH {
             return Ok(Admission::Pair);
         }
-        // Read on every request, so a device removed in another process is out at once.
-        let (devices, removed) = self.devices.load();
+        // Read on every request, so a device removed in another process is out at once. A file
+        // that cannot be read now fails this request only: every device keeps its right.
+        let (devices, removed) = self.devices.load().map_err(|_| FILES_BUSY)?;
         self.drop_devices(&removed);
         let device = device_by_cookie(&devices, head.cookie).ok_or(NOT_PAIRED)?;
         if !self.devices.may_act(&device.id) {
@@ -732,7 +788,7 @@ impl Gate for DeviceGate {
         if head.funnel {
             return Err(NOT_SERVED);
         }
-        let (place, _) = self.place(head.host).ok_or(NOT_SERVED)?;
+        let (place, _) = self.place(head).ok_or(NOT_SERVED)?;
         // A name with nothing left once cleaned is no name: the code is not even looked at.
         if device_name(name).is_none() {
             return Err(NO_NAME);
@@ -748,8 +804,9 @@ impl Gate for DeviceGate {
             .pair(code, name, (self.now)(), host, Some(NEW_DEVICE_FULL_ACCESS))
             .map_err(|_| FILES_BUSY)?
             .ok_or(CODE_REFUSED)?;
-        let (_, removed) = self.devices.load();
-        self.drop_devices(&removed);
+        if let Ok((_, removed)) = self.devices.load() {
+            self.drop_devices(&removed);
+        }
         Ok(Paired {
             answer: PairAnswer {
                 device: PairedDevice {

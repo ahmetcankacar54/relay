@@ -24,7 +24,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -36,6 +36,7 @@ const MIGRATIONS: &[Migration] = &[
     (4, migrate_v4),
     (5, migrate_v5),
     (6, migrate_v6),
+    (7, migrate_v7),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1805,6 +1806,37 @@ fn migrate_v6(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
              imported_at INTEGER NOT NULL
          );",
     )?;
+    Ok(())
+}
+
+/// Version 7: titles and messages are kept for searching folded by the one rule of
+/// [`searchable`] (which now also drops the combining dot above and reads the dotless i as `i`):
+/// every earlier title and message is folded again, each message keeping its row number.
+fn migrate_v7(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    let titles: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, title FROM threads")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, title) in titles {
+        tx.execute(
+            "UPDATE threads SET title_search = ?2 WHERE id = ?1",
+            params![id, searchable(&title)],
+        )?;
+    }
+    let indexed: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.id, i.thread_id, i.kind_json
+             FROM search_items m JOIN items i ON i.id = m.item_id
+             ORDER BY m.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, thread_id, kind_json) in indexed {
+        let kind: ItemKind = serde_json::from_str(&kind_json)?;
+        index_item_tx(tx, &id, &thread_id, &kind, true)?;
+    }
     Ok(())
 }
 

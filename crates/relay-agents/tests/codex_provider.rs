@@ -74,6 +74,10 @@ terminals = {}
 # `run-cmd` turns wait for turn/interrupt.
 held = {}
 open_turns = {}
+# `late-interrupt` turns, per thread: turn id. Their turn/interrupt is answered half a second
+# late (`late_answers`: (when, request id, thread, turn)), while other requests are served.
+late_turns = {}
+late_answers = []
 
 def end_terminals(tid):
     for proc, _ in terminals.pop(tid, []):
@@ -127,8 +131,17 @@ def release_held():
         send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
         del held[tid]
 
+def answer_late():
+    now = time.time()
+    for entry in [e for e in late_answers if e[0] <= now]:
+        late_answers.remove(entry)
+        _, req_id, tid, turn_id = entry
+        send({"id": req_id, "result": {}})
+        send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+
 def recv_main():
     while True:
+        answer_late()
         line = read_line(0.05)
         if line is not None:
             log_msg(line)
@@ -194,6 +207,11 @@ while True:
         send({"id": req_id, "result": {}})
         # The turn ends; its command goes on running.
         send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted", "items": [], "error": None}}})
+        continue
+
+    if method == "turn/interrupt" and params.get("threadId") in late_turns:
+        tid = params["threadId"]
+        late_answers.append((time.time() + 0.5, req_id, tid, late_turns.pop(tid)))
         continue
 
     if method == "thread/backgroundTerminals/clean":
@@ -710,6 +728,13 @@ while True:
             start_terminal(tid, turn_id, f"cmd-bg-{turn_id}")
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "agentMessage", "id": f"m-left-{turn_id}", "text": "server started"}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "late-interrupt":
+            # A large message that never finishes; the turn stays open until turn/interrupt,
+            # which is answered late.
+            send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "agentMessage", "id": f"m-big-{turn_id}", "text": ""}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": f"m-big-{turn_id}", "delta": "x" * 20000}})
+            late_turns[tid] = turn_id
 
         elif scenario == "hold":
             # Keeps the turn open until the release file appears.
@@ -2448,6 +2473,100 @@ fn engine_end_to_end_persists_codex_items_and_handles_approval() {
     let turn_start = sent.iter().find(|m| m["method"] == "turn/start").unwrap();
     assert_eq!(turn_start["params"]["clientUserMessageId"], "e2e-msg-1");
 
+    engine.shutdown();
+}
+
+#[test]
+fn a_turn_sent_while_the_last_one_still_ends_on_the_server_waits_for_it_and_completes() {
+    let h = Harness::new();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(store_dir.path(), LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    // Room for the late answer to the interrupt (half a second) and the clean after it.
+    providers.insert(
+        Agent::Codex,
+        Arc::new(CodexProvider::with_timeouts(
+            h.exe.clone(),
+            h.env(),
+            Duration::from_secs(3),
+            Duration::from_secs(120),
+        )),
+    );
+    let engine = Engine::new(store, providers).unwrap();
+    // A turn's unfinished output may be at most this large: the first turn goes past it.
+    engine.set_memory_budgets(64 << 20, 64 << 20, 4096);
+    let project = engine.add_project(&h.work).unwrap();
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project.id,
+            agent: Agent::Codex,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: String::new(),
+            model: None,
+            effort: None,
+            access: AccessMode::Ask,
+        })
+        .unwrap();
+    let send = |id: &str, text: &str| {
+        engine
+            .send(
+                &thread.id,
+                NewMessage {
+                    id: id.to_owned(),
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                    options: None,
+                    device: None,
+                },
+            )
+            .unwrap();
+    };
+    let state_until = |want: &str, turn: i64| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snap = engine
+                .call(&Caller::Desktop, "thread.open", json!({ "id": thread.id }))
+                .unwrap();
+            if snap["thread"]["state"] == want && snap["thread"]["turn"] == turn {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the thread is {}",
+                snap["thread"]
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // A fails at once in the engine, while its worker waits for the server's late answer to
+    // the interrupt; B is sent at once.
+    send("m-a", "late-interrupt");
+    state_until("failed", 1);
+    send("m-b", "after the failure");
+
+    // B waits for A's worker to end (its clean included) and completes on the same server.
+    let snap = state_until("idle", 2);
+    assert!(
+        snap["items"].as_array().unwrap().iter().any(|i| {
+            i["type"] == "assistant-message" && i["text"] == "Echo: after the failure"
+        }),
+        "{snap}"
+    );
+    assert_eq!(h.pids().len(), 1, "a second app-server was started");
+    // A's clean came before B's turn started.
+    let sent = h.sent();
+    let at = |method: &str, skip: usize| {
+        sent.iter()
+            .enumerate()
+            .filter(|(_, m)| m["method"] == method)
+            .nth(skip)
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| panic!("no {method} #{skip}"))
+    };
+    assert!(at("thread/backgroundTerminals/clean", 0) < at("turn/start", 1));
     engine.shutdown();
 }
 

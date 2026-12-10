@@ -162,7 +162,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '7' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +175,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 7,
-                supported: 6
+                found: 8,
+                supported: 7
             }
         ),
         "unexpected error: {err:?}"
@@ -365,7 +365,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "6");
+        assert_eq!(found, "7");
     }
 }
 
@@ -415,7 +415,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "6");
+    assert_eq!(version, "7");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1363,4 +1363,80 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
             .unwrap(),
         Some(Imported::Created { .. })
     ));
+}
+
+#[test]
+fn a_store_of_version_6_folds_its_search_text_again_by_the_one_rule() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    let (thread_id, item_id) = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        let thread = store
+            .create_thread(new_thread(&project.id, Agent::Codex, "İmage notes"))
+            .unwrap();
+        let item = store
+            .append_item(
+                &thread.id,
+                1,
+                ItemKind::UserMessage {
+                    text: "Bir IŞIK yandı".to_string(),
+                    attachments: vec![],
+                    client_msg_id: None,
+                },
+                ItemStatus::Completed,
+            )
+            .unwrap();
+        (thread.id, item.id)
+    };
+    // As version 6 kept them: lower case only.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    let rowid: i64 = db
+        .query_row(
+            "SELECT id FROM search_items WHERE item_id = ?1",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE threads SET title_search = ?2 WHERE id = ?1",
+        rusqlite::params![thread_id, "İmage notes".to_lowercase()],
+    )
+    .unwrap();
+    db.execute("DELETE FROM search_text WHERE rowid = ?1", [rowid])
+        .unwrap();
+    db.execute(
+        "INSERT INTO search_text (rowid, body) VALUES (?1, ?2)",
+        rusqlite::params![rowid, "Bir IŞIK yandı".to_lowercase()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    for query in ["image", "IMAGE", "ımage", "İmage"] {
+        assert_eq!(
+            store.search(query, 50, None, &[]).unwrap().threads,
+            vec![thread_id.clone()],
+            "{query}"
+        );
+    }
+    for query in ["ışık", "IŞIK", "işik"] {
+        let hits = store.search(query, 50, None, &[]).unwrap();
+        let found: Vec<&str> = hits.messages.iter().map(|m| m.item_id.as_str()).collect();
+        assert_eq!(found, vec![item_id.as_str()], "{query}");
+        assert_eq!(hits.messages[0].snippet, "Bir IŞIK yandı");
+    }
+    // Only the dotless i is read as `i`: the cedilla stays.
+    assert!(
+        store
+            .search("isik", 50, None, &[])
+            .unwrap()
+            .messages
+            .is_empty()
+    );
 }
