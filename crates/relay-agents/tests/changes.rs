@@ -94,6 +94,13 @@ fn configure(repo: &Path, text: &str) {
     writeln!(config, "{text}").unwrap();
 }
 
+/// `path` as a value in a git configuration file: with `/` between its parts, since a `\` there
+/// starts an escape (a Windows path written as it is would make the whole file unreadable, and
+/// the check would hide the repository for that reason instead of the setting's).
+fn config_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 fn env() -> Env {
     std::env::vars().collect()
 }
@@ -327,7 +334,8 @@ fn a_git_folder_that_is_a_symbolic_link_is_not_followed() {
 fn a_repository_whose_own_configuration_runs_something_is_not_read() {
     let s = Scratch::new();
     let marker = s.dir.path().join("ran");
-    let touch = format!("touch '{}'", marker.display());
+    let touch = format!("touch '{}'", config_path(&marker));
+    let empty = config_path(&s.empty);
     let settings = [
         format!("[filter \"x\"]\n\tclean = {touch}; cat\n\tsmudge = {touch}; cat"),
         format!("[diff \"x\"]\n\ttextconv = {touch}; cat"),
@@ -335,8 +343,8 @@ fn a_repository_whose_own_configuration_runs_something_is_not_read() {
         format!("[core]\n\tfsmonitor = {touch}"),
         "[core]\n\thooksPath = hooks-elsewhere".to_owned(),
         format!("[core]\n\tsshCommand = {touch}"),
-        format!("[include]\n\tpath = {}", s.empty.display()),
-        format!("[includeIf \"gitdir:/\"]\n\tpath = {}", s.empty.display()),
+        format!("[include]\n\tpath = {empty}"),
+        format!("[includeIf \"gitdir:/\"]\n\tpath = {empty}"),
     ];
     for (n, setting) in settings.iter().enumerate() {
         let repo = s.repo(&format!("r{n}"), &[("a.txt", b"one\n")]);
@@ -417,7 +425,7 @@ fn submodules_and_nested_repositories_are_not_entered() {
         &nested,
         &format!(
             "[filter \"x\"]\n\tclean = touch '{}'; cat",
-            marker.display()
+            config_path(&marker)
         ),
     );
 
