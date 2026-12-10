@@ -120,6 +120,10 @@ struct AgentEntry {
 #[serde(rename_all = "camelCase")]
 struct AgentsGetAnswer {
     agents: Vec<AgentEntry>,
+    /// The access new sessions start with when their project has no remembered choice; left out
+    /// when the host names none, and for a device that may not use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_access: Option<AccessMode>,
 }
 
 #[derive(Deserialize)]
@@ -545,9 +549,8 @@ impl Engine {
             }
             "agents.get" => {
                 let _: EmptyParams = parse_params(method, params)?;
-                let agents = self
-                    .agents_get()
-                    .map_err(map_engine_err)?
+                let (agents, default_access) = self.agents_get(caller).map_err(map_engine_err)?;
+                let agents = agents
                     .into_iter()
                     .map(|a| AgentEntry {
                         agent: a.agent,
@@ -555,7 +558,10 @@ impl Engine {
                         capabilities: a.capabilities,
                     })
                     .collect();
-                to_json(AgentsGetAnswer { agents })
+                to_json(AgentsGetAnswer {
+                    agents,
+                    default_access,
+                })
             }
             "accounts.get" => {
                 let p: AccountsGetParams = parse_params(method, params)?;

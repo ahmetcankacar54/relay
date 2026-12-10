@@ -891,9 +891,12 @@ fn lagging_stream_receives_resync_and_continues() {
     // Open SSE and read only the response head without draining any SSE frames.
     let mut sse = SseClient::connect_authed(srv.port, "/api/v2/events");
 
-    // Emit a tight burst of ~2 KiB updates well past both the loopback TCP buffer and
-    // SUBSCRIPTION_QUEUE so the unread subscription overflows deterministically.
-    let pad = "x".repeat(2048);
+    // Emit a tight burst past SUBSCRIPTION_QUEUE so the unread subscription overflows by its
+    // count. Each update is ~16 KiB, so the socket buffers of the loopback connection (a few MiB
+    // on Linux, less on macOS) hold at most several hundred of the 3,072 (48 MiB, under the
+    // subscription's byte budget): well over 2,048 stay in the subscription whatever the
+    // kernel's buffer sizes are, up to 16 MiB of them.
+    let pad = "x".repeat(16 * 1024);
     for i in 0..(SUBSCRIPTION_QUEUE + 1024) {
         srv.engine
             .update_thread(

@@ -15,15 +15,15 @@ use relay_agents::api::ApiCode;
 use relay_agents::assets::{Assets, LIST_FILE, ListedAssets, NoAssets};
 use relay_agents::devices::{
     COOKIE, Device, DeviceFiles, DeviceGate, NEW_DEVICE_FULL_ACCESS, OLD_DEVICE_FULL_ACCESS,
-    PAIR_TTL_MS, sha,
+    PAIR_TTL_MS, PairedDevices, sha,
 };
-use relay_agents::engine::{Engine, NewThread};
+use relay_agents::engine::{Engine, HELD_UNCHECKED_TEXT, NewMessage, NewThread};
 use relay_agents::http::{
     API_POLICY, Admission, Gate, Head, IMMUTABLE_CACHE, MARKER_HEADER, MAX_STREAMS,
     MAX_STREAMS_PER_DEVICE, PAGE_POLICY, PAIR_PATH, Paired, Stopper, serve,
 };
 use relay_agents::model::{
-    AccessMode, Agent, Caller, ItemKind, Message, MessageState, Op, ThreadState,
+    AccessMode, Agent, Caller, ItemKind, Message, MessageState, Op, ThreadState, TurnOptions,
 };
 use relay_agents::providers;
 use relay_agents::store::Store;
@@ -91,6 +91,7 @@ impl Rig {
             cookie: None,
             marker: true,
             funnel: false,
+            forwarded: false,
         };
         assert_eq!(self.gate.admit(&head), Ok(Admission::Pair));
         let paired = self.gate.pair(&head, &self.code(), "Phone").unwrap();
@@ -109,6 +110,7 @@ impl Rig {
                 cookie,
                 marker: true,
                 funnel: false,
+                forwarded: false,
             })
             .map_err(|refusal| refusal.status)
     }
@@ -125,6 +127,7 @@ impl Rig {
                 cookie,
                 marker: true,
                 funnel: false,
+                forwarded: false,
             })
             .map_err(|refusal| refusal.status)
     }
@@ -214,6 +217,7 @@ fn only_the_tailnet_name_and_the_loopback_names_are_answered() {
         cookie: None,
         marker: false,
         funnel: false,
+        forwarded: false,
     });
     assert_eq!(no_host.unwrap_err().status, 403);
 
@@ -259,6 +263,7 @@ fn nothing_but_the_page_files_and_pairing_is_served_to_a_device_that_is_not_pair
         cookie: None,
         marker: false,
         funnel: false,
+        forwarded: false,
     });
     assert_eq!(bare, Ok(Admission::PageFile));
     for path in [
@@ -284,6 +289,7 @@ fn nothing_but_the_page_files_and_pairing_is_served_to_a_device_that_is_not_pair
         cookie: None,
         marker: true,
         funnel: false,
+        forwarded: false,
     });
     assert_eq!(posted.unwrap_err().status, 401);
 }
@@ -303,6 +309,7 @@ fn a_pairing_code_works_once_for_five_minutes_and_gives_up_after_five_wrong_trie
         cookie: None,
         marker: true,
         funnel: false,
+        forwarded: false,
     };
     let pair = |code: &str| r.gate.pair(&head, code, "Phone").map_err(|e| e.status);
 
@@ -366,6 +373,7 @@ fn a_request_from_another_site_or_without_the_page_s_header_is_refused() {
                 cookie: Some(&cookie),
                 marker,
                 funnel: false,
+                forwarded: false,
             })
             .map_err(|e| e.status)
     };
@@ -1135,6 +1143,7 @@ fn a_wrong_try_that_cannot_be_counted_and_a_used_code_that_cannot_be_removed_pai
         cookie: None,
         marker: true,
         funnel: false,
+        forwarded: false,
     };
     // The pairing file can be neither replaced nor removed now: no try can be counted, the code
     // cannot be taken away.
@@ -1166,6 +1175,7 @@ fn a_device_name_keeps_no_control_or_direction_characters_and_an_empty_one_is_re
         cookie: None,
         marker: true,
         funnel: false,
+        forwarded: false,
     };
     let named = r
         .gate
@@ -1294,6 +1304,7 @@ fn a_request_that_came_through_funnel_is_refused_whatever_it_carries() {
         cookie: Some(&cookie),
         marker: true,
         funnel: true,
+        forwarded: false,
     };
     assert_eq!(srv.rig.gate.admit(&head).unwrap_err().status, 403);
     assert_eq!(
@@ -1710,4 +1721,397 @@ fn the_forty_ninth_stream_is_refused_while_pairing_and_calls_still_work() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// A phone's waiting message when Relay starts again, and the device files when they cannot be
+// read.
+
+/// A paired device and a message it queued in a thread open to phones, as an engine that has
+/// stopped left them. The folders live in `dir`.
+struct LeftWaiting {
+    files: DeviceFiles,
+    device: String,
+    thread: String,
+    store: std::path::PathBuf,
+    _folder: TempDir,
+}
+
+impl LeftWaiting {
+    fn new(dir: &Path) -> Self {
+        let files = DeviceFiles::new(dir.join("relay/remote"), LockBy::App);
+        let code = files.new_pairing(0).unwrap();
+        let device = files
+            .pair(&code, "Phone", 0, None, Some(false))
+            .unwrap()
+            .unwrap()
+            .device
+            .id;
+        let store = dir.join("sessions");
+        let folder = tempdir().unwrap();
+        let engine = engine(&store);
+        let project = engine.add_project(folder.path()).unwrap();
+        engine.set_project_phone(&project.id, true).unwrap();
+        let thread = engine
+            .create_thread(NewThread {
+                project_id: project.id,
+                agent: Agent::Claude,
+                account_id: None,
+                account_name: None,
+                native_id: None,
+                title: "Left waiting".to_owned(),
+                model: None,
+                effort: None,
+                access: AccessMode::Edit,
+            })
+            .unwrap()
+            .id;
+        let message = Message {
+            id: "m-phone".to_owned(),
+            thread_id: thread.clone(),
+            text: "from the phone".to_owned(),
+            attachments: Vec::new(),
+            options: TurnOptions {
+                model: None,
+                effort: None,
+                access: AccessMode::Edit,
+            },
+            state: MessageState::Queued,
+            item_id: None,
+            device: Some(device.clone()),
+            created_at: 1,
+            started_at: None,
+            ended_at: None,
+        };
+        engine.with_store(|s| s.enqueue(message)).unwrap();
+        engine.shutdown();
+        Self {
+            files,
+            device,
+            thread,
+            store,
+            _folder: folder,
+        }
+    }
+
+    /// Relay started again: an engine on the same store, with no device rights installed.
+    fn restart(&self) -> Arc<Engine> {
+        engine(&self.store)
+    }
+
+    fn desktop_sends(&self, engine: &Engine) {
+        engine
+            .send(
+                &self.thread,
+                NewMessage {
+                    id: "m-desktop".to_owned(),
+                    text: "from the desktop".to_owned(),
+                    attachments: Vec::new(),
+                    options: None,
+                    device: None,
+                },
+            )
+            .unwrap();
+    }
+}
+
+fn message_state(engine: &Engine, id: &str) -> MessageState {
+    engine.with_store(|s| s.message(id)).unwrap().unwrap().state
+}
+
+fn wait_message(engine: &Engine, id: &str, want: MessageState) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let state = message_state(engine, id);
+        if state == want {
+            return;
+        }
+        assert!(Instant::now() < until, "{id} is {state:?}, not {want:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_phone_s_waiting_message_runs_after_a_restart_when_the_rights_are_installed_first() {
+    let dir = tempdir().unwrap();
+    let left = LeftWaiting::new(dir.path());
+    let engine = left.restart();
+    // The app installs the rights read from the same files when the engine starts, before the
+    // phone server runs (one `PairedDevices` it gives every gate later).
+    let devices = PairedDevices::new(left.files.clone());
+    engine.set_device_rights(devices.clone());
+    left.desktop_sends(&engine);
+    wait_message(&engine, "m-phone", MessageState::Completed);
+    wait_message(&engine, "m-desktop", MessageState::Completed);
+    // A gate started later shares the same rights.
+    let gate = DeviceGate::with_devices(&engine, devices, PORT, None).unwrap();
+    assert!(gate.devices().may_act(&left.device));
+    engine.shutdown();
+}
+
+#[test]
+fn a_phone_s_waiting_message_fails_when_its_phone_was_removed_while_relay_was_closed() {
+    let dir = tempdir().unwrap();
+    let left = LeftWaiting::new(dir.path());
+    // `relay remote revoke` while no server runs.
+    DeviceFiles::new(left.files.dir(), LockBy::Cli)
+        .remove(&left.device)
+        .unwrap()
+        .unwrap();
+    let engine = left.restart();
+    engine.set_device_rights(PairedDevices::new(left.files.clone()));
+    left.desktop_sends(&engine);
+    wait_message(&engine, "m-phone", MessageState::Failed);
+    wait_message(&engine, "m-desktop", MessageState::Completed);
+    engine.shutdown();
+}
+
+#[test]
+fn a_phone_s_waiting_message_waits_while_no_rights_are_installed_and_runs_once_they_are() {
+    let dir = tempdir().unwrap();
+    let left = LeftWaiting::new(dir.path());
+    let engine = left.restart();
+    let desktop = engine.subscribe(Caller::Desktop);
+    let phone = Caller::Device {
+        id: left.device.clone(),
+    };
+    // The device's own calls are refused while nothing can check its right.
+    assert_eq!(
+        engine
+            .call(&phone, "state.get", json!({}))
+            .unwrap_err()
+            .code,
+        ApiCode::Forbidden
+    );
+
+    // The desktop's message waits behind the phone's, which is held, not failed.
+    left.desktop_sends(&engine);
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let env = desktop.recv_timeout(TIMEOUT).unwrap();
+        if let Op::ItemUpsert { item } = &env.op
+            && let ItemKind::Notice { code, text, .. } = &item.kind
+        {
+            assert_eq!(code, "held-unchecked");
+            assert_eq!(text, HELD_UNCHECKED_TEXT);
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    assert_eq!(message_state(&engine, "m-phone"), MessageState::Queued);
+    assert_eq!(message_state(&engine, "m-desktop"), MessageState::Queued);
+    let refused = engine.resume(&left.thread).unwrap_err();
+    assert_eq!(refused.to_string(), HELD_UNCHECKED_TEXT);
+    assert_eq!(message_state(&engine, "m-phone"), MessageState::Queued);
+
+    // The rights are installed, and the owner continues the session: both run.
+    engine.set_device_rights(PairedDevices::new(left.files.clone()));
+    engine.resume(&left.thread).unwrap();
+    wait_message(&engine, "m-phone", MessageState::Completed);
+    wait_message(&engine, "m-desktop", MessageState::Completed);
+    engine.shutdown();
+}
+
+/// Writes `text` as `devices.json` the way every writer does, by rename.
+fn write_devices_file(files: &DeviceFiles, text: &str) {
+    let temp = files.dir().join(".devices.json.test");
+    std::fs::write(&temp, text).unwrap();
+    std::fs::rename(temp, files.dir().join("devices.json")).unwrap();
+}
+
+#[test]
+fn one_bad_read_of_the_device_file_takes_no_right_away_and_writes_nothing() {
+    let r = Rig::new(PORT, None);
+    let (id, cookie) = r.pair_on(&loopback());
+    let phone = Caller::Device { id: id.clone() };
+    let good = std::fs::read_to_string(r.files.dir().join("devices.json")).unwrap();
+
+    // Not a list of devices (a write being restored, a bad edit): every right stays, the
+    // request that read it is answered busy, and nothing is written over it.
+    write_devices_file(&r.files, "{ not json");
+    assert!(r.engine.device_allowed(&phone));
+    assert_eq!(r.post(&loopback(), Some(&cookie)), Err(503));
+    let code = r.code();
+    let origin = own_origin(&loopback());
+    let head = Head {
+        method: "POST",
+        path: PAIR_PATH,
+        host: Some(&loopback()),
+        origin: Some(&origin),
+        authorization: None,
+        cookie: None,
+        marker: true,
+        funnel: false,
+        forwarded: false,
+    };
+    assert_eq!(
+        r.gate.pair(&head, &code, "Second").err().map(|e| e.status),
+        Some(503)
+    );
+    assert!(r.cli_files().remove(&id).is_err());
+    assert!(r.cli_files().set_full_access(&id, true).is_err());
+    assert_eq!(
+        std::fs::read_to_string(r.files.dir().join("devices.json")).unwrap(),
+        "{ not json"
+    );
+
+    // Restored: the device is still allowed, and the same code pairs once.
+    write_devices_file(&r.files, &good);
+    assert!(r.engine.device_allowed(&phone));
+    assert!(matches!(
+        r.post(&loopback(), Some(&cookie)),
+        Ok(Admission::Caller(Caller::Device { .. }))
+    ));
+    assert!(r.gate.pair(&head, &code, "Second").is_ok());
+    assert_eq!(r.files.devices().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_file_that_cannot_be_read_takes_no_right_away_and_pairs_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Rig::new(PORT, None);
+    let (id, cookie) = r.pair_on(&loopback());
+    let phone = Caller::Device { id: id.clone() };
+    let file = r.files.dir().join("devices.json");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read(&file).is_err();
+    let code = r.code();
+    let paired = r.files.pair(&code, "Second", 1_000_000, None, Some(false));
+    let allowed = r.engine.device_allowed(&phone);
+    let admitted = r.post(&loopback(), Some(&cookie));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if !unreadable {
+        // Run as a user who reads every file: nothing to test here.
+        return;
+    }
+    assert!(paired.is_err());
+    assert!(allowed);
+    assert_eq!(admitted, Err(503));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // Readable again: still allowed, and the code was left for the next try.
+    assert!(matches!(
+        r.post(&loopback(), Some(&cookie)),
+        Ok(Admission::Caller(_))
+    ));
+    assert!(
+        r.files
+            .pair(&code, "Second", 1_000_000, None, Some(false))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pairing_whose_device_cannot_be_saved_leaves_its_code_for_the_retry() {
+    let r = Rig::new(PORT, None);
+    r.pair_on(&loopback());
+    let devices = r.files.dir().join("devices.json");
+    let before = std::fs::read(&devices).unwrap();
+    let code = r.code();
+    let host = loopback();
+    let origin = own_origin(&host);
+    let head = Head {
+        method: "POST",
+        path: PAIR_PATH,
+        host: Some(&host),
+        origin: Some(&origin),
+        authorization: None,
+        cookie: None,
+        marker: true,
+        funnel: false,
+        forwarded: false,
+    };
+    // `devices.json` cannot be replaced now: the device cannot be saved.
+    set_immutable(&devices, true);
+    let failed = r.gate.pair(&head, &code, "Second").err().map(|e| e.status);
+    set_immutable(&devices, false);
+    assert_eq!(failed, Some(503));
+    assert_eq!(std::fs::read(&devices).unwrap(), before);
+    // The phone was told to try again: the same code pairs it, once.
+    assert!(r.gate.pair(&head, &code, "Second").is_ok());
+    assert_eq!(r.files.devices().len(), 2);
+    assert_eq!(
+        r.gate.pair(&head, &code, "Third").err().map(|e| e.status),
+        Some(401)
+    );
+    // No stray file is left beside them.
+    let names: Vec<String> = std::fs::read_dir(r.files.dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[test]
+fn a_request_a_proxy_forwarded_is_never_placed_on_loopback() {
+    let r = Rig::new(PORT, Some(TAILNET));
+    let (_, cookie) = r.pair_on(&loopback());
+    let host = loopback();
+    let origin = own_origin(&host);
+    let head = |forwarded: bool| Head {
+        method: "POST",
+        path: "/api/v2/call",
+        host: Some(&host),
+        origin: Some(&origin),
+        authorization: None,
+        cookie: Some(&cookie),
+        marker: true,
+        funnel: false,
+        forwarded,
+    };
+    assert!(matches!(
+        r.gate.admit(&head(false)),
+        Ok(Admission::Caller(_))
+    ));
+    assert_eq!(r.gate.admit(&head(true)).unwrap_err().status, 403);
+    // Pairing too, before the code is looked at.
+    let code = r.code();
+    let pair = Head {
+        path: PAIR_PATH,
+        cookie: None,
+        ..head(true)
+    };
+    assert_eq!(
+        r.gate.pair(&pair, &code, "Phone").err().map(|e| e.status),
+        Some(403)
+    );
+    assert!(r.files.dir().join("pairing.json").exists());
+    // On the tailnet name, where `tailscale serve` always sets them, they are expected.
+    let tailnet_origin = own_origin(TAILNET);
+    let on_tailnet = Head {
+        method: "GET",
+        path: "/",
+        host: Some(TAILNET),
+        origin: Some(&tailnet_origin),
+        authorization: None,
+        cookie: None,
+        marker: false,
+        funnel: false,
+        forwarded: true,
+    };
+    assert_eq!(r.gate.admit(&on_tailnet), Ok(Admission::PageFile));
+}
+
+#[test]
+fn the_forwarding_headers_of_a_proxy_are_read_from_the_request() {
+    let srv = Server::start(None);
+    let (host, origin) = (srv.host(), srv.origin());
+    let (_, cookie) = srv.rig.pair_on(&host);
+    let body = json!({ "method": "state.get", "params": {} }).to_string();
+    let call = |extra: Option<(&str, &str)>| {
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Origin", origin.as_str()),
+            (MARKER_HEADER, "1"),
+            ("Cookie", cookie.as_str()),
+        ];
+        headers.extend(extra);
+        send(srv.port, "POST", "/api/v2/call", &headers, &body).status
+    };
+    assert_eq!(call(None), 200);
+    assert_eq!(call(Some(("X-Forwarded-For", "100.64.0.7"))), 403);
+    assert_eq!(call(Some(("X-Forwarded-Host", host.as_str()))), 403);
 }

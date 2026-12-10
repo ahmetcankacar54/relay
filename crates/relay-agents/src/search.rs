@@ -1,8 +1,9 @@
-//! What `search` matches and how a match is shown: the query and the text are compared after
-//! Unicode lower-casing (Rust's `to_lowercase`), as a plain substring, with no word boundaries and
-//! no stemming. The store keeps the lower-cased text of titles and messages and finds messages
-//! through an FTS5 index with the `trigram` tokenizer, which matches exactly such substrings of
-//! three characters or more.
+//! What `search` matches and how a match is shown: the query and the text are compared once
+//! folded ([`searchable`]: Unicode lower case, without the combining dot above, the dotless i as
+//! `i`), as a plain substring, with no word boundaries and no stemming. The store keeps the folded
+//! text of titles and messages and finds messages through an FTS5 index with the `trigram`
+//! tokenizer, which matches exactly such substrings of three characters or more; the SQL compares
+//! only text folded here, never folds itself.
 
 use crate::model::ItemKind;
 
@@ -15,9 +16,43 @@ pub const MIN_MESSAGE_QUERY_CHARS: usize = 3;
 /// A snippet holds at most this many characters.
 pub const SNIPPET_CHARS: usize = 160;
 
-/// A title or a message as the store keeps it for searching.
+/// A title, a message or a query folded for matching, by the one rule every match of the engine
+/// follows (the store keeps titles and messages so, and the page folds its text the same way):
+/// Unicode lower case without a locale (Rust's `to_lowercase`), then without U+0307 (combining
+/// dot above), then with U+0131 (dotless i) as `i`. So "Image", "IMAGE", "ımage" and "İmage" all
+/// fold to "image", and "IŞIK" and "ışık" to "işik".
 pub fn searchable(text: &str) -> String {
     text.to_lowercase()
+        .chars()
+        .filter_map(fold_lowered)
+        .collect()
+}
+
+/// The last two steps of the rule, for one lower-cased character.
+fn fold_lowered(lower: char) -> Option<char> {
+    match lower {
+        '\u{307}' => None,
+        '\u{131}' => Some('i'),
+        other => Some(other),
+    }
+}
+
+/// `chars` folded as [`searchable`] folds them, each folded character with the index of the
+/// character it came from. The text is lower-cased whole, as there (a final sigma depends on
+/// what is around it); every character but a capital sigma lower-cases to what it does alone,
+/// and a capital sigma to one character either way.
+fn fold_indexed(chars: &[char]) -> Vec<(usize, char)> {
+    let whole = chars.iter().collect::<String>().to_lowercase();
+    let mut lowered = whole.chars();
+    let mut folded = Vec::with_capacity(chars.len());
+    for (index, ch) in chars.iter().enumerate() {
+        for _ in 0..ch.to_lowercase().len() {
+            if let Some(lower) = lowered.next().and_then(fold_lowered) {
+                folded.push((index, lower));
+            }
+        }
+    }
+    folded
 }
 
 /// The text of an item that `search` looks in: user and assistant messages only.
@@ -55,15 +90,13 @@ fn find_lowered(chars: &[char], needle: &str) -> Option<(usize, usize)> {
     if needle.is_empty() {
         return None;
     }
-    // Lower-casing may turn one character into several: each byte of the lowered text knows the
-    // character it came from.
+    // Folding may turn one character into several, or into none: each byte of the folded text
+    // knows the character it came from.
     let mut lowered = String::with_capacity(chars.len());
     let mut origin: Vec<usize> = Vec::with_capacity(chars.len());
-    for (index, ch) in chars.iter().enumerate() {
-        for lower in ch.to_lowercase() {
-            lowered.push(lower);
-            origin.extend(std::iter::repeat_n(index, lower.len_utf8()));
-        }
+    for (index, lower) in fold_indexed(chars) {
+        lowered.push(lower);
+        origin.extend(std::iter::repeat_n(index, lower.len_utf8()));
     }
     let byte = lowered.find(needle)?;
     let first = origin[byte];
@@ -123,6 +156,34 @@ mod tests {
         assert!(cut.contains(&format!("{dotted} needle 🧵")), "{cut}");
         assert_eq!(snippet("short text", "absent"), "short text");
         assert_eq!(snippet("  a\n\n b  ", "a"), "a b");
+    }
+
+    #[test]
+    fn every_way_to_write_a_word_with_i_folds_to_one() {
+        for word in ["Image", "IMAGE", "ımage", "İmage", "image"] {
+            assert_eq!(searchable(word), "image", "{word}");
+        }
+        assert_eq!(searchable("IŞIK"), "işik");
+        assert_eq!(searchable("ışık"), "işik");
+        // Lower case as Rust's `to_lowercase` (a final sigma included), with no locale.
+        assert_eq!(searchable("ΟΔΟΣ ΟΔΟΣ"), "οδος οδος");
+        assert_eq!(searchable("Straße"), "straße");
+    }
+
+    #[test]
+    fn a_snippet_finds_its_match_by_the_same_rule() {
+        let text = format!(
+            "{} Bir IŞIK yandı: İmage {}",
+            "a ".repeat(100),
+            "b ".repeat(100)
+        );
+        for needle in ["işik", "image"] {
+            let cut = snippet(&text, &searchable(needle));
+            assert!(cut.contains("Bir IŞIK yandı: İmage"), "{needle}: {cut}");
+        }
+        // A final sigma is found where it is.
+        let greek = format!("{}ΟΔΟΣ", "x".repeat(300));
+        assert!(snippet(&greek, &searchable("οδος")).ends_with("ΟΔΟΣ"));
     }
 
     #[test]

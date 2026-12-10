@@ -12,7 +12,7 @@ use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{
     ALL_AGENTS, AgentAvailability, Core, Engine, EngineError, ItemsPage, StateSnapshot,
-    ThreadPatch, ThreadSnapshot, forget_of, forget_threads, map_store_err,
+    ThreadPatch, ThreadSnapshot, forget_of, forget_threads, map_store_err, plain_model_and_effort,
 };
 
 pub(super) struct CachedModels {
@@ -39,6 +39,8 @@ impl Engine {
         mut new: NewThread,
         validate_access: bool,
     ) -> Result<Thread, EngineError> {
+        // The model and the effort a thread keeps are plain names, whoever creates it.
+        (new.model, new.effort) = plain_model_and_effort(new.model.take(), new.effort.take())?;
         let mut core = self.lock_core();
         if core.removing_projects.contains(&new.project_id) {
             return Err(EngineError::NotFound);
@@ -152,9 +154,18 @@ impl Engine {
         })
     }
 
-    pub(crate) fn agents_get(&self) -> Result<Vec<AgentAvailability>, EngineError> {
+    /// The agents, and the access new sessions start with when their project has no remembered
+    /// choice ([`super::Policy::default_access`]): for a device only when it may use that mode.
+    pub(crate) fn agents_get(
+        &self,
+        caller: &Caller,
+    ) -> Result<(Vec<AgentAvailability>, Option<AccessMode>), EngineError> {
         let core = self.lock_core();
         let _ = core.store()?;
+        let default_access = core.policy.default_access().filter(|mode| match caller {
+            Caller::Desktop => true,
+            Caller::Device { id } => *mode != AccessMode::Full || core.policy.full_on_phone(id),
+        });
         let mut out = Vec::with_capacity(ALL_AGENTS.len());
         for agent in ALL_AGENTS {
             match core.providers.get(&agent) {
@@ -170,7 +181,7 @@ impl Engine {
                 }),
             }
         }
-        Ok(out)
+        Ok((out, default_access))
     }
 
     pub(crate) fn accounts_get(

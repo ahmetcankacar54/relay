@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use relay_agents::api::{ApiCode, ApiError};
 use relay_agents::engine::IMPORT_MESSAGES;
 use relay_agents::engine::{
-    AccountInfo, Accounts, COALESCE, Engine, EngineError, OpenAccount, Policy, REPLAY, Replay,
-    SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
+    AccountInfo, Accounts, COALESCE, Engine, EngineError, NewMessage, NewThread, OpenAccount,
+    Policy, REPLAY, Replay, SUBSCRIPTION_QUEUE, Subscription, SubscriptionEnded,
 };
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, Caller, Capabilities, Cursor, Enforcer, Envelope,
     FailureClass, Item, ItemKind, ItemStatus, Message, MessageState, Model, Op, Project, Thread,
-    ThreadState, ToolKind,
+    ThreadState, ToolKind, TurnOptions,
 };
 use relay_agents::provider::{
     ExternalMessage, ExternalSession, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnRequest,
@@ -3105,5 +3105,278 @@ fn sessions_started_elsewhere_are_listed_and_imported_on_the_desktop_only() {
 
     // The agent that never answered is let go.
     drop(release);
+    engine.shutdown();
+}
+
+/// A project open to phones, added on the desktop: its id.
+fn phone_project(engine: &Engine, dir: &Path) -> String {
+    let project = engine.add_project(dir).unwrap();
+    engine.set_project_phone(&project.id, true).unwrap();
+    project.id
+}
+
+#[test]
+fn a_model_or_effort_that_is_not_a_plain_name_is_refused_for_every_caller_before_it_is_kept() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(&tmp.path().join("store"));
+    let project = phone_project(&engine, tmp.path());
+    let phone = device("iphone-names");
+    let long_model = "m".repeat(65);
+    let bad_models = [
+        "--dangerously-skip-permissions",
+        "gpt 5",
+        "a;b",
+        long_model.as_str(),
+    ];
+    let bad_efforts = ["--max", "x", "HIGH", "much-too-high", "thirteen-char"];
+
+    for caller in [desktop(), phone.clone()] {
+        let create = |model: Option<&str>, effort: Option<&str>| {
+            engine.call(
+                &caller,
+                "thread.create",
+                json!({
+                    "projectId": project, "agent": "claude", "access": "edit",
+                    "model": model, "effort": effort,
+                }),
+            )
+        };
+        for model in bad_models {
+            let err = create(Some(model), None).unwrap_err();
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (ApiCode::Invalid, "That is not a model name."),
+                "{model}"
+            );
+        }
+        for effort in bad_efforts {
+            let err = create(None, Some(effort)).unwrap_err();
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (ApiCode::Invalid, "That is not an effort level."),
+                "{effort}"
+            );
+        }
+        assert!(engine.with_store(|s| s.threads(true)).unwrap().is_empty());
+
+        // A plain name is kept as it is, trimmed; an empty one is the CLI's own default.
+        let thread =
+            create(Some(" claude-opus-4-5[1m] "), Some("xhigh")).unwrap()["thread"].clone();
+        assert_eq!(thread["model"], "claude-opus-4-5[1m]");
+        assert_eq!(thread["effort"], "xhigh");
+        let plain = create(Some(""), Some(" ")).unwrap()["thread"].clone();
+        assert!(plain.get("model").is_none_or(Value::is_null), "{plain}");
+        assert!(plain.get("effort").is_none_or(Value::is_null), "{plain}");
+        let id = thread["id"].as_str().unwrap().to_owned();
+
+        let send = |n: usize, model: &str, effort: &str| {
+            engine.call(
+                &caller,
+                "thread.send",
+                json!({
+                    "id": id, "clientMsgId": format!("m-{n}"), "text": "hi",
+                    "options": { "model": model, "effort": effort, "access": "edit" },
+                }),
+            )
+        };
+        for (n, model) in bad_models.iter().enumerate() {
+            let err = send(n, model, "high").unwrap_err();
+            assert_eq!(err.message, "That is not a model name.", "{model}");
+        }
+        for (n, effort) in bad_efforts.iter().enumerate() {
+            let err = send(n, "claude-sonnet-4-5", effort).unwrap_err();
+            assert_eq!(err.message, "That is not an effort level.", "{effort}");
+        }
+        assert!(engine.with_store(|s| s.message("m-0")).unwrap().is_none());
+        for thread in engine.with_store(|s| s.threads(true)).unwrap() {
+            engine.remove_thread(&thread.id).unwrap();
+        }
+    }
+
+    // The engine's own calls on the desktop follow the same rule.
+    let err = engine
+        .create_thread(NewThread {
+            project_id: project.clone(),
+            agent: Agent::Claude,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: "Direct".to_owned(),
+            model: Some("-m evil".to_owned()),
+            effort: None,
+            access: AccessMode::Edit,
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "That is not a model name.");
+    let thread = engine
+        .create_thread(NewThread {
+            project_id: project,
+            agent: Agent::Claude,
+            account_id: None,
+            account_name: None,
+            native_id: None,
+            title: "Direct".to_owned(),
+            model: None,
+            effort: None,
+            access: AccessMode::Edit,
+        })
+        .unwrap();
+    let err = engine
+        .send(
+            &thread.id,
+            NewMessage {
+                id: "m-direct".to_owned(),
+                text: "hi".to_owned(),
+                attachments: Vec::new(),
+                options: Some(TurnOptions {
+                    model: None,
+                    effort: Some("--yolo".to_owned()),
+                    access: AccessMode::Edit,
+                }),
+                device: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), "That is not an effort level.");
+    assert!(
+        engine
+            .with_store(|s| s.message("m-direct"))
+            .unwrap()
+            .is_none()
+    );
+    engine.shutdown();
+}
+
+/// Names the owner's default access for new sessions, and lets devices use full access or not.
+struct DefaultAccessPolicy {
+    default: Option<AccessMode>,
+    full: bool,
+}
+
+impl Policy for DefaultAccessPolicy {
+    fn full_on_phone(&self, _device_id: &str) -> bool {
+        self.full
+    }
+    fn default_access(&self) -> Option<AccessMode> {
+        self.default
+    }
+}
+
+#[test]
+fn agents_get_names_the_default_access_to_every_caller_that_may_use_it() {
+    let answer = |default: Option<AccessMode>, full: bool, caller: &Caller| {
+        let tmp = tempdir().unwrap();
+        let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
+        let engine = rights::allowing(
+            Engine::with_policy_and_accounts(
+                store,
+                claude_fake_providers(),
+                Arc::new(DefaultAccessPolicy { default, full }),
+                Arc::new(relay_agents::engine::NoAccounts),
+            )
+            .unwrap(),
+        );
+        let got = engine.call(caller, "agents.get", json!({})).unwrap();
+        engine.shutdown();
+        assert_eq!(got["agents"].as_array().unwrap().len(), 3);
+        got.get("defaultAccess").cloned()
+    };
+    let phone = device("iphone-default-access");
+    assert_eq!(answer(None, true, &desktop()), None);
+    assert_eq!(answer(None, true, &phone), None);
+    assert_eq!(
+        answer(Some(AccessMode::Edit), false, &desktop()),
+        Some(json!("edit"))
+    );
+    assert_eq!(
+        answer(Some(AccessMode::Edit), false, &phone),
+        Some(json!("edit"))
+    );
+    assert_eq!(
+        answer(Some(AccessMode::Full), false, &desktop()),
+        Some(json!("full"))
+    );
+    // A device that may not use full access is not told to start in it.
+    assert_eq!(answer(Some(AccessMode::Full), false, &phone), None);
+    assert_eq!(
+        answer(Some(AccessMode::Full), true, &phone),
+        Some(json!("full"))
+    );
+}
+
+#[test]
+fn busy_turns_counts_the_running_turns_and_those_waiting_for_the_owner() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(&tmp.path().join("store"));
+    let project = engine.add_project(tmp.path()).unwrap();
+    let sub = engine.subscribe(desktop());
+    let thread = |title: &str| {
+        engine
+            .create_thread(NewThread {
+                project_id: project.id.clone(),
+                agent: Agent::Claude,
+                account_id: None,
+                account_name: None,
+                native_id: None,
+                title: title.to_owned(),
+                model: None,
+                effort: None,
+                access: AccessMode::Edit,
+            })
+            .unwrap()
+            .id
+    };
+    let send = |thread: &str, id: &str, text: &str| {
+        engine
+            .send(
+                thread,
+                NewMessage {
+                    id: id.to_owned(),
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                    options: None,
+                    device: None,
+                },
+            )
+            .unwrap();
+    };
+    let busy =
+        |running: usize, waiting: usize| relay_agents::engine::BusyTurns { running, waiting };
+    assert_eq!(engine.busy_turns(), busy(0, 0));
+
+    let working = thread("Working");
+    send(&working, "m-wait", "wait");
+    recv_until(
+        &sub,
+        WAIT,
+        |e| matches!(&e.op, Op::ThreadUpsert { thread: t } if t.id == working && t.state == ThreadState::Running),
+    );
+    assert_eq!(engine.busy_turns(), busy(1, 0));
+
+    let asking = thread("Asking");
+    send(&asking, "m-ask", "question Go on?");
+    let question = recv_until(
+        &sub,
+        WAIT,
+        |e| matches!(&e.op, Op::ItemUpsert { item } if matches!(item.kind, ItemKind::Question { .. })),
+    );
+    let Some(Op::ItemUpsert { item }) = question.last().map(|e| &e.op) else {
+        unreachable!()
+    };
+    assert_eq!(engine.busy_turns(), busy(2, 1));
+
+    engine
+        .call(
+            &desktop(),
+            "question.answer",
+            json!({ "threadId": asking, "itemId": item.id, "answer": "yes" }),
+        )
+        .unwrap();
+    engine.stop(&working).unwrap();
+    let until = Instant::now() + WAIT;
+    while engine.busy_turns() != busy(0, 0) {
+        assert!(Instant::now() < until, "{:?}", engine.busy_turns());
+        std::thread::sleep(Duration::from_millis(10));
+    }
     engine.shutdown();
 }

@@ -26,8 +26,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, Caller, Capabilities, Cursor, Envelope, Item, Message, Project, Thread, TurnOptions,
-    new_id,
+    AccessMode, Agent, Caller, Capabilities, Cursor, Envelope, Item, Message, Project, Thread,
+    TurnOptions, new_id,
 };
 use crate::provider::{Provider, TurnEnd};
 use crate::store::{Store, StoreError};
@@ -43,7 +43,7 @@ pub use attachments::{
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
-pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, SENDER_GONE_TEXT};
+pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_UNCHECKED_TEXT, SENDER_GONE_TEXT};
 pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
     DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
@@ -140,6 +140,11 @@ pub trait Policy: Send + Sync {
     fn cli_limits_on_phone(&self) -> bool {
         false
     }
+    /// The access new sessions start with when their project has no remembered choice (the
+    /// owner's "Default access for new sessions"); `None` when the host names none.
+    fn default_access(&self) -> Option<AccessMode> {
+        None
+    }
 }
 
 /// Whether a paired device may still act: asked at the moment each of its calls is carried out,
@@ -228,6 +233,16 @@ pub(crate) enum ItemsPage {
     After(i64),
     /// The page that holds this item.
     Around(String),
+}
+
+/// The turns quitting or updating Relay would end, as [`Engine::busy_turns`] answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusyTurns {
+    /// Turns that run as the owner sees them: started and not ended yet (a turn the engine has
+    /// ended whose provider is still returning is not counted).
+    pub running: usize,
+    /// Those of them with at least one approval or question waiting for the owner.
+    pub waiting: usize,
 }
 
 pub(crate) struct AgentAvailability {
@@ -371,6 +386,12 @@ impl Core {
             (Caller::Device { id }, Some(rights)) => rights.allowed(id),
             (Caller::Device { .. }, None) => false,
         }
+    }
+
+    /// Whether any [`DeviceRights`] are installed: until they are, no device's right can be
+    /// checked, so a message a phone queued waits instead of failing.
+    pub(super) fn device_rights_installed(&self) -> bool {
+        self.device_rights.is_some()
     }
 
     fn store(&self) -> Result<&Store, EngineError> {
@@ -546,6 +567,23 @@ impl Engine {
         };
         let rights = self.lock_core().device_rights.clone();
         rights.is_some_and(|rights| rights.allowed(id))
+    }
+
+    /// The turns that run now, and how many of them wait for an approval or a question: one look
+    /// at what the engine holds in memory, with no I/O, for the host to ask before it quits or
+    /// updates.
+    pub fn busy_turns(&self) -> BusyTurns {
+        let core = self.lock_core();
+        BusyTurns {
+            running: core.running.len(),
+            waiting: core
+                .running
+                .values()
+                .filter(|active| {
+                    !active.pending_approvals.is_empty() || !active.pending_questions.is_empty()
+                })
+                .count(),
+        }
     }
 
     /// Runs a closure against the underlying store under the engine's order lock.
@@ -739,6 +777,34 @@ fn unique_providers(map: &HashMap<Agent, Arc<dyn Provider>>) -> Vec<Arc<dyn Prov
         }
     }
     out
+}
+
+const NOT_A_MODEL_TEXT: &str = "That is not a model name.";
+const NOT_AN_EFFORT_TEXT: &str = "That is not an effort level.";
+
+/// A model and an effort as a thread or a waiting message keeps them: each a plain name as the
+/// CLIs take it ([`crate::delegate::is_model`], [`crate::delegate::is_effort`], which bound their
+/// length), trimmed; an empty one is the CLI's own default (`None`). Anything else is refused
+/// before anything is stored, as the old phone server refused it.
+fn plain_model_and_effort(
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(Option<String>, Option<String>), EngineError> {
+    fn plain(
+        name: Option<String>,
+        fits: fn(&str) -> bool,
+        refusal: &str,
+    ) -> Result<Option<String>, EngineError> {
+        match name.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(name) if fits(name) => Ok(Some(name.to_owned())),
+            Some(_) => Err(EngineError::Invalid(refusal.to_owned())),
+        }
+    }
+    Ok((
+        plain(model, crate::delegate::is_model, NOT_A_MODEL_TEXT)?,
+        plain(effort, crate::delegate::is_effort, NOT_AN_EFFORT_TEXT)?,
+    ))
 }
 
 fn map_store_err(err: StoreError) -> EngineError {

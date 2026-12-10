@@ -388,11 +388,11 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
+// Folder links are made with a Unix call.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_folder_not_made_yet_under_a_linked_parent_resolves_where_it_would_be() {
         let tmp = tempfile::tempdir().unwrap();

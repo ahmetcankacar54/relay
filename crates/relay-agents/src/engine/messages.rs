@@ -9,7 +9,7 @@ use super::threads::{load_visible_thread, stored_access};
 use super::turns::{TurnLaunch, spawn_turn, start_turn_locked};
 use super::{
     Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_QUEUED_PER_THREAD, MAX_RUNNING,
-    NewMessage, Sent, map_store_err,
+    NewMessage, Sent, map_store_err, plain_model_and_effort,
 };
 
 const RESUME_FULL_TEXT: &str =
@@ -24,6 +24,9 @@ pub const HELD_HIDDEN_TEXT: &str = "A message sent from a phone waits here and d
 /// phone may not use now. Also said for a message whose full access a phone confirmed that is
 /// not paired any more or may not use full access now.
 pub const HELD_FULL_TEXT: &str = "A message sent from a phone asks for full access, which that phone may not use now, so it waits here and does not run. Remove it, or let that phone use full access.";
+/// Why a message a phone queued waits and does not run: Relay cannot check yet whether that phone
+/// is still paired (phone access has not started since Relay opened).
+pub const HELD_UNCHECKED_TEXT: &str = "A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired. Continue the session once phone access is on, or remove it.";
 /// Why a message a phone queued failed without running: the phone is not paired any more.
 pub const SENDER_GONE_TEXT: &str =
     "The phone that sent a waiting message is not paired any more, so the message did not run.";
@@ -54,6 +57,11 @@ impl Engine {
             return Err(EngineError::Invalid(
                 "Message id must not be empty.".to_owned(),
             ));
+        }
+        // The model and the effort a message names are plain names, whoever sends it.
+        if let Some(options) = message.options.as_mut() {
+            (options.model, options.effort) =
+                plain_model_and_effort(options.model.take(), options.effort.take())?;
         }
 
         let (sent, launch) = {
@@ -519,6 +527,11 @@ fn verdict(core: &Core, thread: &Thread, message: &Message) -> Result<Verdict, E
     let Some(device_id) = message.device.as_deref() else {
         return Ok(Verdict::Run);
     };
+    // Before the host installed the devices' rights nothing tells whether the phone is still
+    // paired: the message waits, it is never failed for that.
+    if !core.device_rights_installed() {
+        return Ok(Verdict::Hold(HELD_UNCHECKED_TEXT));
+    }
     // A phone removed since it queued the message will never come back to it.
     if !core.device_allowed(&Caller::Device {
         id: device_id.to_owned(),
@@ -578,10 +591,10 @@ fn hold_queued_message(
         return Ok(());
     }
     core.held_said.insert(thread.id.clone(), message.id.clone());
-    let code = if why == HELD_FULL_TEXT {
-        "held-full"
-    } else {
-        "held-hidden"
+    let code = match why {
+        HELD_FULL_TEXT => "held-full",
+        HELD_UNCHECKED_TEXT => "held-unchecked",
+        _ => "held-hidden",
     };
     notice(core, thread, code, why)
 }

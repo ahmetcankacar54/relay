@@ -6,7 +6,9 @@
 mod images;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,9 +16,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use relay_agents::api::{ApiCode, METHODS};
 use relay_agents::engine::{
-    AccountInfo, Accounts, DATA_FOLDER_TEXT, DeviceRights, Engine, FOLDER_MOVED_TEXT,
-    INSIDE_DATA_FOLDER_TEXT, NewMessage, NewThread, OpenAccount, PHONE_DATA_FOLDER_TEXT, Policy,
+    AccountInfo, Accounts, DeviceRights, Engine, NewMessage, NewThread, OpenAccount, Policy,
     Replay, Subscription, ThreadPatch,
+};
+// The tests of folder links (made with a Unix call) read these.
+#[cfg(unix)]
+use relay_agents::engine::{
+    DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
 };
 use relay_agents::model::{
     AccessMode, Agent, Caller, Capabilities, Cursor, Envelope, ItemKind, Limits, MessageState,
@@ -1219,6 +1225,7 @@ fn a_queued_phone_message_waits_while_its_thread_is_closed_and_fails_when_its_ph
     w.engine.shutdown();
 }
 
+#[cfg(unix)]
 fn thread_ids(list: &Value) -> HashSet<String> {
     list.as_array()
         .unwrap()
@@ -1495,11 +1502,13 @@ fn search_an_image_and_changes_ask_again_before_their_answer_goes_out() {
 }
 
 /// The fake Codex, remembering the folder each turn ran in.
+#[cfg(unix)]
 struct Folders {
     inner: FakeProvider,
     seen: Mutex<Vec<PathBuf>>,
 }
 
+#[cfg(unix)]
 impl Provider for Folders {
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
