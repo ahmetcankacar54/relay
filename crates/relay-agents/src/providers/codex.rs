@@ -96,10 +96,10 @@ const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.
 const NO_ALLOW_DECISION_TEXT: &str =
     "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
 /// The notice of a stopped turn whose commands could not be ended: the clean failed, and the
-/// server, which other sessions still use, was left running. Its wording is the page's
-/// (`sessions.noticeStopLeftRunning`); its second sentence no longer holds (the server is not
-/// closed after the other turns end) and waits for a new wording of both.
-const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns.";
+/// server, which other sessions still use, was left running. The engine reads the thread's
+/// commands when the turn ends, so the header shows the command with its Stop once that read
+/// lists it. Its wording is the page's (`sessions.noticeStopLeftRunning`).
+const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started: Relay could not end it. Stop it from the session's header when it shows there.";
 /// Why `thread.stopCommands` did not end a thread's commands: the clean failed, and the server,
 /// which other sessions still use, was left running.
 pub const COMMANDS_NOT_ENDED_TEXT: &str =

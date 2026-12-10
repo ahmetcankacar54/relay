@@ -104,6 +104,9 @@ export function noticeText(
     // A message whose full access a phone confirmed, while that phone may not use it now.
     case "held-full-confirmed":
       return t("sessions.noticeHeldFullConfirmed");
+    // A waiting message a phone asked to run, which that phone may not run when it would start.
+    case "held-resumer":
+      return t("sessions.noticeHeldResumer");
     // A continuation that could not run when the limit renewed: the page's start, then the
     // engine's reason as the page words its other refusals.
     case "continue-failed": {
@@ -268,11 +271,23 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^A message whose full access was confirmed from a phone waits here and does not run, because that phone may not use full access now\. Confirm full access on this computer, or remove the message\.$/,
     (_, t) => t("sessions.noticeHeldFullConfirmed"),
   ],
+  [
+    /^A phone asked this session to go on, but that phone may not run its waiting message now, so the message waits here\. Continue the session on this computer, or remove the message\.$/,
+    (_, t) => t("sessions.noticeHeldResumer"),
+  ],
   // Commands a turn left running, and continuing when a limit renews (engine/commands.rs,
-  // engine/continuation.rs).
+  // providers/codex.rs, engine/continuation.rs).
   [
     /^A turn is running in this session\. Stop it to end its commands\.$/,
     (_, t) => t("sessions.engine.commandsTurnRunning"),
+  ],
+  [
+    /^Relay could not end the commands this session left running in Codex\.$/,
+    (_, t) => t("sessions.engine.commandsNotEndedCodex"),
+  ],
+  [
+    /^Relay could not end the commands this session left running\.$/,
+    (_, t) => t("sessions.engine.commandsNotEnded"),
   ],
   [
     /^This session did not stop at a usage limit that says when it renews\.$/,
@@ -281,6 +296,23 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^Nothing in this session waits to continue\.$/,
     (_, t) => t("sessions.engine.nothingToContinue"),
+  ],
+  // Why a continuation ran nothing, after the `continue-failed` notice's start.
+  [
+    /^The message it was to run no longer waits\.$/,
+    (_, t) => t("sessions.engine.continueGone"),
+  ],
+  [
+    /^Another message now waits before the one it was to run\.$/,
+    (_, t) => t("sessions.engine.continueNotNext"),
+  ],
+  [
+    /^The message whose turn hit the limit is no longer the last one that ran\.$/,
+    (_, t) => t("sessions.engine.continueRetryGone"),
+  ],
+  [
+    /^The session was already running\.$/,
+    (_, t) => t("sessions.engine.continueBusy"),
   ],
   [
     /^The next message asks for full access\. Confirm full access again to run it\.$/,

@@ -3062,7 +3062,7 @@ fn a_refused_clean_while_another_turn_runs_leaves_the_server_and_its_work_alone(
         stop_left_running_notices(&sink),
         vec![(
             NoticeLevel::Warning,
-            "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns."
+            "Codex may still be running a command this session started: Relay could not end it. Stop it from the session's header when it shows there."
                 .to_owned()
         )]
     );
@@ -3150,6 +3150,12 @@ fn a_failed_clean_never_ends_the_commands_another_thread_left_running() {
     thread::sleep(Duration::from_millis(300));
     assert!(process_alive(&server));
     assert!(process_alive(&other_bg));
+    // The command the notice speaks of is listed, as the engine reads it for the session's
+    // header when the turn ends: the header shows it with its Stop, as the notice says.
+    assert_eq!(
+        provider.background_commands(&native).map(|c| c.len()),
+        Some(1)
+    );
 
     // Ending its commands on request fails the same way, and says so in one sentence.
     assert_eq!(
