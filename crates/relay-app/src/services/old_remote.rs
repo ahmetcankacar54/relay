@@ -851,6 +851,9 @@ mod tests {
         assert!(refused.unwrap_err().contains("still answers"));
         assert!(note_in(&rig.remote, &AtomicBool::new(false)).is_some());
         drop(listener);
+        // Stopped: nothing answers at the recorded address. A port just freed can be taken at
+        // once by another test's listener, so the record names one no test can bind (port 1).
+        fs::write(rig.remote.join(SERVING_FILE), "127.0.0.1:1").unwrap();
         let done = rig.retire(Some(&rig.agent), Some(&rig.engine), 8).unwrap();
         assert_eq!((done.imported, done.waiting), (1, false));
         assert!(done.launch_agent_removed);

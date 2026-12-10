@@ -4,7 +4,9 @@
 //! (`start`, `install`, `uninstall`) is gone: those print where phone access is now, and
 //! `uninstall` still removes the login item an older `relay remote install` made.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 use relay_agents::devices::DeviceFiles;
 use relay_core::process_lock::LockBy;
@@ -34,11 +36,13 @@ fn files(run: &CommandRun<'_>) -> CliResult<(DeviceFiles, u16)> {
     ))
 }
 
-/// The label of the login item (launch agent) the old `relay remote install` made.
+/// The label of the login item (launch agent) the old `relay remote install` made (macOS only).
+#[cfg(target_os = "macos")]
 const OLD_AGENT: &str = "app.relay.remote";
 
 /// `~/Library/LaunchAgents/app.relay.remote.plist`, where the old `relay remote install` wrote
 /// its login item.
+#[cfg(target_os = "macos")]
 fn old_agent_file(home: &str) -> PathBuf {
     PathBuf::from(home)
         .join("Library/LaunchAgents")
@@ -48,6 +52,7 @@ fn old_agent_file(home: &str) -> PathBuf {
 /// Removes the old server's login item as `relay remote uninstall` always did: `launchctl
 /// bootout <domain>/app.relay.remote`, then its file. Only when its file is there (else false and
 /// nothing runs): while it is, launchd starts the old command again every 30 seconds.
+#[cfg(target_os = "macos")]
 fn remove_old_agent(launchctl: &Path, file: &Path, domain: &str) -> bool {
     if std::fs::symlink_metadata(file).is_err() {
         return false;
@@ -153,7 +158,7 @@ pub fn remote(run: &CommandRun<'_>) -> CliResult<i32> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
