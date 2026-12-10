@@ -2297,7 +2297,7 @@ export default {
   "sessions.comments.show": "Değişikliklerde göster",
   "sessions.comments.tooLong": "Yorumlarıyla bu mesaj {count} karakter; bir mesaj en fazla {max} karakter olabilir.",
   "sessions.comments.tray": "{count, plural, one {# yorum sonraki mesajınla gider} other {# yorum sonraki mesajınla gider}}",
-  "sessions.comments.waiting": "{count, plural, one {# yorumun satırları değişti: yeniden bağla ya da kaldır, veya olduğu gibi gönder.} other {# yorumun satırları değişti: yeniden bağla ya da kaldır, veya oldukları gibi gönder.}}",
+  "sessions.comments.waiting": "{count, plural, one {# yorumun satırları değişti: yeniden bağla, kaldır ya da olduğu gibi gönder.} other {# yorumun satırları değişti: yeniden bağla, kaldır ya da oldukları gibi gönder.}}",
   "sessions.continue": "Devam et",
   "sessions.continueWhenRenews": "Yenilenince devam et",
   "sessions.continuesAt": "{timeLocative} devam edecek",
