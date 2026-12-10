@@ -849,6 +849,7 @@ mod tests {
         Arc::new(NoAccounts)
     }
 
+    #[cfg(unix)]
     fn no_devices(dir: &Path) -> Arc<PairedDevices> {
         PairedDevices::new(DeviceFiles::new(dir.join("remote"), LockBy::App))
     }
@@ -1772,6 +1773,7 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
+    #[cfg(unix)]
     fn source(env: Env) -> ProviderSource {
         ProviderSource::new(env, no_accounts(), None)
     }

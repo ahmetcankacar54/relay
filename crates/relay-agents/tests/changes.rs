@@ -64,6 +64,10 @@ impl Scratch {
     fn repo(&self, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
         let repo = self.path(name);
         self.git(&repo, &["init", "-q"]);
+        // No maintenance of its own in the background (a newer git starts one after a commit and
+        // leaves `objects/maintenance.lock` for a moment), so the folder holds only what we did.
+        self.git(&repo, &["config", "maintenance.auto", "false"]);
+        self.git(&repo, &["config", "gc.auto", "0"]);
         for (file, content) in files {
             write(&repo.join(file), content);
         }

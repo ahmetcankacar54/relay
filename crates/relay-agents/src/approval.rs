@@ -319,7 +319,14 @@ pub fn ask(
         dir.join(format!("{id}.decision")),
     );
     let question = json!({ "tool": visible(tool), "detail": detail });
-    std::fs::write(&request, question.to_string()).ok()?;
+    // Written whole or not at all: whoever polls the folder never reads half a question.
+    let temp = dir.join(format!(".{id}.request.tmp"));
+    let written =
+        std::fs::write(&temp, question.to_string()).and_then(|()| std::fs::rename(&temp, &request));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
     let deadline = Instant::now() + timeout;
     let answer = loop {
         if let Ok(text) = std::fs::read_to_string(&decision) {
