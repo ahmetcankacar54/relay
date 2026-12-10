@@ -164,16 +164,20 @@ It gives the agent three tools:
 
 | Tool | What it does |
 | --- | --- |
-| `limits` | The 5-hour and weekly use of every Claude and Codex account saved in Relay, and the remaining quota of the account signed in to the Antigravity CLI (`agy usage`). |
-| `delegate` | Hands one task to Codex (`codex exec`) or Antigravity (`agy -p`) and returns the answer, the session id for a follow-up, and the files it produced. |
+| `limits` | The 5-hour and weekly use of every Claude and Codex account saved in Relay, and the remaining quota of the account signed in to the Antigravity CLI (`agy usage`). Each account is read at most once a minute; a call sooner gets the last reading. |
+| `delegate` | Hands one task to Codex (`codex exec`) or Antigravity (`agy -p`) and returns the answer, the session id for a follow-up, and the files it produced. A delegate that was stopped or failed still returns its session id when it is known. |
 | `delegate_result` | The outcome of a `delegate` call started in the background. |
 
 A delegate is the vendor's own CLI, unmodified, on the sign-in it already has. Relay passes the task
 text on as it is, reads no credential for it and sends no model request itself, and the call does
-not go through the gateway. The delegate runs in its CLI's sandbox (`codex -s workspace-write`,
-`agy --sandbox`), or read-only when asked. A headless run cannot ask for a permission: when the
-delegate is refused one, the result says `ok: false` and lists what was refused. When the agent
-that called the server goes away, delegates still running are stopped.
+not go through the gateway: the variables `relay proxy env` exports (`ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL` and the rest) are not passed on to it. The delegate runs in its CLI's sandbox
+(`codex -s workspace-write`, `agy --sandbox`), or read-only when asked. A delegate cannot ask you
+for a permission: when it is refused one, the result says `ok: false` and lists what was refused.
+Images, audio, video and PDFs the delegate leaves in its own folder are copied into `out_dir` as new
+files: a name that is taken gets a number (`kite (2).png`), and nothing already there is replaced.
+When the agent that called the server cancels a `delegate` call, that delegate is stopped. When the
+agent goes away, or stops the server with a signal, every delegate still running is stopped.
 
 ## Sessions from your phone
 

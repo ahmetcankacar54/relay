@@ -529,3 +529,26 @@ fn start(
     runtime.block_on(proxy.stop());
     Ok(exit::OK)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::env_lines;
+
+    /// A delegate or a Sessions agent started from a shell that ran `relay proxy env` signs in
+    /// as itself, straight to its vendor: none of the routing it exports reaches the child.
+    #[test]
+    fn nothing_proxy_env_exports_reaches_an_agent_s_child_environment() {
+        let exported: relay_agents::env::Env = env_lines("http://127.0.0.1:8317", Some("k"))
+            .iter()
+            .filter_map(|line| line.strip_prefix("export ")?.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        assert_eq!(exported.len(), 5);
+        let child = relay_agents::delegate::child_env(&exported);
+        assert!(child.is_empty(), "{child:?}");
+        let exe = std::path::Path::new("/usr/local/bin/codex");
+        let provider = relay_agents::providers::provider_env(&exported, exe);
+        let left: Vec<&String> = provider.keys().filter(|name| *name != "PATH").collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}

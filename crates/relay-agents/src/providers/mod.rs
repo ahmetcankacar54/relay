@@ -387,6 +387,17 @@ mod tests {
             ("ANTHROPIC_API_KEY".to_owned(), "secret".to_owned()),
             ("OPENAI_API_KEY".to_owned(), "secret".to_owned()),
             ("GEMINI_API_KEY".to_owned(), "secret".to_owned()),
+            // What `relay proxy env` exports to route a client through Relay's gateway.
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                "http://127.0.0.1:8317".to_owned(),
+            ),
+            ("ANTHROPIC_AUTH_TOKEN".to_owned(), "relay-key".to_owned()),
+            ("CLAUDE_CODE_PROMPT_CACHE_TTL".to_owned(), "1h".to_owned()),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "http://127.0.0.1:8317/v1".to_owned(),
+            ),
             ("KEEP_ME".to_owned(), "yes".to_owned()),
         ]);
         let exe = PathBuf::from("/custom/bin/codex");
@@ -395,6 +406,14 @@ mod tests {
         assert!(!built.contains_key("ANTHROPIC_API_KEY"));
         assert!(!built.contains_key("OPENAI_API_KEY"));
         assert!(!built.contains_key("GEMINI_API_KEY"));
+        for routed in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_PROMPT_CACHE_TTL",
+            "OPENAI_BASE_URL",
+        ] {
+            assert!(!built.contains_key(routed), "{routed}");
+        }
         assert_eq!(built.get("KEEP_ME").map(String::as_str), Some("yes"));
 
         let parts: Vec<PathBuf> = std::env::split_paths(built.get("PATH").unwrap()).collect();

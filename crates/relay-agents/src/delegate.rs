@@ -2,8 +2,8 @@
 //! came back. The task text goes to that CLI unchanged, on the sign-in the CLI already has:
 //! nothing here reads a credential or sends a model request itself.
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,6 +27,16 @@ pub const APPROVAL_HOST_PID_ENV: &str = "RELAY_APPROVAL_HOST_PID";
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How much of a CLI's error output goes back to the caller.
 const ERROR_TAIL: usize = 800;
+/// How much of a CLI's output is kept, from its end. What the answer is read from is taken line
+/// by line as it is printed, so a run that prints without end holds no more than this.
+const OUTPUT_TAIL: usize = 4 * 1024 * 1024;
+/// How much of a CLI's error output is kept, from its end.
+const ERROR_OUTPUT_TAIL: usize = 64 * 1024;
+/// How many of a run's error events are kept: the last ones.
+const MAX_FAILURES: usize = 20;
+/// How long the CLIs get to end by themselves when a signal ends the server, before they are
+/// killed: the client that sent it kills the server itself soon after.
+const SIGNAL_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -269,6 +279,9 @@ pub struct Live<'a> {
     /// True once the turn must end: it was cancelled, ran out of time, or the server is
     /// going away. The child and what it started must then be ended with [`end`].
     pub stopped: &'a (dyn Fn() -> bool + Sync),
+    /// Told the id of the agent's process as soon as it is started (its own process group), so
+    /// that a server that must end at once can end it too.
+    pub started: Option<&'a (dyn Fn(u32) + Sync)>,
 }
 
 /// One of an agent's own conversations on this computer.
@@ -294,6 +307,8 @@ pub struct Outcome {
     pub response: String,
     /// Why it did not finish, when it did not.
     pub error: Option<String>,
+    /// The permissions the agent asked for and was refused, each as `tool` and `detail`.
+    pub denied: Vec<Value>,
 }
 
 /// One line of what `agy usage` prints (agy 1.5.27, tab-separated): a group of models, one of
@@ -380,11 +395,8 @@ fn tool_line(name: &str, input: &Value) -> String {
     format!("{name} {}", brief(input)).trim().to_string()
 }
 
-/// Reads one line of each CLI's event stream into progress.
-fn claude_progress(line: &str, progress: &Progress) {
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
+/// Reads one event of each CLI's stream into progress.
+fn claude_progress(event: &Value, progress: &Progress) {
     if event.get("type").and_then(Value::as_str) != Some("assistant") {
         return;
     }
@@ -401,10 +413,7 @@ fn claude_progress(line: &str, progress: &Progress) {
     }
 }
 
-fn codex_progress(line: &str, progress: &Progress) {
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
+fn codex_progress(event: &Value, progress: &Progress) {
     let kind = event
         .get("type")
         .and_then(Value::as_str)
@@ -421,10 +430,7 @@ fn codex_progress(line: &str, progress: &Progress) {
     }
 }
 
-fn antigravity_progress(line: &str, progress: &Progress) {
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
+fn antigravity_progress(event: &Value, progress: &Progress) {
     let step = &event["step_update"];
     match step["step_type"].as_str().unwrap_or_default() {
         "tool" if step["state"] == "ACTIVE" => progress(
@@ -443,13 +449,130 @@ fn antigravity_progress(line: &str, progress: &Progress) {
     }
 }
 
-/// The last line of an event stream that is the event named `kind` under `key`.
-fn last_event(stdout: &str, key: &str, kind: &str) -> Option<Value> {
-    stdout
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|event| event.get(key).and_then(Value::as_str) == Some(kind))
+/// What a headless run's event stream said, taken line by line as it was printed.
+#[derive(Default)]
+struct Heard {
+    /// The conversation's id, from the first event that carries it.
+    session: Option<String>,
+    /// The last event that is the run's result.
+    result: Option<Value>,
+    /// The text of the last message the agent wrote.
+    message: Option<String>,
+    /// The last [`MAX_FAILURES`] error events.
+    failures: Vec<Value>,
+}
+
+impl Heard {
+    /// Takes one event of Claude Code's stream: any line may carry the session id (the
+    /// `system` `init` line is the first), and the turn ends with a `result`.
+    fn claude(&mut self, event: &Value) {
+        if self.session.is_none()
+            && let Some(id) = event.get("session_id").and_then(Value::as_str)
+        {
+            self.session = Some(id.to_string());
+        }
+        if event.get("type").and_then(Value::as_str) == Some("result") {
+            self.result = Some(event.clone());
+        }
+    }
+
+    /// Takes one event of `codex exec --json`: `thread.started` names the conversation, and
+    /// each finished `agent_message` is the last message so far.
+    fn codex(&mut self, event: &Value) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                if self.session.is_none()
+                    && let Some(id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.session = Some(id.to_string());
+                }
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                if let Some(text) = event["item"]["text"].as_str() {
+                    self.message = Some(text.to_string());
+                }
+            }
+            Some("error" | "turn.failed") => {
+                if self.failures.len() == MAX_FAILURES {
+                    self.failures.remove(0);
+                }
+                self.failures.push(event.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes one event of `agy -p --output-format stream-json`, which ends with a `result`.
+    fn antigravity(&mut self, event: &Value) {
+        if event.get("event").and_then(Value::as_str) == Some("result") {
+            self.result = Some(event.clone());
+        }
+    }
+}
+
+/// Watches a headless run's output: each line that is an event goes to `take`, with what was
+/// heard so far, and to `show` with the request's progress when it has one.
+fn listen(
+    heard: &Arc<Mutex<Heard>>,
+    progress: Option<Progress>,
+    take: fn(&mut Heard, &Value),
+    show: fn(&Value, &Progress),
+) -> OnLine {
+    let heard = Arc::clone(heard);
+    Arc::new(move |line: &str| {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some(progress) = &progress {
+            show(&event, progress);
+        }
+        take(&mut lock(&heard), &event);
+    })
+}
+
+/// Cuts `text` to its last `max` bytes, at a character. While `now` is false it is cut only
+/// once it holds twice that, so that a long run is not copied on every line.
+fn keep_tail(text: &mut String, max: usize, now: bool) {
+    if text.len() <= if now { max } else { max * 2 } {
+        return;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+}
+
+/// Gives each line of `pipe` to `each`, without its end. A line longer than `max` is read to
+/// its end and not given: no event the code reads is that long.
+fn each_line(pipe: impl Read, max: usize, mut each: impl FnMut(&[u8])) {
+    let mut reader = std::io::BufReader::new(pipe);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut reader)
+            .take(max as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.len() > max && line.last() != Some(&b'\n') {
+            loop {
+                line.clear();
+                match (&mut reader).take(64 * 1024).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if line.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+            continue;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        each(&line);
+    }
 }
 
 /// Ends the CLI and everything it started. The vendor CLIs are often a wrapper around the real
@@ -474,6 +597,48 @@ pub fn end(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Sends `signal` to the process group `group`. Nothing on a system without process groups.
+fn signal_group(group: u32, signal: i32) {
+    #[cfg(unix)]
+    // SAFETY: killpg only sends a signal, to a group a delegate was started in.
+    unsafe {
+        libc::killpg(group as libc::pid_t, signal);
+    }
+    #[cfg(not(unix))]
+    let _ = (group, signal);
+}
+
+/// Whether any process of the group `group` still exists.
+fn group_alive(group: u32) -> bool {
+    #[cfg(unix)]
+    // SAFETY: signal 0 only checks that the group exists.
+    unsafe {
+        libc::killpg(group as libc::pid_t, 0) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+#[cfg(unix)]
+const SIGNAL_TERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const SIGNAL_KILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGNAL_TERM: i32 = 15;
+#[cfg(not(unix))]
+const SIGNAL_KILL: i32 = 9;
+
+/// The process groups of the CLIs running now, so that all of them can be ended at once.
+#[derive(Default)]
+struct Groups {
+    /// Everything is being ended: a CLI started from now on is ended as soon as it is known.
+    ending: bool,
+    ids: HashSet<u32>,
+}
+
 enum Job {
     Running,
     Done(Value),
@@ -488,6 +653,7 @@ pub struct Delegates {
     stopping: AtomicBool,
     running: AtomicUsize,
     jobs: Mutex<HashMap<String, Job>>,
+    groups: Mutex<Groups>,
 }
 
 fn home_of(env: &Env) -> PathBuf {
@@ -556,15 +722,75 @@ fn fresh_files(dir: &Path, since: SystemTime) -> Vec<PathBuf> {
     found
 }
 
-/// Copies what the delegate left in its own folder into `out`, unless it is already there.
+/// The kinds of file copied from an agent's own folder into the work folder, by extension:
+/// images (png, jpg, jpeg, gif, webp, bmp, tif, tiff, heic, heif, avif, svg), audio (mp3, wav,
+/// m4a, aac, ogg, oga, opus, flac, aif, aiff), video (mp4, m4v, mov, webm, mkv, avi) and PDF.
+/// Everything else the agent keeps there (its notes, plans and logs) stays where it is.
+const MEDIA: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "svg",
+    "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac", "aif", "aiff", "mp4", "m4v", "mov",
+    "webm", "mkv", "avi", "pdf",
+];
+
+/// How many names a copy tries before it gives up: `name.png`, `name (2).png`, and so on.
+const COPY_NAMES: usize = 100;
+
+fn is_media(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Copies `file` into `out` as a new file: under its own name, or the first of `name (2).ext`,
+/// `name (3).ext`… that nothing has. An entry already there, a link included, is never written
+/// through or replaced.
+fn copy_new(file: &Path, out: &Path) -> Option<PathBuf> {
+    let stem = file.file_stem()?.to_string_lossy().into_owned();
+    let ext = file
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut source = std::fs::OpenOptions::new();
+    source.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        source.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut source = source.open(file).ok()?;
+    for n in 1..=COPY_NAMES {
+        let name = if n == 1 {
+            format!("{stem}{ext}")
+        } else {
+            format!("{stem} ({n}){ext}")
+        };
+        let dest = out.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut written) => {
+                if std::io::copy(&mut source, &mut written).is_ok() {
+                    return Some(dest);
+                }
+                drop(written);
+                let _ = std::fs::remove_file(&dest);
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Copies the media the delegate left in its own folder into `out`, unless it is already there.
 fn gather(own: &Path, out: &Path, since: SystemTime) -> Vec<PathBuf> {
     let mut gathered = Vec::new();
     let mut left = Vec::new();
     fresh_files_to(own, since, 0, &mut left);
-    for file in left {
-        let Some(name) = file.file_name() else {
-            continue;
-        };
+    for file in left.into_iter().filter(|file| is_media(file)) {
         let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         let already = std::fs::read_dir(out)
             .into_iter()
@@ -572,17 +798,19 @@ fn gather(own: &Path, out: &Path, since: SystemTime) -> Vec<PathBuf> {
             .flatten()
             .map(|e| e.path())
             .find(|p| {
-                // The delegate's own copy: same kind and size, written during this task.
+                // The delegate's own copy: a file (not a link) of the same kind and size,
+                // written during this task.
                 p.extension() == file.extension()
+                    && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == size)
                     && changed_since(p, since)
-                    && std::fs::metadata(p).is_ok_and(|m| m.len() == size)
             });
         if let Some(existing) = already {
             gathered.push(existing);
             continue;
         }
-        let dest = out.join(name);
-        if std::fs::create_dir_all(out).is_ok() && std::fs::copy(&file, &dest).is_ok() {
+        if std::fs::create_dir_all(out).is_ok()
+            && let Some(dest) = copy_new(&file, out)
+        {
             gathered.push(dest);
         }
     }
@@ -616,7 +844,24 @@ pub fn fallback_dirs(env: &Env) -> Vec<PathBuf> {
     fallback
 }
 
-/// Finds `name` on `PATH` in `env`, else in `fallback`.
+/// Whether `candidate` can be run as a found CLI: what [`relay_core::environment::usable_file`]
+/// asks (an absolute path to an executable file). On Windows an npm launcher (`.cmd`, `.bat`)
+/// is taken as well, as long as it is an absolute path to a file.
+fn runnable(candidate: &Path) -> bool {
+    let text = candidate.to_string_lossy();
+    let launcher = cfg!(windows)
+        && candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if launcher {
+        return candidate.is_absolute() && candidate.is_file();
+    }
+    relay_core::environment::usable_file(&text)
+}
+
+/// Finds `name` on `PATH` in `env`, else in `fallback`. A relative folder on `PATH` is not
+/// looked in: it would be found from this process's folder and run from the delegate's.
 pub fn find_executable_with_fallback(
     env: &Env,
     fallback: &[PathBuf],
@@ -637,13 +882,14 @@ pub fn find_executable_with_fallback(
     on_path
         .into_iter()
         .chain(fallback.iter().cloned())
+        .filter(|dir| dir.is_absolute())
         .flat_map(|dir| {
             files
                 .iter()
                 .map(move |file| dir.join(file))
                 .collect::<Vec<_>>()
         })
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| runnable(candidate))
 }
 
 /// Finds `name` on `PATH` in `env`, else in [`fallback_dirs`].
@@ -651,13 +897,17 @@ pub fn find_executable(env: &Env, name: &str) -> Option<PathBuf> {
     find_executable_with_fallback(env, &fallback_dirs(env), name)
 }
 
-/// Environment for a child agent CLI: keys meant for other agents stay behind.
+/// Environment for a child agent CLI: keys meant for other agents stay behind, and so does
+/// every variable `relay proxy env` writes to route a client through Relay's gateway
+/// (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_PROMPT_CACHE_TTL`,
+/// `OPENAI_BASE_URL`, `OPENAI_API_KEY`): the child signs in as itself, straight to its vendor.
 pub fn child_env(env: &Env) -> Env {
     const DROP: &[&str] = &[
         "ANTHROPIC_",
         "CLAUDE_CODE_",
         "CLAUDECODE",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     ];
@@ -682,6 +932,7 @@ impl Delegates {
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             jobs: Mutex::new(HashMap::new()),
+            groups: Mutex::new(Groups::default()),
         })
     }
 
@@ -693,6 +944,44 @@ impl Delegates {
     /// The delegate signs in as itself: keys meant for the caller stay behind.
     fn child_env(&self) -> Env {
         child_env(&self.env)
+    }
+
+    /// Remembers a CLI started in its own process group `group`. When everything is already
+    /// being ended ([`Delegates::end_now`]), it is killed at once instead.
+    fn track(&self, group: u32) {
+        let mut groups = lock(&self.groups);
+        if groups.ending {
+            signal_group(group, SIGNAL_KILL);
+        } else {
+            groups.ids.insert(group);
+        }
+    }
+
+    /// The CLI of `group` has ended.
+    fn forget(&self, group: u32) {
+        lock(&self.groups).ids.remove(&group);
+    }
+
+    /// Ends every delegate now, for a server that is about to exit: each CLI's process group is
+    /// asked to end, given [`SIGNAL_GRACE`] to do so, then killed. A delegate started from now on
+    /// is killed as soon as it starts, and the ones waiting see that they were stopped.
+    pub fn end_now(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let ids: Vec<u32> = {
+            let mut groups = lock(&self.groups);
+            groups.ending = true;
+            groups.ids.drain().collect()
+        };
+        for id in &ids {
+            signal_group(*id, SIGNAL_TERM);
+        }
+        let deadline = Instant::now() + SIGNAL_GRACE;
+        while Instant::now() < deadline && ids.iter().any(|id| group_alive(*id)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for id in &ids {
+            signal_group(*id, SIGNAL_KILL);
+        }
     }
 
     fn execute(
@@ -735,34 +1024,41 @@ impl Delegates {
                 };
             }
         };
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut text = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut text);
-                }
-                String::from_utf8_lossy(&text).into_owned()
-            })
-        };
+        let group = child.id();
+        self.track(group);
         let out_pipe = child.stdout.take();
         let stdout = std::thread::spawn(move || {
-            use std::io::BufRead;
             let mut text = String::new();
-            for line in out_pipe
-                .into_iter()
-                .flat_map(|pipe| std::io::BufReader::new(pipe).split(b'\n'))
-                .flatten()
-            {
-                let line = String::from_utf8_lossy(&line).into_owned();
-                if let Some(on_line) = &on_line {
-                    on_line(&line);
-                }
-                text.push_str(&line);
-                text.push('\n');
+            if let Some(pipe) = out_pipe {
+                each_line(pipe, OUTPUT_TAIL, |line| {
+                    let line = String::from_utf8_lossy(line);
+                    if let Some(on_line) = &on_line {
+                        on_line(&line);
+                    }
+                    text.push_str(&line);
+                    text.push('\n');
+                    keep_tail(&mut text, OUTPUT_TAIL, false);
+                });
             }
+            keep_tail(&mut text, OUTPUT_TAIL, true);
             text
         });
-        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+        let err_pipe = child.stderr.take();
+        let stderr = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = err_pipe {
+                let mut buffer = [0u8; 8192];
+                while let Ok(read) = pipe.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    text.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    keep_tail(&mut text, ERROR_OUTPUT_TAIL, false);
+                }
+            }
+            keep_tail(&mut text, ERROR_OUTPUT_TAIL, true);
+            text
+        });
         let deadline = Instant::now() + timeout;
         let (mut timed_out, mut stopped) = (false, false);
         let code = loop {
@@ -780,6 +1076,7 @@ impl Delegates {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        self.forget(group);
         Finished {
             code,
             stdout: stdout.join().unwrap_or_default(),
@@ -797,7 +1094,9 @@ impl Delegates {
         })
     }
 
-    fn failed(agent: Agent, done: &Finished, timeout: Duration) -> Value {
+    /// A run that gave no answer. `session` is the conversation it was in, when that is known,
+    /// so that the caller can continue it.
+    fn failed(agent: Agent, done: &Finished, timeout: Duration, session: &str) -> Value {
         let error = if done.stopped {
             "Stopped before it finished.".into()
         } else if done.timed_out {
@@ -818,7 +1117,14 @@ impl Delegates {
                 text
             }
         };
-        json!({ "agent": agent.as_str(), "ok": false, "error": error })
+        let mut out = Map::new();
+        out.insert("agent".into(), json!(agent.as_str()));
+        out.insert("ok".into(), json!(false));
+        if !session.is_empty() {
+            out.insert("session".into(), json!(session));
+        }
+        out.insert("error".into(), json!(error));
+        Value::Object(out)
     }
 
     /// A turn over the agent's own protocol, when the turn has someone to ask for permission.
@@ -838,17 +1144,28 @@ impl Delegates {
                     .is_some_and(|c| c.load(Ordering::SeqCst))
                 || Instant::now() >= deadline
         };
+        let mine = Mutex::new(Vec::new());
+        let started = |group: u32| {
+            lock(&mine).push(group);
+            self.track(group);
+        };
         let live = Live {
             exe,
             env: self.child_env(),
             request,
             stopped: &stopped,
+            started: Some(&started),
         };
-        match agent {
+        let outcome = match agent {
             Agent::Codex => crate::codex_app::turn(&live),
             Agent::Antigravity => crate::agy_acp::turn(&live),
             Agent::Claude => None,
+        };
+        // The turn ends its agent before it returns.
+        for group in lock(&mine).drain(..) {
+            self.forget(group);
         }
+        outcome
     }
 
     fn outcome(
@@ -868,11 +1185,15 @@ impl Delegates {
         }
         let mut out = Map::new();
         out.insert("agent".into(), json!(agent.as_str()));
-        out.insert("ok".into(), json!(outcome.ok));
+        // A refused permission means the task was not done as asked, whatever the agent says.
+        out.insert("ok".into(), json!(outcome.ok && outcome.denied.is_empty()));
         out.insert("session".into(), json!(outcome.session));
         out.insert("response".into(), json!(outcome.response));
         if let Some(error) = outcome.error {
             out.insert("error".into(), json!(error));
+        }
+        if !outcome.denied.is_empty() {
+            out.insert("denied".into(), Value::Array(outcome.denied));
         }
         out.insert("files".into(), paths(files));
         Value::Object(out)
@@ -928,7 +1249,7 @@ impl Delegates {
         if let Some(folder) = request.images.first().and_then(|i| Path::new(i).parent()) {
             args.extend(["--add-dir".into(), folder.to_string_lossy().into_owned()]);
         }
-        let progress = request.progress.clone();
+        let heard = Arc::new(Mutex::new(Heard::default()));
         let done = self.execute(
             &exe,
             &args,
@@ -937,16 +1258,24 @@ impl Delegates {
             Watch {
                 timeout: request.timeout + Duration::from_secs(30),
                 cancel: request.cancel.as_deref(),
-                on_line: progress
-                    .map(|p| Arc::new(move |l: &str| antigravity_progress(l, &p)) as _),
+                on_line: Some(listen(
+                    &heard,
+                    request.progress.clone(),
+                    Heard::antigravity,
+                    antigravity_progress,
+                )),
             },
         );
-        // The stream ends with a "result" event; a plain JSON answer is taken as it is.
-        let answer = last_event(&done.stdout, "event", "result")
+        // The stream ends with a "result" event; a plain JSON answer is taken as it is. A run
+        // that was stopped has neither, whatever its last line was.
+        let result = lock(&heard).result.take();
+        let answer = result
             .map(|event| event["result"].clone())
-            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok());
+            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok())
+            .filter(|_| !done.stopped && !done.timed_out);
         let Some(answer) = answer else {
-            return Self::failed(Agent::Antigravity, &done, request.timeout);
+            let session = request.resume.clone().unwrap_or_default();
+            return Self::failed(Agent::Antigravity, &done, request.timeout, &session);
         };
         let session = answer
             .get("conversation_id")
@@ -992,8 +1321,6 @@ impl Delegates {
         if let Some(outcome) = self.live_turn(Agent::Codex, &exe, request) {
             return self.outcome(Agent::Codex, outcome, request, since);
         }
-        let last =
-            std::env::temp_dir().join(format!("relay-delegate-{}.txt", uuid::Uuid::new_v4()));
         let mut args: Vec<String> = vec!["exec".into()];
         let sandbox = match (request.read_only, request.access) {
             (true, _) => "read-only",
@@ -1008,6 +1335,17 @@ impl Delegates {
                 "-c".into(),
                 format!("sandbox_mode=\"{sandbox}\""),
             ]);
+            // Nor --add-dir: the folder for the files goes in as the sandbox's writable root,
+            // as the live turn gives it (`sandbox_workspace_write.writable_roots`).
+            if request.out != request.cwd {
+                let _ = std::fs::create_dir_all(&request.out);
+                // A JSON array of strings is a TOML one too.
+                let roots = json!([request.out.to_string_lossy()]);
+                args.extend([
+                    "-c".into(),
+                    format!("sandbox_workspace_write.writable_roots={roots}"),
+                ]);
+            }
         }
         if let Some(model) = &request.model {
             args.extend(["-c".into(), format!("model=\"{model}\"")]);
@@ -1033,17 +1371,14 @@ impl Delegates {
                 }
             }
         }
-        args.extend([
-            "--skip-git-repo-check".into(),
-            "--json".into(),
-            "-o".into(),
-            last.to_string_lossy().into_owned(),
-        ]);
+        // The last message is read from the event stream: no file is written for it in a
+        // folder the sandbox may write to.
+        args.extend(["--skip-git-repo-check".into(), "--json".into()]);
         for image in &request.images {
             args.extend(["-i".into(), image.clone()]);
         }
         args.extend(["--".into(), request.task.clone()]);
-        let progress = request.progress.clone();
+        let heard = Arc::new(Mutex::new(Heard::default()));
         let done = self.execute(
             &exe,
             &args,
@@ -1052,30 +1387,26 @@ impl Delegates {
             Watch {
                 timeout: request.timeout,
                 cancel: request.cancel.as_deref(),
-                on_line: progress.map(|p| Arc::new(move |l: &str| codex_progress(l, &p)) as _),
+                on_line: Some(listen(
+                    &heard,
+                    request.progress.clone(),
+                    Heard::codex,
+                    codex_progress,
+                )),
             },
         );
-        let response = std::fs::read_to_string(&last).unwrap_or_default();
-        let _ = std::fs::remove_file(&last);
-        let mut session = request.resume.clone().unwrap_or_default();
-        let mut failures = Vec::new();
-        for event in done
-            .stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        let heard = std::mem::take(&mut *lock(&heard));
+        let response = heard.message.unwrap_or_default();
+        let session = heard
+            .session
+            .or_else(|| request.resume.clone())
+            .unwrap_or_default();
+        let failures = heard.failures;
+        if done.stopped
+            || done.timed_out
+            || (done.code != Some(0) && response.trim().is_empty() && failures.is_empty())
         {
-            match event.get("type").and_then(Value::as_str) {
-                Some("thread.started") => {
-                    if let Some(id) = event.get("thread_id").and_then(Value::as_str) {
-                        session = id.to_string();
-                    }
-                }
-                Some("error" | "turn.failed") => failures.push(event),
-                _ => {}
-            }
-        }
-        if done.code != Some(0) && response.trim().is_empty() && failures.is_empty() {
-            return Self::failed(Agent::Codex, &done, request.timeout);
+            return Self::failed(Agent::Codex, &done, request.timeout, &session);
         }
         let mut files = fresh_files(&request.out, since);
         if !session.is_empty() {
@@ -1156,7 +1487,7 @@ impl Delegates {
         // A message that starts with a dash must not be read as an option.
         args.extend(["--".into(), request.task.clone()]);
         self.running.fetch_add(1, Ordering::SeqCst);
-        let progress = request.progress.clone();
+        let heard = Arc::new(Mutex::new(Heard::default()));
         let done = self.execute(
             exe,
             &args,
@@ -1165,14 +1496,29 @@ impl Delegates {
             Watch {
                 timeout: request.timeout,
                 cancel: request.cancel.as_deref(),
-                on_line: progress.map(|p| Arc::new(move |l: &str| claude_progress(l, &p)) as _),
+                on_line: Some(listen(
+                    &heard,
+                    request.progress.clone(),
+                    Heard::claude,
+                    claude_progress,
+                )),
             },
         );
         self.running.fetch_sub(1, Ordering::SeqCst);
-        let answer = last_event(&done.stdout, "type", "result")
-            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok());
+        let heard = std::mem::take(&mut *lock(&heard));
+        // The session is known from the stream's first line, so a turn that was stopped or
+        // failed can still be continued.
+        let first_session = heard
+            .session
+            .or_else(|| request.resume.clone())
+            .unwrap_or_default();
+        // A run that was stopped has no answer, whatever its last line was (its `init` line).
+        let answer = heard
+            .result
+            .or_else(|| serde_json::from_str::<Value>(done.stdout.trim()).ok())
+            .filter(|_| !done.stopped && !done.timed_out);
         let Some(answer) = answer else {
-            return Self::failed(Agent::Claude, &done, request.timeout);
+            return Self::failed(Agent::Claude, &done, request.timeout, &first_session);
         };
         let response = answer
             .get("result")
@@ -1189,10 +1535,11 @@ impl Delegates {
             "ok".into(),
             json!(!failed && denied.is_none() && !response.trim().is_empty()),
         );
-        out.insert(
-            "session".into(),
-            answer.get("session_id").cloned().unwrap_or(json!("")),
-        );
+        let session = answer
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map_or(first_session, str::to_string);
+        out.insert("session".into(), json!(session));
         out.insert("response".into(), json!(response));
         // Claude Code reports a failure, such as an ended sign-in, as its result.
         if failed && !response.trim().is_empty() {
@@ -1370,5 +1717,54 @@ impl Delegates {
         while self.running.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_prints_without_end_keeps_a_bounded_tail_and_still_gives_its_answer() {
+        let delegates = Delegates::with_fallback(
+            Env::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            Vec::new(),
+        );
+        // 24 MB of short lines, one line far longer than any event, then the events.
+        let script = "yes 'a line of noise' | head -c 24000000\nhead -c 9000000 /dev/zero | tr '\\0' x\necho\necho '{\"type\":\"thread.started\",\"thread_id\":\"t-big\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done.\"}}'\nhead -c 3000000 /dev/zero | tr '\\0' e >&2";
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let done = delegates.execute(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), script.to_owned()],
+            Path::new("/"),
+            Env::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            Watch {
+                timeout: Duration::from_secs(60),
+                cancel: None,
+                on_line: Some(listen(&heard, None, Heard::codex, codex_progress)),
+            },
+        );
+        assert_eq!(done.code, Some(0));
+        assert!(done.stdout.len() <= OUTPUT_TAIL, "{}", done.stdout.len());
+        assert!(
+            done.stderr.len() <= ERROR_OUTPUT_TAIL,
+            "{}",
+            done.stderr.len()
+        );
+        // The tail is the end of what was printed.
+        assert!(done.stdout.ends_with("\"text\":\"Done.\"}}\n"));
+        let heard = lock(&heard);
+        assert_eq!(heard.session.as_deref(), Some("t-big"));
+        assert_eq!(heard.message.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn a_tail_is_cut_at_a_character() {
+        let mut text = "é".repeat(10);
+        keep_tail(&mut text, 5, true);
+        assert_eq!(text, "éé");
+        let mut short = "abc".to_owned();
+        keep_tail(&mut short, 2, false);
+        assert_eq!(short, "abc");
     }
 }

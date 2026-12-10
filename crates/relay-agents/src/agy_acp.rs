@@ -96,6 +96,8 @@ struct Heard {
     message: String,
     /// The next piece of text starts a new message: a tool ran in between.
     closed: bool,
+    /// The permissions the agent asked for and was refused, as `tool` and `detail`.
+    denied: Vec<Value>,
 }
 
 impl Agent {
@@ -121,7 +123,11 @@ impl Agent {
         for dir in &request.extra_dirs {
             args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
         }
-        Agent::spawn(live.exe, &args, &request.cwd, live.env.clone())
+        let agent = Agent::spawn(live.exe, &args, &request.cwd, live.env.clone())?;
+        if let Some(started) = live.started {
+            started(agent.child.id());
+        }
+        Some(agent)
     }
 
     /// Starts the CLI in `cwd` and the two threads that read what it prints.
@@ -384,8 +390,9 @@ fn option_of<'a>(options: &'a Value, kinds: &[&str]) -> Option<&'a Value> {
 
 /// Asks the owner about one `session/request_permission` and answers the agent. A yes
 /// picks the option that allows this one call, never one that allows the tool from now on;
-/// everything else picks the agent's reject option, or cancels when it offered none.
-fn permission(agent: &mut Agent, message: &Value, live: &Live<'_>) {
+/// everything else picks the agent's reject option, or cancels when it offered none, and is
+/// added to `denied`: with nobody to ask (no approval folder) every request is refused so.
+fn permission(agent: &mut Agent, message: &Value, live: &Live<'_>, denied: &mut Vec<Value>) {
     let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
         return;
     };
@@ -407,6 +414,7 @@ fn permission(agent: &mut Agent, message: &Value, live: &Live<'_>) {
     let chosen = if allowed {
         allow
     } else {
+        denied.push(json!({ "tool": tool, "detail": subject(call) }));
         option_of(options, &["reject_once", "reject_always"])
     };
     let outcome = match chosen {
@@ -425,7 +433,7 @@ fn during_prompt(
     heard: &mut Heard,
 ) {
     match message["method"].as_str().unwrap_or_default() {
-        "session/request_permission" => permission(agent, message, live),
+        "session/request_permission" => permission(agent, message, live, &mut heard.denied),
         "session/update" if message["params"]["sessionId"] == session => {
             let update = &message["params"]["update"];
             match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -541,6 +549,7 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
                     session,
                     response: String::new(),
                     error: Some(message),
+                    denied: Vec::new(),
                 });
             }
             Err(_) => {
@@ -621,11 +630,14 @@ pub fn turn(live: &Live<'_>) -> Option<Outcome> {
             Some("The turn was stopped before it finished.".to_string())
         }
     };
+    // A refused permission means the task was not done as asked, whatever the agent said.
+    let denied = std::mem::take(&mut heard.denied);
     Some(Outcome {
-        ok: error.is_none(),
+        ok: error.is_none() && denied.is_empty(),
         session,
         response,
         error,
+        denied,
     })
 }
 

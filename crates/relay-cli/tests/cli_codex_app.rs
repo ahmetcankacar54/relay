@@ -201,6 +201,7 @@ impl Machine {
             env,
             request: &request,
             stopped: &stopped,
+            started: None,
         });
         let took = since.lock().unwrap().unwrap_or(started).elapsed();
         done.store(true, Ordering::SeqCst);
@@ -307,6 +308,7 @@ fn a_new_turn_sends_the_handshake_a_thread_start_and_the_task_unchanged() {
             session: "thread-1".into(),
             response: "shell ran, edit applied".into(),
             error: None,
+            denied: Vec::new(),
         })
     );
 }
@@ -403,6 +405,7 @@ fn a_thread_that_cannot_be_resumed_is_an_error_not_a_fallback() {
             session: "missing".into(),
             response: String::new(),
             error: Some("no rollout found for thread id missing".into()),
+            denied: Vec::new(),
         })
     );
 }
@@ -432,6 +435,7 @@ fn a_failed_turn_carries_the_servers_error() {
             session: "thread-1".into(),
             response: String::new(),
             error: Some("usage limit reached".into()),
+            denied: Vec::new(),
         })
     );
 }
@@ -473,6 +477,7 @@ fn a_cli_without_the_subcommand_falls_back() {
         env: Env::new(),
         request: &request,
         stopped: &|| false,
+        started: None,
     };
     assert_eq!(turn(&live), None);
 }
@@ -527,6 +532,7 @@ fn live() {
         env: std::env::vars().collect(),
         request: &request,
         stopped: &stopped,
+        started: None,
     });
     done.store(true, Ordering::SeqCst);
     owner.join().unwrap();

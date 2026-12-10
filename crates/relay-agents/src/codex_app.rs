@@ -54,6 +54,9 @@ const UNREAD: &[&str] = &[
 pub fn turn(live: &Live<'_>) -> Option<Outcome> {
     let request = live.request;
     let mut server = Server::start(live.exe, live.env.clone(), &request.cwd)?;
+    if let Some(started) = live.started {
+        started(server.child.id());
+    }
     // No answer to the first request: an older CLI without this subcommand, or one that
     // will not start. Nothing has been asked of Codex yet, so the plain mode can still run.
     match server.hello(live.stopped, HANDSHAKE) {
@@ -98,6 +101,7 @@ fn failure(session: String, response: String, error: String) -> Outcome {
         session,
         response,
         error: Some(error),
+        denied: Vec::new(),
     }
 }
 
@@ -305,6 +309,7 @@ impl Turn {
             session,
             response,
             error,
+            denied: Vec::new(),
         }
     }
 

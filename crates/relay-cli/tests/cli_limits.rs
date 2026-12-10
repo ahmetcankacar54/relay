@@ -424,3 +424,55 @@ fn a_codex_or_antigravity_account_without_a_sign_in_is_sent_to_the_app_not_to_re
     );
     assert!(!out.contains("relay connect"));
 }
+
+#[test]
+fn relay_mcp_s_limits_keep_one_usage_reader_so_its_spacing_holds_between_calls() {
+    use relay_cli::CommandRun;
+    use relay_cli::args::parse_command;
+    use relay_cli::commands::mcp::RelayTools;
+    use relay_cli::i18n::{T, pick_lang};
+    use relay_cli::mcp::Tools;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut f, _, _) = connected(Connected::default());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (count, inner) = (reads.clone(), f.deps.request.clone());
+    f.deps.request = Arc::new(move |endpoint, token| {
+        if matches!(endpoint, UsageEndpoint::Usage) {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        inner(endpoint, token)
+    });
+    // A stand-in `agy` first on PATH: never the one installed on this computer.
+    let bin = f.temp().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("agy"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(bin.join("agy"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.io.env
+        .insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+
+    let argv = ["mcp".to_string()];
+    let parsed = parse_command(&argv).unwrap();
+    let lang = pick_lang(None, &f.io.env);
+    let run = CommandRun {
+        io: &f.io,
+        deps: &f.deps,
+        parsed: &parsed,
+        t: T(lang),
+        lang,
+        argv: &argv,
+    };
+    let tools = RelayTools::new(&run);
+    let first = tools.call("limits", &json!({})).unwrap();
+    let second = tools.call("limits", &json!({})).unwrap();
+    // The second call comes within the reader's minute for the account: it gets the reading
+    // the first made, and the usage endpoint is asked once.
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    for limits in [&first, &second] {
+        assert_eq!(limits["accounts"][0]["status"], "ready", "{limits}");
+        assert_eq!(
+            limits["accounts"][0]["fiveHour"]["usedPercent"].as_f64(),
+            Some(94.0)
+        );
+    }
+}
