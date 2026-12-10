@@ -392,7 +392,13 @@ const lastMessage: Item = {
   updatedAt: 0,
 };
 
-test("a usage limit that says when it renews offers to continue then; once scheduled the time shows with Cancel", async () => {
+test("a usage limit that says when it renews offers to continue then; once scheduled the time shows with Cancel", async (t) => {
+  // A morning, so the renewal two hours on is the same day ("Continues at …" rather than
+  // tomorrow's "Continues Friday at …"), whatever the time the tests run.
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: new Date(2026, 11, 10, 9, 30).getTime(),
+  });
   const failed = limitThread();
   const renews = failed.error!.resetsAt!;
   const script = makeClient({ thread: failed, items: [lastMessage] });
