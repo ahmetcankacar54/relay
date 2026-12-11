@@ -21,7 +21,7 @@ use super::messages::{
 };
 use super::threads::load_visible_thread;
 use super::{
-    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT,
+    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT, Worker,
     map_store_err, same_provider,
 };
 
@@ -58,6 +58,9 @@ pub(super) struct TurnLaunch {
     token: u64,
     request: TurnRequest,
     stop: Stop,
+    /// The thread had a restore that could be undone until this turn started: its recovery
+    /// point goes before the turn's start point is made.
+    ends_undo: bool,
 }
 
 impl Engine {
@@ -237,7 +240,7 @@ impl Engine {
             let current = core.workers.get(&token).is_none_or(|worker| {
                 core.providers
                     .get(&active.thread.agent)
-                    .is_some_and(|now| same_provider(now, worker))
+                    .is_some_and(|now| same_provider(now, &worker.provider))
             });
             core.limits_turn_failed(&active.thread, failure, current);
         }
@@ -249,8 +252,19 @@ impl Engine {
             return launches;
         }
 
-        // What the turn left running in the background is read now, outside the lock.
+        // What the turn left running in the background is read now, outside the lock. Until that
+        // read comes back, an agent that keeps commands between turns may still be writing in
+        // the thread's folder.
         if !core.removing.contains(thread_id) {
+            let keeps_commands = core
+                .workers
+                .get(&token)
+                .map(|worker| &worker.provider)
+                .or_else(|| core.providers.get(&active.thread.agent))
+                .is_some_and(|provider| provider.reports_background_commands());
+            if keeps_commands {
+                core.commands.mark_unread(thread_id);
+            }
             core.read_commands_soon(thread_id);
             self.wake_timer();
         }
@@ -455,6 +469,7 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
         token,
         request,
         stop,
+        ends_undo,
     } = launch;
     let thread_name = format!("relay-turn-{token}");
     let fallback_engine = engine.clone();
@@ -483,6 +498,8 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
         };
         // A thread with a live working copy gets a restore point before its agent runs and one
         // after: in the copy's folder as checked when the turn started, outside the engine's lock.
+        // The end point is made once the agent's run returned; a command it left running in the
+        // background may still write in the copy after that.
         let copy = request
             .thread
             .worktree
@@ -492,7 +509,7 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
         if let Some((folder, turn)) = &copy
             && let Some(engine) = engine.upgrade()
         {
-            engine.restore_point_at_start(&thread_id, token, *turn, folder);
+            engine.restore_point_at_start(&thread_id, token, *turn, folder, ends_undo);
         }
         // Stop pressed while the start point was made: the agent never runs.
         let ran = copy.is_none() || !stop.is_set();
@@ -757,6 +774,8 @@ pub(super) fn start_turn_locked(
 
     let now = core.store()?.now();
     let before = thread.clone();
+    // The store takes the undo of the last restore away with the start.
+    let ends_undo = thread.restore.is_some();
     let is_first_turn = thread.turn == 0;
     thread.turn += 1;
     let mut fallback_titled = false;
@@ -844,7 +863,13 @@ pub(super) fn start_turn_locked(
     core.next_token += 1;
     let stop = Stop::new();
     // From here on the turn is launched: its worker counts as running until it has returned.
-    core.workers.insert(token, Arc::clone(&provider));
+    core.workers.insert(
+        token,
+        Worker {
+            provider: Arc::clone(&provider),
+            thread_id: saved_thread.id.clone(),
+        },
+    );
 
     core.running.insert(
         saved_thread.id.clone(),
@@ -887,6 +912,7 @@ pub(super) fn start_turn_locked(
         token,
         request,
         stop,
+        ends_undo,
     };
 
     Ok((started_msg, Some(launch)))

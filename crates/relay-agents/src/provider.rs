@@ -446,6 +446,12 @@ pub trait Provider: Send + Sync {
     fn background_commands(&self, _native_id: &str) -> Option<Vec<BackgroundCommand>> {
         Some(Vec::new())
     }
+    /// Whether the agent may keep commands running between turns, which
+    /// [`Provider::background_commands`] then lists: until a complete listing after a turn's end,
+    /// such a turn may still be writing in its folder. False by default (none are kept).
+    fn reports_background_commands(&self) -> bool {
+        false
+    }
     /// Ends the commands the turns of thread `native_id` left running in the background (the
     /// owner's `thread.stopCommands`). Called outside the engine's lock, while no turn of the
     /// thread runs or starts; returns within a few seconds. Never ends work of another thread: when

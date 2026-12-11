@@ -2514,9 +2514,11 @@ fn apply_tool_content(state: &mut ToolCallState, update: &Value) {
                 }
                 "diff" => {
                     if let Some(path) = item["path"].as_str().filter(|s| !s.is_empty()) {
+                        // ACP: no `oldText` is a file made; an empty one is a file that was
+                        // there, empty. `newText` is the file's text after, empty when emptied.
                         let old_text = item["oldText"].as_str();
                         let new_text = item["newText"].as_str().unwrap_or_default();
-                        diffs.push(build_file_diff(path, old_text, new_text));
+                        diffs.push(build_file_diff(path, old_text, Some(new_text)));
                     }
                 }
                 _ => {}

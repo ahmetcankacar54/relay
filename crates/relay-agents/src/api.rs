@@ -288,8 +288,21 @@ pub struct WorktreeState {
     pub exists: bool,
     /// Its uncommitted changes, untracked files included; 0 when it does not exist.
     pub changed: usize,
+    /// The status listing was cut, so `changed` counts only part of the changes. Sent only when
+    /// true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed_more: bool,
     /// The first 20 of their paths, relative to the copy.
     pub files: Vec<String>,
+    /// Its ignored files and folders (a folder counted once), at most 1,000: deleting the copy
+    /// deletes them too.
+    pub ignored: usize,
+    /// It has more ignored entries than `ignored` counts. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignored_more: bool,
+    /// Commits its `HEAD` holds that no branch, tag or remote-tracking ref holds, at most 1,000:
+    /// they are lost with the copy.
+    pub lost_commits: usize,
     /// Deleting the copy keeps its branch: false only while the branch still points at `base`.
     pub keeps_branch: bool,
     /// What `worktree.remove` must be given: it deletes nothing when the copy changed since.
@@ -1092,7 +1105,11 @@ impl Engine {
                         base: worktree.base,
                         exists: found.exists,
                         changed: found.changed,
+                        changed_more: found.changed_more,
                         files: found.files,
+                        ignored: found.ignored,
+                        ignored_more: found.ignored_more,
+                        lost_commits: found.lost_commits,
                         keeps_branch: found.keeps_branch,
                         fingerprint: found.fingerprint,
                     },

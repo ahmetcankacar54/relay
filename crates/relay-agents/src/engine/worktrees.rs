@@ -19,7 +19,7 @@ use crate::store::{NewThread, NewWorktree, real_folder};
 use crate::worktrees::{
     self, Base, COPIES_FOLDER_TEXT, COPY_BUSY_TEXT, COPY_CHANGED_TEXT, COPY_DELETED_TEXT,
     COPY_MOVED_TEXT, DESKTOP_ONLY_TEXT, Inspected, Made, NO_COPY_TEXT, NOT_DELETED_TEXT,
-    NOT_MADE_TEXT, Plan, WorkingCopy,
+    NOT_MADE_TEXT, Plan, Refusal, WorkingCopy,
 };
 
 use super::commands::Ending;
@@ -104,9 +104,11 @@ impl Core {
     /// otherwise the sentence that says why it is not used. The project's folder must pass
     /// [`Core::checked_folder`] first. A thread with a working copy then runs in the copy, never
     /// in the project's folder: only while it was not deleted ([`COPY_DELETED_TEXT`]), its folder
-    /// resolves now where it resolved when it was made, and it is still a working copy of the
-    /// project's repository ([`COPY_MOVED_TEXT`]); for a device (`for_device`), while it does not
-    /// overlap Relay's data folder ([`DATA_FOLDER_TEXT`]). The folder comes as resolved.
+    /// resolves now where it resolved when it was made, and it is still the working copy of the
+    /// project's repository that Relay made, known by git's record of it
+    /// ([`Core::copy_record`]; [`COPY_MOVED_TEXT`], also for a copy whose record is not known);
+    /// for a device (`for_device`), while it does not overlap Relay's data folder
+    /// ([`DATA_FOLDER_TEXT`]). The folder comes as resolved.
     pub(super) fn checked_thread_folder(
         &self,
         thread: &Thread,
@@ -134,7 +136,10 @@ impl Core {
             return Ok(Err(COPY_MOVED_TEXT));
         }
         let now = PathBuf::from(now);
-        if !worktrees::is_copy_of(&now, &project) {
+        let Some(record) = self.copy_record(&thread.id)? else {
+            return Ok(Err(COPY_MOVED_TEXT));
+        };
+        if !worktrees::is_copy_of(&now, &project, &record) {
             return Ok(Err(COPY_MOVED_TEXT));
         }
         if for_device && overlaps(&now, &self.data_folders) {
@@ -143,14 +148,22 @@ impl Core {
         Ok(Ok(now))
     }
 
+    /// The folder of git's record of thread `thread_id`'s working copy, as kept when it was made;
+    /// `None` when it has none, or when it was made before Relay kept it and could not be found
+    /// again.
+    pub(super) fn copy_record(&self, thread_id: &str) -> Result<Option<PathBuf>, EngineError> {
+        Ok(self
+            .store()?
+            .worktree_record(thread_id)
+            .map_err(map_store_err)?
+            .map(PathBuf::from))
+    }
+
     /// What `worktree.inspect` and `worktree.remove` work on, for a thread `caller` may see: its
     /// copy (refused with [`NO_COPY_TEXT`] when it has none, [`COPY_DELETED_TEXT`] when it was
-    /// deleted), the project's folder as checked now, and where the copy resolved when made.
-    fn copy_of(
-        &self,
-        caller: &Caller,
-        thread_id: &str,
-    ) -> Result<(Thread, ThreadWorktree, PathBuf, PathBuf), EngineError> {
+    /// deleted), the project's folder as checked now, where the copy resolved when made, and the
+    /// folder of git's record of it ([`Core::copy_record`]).
+    fn copy_of(&self, caller: &Caller, thread_id: &str) -> Result<CopyOf, EngineError> {
         let thread = load_visible_thread(self, caller, thread_id)?;
         let Some(worktree) = thread.worktree.clone() else {
             return Err(invalid(NO_COPY_TEXT));
@@ -167,7 +180,38 @@ impl Core {
             .map_err(map_store_err)?
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&worktree.path));
-        Ok((thread, worktree, project, real))
+        let record = self.copy_record(thread_id)?;
+        Ok(CopyOf {
+            thread,
+            worktree,
+            project,
+            real,
+            record,
+        })
+    }
+}
+
+/// What [`Core::copy_of`] finds.
+struct CopyOf {
+    thread: Thread,
+    worktree: ThreadWorktree,
+    /// The project's folder, as checked now.
+    project: PathBuf,
+    /// Where the copy resolved when it was made.
+    real: PathBuf,
+    /// The folder of git's record of it, when known.
+    record: Option<PathBuf>,
+}
+
+impl CopyOf {
+    fn copy(&self) -> WorkingCopy<'_> {
+        WorkingCopy {
+            project: &self.project,
+            real: &self.real,
+            record: self.record.as_deref(),
+            branch: &self.worktree.branch,
+            base: &self.worktree.base,
+        }
     }
 }
 
@@ -286,6 +330,7 @@ impl Engine {
             branch: made.branch.clone(),
             base: base.to_owned(),
             real_path: made.real.to_string_lossy().into_owned(),
+            record: made.record.to_string_lossy().into_owned(),
         };
         let thread = core
             .store()?
@@ -305,27 +350,21 @@ impl Engine {
         env: &Env,
     ) -> Result<(ThreadWorktree, Inspected), EngineError> {
         desktop_only(caller)?;
-        let (_, worktree, project, real) = self.lock_core().copy_of(caller, thread_id)?;
-        let inspected = worktrees::inspect(
-            &WorkingCopy {
-                project: &project,
-                real: &real,
-                branch: &worktree.branch,
-                base: &worktree.base,
-            },
-            env,
-        )
-        .map_err(|_| invalid(NOT_DELETED_TEXT))?;
-        Ok((worktree, inspected))
+        let found = self.lock_core().copy_of(caller, thread_id)?;
+        let inspected =
+            worktrees::inspect(&found.copy(), env).map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        Ok((found.worktree, inspected))
     }
 
     /// `worktree.remove`: deletes thread `thread_id`'s working copy as the owner last saw it
     /// (`fingerprint`, from `worktree.inspect`), and marks it deleted. Refused while its turn
-    /// runs or stops, or while commands its turns left running are known ([`COPY_BUSY_TEXT`]);
-    /// when the copy changed since ([`COPY_CHANGED_TEXT`], nothing is deleted); and when git
-    /// fails ([`NOT_DELETED_TEXT`], the thread is not marked). While git works no turn of the
-    /// thread starts. The thread stays, with its history; the restore points of the copy go with
-    /// it ([`crate::restore`]).
+    /// runs or stops, or its worker has not returned yet, or while commands its turns left running
+    /// are known, or are not known yet ([`COPY_BUSY_TEXT`]); when the copy changed since
+    /// ([`COPY_CHANGED_TEXT`], nothing is deleted); and when git fails ([`NOT_DELETED_TEXT`], the
+    /// thread is not marked, unless git removed the copy part way and no longer knows it: it is
+    /// marked then, since it is gone as git sees it). While git works no turn of the thread
+    /// starts. The thread stays, with its history; the restore points of the copy go with it
+    /// ([`crate::restore`]).
     pub(crate) fn worktree_remove_for(
         &self,
         caller: &Caller,
@@ -335,35 +374,34 @@ impl Engine {
     ) -> Result<Thread, EngineError> {
         desktop_only(caller)?;
         let _one_at_a_time = self.lock_worktree_git();
-        let (worktree, project, real, hold) = {
+        let (found, hold) = {
             let mut core = self.lock_core();
-            let (thread, worktree, project, real) = core.copy_of(caller, thread_id)?;
-            if core.running.contains_key(thread_id)
+            let found = core.copy_of(caller, thread_id)?;
+            if core.may_be_writing(thread_id)
                 || core.commands.ending(thread_id)
-                || thread.background_commands > 0
+                || found.thread.background_commands > 0
             {
                 return Err(EngineError::Busy(COPY_BUSY_TEXT.to_owned()));
             }
             let hold = Ending::hold(self, &mut core, thread_id);
-            (worktree, project, real, hold)
+            (found, hold)
         };
-        let copy = WorkingCopy {
-            project: &project,
-            real: &real,
-            branch: &worktree.branch,
-            base: &worktree.base,
-        };
+        let copy = found.copy();
         let fresh = worktrees::inspect(&copy, env).map_err(|_| invalid(NOT_DELETED_TEXT))?;
         if fresh.fingerprint != fingerprint {
             return Err(invalid(COPY_CHANGED_TEXT));
         }
         // By force only over the changes the owner saw, and the branch kept or deleted as they were
         // told: the fingerprint says both are as shown.
-        worktrees::remove(&copy, fresh.changed > 0, fresh.keeps_branch, env)
-            .map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        let removed = worktrees::remove(&copy, fresh.changed > 0, fresh.keeps_branch, env);
+        let half_removed = removed == Err(Refusal::HalfRemoved);
+        if removed.is_err() && !half_removed {
+            return Err(invalid(NOT_DELETED_TEXT));
+        }
         // The copy is gone: so are its restore points, refs and rows (the rows with the mark
         // below). Refs that could not be deleted are only logged; the deletion still counts.
-        if !restore::delete_points(&project, thread_id, None, env) {
+        let project = &found.project;
+        if !restore::delete_points(project, thread_id, None, env) {
             eprintln!(
                 "Relay deleted a working copy but could not delete its restore points (refs/relay/{thread_id}/)."
             );
@@ -379,6 +417,9 @@ impl Engine {
         };
         // Turns of the thread may start again (and fail: its copy was deleted).
         drop(hold);
+        if half_removed {
+            return Err(invalid(NOT_DELETED_TEXT));
+        }
         Ok(saved)
     }
 }

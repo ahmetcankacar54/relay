@@ -8,9 +8,14 @@
 //! group of its own that ends with it, under one deadline for the whole operation. Each call also
 //! turns off on its own command line what could run a program of the owner's: hooks (husky's
 //! `core.hooksPath` included), the file-system monitor, the global attributes file and automatic
-//! housekeeping, and it empties every filter driver the repository's configuration names. A
-//! repository whose base commit (or `info/attributes`) asks for a filter, or that has submodules,
-//! gets no working copy at all.
+//! housekeeping, and it empties every filter driver the repository's configuration names (and,
+//! in a copy, the drivers its own `config.worktree` names). A partial clone never fetches what it
+//! lacks ([`git_env`]). A repository whose base commit (or `info/attributes`) asks for a filter,
+//! that has submodules or any gitlink, or that is a partial clone, gets no working copy at all.
+//!
+//! A copy is known by the folder git keeps its record in (`<common>/worktrees/<id>`), kept when
+//! it is made, and by a file Relay leaves in that record then ([`RECORD_MARK`]): a folder at its
+//! place whose record is another one, or one git made again under the same name, is not the copy.
 //!
 //! Nothing here holds the engine's lock: the engine calls in only once it has let go of it.
 
@@ -60,6 +65,8 @@ pub const NOT_DELETED_TEXT: &str = "Relay could not delete the working copy.";
 pub const DESKTOP_ONLY_TEXT: &str = "Working copies are made and deleted only on the desktop.";
 /// S16.
 pub const NO_COPY_TEXT: &str = "This session has no working copy.";
+/// S17.
+pub const PARTIAL_CLONE_TEXT: &str = "Relay does not make working copies of a partial clone.";
 
 /// How long making a working copy may take, from the first git call to the last.
 pub const CREATE_TIME: Duration = Duration::from_secs(120);
@@ -77,9 +84,20 @@ pub const MAX_NAMES: usize = 99;
 pub const BRANCH_PREFIX: &str = "relay/";
 /// Why git keeps a copy locked: so `git worktree prune` never forgets it while its folder is away.
 const LOCK_REASON: &str = "Made by Relay for one of its sessions";
+/// The file Relay leaves in git's record of each working copy it makes. git names a record after
+/// the copy's folder, so a copy removed by hand and another added at its place get a record of
+/// the same name: that one does not have this file.
+pub const RECORD_MARK: &str = "relay-copy";
 /// The most of a commit object read for its subject, of `info/attributes`, and of the names a
 /// configuration lists.
 const MAX_OBJECT: usize = 256 * 1024;
+/// The most of the modes of a base commit's tree read to find a gitlink: seven bytes an entry,
+/// room for millions of files. A listing cut there refuses the copy.
+const MAX_MODES: usize = 32 * 1024 * 1024;
+/// The most ignored files and folders an inspection counts.
+pub const MAX_IGNORED: usize = 1_000;
+/// The most commits on no branch, tag or remote-tracking ref an inspection counts.
+pub const MAX_LOST_COMMITS: usize = 1_000;
 
 /// Why a working copy could not be looked at, made or deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +120,11 @@ pub enum Refusal {
     TooLong,
     /// S9.
     NotACommit,
+    /// S17.
+    PartialClone,
+    /// S14, after git removed the copy part way and no longer lists it: the copy is gone as git
+    /// sees it, though files of it may be left.
+    HalfRemoved,
 }
 
 impl Refusal {
@@ -117,6 +140,8 @@ impl Refusal {
             Refusal::Failed => NOT_MADE_TEXT,
             Refusal::TooLong => TOO_LONG_TEXT,
             Refusal::NotACommit => NOT_A_COMMIT_TEXT,
+            Refusal::PartialClone => PARTIAL_CLONE_TEXT,
+            Refusal::HalfRemoved => NOT_DELETED_TEXT,
         }
     }
 }
@@ -145,22 +170,38 @@ pub struct Made {
     /// Where its folder resolved once made, every link followed: a turn runs there only while it
     /// still resolves there.
     pub real: PathBuf,
+    /// The folder of git's record of it (`<common>/worktrees/<id>`), resolved: a folder at its
+    /// place is the copy only while its record is this one.
+    pub record: PathBuf,
 }
 
 /// What a working copy holds now, for the owner to decide whether to delete it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspected {
-    /// Its folder is still there and is still a working copy of the project's repository.
+    /// Its folder is still there and is still the working copy Relay made of the project's
+    /// repository.
     pub exists: bool,
     /// Its uncommitted changes, as `git status --porcelain` lists them (untracked files too,
     /// ignored ones not); 0 when it does not exist.
     pub changed: usize,
+    /// The status listing was cut, so `changed` counts only part of the changes.
+    pub changed_more: bool,
     /// The first [`MAX_FILES_SHOWN`] of their paths, relative to the copy.
     pub files: Vec<String>,
+    /// Its ignored files and folders (a folder counted once), at most [`MAX_IGNORED`]: deleting
+    /// the copy deletes them too.
+    pub ignored: usize,
+    /// It has more ignored entries than `ignored` counts.
+    pub ignored_more: bool,
+    /// The commits its `HEAD` holds that no branch, tag or remote-tracking ref of the repository
+    /// holds, at most [`MAX_LOST_COMMITS`]: they are lost with the copy.
+    pub lost_commits: usize,
     /// False only when its branch still points at its base: deleting the copy then deletes the
     /// branch too, and nothing is lost.
     pub keeps_branch: bool,
-    /// Changes whenever `exists`, the status lines, the copy's `HEAD` or the branch's tip do.
+    /// Changes whenever `exists`, the status lines, the size or time of change of a changed path,
+    /// the ignored listing, the copy's `HEAD`, `lost_commits`, the branch's tip or whether another
+    /// working copy has the branch checked out do.
     pub fingerprint: String,
 }
 
@@ -171,6 +212,10 @@ pub struct WorkingCopy<'a> {
     pub project: &'a Path,
     /// Where the copy's folder resolved when it was made.
     pub real: &'a Path,
+    /// The folder of git's record of it, as kept when it was made ([`Made::record`]); `None` for
+    /// a copy made before Relay kept it, whose record could not be found again: no folder is
+    /// taken for that copy.
+    pub record: Option<&'a Path>,
     pub branch: &'a str,
     pub base: &'a str,
 }
@@ -306,16 +351,23 @@ pub fn create(plan: &Plan<'_>, env: &Env) -> Result<Made, Refusal> {
     add.push(plan.base.into());
     let added = git.run_os(&add, 64 * 1024);
     let ended = match added {
-        Ran::Ended(0, _) => match std::fs::canonicalize(&folder) {
-            Ok(real) if git.holds(&real) => {
-                return Ok(Made {
-                    path: folder,
-                    branch,
-                    real,
-                });
+        Ran::Ended(0, _) => {
+            let made = std::fs::canonicalize(&folder)
+                .ok()
+                .and_then(|real| Some((record_of(&real)?, real)))
+                .filter(|(record, _)| mark_record(record));
+            match made {
+                Some((record, real)) if git.holds(&real, Some(&record)) => {
+                    return Ok(Made {
+                        path: folder,
+                        branch,
+                        real,
+                        record,
+                    });
+                }
+                _ => Refusal::Failed,
             }
-            _ => Refusal::Failed,
-        },
+        }
         other => other.refusal(),
     };
     undo(plan.project, &folder, &branch, plan.base, env);
@@ -345,7 +397,7 @@ pub fn undo(project: &Path, folder: &Path, branch: &str, base: &str, env: &Env) 
             ) || std::fs::symlink_metadata(folder).is_err();
             let reference = format!("refs/heads/{branch}");
             let deleted = matches!(
-                git.run(&["update-ref", "-d", &reference, base], 4096),
+                git.run(&["update-ref", "--no-deref", "-d", &reference, base], 4096),
                 Ran::Ended(0, _)
             ) || !git.has_ref(&reference);
             removed && deleted
@@ -368,10 +420,13 @@ pub fn inspect(copy: &WorkingCopy<'_>, env: &Env) -> Result<Inspected, Refusal> 
 }
 
 /// Deletes the copy: unlocks it and lets git remove it, by force only when `force` (it has
-/// changes the owner saw) or when its folder is no longer the copy (git then only forgets its
-/// entry, and refuses a folder at its place that is not the copy); then, unless `keep_branch`
-/// (what the owner was shown: [`Inspected::keeps_branch`]), deletes its branch only while it
-/// still points at its base. A copy git would not remove is locked again. Takes at most
+/// changes the owner saw) or when its folder is gone (git then only forgets its entry). Anything
+/// at the copy's place that is not the copy (another record, or a copy whose record Relay does
+/// not know) is refused before git runs: git finds a copy by its path. Then, unless
+/// `keep_branch` (what the owner was shown: [`Inspected::keeps_branch`]), its branch is deleted,
+/// only while it still points at its base, and only while no other working copy has it checked
+/// out, asked again right before. A copy git would not remove is locked again; one git removed
+/// part way and no longer knows ([`Refusal::HalfRemoved`]) is not. Takes at most
 /// [`REMOVE_TIME`].
 pub fn remove(
     copy: &WorkingCopy<'_>,
@@ -380,7 +435,10 @@ pub fn remove(
     env: &Env,
 ) -> Result<(), Refusal> {
     let git = Git::open(copy.project, env, Instant::now() + REMOVE_TIME)?;
-    let exists = git.holds(copy.real);
+    let exists = git.holds(copy.real, copy.record);
+    if !exists && std::fs::symlink_metadata(copy.real).is_ok() {
+        return Err(Refusal::Failed);
+    }
     let path = copy.real.as_os_str();
     let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
     let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
@@ -389,7 +447,15 @@ pub fn remove(
     }
     args.push(path.into());
     if !matches!(git.run_os(&args, 4096), Ran::Ended(0, _)) {
-        if git.holds(copy.real) {
+        // git deletes the copy's record even when deleting its files stopped part way: the copy
+        // is gone as git sees it. Without a known record nothing can be told.
+        if copy
+            .record
+            .is_some_and(|record| std::fs::symlink_metadata(record).is_err())
+        {
+            return Err(Refusal::HalfRemoved);
+        }
+        if git.holds(copy.real, copy.record) {
             let _ = git.run_os(
                 &[
                     "worktree".into(),
@@ -407,8 +473,15 @@ pub fn remove(
         return Ok(());
     }
     let reference = format!("refs/heads/{}", copy.branch);
+    // Another working copy may have taken the branch since the owner looked: it stays then.
+    if git.checked_out_elsewhere(&reference, copy.real) {
+        return Ok(());
+    }
     if !matches!(
-        git.run(&["update-ref", "-d", &reference, copy.base], 4096),
+        git.run(
+            &["update-ref", "--no-deref", "-d", &reference, copy.base],
+            4096
+        ),
         Ran::Ended(0, _)
     ) && git.tip(&reference).as_deref() == Some(copy.base)
     {
@@ -420,10 +493,11 @@ pub fn remove(
     Ok(())
 }
 
-/// Whether the folder `copy` is a working copy of the repository of the folder `project`: the
-/// copy's pointer and its record lead to each other ([`repository`]), and that record is one of
-/// the project's repository. Reads files only; runs no git.
-pub fn is_copy_of(copy: &Path, project: &Path) -> bool {
+/// Whether the folder `copy` is the working copy of the repository of the folder `project` whose
+/// record is `record` (as [`Made::record`] kept it): the copy's pointer and its record lead to
+/// each other ([`repository`]), that record is `record`, and it is one of the project's
+/// repository. Reads files only; runs no git.
+pub fn is_copy_of(copy: &Path, project: &Path, record: &Path) -> bool {
     let common_of = |folder: &Path| match repository(folder) {
         Repository::At { git_dir, common } => Some((
             std::fs::canonicalize(git_dir).ok()?,
@@ -433,9 +507,41 @@ pub fn is_copy_of(copy: &Path, project: &Path) -> bool {
     };
     match (common_of(copy), common_of(project)) {
         (Some((git_dir, copy_common)), Some((_, project_common))) => {
-            git_dir != copy_common && copy_common == project_common
+            git_dir != copy_common && copy_common == project_common && is_record(&git_dir, record)
         }
         _ => false,
+    }
+}
+
+/// Whether the git folder `git_dir` of a working copy is the record `record` Relay made: it
+/// resolves to it, and Relay's mark is in it ([`RECORD_MARK`], a regular file).
+pub fn is_record(git_dir: &Path, record: &Path) -> bool {
+    std::fs::canonicalize(git_dir).ok().as_deref() == Some(record)
+        && std::fs::symlink_metadata(record.join(RECORD_MARK)).is_ok_and(|meta| meta.is_file())
+}
+
+/// Leaves Relay's mark in the record `record` of a copy it made ([`RECORD_MARK`]), as a new file
+/// (never through a link); whether it is there now as Relay's.
+pub fn mark_record(record: &Path) -> bool {
+    let mark = record.join(RECORD_MARK);
+    match relay_core::fs_util::create_new_private(&mark) {
+        Ok(mut file) => file.write_all(LOCK_REASON.as_bytes()).is_ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::symlink_metadata(&mark).is_ok_and(|meta| meta.is_file())
+        }
+        Err(_) => false,
+    }
+}
+
+/// The folder of git's record of the working copy at `folder` (`<common>/worktrees/<id>`),
+/// resolved, when `folder` is a working copy whose pointer and record lead to each other
+/// ([`repository`]); `None` for anything else, a repository's own folder included.
+pub fn record_of(folder: &Path) -> Option<PathBuf> {
+    match repository(folder) {
+        Repository::At { git_dir, common } if git_dir != common => {
+            std::fs::canonicalize(git_dir).ok()
+        }
+        _ => None,
     }
 }
 
@@ -469,14 +575,13 @@ fn subject_of(object: &[u8]) -> String {
     cut
 }
 
-/// The entries of `git status --porcelain=v1 -z` and the first [`MAX_FILES_SHOWN`] of their
-/// paths: `XY path`, followed by the old path for a rename or a copy (one entry).
-fn status_entries(bytes: &[u8]) -> (usize, Vec<String>) {
+/// The paths of the entries of `git status --porcelain=v1 -z`, as git wrote them: `XY path`,
+/// followed by the old path for a rename or a copy (one entry, its new path). What follows the
+/// last NUL is either nothing or an entry a cap cut, and is left out.
+pub(crate) fn status_paths(bytes: &[u8]) -> Vec<&[u8]> {
     let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
-    // What follows the last NUL is either nothing or an entry the cap cut.
     fields.pop();
-    let mut count = 0;
-    let mut files = Vec::new();
+    let mut paths = Vec::new();
     let mut fields = fields.into_iter();
     while let Some(entry) = fields.next() {
         if entry.len() < 4 || entry[2] != b' ' {
@@ -485,12 +590,118 @@ fn status_entries(bytes: &[u8]) -> (usize, Vec<String>) {
         if entry[..2].iter().any(|c| matches!(c, b'R' | b'C')) {
             let _old = fields.next();
         }
-        count += 1;
-        if files.len() < MAX_FILES_SHOWN {
-            files.push(String::from_utf8_lossy(&entry[3..]).into_owned());
-        }
+        paths.push(&entry[3..]);
     }
-    (count, files)
+    paths
+}
+
+/// A path git wrote, as the file system names it: its bytes as they are on Unix (a name that is
+/// not UTF-8 included), read as UTF-8 elsewhere, where git writes UTF-8.
+pub(crate) fn native_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// The entries of `git status --porcelain=v1 -z` and the first [`MAX_FILES_SHOWN`] of their
+/// paths ([`status_paths`]).
+fn status_entries(bytes: &[u8]) -> (usize, Vec<String>) {
+    let paths = status_paths(bytes);
+    let files = paths
+        .iter()
+        .take(MAX_FILES_SHOWN)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    (paths.len(), files)
+}
+
+/// The entries of a NUL-separated listing (what follows the last NUL left out: nothing, or an
+/// entry a cap cut).
+fn listed_entries(bytes: &[u8]) -> usize {
+    bytes.split(|b| *b == 0).count().saturating_sub(1)
+}
+
+/// What an inspection reads inside a copy that exists.
+#[derive(Default)]
+struct Inside {
+    /// `git status --porcelain=v1 -z`, cut at [`MAX_LIST`] (`status_cut`).
+    status: Vec<u8>,
+    status_cut: bool,
+    /// Its ignored files and folders, NUL-separated, cut at [`MAX_LIST`] (`ignored_cut`).
+    ignored: Vec<u8>,
+    ignored_cut: bool,
+    /// Its `HEAD`.
+    head: String,
+    /// The commits of its `HEAD` on no branch, tag or remote-tracking ref, at most
+    /// [`MAX_LOST_COMMITS`].
+    lost: usize,
+}
+
+/// What `inside` (git on a copy, [`Git::inside`]) reads for an inspection.
+fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
+    let (status, status_cut) = match inside.run(
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
+        MAX_LIST,
+    ) {
+        Ran::Ended(0, out) => (out, false),
+        Ran::Cut(out) => (out, true),
+        other => return Err(other.refusal()),
+    };
+    let (ignored, ignored_cut) = match inside.run(
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+        MAX_LIST,
+    ) {
+        Ran::Ended(0, out) => (out, false),
+        Ran::Cut(out) => (out, true),
+        other => return Err(other.refusal()),
+    };
+    let most = format!("--max-count={MAX_LOST_COMMITS}");
+    let lost = match inside.run(
+        &[
+            "rev-list",
+            "--count",
+            &most,
+            "HEAD",
+            "--not",
+            "--branches",
+            "--tags",
+            "--remotes",
+        ],
+        256,
+    ) {
+        Ran::Ended(0, out) => String::from_utf8_lossy(&out)
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Refusal::Failed)?,
+        other => return Err(other.refusal()),
+    };
+    Ok(Inside {
+        status,
+        status_cut,
+        ignored,
+        ignored_cut,
+        head: inside.tip("HEAD").unwrap_or_default(),
+        lost,
+    })
 }
 
 /// How one git call ended.
@@ -570,9 +781,26 @@ impl Git {
         Ok(git)
     }
 
-    /// Empties every filter driver the repository's configuration names, on each later command
-    /// line: a driver whose commands are empty runs nothing. A driver whose name cannot be
-    /// written as a setting is [`Refusal::Filters`].
+    /// git on the working copy at `folder` (resolved), whose git folder is `git_dir`: this
+    /// repository's guards, and the filter drivers the copy's own configuration names emptied
+    /// too (its `config.worktree`, which git reads only with the copy's git folder).
+    pub(crate) fn inside(&self, folder: &Path, git_dir: PathBuf) -> Result<Git, Refusal> {
+        let mut inside = Git {
+            exe: self.exe.clone(),
+            env: self.env.clone(),
+            folder: folder.to_path_buf(),
+            git_dir,
+            common: self.common.clone(),
+            deadline: self.deadline,
+            guards: self.guards.clone(),
+        };
+        inside.empty_filters()?;
+        Ok(inside)
+    }
+
+    /// Empties every filter driver the repository's configuration names (as read with this git
+    /// folder), on each later command line: a driver whose commands are empty runs nothing. A
+    /// driver whose name cannot be written as a setting is [`Refusal::Filters`].
     fn empty_filters(&mut self) -> Result<(), Refusal> {
         let names = match self.run(
             &["config", "--name-only", "--get-regexp", "^filter\\."],
@@ -599,6 +827,11 @@ impl Git {
             }
         }
         for driver in drivers {
+            // Emptied already: the settings of the command line are listed too.
+            let emptied = OsString::from(format!("filter.{driver}.clean="));
+            if self.guards.contains(&emptied) {
+                continue;
+            }
             for (key, value) in [
                 ("clean", ""),
                 ("smudge", ""),
@@ -613,17 +846,44 @@ impl Git {
         Ok(())
     }
 
-    /// The gates of a copy of `commit`: no submodules ([`Refusal::Submodules`]), and no filter
-    /// asked for by any `.gitattributes` of the commit, at any depth (macros included), or by the
+    /// The gates of a copy of `commit`: not a partial clone (`extensions.partialClone` or any
+    /// `remote.<name>.promisor` set: [`Refusal::PartialClone`]); no submodules, neither a
+    /// `.gitmodules` nor any gitlink (mode 160000) in the commit's tree ([`Refusal::Submodules`];
+    /// a listing of its modes cut at [`MAX_MODES`] is [`Refusal::Failed`]); and no filter asked
+    /// for by any `.gitattributes` of the commit, at any depth (macros included), or by the
     /// repository's `info/attributes` ([`Refusal::Filters`]). The attributes files are found by
     /// `git grep` on the commit with a pathspec, without listing the whole tree.
     fn gates(&self, commit: &str) -> Result<(), Refusal> {
+        match self.run(
+            &[
+                "config",
+                "--name-only",
+                "--get-regexp",
+                "^(extensions\\.partialclone|remote\\..*\\.promisor)$",
+            ],
+            4096,
+        ) {
+            Ran::Ended(1, _) => {}
+            Ran::Ended(0, _) | Ran::Cut(_) => return Err(Refusal::PartialClone),
+            other => return Err(other.refusal()),
+        }
         match self.run(
             &["ls-tree", "--name-only", commit, "--", ".gitmodules"],
             4096,
         ) {
             Ran::Ended(0, out) if out.iter().all(u8::is_ascii_whitespace) => {}
             Ran::Ended(0, _) | Ran::Cut(_) => return Err(Refusal::Submodules),
+            other => return Err(other.refusal()),
+        }
+        match self.run(
+            &["ls-tree", "-r", "-z", "--format=%(objectmode)", commit],
+            MAX_MODES,
+        ) {
+            Ran::Ended(0, out) if out.split(|b| *b == 0).any(|mode| mode == b"160000") => {
+                return Err(Refusal::Submodules);
+            }
+            Ran::Ended(0, _) => {}
+            Ran::Cut(_) => return Err(Refusal::Failed),
             other => return Err(other.refusal()),
         }
         match self.run(
@@ -716,15 +976,21 @@ impl Git {
         }
     }
 
-    /// Whether the folder at `real` is still a working copy of this repository: it resolves to
-    /// itself, and its pointer and the repository's record lead to each other.
-    fn holds(&self, real: &Path) -> bool {
+    /// Whether the folder at `real` is still the working copy of this repository whose record is
+    /// `record`: it resolves to itself, its pointer and the repository's record lead to each
+    /// other, and that record is `record`. A copy whose record is not known is never held.
+    fn holds(&self, real: &Path, record: Option<&Path>) -> bool {
+        let Some(record) = record else {
+            return false;
+        };
         if std::fs::canonicalize(real).ok().as_deref() != Some(real) {
             return false;
         }
         match repository(real) {
             Repository::At { git_dir, common } => {
-                git_dir != common && std::fs::canonicalize(common).ok() == Some(self.common.clone())
+                git_dir != common
+                    && std::fs::canonicalize(common).ok() == Some(self.common.clone())
+                    && is_record(&git_dir, record)
             }
             _ => false,
         }
@@ -732,60 +998,61 @@ impl Git {
 
     /// [`inspect`] with this repository.
     fn look(&self, copy: &WorkingCopy<'_>) -> Result<Inspected, Refusal> {
-        let exists = self.holds(copy.real);
-        let (status, head) = if exists {
+        let exists = self.holds(copy.real, copy.record);
+        let found = if exists {
             let Repository::At { git_dir, .. } = repository(copy.real) else {
                 return Err(Refusal::Failed);
             };
-            let inside = Git {
-                exe: self.exe.clone(),
-                env: self.env.clone(),
-                folder: copy.real.to_path_buf(),
-                git_dir,
-                common: self.common.clone(),
-                deadline: self.deadline,
-                guards: self.guards.clone(),
-            };
-            let status = match inside.run(
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                    "--ignore-submodules=all",
-                ],
-                MAX_LIST,
-            ) {
-                Ran::Ended(0, out) | Ran::Cut(out) => out,
-                other => return Err(other.refusal()),
-            };
-            (status, inside.tip("HEAD").unwrap_or_default())
+            look_inside(&self.inside(copy.real, git_dir)?)?
         } else {
-            (Vec::new(), String::new())
+            Inside::default()
         };
         let reference = format!("refs/heads/{}", copy.branch);
         let tip = self.tip(&reference);
         // Another working copy of the repository on this branch keeps it: deleting it would leave
         // that copy on a branch that is gone.
         let elsewhere = self.checked_out_elsewhere(&reference, copy.real);
-        let (changed, files) = status_entries(&status);
+        let (changed, files) = status_entries(&found.status);
+        let ignored_listed = listed_entries(&found.ignored);
         let mut hash = Sha256::new();
         hash.update(if exists { b"1" } else { b"0" });
         hash.update(if elsewhere { b"e" } else { b"-" });
         for part in [
-            head.as_bytes(),
+            found.head.as_bytes(),
             tip.as_deref().unwrap_or_default().as_bytes(),
+            found.lost.to_string().as_bytes(),
         ] {
             hash.update([0]);
             hash.update(part);
         }
         hash.update([0]);
-        hash.update(&status);
+        hash.update(&found.status);
+        // A changed file written again keeps its status line: its size and time of change tell.
+        for path in status_paths(&found.status) {
+            hash.update([0]);
+            match std::fs::symlink_metadata(copy.real.join(native_path(path))) {
+                Ok(meta) => {
+                    let at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |at| at.as_nanos());
+                    hash.update(format!("{}:{at}", meta.len()).as_bytes());
+                }
+                Err(_) => hash.update(b"-"),
+            }
+        }
+        hash.update([0]);
+        hash.update(&found.ignored);
         let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(Inspected {
             exists,
             changed,
+            changed_more: found.status_cut,
             files,
+            ignored: ignored_listed.min(MAX_IGNORED),
+            ignored_more: found.ignored_cut || ignored_listed > MAX_IGNORED,
+            lost_commits: found.lost,
             keeps_branch: elsewhere || tip.as_deref() != Some(copy.base),
             fingerprint,
         })

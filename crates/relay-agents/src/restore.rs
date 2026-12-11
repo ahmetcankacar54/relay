@@ -9,17 +9,27 @@
 //! the repository's shared refs; the copy as it was just before the last restore is kept under
 //! `refs/relay/<thread>/recovery`.
 //!
-//! The copy's real index is never written while a point is made: `W` and `I` are written through
-//! copies of it, files of Relay's own in the system's temporary folder, named to git with
-//! `GIT_INDEX_FILE` for one call at a time and deleted afterwards. Only a restore writes the copy:
-//! after its fingerprint check passed, and after the copy as it was is kept as the recovery
-//! point. A deletion never leaves the copy and never follows a link.
+//! The copy's real index is never written while a point is made: `I` and then `W` are written
+//! through one copy of it, a file of Relay's own in the system's temporary folder, named to git
+//! with `GIT_INDEX_FILE` and deleted afterwards. Only a restore writes the copy: after its
+//! fingerprint check passed, and after the copy as it was is kept as the recovery point. A
+//! deletion never leaves the copy and never follows a link ([`Root`]).
+//!
+//! What a point holds is what git stores: a file git converts (line endings by `core.autocrlf`
+//! or the `text` and `eol` attributes) is kept as git converts it, so two copies whose files
+//! differ only that way have the same point, and putting one back writes the file as git writes
+//! it. Every flag of the index that hides a file from `git add` is cleared in the copy first
+//! (`assume-unchanged`); a copy git checks out only in part (a sparse checkout, or any
+//! `skip-worktree` entry) gets no point at all.
+//!
+//! Every ref Relay writes or deletes is named itself, never the ref a symbolic one leads to
+//! (`update-ref --no-deref`): a symbolic ref planted under `refs/relay/` moves no branch.
 //!
 //! Every git call runs through the working copies' runner ([`Git`]): its guards (no hooks,
 //! filters, file-system monitor, global or system configuration), its environment, its process
 //! group and one deadline for the whole operation. Nothing here holds the engine's lock.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -30,7 +40,9 @@ use sha2::{Digest, Sha256};
 use crate::changes::MAX_LIST;
 use crate::env::Env;
 use crate::model::new_id;
-use crate::worktrees::{COPY_CHANGED_TEXT, Git, Ran, full_id};
+use crate::worktrees::{
+    COPY_CHANGED_TEXT, Git, Ran, full_id, is_record, native_path, record_of, status_paths,
+};
 
 /// T1: no point was made for the turn, or making it failed.
 pub const NO_POINT_TEXT: &str = "There is no restore point for this turn.";
@@ -180,7 +192,7 @@ pub fn make_point(
         return Err(PointState::Failed);
     }
     let git = Git::open(copy, env, Instant::now() + POINT_TIME).map_err(|_| PointState::Failed)?;
-    let trees = point_trees(&git, true)?;
+    let trees = point_trees(&git, true, &[])?;
     let message = format!(
         "Relay restore point: session {thread}, {} of turn {turn}",
         kind.as_str()
@@ -201,15 +213,18 @@ pub fn delete_recovery(copy: &Path, thread: &str, env: &Env) -> bool {
         return false;
     };
     matches!(
-        git.run(&["update-ref", "-d", &recovery_ref(thread)], 4096),
+        git.run(
+            &["update-ref", "--no-deref", "-d", &recovery_ref(thread)],
+            4096
+        ),
         Ran::Ended(0, _)
     )
 }
 
 /// Deletes thread `thread`'s points of every turn up to `upto` (all of its refs, its recovery
 /// point too, with `None`) in the repository of `folder` (the copy, or the project's folder once
-/// the copy is gone), in one `update-ref --stdin` batch; whether they are gone. Takes at most
-/// [`POINT_TIME`].
+/// the copy is gone), in one `update-ref --no-deref --stdin` batch; whether they are gone. Takes
+/// at most [`POINT_TIME`].
 pub fn delete_points(folder: &Path, thread: &str, upto: Option<i64>, env: &Env) -> bool {
     if !ref_safe(thread) {
         return false;
@@ -248,7 +263,7 @@ pub fn delete_points(folder: &Path, thread: &str, upto: Option<i64>, env: &Env) 
     }
     matches!(
         git.run_with(
-            &["update-ref".into(), "--stdin".into()],
+            &["update-ref".into(), "--no-deref".into(), "--stdin".into()],
             4096,
             &[],
             Some(batch.as_bytes()),
@@ -271,6 +286,9 @@ pub enum Target<'a> {
 pub struct Ask<'a> {
     /// The copy's folder, resolved and checked now.
     pub copy: &'a Path,
+    /// The folder of git's record of the copy, as kept when it was made: git is run in `copy`
+    /// only while its record is this one.
+    pub record: &'a Path,
     pub thread: &'a str,
     pub target: Target<'a>,
     /// The point Relay last left the copy as (the last end point, or the target of the last
@@ -384,19 +402,28 @@ pub fn preview(ask: &Ask<'_>, env: &Env) -> Result<Preview, Refusal> {
 
 /// Puts the copy back as the target holds it, when it is still as the owner was shown
 /// (`fingerprint`, from [`preview`]); [`Refusal::Changed`] otherwise, before anything is
-/// touched. Unless this is the undo, the copy as it is now is kept as the recovery point first
+/// touched. The copy's folder must still resolve to the folder the plan checked, with the same
+/// record, and it is opened then ([`Root`]); [`Refusal::NoWayBack`] and nothing touched
+/// otherwise. Unless this is the undo, the copy as it is now is kept as the recovery point next
 /// ([`Refusal::NoWayBack`] and nothing touched when it cannot be). Then the files that come back
-/// or change are written from the target, the files it does not have are deleted (never through
-/// a link, never outside the copy), the folders that emptied are removed, and the index is set
-/// to the target's. The copy is then read again: it must equal the target, else
-/// [`Refusal::PartWay`] (the recovery point stays). An undo that succeeded deletes the recovery
-/// point. Takes at most [`RESTORE_TIME`].
+/// or change are written from the target, the files it does not have are deleted from the folder
+/// opened (never through a link, never outside it), the folders that emptied are removed, and the
+/// index is set to the target's. The copy is then read again, the paths that came back included
+/// even when ignored now: it must equal the target, else [`Refusal::PartWay`] (the recovery
+/// point stays). An undo that succeeded deletes the recovery point. Takes at most
+/// [`RESTORE_TIME`].
 pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal> {
     let git = open(ask, env)?;
     let plan = plan(&git, ask)?;
     if plan.fingerprint != fingerprint {
         return Err(Refusal::Changed);
     }
+    let root = match Root::open(ask.copy) {
+        Ok(root) if record_of(ask.copy).is_some_and(|record| is_record(&record, ask.record)) => {
+            root
+        }
+        _ => return Err(Refusal::NoWayBack),
+    };
     if matches!(ask.target, Target::Start { .. }) {
         let message = format!(
             "Relay recovery point: session {}, before a restore",
@@ -410,14 +437,10 @@ pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal>
     }
     // From here on the copy changes: whatever fails leaves it part way.
     write_back(&git, &plan).ok_or(Refusal::PartWay)?;
-    let root = std::fs::canonicalize(git.folder()).map_err(|_| Refusal::PartWay)?;
     let mut failed = false;
     for (path, change) in &plan.changes {
-        if *change == Change::Gone {
-            match delete_path(&root, path) {
-                Ok(()) => remove_emptied(&root, path),
-                Err(_) => failed = true,
-            }
+        if *change == Change::Gone && delete_path(&root, path).is_err() {
+            failed = true;
         }
     }
     if failed {
@@ -432,13 +455,27 @@ pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal>
     // The stat cache of the index git just wrote, so the files are not read again each time; it
     // says nothing when it fails.
     let _ = git.run(&["update-index", "-q", "--refresh"], MAX_LIST);
-    match point_trees(&git, false) {
+    // Every path that came back is read again even when it is ignored now: one ignored meanwhile
+    // is still compared.
+    let written: Vec<String> = plan
+        .changes
+        .iter()
+        .filter(|(_, change)| *change != Change::Gone)
+        .map(|(path, _)| path.clone())
+        .collect();
+    match point_trees(&git, false, &written) {
         Ok(now) if now.w == plan.target.w && now.i == plan.target.i => {}
         _ => return Err(Refusal::PartWay),
     }
     if matches!(ask.target, Target::Recovery) {
         let _ = git.run(
-            &["update-ref", "-d", &recovery_ref(ask.thread), &plan.commit],
+            &[
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &recovery_ref(ask.thread),
+                &plan.commit,
+            ],
             4096,
         );
     }
@@ -454,19 +491,78 @@ pub enum DeleteRefusal {
     BadComponent,
     /// It names a git folder (`.git`, in any case).
     GitFolder,
-    /// Its parent resolves outside the copy.
+    /// Its parent resolves outside the copy (Windows).
     Outside,
+    /// A link is on the way to it (Unix).
+    Link,
     /// It is a folder.
     Folder,
     /// The file system refused.
     Failed,
 }
 
-/// Deletes the file or link at `path` (relative, as git lists it) in the copy whose real folder
-/// is `root`, when it is there: only a path with no empty, "." or ".." component and no `.git`
-/// one, whose parent resolves inside `root`. A link is removed as a link, never followed; a
-/// folder is never removed.
-pub fn delete_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
+/// A copy's real folder, opened for its deletions once a restore has checked it.
+///
+/// On Unix the folder is held open: each deletion walks from it to the path's parent one folder
+/// at a time (`openat` with `O_NOFOLLOW | O_DIRECTORY`), removes the file from that parent
+/// (`unlinkat`), and then removes the folders it emptied the same way (`AT_REMOVEDIR`). A folder
+/// swapped for a link at any time is never walked through, so no deletion can be led out of the
+/// folder opened, whatever else changes meanwhile.
+///
+/// Elsewhere (Windows) the folder is kept by its path, and each deletion checks as before that
+/// the path's parent resolves inside it, then deletes by path: a folder swapped for a link
+/// between that check and the deletion is not caught.
+pub struct Root {
+    #[cfg(not(unix))]
+    path: PathBuf,
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl Root {
+    /// Opens the folder at `path`, which must be resolved already (no link anywhere on it): it is
+    /// refused when it no longer resolves to itself, when it is a link, or when what was opened
+    /// is not what is at `path` now.
+    pub fn open(path: &Path) -> io::Result<Root> {
+        let moved = || io::Error::other("the folder no longer resolves to itself");
+        if std::fs::canonicalize(path)? != path {
+            return Err(moved());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?;
+            let opened = file.metadata()?;
+            let there = std::fs::symlink_metadata(path)?;
+            if (opened.dev(), opened.ino()) != (there.dev(), there.ino())
+                || std::fs::canonicalize(path)? != path
+            {
+                return Err(moved());
+            }
+            Ok(Root { fd: file.into() })
+        }
+        #[cfg(not(unix))]
+        {
+            if !std::fs::symlink_metadata(path)?.is_dir() {
+                return Err(moved());
+            }
+            Ok(Root {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+}
+
+/// Deletes the file or link at `path` (relative, as git lists it) in the copy opened as `root`,
+/// when it is there, and then the folders above it that this left empty, nearest first: only a
+/// path with no empty, "." or ".." component and no `.git` one. A link is removed as a link,
+/// never followed, and no link is walked through on the way ([`Root`]); a folder is never removed
+/// as the path itself. A folder the target has holds one of the target's files, which is written
+/// back first, so it is never one left empty here.
+pub fn delete_path(root: &Root, path: &str) -> Result<(), DeleteRefusal> {
     if path.is_empty() || path.starts_with('/') || Path::new(path).is_absolute() {
         return Err(DeleteRefusal::NotRelative);
     }
@@ -485,6 +581,130 @@ pub fn delete_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
     {
         return Err(DeleteRefusal::BadComponent);
     }
+    #[cfg(unix)]
+    {
+        at::delete(root, path)
+    }
+    #[cfg(not(unix))]
+    {
+        delete_by_path(&root.path, path)
+    }
+}
+
+/// [`delete_path`] from a folder held open, one folder at a time (Unix).
+#[cfg(unix)]
+mod at {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    use super::{DeleteRefusal, Root};
+
+    /// What is at `name` in the folder `dir`, never following a link.
+    fn stat_at(dir: RawFd, name: &CString) -> io::Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `name` is NUL-terminated and `stat` has room for what fstatat writes.
+        let done = unsafe {
+            libc::fstatat(
+                dir,
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if done == 0 {
+            // SAFETY: fstatat succeeded, so it wrote the whole struct.
+            Ok(unsafe { stat.assume_init() })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn is_kind(stat: &libc::stat, kind: libc::mode_t) -> bool {
+        (stat.st_mode & libc::S_IFMT) == kind
+    }
+
+    /// The folder `name` in the folder `dir`, opened only when it is a real folder (not a link).
+    fn open_dir_at(dir: RawFd, name: &CString) -> io::Result<OwnedFd> {
+        // SAFETY: `name` is NUL-terminated; the descriptor returned is owned below.
+        let fd = unsafe {
+            libc::openat(
+                dir,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn unlink_at(dir: RawFd, name: &CString, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir, name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn delete(root: &Root, path: &str) -> Result<(), DeleteRefusal> {
+        let mut names = Vec::new();
+        for part in path.split('/') {
+            names.push(CString::new(part).map_err(|_| DeleteRefusal::BadComponent)?);
+        }
+        let Some(name) = names.pop() else {
+            return Err(DeleteRefusal::NotRelative);
+        };
+        // The folders walked into, each with its name in the one before it.
+        let mut walked: Vec<OwnedFd> = Vec::new();
+        for folder in &names {
+            let dir = walked
+                .last()
+                .map_or(root.fd.as_raw_fd(), |fd| fd.as_raw_fd());
+            match open_dir_at(dir, folder) {
+                Ok(fd) => walked.push(fd),
+                // Nothing is there to delete.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => {
+                    return Err(match stat_at(dir, folder) {
+                        Ok(stat) if is_kind(&stat, libc::S_IFLNK) => DeleteRefusal::Link,
+                        _ => DeleteRefusal::Failed,
+                    });
+                }
+            }
+        }
+        let dir = walked
+            .last()
+            .map_or(root.fd.as_raw_fd(), |fd| fd.as_raw_fd());
+        match stat_at(dir, &name) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(DeleteRefusal::Failed),
+            Ok(stat) if is_kind(&stat, libc::S_IFDIR) => return Err(DeleteRefusal::Folder),
+            Ok(_) => unlink_at(dir, &name, 0).map_err(|_| DeleteRefusal::Failed)?,
+        }
+        // The folders this left empty, nearest first, each removed from the folder it was opened
+        // in: one that is not empty (or no longer a folder) ends it.
+        for at in (0..walked.len()).rev() {
+            let parent = if at == 0 {
+                root.fd.as_raw_fd()
+            } else {
+                walked[at - 1].as_raw_fd()
+            };
+            if unlink_at(parent, &names[at], libc::AT_REMOVEDIR).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`delete_path`] by path (Windows): the parent must resolve inside `root` when it is looked at.
+#[cfg(not(unix))]
+fn delete_by_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     let parent = match std::fs::canonicalize(root.join(parent)) {
         Ok(parent) => parent,
@@ -497,28 +717,24 @@ pub fn delete_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
     }
     let target = parent.join(name);
     match std::fs::symlink_metadata(&target) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(DeleteRefusal::Failed),
-        Ok(meta) if meta.is_dir() => Err(DeleteRefusal::Folder),
-        Ok(_) => std::fs::remove_file(&target).map_err(|_| DeleteRefusal::Failed),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(DeleteRefusal::Failed),
+        Ok(meta) if meta.is_dir() => return Err(DeleteRefusal::Folder),
+        Ok(_) => std::fs::remove_file(&target).map_err(|_| DeleteRefusal::Failed)?,
     }
-}
-
-/// Removes the folders above `path` in the copy whose real folder is `root` that its deletion
-/// emptied, nearest first: each only while it is a real folder there (no link on the way) and
-/// empty. A folder the target has holds one of the target's files, which is written back first,
-/// so it is never empty here.
-fn remove_emptied(root: &Path, path: &str) {
+    // The folders it emptied, nearest first: each only while it is a real folder there (no link
+    // on the way) and empty.
     let mut folder = Path::new(path).parent();
     while let Some(relative) = folder.filter(|f| !f.as_os_str().is_empty()) {
         let full = root.join(relative);
         if std::fs::canonicalize(&full).ok().as_deref() != Some(full.as_path())
             || std::fs::remove_dir(&full).is_err()
         {
-            return;
+            break;
         }
         folder = relative.parent();
     }
+    Ok(())
 }
 
 /// A point's trees and the commit it was made on (`HEAD`).
@@ -543,12 +759,18 @@ struct Plan {
     fingerprint: String,
 }
 
-/// git in the copy, for a preview or a restore; a copy git cannot be opened in changes nothing.
+/// git in the copy, for a preview or a restore, only while the copy's record is the one Relay
+/// made ([`Ask::record`]); a copy git cannot be opened in changes nothing.
 fn open(ask: &Ask<'_>, env: &Env) -> Result<Git, Refusal> {
     if !ref_safe(ask.thread) {
         return Err(Refusal::NoWayBack);
     }
-    Git::open(ask.copy, env, Instant::now() + RESTORE_TIME).map_err(|_| Refusal::NoWayBack)
+    let git =
+        Git::open(ask.copy, env, Instant::now() + RESTORE_TIME).map_err(|_| Refusal::NoWayBack)?;
+    if !is_record(git.git_dir(), ask.record) {
+        return Err(Refusal::NoWayBack);
+    }
+    Ok(git)
 }
 
 /// Everything a preview checks, in its order: the target's ref still leads to its commit
@@ -578,7 +800,13 @@ fn plan(git: &Git, ask: &Ask<'_>) -> Result<Plan, Refusal> {
     }
     let target = point_of(git, &commit).ok_or(missing)?;
     let limits = matches!(ask.target, Target::Start { .. });
-    let now = match point_trees(git, limits) {
+    // For the undo, the paths the restore wrote back are read even when they are ignored now:
+    // one it put back that is ignored meanwhile is still taken away.
+    let restored = match (ask.target, ask.left) {
+        (Target::Recovery, Some(left)) => restored_paths(git, &target.w, left)?,
+        _ => Vec::new(),
+    };
+    let now = match point_trees(git, limits, &restored) {
         Ok(now) => now,
         Err(PointState::Conflicted) => return Err(Refusal::Conflicts),
         Err(_) => return Err(Refusal::NoWayBack),
@@ -675,8 +903,10 @@ fn differences(git: &Git, now: &str, target: &str) -> Result<Vec<(String, Change
 /// beyond the type changes git reports ([`differences`]): a path that comes back under one that
 /// goes, or goes under one that comes back (a file in one tree where the other has a folder);
 /// or, on disk, anything at a path that comes back (an ignored file or folder, or one that
-/// differs from it only in case) or a file or link where one of its folders would be.
+/// differs from it only in case) or a file or link where one of its folders would be. Names that
+/// a file system may take for one another are refused too ([`check_cases`]).
 fn check_types(copy: &Path, changes: &[(String, Change)]) -> Result<(), Refusal> {
+    check_cases(copy, changes)?;
     let back: HashSet<&str> = changes
         .iter()
         .filter(|(_, change)| *change == Change::Back)
@@ -726,6 +956,97 @@ fn check_types(copy: &Path, changes: &[(String, Change)]) -> Result<(), Refusal>
         }
     }
     Ok(())
+}
+
+/// [`Refusal::Types`] when two paths that come back differ only in letter case, or when one that
+/// comes back, or one of its folders, differs only in letter case from a name in the copy now:
+/// on a file system that does not tell case apart, git would write one over the other, or into
+/// the other's folder.
+fn check_cases(copy: &Path, changes: &[(String, Change)]) -> Result<(), Refusal> {
+    let mut back: HashMap<String, &str> = HashMap::new();
+    for (path, change) in changes {
+        if *change != Change::Back {
+            continue;
+        }
+        if let Some(other) = back.insert(path.to_lowercase(), path)
+            && other != path
+        {
+            return Err(Refusal::Types);
+        }
+    }
+    // The names in each folder of the copy looked at, by folder: read once.
+    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for path in back.values() {
+        let mut folder = copy.to_path_buf();
+        for part in path.split('/') {
+            if !listed.contains_key(&folder) {
+                // Nothing is there yet, below this either; anything else than a folder on the
+                // way is refused by the checks of types.
+                if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+                    break;
+                }
+                let names = match std::fs::read_dir(&folder) {
+                    Ok(entries) => entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect(),
+                    Err(_) => return Err(Refusal::Types),
+                };
+                listed.insert(folder.clone(), names);
+            }
+            let names = &listed[&folder];
+            let folded = part.to_lowercase();
+            if names
+                .iter()
+                .any(|name| name != part && name.to_lowercase() == folded)
+            {
+                return Err(Refusal::Types);
+            }
+            folder.push(part);
+        }
+    }
+    Ok(())
+}
+
+/// The paths a restore to the point `restored` wrote back over the copy as the tree `before`
+/// held it: those that differ between the two and that `restored` has, as they are on disk now
+/// (a file or a link, never a folder). A list git could not give is [`Refusal::NoWayBack`].
+fn restored_paths(git: &Git, before: &str, restored: &str) -> Result<Vec<String>, Refusal> {
+    let tree = format!("{restored}^{{tree}}");
+    let out = match git.run(
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            before,
+            &tree,
+        ],
+        MAX_CHANGES_LIST,
+    ) {
+        Ran::Ended(0, out) => out,
+        _ => return Err(Refusal::NoWayBack),
+    };
+    let mut fields = out.split(|b| *b == 0);
+    let mut paths = Vec::new();
+    while let Some(status) = fields.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let path = fields
+            .next()
+            .and_then(|path| String::from_utf8(path.to_vec()).ok())
+            .filter(|path| !path.is_empty())
+            .ok_or(Refusal::NoWayBack)?;
+        if status.first() == Some(&b'D') {
+            continue;
+        }
+        if std::fs::symlink_metadata(git.folder().join(&path)).is_ok_and(|meta| !meta.is_dir()) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// The paths that differ between the working tree of point `left` and the tree `now`; `None`
@@ -788,15 +1109,28 @@ fn write_back(git: &Git, plan: &Plan) -> Option<()> {
     .then_some(())
 }
 
-/// The trees of the copy now, written through copies of its index (its real index is never
-/// written). With `limits`, a copy past [`MAX_POINT_ENTRIES`] or [`MAX_POINT_BYTES`] is
-/// [`PointState::TooLarge`] before anything is written.
-fn point_trees(git: &Git, limits: bool) -> Result<Trees, PointState> {
-    let index = git.git_dir().join("index");
-    let for_w = TempIndex::copy_of(&index).map_err(|_| PointState::Failed)?;
-    let for_i = TempIndex::copy_of(&index).map_err(|_| PointState::Failed)?;
-    let with_w = [("GIT_INDEX_FILE", for_w.path.as_os_str())];
-    let with_i = [("GIT_INDEX_FILE", for_i.path.as_os_str())];
+/// The trees of the copy now, written through one copy of its index (its real index is never
+/// written): `I` first, as the index holds it; then, with the flags that hide files from
+/// `git add` cleared ([`clear_flags`]), `W` from `add -A`, and from `add -f` of each path of
+/// `force` (paths that must be read even when they are ignored now). With `limits`, a copy past
+/// [`MAX_POINT_ENTRIES`] or [`MAX_POINT_BYTES`] is [`PointState::TooLarge`] before its files are
+/// added.
+fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, PointState> {
+    let index = TempIndex::copy_of(&git.git_dir().join("index")).map_err(|_| PointState::Failed)?;
+    let with = [("GIT_INDEX_FILE", index.path.as_os_str())];
+    let i = match git.run_with(&os(&["write-tree"]), 256, &with, None) {
+        Ran::Ended(0, out) => full_id(&out).ok_or(PointState::Failed)?,
+        Ran::Ended(..) => {
+            return Err(
+                match git.run_with(&os(&["ls-files", "-u", "-z"]), 4096, &with, None) {
+                    Ran::Ended(0, out) | Ran::Cut(out) if !out.is_empty() => PointState::Conflicted,
+                    _ => PointState::Failed,
+                },
+            );
+        }
+        _ => return Err(PointState::Failed),
+    };
+    clear_flags(git, &with)?;
     if limits {
         let status = match git.run_with(
             &os(&[
@@ -807,7 +1141,7 @@ fn point_trees(git: &Git, limits: bool) -> Result<Trees, PointState> {
                 "--ignore-submodules=all",
             ]),
             MAX_STATUS_LIST,
-            &with_w,
+            &with,
             None,
         ) {
             Ran::Ended(0, out) => out,
@@ -819,9 +1153,9 @@ fn point_trees(git: &Git, limits: bool) -> Result<Trees, PointState> {
             return Err(PointState::TooLarge);
         }
         let mut bytes: u64 = 0;
-        for path in &paths {
-            // Only looked at, never read.
-            if let Ok(meta) = std::fs::symlink_metadata(git.folder().join(path))
+        for path in paths {
+            // Only looked at, never read; by the name git wrote, UTF-8 or not.
+            if let Ok(meta) = std::fs::symlink_metadata(git.folder().join(native_path(path)))
                 && meta.is_file()
             {
                 bytes = bytes.saturating_add(meta.len());
@@ -831,25 +1165,35 @@ fn point_trees(git: &Git, limits: bool) -> Result<Trees, PointState> {
             return Err(PointState::TooLarge);
         }
     }
-    let i = match git.run_with(&os(&["write-tree"]), 256, &with_i, None) {
-        Ran::Ended(0, out) => full_id(&out).ok_or(PointState::Failed)?,
-        Ran::Ended(..) => {
-            return Err(
-                match git.run_with(&os(&["ls-files", "-u", "-z"]), 4096, &with_i, None) {
-                    Ran::Ended(0, out) | Ran::Cut(out) if !out.is_empty() => PointState::Conflicted,
-                    _ => PointState::Failed,
-                },
-            );
-        }
-        _ => return Err(PointState::Failed),
-    };
     if !matches!(
-        git.run_with(&os(&["add", "-A"]), MAX_LIST, &with_w, None),
+        git.run_with(&os(&["add", "-A"]), MAX_LIST, &with, None),
         Ran::Ended(0, _)
     ) {
         return Err(PointState::Failed);
     }
-    let w = match git.run_with(&os(&["write-tree"]), 256, &with_w, None) {
+    if !force.is_empty() {
+        let mut input = Vec::new();
+        for path in force {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let literal = [
+            ("GIT_INDEX_FILE", index.path.as_os_str()),
+            ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+        ];
+        if !matches!(
+            git.run_with(
+                &os(&["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"]),
+                MAX_LIST,
+                &literal,
+                Some(&input),
+            ),
+            Ran::Ended(0, _)
+        ) {
+            return Err(PointState::Failed);
+        }
+    }
+    let w = match git.run_with(&os(&["write-tree"]), 256, &with, None) {
         Ran::Ended(0, out) => full_id(&out).ok_or(PointState::Failed)?,
         _ => return Err(PointState::Failed),
     };
@@ -860,21 +1204,47 @@ fn point_trees(git: &Git, limits: bool) -> Result<Trees, PointState> {
     Ok(Trees { w, i, h })
 }
 
-/// The paths of the entries of `git status --porcelain=v1 -z`: `XY path`, followed by the old
-/// path for a rename or a copy (one entry, its new path).
-fn status_paths(bytes: &[u8]) -> Vec<String> {
-    let mut fields = bytes.split(|b| *b == 0);
-    let mut paths = Vec::new();
-    while let Some(entry) = fields.next() {
-        if entry.len() < 4 || entry[2] != b' ' {
-            continue;
+/// Readies the copy of the index named in `with` for `git add`: a copy git checks out only in part
+/// (`core.sparseCheckout`, or any `skip-worktree` entry) is [`PointState::Failed`], since its
+/// point could not hold what is on disk; and every `assume-unchanged` entry (shown in lower case
+/// by `ls-files -v`) has that flag cleared, so `add -A` reads its file.
+fn clear_flags(git: &Git, with: &[(&str, &OsStr)]) -> Result<(), PointState> {
+    match git.run(&["config", "--bool", "--get", "core.sparseCheckout"], 256) {
+        Ran::Ended(0, out) if String::from_utf8_lossy(&out).trim() == "true" => {
+            return Err(PointState::Failed);
         }
-        if entry[..2].iter().any(|c| matches!(c, b'R' | b'C')) {
-            let _old = fields.next();
-        }
-        paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        Ran::Ended(0 | 1, _) => {}
+        _ => return Err(PointState::Failed),
     }
-    paths
+    let listed = match git.run_with(&os(&["ls-files", "-v", "-z"]), MAX_CHANGES_LIST, with, None) {
+        Ran::Ended(0, out) => out,
+        _ => return Err(PointState::Failed),
+    };
+    let mut assumed = Vec::new();
+    for entry in listed.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        let (Some(tag), Some(b' ')) = (entry.first(), entry.get(1)) else {
+            return Err(PointState::Failed);
+        };
+        if matches!(tag, b'S' | b's') {
+            return Err(PointState::Failed);
+        }
+        if tag.is_ascii_lowercase() {
+            assumed.extend_from_slice(&entry[2..]);
+            assumed.push(0);
+        }
+    }
+    if assumed.is_empty() {
+        return Ok(());
+    }
+    match git.run_with(
+        &os(&["update-index", "-z", "--no-assume-unchanged", "--stdin"]),
+        MAX_LIST,
+        with,
+        Some(&assumed),
+    ) {
+        Ran::Ended(0, _) => Ok(()),
+        _ => Err(PointState::Failed),
+    }
 }
 
 /// The commits of a point: `C_I = commit-tree I -p H`, then `C = commit-tree W -p H -p C_I`,
@@ -903,10 +1273,11 @@ fn commit_tree(git: &Git, tree: &str, parents: &[&str], message: &str) -> Option
     }
 }
 
-/// Points `reference` at `commit`; whether it does.
+/// Points `reference` itself at `commit` (a symbolic ref there is replaced, never followed);
+/// whether it does.
 fn set_ref(git: &Git, reference: &str, commit: &str) -> bool {
     matches!(
-        git.run(&["update-ref", reference, commit], 4096),
+        git.run(&["update-ref", "--no-deref", reference, commit], 4096),
         Ran::Ended(0, _)
     )
 }
@@ -974,30 +1345,39 @@ mod tests {
         (dir, copy, outside)
     }
 
+    fn root(copy: &Path) -> Root {
+        Root::open(copy).unwrap()
+    }
+
     #[test]
     fn a_file_inside_the_copy_is_deleted_and_a_missing_one_is_already_gone() {
         let (_dir, copy, _) = copy_and_outside();
-        assert_eq!(delete_path(&copy, "inside/file.txt"), Ok(()));
+        std::fs::write(copy.join("inside/other.txt"), "y").unwrap();
+        let root = root(&copy);
+        assert_eq!(delete_path(&root, "inside/file.txt"), Ok(()));
         assert!(!copy.join("inside/file.txt").exists());
-        assert_eq!(delete_path(&copy, "inside/file.txt"), Ok(()));
-        assert_eq!(delete_path(&copy, "nowhere/file.txt"), Ok(()));
+        assert!(copy.join("inside/other.txt").exists());
+        assert_eq!(delete_path(&root, "inside/file.txt"), Ok(()));
+        assert_eq!(delete_path(&root, "nowhere/file.txt"), Ok(()));
     }
 
     #[test]
     fn an_absolute_or_empty_path_is_refused() {
         let (_dir, copy, outside) = copy_and_outside();
+        let root = root(&copy);
         let absolute = outside.join("secret.txt");
         assert_eq!(
-            delete_path(&copy, absolute.to_str().unwrap()),
+            delete_path(&root, absolute.to_str().unwrap()),
             Err(DeleteRefusal::NotRelative)
         );
-        assert_eq!(delete_path(&copy, ""), Err(DeleteRefusal::NotRelative));
+        assert_eq!(delete_path(&root, ""), Err(DeleteRefusal::NotRelative));
         assert!(absolute.exists());
     }
 
     #[test]
     fn a_path_with_a_dot_dot_dot_or_empty_component_is_refused() {
         let (_dir, copy, outside) = copy_and_outside();
+        let root = root(&copy);
         for path in [
             "../outside/secret.txt",
             "inside/../../outside/secret.txt",
@@ -1006,7 +1386,7 @@ mod tests {
             "inside/file.txt/",
         ] {
             assert_eq!(
-                delete_path(&copy, path),
+                delete_path(&root, path),
                 Err(DeleteRefusal::BadComponent),
                 "{path}"
             );
@@ -1019,9 +1399,10 @@ mod tests {
     fn a_git_folder_is_never_a_path_to_delete() {
         let (_dir, copy, _) = copy_and_outside();
         std::fs::write(copy.join(".git"), "gitdir: x").unwrap();
-        assert_eq!(delete_path(&copy, ".git"), Err(DeleteRefusal::GitFolder));
+        let root = root(&copy);
+        assert_eq!(delete_path(&root, ".git"), Err(DeleteRefusal::GitFolder));
         assert_eq!(
-            delete_path(&copy, "inside/.GIT/config"),
+            delete_path(&root, "inside/.GIT/config"),
             Err(DeleteRefusal::GitFolder)
         );
         assert!(copy.join(".git").exists());
@@ -1029,14 +1410,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_path_under_a_link_that_leads_outside_the_copy_is_refused() {
+    fn a_path_under_a_link_is_refused_wherever_the_link_leads() {
         let (_dir, copy, outside) = copy_and_outside();
         std::os::unix::fs::symlink(&outside, copy.join("away")).unwrap();
+        // A link that leads back inside the copy is not walked through either.
+        std::os::unix::fs::symlink(copy.join("inside"), copy.join("back")).unwrap();
+        let root = root(&copy);
         assert_eq!(
-            delete_path(&copy, "away/secret.txt"),
-            Err(DeleteRefusal::Outside)
+            delete_path(&root, "away/secret.txt"),
+            Err(DeleteRefusal::Link)
+        );
+        assert_eq!(
+            delete_path(&root, "back/file.txt"),
+            Err(DeleteRefusal::Link)
         );
         assert!(outside.join("secret.txt").exists());
+        assert!(copy.join("inside/file.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_copy_was_opened_leads_nowhere() {
+        let (_dir, copy, outside) = copy_and_outside();
+        std::fs::write(outside.join("file.txt"), "keep").unwrap();
+        let root = root(&copy);
+        std::fs::rename(copy.join("inside"), copy.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, copy.join("inside")).unwrap();
+        assert_eq!(
+            delete_path(&root, "inside/file.txt"),
+            Err(DeleteRefusal::Link)
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("file.txt")).unwrap(),
+            "keep"
+        );
+        // And the copy's own folder: once opened, a deletion stays in the folder opened even
+        // when a link takes its place.
+        std::fs::remove_file(copy.join("inside")).unwrap();
+        std::fs::create_dir(copy.join("inside")).unwrap();
+        std::fs::write(copy.join("inside/file.txt"), "x").unwrap();
+        let root = Root::open(&copy).unwrap();
+        let away = copy.with_file_name("copy-away");
+        std::fs::rename(&copy, &away).unwrap();
+        std::os::unix::fs::symlink(&outside, &copy).unwrap();
+        std::fs::create_dir(outside.join("inside")).unwrap();
+        std::fs::write(outside.join("inside/file.txt"), "keep").unwrap();
+        assert_eq!(delete_path(&root, "inside/file.txt"), Ok(()));
+        assert!(!away.join("inside/file.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("inside/file.txt")).unwrap(),
+            "keep"
+        );
+        // A folder that no longer resolves to itself is not opened.
+        assert!(Root::open(&copy).is_err());
     }
 
     #[cfg(unix)]
@@ -1045,8 +1471,9 @@ mod tests {
         let (_dir, copy, outside) = copy_and_outside();
         std::os::unix::fs::symlink(outside.join("secret.txt"), copy.join("to-file")).unwrap();
         std::os::unix::fs::symlink(&outside, copy.join("to-folder")).unwrap();
-        assert_eq!(delete_path(&copy, "to-file"), Ok(()));
-        assert_eq!(delete_path(&copy, "to-folder"), Ok(()));
+        let root = root(&copy);
+        assert_eq!(delete_path(&root, "to-file"), Ok(()));
+        assert_eq!(delete_path(&root, "to-folder"), Ok(()));
         assert!(std::fs::symlink_metadata(copy.join("to-file")).is_err());
         assert!(std::fs::symlink_metadata(copy.join("to-folder")).is_err());
         assert_eq!(
@@ -1058,26 +1485,25 @@ mod tests {
     #[test]
     fn a_folder_is_never_removed() {
         let (_dir, copy, _) = copy_and_outside();
-        assert_eq!(delete_path(&copy, "inside"), Err(DeleteRefusal::Folder));
         std::fs::create_dir(copy.join("empty")).unwrap();
-        assert_eq!(delete_path(&copy, "empty"), Err(DeleteRefusal::Folder));
+        let root = root(&copy);
+        assert_eq!(delete_path(&root, "inside"), Err(DeleteRefusal::Folder));
+        assert_eq!(delete_path(&root, "empty"), Err(DeleteRefusal::Folder));
         assert!(copy.join("inside/file.txt").exists());
         assert!(copy.join("empty").is_dir());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn emptied_folders_go_up_to_the_first_that_is_not_empty_and_never_through_a_link() {
-        let (_dir, copy, outside) = copy_and_outside();
+    fn emptied_folders_go_up_to_the_first_that_is_not_empty() {
+        let (_dir, copy, _) = copy_and_outside();
         std::fs::create_dir_all(copy.join("a/b/c")).unwrap();
+        std::fs::write(copy.join("a/b/c/gone.txt"), "g").unwrap();
         std::fs::write(copy.join("a/keep.txt"), "k").unwrap();
-        remove_emptied(&copy, "a/b/c/gone.txt");
+        let root = root(&copy);
+        assert_eq!(delete_path(&root, "a/b/c/gone.txt"), Ok(()));
         assert!(!copy.join("a/b").exists());
         assert!(copy.join("a/keep.txt").exists());
-        std::fs::create_dir(outside.join("empty")).unwrap();
-        std::os::unix::fs::symlink(&outside, copy.join("away")).unwrap();
-        remove_emptied(&copy, "away/empty/gone.txt");
-        assert!(outside.join("empty").is_dir());
+        assert!(copy.is_dir());
     }
 
     #[test]
@@ -1120,10 +1546,33 @@ mod tests {
     }
 
     #[test]
-    fn status_paths_take_the_new_path_of_a_rename_once() {
+    fn names_that_differ_only_in_case_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let changes = |list: &[(&str, Change)]| -> Vec<(String, Change)> {
+            list.iter().map(|(p, c)| ((*p).to_owned(), *c)).collect()
+        };
+        // Two that come back.
         assert_eq!(
-            status_paths(b" M a\0R  b\0old\0?? c d\0"),
-            ["a", "b", "c d"]
+            check_types(
+                dir.path(),
+                &changes(&[("Readme.md", Change::Back), ("README.md", Change::Back)])
+            ),
+            Err(Refusal::Types)
+        );
+        // One that comes back, and a folder or a file there now.
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/Notes.txt"), "").unwrap();
+        assert_eq!(
+            check_types(dir.path(), &changes(&[("Docs/a.txt", Change::Back)])),
+            Err(Refusal::Types)
+        );
+        assert_eq!(
+            check_types(dir.path(), &changes(&[("docs/notes.txt", Change::Back)])),
+            Err(Refusal::Types)
+        );
+        assert_eq!(
+            check_types(dir.path(), &changes(&[("docs/other.txt", Change::Back)])),
+            Ok(())
         );
     }
 

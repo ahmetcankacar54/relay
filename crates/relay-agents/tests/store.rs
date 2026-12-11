@@ -164,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '12' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -177,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 12,
-                supported: 11
+                found: 13,
+                supported: 12
             }
         ),
         "unexpected error: {err:?}"
@@ -367,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "11");
+        assert_eq!(found, "12");
     }
 }
 
@@ -417,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "11");
+    assert_eq!(version, "12");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1533,7 +1533,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "11");
+    assert_eq!(version, "12");
     drop(db);
 
     // A turn that starts takes both away, in the same step.
@@ -1769,7 +1769,7 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "11");
+    assert_eq!(version, "12");
 
     // A thread with a working copy keeps it, and where it resolved; only the mark changes it.
     let copy = relay_agents::store::NewWorktree {
@@ -1777,6 +1777,7 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
         branch: "relay/work".to_owned(),
         base: "a".repeat(40),
         real_path: "/private/copies/p/work".to_owned(),
+        record: "/private/p/.git/worktrees/work".to_owned(),
     };
     let made = store
         .create_thread_in(new_thread(&project_id, Agent::Codex, "Copy"), &copy)
@@ -1817,6 +1818,7 @@ fn a_store_of_version_10_keeps_every_thread_and_none_has_restore_points() {
         branch: "relay/work".to_owned(),
         base: "a".repeat(40),
         real_path: "/private/copies/p/work".to_owned(),
+        record: "/private/p/.git/worktrees/work".to_owned(),
     };
     let (project_id, plain, with_copy) = {
         let store = open_test_store(&dir);
@@ -1860,7 +1862,7 @@ fn a_store_of_version_10_keeps_every_thread_and_none_has_restore_points() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "11");
+    assert_eq!(version, "12");
 
     // Points are kept by thread, turn and kind; a second one of the same turn and kind replaces
     // the first.

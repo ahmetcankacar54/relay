@@ -270,6 +270,9 @@ pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        // A partial clone never fetches an object it lacks (git 2.44 and later): that would run a
+        // transport, and the credential helper it asks.
+        ("GIT_NO_LAZY_FETCH", "1"),
     ] {
         out.insert(key.to_owned(), value.to_owned());
     }
@@ -319,8 +322,9 @@ pub(crate) enum Repository {
 ///    `gitdir: <path>` (relative to the folder when relative), and that path resolves to
 ///    `<common>/worktrees/<id>`, a real directory, with `<common>` a real directory too;
 /// 2. in that record, the `gitdir` file resolves to this folder's `.git`, and the `commondir`
-///    file, when present, to `<common>` (both relative to the record when relative, as git 2.48
-///    and later may write them).
+///    file, which must be there, to `<common>` (both relative to the record when relative, as
+///    git 2.48 and later may write them). git writes both for every working copy it makes;
+///    without `commondir` it would take the record itself as the common folder.
 ///
 /// Anything else is [`Repository::Hidden`]: a submodule's pointer, one that leads elsewhere, or a
 /// record that does not lead back. A folder with no `.git` is [`Repository::None`].
@@ -369,17 +373,12 @@ fn linked(folder: &Path, dot_git: &Path) -> Option<Repository> {
     if back != std::fs::canonicalize(dot_git).ok()? {
         return None;
     }
-    let commondir = record.join("commondir");
-    match std::fs::symlink_metadata(&commondir) {
-        // Missing: git's own default, the folder two levels up.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        _ => {
-            let named = small_file(&commondir, MAX_RECORD)?;
-            let named = first_line(&named)?;
-            if std::fs::canonicalize(record.join(named)).ok()? != common {
-                return None;
-            }
-        }
+    // Without a `commondir` file git takes the record itself as the common folder, not the
+    // folder two levels up: such a record is not read.
+    let named = small_file(&record.join("commondir"), MAX_RECORD)?;
+    let named = first_line(&named)?;
+    if std::fs::canonicalize(record.join(named)).ok()? != common {
+        return None;
     }
     Some(Repository::At {
         git_dir: record,

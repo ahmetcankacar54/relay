@@ -10,6 +10,12 @@
 //! made, with why. While a point of a thread is being made, the thread is marked so
 //! ([`Core::making_points`]) and cannot be restored. A restore takes the lock that makes or
 //! deletes working copies, and holds the thread's turns back ([`Ending`]) while git works.
+//!
+//! Nothing is restored while anything of the thread may still write in its copy
+//! ([`Core::may_be_writing`]): a worker of one of its turns that has not returned, or commands its
+//! last turn left running that are not known yet. Points that got old are let go of when a turn
+//! ends, and once more in the background when the engine starts
+//! ([`Engine::drop_old_points_at_start`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +27,7 @@ use crate::restore::{
     PointKind, PointState, Preview, RESTORE_BUSY_TEXT, RESTORE_DESKTOP_ONLY_TEXT, Refusal, Target,
 };
 use crate::store::RestorePoint;
-use crate::worktrees::{COPY_DELETED_TEXT, NO_COPY_TEXT};
+use crate::worktrees::{COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
 
 use super::commands::Ending;
 use super::threads::load_visible_thread;
@@ -60,6 +66,8 @@ impl Default for Keep {
 struct Asked {
     /// The copy's folder, resolved and checked.
     copy: PathBuf,
+    /// The folder of git's record of the copy, as kept when it was made.
+    record: PathBuf,
     /// The turn whose start it puts back, with that point's commit; `None` for the undo.
     target: Option<(i64, String)>,
     /// The point Relay last left the copy as: the target of the restore that can be undone, or
@@ -71,6 +79,7 @@ impl Asked {
     fn ask<'a>(&'a self, thread: &'a str) -> Ask<'a> {
         Ask {
             copy: &self.copy,
+            record: &self.record,
             thread,
             target: match &self.target {
                 Some((turn, commit)) => Target::Start {
@@ -95,13 +104,26 @@ pub(crate) struct RestorePreview {
 
 impl Core {
     /// Whether thread `thread`'s working copy cannot be restored now ([`RESTORE_BUSY_TEXT`]): a
-    /// turn of it runs or stops, `thread.stopCommands` ends its commands, commands its turns left
-    /// running are known, or one of its restore points is being made.
-    fn restore_busy(&self, thread: &Thread) -> bool {
-        self.running.contains_key(&thread.id)
+    /// turn of it runs or stops, or its worker has not returned yet ([`Core::may_be_writing`]);
+    /// `thread.stopCommands` ends its commands; commands its turns left running are known, or are
+    /// not known yet; or one of its restore points is being made. A restore to a turn (`to_turn`)
+    /// also waits while a message of the thread is queued or waits for a free slot: that turn
+    /// would start as soon as the restore ends, and take its undo away.
+    fn restore_busy(&self, thread: &Thread, to_turn: bool) -> Result<bool, EngineError> {
+        if self.may_be_writing(&thread.id)
             || self.commands.ending(&thread.id)
             || thread.background_commands > 0
             || self.making_points.contains_key(&thread.id)
+        {
+            return Ok(true);
+        }
+        Ok(to_turn
+            && (self.is_waiting(&thread.id)
+                || !self
+                    .store()?
+                    .queued(&thread.id)
+                    .map_err(map_store_err)?
+                    .is_empty()))
     }
 
     /// The commit of thread `thread_id`'s point of `turn`, when it was made.
@@ -138,12 +160,16 @@ impl Core {
         if worktree.removed {
             return Err(invalid(COPY_DELETED_TEXT));
         }
-        if self.restore_busy(&thread) {
+        if self.restore_busy(&thread, turn.is_some())? {
             return Err(EngineError::Busy(RESTORE_BUSY_TEXT.to_owned()));
         }
         let copy = self
             .checked_thread_folder(&thread, false)?
             .map_err(invalid)?;
+        // The folder was just found to be the copy whose record this is.
+        let record = self
+            .copy_record(thread_id)?
+            .ok_or_else(|| invalid(COPY_MOVED_TEXT))?;
         let store = self.store()?;
         let target = match turn {
             Some(turn) => {
@@ -180,7 +206,15 @@ impl Core {
             Some(done) => self.made_point(thread_id, done.turn, PointKind::Start)?,
             None => self.made_point(thread_id, thread.turn, PointKind::End)?,
         };
-        Ok((thread, Asked { copy, target, left }))
+        Ok((
+            thread,
+            Asked {
+                copy,
+                record,
+                target,
+                left,
+            },
+        ))
     }
 }
 
@@ -232,20 +266,24 @@ impl Engine {
 
     /// The start point of turn `turn` (token `token`) of thread `thread_id`, whose working copy
     /// is at `copy` (resolved and checked as the turn started), made by the turn's worker before
-    /// its agent runs. The undo of the last restore ends here: its recovery point is deleted
-    /// first. Never fails or stops the turn; a point that cannot be made is kept as not made.
+    /// its agent runs. The undo of the last restore ends here: when the thread had one
+    /// (`ends_undo`), its recovery point is deleted first. Never fails or stops the turn; a point
+    /// that cannot be made is kept as not made.
     pub(super) fn restore_point_at_start(
         &self,
         thread_id: &str,
         token: u64,
         turn: i64,
         copy: &Path,
+        ends_undo: bool,
     ) {
         let Some(_making) = Making::begin(self, thread_id, token) else {
             return;
         };
         let env: Env = std::env::vars().collect();
-        let _ = contained(|| restore::delete_recovery(copy, thread_id, &env));
+        if ends_undo {
+            let _ = contained(|| restore::delete_recovery(copy, thread_id, &env));
+        }
         let made = contained(|| restore::make_point(copy, thread_id, turn, PointKind::Start, &env))
             .unwrap_or(Err(PointState::Failed));
         self.keep_point(thread_id, turn, PointKind::Start, made);
@@ -253,7 +291,8 @@ impl Engine {
 
     /// The end point of turn `turn` of thread `thread_id`, made by the turn's worker after its
     /// agent's run returned and before the turn is finished, while the turn still runs; then the
-    /// points that got old are let go of. Never fails the turn.
+    /// points that got old are let go of. Never fails the turn. A command the turn left running
+    /// in the background may still write in the copy after this point.
     pub(super) fn restore_point_at_end(&self, thread_id: &str, token: u64, turn: i64, copy: &Path) {
         let Some(making) = Making::begin(self, thread_id, token) else {
             return;
@@ -264,6 +303,59 @@ impl Engine {
         self.keep_point(thread_id, turn, PointKind::End, made);
         let _ = contained(|| self.drop_old_points(thread_id, copy, &env));
         drop(making);
+    }
+
+    /// Lets go once, on a thread of its own and outside the engine's lock, of the restore points
+    /// that got old while Relay was closed or their sessions were idle: for every session with a
+    /// live working copy whose folder is still the copy, as the end of a turn does. Called when
+    /// the engine starts.
+    pub(super) fn drop_old_points_at_start(&self) {
+        let engine = self.self_weak.clone();
+        let spawned = std::thread::Builder::new()
+            .name("relay-restore-points".to_owned())
+            .spawn(move || {
+                let copies: Vec<(String, PathBuf)> = {
+                    let Some(engine) = engine.upgrade() else {
+                        return;
+                    };
+                    let core = engine.lock_core();
+                    let Ok(store) = core.store() else {
+                        return;
+                    };
+                    let Ok(threads) = store.threads(true) else {
+                        return;
+                    };
+                    threads
+                        .iter()
+                        .filter(|thread| {
+                            thread
+                                .worktree
+                                .as_ref()
+                                .is_some_and(|worktree| !worktree.removed)
+                                && store
+                                    .restore_points(&thread.id)
+                                    .is_ok_and(|points| !points.is_empty())
+                        })
+                        .filter_map(|thread| match core.checked_thread_folder(thread, false) {
+                            Ok(Ok(folder)) => Some((thread.id.clone(), folder)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let env: Env = std::env::vars().collect();
+                for (thread_id, folder) in copies {
+                    let Some(engine) = engine.upgrade() else {
+                        return;
+                    };
+                    if engine.lock_core().shutting_down {
+                        return;
+                    }
+                    let _ = contained(|| engine.drop_old_points(&thread_id, &folder, &env));
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("Relay could not look for old restore points: {err}");
+        }
     }
 
     /// Keeps what became of a point in the store; a store that refuses is only logged.
@@ -358,7 +450,8 @@ impl Engine {
     /// (`fingerprint`). Everything the preview checks is checked again while the thread's turns
     /// are held back; git then runs outside the engine's lock. A restore that is done, or done
     /// part way (marked [`ThreadRestore::partial`]), can be undone (`thread.restore`); an undo
-    /// that is done clears it, and one done part way keeps it, so it can be tried again.
+    /// that is done clears it, and one done part way keeps it, marked as part way, so it can be
+    /// tried again.
     pub(crate) fn restore_apply_for(
         &self,
         caller: &Caller,
@@ -369,19 +462,21 @@ impl Engine {
     ) -> Result<Thread, EngineError> {
         desktop_only(caller)?;
         let _one_at_a_time = self.lock_worktree_git();
-        let (asked, hold) = {
+        let (thread, asked, hold) = {
             let mut core = self.lock_core();
-            let (_, asked) = core.restore_asked(caller, thread_id, turn)?;
+            let (thread, asked) = core.restore_asked(caller, thread_id, turn)?;
             // From here until git is done, no turn of the thread starts; nothing it checked can
             // change while the lock is held.
             let hold = Ending::hold(self, &mut core, thread_id);
-            (asked, hold)
+            (thread, asked, hold)
         };
         let outcome = restore::apply(&asked.ask(thread_id), fingerprint, env);
+        let undone = thread.restore.map(|restore| restore.turn);
         let saved = match (&outcome, turn) {
             (Ok(()), None) => Some(None),
             (Ok(()), Some(turn)) => Some(Some((turn, false))),
             (Err(Refusal::PartWay), Some(turn)) => Some(Some((turn, true))),
+            (Err(Refusal::PartWay), None) => undone.map(|turn| Some((turn, true))),
             _ => None,
         };
         let saved = saved.map(|turn| {

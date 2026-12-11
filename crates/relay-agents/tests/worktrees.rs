@@ -3,8 +3,11 @@
 //! `worktree.inspect` and `worktree.remove`.
 //!
 //! git is found on this process's `PATH`, so every test here shares one `git` placed first on it:
-//! a script that runs the real git, after a pause in a `worktree remove` whose project folder
-//! holds a `.slow-remove` file (it marks `.removing` there first).
+//! a script that runs the real git. A `worktree remove` whose project folder holds
+//! - `.slow-remove` pauses first (it marks `.removing` there before);
+//! - `.half-remove` runs, then says it failed, as git does when it removed the copy part way;
+//! - `.take-branch` runs, then checks out the branch the file names in the project's folder, as
+//!   another working copy would take the copy's branch at that moment.
 
 #![cfg(unix)]
 
@@ -14,11 +17,12 @@ mod rights;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use relay_agents::api::{ApiCode, ApiError};
-use relay_agents::engine::{DATA_FOLDER_TEXT, Engine};
+use relay_agents::engine::{DATA_FOLDER_TEXT, Engine, EngineError};
 use relay_agents::model::{Agent, Caller, Capabilities, Model, Thread, ThreadState};
 use relay_agents::provider::{Provider, Sink, Stop, TurnEnd, TurnRequest};
 use relay_agents::providers::fake::FakeProvider;
@@ -26,7 +30,7 @@ use relay_agents::store::Store;
 use relay_agents::worktrees::{
     COPIES_FOLDER_TEXT, COPY_BUSY_TEXT, COPY_CHANGED_TEXT, COPY_DELETED_TEXT, COPY_MOVED_TEXT,
     DESKTOP_ONLY_TEXT, FILTERS_TEXT, NO_COMMIT_TEXT, NO_COPY_TEXT, NOT_A_COMMIT_TEXT,
-    NOT_A_REPOSITORY_TEXT, NOT_MADE_TEXT, SUBMODULES_TEXT,
+    NOT_A_REPOSITORY_TEXT, NOT_DELETED_TEXT, NOT_MADE_TEXT, PARTIAL_CLONE_TEXT, SUBMODULES_TEXT,
 };
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
@@ -56,9 +60,14 @@ fn fake_git() -> &'static Path {
             &script,
             format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
-                 case \" $* \" in *\" worktree remove \"*) if [ -e \"$w/.slow-remove\" ]; then : > \"$w/.removing\"; sleep 2; fi;; esac\n\
-                 exec '{}' \"$@\"\n",
-                real.display()
+                 case \" $* \" in *\" worktree remove \"*)\n\
+                 if [ -e \"$w/.slow-remove\" ]; then : > \"$w/.removing\"; sleep 2; fi\n\
+                 if [ -e \"$w/.half-remove\" ]; then '{real}' \"$@\"; exit 1; fi\n\
+                 if [ -e \"$w/.take-branch\" ]; then '{real}' \"$@\"; s=$?; \
+                 '{real}' -C \"$w\" checkout -q \"$(cat \"$w/.take-branch\")\"; exit $s; fi;;\n\
+                 esac\n\
+                 exec '{real}' \"$@\"\n",
+                real = real.display()
             ),
         )
         .unwrap();
@@ -71,13 +80,15 @@ fn fake_git() -> &'static Path {
 }
 
 /// The fake agent, remembering the folder each turn ran in; while held, a turn waits to be let go
-/// (or stopped) before it runs.
+/// (or stopped) before it runs. With `keeps`, it says that it keeps commands between turns (and
+/// lists none).
 struct Recorder {
     inner: FakeProvider,
     accounts: bool,
     seen: Mutex<Vec<PathBuf>>,
     held: Mutex<bool>,
     let_go: Condvar,
+    keeps: AtomicBool,
 }
 
 impl Recorder {
@@ -88,6 +99,7 @@ impl Recorder {
             seen: Mutex::default(),
             held: Mutex::new(false),
             let_go: Condvar::new(),
+            keeps: AtomicBool::new(false),
         }
     }
 
@@ -122,6 +134,9 @@ impl Provider for Recorder {
         }
         drop(held);
         self.inner.run_turn(request, sink, stop)
+    }
+    fn reports_background_commands(&self) -> bool {
+        self.keeps.load(Ordering::SeqCst)
     }
 }
 
@@ -1017,8 +1032,22 @@ fn a_copy_is_not_deleted_while_its_session_runs_or_its_commands_do() {
         ApiCode::Busy,
         COPY_BUSY_TEXT,
     );
+    // Its commands are read once it ended: only then is a count set here not read over.
+    s.codex.keeps.store(true, Ordering::SeqCst);
     s.codex.hold(false);
     s.wait_for(&thread.id, |t| t.state == ThreadState::Idle);
+    let deadline = Instant::now() + WAIT;
+    while s
+        .call(
+            "restore.preview",
+            json!({ "threadId": thread.id, "turn": 1 }),
+        )
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "the commands were never read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.codex.keeps.store(false, Ordering::SeqCst);
 
     s.engine
         .with_store(|store| store.set_background_commands(&thread.id, 2))
@@ -1101,4 +1130,334 @@ fn removing_a_session_or_its_project_leaves_the_copy_and_its_branch() {
         assert!(Path::new(&copy.path).join("a.txt").is_file());
         assert_eq!(s.branch_tip(&folder, &copy.branch), Some(base.clone()));
     }
+}
+
+#[test]
+fn an_inspection_says_what_deleting_the_copy_loses_and_its_fingerprint_holds_it() {
+    let s = Setup::new();
+    let (folder, project, thread) = s.with_copy("app");
+    let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
+    let fingerprint = |found: &Value| found["fingerprint"].as_str().unwrap().to_owned();
+    let clean = s.inspect(&thread.id).unwrap();
+    assert_eq!(
+        (clean["ignored"].clone(), clean["lostCommits"].clone()),
+        (json!(0), json!(0))
+    );
+    assert!(clean.get("ignoredMore").is_none() && clean.get("changedMore").is_none());
+
+    // Ignored files and folders, a folder counted once; their listing alone changes the
+    // fingerprint.
+    std::fs::write(copy.join(".gitignore"), "*.log\nnode_modules/\n").unwrap();
+    std::fs::create_dir_all(copy.join("node_modules/x")).unwrap();
+    std::fs::write(copy.join("node_modules/x/i.js"), "x\n").unwrap();
+    std::fs::write(copy.join("debug.log"), "x\n").unwrap();
+    let ignored = s.inspect(&thread.id).unwrap();
+    assert_eq!(ignored["ignored"], 2);
+    std::fs::write(copy.join("more.log"), "x\n").unwrap();
+    let more = s.inspect(&thread.id).unwrap();
+    assert_eq!(more["ignored"], 3);
+    assert_eq!(more["changed"], ignored["changed"]);
+    assert_ne!(fingerprint(&more), fingerprint(&ignored));
+
+    // A changed file written again keeps its status line, not its fingerprint.
+    std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
+    let once = s.inspect(&thread.id).unwrap();
+    std::fs::write(copy.join("a.txt"), "changed again, and longer\n").unwrap();
+    let twice = s.inspect(&thread.id).unwrap();
+    assert_eq!(once["changed"], twice["changed"]);
+    assert_eq!(once["files"], twice["files"]);
+    assert_ne!(fingerprint(&once), fingerprint(&twice));
+
+    // Past 1,000 ignored entries, the count stops and says so.
+    for i in 0..1_001 {
+        std::fs::write(copy.join(format!("i-{i}.log")), "x\n").unwrap();
+    }
+    let many = s.inspect(&thread.id).unwrap();
+    assert_eq!(many["ignored"], 1_000);
+    assert_eq!(many["ignoredMore"], true);
+
+    // A commit on a detached HEAD is on no branch: it is lost with its copy.
+    let base = s.head(&folder);
+    let lost = s.create(&project, &base, "lost").unwrap();
+    let lost_copy = PathBuf::from(&lost.worktree.as_ref().unwrap().path);
+    s.git(&lost_copy, &["checkout", "-q", "--detach"]);
+    std::fs::write(lost_copy.join("b.txt"), "b\n").unwrap();
+    s.git(&lost_copy, &["add", "b.txt"]);
+    s.git(&lost_copy, &["commit", "-q", "-m", "Detached"]);
+    let detached = s.inspect(&lost.id).unwrap();
+    assert_eq!(detached["lostCommits"], 1);
+    assert_eq!(detached["keepsBranch"], false);
+    // A branch that takes it in: nothing else changed, the count and the fingerprint did.
+    let head = s.head(&lost_copy);
+    s.git(&folder, &["branch", "keeper", &head]);
+    let kept = s.inspect(&lost.id).unwrap();
+    assert_eq!(kept["lostCommits"], 0);
+    assert_ne!(fingerprint(&kept), fingerprint(&detached));
+}
+
+#[test]
+fn a_status_cut_short_says_so() {
+    let s = Setup::new();
+    let (_, _, thread) = s.with_copy("app");
+    let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
+    // More than 512 KB of status lines.
+    for i in 0..2_700 {
+        std::fs::write(copy.join(format!("{i:0>200}")), "x").unwrap();
+    }
+    let found = s.inspect(&thread.id).unwrap();
+    assert_eq!(found["changedMore"], true);
+    assert!(found["changed"].as_u64().unwrap() < 2_700);
+}
+
+#[test]
+fn a_branch_another_working_copy_takes_while_the_copy_is_deleted_is_kept() {
+    let s = Setup::new();
+    let (folder, _, thread) = s.with_copy("app");
+    let copy = thread.worktree.clone().unwrap();
+    let base = s.head(&folder);
+    let found = s.inspect(&thread.id).unwrap();
+    assert_eq!(found["keepsBranch"], false);
+    // The project's folder takes the branch once the copy is gone, before the branch is
+    // deleted.
+    std::fs::write(folder.join(".take-branch"), &copy.branch).unwrap();
+    s.remove(&thread.id, found["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert!(!Path::new(&copy.path).exists());
+    assert_eq!(s.branch_tip(&folder, &copy.branch), Some(base));
+    assert_eq!(
+        s.git(&folder, &["symbolic-ref", "--short", "HEAD"]),
+        copy.branch
+    );
+}
+
+#[test]
+fn a_copy_git_removed_part_way_is_marked_deleted_and_said_not_deleted() {
+    let s = Setup::new();
+    let (folder, _, thread) = s.with_copy("app");
+    let copy = thread.worktree.clone().unwrap();
+    let found = s.inspect(&thread.id).unwrap();
+    std::fs::write(folder.join(".half-remove"), "").unwrap();
+    refused(
+        s.remove(&thread.id, found["fingerprint"].as_str().unwrap()),
+        ApiCode::Invalid,
+        NOT_DELETED_TEXT,
+    );
+    // git no longer knows it: the session's copy is gone, and its composer with it.
+    let listed = s.git(&folder, &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    assert!(s.thread(&thread.id).worktree.unwrap().removed);
+    s.send(&Caller::Desktop, &thread.id, "m-1");
+    assert_eq!(s.failure(&thread.id), COPY_DELETED_TEXT);
+    assert!(!Path::new(&copy.path).exists());
+}
+
+#[test]
+fn another_working_copy_of_the_repository_at_the_copy_s_place_is_not_the_copy() {
+    let s = Setup::new();
+    let (folder, _, thread) = s.with_copy("app");
+    let path = thread.worktree.as_ref().unwrap().path.clone();
+    // Taken away by hand, and another copy of the same repository put at its place.
+    s.git(
+        &folder,
+        &["worktree", "remove", "--force", "--force", &path],
+    );
+    s.git(&folder, &["worktree", "add", "-q", "-b", "other", &path]);
+    std::fs::write(Path::new(&path).join("theirs.txt"), "keep\n").unwrap();
+
+    s.send(&Caller::Desktop, &thread.id, "m-1");
+    assert_eq!(s.failure(&thread.id), COPY_MOVED_TEXT);
+    assert!(s.codex.seen().is_empty());
+    refused(
+        s.call("changes.get", json!({ "threadId": thread.id })),
+        ApiCode::Invalid,
+        COPY_MOVED_TEXT,
+    );
+    assert!(matches!(
+        s.engine.checked_thread_folder(&thread.id),
+        Err(EngineError::Invalid(why)) if why == COPY_MOVED_TEXT
+    ));
+    // It is not the copy, so it is not deleted as the copy.
+    let found = s.inspect(&thread.id).unwrap();
+    assert_eq!(found["exists"], false);
+    refused(
+        s.remove(&thread.id, found["fingerprint"].as_str().unwrap()),
+        ApiCode::Invalid,
+        NOT_DELETED_TEXT,
+    );
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&path).join("theirs.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(!s.thread(&thread.id).worktree.unwrap().removed);
+}
+
+#[test]
+fn a_copy_made_before_relay_kept_its_record_is_found_again_where_it_can_be() {
+    let s = Setup::new();
+    let (folder, project, found) = s.with_copy("app");
+    let base = s.head(&folder);
+    let moved = s.create(&project, &base, "moved").unwrap();
+    let kept = s
+        .engine
+        .with_store(|store| store.worktree_record(&found.id))
+        .unwrap()
+        .expect("a copy keeps its record");
+    assert!(kept.ends_with("/.git/worktrees/work"), "{kept}");
+    s.engine.shutdown();
+
+    // As version 11 kept them: no record, and no mark of Relay's in git's records. One of them is
+    // not where it was made any more.
+    for name in ["work", "moved"] {
+        let mark = folder
+            .join(".git/worktrees")
+            .join(name)
+            .join(relay_agents::worktrees::RECORD_MARK);
+        std::fs::remove_file(mark).unwrap();
+    }
+    let store_dir = s.dir.path().join("store");
+    let db = rusqlite::Connection::open(store_dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN worktree_record;
+         UPDATE meta SET value = '11' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+    let moved_path = PathBuf::from(&moved.worktree.as_ref().unwrap().path);
+    let away = moved_path.with_file_name("away");
+    std::fs::rename(&moved_path, &away).unwrap();
+    let store = Store::open(&store_dir, LockBy::Cli).unwrap();
+    assert_eq!(store.worktree_record(&found.id).unwrap(), Some(kept));
+    assert_eq!(store.worktree_record(&moved.id).unwrap(), None);
+    std::fs::rename(&away, &moved_path).unwrap();
+
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, s.codex.clone());
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
+    engine.set_data_folder(&s.data);
+    engine.set_worktree_folder(s.copies.clone());
+    let ended = |id: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let thread = engine
+                .with_store(|store| store.thread(id))
+                .unwrap()
+                .unwrap();
+            if thread.state == ThreadState::Failed
+                || (thread.turn == 1 && thread.state == ThreadState::Idle)
+            {
+                return thread;
+            }
+            assert!(Instant::now() < deadline, "waited too long: {thread:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (id, n) in [(&found.id, 1), (&moved.id, 2)] {
+        engine
+            .call(
+                &Caller::Desktop,
+                "thread.send",
+                json!({ "id": id, "clientMsgId": format!("m-{n}"), "text": "say hi" }),
+            )
+            .unwrap();
+    }
+    // The one found again runs in its copy; the other is no longer taken for one.
+    assert_eq!(ended(&found.id).state, ThreadState::Idle);
+    assert_eq!(ended(&moved.id).error.unwrap().text, COPY_MOVED_TEXT);
+    assert_eq!(s.codex.seen(), vec![Setup::real(&found)]);
+    engine.shutdown();
+}
+
+#[test]
+fn a_record_without_a_commondir_file_is_not_read() {
+    let s = Setup::new();
+    let (folder, _, thread) = s.with_copy("app");
+    let record = folder.join(".git").join("worktrees").join("work");
+    let commondir = std::fs::read(record.join("commondir")).unwrap();
+    std::fs::remove_file(record.join("commondir")).unwrap();
+    let env: relay_agents::env::Env = std::env::vars().collect();
+    let changes = relay_agents::changes::read(&Setup::real(&thread), &env);
+    assert!(changes.repository && changes.hidden, "{changes:?}");
+    s.send(&Caller::Desktop, &thread.id, "m-1");
+    assert_eq!(s.failure(&thread.id), COPY_MOVED_TEXT);
+    assert!(s.codex.seen().is_empty());
+    // Put back, it is the copy again.
+    std::fs::write(record.join("commondir"), commondir).unwrap();
+    s.send(&Caller::Desktop, &thread.id, "m-2");
+    s.wait_for(&thread.id, |t| t.turn == 1 && t.state == ThreadState::Idle);
+    assert_eq!(s.codex.seen(), vec![Setup::real(&thread)]);
+}
+
+#[test]
+fn a_gitlink_without_a_gitmodules_file_gets_no_copy() {
+    let s = Setup::new();
+    let folder = s.repo("app");
+    let head = s.head(&folder);
+    let gitlink = format!("160000,{head},vendor/lib");
+    s.git(
+        &folder,
+        &["update-index", "--add", "--cacheinfo", gitlink.as_str()],
+    );
+    s.git(&folder, &["commit", "-q", "-m", "A gitlink"]);
+    let project = s.project(&folder);
+    refused(s.base(&project), ApiCode::Invalid, SUBMODULES_TEXT);
+    let commit = s.head(&folder);
+    refused(
+        s.create(&project, &commit, "work"),
+        ApiCode::Invalid,
+        SUBMODULES_TEXT,
+    );
+}
+
+#[test]
+fn a_filter_only_the_copy_s_own_configuration_names_never_runs() {
+    let s = Setup::new();
+    let (folder, _, thread) = s.with_copy("app");
+    let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
+    let marker = s.dir.path().join("filter-ran");
+    let command = format!("sh -c 'echo ran >> \"{}\"; cat'", marker.display());
+    s.git(&folder, &["config", "core.repositoryFormatVersion", "1"]);
+    s.git(&folder, &["config", "extensions.worktreeConfig", "true"]);
+    s.git(
+        &copy,
+        &["config", "--worktree", "filter.evil.clean", &command],
+    );
+    s.git(
+        &copy,
+        &["config", "--worktree", "filter.evil.required", "true"],
+    );
+    std::fs::write(copy.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    // Of the same size, so git must read it (through the filter) to tell.
+    std::fs::write(copy.join("a.txt"), "two\n").unwrap();
+    // The owner's own git runs it in the copy, and only there.
+    s.git(&folder, &["status", "--porcelain"]);
+    assert!(!marker.exists());
+    s.git(&copy, &["status", "--porcelain"]);
+    assert!(marker.exists(), "the filter is not set up to run");
+    std::fs::remove_file(&marker).unwrap();
+
+    let found = s.inspect(&thread.id).unwrap();
+    assert_eq!(found["changed"], 2);
+    assert!(!marker.exists(), "a filter ran");
+    s.remove(&thread.id, found["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert!(!marker.exists(), "a filter ran");
+}
+
+#[test]
+fn a_partial_clone_gets_no_copy() {
+    let s = Setup::new();
+    let folder = s.repo("app");
+    let project = s.project(&folder);
+    let base = s.head(&folder);
+    s.git(&folder, &["config", "remote.origin.promisor", "true"]);
+    refused(s.base(&project), ApiCode::Invalid, PARTIAL_CLONE_TEXT);
+    refused(
+        s.create(&project, &base, "work"),
+        ApiCode::Invalid,
+        PARTIAL_CLONE_TEXT,
+    );
+    s.git(&folder, &["config", "--unset", "remote.origin.promisor"]);
+    s.git(&folder, &["config", "extensions.partialClone", "origin"]);
+    refused(s.base(&project), ApiCode::Invalid, PARTIAL_CLONE_TEXT);
+    assert!(!s.copies.join("app").join("work").exists());
 }

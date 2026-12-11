@@ -25,7 +25,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -42,6 +42,7 @@ const MIGRATIONS: &[Migration] = &[
     (9, migrate_v9),
     (10, migrate_v10),
     (11, migrate_v11),
+    (12, migrate_v12),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +122,8 @@ pub struct NewWorktree {
     pub base: String,
     /// Where its folder resolved once made, every link followed.
     pub real_path: String,
+    /// The folder of git's record of it (`<common>/worktrees/<id>`), resolved once made.
+    pub record: String,
 }
 
 /// A restore point of a thread's working copy, as the store keeps it beside its ref
@@ -597,14 +600,15 @@ impl Store {
             let mut thread = insert_thread_tx(tx, (now, now), new_thread, false)?;
             tx.execute(
                 "UPDATE threads SET worktree_path = ?2, worktree_branch = ?3, worktree_base = ?4,
-                        worktree_removed = 0, worktree_real_path = ?5
+                        worktree_removed = 0, worktree_real_path = ?5, worktree_record = ?6
                  WHERE id = ?1",
                 params![
                     thread.id,
                     worktree.path,
                     worktree.branch,
                     worktree.base,
-                    worktree.real_path
+                    worktree.real_path,
+                    worktree.record
                 ],
             )?;
             thread.worktree = Some(ThreadWorktree {
@@ -623,6 +627,21 @@ impl Store {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             tx.query_row(
                 "SELECT worktree_real_path FROM threads WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// The folder of git's record of thread `id`'s working copy, as kept when it was made (or found
+    /// again when the store was moved to version 12); `None` for a thread without one, or for a
+    /// copy made before whose record could not be found. Never sent.
+    pub fn worktree_record(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT worktree_record FROM threads WHERE id = ?1",
                 [id],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -2392,6 +2411,47 @@ fn migrate_v11(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
              PRIMARY KEY (thread_id, turn, kind)
          );",
     )?;
+    Ok(())
+}
+
+/// Version 12: the folder of git's record of a thread's working copy (`worktree_record`, never
+/// sent), by which the copy is known from another working copy at its place. For a copy made
+/// before, it is filled where it can be found again: the copy was not deleted, its folder still
+/// resolves where it resolved when made, and its pointer and git's record lead to each other;
+/// Relay's mark is then left in that record, as for a copy made now
+/// ([`crate::worktrees::RECORD_MARK`]). Any other copy keeps none, and is no longer taken for the
+/// session's copy. Every row is kept.
+fn migrate_v12(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if !known.contains("worktree_record") {
+        tx.execute_batch("ALTER TABLE threads ADD COLUMN worktree_record TEXT;")?;
+    }
+    let copies: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, worktree_path, worktree_real_path FROM threads
+             WHERE worktree_path IS NOT NULL AND worktree_real_path IS NOT NULL
+               AND worktree_removed = 0 AND worktree_record IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, path, real) in copies {
+        if real_folder(Path::new(&path)).as_deref() != Some(real.as_str()) {
+            continue;
+        }
+        if let Some(record) = crate::worktrees::record_of(Path::new(&real))
+            && crate::worktrees::mark_record(&record)
+        {
+            tx.execute(
+                "UPDATE threads SET worktree_record = ?2 WHERE id = ?1",
+                params![id, record.to_string_lossy()],
+            )?;
+        }
+    }
     Ok(())
 }
 
