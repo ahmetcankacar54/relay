@@ -2,7 +2,8 @@
 // with a new thread, looking at one before it is deleted, and deleting it. Nothing is made on
 // disk. The relay project answers a commit on `main`; the storefront project has submodules, so
 // it is refused (S3), and the page's refusal can be seen. One seeded thread has a copy with three
-// uncommitted changes on a branch with commits of its own.
+// uncommitted changes (from a cut listing), three ignored entries and two commits on no branch, on
+// a branch with commits of its own, so every line of the delete dialog can be seen.
 
 import type {
   SessionsMethods,
@@ -31,6 +32,12 @@ export const DEMO_WORKTREE_THREAD = "demo-thread-interrupted";
 interface DemoCopy {
   exists: boolean;
   files: string[];
+  /** The status listing was cut: `files` is only part of the changes. */
+  changedMore?: true;
+  /** Ignored files and folders in the copy. */
+  ignored: number;
+  /** Commits its `HEAD` holds that no branch, tag or remote-tracking ref holds. */
+  lostCommits: number;
   keepsBranch: boolean;
   /** Moves the fingerprint on whenever what an inspect shows changes. */
   version: number;
@@ -115,6 +122,8 @@ export function createDemoWorktrees(s: DemoState, records: DemoRecords) {
     copies.set(threadId, {
       exists: true,
       files: [],
+      ignored: 0,
+      lostCommits: 0,
       keepsBranch: false,
       version: 0,
     });
@@ -128,7 +137,14 @@ export function createDemoWorktrees(s: DemoState, records: DemoRecords) {
     if (thread.worktree.removed) throw refuse("invalid", "S10");
     let copy = copies.get(threadId);
     if (!copy) {
-      copy = { exists: true, files: [], keepsBranch: false, version: 0 };
+      copy = {
+        exists: true,
+        files: [],
+        ignored: 0,
+        lostCommits: 0,
+        keepsBranch: false,
+        version: 0,
+      };
       copies.set(threadId, copy);
     }
     return { thread, copy };
@@ -144,6 +160,11 @@ export function createDemoWorktrees(s: DemoState, records: DemoRecords) {
       exists: copy.exists,
       changed: files.length,
       files: files.slice(0, 20),
+      ...(copy.exists && copy.changedMore
+        ? { changedMore: true as const }
+        : {}),
+      ignored: copy.exists ? copy.ignored : 0,
+      lostCommits: copy.exists ? copy.lostCommits : 0,
       keepsBranch: copy.keepsBranch,
       fingerprint: `${thread.id}:${copy.version}`,
     };
@@ -185,7 +206,8 @@ export function createDemoWorktrees(s: DemoState, records: DemoRecords) {
     return { thread: clone(saved) };
   }
 
-  /** The seeded thread's copy: three uncommitted changes, a branch with commits of its own. */
+  /** The seeded thread's copy: three uncommitted changes listed from a cut listing, three ignored
+   * entries, two commits on no branch, and a branch with commits of its own. */
   function seed(): void {
     const thread = s.threads.get(DEMO_WORKTREE_THREAD);
     if (!thread) return;
@@ -205,6 +227,9 @@ export function createDemoWorktrees(s: DemoState, records: DemoRecords) {
         "src/cart/actions.ts",
         "src/cart/reducer.test.ts",
       ],
+      changedMore: true,
+      ignored: 3,
+      lostCommits: 2,
       keepsBranch: true,
       version: 0,
     });

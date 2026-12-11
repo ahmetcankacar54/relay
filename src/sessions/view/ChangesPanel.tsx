@@ -271,7 +271,9 @@ export function ChangesPanel({
         (s.openThread?.id === threadId ? s.openThread.thread : undefined),
     ),
   );
-  const result = entry?.result;
+  // An answer from before a restore of the working copy is never shown as current: the panel
+  // waits for the one after it.
+  const result = entry?.stale ? undefined : entry?.result;
   const comments = usePanelComments(threadId, result);
 
   const loading =

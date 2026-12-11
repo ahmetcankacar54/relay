@@ -533,7 +533,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Terminal can open the folder only on macOS\.$/,
     (_, t) => t("sessions.palette.terminalMacOnly"),
   ],
-  // A session's working copy (R4f contract §5: S1–S16).
+  // A session's working copy (R4f contract §5: S1–S16; RGB contract §3: S17).
   ...(
     [
       ["S1", "sessions.engine.worktreeNotRepository"],
@@ -552,6 +552,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
       ["S14", "sessions.engine.worktreeNotDeleted"],
       ["S15", "sessions.engine.worktreeDesktopOnly"],
       ["S16", "sessions.engine.worktreeNone"],
+      ["S17", "sessions.engine.worktreePartialClone"],
     ] as const satisfies ReadonlyArray<[WorktreeSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(WORKTREE_SENTENCES[id]),

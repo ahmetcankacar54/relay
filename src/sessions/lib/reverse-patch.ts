@@ -42,9 +42,14 @@ function prefixed(side: "a" | "b", path: string): string {
   return isAbsolute(path) ? path : `${side}/${path}`;
 }
 
-/** The path of a `---` or `+++` header: `null` for /dev/null, the `a/` or `b/` taken off. */
+/**
+ * The path of a `---` or `+++` header: `null` for /dev/null, the `a/` or `b/` taken off. Only a
+ * `\t…` suffix (git's timestamp form) and a final `\r` are taken off: a name may end in a space,
+ * and that space is part of it.
+ */
 function headerPath(rest: string): string | null | undefined {
-  const name = rest.split("\t")[0]!.replace(/\s+$/, "");
+  const tab = rest.indexOf("\t");
+  const name = tab >= 0 ? rest.slice(0, tab) : rest.replace(/\r$/, "");
   if (name === DEV_NULL) return null;
   const path = name.replace(/^[ab]\//, "");
   return path || undefined;

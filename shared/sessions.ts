@@ -158,6 +158,17 @@ export interface WorktreeInspection {
   changed: number;
   /** The first 20 of those paths, relative to the copy. */
   files: string[];
+  /** The status listing was cut, so `changed` counts only part of the changes. Sent only when
+   * true. */
+  changedMore?: true;
+  /** Ignored files and folders in the copy (a folder counted once). Deleting the copy deletes
+   * them too. */
+  ignored: number;
+  /** More ignored entries than `ignored` counts (the listing was cut). Sent only when true. */
+  ignoredMore?: true;
+  /** Commits the copy's `HEAD` holds that no branch, tag or remote-tracking ref holds: they are
+   * lost with the copy. At most 1,000. */
+  lostCommits: number;
   /** False only when the branch still points at `base`: it goes with the copy then. */
   keepsBranch: boolean;
   /** Opaque: `worktree.remove` sends it back, and is refused when the copy changed since. */

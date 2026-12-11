@@ -172,6 +172,42 @@ test("reverse patch: headers are built from the edit's path when a patch has non
   assert.equal(patchPath("src/a.ts", undefined), "src/a.ts");
 });
 
+test("reverse patch: a header's file name keeps its trailing spaces; only git's tab suffix and a final carriage return are taken off", () => {
+  // "notes " and "notes" are two files: the reversed patch must name the one with the space.
+  assert.equal(
+    reverseFilePatch({
+      path: "notes ",
+      patch: "--- a/notes \n+++ b/notes \n@@ -1 +1 @@\n-old\n+new\n",
+    }),
+    "--- a/notes \n+++ b/notes \n@@ -1 +1 @@\n-new\n+old\n",
+  );
+  // A name ending in a space, then git's timestamp after a tab: the tab and what follows go.
+  assert.equal(
+    reverseFilePatch({
+      path: "a b ",
+      patch:
+        "--- a/a b \t2026-12-11 10:00:00.000000000 +0000\n+++ b/a b \t2026-12-11 10:00:01.000000000 +0000\n@@ -1 +1 @@\n-x\n+y\n",
+    }),
+    "--- a/a b \n+++ b/a b \n@@ -1 +1 @@\n-y\n+x\n",
+  );
+  // CRLF headers: the carriage return goes, the space before it stays.
+  assert.equal(
+    reverseFilePatch({
+      path: "w ",
+      patch: "--- a/w \r\n+++ b/w \r\n@@ -1 +1 @@\n-p\n+q\n",
+    }),
+    "--- a/w \n+++ b/w \n@@ -1 +1 @@\n-q\n+p\n",
+  );
+  // /dev/null with a carriage return or a tab suffix is still /dev/null.
+  assert.equal(
+    reverseFilePatch({
+      path: "n.txt",
+      patch: "--- /dev/null\r\n+++ b/n.txt\t(new)\n@@ -0,0 +1 @@\n+n\n",
+    }),
+    "--- a/n.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-n\n",
+  );
+});
+
 test("reverse patch: a turn's edits are reversed the last first, two edits of one file included, and empty patches are skipped", () => {
   const first = {
     path: "f",

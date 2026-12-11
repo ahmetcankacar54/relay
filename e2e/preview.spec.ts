@@ -4118,9 +4118,23 @@ for (const viewport of SIZES) {
       .getByRole("menuitem", { name: "Delete working copy…" })
       .click();
     const dialog = page.locator('[data-slot="delete-worktree-dialog"]');
+    // The demo's seeded copy: a cut listing, ignored entries and commits on no branch.
     await expect(dialog.locator('[data-slot="delete-worktree-changes"]')).toContainText(
-      "3 uncommitted changes will be lost:",
+      "3 or more uncommitted changes will be lost:",
     );
+    const ignored = dialog.locator('[data-slot="delete-worktree-ignored"]');
+    await expect(ignored).toHaveText(
+      "3 ignored files or folders, such as .env or node_modules, are deleted too.",
+    );
+    const lost = dialog.locator('[data-slot="delete-worktree-lost-commits"]');
+    await expect(lost).toHaveText(
+      "2 commits that are on no branch are lost with it.",
+    );
+    // A warning, in the dialog's destructive tone.
+    await expect(lost).toHaveClass(/\btext-crit\b/);
+    for (const line of [ignored, lost]) {
+      expect(inside(await line.boundingBox(), window)).toBe(true);
+    }
     await expect(
       dialog.locator('[data-slot="delete-worktree-branch-fate"]'),
     ).toHaveText(

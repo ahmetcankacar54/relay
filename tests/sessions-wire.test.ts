@@ -1398,6 +1398,11 @@ const worktreeInspectionSchema = z.strictObject({
   exists: z.boolean(),
   changed: z.number().int().nonnegative(),
   files: z.array(z.string()).max(20),
+  // RGB contract §1: what else goes with the copy.
+  changedMore: z.literal(true).optional(),
+  ignored: z.number().int().nonnegative(),
+  ignoredMore: z.literal(true).optional(),
+  lostCommits: z.number().int().nonnegative().max(1000),
   keepsBranch: z.boolean(),
   fingerprint: z.string(),
 });
@@ -1522,10 +1527,53 @@ test("a thread's working copy and the three worktree methods match the R4f contr
       exists: true,
       changed: 3,
       files: ["src/a.ts", "src/b.ts", "notes.md"],
+      ignored: 4,
+      lostCommits: 0,
       keepsBranch: true,
       fingerprint: "f-1",
     },
   });
+  // A cut listing, ignored entries past the count, and commits on no branch.
+  worktreeInspectResultSchema.parse({
+    worktree: {
+      path: thread.worktree.path,
+      branch: thread.worktree.branch,
+      base: thread.worktree.base,
+      exists: true,
+      changed: 5000,
+      files: ["src/a.ts"],
+      changedMore: true,
+      ignored: 1000,
+      ignoredMore: true,
+      lostCommits: 2,
+      keepsBranch: true,
+      fingerprint: "f-2",
+    },
+  });
+  const clean = {
+    path: "/x",
+    branch: "relay/x",
+    base: "abc",
+    exists: true,
+    changed: 0,
+    files: [],
+    ignored: 0,
+    lostCommits: 0,
+    keepsBranch: false,
+    fingerprint: "f",
+  };
+  worktreeInspectionSchema.parse(clean);
+  // The flags are sent only when true, and the counts are always there.
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({ ...clean, changedMore: false }),
+  );
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({ ...clean, ignoredMore: false }),
+  );
+  const { ignored: _ignored, ...noIgnored } = clean;
+  assert.throws(() => worktreeInspectionSchema.parse(noIgnored));
+  const { lostCommits: _lost, ...noLost } = clean;
+  assert.throws(() => worktreeInspectionSchema.parse(noLost));
   assert.throws(() =>
     worktreeInspectionSchema.parse({
       path: "/x",
@@ -1534,6 +1582,8 @@ test("a thread's working copy and the three worktree methods match the R4f contr
       exists: false,
       changed: 0,
       files: Array.from({ length: 21 }, (_, i) => `f${i}`),
+      ignored: 0,
+      lostCommits: 0,
       keepsBranch: false,
       fingerprint: "f",
     }),

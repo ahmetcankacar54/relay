@@ -374,6 +374,7 @@ export function createSyncController({
       }
       if (view.state.openThread && !nextOpenThread) images.clear();
 
+      const beforeSync = view.state;
       setState(
         keepKnownThreads(
           {
@@ -399,6 +400,8 @@ export function createSyncController({
         ),
       );
       search.resynced(known);
+      // A restore missed in a gap still makes the Changes read before it stale.
+      changes.resynced(beforeSync);
 
       // The engine may hold a new subscription after a resync: it is told again what is in view.
       focus.resend();

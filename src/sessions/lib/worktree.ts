@@ -5,7 +5,8 @@
 
 import type { Thread, ThreadWorktree } from "../../../shared/sessions";
 
-/** The engine's sentences about working copies, exactly as it writes them (R4f contract §5). */
+/** The engine's sentences about working copies, exactly as it writes them (R4f contract §5, and
+ * S17 of the RGB contract §3). */
 export const WORKTREE_SENTENCES = {
   S1: "This project's folder is not a git repository.",
   S2: "This repository has no commit yet.",
@@ -23,6 +24,8 @@ export const WORKTREE_SENTENCES = {
   S14: "Relay could not delete the working copy.",
   S15: "Working copies are made and deleted only on the desktop.",
   S16: "This session has no working copy.",
+  // RGB contract §3.
+  S17: "Relay does not make working copies of a partial clone.",
 } as const;
 
 export type WorktreeSentenceId = keyof typeof WORKTREE_SENTENCES;

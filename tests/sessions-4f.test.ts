@@ -100,7 +100,7 @@ test("a thread's copy is live until Relay deleted it", () => {
 
 // ---------------------------------------------------------------- the engine's sentences
 
-test("the engine's sentences S1–S16 about working copies read in the page's words, in English and in Turkish", () => {
+test("the engine's sentences S1–S17 about working copies read in the page's words, in English and in Turkish", () => {
   const keys: Record<keyof typeof WORKTREE_SENTENCES, keyof typeof EN> = {
     S1: "sessions.engine.worktreeNotRepository",
     S2: "sessions.engine.worktreeNoCommit",
@@ -118,8 +118,21 @@ test("the engine's sentences S1–S16 about working copies read in the page's wo
     S14: "sessions.engine.worktreeNotDeleted",
     S15: "sessions.engine.worktreeDesktopOnly",
     S16: "sessions.engine.worktreeNone",
+    S17: "sessions.engine.worktreePartialClone",
   };
   // The contract's exact text.
+  assert.equal(
+    WORKTREE_SENTENCES.S17,
+    "Relay does not make working copies of a partial clone.",
+  );
+  assert.equal(
+    engineText(WORKTREE_SENTENCES.S17, en, "en"),
+    "Relay does not make working copies of a partial clone.",
+  );
+  assert.equal(
+    engineText(WORKTREE_SENTENCES.S17, tr, "tr"),
+    "Relay, kısmi bir klonun çalışma kopyasını oluşturmaz.",
+  );
   assert.equal(
     WORKTREE_SENTENCES.S5,
     "Working copies cannot be made inside a project's folder or Relay's data folder. Choose another folder for them in Settings.",
@@ -303,13 +316,28 @@ test("the demo engine answers a base, refuses storefront (S3), makes a copy with
     });
     assert.equal(unnamed.thread.worktree?.branch, "relay/session");
 
-    // The seeded copy: three changes, its branch kept.
+    // A copy just made: clean, nothing ignored, nothing on no branch.
+    const fresh = await demo.call("worktree.inspect", {
+      threadId: first.thread.id,
+    });
+    assert.equal(fresh.worktree.changed, 0);
+    assert.equal(fresh.worktree.changedMore, undefined);
+    assert.equal(fresh.worktree.ignored, 0);
+    assert.equal(fresh.worktree.ignoredMore, undefined);
+    assert.equal(fresh.worktree.lostCommits, 0);
+
+    // The seeded copy: three changes from a cut listing, three ignored entries, two commits on no
+    // branch, its branch kept.
     const { worktree } = await demo.call("worktree.inspect", {
       threadId: DEMO_WORKTREE_THREAD,
     });
     assert.equal(worktree.exists, true);
     assert.equal(worktree.changed, 3);
+    assert.equal(worktree.changedMore, true);
     assert.equal(worktree.files.length, 3);
+    assert.equal(worktree.ignored, 3);
+    assert.equal(worktree.ignoredMore, undefined);
+    assert.equal(worktree.lostCommits, 2);
     assert.equal(worktree.keepsBranch, true);
     await assert.rejects(
       demo.call("worktree.remove", {
@@ -782,6 +810,8 @@ const SEEDED: WorktreeInspection = {
   exists: true,
   changed: 0,
   files: [],
+  ignored: 0,
+  lostCommits: 0,
   keepsBranch: false,
   // The demo engine's own, so its remove goes through.
   fingerprint: `${DEMO_WORKTREE_THREAD}:0`,
@@ -902,6 +932,119 @@ test("once the copy is deleted, Changes says so instead of showing the deleted c
   } finally {
     await page.unmount();
   }
+});
+
+test("delete dialog: it says the ignored entries that go too, the commits on no branch as a warning, and a cut listing as “or more”", async () => {
+  const files = Array.from({ length: 20 }, (_, i) => `src/file-${i}.ts`);
+  const page = await deletePage({
+    inspect: [
+      {
+        ...SEEDED,
+        changed: 5000,
+        files,
+        changedMore: true,
+        ignored: 1000,
+        ignoredMore: true,
+        lostCommits: 2,
+        keepsBranch: true,
+      },
+    ],
+  });
+  try {
+    assert.match(
+      textOf(page.slot("delete-worktree-changes")),
+      /^5,000 or more uncommitted changes will be lost:/,
+    );
+    assert.equal(
+      textOf(page.slot("delete-worktree-ignored")),
+      "1,000 or more ignored files or folders, such as .env or node_modules, are deleted too.",
+    );
+    const lost = page.slot("delete-worktree-lost-commits")!;
+    assert.equal(
+      textOf(lost),
+      "2 commits that are on no branch are lost with it.",
+    );
+    // A warning, in the tone of the dialog's other destructive text.
+    assert.match(attr(lost, "class") ?? "", /\btext-crit\b/);
+    assert.doesNotMatch(
+      attr(page.slot("delete-worktree-ignored")!, "class") ?? "",
+      /\btext-crit\b/,
+    );
+  } finally {
+    await page.unmount();
+  }
+
+  // One of each, without the cut: the singular forms, and no "or more".
+  const one = await deletePage({
+    inspect: [
+      {
+        ...SEEDED,
+        changed: 1,
+        files: ["notes.md"],
+        ignored: 1,
+        lostCommits: 1,
+      },
+    ],
+  });
+  try {
+    assert.match(
+      textOf(one.slot("delete-worktree-changes")),
+      /^1 uncommitted change will be lost:/,
+    );
+    assert.equal(
+      textOf(one.slot("delete-worktree-ignored")),
+      "1 ignored file or folder, such as .env or node_modules, is deleted too.",
+    );
+    assert.equal(
+      textOf(one.slot("delete-worktree-lost-commits")),
+      "1 commit that is on no branch is lost with it.",
+    );
+  } finally {
+    await one.unmount();
+  }
+
+  // Nothing ignored and nothing on no branch: neither line.
+  const clean = await deletePage({ inspect: [SEEDED] });
+  try {
+    assert.equal(clean.slot("delete-worktree-ignored"), undefined);
+    assert.equal(clean.slot("delete-worktree-lost-commits"), undefined);
+  } finally {
+    await clean.unmount();
+  }
+});
+
+test("the delete dialog's new lines take the plural forms of each language", () => {
+  const ru = tFor("ru");
+  const pl = tFor("pl");
+  assert.equal(
+    ru("sessions.worktree.lostCommits", { count: 1 }),
+    "Вместе с ней теряется 1 коммит, которого нет ни в одной ветке.",
+  );
+  assert.equal(
+    ru("sessions.worktree.lostCommits", { count: 3 }),
+    "Вместе с ней теряются 3 коммита, которых нет ни в одной ветке.",
+  );
+  assert.equal(
+    ru("sessions.worktree.lostCommits", { count: 5 }),
+    "Вместе с ней теряются 5 коммитов, которых нет ни в одной ветке.",
+  );
+  assert.equal(
+    pl("sessions.worktree.ignoredDeleted", { count: 2 }),
+    "Usunięte zostaną też 2 ignorowane pliki lub foldery, takie jak .env lub node_modules.",
+  );
+  assert.equal(
+    pl("sessions.worktree.ignoredDeleted", { count: 5 }),
+    "Usuniętych zostanie też 5 ignorowanych plików lub folderów, takich jak .env lub node_modules.",
+  );
+  // Turkish has one form, and says "at least" for a cut listing.
+  assert.equal(
+    tr("sessions.worktree.changesLostMore", { count: 20 }),
+    "Commit’lenmemiş en az 20 değişiklik kaybolacak:",
+  );
+  assert.equal(
+    tr("sessions.worktree.lostCommits", { count: 2 }),
+    "Hiçbir dalda olmayan 2 commit de onunla birlikte kaybolur.",
+  );
 });
 
 test("delete dialog: a folder already gone says Relay forgets it", async () => {

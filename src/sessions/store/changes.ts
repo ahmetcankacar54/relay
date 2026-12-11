@@ -1,5 +1,7 @@
 // The Changes panel's side of the store: what `changes.get` last answered for each thread, and
-// when to ask again. Nothing is fetched for a thread whose panel is not open in view.
+// when to ask again. Nothing is fetched for a thread whose panel is not open in view. A restore of
+// a thread's working copy makes its last answer stale: read again when the panel is in view, and
+// never shown as current.
 
 import type { Changes, Envelope, Item, Thread } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
@@ -16,6 +18,9 @@ export interface ChangesEntry {
   fetchedAt?: number;
   /** Why the last fetch failed, while `status` is `failed`. */
   error?: string;
+  /** `result` is from before a restore of the thread's working copy: it is not shown as current,
+   * and the next good answer clears it. */
+  stale?: true;
 }
 
 /** While a turn runs, edit steps that complete ask for the changes at most this often. */
@@ -55,6 +60,11 @@ export interface ChangesController {
   observe(env: Envelope, before: ChangesSlice): void;
   /** Runs what `observe` noted. Call once the batch's state is set. */
   flush(): void;
+  /** The working copy was restored (or a restore stopped part way): the last answer is stale, and
+   * read again now when the panel is in view. An answer still on its way is dropped. */
+  invalidate(threadId: string): void;
+  /** A resync set the state: threads whose `restore` changed against `before` are invalidated. */
+  resynced(before: ChangesSlice): void;
   /** A thread was removed: drop its timers and ignore its late answers. */
   forget(threadId: string): void;
   /** The store stopped: timers end and answers still on their way are dropped. */
@@ -70,6 +80,14 @@ function threadBefore(before: ChangesSlice, id: string): Thread | undefined {
     before.threads.find((thread) => thread.id === id) ??
     (before.openThread?.id === id ? before.openThread.thread : undefined)
   );
+}
+
+/** Whether a thread's last restore appeared, changed or went between two versions of it. */
+function restoreMoved(before: Thread, after: Thread): boolean {
+  const a = before.restore;
+  const b = after.restore;
+  if (!a || !b) return a !== b;
+  return a.turn !== b.turn || a.at !== b.at || a.partial !== b.partial;
 }
 
 export function createChangesController<S extends ChangesSlice>({
@@ -93,7 +111,9 @@ export function createChangesController<S extends ChangesSlice>({
   const again = new Set<string>();
   /** Bumped when a thread is forgotten, so a late answer for it is dropped. */
   const generations = new Map<string, number>();
-  const noted: Array<{ threadId: string; now: boolean }> = [];
+  /** What `observe` noted: a paced fetch, a fetch now (a turn ended), or a restore. */
+  const noted: Array<{ threadId: string; how: "paced" | "now" | "restore" }> =
+    [];
   /** Bumped by `dispose`, so an answer from before it is dropped. */
   let epoch = 0;
 
@@ -127,6 +147,7 @@ export function createChangesController<S extends ChangesSlice>({
       ...(previous?.result
         ? { result: previous.result, fetchedAt: previous.fetchedAt }
         : {}),
+      ...(previous?.stale ? { stale: true as const } : {}),
       status: "loading",
     });
     const current = () =>
@@ -156,6 +177,7 @@ export function createChangesController<S extends ChangesSlice>({
             ...(last?.result
               ? { result: last.result, fetchedAt: last.fetchedAt }
               : {}),
+            ...(last?.stale ? { stale: true as const } : {}),
             status: "failed",
             error: errorText(error),
           });
@@ -236,12 +258,16 @@ export function createChangesController<S extends ChangesSlice>({
   function observe(env: Envelope, before: ChangesSlice): void {
     if (env.op === "thread-upsert") {
       const prior = threadBefore(before, env.thread.id);
+      if (prior && restoreMoved(prior, env.thread)) {
+        noted.push({ threadId: env.thread.id, how: "restore" });
+        return;
+      }
       if (
         prior &&
         isActiveThreadState(prior.state) &&
         !isActiveThreadState(env.thread.state)
       ) {
-        noted.push({ threadId: env.thread.id, now: true });
+        noted.push({ threadId: env.thread.id, how: "now" });
       }
       return;
     }
@@ -260,14 +286,42 @@ export function createChangesController<S extends ChangesSlice>({
         ? before.openThread.items.find((candidate) => candidate.id === item.id)
         : undefined;
     if (known?.status === "completed") return;
-    noted.push({ threadId: item.threadId, now: false });
+    noted.push({ threadId: item.threadId, how: "paced" });
   }
 
   function flush(): void {
     const work = noted.splice(0);
-    for (const { threadId, now } of work) {
-      if (now) promptly(threadId);
+    for (const { threadId, how } of work) {
+      if (how === "restore") invalidate(threadId);
+      else if (how === "now") promptly(threadId);
       else paced(threadId);
+    }
+  }
+
+  function invalidate(threadId: string): void {
+    // An answer on its way may have read the copy before the restore: it is dropped.
+    generations.set(threadId, (generations.get(threadId) ?? 0) + 1);
+    inflight.delete(threadId);
+    again.delete(threadId);
+    cancelTimer(threadId);
+    const entry = getState().changes[threadId];
+    if (entry) {
+      putEntry(threadId, {
+        ...entry,
+        ...(entry.result ? { stale: true as const } : {}),
+        // Nothing is on its way any more.
+        status: entry.status === "loading" ? "idle" : entry.status,
+      });
+    }
+    if (live() && inView(threadId)) quietLoad(threadId);
+  }
+
+  function resynced(before: ChangesSlice): void {
+    const state = getState();
+    for (const threadId of Object.keys(state.changes)) {
+      const prior = threadBefore(before, threadId);
+      const now = threadBefore(state, threadId);
+      if (prior && now && restoreMoved(prior, now)) invalidate(threadId);
     }
   }
 
@@ -293,6 +347,8 @@ export function createChangesController<S extends ChangesSlice>({
     threadOpened,
     observe,
     flush,
+    invalidate,
+    resynced,
     forget,
     dispose,
   };

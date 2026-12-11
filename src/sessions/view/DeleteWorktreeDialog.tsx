@@ -26,8 +26,9 @@ const errorText = (error: unknown) =>
 
 /**
  * Asks before a thread's working copy is deleted (desktop only). It looks at the copy first
- * (`worktree.inspect`): its folder and branch, the uncommitted changes that would be lost, and
- * whether the branch stays. Delete sends back what it looked at (`worktree.remove` with the
+ * (`worktree.inspect`): its folder and branch, the uncommitted changes that would be lost, the
+ * ignored files that go too, the commits on no branch that would be lost (a warning), and whether
+ * the branch stays. Delete sends back what it looked at (`worktree.remove` with the
  * fingerprint); when the copy changed since, the engine refuses, the dialog says so and looks
  * again. The thread stays, with its history.
  */
@@ -181,9 +182,12 @@ export function DeleteWorktreeDialog({
             {look.worktree.exists && look.worktree.changed > 0 && (
               <div data-slot="delete-worktree-changes" className="min-w-0">
                 <p>
-                  {t("sessions.worktree.changesLost", {
-                    count: look.worktree.changed,
-                  })}
+                  {t(
+                    look.worktree.changedMore
+                      ? "sessions.worktree.changesLostMore"
+                      : "sessions.worktree.changesLost",
+                    { count: look.worktree.changed },
+                  )}
                 </p>
                 <ul
                   data-slot="delete-worktree-files"
@@ -208,6 +212,26 @@ export function DeleteWorktreeDialog({
                   </p>
                 )}
               </div>
+            )}
+            {look.worktree.exists && look.worktree.ignored > 0 && (
+              <p data-slot="delete-worktree-ignored">
+                {t(
+                  look.worktree.ignoredMore
+                    ? "sessions.worktree.ignoredDeletedMore"
+                    : "sessions.worktree.ignoredDeleted",
+                  { count: look.worktree.ignored },
+                )}
+              </p>
+            )}
+            {look.worktree.exists && look.worktree.lostCommits > 0 && (
+              <p
+                data-slot="delete-worktree-lost-commits"
+                className="break-words text-crit"
+              >
+                {t("sessions.worktree.lostCommits", {
+                  count: look.worktree.lostCommits,
+                })}
+              </p>
             )}
             <p data-slot="delete-worktree-branch-fate">
               {look.worktree.keepsBranch

@@ -376,7 +376,12 @@ export function createSessionsStore(
     answerApproval,
     answerQuestion,
     removeQueued,
-  } = createThreadActions({ client, view, setState });
+  } = createThreadActions({
+    client,
+    view,
+    setState,
+    restored: (threadId) => changes.invalidate(threadId),
+  });
 
   const external = createExternalController({
     client,

@@ -16,6 +16,7 @@ import type { SessionsClient } from "../client/types";
 import { deleteThreadComments } from "../lib/comment-store";
 import { deleteDraft, newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
+import { RESTORE_SENTENCES } from "../lib/restore";
 import type { StateView } from "./run";
 import type { SessionsState } from "./store";
 
@@ -23,10 +24,14 @@ export function createThreadActions({
   client,
   view,
   setState,
+  restored,
 }: {
   client: SessionsClient;
   view: StateView;
   setState: (next: SessionsState) => void;
+  /** The thread's working copy was restored, or a restore stopped part way: what Changes last
+   * read of it is from before. */
+  restored?: (threadId: string) => void;
 }) {
   async function addProject(path: string): Promise<Project> {
     const { project } = await client.call("project.add", { path });
@@ -150,13 +155,21 @@ export function createThreadActions({
     fingerprint: string,
     turn?: number,
   ): Promise<Thread> {
-    const { thread } = await client.call(
-      "restore.apply",
-      turn === undefined
-        ? { threadId, fingerprint }
-        : { threadId, turn, fingerprint },
-    );
-    return thread;
+    try {
+      const { thread } = await client.call(
+        "restore.apply",
+        turn === undefined
+          ? { threadId, fingerprint }
+          : { threadId, turn, fingerprint },
+      );
+      restored?.(threadId);
+      return thread;
+    } catch (failure) {
+      // T7: it stopped part way, so the copy changed too.
+      const message = failure instanceof Error ? failure.message : "";
+      if (message.trim() === RESTORE_SENTENCES.T7) restored?.(threadId);
+      throw failure;
+    }
   }
 
   async function answerApproval(
