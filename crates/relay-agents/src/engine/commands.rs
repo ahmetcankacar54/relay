@@ -51,8 +51,8 @@ pub(super) struct CommandsBook {
     every: Duration,
     backoff_max: Duration,
     /// By thread, how many holds keep its turns from starting now: each `thread.stopCommands`
-    /// that ends its commands, and each `worktree.remove` that deletes its working copy
-    /// ([`Ending`]).
+    /// that ends its commands, each `worktree.remove` that deletes its working copy, and each
+    /// `restore.apply` that restores it ([`Ending`]).
     ending: HashMap<String, usize>,
 }
 
@@ -140,8 +140,8 @@ struct CommandsRead {
 }
 
 /// Keeps turns of a thread from starting while it lives ([`Ending::hold`]), and lets them start
-/// again once dropped: while `thread.stopCommands` ends its commands, or `worktree.remove`
-/// deletes its working copy. Dropped outside the engine's lock.
+/// again once dropped: while `thread.stopCommands` ends its commands, `worktree.remove` deletes
+/// its working copy, or `restore.apply` restores it. Dropped outside the engine's lock.
 pub(super) struct Ending<'a> {
     engine: &'a Engine,
     thread_id: String,

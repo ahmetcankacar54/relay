@@ -160,6 +160,24 @@ pub struct Thread {
     /// turns run there, never in the project's folder. Kept after the copy is deleted, marked so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<ThreadWorktree>,
+    /// The last restore of its working copy (`restore.apply`), while it can be undone: until its
+    /// next turn starts. Absent when there is nothing to undo. Devices receive it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<ThreadRestore>,
+}
+
+/// A restore of a thread's working copy that can be undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRestore {
+    /// The turn the copy was put back to the start of.
+    pub turn: i64,
+    /// When, in Unix ms.
+    pub at: i64,
+    /// The restore stopped part way: the copy is not as it was before `turn`, and only the undo
+    /// puts it back. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// A thread's working copy: a git worktree Relay made for it on a branch of its own.

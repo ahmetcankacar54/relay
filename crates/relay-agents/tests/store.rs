@@ -164,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '11' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '12' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -177,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 11,
-                supported: 10
+                found: 12,
+                supported: 11
             }
         ),
         "unexpected error: {err:?}"
@@ -367,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "10");
+        assert_eq!(found, "11");
     }
 }
 
@@ -417,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(version, "11");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1533,7 +1533,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(version, "11");
     drop(db);
 
     // A turn that starts takes both away, in the same step.
@@ -1769,7 +1769,7 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(version, "11");
 
     // A thread with a working copy keeps it, and where it resolved; only the mark changes it.
     let copy = relay_agents::store::NewWorktree {
@@ -1805,4 +1805,178 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
         store.set_worktree_removed(&ids[0]),
         Err(StoreError::NotFound(_))
     ));
+}
+
+#[test]
+fn a_store_of_version_10_keeps_every_thread_and_none_has_restore_points() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let copy = relay_agents::store::NewWorktree {
+        path: "/copies/p/work".to_owned(),
+        branch: "relay/work".to_owned(),
+        base: "a".repeat(40),
+        real_path: "/private/copies/p/work".to_owned(),
+    };
+    let (project_id, plain, with_copy) = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        let plain = store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Plain"))
+            .unwrap();
+        let with_copy = store
+            .create_thread_in(new_thread(&project.id, Agent::Codex, "Copy"), &copy)
+            .unwrap();
+        (project.id, plain, with_copy)
+    };
+    // As version 10 kept its threads: no restore columns, no restore points.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE restore_points;
+         ALTER TABLE threads DROP COLUMN restore_turn;
+         ALTER TABLE threads DROP COLUMN restore_at;
+         ALTER TABLE threads DROP COLUMN restore_dropped;
+         UPDATE meta SET value = '10' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    let mut kept = store.threads(true).unwrap();
+    kept.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(kept, vec![with_copy.clone(), plain.clone()]);
+    assert!(kept.iter().all(|t| t.restore.is_none()));
+    assert_eq!(
+        store.worktree_real_path(&with_copy.id).unwrap().as_deref(),
+        Some("/private/copies/p/work")
+    );
+    assert!(store.restore_points(&with_copy.id).unwrap().is_empty());
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 0);
+    let version: String = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "11");
+
+    // Points are kept by thread, turn and kind; a second one of the same turn and kind replaces
+    // the first.
+    use relay_agents::restore::{PointKind, PointState};
+    use relay_agents::store::RestorePoint;
+    let point = |turn: i64, kind: PointKind, state: PointState| RestorePoint {
+        thread_id: with_copy.id.clone(),
+        turn,
+        kind,
+        commit: (state == PointState::Made).then(|| format!("{turn:040}")),
+        state,
+        at: 1_750_000_000_000 + turn,
+    };
+    store
+        .save_restore_point(&point(1, PointKind::End, PointState::Failed))
+        .unwrap();
+    store
+        .save_restore_point(&point(1, PointKind::Start, PointState::Made))
+        .unwrap();
+    store
+        .save_restore_point(&point(2, PointKind::Start, PointState::TooLarge))
+        .unwrap();
+    store
+        .save_restore_point(&point(1, PointKind::End, PointState::Made))
+        .unwrap();
+    assert_eq!(
+        store.restore_points(&with_copy.id).unwrap(),
+        vec![
+            point(1, PointKind::Start, PointState::Made),
+            point(1, PointKind::End, PointState::Made),
+            point(2, PointKind::Start, PointState::TooLarge),
+        ]
+    );
+    assert_eq!(
+        store
+            .restore_point(&with_copy.id, 2, PointKind::Start)
+            .unwrap(),
+        Some(point(2, PointKind::Start, PointState::TooLarge))
+    );
+    assert_eq!(
+        store
+            .restore_point(&with_copy.id, 2, PointKind::End)
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.save_restore_point(&RestorePoint {
+            thread_id: "nope".to_owned(),
+            ..point(1, PointKind::Start, PointState::Made)
+        }),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Old ones are let go of, and remembered as let go of.
+    assert_eq!(store.drop_restore_points(&with_copy.id, 1).unwrap(), 2);
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 1);
+    assert_eq!(store.drop_restore_points(&with_copy.id, 0).unwrap(), 0);
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 1);
+
+    // The restore that can be undone is kept apart from the rest of the thread.
+    let partial = relay_agents::model::ThreadRestore {
+        turn: 2,
+        at: 1_750_000_000_400,
+        partial: true,
+    };
+    assert_eq!(
+        store
+            .set_thread_restore(&with_copy.id, Some(partial))
+            .unwrap()
+            .restore,
+        Some(partial)
+    );
+    let restore = relay_agents::model::ThreadRestore {
+        turn: 2,
+        at: 1_750_000_000_500,
+        partial: false,
+    };
+    let restored = store
+        .set_thread_restore(&with_copy.id, Some(restore))
+        .unwrap();
+    assert_eq!(restored.restore, Some(restore));
+    let mut renamed = restored.clone();
+    renamed.title = "Renamed".to_owned();
+    renamed.restore = None;
+    assert_eq!(store.save_thread(&renamed).unwrap().restore, Some(restore));
+    assert_eq!(
+        store
+            .set_thread_restore(&with_copy.id, None)
+            .unwrap()
+            .restore,
+        None
+    );
+    store
+        .set_thread_restore(&with_copy.id, Some(restore))
+        .unwrap();
+
+    // Deleting the copy lets go of its points and of the restore.
+    let marked = store.set_worktree_removed(&with_copy.id).unwrap();
+    assert!(marked.worktree.unwrap().removed);
+    assert_eq!(marked.restore, None);
+    assert!(store.restore_points(&with_copy.id).unwrap().is_empty());
+
+    // Removing a thread removes its points.
+    let other = store
+        .create_thread_in(new_thread(&project_id, Agent::Codex, "Other"), &copy)
+        .unwrap();
+    store
+        .save_restore_point(&RestorePoint {
+            thread_id: other.id.clone(),
+            ..point(1, PointKind::Start, PointState::Made)
+        })
+        .unwrap();
+    store.remove_thread(&other.id).unwrap();
+    let left: i64 = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM restore_points", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

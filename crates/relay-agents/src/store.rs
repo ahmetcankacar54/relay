@@ -18,13 +18,14 @@ use rusqlite::{
 
 use crate::model::{
     AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
-    Project, Thread, ThreadState, ThreadWorktree, TurnOptions, new_id,
+    Project, Thread, ThreadRestore, ThreadState, ThreadWorktree, TurnOptions, new_id,
 };
+use crate::restore::{PointKind, PointState};
 use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -40,6 +41,7 @@ const MIGRATIONS: &[Migration] = &[
     (8, migrate_v8),
     (9, migrate_v9),
     (10, migrate_v10),
+    (11, migrate_v11),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +121,20 @@ pub struct NewWorktree {
     pub base: String,
     /// Where its folder resolved once made, every link followed.
     pub real_path: String,
+}
+
+/// A restore point of a thread's working copy, as the store keeps it beside its ref
+/// ([`crate::restore`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorePoint {
+    pub thread_id: String,
+    pub turn: i64,
+    pub kind: PointKind,
+    /// The commit `C`, when it was made.
+    pub commit: Option<String>,
+    pub state: PointState,
+    /// When it was made or given up on, Unix ms.
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -615,14 +631,137 @@ impl Store {
         })
     }
 
-    /// Marks thread `id`'s working copy as deleted ([`ThreadWorktree::removed`]); nothing else of
-    /// the thread changes. [`Store::save_thread`] never changes its working copy.
+    /// Marks thread `id`'s working copy as deleted ([`ThreadWorktree::removed`]), and lets go of
+    /// its restore points and of a restore that could be undone ([`Thread::restore`]): they were
+    /// of the copy. Nothing else of the thread changes. [`Store::save_thread`] never changes its
+    /// working copy.
     pub fn set_worktree_removed(&self, id: &str) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             let changed = tx.execute(
-                "UPDATE threads SET worktree_removed = 1
+                "UPDATE threads SET worktree_removed = 1, restore_turn = NULL, restore_at = NULL,
+                        restore_partial = NULL
                  WHERE id = ?1 AND worktree_path IS NOT NULL",
                 [id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            tx.execute("DELETE FROM restore_points WHERE thread_id = ?1", [id])?;
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Keeps `point` for its thread and turn, in place of one kept before for the same turn and
+    /// kind.
+    pub fn save_restore_point(&self, point: &RestorePoint) -> Result<(), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, &point.thread_id)?;
+            tx.execute(
+                "INSERT INTO restore_points (thread_id, turn, kind, commit_id, state, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(thread_id, turn, kind) DO UPDATE SET
+                     commit_id = excluded.commit_id, state = excluded.state, at = excluded.at",
+                params![
+                    point.thread_id,
+                    point.turn,
+                    point.kind.as_str(),
+                    point.commit,
+                    point.state.as_str(),
+                    point.at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Thread `thread_id`'s point of `turn`, when one is kept.
+    pub fn restore_point(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        kind: PointKind,
+    ) -> Result<Option<RestorePoint>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT thread_id, turn, kind, commit_id, state, at FROM restore_points
+                 WHERE thread_id = ?1 AND turn = ?2 AND kind = ?3",
+            )?;
+            let mut rows = stmt.query(params![thread_id, turn, kind.as_str()])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row_to_restore_point(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Every point kept of thread `thread_id`, by turn, each turn's start first.
+    pub fn restore_points(&self, thread_id: &str) -> Result<Vec<RestorePoint>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT thread_id, turn, kind, commit_id, state, at FROM restore_points
+                 WHERE thread_id = ?1
+                 ORDER BY turn, CASE kind WHEN 'start' THEN 0 ELSE 1 END",
+            )?;
+            let mut rows = stmt.query([thread_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_restore_point(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lets go of thread `thread_id`'s points of every turn up to `upto` (their refs were deleted)
+    /// and remembers that turns up to it had theirs let go of when they got old
+    /// ([`Store::restore_dropped`]); how many were let go of.
+    pub fn drop_restore_points(&self, thread_id: &str, upto: i64) -> Result<usize, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, thread_id)?;
+            let dropped = tx.execute(
+                "DELETE FROM restore_points WHERE thread_id = ?1 AND turn <= ?2",
+                params![thread_id, upto],
+            )?;
+            tx.execute(
+                "UPDATE threads SET restore_dropped = MAX(COALESCE(restore_dropped, 0), ?2)
+                 WHERE id = ?1",
+                params![thread_id, upto],
+            )?;
+            Ok(dropped)
+        })
+    }
+
+    /// The newest turn of thread `thread_id` whose points were let go of when they got old; 0
+    /// when none were.
+    pub fn restore_dropped(&self, thread_id: &str) -> Result<i64, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT COALESCE(restore_dropped, 0) FROM threads WHERE id = ?1",
+                [thread_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Keeps the restore of thread `id`'s working copy that can be undone ([`Thread::restore`]);
+    /// `None` clears it. Nothing else of the thread changes; [`Store::save_thread`] never changes
+    /// it, and the start of the thread's next turn clears it ([`Store::start_turn`]).
+    pub fn set_thread_restore(
+        &self,
+        id: &str,
+        restore: Option<ThreadRestore>,
+    ) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET restore_turn = ?2, restore_at = ?3, restore_partial = ?4
+                 WHERE id = ?1",
+                params![
+                    id,
+                    restore.map(|r| r.turn),
+                    restore.map(|r| r.at),
+                    restore.map(|r| r.partial)
+                ],
             )?;
             if changed == 0 {
                 return Err(StoreError::NotFound("thread"));
@@ -736,7 +875,8 @@ impl Store {
                         title, model, effort, access, state, unread, pinned, archived,
                         error_json, turn, created_at, updated_at, not_for_phones,
                         background_commands, continue_at, worktree_path, worktree_branch,
-                        worktree_base, worktree_removed
+                        worktree_base, worktree_removed, restore_turn, restore_at,
+                        restore_partial
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -1034,6 +1174,7 @@ fn insert_thread_tx(
         background_commands: 0,
         continue_at: None,
         worktree: None,
+        restore: None,
     };
     tx.execute(
         "INSERT INTO threads (
@@ -1082,12 +1223,14 @@ impl Store {
         user_message: ItemKind,
     ) -> Result<StartedTurn, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            // A turn that starts ends what waited for the thread: a continuation it had, and the
-            // count of the commands the last turn left (read again when this one ends).
+            // A turn that starts ends what waited for the thread: a continuation it had, the
+            // count of the commands the last turn left (read again when this one ends), and the
+            // undo of the last restore of its working copy.
             tx.execute(
                 "UPDATE threads
                  SET continue_at = NULL, continue_by = NULL, continue_message = NULL,
-                     continue_retry = NULL, continue_full = NULL, background_commands = 0
+                     continue_retry = NULL, continue_full = NULL, background_commands = 0,
+                     restore_turn = NULL, restore_at = NULL, restore_partial = NULL
                  WHERE id = ?1",
                 [&thread.id],
             )?;
@@ -2215,6 +2358,43 @@ fn migrate_v10(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 11: restore points of a thread's working copy (`restore_points`: thread, turn, start
+/// or end, the commit when made, what became of it, and when), deleted with their thread; and on
+/// the thread, the restore that can be undone (`restore_turn`, `restore_at`, and
+/// `restore_partial` when it stopped part way) and the newest turn
+/// whose points were let go of when they got old (`restore_dropped`). No earlier thread has any;
+/// every row is kept.
+fn migrate_v11(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("restore_turn", "INTEGER"),
+        ("restore_at", "INTEGER"),
+        ("restore_partial", "INTEGER"),
+        ("restore_dropped", "INTEGER"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS restore_points (
+             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+             turn      INTEGER NOT NULL,
+             kind      TEXT NOT NULL,
+             commit_id TEXT,
+             state     TEXT NOT NULL,
+             at        INTEGER NOT NULL,
+             PRIMARY KEY (thread_id, turn, kind)
+         );",
+    )?;
+    Ok(())
+}
+
 /// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
 /// folder.
 pub fn real_folder(path: &Path) -> Option<String> {
@@ -2547,7 +2727,7 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
                 title, model, effort, access, state, unread, pinned, archived,
                 error_json, turn, created_at, updated_at, not_for_phones,
                 background_commands, continue_at, worktree_path, worktree_branch,
-                worktree_base, worktree_removed
+                worktree_base, worktree_removed, restore_turn, restore_at, restore_partial
          FROM threads
          WHERE id = ?1",
     )?;
@@ -2583,6 +2763,17 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         }),
         None => None,
     };
+    let restore = match (
+        row.get::<_, Option<i64>>(25)?,
+        row.get::<_, Option<i64>>(26)?,
+    ) {
+        (Some(turn), Some(at)) => Some(ThreadRestore {
+            turn,
+            at,
+            partial: row.get::<_, Option<bool>>(27)?.unwrap_or(false),
+        }),
+        _ => None,
+    };
 
     Ok(Thread {
         id: row.get(0)?,
@@ -2607,6 +2798,22 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         background_commands: u32::try_from(row.get::<_, i64>(19)?.max(0)).unwrap_or(u32::MAX),
         continue_at: row.get(20)?,
         worktree,
+        restore,
+    })
+}
+
+fn row_to_restore_point(row: &Row<'_>) -> Result<RestorePoint, StoreError> {
+    let kind: String = row.get(2)?;
+    let state: String = row.get(4)?;
+    Ok(RestorePoint {
+        thread_id: row.get(0)?,
+        turn: row.get(1)?,
+        kind: PointKind::parse(&kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("unknown restore point kind: {kind}")))?,
+        commit: row.get(3)?,
+        state: PointState::parse(&state)
+            .ok_or_else(|| StoreError::Corrupt(format!("unknown restore point state: {state}")))?,
+        at: row.get(5)?,
     })
 }
 

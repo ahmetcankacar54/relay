@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::env::Env;
 use crate::model::{Caller, Project, Thread, ThreadWorktree};
+use crate::restore;
 use crate::store::{NewThread, NewWorktree, real_folder};
 use crate::worktrees::{
     self, Base, COPIES_FOLDER_TEXT, COPY_BUSY_TEXT, COPY_CHANGED_TEXT, COPY_DELETED_TEXT,
@@ -323,7 +324,8 @@ impl Engine {
     /// runs or stops, or while commands its turns left running are known ([`COPY_BUSY_TEXT`]);
     /// when the copy changed since ([`COPY_CHANGED_TEXT`], nothing is deleted); and when git
     /// fails ([`NOT_DELETED_TEXT`], the thread is not marked). While git works no turn of the
-    /// thread starts. The thread stays, with its history.
+    /// thread starts. The thread stays, with its history; the restore points of the copy go with
+    /// it ([`crate::restore`]).
     pub(crate) fn worktree_remove_for(
         &self,
         caller: &Caller,
@@ -359,6 +361,13 @@ impl Engine {
         // told: the fingerprint says both are as shown.
         worktrees::remove(&copy, fresh.changed > 0, fresh.keeps_branch, env)
             .map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        // The copy is gone: so are its restore points, refs and rows (the rows with the mark
+        // below). Refs that could not be deleted are only logged; the deletion still counts.
+        if !restore::delete_points(&project, thread_id, None, env) {
+            eprintln!(
+                "Relay deleted a working copy but could not delete its restore points (refs/relay/{thread_id}/)."
+            );
+        }
         let saved = {
             let mut core = self.lock_core();
             let saved = core

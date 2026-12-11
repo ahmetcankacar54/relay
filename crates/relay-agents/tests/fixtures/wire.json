@@ -128,6 +128,11 @@
       "branch": "relay/refactor-store",
       "base": "0123456789abcdef0123456789abcdef01234567",
       "removed": true
+    },
+    "restore": {
+      "turn": 2,
+      "at": 1750000008000,
+      "partial": true
     }
   },
   "threadMinimal": {
@@ -681,6 +686,11 @@
           "branch": "relay/refactor-store",
           "base": "0123456789abcdef0123456789abcdef01234567",
           "removed": true
+        },
+        "restore": {
+          "turn": 2,
+          "at": 1750000008000,
+          "partial": true
         }
       }
     },
@@ -849,6 +859,11 @@
           "branch": "relay/refactor-store",
           "base": "0123456789abcdef0123456789abcdef01234567",
           "removed": true
+        },
+        "restore": {
+          "turn": 2,
+          "at": 1750000008000,
+          "partial": true
         }
       }
     },
@@ -1225,6 +1240,11 @@
         "branch": "relay/refactor-store",
         "base": "0123456789abcdef0123456789abcdef01234567",
         "removed": true
+      },
+      "restore": {
+        "turn": 2,
+        "at": 1750000008000,
+        "partial": true
       }
     },
     "items": [

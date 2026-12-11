@@ -509,6 +509,21 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
             json!({ "threadId": thread, "fingerprint": "f" }),
             Expect::Forbidden,
         ),
+        // So are their restores.
+        "restore.preview" => vec![
+            (json!({ "threadId": thread }), Expect::Forbidden),
+            (json!({ "threadId": thread, "turn": 1 }), Expect::Forbidden),
+        ],
+        "restore.apply" => vec![
+            (
+                json!({ "threadId": thread, "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+            (
+                json!({ "threadId": thread, "turn": 1, "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+        ],
         other => panic!("the walk has no case for {other}: add one"),
     }
 }

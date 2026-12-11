@@ -16,6 +16,7 @@ mod messages;
 mod old_remote;
 mod phone;
 mod projects;
+mod restore;
 mod subscriptions;
 mod threads;
 mod turns;
@@ -371,6 +372,11 @@ struct Core {
     /// By thread, the time (Unix ms) it continues by itself ([`continuation`]), as the store
     /// keeps it; checked against the store when it comes.
     continuations: HashMap<String, i64>,
+    /// By thread, how many of its restore points are being made now ([`restore`]): it cannot be
+    /// restored meanwhile.
+    making_points: HashMap<String, usize>,
+    /// How long restore points are kept ([`Engine::set_restore_keep`]).
+    restore_keep: restore::Keep,
 }
 
 impl Core {
@@ -432,6 +438,8 @@ impl Core {
             limits: LimitsBook::new(timer),
             commands: CommandsBook::default(),
             continuations,
+            making_points: HashMap::new(),
+            restore_keep: restore::Keep::default(),
         }
     }
 

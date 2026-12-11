@@ -18,6 +18,7 @@ use crate::model::{
     AccessMode, AccountInfo, Agent, ApprovalChoice, Attachment, Caller, Capabilities, Cursor, Item,
     Limits, Message, Model, Project, Thread, TurnOptions,
 };
+use crate::restore::{Change, MAX_PATHS_SHOWN, RESTORE_DESKTOP_ONLY_TEXT};
 use crate::search::{MAX_QUERY_CHARS, SEARCH_LIMIT};
 use crate::store::{MessageHit, StoreError};
 use crate::worktrees::DESKTOP_ONLY_TEXT;
@@ -300,6 +301,74 @@ pub struct WorktreeState {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeInspectAnswer {
     pub worktree: WorktreeState,
+}
+
+/// `restore.preview`: without `turn`, the undo of the last restore.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePreviewParams {
+    thread_id: String,
+    #[serde(default)]
+    turn: Option<i64>,
+}
+
+/// `restore.apply`: `turn` as in the preview, and the preview's fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreApplyParams {
+    thread_id: String,
+    #[serde(default)]
+    turn: Option<i64>,
+    fingerprint: String,
+}
+
+/// What a restore does to one path, from the copy as it is now to the point it puts back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreChange {
+    /// The file comes back.
+    Back,
+    /// Its content or mode goes back.
+    Changed,
+    /// The file is deleted: the point does not have it.
+    Gone,
+}
+
+/// One path a restore changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePath {
+    pub path: String,
+    pub change: RestoreChange,
+    /// It was also changed outside the agent since its last turn. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+}
+
+/// What a restore would do now, as `restore.preview` answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePreview {
+    /// The turn as asked; absent for the undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// The first 500 paths it changes.
+    pub paths: Vec<RestorePath>,
+    /// The paths beyond those, not listed.
+    pub more: usize,
+    /// What is staged changes too.
+    pub staged: bool,
+    /// The turns after `turn` whose changes it also undoes; 0 for the undo.
+    pub later_turns: i64,
+    /// What `restore.apply` must be given: it changes nothing when the copy changed since.
+    pub fingerprint: String,
+}
+
+/// The answer to `restore.preview`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePreviewAnswer {
+    pub preview: RestorePreview,
 }
 
 #[derive(Serialize)]
@@ -607,6 +676,8 @@ pub const METHODS: &[&str] = &[
     "worktree.base",
     "worktree.inspect",
     "worktree.remove",
+    "restore.preview",
+    "restore.apply",
 ];
 
 impl Engine {
@@ -1033,6 +1104,50 @@ impl Engine {
                 let env: Env = std::env::vars().collect();
                 let thread = self
                     .worktree_remove_for(caller, &p.thread_id, &p.fingerprint, &env)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "restore.preview" => {
+                // A device is refused before anything else is checked.
+                require_desktop(caller, RESTORE_DESKTOP_ONLY_TEXT)?;
+                let p: RestorePreviewParams = parse_params(method, params)?;
+                // git runs outside the engine's lock.
+                let env: Env = std::env::vars().collect();
+                let found = self
+                    .restore_preview_for(caller, &p.thread_id, p.turn, &env)
+                    .map_err(map_engine_err)?;
+                let all = found.preview.paths;
+                let more = all.len().saturating_sub(MAX_PATHS_SHOWN);
+                let paths = all
+                    .into_iter()
+                    .take(MAX_PATHS_SHOWN)
+                    .map(|path| RestorePath {
+                        path: path.path,
+                        change: match path.change {
+                            Change::Back => RestoreChange::Back,
+                            Change::Changed => RestoreChange::Changed,
+                            Change::Gone => RestoreChange::Gone,
+                        },
+                        outside: path.outside,
+                    })
+                    .collect();
+                to_json(RestorePreviewAnswer {
+                    preview: RestorePreview {
+                        turn: found.turn,
+                        paths,
+                        more,
+                        staged: found.preview.staged,
+                        later_turns: found.later_turns,
+                        fingerprint: found.preview.fingerprint,
+                    },
+                })
+            }
+            "restore.apply" => {
+                require_desktop(caller, RESTORE_DESKTOP_ONLY_TEXT)?;
+                let p: RestoreApplyParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let thread = self
+                    .restore_apply_for(caller, &p.thread_id, p.turn, &p.fingerprint, &env)
                     .map_err(map_engine_err)?;
                 to_json(ThreadAnswer { thread })
             }
