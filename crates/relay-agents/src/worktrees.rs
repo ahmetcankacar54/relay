@@ -14,8 +14,8 @@
 //!
 //! Nothing here holds the engine's lock: the engine calls in only once it has let go of it.
 
-use std::ffi::OsString;
-use std::io::Read;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -450,7 +450,7 @@ fn names_filter(line: &str) -> bool {
 const FILTER_PATTERN: &str = "(^|[[:space:]])filter=";
 
 /// The full id at the start of git's output, when it is one.
-fn full_id(out: &[u8]) -> Option<String> {
+pub(crate) fn full_id(out: &[u8]) -> Option<String> {
     let id = String::from_utf8_lossy(out).trim().to_owned();
     is_full_id(&id).then_some(id)
 }
@@ -494,7 +494,7 @@ fn status_entries(bytes: &[u8]) -> (usize, Vec<String>) {
 }
 
 /// How one git call ended.
-enum Ran {
+pub(crate) enum Ran {
     /// It ended by itself with this code, having printed this.
     Ended(i32, Vec<u8>),
     /// It printed more than was wanted: this much was kept, and it was ended.
@@ -507,7 +507,7 @@ enum Ran {
 
 impl Ran {
     /// The refusal for a call that did not end as wanted.
-    fn refusal(&self) -> Refusal {
+    pub(crate) fn refusal(&self) -> Refusal {
         match self {
             Ran::Late => Refusal::TooLong,
             _ => Refusal::Failed,
@@ -516,9 +516,10 @@ impl Ran {
 }
 
 /// git on one repository, as every call here runs it (see the module): its git folder named
-/// outright, its work tree the project's folder, one deadline for the whole operation, and on
-/// each command line the settings that keep the owner's programs from running.
-struct Git {
+/// outright, its work tree the folder it was opened on, one deadline for the whole operation, and
+/// on each command line the settings that keep the owner's programs from running. Restore points
+/// ([`crate::restore`]) run through it too.
+pub(crate) struct Git {
     exe: PathBuf,
     env: Env,
     /// The project's folder.
@@ -542,7 +543,7 @@ const GUARDS: &[&str] = &[
 
 impl Git {
     /// git on the repository of `folder` ([`repository`]), with `deadline` for the operation.
-    fn open(folder: &Path, env: &Env, deadline: Instant) -> Result<Git, Refusal> {
+    pub(crate) fn open(folder: &Path, env: &Env, deadline: Instant) -> Result<Git, Refusal> {
         let (git_dir, common) = match repository(folder) {
             Repository::At { git_dir, common } => (git_dir, common),
             Repository::None | Repository::Hidden => return Err(Refusal::NotRepository),
@@ -688,6 +689,17 @@ impl Git {
         Err(Refusal::Failed)
     }
 
+    /// The folder it works in: the work tree every call names.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The git folder every call names: `<common>/worktrees/<id>` for a working copy, whose
+    /// `index` is the copy's own.
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
     /// Whether `reference` exists (a failed read counts as existing, so it is never taken).
     fn has_ref(&self, reference: &str) -> bool {
         !matches!(
@@ -697,7 +709,7 @@ impl Git {
     }
 
     /// The commit `reference` points at, when it can be read.
-    fn tip(&self, reference: &str) -> Option<String> {
+    pub(crate) fn tip(&self, reference: &str) -> Option<String> {
         match self.run(&["rev-parse", "--verify", "--quiet", reference], 256) {
             Ran::Ended(0, out) => full_id(&out),
             _ => None,
@@ -804,14 +816,27 @@ impl Git {
         false
     }
 
-    fn run(&self, args: &[&str], cap: usize) -> Ran {
+    pub(crate) fn run(&self, args: &[&str], cap: usize) -> Ran {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         self.run_os(&args, cap)
     }
 
     /// Runs git with the guards and `args`, reads at most `cap` bytes of what it prints, and ends
     /// it (and all it started) when it prints more or the deadline comes.
-    fn run_os(&self, args: &[OsString], cap: usize) -> Ran {
+    pub(crate) fn run_os(&self, args: &[OsString], cap: usize) -> Ran {
+        self.run_with(args, cap, &[], None)
+    }
+
+    /// [`Git::run_os`] with `extra` added to the environment of this call only (such as
+    /// `GIT_INDEX_FILE`, so git works on an index of Relay's own), and with `input` written to
+    /// its standard input when given (closed at once otherwise).
+    pub(crate) fn run_with(
+        &self,
+        args: &[OsString],
+        cap: usize,
+        extra: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+    ) -> Ran {
         let Some(left) = self
             .deadline
             .checked_duration_since(Instant::now())
@@ -833,7 +858,12 @@ impl Git {
             .current_dir(&self.folder)
             .env_clear()
             .envs(&self.env)
-            .stdin(Stdio::null())
+            .envs(extra.iter().copied())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         // In a group of its own, so whatever git starts ends with it.
@@ -849,6 +879,14 @@ impl Git {
             end_group(&mut child);
             return Ran::Failed;
         };
+        // Written on a thread of its own, so a git that prints before it has read everything
+        // never waits on Relay; the pipe closes once all of it is written (or git is ended).
+        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();

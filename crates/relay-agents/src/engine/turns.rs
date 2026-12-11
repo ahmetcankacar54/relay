@@ -481,10 +481,32 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
             thread_id: thread_id.clone(),
             token,
         };
-        let end = provider.run_turn(&request, &sink, &stop);
+        // A thread with a live working copy gets a restore point before its agent runs and one
+        // after: in the copy's folder as checked when the turn started, outside the engine's lock.
+        let copy = request
+            .thread
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| !worktree.removed)
+            .then(|| (request.folder.clone(), request.thread.turn));
+        if let Some((folder, turn)) = &copy
+            && let Some(engine) = engine.upgrade()
+        {
+            engine.restore_point_at_start(&thread_id, token, *turn, folder);
+        }
+        // Stop pressed while the start point was made: the agent never runs.
+        let ran = copy.is_none() || !stop.is_set();
+        let end = if ran {
+            provider.run_turn(&request, &sink, &stop)
+        } else {
+            TurnEnd::Interrupted
+        };
         drop(request);
         guard.armed = None;
         if let Some(engine) = engine.upgrade() {
+            if ran && let Some((folder, turn)) = &copy {
+                engine.restore_point_at_end(&thread_id, token, *turn, folder);
+            }
             engine.finish_turn(&thread_id, token, end);
         }
     });

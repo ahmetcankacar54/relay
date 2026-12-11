@@ -561,6 +561,7 @@ mod tests {
             background_commands: 0,
             continue_at: None,
             worktree: None,
+            restore: None,
         }
     }
 
