@@ -25,6 +25,7 @@ import { engineText } from "../lib/engine-text";
 import {
   filterPalette,
   nextWaitingThreadId,
+  paletteFolderEntries,
   paletteSessions,
 } from "../lib/palette";
 import { useSessions, useSessionsStore } from "../store";
@@ -237,21 +238,20 @@ export function CommandPalette({
     }
     const openFolder = client.openFolder?.bind(client);
     if (thread && project && openFolder) {
-      const reveal = (how: SessionFolderApp) => () => {
-        openFolder(project.id, how).catch((error: unknown) =>
+      // The thread's working copy when it has one (the app opens it by the thread's id), else
+      // the project's folder.
+      const reveal = (how: SessionFolderApp, threadId?: string) => () => {
+        const opening =
+          threadId === undefined
+            ? openFolder(project.id, how)
+            : openFolder(project.id, how, threadId);
+        opening.catch((error: unknown) =>
           setNotice({ kind: "error", message: messageOf(error) }),
         );
       };
-      label(
-        "finder",
-        mac
-          ? t("sessions.palette.openInFinder")
-          : t("sessions.palette.openInFileManager"),
-        { run: reveal("finder") },
-      );
-      if (terminal) {
-        label("terminal", t("sessions.palette.openInTerminal"), {
-          run: reveal("terminal"),
+      for (const entry of paletteFolderEntries(thread, { mac, terminal })) {
+        label(entry.key, t(entry.label), {
+          run: reveal(entry.how, entry.threadId),
         });
       }
     }

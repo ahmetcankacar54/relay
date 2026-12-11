@@ -8,8 +8,9 @@
 // here, or the page shows the new one as it is until it does.
 
 import type { Agent, Item } from "../../../shared/sessions";
-import type { T } from "@/data/i18n";
+import type { MessageId, T } from "@/data/i18n";
 import { megabytes, wholeNumber, type ImageRefusal } from "./images";
+import { WORKTREE_SENTENCES, type WorktreeSentenceId } from "./worktree";
 
 /** An image refusal in the page's words. */
 export function imageRefusalText(
@@ -531,7 +532,36 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Terminal can open the folder only on macOS\.$/,
     (_, t) => t("sessions.palette.terminalMacOnly"),
   ],
+  // A session's working copy (R4f contract §5: S1–S16).
+  ...(
+    [
+      ["S1", "sessions.engine.worktreeNotRepository"],
+      ["S2", "sessions.engine.worktreeNoCommit"],
+      ["S3", "sessions.engine.worktreeSubmodules"],
+      ["S4", "sessions.engine.worktreeFilters"],
+      ["S5", "sessions.engine.worktreeFolderInside"],
+      ["S6", "sessions.engine.worktreeNoGit"],
+      ["S7", "sessions.engine.worktreeNotMade"],
+      ["S8", "sessions.engine.worktreeTooLong"],
+      ["S9", "sessions.engine.worktreeUnknownCommit"],
+      ["S10", "sessions.engine.worktreeDeleted"],
+      ["S11", "sessions.engine.worktreeMoved"],
+      ["S12", "sessions.engine.worktreeChanged"],
+      ["S13", "sessions.engine.worktreeBusy"],
+      ["S14", "sessions.engine.worktreeNotDeleted"],
+      ["S15", "sessions.engine.worktreeDesktopOnly"],
+      ["S16", "sessions.engine.worktreeNone"],
+    ] as const satisfies ReadonlyArray<[WorktreeSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(WORKTREE_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
 ];
+
+/** A pattern that matches exactly `sentence`. */
+function exactly(sentence: string): RegExp {
+  return new RegExp(`^${sentence.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+}
 
 /**
  * An engine sentence (a refused call's message or a failed turn's text) in the page's words when

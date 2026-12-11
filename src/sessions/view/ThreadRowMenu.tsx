@@ -8,6 +8,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/data/i18n";
+import { liveWorktree } from "../lib/worktree";
 
 /** Where a row's menu opens: at the pointer for a right click, under the row from the keyboard. */
 export interface RowMenuTarget {
@@ -16,7 +17,8 @@ export interface RowMenuTarget {
   y: number;
 }
 
-export type RowMenuAction = "rename" | "pin" | "unread" | "archive" | "remove";
+export type RowMenuAction =
+  "rename" | "pin" | "unread" | "archive" | "delete-worktree" | "remove";
 
 /**
  * A thread row's menu (right click, Shift+F10 or the menu key): the thread's actions, the same as
@@ -25,12 +27,15 @@ export type RowMenuAction = "rename" | "pin" | "unread" | "archive" | "remove";
 export function ThreadRowMenu({
   target,
   canRename,
+  canDeleteWorktree = false,
   onAction,
   onClose,
 }: {
   target: RowMenuTarget | undefined;
   /** Rename needs the thread's header; absent where the list is shown without one. */
   canRename: boolean;
+  /** The desktop's page: a thread's working copy can be deleted there, never on a device. */
+  canDeleteWorktree?: boolean;
   onAction: (action: RowMenuAction, thread: Thread) => void;
   /** `refocus`: give focus back to the row (not when the action took it elsewhere). */
   onClose: (refocus: boolean) => void;
@@ -50,7 +55,10 @@ export function ThreadRowMenu({
   const thread = shown?.thread;
   const choose = (action: RowMenuAction) => () => {
     if (!thread) return;
-    movedFocusRef.current = action === "rename" || action === "remove";
+    movedFocusRef.current =
+      action === "rename" ||
+      action === "remove" ||
+      action === "delete-worktree";
     onAction(action, thread);
   };
 
@@ -102,6 +110,15 @@ export function ThreadRowMenu({
                 : t("sessions.archive")}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
+            {canDeleteWorktree && liveWorktree(thread) && (
+              <DropdownMenuItem
+                variant="destructive"
+                data-slot="thread-row-delete-worktree"
+                onSelect={choose("delete-worktree")}
+              >
+                {t("sessions.worktree.delete")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem variant="destructive" onSelect={choose("remove")}>
               {t("sessions.remove")}
             </DropdownMenuItem>

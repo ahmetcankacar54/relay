@@ -11,6 +11,7 @@ import {
   WAITING_FULL_ACCESS_REFUSAL,
   WAITING_MESSAGE_CHANGED,
 } from "../lib/full-access";
+import { WORKTREE_SENTENCES } from "../lib/worktree";
 import { accountsFor, capabilitiesFor } from "./demo-agents";
 import {
   DEFAULT_OPEN_LIMIT,
@@ -25,6 +26,7 @@ import {
 import type { DemoRecords } from "./demo-records";
 import { demoOpenPage } from "./demo-search";
 import type { DemoTurns } from "./demo-turn";
+import type { DemoWorktrees } from "./demo-worktree";
 import { SessionsError } from "./types";
 
 // The engine's sentences (engine/commands.rs, engine/continuation.rs).
@@ -39,6 +41,7 @@ export function createDemoThreadCalls(
   s: DemoState,
   records: DemoRecords,
   turns: DemoTurns,
+  worktrees?: DemoWorktrees,
 ) {
   const {
     projects,
@@ -189,6 +192,13 @@ export function createDemoThreadCalls(
             "Access mode is not offered by this agent.",
           );
         }
+        // The copy is made after every other check, so a refused create leaves nothing.
+        if (p.worktree && !worktrees) {
+          throw new SessionsError("invalid", WORKTREE_SENTENCES.S7);
+        }
+        const worktree = p.worktree
+          ? worktrees!.make(p.projectId, p.worktree)
+          : undefined;
         const resolvedAccountName =
           p.accountName ??
           (p.accountId !== undefined
@@ -214,10 +224,12 @@ export function createDemoThreadCalls(
           turn: 0,
           createdAt: now,
           updatedAt: now,
+          ...(worktree ? { worktree } : {}),
         };
         threads.set(thread.id, thread);
         itemsByThread.set(thread.id, []);
         queuedByThread.set(thread.id, []);
+        if (worktree) worktrees?.made(thread.id);
         emit({ op: "thread-upsert", thread });
         return { thread: clone(thread) } as SessionsMethods[M]["result"];
       }
@@ -267,6 +279,10 @@ export function createDemoThreadCalls(
         }
         let thread = threads.get(p.id);
         if (!thread) throw new SessionsError("not-found", "Not found.");
+        // Its working copy was deleted: no turn of it can run (the engine fails it with S10).
+        if (thread.worktree?.removed) {
+          throw new SessionsError("invalid", WORKTREE_SENTENCES.S10);
+        }
 
         const existing = messagesById.get(p.clientMsgId);
         if (existing) {

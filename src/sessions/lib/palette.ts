@@ -1,8 +1,11 @@
 // What the Sessions page's command palette lists: its commands filtered by the typed words, the
-// sessions whose title or project holds them, and the next session that waits for the owner.
+// sessions whose title or project holds them, the next session that waits for the owner, and the
+// open thread's folder (its working copy's, when it has one).
 // Every comparison folds text as the page's search does (`foldForSearch`).
 
 import type { Project, Thread } from "../../../shared/sessions";
+import type { SessionFolderApp } from "../../../shared/types";
+import type { MessageId } from "@/data/i18n";
 import { foldForSearch } from "./search-fold";
 
 /** At most this many sessions show under the commands. */
@@ -81,4 +84,52 @@ export function paletteSessions(
     if (found.length >= max) break;
   }
   return found;
+}
+
+/** A palette entry that opens a folder of the open thread. */
+export interface PaletteFolderEntry {
+  key: "finder" | "terminal";
+  how: SessionFolderApp;
+  /** The entry's words, by catalog id. */
+  label: MessageId;
+  /** Sent with `openFolder`: the app then opens the thread's working copy. */
+  threadId?: string;
+}
+
+/**
+ * The open thread's folder entries: Finder (the file manager off macOS) and, where it opens one,
+ * Terminal. For a thread with a working copy that was not deleted they name the working copy and
+ * carry the thread's id; otherwise they name the project's folder, as before.
+ */
+export function paletteFolderEntries(
+  thread: Pick<Thread, "id" | "worktree">,
+  { mac, terminal }: { mac: boolean; terminal: boolean },
+): PaletteFolderEntry[] {
+  const copy = Boolean(thread.worktree && thread.worktree.removed !== true);
+  const threadId = copy ? { threadId: thread.id } : {};
+  const entries: PaletteFolderEntry[] = [
+    {
+      key: "finder",
+      how: "finder",
+      label: copy
+        ? mac
+          ? "sessions.palette.openWorktreeInFinder"
+          : "sessions.palette.openWorktreeInFileManager"
+        : mac
+          ? "sessions.palette.openInFinder"
+          : "sessions.palette.openInFileManager",
+      ...threadId,
+    },
+  ];
+  if (terminal) {
+    entries.push({
+      key: "terminal",
+      how: "terminal",
+      label: copy
+        ? "sessions.palette.openWorktreeInTerminal"
+        : "sessions.palette.openInTerminal",
+      ...threadId,
+    });
+  }
+  return entries;
 }

@@ -45,9 +45,12 @@ import type {
   SessionsMethods,
   Thread,
   ThreadState,
+  ThreadWorktree,
   ToolKind,
   TurnOptions,
   TurnUsage,
+  WorktreeBase,
+  WorktreeInspection,
 } from "../shared/sessions";
 
 const agentSchema = z.enum(["claude", "codex", "antigravity"]);
@@ -95,6 +98,14 @@ const projectSchema = z.strictObject({
   createdAt: z.number().int(),
 });
 
+// A thread's working copy (R4f contract §1): `removed` is sent only when true.
+const threadWorktreeSchema = z.strictObject({
+  path: z.string(),
+  branch: z.string(),
+  base: z.string(),
+  removed: z.literal(true).optional(),
+});
+
 const threadSchema = z.strictObject({
   id: z.string(),
   projectId: z.string(),
@@ -117,6 +128,7 @@ const threadSchema = z.strictObject({
   notForPhones: z.boolean().optional(),
   backgroundCommands: z.number().int().positive().optional(),
   continueAt: z.number().int().optional(),
+  worktree: threadWorktreeSchema.optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -1355,4 +1367,188 @@ test("a thread carries its commands left running and when it continues, only whe
   assert.throws(() => threadIdParamsSchema.parse({ id: "th-1", full: true }));
   threadAnswerSchema.parse({ thread: full });
   emptyResultSchema.parse({});
+});
+
+// These follow the R4f contract: a session's working copy. The fixture has no samples of them
+// until the engine's side lands; once `wire.json` carries a thread with a working copy, it is
+// parsed by `threadSchema` above.
+const worktreeBaseSchema = z.strictObject({
+  commit: z.string(),
+  short: z.string(),
+  subject: z.string(),
+  branch: z.string().optional(),
+  folder: z.string(),
+});
+const worktreeInspectionSchema = z.strictObject({
+  path: z.string(),
+  branch: z.string(),
+  base: z.string(),
+  exists: z.boolean(),
+  changed: z.number().int().nonnegative(),
+  files: z.array(z.string()).max(20),
+  keepsBranch: z.boolean(),
+  fingerprint: z.string(),
+});
+const worktreeBaseParamsSchema = z.strictObject({ projectId: z.string() });
+const worktreeBaseResultSchema = z.strictObject({ base: worktreeBaseSchema });
+const worktreeInspectParamsSchema = z.strictObject({ threadId: z.string() });
+const worktreeInspectResultSchema = z.strictObject({
+  worktree: worktreeInspectionSchema,
+});
+const worktreeRemoveParamsSchema = z.strictObject({
+  threadId: z.string(),
+  fingerprint: z.string(),
+});
+const threadCreateParamsSchema = z.strictObject({
+  projectId: z.string(),
+  agent: agentSchema,
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  access: accessModeSchema,
+  title: z.string().optional(),
+  worktree: z
+    .strictObject({ base: z.string(), name: z.string().optional() })
+    .optional(),
+});
+
+const r4fParityChecks: [
+  MutuallyAssignable<z.infer<typeof threadWorktreeSchema>, ThreadWorktree>,
+  MutuallyAssignable<z.infer<typeof worktreeBaseSchema>, WorktreeBase>,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectionSchema>,
+    WorktreeInspection
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeBaseParamsSchema>,
+    SessionsMethods["worktree.base"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeBaseResultSchema>,
+    SessionsMethods["worktree.base"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectParamsSchema>,
+    SessionsMethods["worktree.inspect"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectResultSchema>,
+    SessionsMethods["worktree.inspect"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeRemoveParamsSchema>,
+    SessionsMethods["worktree.remove"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["worktree.remove"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadCreateParamsSchema>,
+    SessionsMethods["thread.create"]["params"]
+  >,
+] = [true, true, true, true, true, true, true, true, true, true];
+
+test("a thread's working copy and the three worktree methods match the R4f contract", () => {
+  assert.ok(r4fParityChecks.every(Boolean));
+  const thread = {
+    id: "th-1",
+    projectId: "p-1",
+    agent: "codex",
+    title: "Split the reducer",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: 1_765_200_000_000,
+    updatedAt: 1_765_200_000_000,
+    worktree: {
+      path: "/Users/demo/Relay Worktrees/relay/split-the-reducer",
+      branch: "relay/split-the-reducer",
+      base: "4f9c2e1a7b3d5e8f0a1c2b3d4e5f6a7b8c9d0e1f",
+    },
+  };
+  threadSchema.parse(thread);
+  const removed = threadSchema.parse({
+    ...thread,
+    worktree: { ...thread.worktree, removed: true },
+  });
+  // `removed` is sent only when true.
+  assert.throws(() =>
+    threadSchema.parse({
+      ...thread,
+      worktree: { ...thread.worktree, removed: false },
+    }),
+  );
+  assert.throws(() =>
+    threadSchema.parse({ ...thread, worktree: { path: "/x", branch: "b" } }),
+  );
+
+  worktreeBaseParamsSchema.parse({ projectId: "p-1" });
+  const base = {
+    commit: thread.worktree.base,
+    short: "4f9c2e1",
+    subject: "Show the limits of every account in one row",
+    branch: "main",
+    folder: "/Users/demo/Relay Worktrees/relay",
+  };
+  worktreeBaseResultSchema.parse({ base });
+  // A detached HEAD: no branch.
+  const { branch: _branch, ...detached } = base;
+  worktreeBaseResultSchema.parse({ base: detached });
+  assert.throws(() => worktreeBaseSchema.parse({ ...base, folder: undefined }));
+
+  worktreeInspectParamsSchema.parse({ threadId: "th-1" });
+  worktreeInspectResultSchema.parse({
+    worktree: {
+      path: thread.worktree.path,
+      branch: thread.worktree.branch,
+      base: thread.worktree.base,
+      exists: true,
+      changed: 3,
+      files: ["src/a.ts", "src/b.ts", "notes.md"],
+      keepsBranch: true,
+      fingerprint: "f-1",
+    },
+  });
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({
+      path: "/x",
+      branch: "relay/x",
+      base: "abc",
+      exists: false,
+      changed: 0,
+      files: Array.from({ length: 21 }, (_, i) => `f${i}`),
+      keepsBranch: false,
+      fingerprint: "f",
+    }),
+  );
+
+  worktreeRemoveParamsSchema.parse({ threadId: "th-1", fingerprint: "f-1" });
+  assert.throws(() => worktreeRemoveParamsSchema.parse({ threadId: "th-1" }));
+  threadAnswerSchema.parse({ thread: removed });
+
+  threadCreateParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    access: "edit",
+    worktree: { base: base.commit, name: "split-the-reducer" },
+  });
+  threadCreateParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    access: "edit",
+    worktree: { base: base.commit },
+  });
+  assert.throws(() =>
+    threadCreateParamsSchema.parse({
+      projectId: "p-1",
+      agent: "codex",
+      access: "edit",
+      worktree: { name: "x" },
+    }),
+  );
 });

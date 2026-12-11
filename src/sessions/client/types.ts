@@ -50,9 +50,14 @@ export interface SessionsClient {
    * list or take over sessions started elsewhere, so the page does not offer it there. */
   desktop?: boolean;
   /** Opens a project's folder in Finder (the file manager elsewhere) or, on macOS, Terminal; the
-   * app finds the folder by the project's id. Absent where the page cannot (a phone). A refusal
+   * app finds the folder by the project's id. With `threadId`, a thread whose working copy was not
+   * deleted opens the copy's folder instead. Absent where the page cannot (a phone). A refusal
    * rejects with one plain sentence. */
-  openFolder?(projectId: string, how: SessionFolderApp): Promise<void>;
+  openFolder?(
+    projectId: string,
+    how: SessionFolderApp,
+    threadId?: string,
+  ): Promise<void>;
   /** The app's platform (`diagnostics.platform`): the words and the commands that differ by
    * platform follow it. Absent outside the app, or before it is known. */
   platform?: string;

@@ -14,6 +14,7 @@ import { useI18n } from "@/data/i18n";
 import { engineText } from "../lib/engine-text";
 import { ChangesButton } from "./ChangesButton";
 import { agentLabel } from "./labels";
+import { WorktreeChip } from "./WorktreeParts";
 import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
 
 export interface ThreadHeaderProps {
@@ -37,6 +38,11 @@ export interface ThreadHeaderProps {
    * while the thread's project is open to phones: without it the menu offers neither.
    */
   onTogglePhones?: () => void;
+  /** The home folder, written as `~` in the working copy's folder. */
+  homeDir?: string;
+  /** Asks to delete the thread's working copy. Given only on the desktop and while the copy is
+   * there: without it the menu does not offer it. */
+  onDeleteWorktree?: () => void;
 }
 
 /**
@@ -102,6 +108,8 @@ export function ThreadHeader({
   stoppingCommands = false,
   onStopCommands,
   onTogglePhones,
+  homeDir,
+  onDeleteWorktree,
 }: ThreadHeaderProps) {
   const { t, language } = useI18n();
   const actionsRef = useRef<HTMLButtonElement | null>(null);
@@ -201,6 +209,9 @@ export function ThreadHeader({
             onStop={onStopCommands}
           />
         )}
+        {thread.worktree && (
+          <WorktreeChip worktree={thread.worktree} homeDir={homeDir} />
+        )}
         <ChangesButton threadId={thread.id} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -263,6 +274,15 @@ export function ThreadHeader({
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
+            {onDeleteWorktree && (
+              <DropdownMenuItem
+                variant="destructive"
+                data-slot="thread-delete-worktree"
+                onSelect={onDeleteWorktree}
+              >
+                {t("sessions.worktree.delete")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem variant="destructive" onSelect={onRemove}>
               {t("sessions.remove")}
             </DropdownMenuItem>

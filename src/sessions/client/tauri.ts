@@ -214,9 +214,12 @@ export function createTauriClient(
   if (options?.codexPath) live(client, "codexPath", options.codexPath);
   const openFolder = api.sessionsOpenFolder;
   if (openFolder) {
-    client.openFolder = async (projectId, how) => {
+    client.openFolder = async (projectId, how, threadId) => {
       try {
-        await openFolder(projectId, how);
+        // The thread's id goes only when there is one: the channel takes `[projectId, how]` as
+        // it did before working copies.
+        if (threadId === undefined) await openFolder(projectId, how);
+        else await openFolder(projectId, how, threadId);
       } catch (error) {
         // The app's one plain sentence, without the bridge's prefix.
         throw parseSessionsError(error);

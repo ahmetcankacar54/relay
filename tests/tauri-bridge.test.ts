@@ -73,7 +73,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test("every bridge method has one channel and one kind of call, and the built APIs have exactly those methods", () => {
   const tables = [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].map(Object.keys);
   const methods = tables.flat();
-  assert.equal(methods.length, 146);
+  assert.equal(methods.length, 149);
   assert.equal(new Set(methods).size, methods.length, "a method in two tables");
   for (const channel of [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].flatMap(
     Object.values,
@@ -400,6 +400,54 @@ test("createTauriClient wraps sessionsCall, parses bridged ApiError JSON into Se
   assert.deepEqual(batches, [ops, { resync: true }]);
   off();
   await flush();
+  clearMocks();
+});
+
+test("the working copies' folder goes through its three channels, and the open-folder channel carries a thread's id only when there is one", async () => {
+  const fake = fakeTauri((_cmd, args) => {
+    if (args.channel === "relay:sessions-worktree-folder")
+      return { path: "/Users/demo/Relay Worktrees", chosen: false };
+    if (args.channel === "relay:sessions-set-worktree-folder")
+      return (args.args as unknown[])[0] === null
+        ? { saved: true }
+        : { saved: false, refused: "data-folder" };
+    return null;
+  });
+  const api = tauriRelayApi();
+  assert.deepEqual(await api.sessionsWorktreeFolder(), {
+    path: "/Users/demo/Relay Worktrees",
+    chosen: false,
+  });
+  assert.equal(await api.sessionsPickWorktreeFolder(), null);
+  assert.deepEqual(
+    await api.sessionsSetWorktreeFolder(
+      "/Users/demo/Library/Application Support/Relay/x",
+    ),
+    { saved: false, refused: "data-folder" },
+  );
+  assert.deepEqual(await api.sessionsSetWorktreeFolder(null), { saved: true });
+  const client = createTauriClient(api);
+  await client.openFolder?.("p1", "finder");
+  await client.openFolder?.("p1", "terminal", "t1");
+  assert.deepEqual(
+    fake.calls
+      .filter((call) => call.cmd === "relay_invoke")
+      .map((call) => call.args),
+    [
+      { channel: "relay:sessions-worktree-folder", args: [] },
+      { channel: "relay:sessions-pick-worktree-folder", args: [] },
+      {
+        channel: "relay:sessions-set-worktree-folder",
+        args: ["/Users/demo/Library/Application Support/Relay/x"],
+      },
+      { channel: "relay:sessions-set-worktree-folder", args: [null] },
+      { channel: "relay:sessions-open-folder", args: ["p1", "finder"] },
+      {
+        channel: "relay:sessions-open-folder",
+        args: ["p1", "terminal", "t1"],
+      },
+    ],
+  );
   clearMocks();
 });
 

@@ -14,6 +14,8 @@ import type {
   SessionsMethods,
   Thread,
   TurnOptions,
+  WorktreeBase,
+  WorktreeInspection,
 } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
 import { createThreadActions } from "./actions";
@@ -194,6 +196,13 @@ export interface SessionsStore {
   ): Promise<void>;
   /** The thread no longer continues by itself (`thread.continueCancel`). */
   continueCancel(threadId: string): Promise<void>;
+  /** Where a new working copy of the project would start (`worktree.base`); desktop only. */
+  worktreeBase(projectId: string): Promise<WorktreeBase>;
+  /** What deleting the thread's working copy would lose (`worktree.inspect`); desktop only. */
+  inspectWorktree(threadId: string): Promise<WorktreeInspection>;
+  /** Deletes the thread's working copy as the inspect that gave `fingerprint` showed it
+   * (`worktree.remove`); desktop only. */
+  removeWorktree(threadId: string, fingerprint: string): Promise<Thread>;
   answerApproval(
     threadId: string,
     itemId: string,
@@ -348,6 +357,9 @@ export function createSessionsStore(
     stopCommands,
     continueAt,
     continueCancel,
+    worktreeBase,
+    inspectWorktree,
+    removeWorktree,
     answerApproval,
     answerQuestion,
     removeQueued,
@@ -413,6 +425,9 @@ export function createSessionsStore(
     stopCommands,
     continueAt,
     continueCancel,
+    worktreeBase,
+    inspectWorktree,
+    removeWorktree,
     answerApproval,
     answerQuestion,
     removeQueued,

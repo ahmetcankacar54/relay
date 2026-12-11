@@ -37,6 +37,7 @@ import type {
   SessionCliInfoAnswer,
   SessionCliPathAnswer,
   SessionCliPaths,
+  SessionWorktreeFolderAnswer,
   Snapshot,
 } from "../shared/types";
 // Browser preview is deliberately explicit and never communicates with the machine.
@@ -503,6 +504,20 @@ const previewSetCliPath = (agent: SessionCliAgent, path: string | null): Session
   if (path === null) delete next[agent];
   else next[agent] = path;
   state.settings.sessions = { ...rest, ...(Object.keys(next).length ? { cliPaths: next } : {}) };
+  return { saved: true };
+};
+/**
+ * The working copies' folder (Settings → Sessions): `<home>/Relay Worktrees` until one is chosen.
+ * A chosen path is refused as the app refuses it: not absolute, inside the data folder (any path
+ * under `Library/Application Support/Relay`), or a file (a path ending in `.txt`).
+ */
+const PREVIEW_WORKTREE_FOLDER = "/Users/demo/Relay Worktrees";
+const previewSetWorktreeFolder = (path: string | null): SessionWorktreeFolderAnswer => {
+  if (path !== null && !path.startsWith("/")) return { saved: false, refused: "not-absolute" };
+  if (path?.includes("/Library/Application Support/Relay")) return { saved: false, refused: "data-folder" };
+  if (path?.endsWith(".txt")) return { saved: false, refused: "not-a-folder" };
+  const { worktreeFolder: _old, ...rest } = state.settings.sessions ?? {};
+  state.settings.sessions = { ...rest, ...(path !== null ? { worktreeFolder: path } : {}) };
   return { saved: true };
 };
 /**
@@ -1427,12 +1442,19 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings.planning);
   },
   updateSettings: async (patch) => {
-    // As the app's store: the Sessions group is replaced whole, except its CLI paths.
+    // As the app's store: the Sessions group is replaced whole, except its CLI paths and the
+    // working copies' folder.
     const cliPaths = state.settings.sessions?.cliPaths;
+    const worktreeFolder = state.settings.sessions?.worktreeFolder;
     // A patch of phone access carries its port only; what opens something to phones is kept.
     const phone = state.settings.phone;
     Object.assign(state.settings, patch);
-    if (patch.sessions && cliPaths) state.settings.sessions = { ...patch.sessions, cliPaths };
+    if (patch.sessions && (cliPaths || worktreeFolder))
+      state.settings.sessions = {
+        ...patch.sessions,
+        ...(cliPaths ? { cliPaths } : {}),
+        ...(worktreeFolder ? { worktreeFolder } : {}),
+      };
     if (patch.phone) state.settings.phone = { ...phone, ...patch.phone };
     state.autoSwitch =
       state.settings.autoSwitchMode === "off"
@@ -1651,9 +1673,20 @@ export const previewApi: RelayAPI = {
     return path === null ? null : previewSetCliPath(agent, path.trim());
   },
   sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
+  // The working copies' folder: the default until one is chosen; no folder dialog in a browser,
+  // so the path is typed instead, then checked as the app checks it.
+  sessionsWorktreeFolder: async () => {
+    const chosen = state.settings.sessions?.worktreeFolder;
+    return chosen ? { path: chosen, chosen: true } : { path: PREVIEW_WORKTREE_FOLDER, chosen: false };
+  },
+  sessionsPickWorktreeFolder: async () => {
+    const path = window.prompt("Folder for working copies (preview)");
+    return path === null ? null : previewSetWorktreeFolder(path.trim());
+  },
+  sessionsSetWorktreeFolder: async (path) => previewSetWorktreeFolder(path),
   // No Finder or Terminal in a browser: the project is looked up and refused as the app does it,
-  // and nothing opens.
-  sessionsOpenFolder: async (projectId, how) => {
+  // and nothing opens (a thread's working copy is not on disk either).
+  sessionsOpenFolder: async (projectId, how, _threadId) => {
     const { projects } = await previewSessions.call("state.get", { archived: true });
     if (!projects.some((project) => project.id === projectId)) {
       throw new Error("This project is no longer in Relay.");

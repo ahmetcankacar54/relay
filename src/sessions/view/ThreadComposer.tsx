@@ -1,6 +1,7 @@
 import type { ReactNode, RefObject } from "react";
 import type { Agent, AgentInfo, Thread } from "../../../shared/sessions";
 import { useI18n } from "@/data/i18n";
+import { worktreeDeleted } from "../lib/worktree";
 import {
   modelsCacheKey,
   type AccountsCacheEntry,
@@ -10,6 +11,7 @@ import { AccessPicker } from "./AccessPicker";
 import { AccountReadOnlyChip } from "./AccountPicker";
 import { Composer, type ComposerAttach } from "./Composer";
 import { ThreadLimitLine } from "./ComposerLimitLine";
+import { WorktreeDeletedLine } from "./WorktreeParts";
 import { EffortPicker } from "./EffortPicker";
 import { ModelPicker } from "./ModelPicker";
 import type {
@@ -60,6 +62,8 @@ export function ThreadComposer({
 }: ThreadComposerProps) {
   const { t } = useI18n();
   const activeThreadId = thread.id;
+  // Its working copy was deleted: the thread stays readable, and sends nothing more.
+  const copyDeleted = worktreeDeleted(thread);
   const currentThreadDraft: ThreadDraftOptions =
     composerOptions.currentThreadDraft ?? {
       threadId: thread.id,
@@ -86,13 +90,20 @@ export function ThreadComposer({
           onStop={onStop}
           placeholder={t("sessions.messagePlaceholder")}
           running={running}
+          disabled={copyDeleted}
           sendVariant={hasWaitingApproval ? "outline" : "default"}
           textareaRef={activeComposerRef}
           history={history}
           historyKey={activeThreadId}
           error={draftState.composerError}
           attach={attach}
-          limitLine={<ThreadLimitLine thread={thread} />}
+          limitLine={
+            copyDeleted ? (
+              <WorktreeDeletedLine />
+            ) : (
+              <ThreadLimitLine thread={thread} />
+            )
+          }
           chips={
             <>
               <ModelPicker

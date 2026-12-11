@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { isActiveThreadState } from "../lib/threads";
+import { liveWorktree } from "../lib/worktree";
 import { useMediaQuery } from "../lib/use-media-query";
 import { useSessions, useSessionsStore, type PendingMessage } from "../store";
 import { FullAccessDialog } from "./AccessPicker";
@@ -19,6 +20,7 @@ import type { ComposerAttach } from "./Composer";
 import { CommentTray } from "./CommentTray";
 import { ComposerDock } from "./ComposerDock";
 import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
+import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { NewSessionView } from "./NewSessionView";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
 import { ThreadComposer } from "./ThreadComposer";
@@ -35,6 +37,7 @@ import { useThreadItems } from "./useThreadItems";
 import { useThreadResponses } from "./useThreadResponses";
 import { useThreadScroll } from "./useThreadScroll";
 import { useThreadStatus } from "./useThreadStatus";
+import { useNewSessionWorktree } from "./useNewSessionWorktree";
 import { useResumeConfirm, useWaitingFullAccess } from "./useWaitingFullAccess";
 
 const EMPTY_PENDING: PendingMessage[] = [];
@@ -144,6 +147,13 @@ export function ThreadView({
     accounts,
   });
 
+  // "Separate working copy" of the new session view (desktop only).
+  const newWorktree = useNewSessionWorktree({
+    store,
+    projectId: effectiveProjectId,
+    active: !openThreadId,
+  });
+
   const threadId = thread?.id;
   const {
     items,
@@ -240,6 +250,7 @@ export function ThreadView({
     describeError: waitingFull.describeError,
     images: composerImages.bridge,
     comments: composerComments.bridge,
+    worktree: newWorktree,
   });
   const handleSendOpenThread = actions.handleSendOpenThread;
   useEffect(() => {
@@ -269,6 +280,8 @@ export function ThreadView({
   });
   const [removing, setRemoving] = useState<Thread>();
   useEffect(() => setRemoving(undefined), [threadId]);
+  const [deletingWorktree, setDeletingWorktree] = useState<Thread>();
+  useEffect(() => setDeletingWorktree(undefined), [threadId]);
 
   // A rename asked for from the list starts once its thread is the open one.
   const handledRenameRef = useRef<number | undefined>(undefined);
@@ -359,6 +372,9 @@ export function ThreadView({
             ? () => store.client.openPage?.("hesaplar")
             : undefined
         }
+        worktree={newWorktree}
+        makingWorktree={actions.makingWorktree}
+        homeDir={store.client.homeDir}
       />
     );
   }
@@ -404,6 +420,13 @@ export function ThreadView({
         onToggleArchive={() => void actions.handleToggleArchive()}
         onMarkUnread={() => void actions.handleMarkUnread()}
         onRemove={() => setRemoving(thread)}
+        homeDir={store.client.homeDir}
+        onDeleteWorktree={
+          // The desktop's only, and only while the copy is there.
+          store.client.desktop === true && liveWorktree(thread)
+            ? () => setDeletingWorktree(thread)
+            : undefined
+        }
         running={running}
         stoppingCommands={actions.stoppingCommands}
         onStopCommands={() => void actions.handleStopCommands()}
@@ -507,6 +530,13 @@ export function ThreadView({
       <RemoveThreadDialog
         thread={removing}
         onClose={() => setRemoving(undefined)}
+        homeDir={store.client.homeDir}
+      />
+
+      <DeleteWorktreeDialog
+        thread={deletingWorktree}
+        homeDir={store.client.homeDir}
+        onClose={() => setDeletingWorktree(undefined)}
       />
 
       <FullAccessDialog

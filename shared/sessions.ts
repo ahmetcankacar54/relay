@@ -68,6 +68,53 @@ export interface Thread {
    * usage limit its last turn hit. A later message, Stop, the start of any turn, the thread's
    * removal or `thread.continueCancel` takes it away. */
   continueAt?: number;
+  /** The working copy Relay made for this thread (R4f): a git worktree outside the project's
+   * folder, on its own branch, where every turn runs. Absent for a thread that runs in its
+   * project's folder. */
+  worktree?: ThreadWorktree;
+}
+
+/** A thread's working copy (R4f). */
+export interface ThreadWorktree {
+  /** The working copy's folder, absolute, as Relay made it. */
+  path: string;
+  /** The branch Relay made for it: "relay/<name>". */
+  branch: string;
+  /** The full id of the commit it started from. */
+  base: string;
+  /** Relay deleted it (`worktree.remove`). Sent only when true. */
+  removed?: true;
+}
+
+/** Where a new working copy of a project would start (`worktree.base`). */
+export interface WorktreeBase {
+  /** The full id of the project folder's `HEAD` commit. */
+  commit: string;
+  /** That id as git abbreviates it. */
+  short: string;
+  /** The commit's first line, at most 200 characters, cut with "…". */
+  subject: string;
+  /** The branch checked out in the project's folder; absent when `HEAD` is detached. */
+  branch?: string;
+  /** The folder the copy would be made in: `<working copies folder>/<project name>`. */
+  folder: string;
+}
+
+/** What deleting a thread's working copy would lose (`worktree.inspect`). */
+export interface WorktreeInspection {
+  path: string;
+  branch: string;
+  base: string;
+  /** The folder is still there and still a working copy of the project's repository. */
+  exists: boolean;
+  /** How many uncommitted changes it has (tracked and untracked, not ignored); 0 when gone. */
+  changed: number;
+  /** The first 20 of those paths, relative to the copy. */
+  files: string[];
+  /** False only when the branch still points at `base`: it goes with the copy then. */
+  keepsBranch: boolean;
+  /** Opaque: `worktree.remove` sends it back, and is refused when the copy changed since. */
+  fingerprint: string;
 }
 
 export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
@@ -467,6 +514,9 @@ export interface SessionsMethods {
       effort?: string;
       access: AccessMode;
       title?: string;
+      /** Desktop only: the thread runs in a new working copy made at `base` (a full commit id,
+       * as `worktree.base` gave it); `name` is a hint for its name. */
+      worktree?: { base: string; name?: string };
     };
     result: { thread: Thread };
   };
@@ -624,5 +674,22 @@ export interface SessionsMethods {
   "limits.get": {
     params: { refresh?: boolean };
     result: { limits: Limits[] };
+  };
+  /** Where a working copy of the project would start, and the folder it would be made in;
+   * desktop only (R4f). */
+  "worktree.base": {
+    params: { projectId: string };
+    result: { base: WorktreeBase };
+  };
+  /** What deleting the thread's working copy would lose; desktop only. */
+  "worktree.inspect": {
+    params: { threadId: string };
+    result: { worktree: WorktreeInspection };
+  };
+  /** Deletes the thread's working copy as the inspect that gave `fingerprint` showed it (refused
+   * when it changed since); the thread stays, with `worktree.removed`. Desktop only. */
+  "worktree.remove": {
+    params: { threadId: string; fingerprint: string };
+    result: { thread: Thread };
   };
 }

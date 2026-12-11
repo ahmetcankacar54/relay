@@ -1,5 +1,7 @@
 // The command that continues a session in a terminal (the command palette copies it): the
-// project's folder, then the agent's own CLI resuming the conversation the thread runs in.
+// project's folder (the session's working copy, for a session that has one), then the agent's own
+// CLI resuming the conversation the thread runs in. A session whose working copy was deleted has
+// no command: there is no folder left to continue it in.
 //
 // - Codex: `codex resume <nativeId>`, with the CLI chosen in Settings when there is one.
 // - Claude: `relay run <account id> -- --resume <nativeId>`: Claude Code with the account's own
@@ -27,17 +29,20 @@ export function shellQuote(text: string): string {
 }
 
 /**
- * `cd <project folder> && <command>`, the words from data quoted as needed; `undefined` when no
- * command is known: no project, no `nativeId` yet, a Claude thread without an account id, or
- * Antigravity.
+ * `cd <folder> && <command>`, the words from data quoted as needed: the folder is the thread's
+ * working copy when it has one, else its project's. `undefined` when no command is known: no
+ * project, no `nativeId` yet, a Claude thread without an account id, Antigravity, or a working
+ * copy that was deleted.
  */
 export function continueCommand(
-  thread: Pick<Thread, "agent" | "nativeId" | "accountId">,
+  thread: Pick<Thread, "agent" | "nativeId" | "accountId" | "worktree">,
   project: Pick<Project, "path"> | undefined,
   codexPath?: string,
 ): string | undefined {
   const nativeId = thread.nativeId?.trim();
   if (!project?.path || !nativeId) return undefined;
+  if (thread.worktree?.removed === true) return undefined;
+  const folder = thread.worktree?.path || project.path;
   let command: string;
   switch (thread.agent) {
     case "codex": {
@@ -55,5 +60,5 @@ export function continueCommand(
     default:
       return undefined;
   }
-  return `cd ${shellQuote(project.path)} && ${command}`;
+  return `cd ${shellQuote(folder)} && ${command}`;
 }

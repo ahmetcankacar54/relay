@@ -865,9 +865,25 @@ export interface RelayAPI {
   /**
    * Main window only (the Sessions page's command palette): opens the folder of the engine's
    * project `projectId` in Finder (the file manager elsewhere) or, on macOS only, Terminal. The
-   * app finds the folder itself; a refusal is one plain sentence.
+   * app finds the folder itself; a refusal is one plain sentence. With a `threadId` whose thread
+   * has a working copy that was not deleted, it opens the copy's folder instead.
    */
-  sessionsOpenFolder(projectId: string, how: SessionFolderApp): Promise<void>;
+  sessionsOpenFolder(
+    projectId: string,
+    how: SessionFolderApp,
+    threadId?: string,
+  ): Promise<void>;
+  /** Main window only: the folder new working copies are made in, and whether the owner chose it. */
+  sessionsWorktreeFolder(): Promise<SessionWorktreeFolder>;
+  /**
+   * Main window only: asks for the working copies' folder with the folder dialog and keeps it as
+   * `sessionsSetWorktreeFolder` does; `null` when nothing was chosen.
+   */
+  sessionsPickWorktreeFolder(): Promise<SessionWorktreeFolderAnswer | null>;
+  /** Main window only: keeps `path` as the working copies' folder once it is checked; `null` goes back to the default. */
+  sessionsSetWorktreeFolder(
+    path: string | null,
+  ): Promise<SessionWorktreeFolderAnswer>;
   /**
    * Phone access as Settings shows it, with Tailscale read now (each command ends after 5 seconds):
    * on or off, listening or why not, the address a phone opens, the tailnet name or what is
@@ -1110,12 +1126,31 @@ export interface SessionSettings {
   keepAwake?: boolean;
   /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
   cliPaths?: SessionCliPaths;
+  /**
+   * The folder the owner chose for working copies; missing means `<home>/Relay Worktrees`. Set
+   * only through `sessionsSetWorktreeFolder` and `sessionsPickWorktreeFolder`.
+   */
+  worktreeFolder?: string;
 }
 /**
- * What `updateSettings` may change of the Sessions settings: everything but the CLI paths, which
- * the patch refuses and keeps as stored.
+ * What `updateSettings` may change of the Sessions settings: everything but the CLI paths and the
+ * working copies' folder, which the patch neither sets nor drops.
  */
-export type SessionSettingsPatch = Omit<SessionSettings, "cliPaths">;
+export type SessionSettingsPatch = Omit<
+  SessionSettings,
+  "cliPaths" | "worktreeFolder"
+>;
+/** The folder new working copies are made in (absolute), and whether the owner chose it. */
+export interface SessionWorktreeFolder {
+  path: string;
+  chosen: boolean;
+}
+/** Why a working copies' folder was refused; the page words it. */
+export type SessionWorktreeFolderRefusal =
+  "not-absolute" | "data-folder" | "not-a-folder";
+export type SessionWorktreeFolderAnswer =
+  | { saved: true }
+  | { saved: false; refused: SessionWorktreeFolderRefusal };
 /** The `updateSettings` patch. */
 export type SettingsPatch = Partial<
   Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions" | "phone">

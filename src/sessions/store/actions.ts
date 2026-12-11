@@ -1,12 +1,15 @@
 // The actions that are single calls to the engine: projects, a thread's settings and removal,
-// stop and resume, ending the commands a turn left running, continuing when a limit renews, the
-// answers to approvals and questions, and taking a message off the queue.
+// stop and resume, ending the commands a turn left running, continuing when a limit renews, a
+// thread's working copy, the answers to approvals and questions, and taking a message off the
+// queue.
 
 import type {
   ApprovalChoice,
   Project,
   SessionsMethods,
   Thread,
+  WorktreeBase,
+  WorktreeInspection,
 } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
 import { deleteThreadComments } from "../lib/comment-store";
@@ -98,6 +101,33 @@ export function createThreadActions({
     await client.call("thread.continueCancel", { id: threadId });
   }
 
+  /** Where a new working copy of the project would start (`worktree.base`). */
+  async function worktreeBase(projectId: string): Promise<WorktreeBase> {
+    const { base } = await client.call("worktree.base", { projectId });
+    return base;
+  }
+
+  /** What deleting the thread's working copy would lose (`worktree.inspect`). */
+  async function inspectWorktree(
+    threadId: string,
+  ): Promise<WorktreeInspection> {
+    const { worktree } = await client.call("worktree.inspect", { threadId });
+    return worktree;
+  }
+
+  /** Deletes the thread's working copy as the inspect that gave `fingerprint` showed it; the
+   * thread's `worktree.removed` comes with the engine's `thread-upsert`. */
+  async function removeWorktree(
+    threadId: string,
+    fingerprint: string,
+  ): Promise<Thread> {
+    const { thread } = await client.call("worktree.remove", {
+      threadId,
+      fingerprint,
+    });
+    return thread;
+  }
+
   async function answerApproval(
     threadId: string,
     itemId: string,
@@ -143,6 +173,9 @@ export function createThreadActions({
     stopCommands,
     continueAt,
     continueCancel,
+    worktreeBase,
+    inspectWorktree,
+    removeWorktree,
     answerApproval,
     answerQuestion,
     removeQueued,

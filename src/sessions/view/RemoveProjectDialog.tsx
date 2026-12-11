@@ -11,15 +11,18 @@ import {
 import type { T } from "@/data/i18n";
 import { useReturnFocus } from "./useReturnFocus";
 
-/** Asks before a project leaves the list (its threads go with it). */
+/** Asks before a project leaves the list (its threads go with it; their working copies stay). */
 export function RemoveProjectDialog({
   removingProject,
   busy,
   t,
   onClose,
   confirmRemoveProject,
+  hasWorktrees = false,
 }: {
   removingProject: Project | undefined;
+  /** One of its sessions has a working copy that was not deleted. */
+  hasWorktrees?: boolean;
   busy: boolean;
   t: T;
   onClose: () => void;
@@ -44,6 +47,14 @@ export function RemoveProjectDialog({
               : ""}
           </DialogDescription>
         </DialogHeader>
+        {hasWorktrees && (
+          <p
+            data-slot="remove-project-worktrees"
+            className="text-sm text-foreground"
+          >
+            {t("sessions.worktree.removeProjectStays")}
+          </p>
+        )}
         <DialogFooter>
           <Button
             type="button"

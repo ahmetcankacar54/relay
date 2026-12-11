@@ -27,7 +27,9 @@ import { EffortPicker } from "./EffortPicker";
 import { EmptyState } from "./EmptyState";
 import { ModelPicker } from "./ModelPicker";
 import type { ComposerOptionsState } from "./useComposerOptions";
+import type { NewSessionWorktree } from "./useNewSessionWorktree";
 import type { ThreadDraftState } from "./useThreadDraft";
+import { NewSessionWorktreeChoice, WorktreeMaking } from "./WorktreeParts";
 
 const ADD_PROJECT_VALUE = "__add_project__";
 
@@ -57,6 +59,12 @@ export interface NewSessionViewProps {
   composerOptions: ComposerOptionsState;
   onLoadAccounts: (agent: Agent) => void;
   onOpenAccounts?: () => void;
+  /** "Separate working copy" (offered on the desktop only). */
+  worktree?: NewSessionWorktree;
+  /** `thread.create` is making the working copy. */
+  makingWorktree?: boolean;
+  /** The home folder, written as `~` in a folder shown. */
+  homeDir?: string;
 }
 
 export function NewSessionView({
@@ -83,6 +91,9 @@ export function NewSessionView({
   composerOptions,
   onLoadAccounts,
   onOpenAccounts,
+  worktree,
+  makingWorktree = false,
+  homeDir,
 }: NewSessionViewProps) {
   const { t, language } = useI18n();
   const {
@@ -111,8 +122,11 @@ export function NewSessionView({
     effectiveProjectId &&
     chosenAgentInfo?.available &&
     effectiveNewAccess &&
-    !missingRequiredAccount,
+    !missingRequiredAccount &&
+    // A separate working copy is made at the commit shown: none shown, nothing to send.
+    !(worktree?.offered && worktree.blocked),
   );
+  const showWorktree = Boolean(worktree?.offered && effectiveProjectId);
 
   return (
     <section
@@ -269,6 +283,14 @@ export function NewSessionView({
                 )}
               </div>
 
+              {showWorktree && worktree && (
+                <NewSessionWorktreeChoice
+                  worktree={worktree}
+                  disabled={creating}
+                  homeDir={homeDir}
+                />
+              )}
+
               <Composer
                 id="sessions-new-composer"
                 value={draftState.draft}
@@ -354,6 +376,7 @@ export function NewSessionView({
                   ) : null
                 }
               />
+              {showWorktree && <WorktreeMaking making={makingWorktree} />}
             </>
           )}
         </div>

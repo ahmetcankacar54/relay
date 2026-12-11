@@ -4037,3 +4037,169 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
   });
 }
+
+// ---------------------------------------------------------------------------------------------
+// A session in a working copy of its own (R4f): the switch of the new session view, the header's
+// chip, deleting the copy, and Settings → Sessions. The demo engine makes nothing on disk.
+
+test("sessions working copy: the switch reads where the copy would start, nothing is cut, the subject is whole on focus, and axe finds nothing at 1280 px", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const choice = page.locator('[data-slot="worktree-choice"]');
+  const toggle = page.locator('[data-slot="worktree-switch"]');
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(choice).toContainText("Separate working copy");
+  await toggle.click();
+  const base = page.locator('[data-slot="worktree-base"]');
+  await expect(base).toHaveAttribute("data-status", "ready");
+  await expect(base.locator('[data-slot="worktree-commit"]')).toContainText(
+    "main",
+  );
+  await expect(base.locator('[data-slot="worktree-short"]')).toHaveText(
+    "4f9c2e1",
+  );
+  await expect(base.locator('[data-slot="worktree-made-in"]')).toHaveText(
+    "Made in /Users/demo/Relay Worktrees/relay. Ignored files, such as .env, are not copied.",
+  );
+  await expectNothingCut(choice, "the working copy choice");
+  // The subject, focused: its whole text under the line, inside the window.
+  const subject = base.locator('[data-slot="worktree-subject"]');
+  await subject.focus();
+  const full = base.locator('[data-slot="worktree-subject-full"]');
+  await expect(full).toBeVisible();
+  expect(
+    inside(await full.boundingBox(), { x: 0, y: 0, width: 1280, height: 800 }),
+  ).toBe(true);
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  expect(await pageScrollsSideways(page)).toBe(false);
+
+  // Storefront has submodules: the engine's sentence, and Send waits.
+  await page.locator('[data-slot="project-select"]').click();
+  await page.getByRole("option", { name: "storefront" }).click();
+  await toggle.click();
+  await expect(base).toHaveAttribute("data-status", "refused");
+  await expect(base.locator('[data-slot="worktree-refused"]')).toHaveText(
+    "Relay does not make working copies of a repository with submodules.",
+  );
+  await page.locator('[data-slot="composer"] textarea').fill("Fix the header");
+  await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
+});
+
+for (const viewport of SIZES) {
+  test(`sessions working copy: the header's chip fits beside the title, and the delete dialog with changes fits, axe finds nothing, and the copy reads deleted after, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Refactor cart reducer/);
+    const header = page.locator('[data-slot="thread-header"]');
+    const chip = header.locator('[data-slot="worktree-chip"]');
+    await expect(chip).toBeVisible();
+    await expect(chip).toHaveAttribute(
+      "aria-label",
+      "Working copy on the branch relay/split-the-cart-reducer, in /Users/demo/Relay Worktrees/storefront/split-the-cart-reducer",
+    );
+    expect(inside(await chip.boundingBox(), window)).toBe(true);
+    // The title keeps a place beside it, and nothing in the header overlaps.
+    const title = header.getByRole("heading", {
+      name: "Refactor cart reducer",
+    });
+    expect((await title.boundingBox())?.width ?? 0).toBeGreaterThan(24);
+    await expectNothingCut(header, "the thread header with a working copy");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await header.getByRole("button", { name: "Session actions" }).click();
+    await page
+      .getByRole("menuitem", { name: "Delete working copy…" })
+      .click();
+    const dialog = page.locator('[data-slot="delete-worktree-dialog"]');
+    await expect(dialog.locator('[data-slot="delete-worktree-changes"]')).toContainText(
+      "3 uncommitted changes will be lost:",
+    );
+    await expect(
+      dialog.locator('[data-slot="delete-worktree-branch-fate"]'),
+    ).toHaveText(
+      "The branch relay/split-the-cart-reducer stays, with its commits.",
+    );
+    expect(inside(await settledBox(dialog), window)).toBe(true);
+    await expectNothingCut(dialog, "the delete dialog");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await dialog.getByRole("button", { name: "Delete working copy" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(chip).toHaveAttribute("data-removed", "true");
+    await expect(
+      page.locator('[data-slot="composer-worktree-deleted"]'),
+    ).toHaveText("This session’s working copy was deleted.");
+    await page.locator('[data-slot="composer"] textarea').fill("One more");
+    await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
+    await expectNothingCut(header, "the header once the copy was deleted");
+  });
+
+  test(`settings sessions: the working copies' folder row fits, says a refusal and a chosen folder, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/ayarlar/genel", "Settings");
+    const group = page.locator('section[aria-labelledby="settings-sessions"]');
+    const choose = group.locator('[data-slot="worktree-folder-choose"]');
+    await choose.scrollIntoViewIfNeeded();
+    await expect(group).toContainText("Folder for working copies");
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Users/demo/Relay Worktrees",
+    );
+    await expect(group.locator('[data-slot="worktree-folder-default"]')).toHaveCount(0);
+    await expectNothingCut(group, "sessions group with the folder row");
+    const size = await narrowest(group);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // The preview has no folder dialog: it asks for the path instead.
+    page.once("dialog", (prompt) => void prompt.accept("relative/path"));
+    await choose.click();
+    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveText(
+      "Choose a full path.",
+    );
+    page.once("dialog", (prompt) => void prompt.accept("/Volumes/Work/copies"));
+    await choose.click();
+    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveCount(0);
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Volumes/Work/copies",
+    );
+    const back = group.locator('[data-slot="worktree-folder-default"]');
+    await expect(back).toHaveText("Use the default");
+    await back.click();
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Users/demo/Relay Worktrees",
+    );
+    // The group never needs more width than the page has. (Settings → General as a whole can
+    // still scroll sideways at 390 px because of other groups, as the Sessions group's test says.)
+    const after = await narrowest(group);
+    expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
+  });
+}
+
+test("phone page: a phone is offered no working copy switch and no deleting of a copy", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPhone(page);
+  await expect(page.locator('[data-slot="composer"]')).toBeVisible();
+  await expect(page.locator('[data-slot="worktree-choice"]')).toHaveCount(0);
+  await expect(page.locator('[data-slot="worktree-switch"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "Open sessions list" }).click();
+  const row = page.locator('[data-slot="thread-row"]').first();
+  await row.click();
+  await page.getByRole("button", { name: "Session actions" }).click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await expect(
+    page.getByRole("menuitem", { name: "Delete working copy…" }),
+  ).toHaveCount(0);
+});
