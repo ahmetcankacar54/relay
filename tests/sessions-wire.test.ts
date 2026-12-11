@@ -44,6 +44,9 @@ import type {
   SearchMessage,
   SessionsMethods,
   Thread,
+  RestorePath,
+  RestorePreview,
+  ThreadRestore,
   ThreadState,
   ThreadWorktree,
   ToolKind,
@@ -106,6 +109,14 @@ const threadWorktreeSchema = z.strictObject({
   removed: z.literal(true).optional(),
 });
 
+// The last restore of a thread's working copy (R4g contract §2), while it can be undone.
+const threadRestoreSchema = z.strictObject({
+  turn: z.number().int().positive(),
+  at: z.number().int(),
+  // Only when the restore stopped part way (T7); sent only when true.
+  partial: z.literal(true).optional(),
+});
+
 const threadSchema = z.strictObject({
   id: z.string(),
   projectId: z.string(),
@@ -129,6 +140,7 @@ const threadSchema = z.strictObject({
   backgroundCommands: z.number().int().positive().optional(),
   continueAt: z.number().int().optional(),
   worktree: threadWorktreeSchema.optional(),
+  restore: threadRestoreSchema.optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -1551,4 +1563,146 @@ test("a thread's working copy and the three worktree methods match the R4f contr
       worktree: { name: "x" },
     }),
   );
+});
+
+// These follow the R4g contract: undoing turns in a working copy. Like R4f's, the fixture has no
+// samples of them until the engine's side lands.
+const restorePathSchema = z.strictObject({
+  path: z.string(),
+  change: z.enum(["back", "changed", "gone"]),
+  outside: z.literal(true).optional(),
+});
+const restorePreviewSchema = z.strictObject({
+  turn: z.number().int().positive().optional(),
+  paths: z.array(restorePathSchema).max(500),
+  more: z.number().int().nonnegative(),
+  staged: z.boolean(),
+  laterTurns: z.number().int().nonnegative(),
+  fingerprint: z.string(),
+});
+const restorePreviewParamsSchema = z.strictObject({
+  threadId: z.string(),
+  turn: z.number().int().positive().optional(),
+});
+const restorePreviewResultSchema = z.strictObject({
+  preview: restorePreviewSchema,
+});
+const restoreApplyParamsSchema = z.strictObject({
+  threadId: z.string(),
+  turn: z.number().int().positive().optional(),
+  fingerprint: z.string(),
+});
+
+const r4gParityChecks: [
+  MutuallyAssignable<z.infer<typeof threadRestoreSchema>, ThreadRestore>,
+  MutuallyAssignable<z.infer<typeof restorePathSchema>, RestorePath>,
+  MutuallyAssignable<z.infer<typeof restorePreviewSchema>, RestorePreview>,
+  MutuallyAssignable<
+    z.infer<typeof restorePreviewParamsSchema>,
+    SessionsMethods["restore.preview"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof restorePreviewResultSchema>,
+    SessionsMethods["restore.preview"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof restoreApplyParamsSchema>,
+    SessionsMethods["restore.apply"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["restore.apply"]["result"]
+  >,
+] = [true, true, true, true, true, true, true];
+
+test("a thread's last restore and the two restore methods match the R4g contract", () => {
+  assert.ok(r4gParityChecks.every(Boolean));
+  const thread = {
+    id: "th-1",
+    projectId: "p-1",
+    agent: "codex",
+    title: "Split the reducer",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 3,
+    createdAt: 1_765_200_000_000,
+    updatedAt: 1_765_200_000_000,
+    worktree: {
+      path: "/Users/demo/Relay Worktrees/relay/split-the-reducer",
+      branch: "relay/split-the-reducer",
+      base: "4f9c2e1a7b3d5e8f0a1c2b3d4e5f6a7b8c9d0e1f",
+    },
+  };
+  // Absent when there is nothing to undo; `{ turn, at }` while there is.
+  threadSchema.parse(thread);
+  const restored = threadSchema.parse({
+    ...thread,
+    restore: { turn: 2, at: 1_765_200_060_000 },
+  });
+  // A restore that stopped part way (T7) says so; `partial` is sent only when true.
+  threadSchema.parse({
+    ...thread,
+    restore: { turn: 2, at: 1_765_200_060_000, partial: true },
+  });
+  assert.throws(() =>
+    threadSchema.parse({
+      ...thread,
+      restore: { turn: 2, at: 1, partial: false },
+    }),
+  );
+  assert.throws(() => threadSchema.parse({ ...thread, restore: { turn: 2 } }));
+  assert.throws(() =>
+    threadSchema.parse({ ...thread, restore: { turn: 2, at: 1, by: "x" } }),
+  );
+
+  restorePreviewParamsSchema.parse({ threadId: "th-1", turn: 2 });
+  // The undo: no turn.
+  restorePreviewParamsSchema.parse({ threadId: "th-1" });
+  const preview = {
+    turn: 2,
+    paths: [
+      { path: "src/cart/selectors.ts", change: "gone" },
+      { path: "src/cart/totals.ts", change: "back" },
+      { path: "README.md", change: "changed", outside: true },
+    ],
+    more: 0,
+    staged: true,
+    laterTurns: 1,
+    fingerprint: "f-1",
+  };
+  restorePreviewResultSchema.parse({ preview });
+  const { turn: _turn, ...undo } = preview;
+  restorePreviewResultSchema.parse({
+    preview: { ...undo, laterTurns: 0, staged: false },
+  });
+  // `outside` is sent only when true; the change is one of three.
+  assert.throws(() =>
+    restorePathSchema.parse({ path: "a", change: "changed", outside: false }),
+  );
+  assert.throws(() =>
+    restorePathSchema.parse({ path: "a", change: "renamed" }),
+  );
+  assert.throws(() =>
+    restorePreviewSchema.parse({
+      ...preview,
+      paths: Array.from({ length: 501 }, (_, i) => ({
+        path: `f${i}`,
+        change: "changed",
+      })),
+    }),
+  );
+
+  restoreApplyParamsSchema.parse({
+    threadId: "th-1",
+    turn: 2,
+    fingerprint: "f-1",
+  });
+  restoreApplyParamsSchema.parse({ threadId: "th-1", fingerprint: "f-2" });
+  assert.throws(() =>
+    restoreApplyParamsSchema.parse({ threadId: "th-1", turn: 2 }),
+  );
+  threadAnswerSchema.parse({ thread: restored });
 });

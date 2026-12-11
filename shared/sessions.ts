@@ -72,6 +72,53 @@ export interface Thread {
    * folder, on its own branch, where every turn runs. Absent for a thread that runs in its
    * project's folder. */
   worktree?: ThreadWorktree;
+  /** The last restore of its working copy, while it can be undone (until its next turn starts)
+   * (R4g). Absent when there is nothing to undo. Devices receive it too, and never act on it. */
+  restore?: ThreadRestore;
+}
+
+/** A thread's last restore of its working copy (R4g). */
+export interface ThreadRestore {
+  /** The copy was put back as it was before this turn. */
+  turn: number;
+  /** When, Unix ms. */
+  at: number;
+  /** The restore stopped part way (T7): the copy is not all the way back. Sent only when true. */
+  partial?: true;
+}
+
+/** How a path changes when the working copy is put back (R4g), from the copy as it is now. */
+export type RestoreChange =
+  /** The file comes back. */
+  | "back"
+  /** Its content or mode goes back. */
+  | "changed"
+  /** It is deleted: the target does not have it. */
+  | "gone";
+
+/** One path a restore changes (R4g). */
+export interface RestorePath {
+  path: string;
+  change: RestoreChange;
+  /** It also differs between the thread's last end point and now: it was changed outside the
+   * agent since its last turn. Sent only when true. */
+  outside?: true;
+}
+
+/** What putting the working copy back would change (`restore.preview`, R4g). */
+export interface RestorePreview {
+  /** As asked; absent for the undo of the last restore. */
+  turn?: number;
+  /** At most the first 500. */
+  paths: RestorePath[];
+  /** Paths beyond the first 500, not listed. */
+  more: number;
+  /** What is staged changes too. */
+  staged: boolean;
+  /** Turns after `turn` whose changes this also undoes (0 for the undo). */
+  laterTurns: number;
+  /** Opaque: `restore.apply` gives it back, and is refused when the copy changed since. */
+  fingerprint: string;
 }
 
 /** A thread's working copy (R4f). */
@@ -690,6 +737,18 @@ export interface SessionsMethods {
    * when it changed since); the thread stays, with `worktree.removed`. Desktop only. */
   "worktree.remove": {
     params: { threadId: string; fingerprint: string };
+    result: { thread: Thread };
+  };
+  /** What putting the thread's working copy back as it was before `turn` would change; without
+   * `turn`, what undoing the last restore would change. Desktop only (R4g). */
+  "restore.preview": {
+    params: { threadId: string; turn?: number };
+    result: { preview: RestorePreview };
+  };
+  /** Puts the working copy back as the preview that gave `fingerprint` showed it (refused when it
+   * changed since); without `turn`, undoes the last restore. Desktop only (R4g). */
+  "restore.apply": {
+    params: { threadId: string; turn?: number; fingerprint: string };
     result: { thread: Thread };
   };
 }

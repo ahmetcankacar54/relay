@@ -11,6 +11,7 @@ import type {
   Message,
   Model,
   Project,
+  RestorePreview,
   SessionsMethods,
   Thread,
   TurnOptions,
@@ -203,6 +204,16 @@ export interface SessionsStore {
   /** Deletes the thread's working copy as the inspect that gave `fingerprint` showed it
    * (`worktree.remove`); desktop only. */
   removeWorktree(threadId: string, fingerprint: string): Promise<Thread>;
+  /** What putting the thread's working copy back as it was before `turn` would change; without
+   * `turn`, what undoing the last restore would change (`restore.preview`); desktop only. */
+  previewRestore(threadId: string, turn?: number): Promise<RestorePreview>;
+  /** Puts the working copy back as the preview that gave `fingerprint` showed it; without `turn`,
+   * undoes the last restore (`restore.apply`); desktop only. */
+  applyRestore(
+    threadId: string,
+    fingerprint: string,
+    turn?: number,
+  ): Promise<Thread>;
   answerApproval(
     threadId: string,
     itemId: string,
@@ -360,6 +371,8 @@ export function createSessionsStore(
     worktreeBase,
     inspectWorktree,
     removeWorktree,
+    previewRestore,
+    applyRestore,
     answerApproval,
     answerQuestion,
     removeQueued,
@@ -428,6 +441,8 @@ export function createSessionsStore(
     worktreeBase,
     inspectWorktree,
     removeWorktree,
+    previewRestore,
+    applyRestore,
     answerApproval,
     answerQuestion,
     removeQueued,

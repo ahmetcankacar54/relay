@@ -47,6 +47,7 @@ import { demoSearch } from "./demo-search";
 import { seedDemoData } from "./demo-seed";
 import { createDemoThreadCalls } from "./demo-thread-calls";
 import { createDemoTurns } from "./demo-turn";
+import { createDemoRestore } from "./demo-restore";
 import { createDemoWorktrees } from "./demo-worktree";
 import { base64ToBytes, bytesToBase64 } from "../lib/images";
 
@@ -132,6 +133,7 @@ export function createDemoClient(
   const turns = createDemoTurns(s, records);
   const { signalStop, finishTurn } = turns;
   const worktrees = createDemoWorktrees(s, records);
+  const restore = createDemoRestore(s, records);
   const { threadCall, clearContinuations } = createDemoThreadCalls(
     s,
     records,
@@ -440,6 +442,17 @@ export function createDemoClient(
       case "worktree.remove":
         return (await worktrees.remove(
           params as SessionsMethods["worktree.remove"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      // Undoing turns in a working copy (R4g): desktop only.
+      case "restore.preview":
+        return (await restore.preview(
+          params as SessionsMethods["restore.preview"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "restore.apply":
+        return (await restore.apply(
+          params as SessionsMethods["restore.apply"]["params"],
         )) as SessionsMethods[M]["result"];
 
       case "thread.create": {

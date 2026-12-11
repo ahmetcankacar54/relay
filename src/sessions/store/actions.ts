@@ -1,11 +1,12 @@
 // The actions that are single calls to the engine: projects, a thread's settings and removal,
 // stop and resume, ending the commands a turn left running, continuing when a limit renews, a
-// thread's working copy, the answers to approvals and questions, and taking a message off the
-// queue.
+// thread's working copy and undoing its turns, the answers to approvals and questions, and taking
+// a message off the queue.
 
 import type {
   ApprovalChoice,
   Project,
+  RestorePreview,
   SessionsMethods,
   Thread,
   WorktreeBase,
@@ -128,6 +129,36 @@ export function createThreadActions({
     return thread;
   }
 
+  /** What putting the thread's working copy back as it was before `turn` would change, or, without
+   * `turn`, what undoing the last restore would change (`restore.preview`). */
+  async function previewRestore(
+    threadId: string,
+    turn?: number,
+  ): Promise<RestorePreview> {
+    const { preview } = await client.call(
+      "restore.preview",
+      turn === undefined ? { threadId } : { threadId, turn },
+    );
+    return preview;
+  }
+
+  /** Puts the working copy back as the preview that gave `fingerprint` showed it, or undoes the
+   * last restore without `turn` (`restore.apply`); `thread.restore` comes with the engine's
+   * `thread-upsert`. */
+  async function applyRestore(
+    threadId: string,
+    fingerprint: string,
+    turn?: number,
+  ): Promise<Thread> {
+    const { thread } = await client.call(
+      "restore.apply",
+      turn === undefined
+        ? { threadId, fingerprint }
+        : { threadId, turn, fingerprint },
+    );
+    return thread;
+  }
+
   async function answerApproval(
     threadId: string,
     itemId: string,
@@ -176,6 +207,8 @@ export function createThreadActions({
     worktreeBase,
     inspectWorktree,
     removeWorktree,
+    previewRestore,
+    applyRestore,
     answerApproval,
     answerQuestion,
     removeQueued,

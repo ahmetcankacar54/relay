@@ -26,6 +26,7 @@ uses "sen". English uses curly apostrophes (’).
 | A conversation on the Sessions page | oturum | session | Page title: "Oturumlar" / "Sessions". |
 | A project folder | proje | project | |
 | A session's own copy of its project | çalışma kopyası | working copy | A git worktree that Relay makes for one session, on its own branch; never "worktree" on screen. |
+| A working copy's restore point | geri alma noktası | restore point | What Relay records of a working copy at the start and end of each turn; never "snapshot" or "checkpoint" on screen. |
 | A session with no title yet | Başlıksız oturum | Untitled session | |
 | The coding agent running a session | ajan | agent | |
 | The model an agent runs | model | model | |

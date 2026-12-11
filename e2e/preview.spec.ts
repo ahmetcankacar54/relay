@@ -4203,3 +4203,162 @@ test("phone page: a phone is offered no working copy switch and no deleting of a
     page.getByRole("menuitem", { name: "Delete working copy…" }),
   ).toHaveCount(0);
 });
+
+// Stage 4g: undoing turns in a working copy, and the reverse patch of a turn in a project's own
+// folder.
+
+/** Opens "Undo from here…" under the user message of `turn` of the open thread. */
+async function openUndoFrom(page: Page, turn: number) {
+  const action = page
+    .locator('[data-slot="user-message"]')
+    .nth(turn - 1)
+    .getByRole("button", { name: "Undo from here…" });
+  await action.scrollIntoViewIfNeeded();
+  await action.click();
+  const dialog = page.locator('[data-slot="restore-dialog"]');
+  await expect(dialog.locator('[data-slot="restore-look"]')).toBeVisible();
+  return dialog;
+}
+
+test("sessions undo from here: the dialog lists what changes and fits, axe finds nothing, and the restore shows the notice whose Undo puts it back, at 1280 px", async ({
+  page,
+}) => {
+  const viewport = { width: 1280, height: 800 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Refactor cart reducer/);
+  await expect(
+    page.getByRole("button", { name: "Undo from here…" }),
+  ).toHaveCount(3);
+  await expect(page.locator('[data-slot="restore-notice"]')).toHaveCount(0);
+
+  const dialog = await openUndoFrom(page, 2);
+  await expect(
+    dialog.getByRole("heading", { name: "Undo from here?" }),
+  ).toBeVisible();
+  await expect(dialog).toContainText(
+    "The working copy goes back to how it was before turn 2.",
+  );
+  await expect(dialog.locator('[data-slot="restore-path"]')).toHaveCount(5);
+  await expect(dialog.locator('[data-slot="restore-outside"]')).toHaveText(
+    "changed outside the session",
+  );
+  await expect(dialog.locator('[data-slot="restore-later"]')).toHaveText(
+    "The changes of the later turn go too.",
+  );
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the restore dialog");
+  let serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  await dialog.getByRole("button", { name: "Undo from here" }).click();
+  await expect(dialog).toHaveCount(0);
+  const notice = page.locator('[data-slot="restore-notice"]');
+  await expect(notice).toContainText(
+    "The working copy is as it was before turn 2.",
+  );
+  await expectNothingCut(notice, "the restore notice");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  await notice.getByRole("button", { name: "Undo" }).click();
+  const undo = page.locator('[data-slot="restore-dialog"]');
+  await expect(undo).toHaveAttribute("data-form", "undo");
+  await expect(
+    undo.getByRole("heading", { name: "Undo the restore?" }),
+  ).toBeVisible();
+  await expect(undo.locator('[data-slot="restore-look"]')).toBeVisible();
+  await expectNothingCut(undo, "the undo's dialog");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  await undo.getByRole("button", { name: "Undo the restore" }).click();
+  await expect(undo).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+});
+
+test("sessions undo from here: a restore that stops part way says so in the dialog, and its notice fits at 390 px with nothing cut, and axe finds nothing", async ({
+  page,
+}) => {
+  const viewport = { width: 390, height: 844 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Refactor cart reducer/);
+  const dialog = await openUndoFrom(page, 3);
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the restore dialog at 390 px");
+  // The demo's third turn stops part way (T7): the dialog says so and stays.
+  await dialog.getByRole("button", { name: "Undo from here" }).click();
+  await expect(dialog.locator('[data-slot="restore-error"]')).toHaveText(
+    "Relay could not put everything back. Undo the restore to go back.",
+  );
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  const notice = page.locator('[data-slot="restore-notice"]');
+  await expect(notice).toContainText(
+    "Relay could not put the working copy all the way back to before turn 3.",
+  );
+  const undo = notice.getByRole("button", { name: "Undo" });
+  await expect(undo).toBeVisible();
+  expect(inside(await undo.boundingBox(), window)).toBe(true);
+  expect(inside(await notice.boundingBox(), window)).toBe(true);
+  await expectNothingCut(notice, "the restore notice at 390 px");
+  await expectNothingCut(
+    page.locator('[data-slot="thread-header"]'),
+    "the header above the notice",
+  );
+  expect(await pageScrollsSideways(page)).toBe(false);
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+});
+
+for (const viewport of SIZES) {
+  test(`sessions reverse patch: a turn's reverse patch opens in a dialog that fits, says what to check, copies it, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    // A thread with a working copy offers Undo from here instead.
+    await openThread(page, /Refactor cart reducer/);
+    await expect(
+      page.locator('[data-slot="reverse-patch-action"]'),
+    ).toHaveCount(0);
+    await openThread(page, /Add sessions client and store/);
+    const action = page.getByRole("button", { name: "Copy reverse patch…" });
+    await action.scrollIntoViewIfNeeded();
+    await expect(action).toBeVisible();
+    await action.click();
+    const dialog = page.locator('[data-slot="reverse-patch-dialog"]');
+    await expect(
+      dialog.getByRole("heading", { name: "Reverse patch" }),
+    ).toBeVisible();
+    const patch =
+      "--- a/src/sessions/store/index.ts\n+++ b/src/sessions/store/index.ts\n@@ -1 +1 @@\n-new\n+old\n";
+    await expect(
+      dialog.locator('[data-slot="reverse-patch-text"]'),
+    ).toBeVisible();
+    expect(
+      await dialog
+        .locator('[data-slot="reverse-patch-text"]')
+        .evaluate((el) => el.textContent),
+    ).toBe(patch);
+    await expect(dialog.locator('[data-slot="reverse-patch-note"]')).toHaveText(
+      "Check it before you apply it: it reverses the edits as the agent reported them.",
+    );
+    expect(inside(await settledBox(dialog), window)).toBe(true);
+    await expectNothingCut(dialog, "the reverse patch dialog");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await dialog.getByRole("button", { name: "Copy" }).click();
+    await expect(dialog.getByRole("button", { name: "Copied" })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      patch,
+    );
+    await dialog.getByRole("button", { name: "Close" }).first().click();
+    await expect(dialog).toHaveCount(0);
+  });
+}

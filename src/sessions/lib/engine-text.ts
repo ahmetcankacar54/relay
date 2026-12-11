@@ -10,6 +10,7 @@
 import type { Agent, Item } from "../../../shared/sessions";
 import type { MessageId, T } from "@/data/i18n";
 import { megabytes, wholeNumber, type ImageRefusal } from "./images";
+import { RESTORE_SENTENCES, type RestoreSentenceId } from "./restore";
 import { WORKTREE_SENTENCES, type WorktreeSentenceId } from "./worktree";
 
 /** An image refusal in the page's words. */
@@ -554,6 +555,26 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     ] as const satisfies ReadonlyArray<[WorktreeSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(WORKTREE_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
+  // Undoing turns in a working copy (R4g contract §4: T1–T9). T6 is S12's text, so it reads as S12.
+  ...(
+    [
+      ["T1", "sessions.engine.restoreNoPoint"],
+      ["T1a", "sessions.engine.restoreTooLarge"],
+      ["T1b", "sessions.engine.restoreNotKept"],
+      ["T2", "sessions.engine.restoreBusy"],
+      ["T3", "sessions.engine.restoreCommits"],
+      ["T4", "sessions.engine.restoreConflicts"],
+      ["T5", "sessions.engine.restoreTypeChanged"],
+      ["T6", "sessions.engine.worktreeChanged"],
+      ["T7", "sessions.engine.restorePartWay"],
+      ["T7a", "sessions.engine.restoreNoWayBack"],
+      ["T8", "sessions.engine.restoreNothing"],
+      ["T9", "sessions.engine.restoreDesktopOnly"],
+    ] as const satisfies ReadonlyArray<[RestoreSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(RESTORE_SENTENCES[id]),
     (_, t) => t(key),
   ]),
 ];

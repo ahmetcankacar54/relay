@@ -12,6 +12,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { isActiveThreadState } from "../lib/threads";
+import { canUndoFromHere } from "../lib/restore";
+import { reversePatch, turnEdits } from "../lib/reverse-patch";
 import { liveWorktree } from "../lib/worktree";
 import { useMediaQuery } from "../lib/use-media-query";
 import { useSessions, useSessionsStore, type PendingMessage } from "../store";
@@ -23,6 +25,12 @@ import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { NewSessionView } from "./NewSessionView";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { RestoreDialog, type RestoreTarget } from "./RestoreDialog";
+import { RestoreNotice } from "./RestoreParts";
+import {
+  ReversePatchDialog,
+  type ReversePatchTarget,
+} from "./ReversePatchDialog";
 import { ThreadComposer } from "./ThreadComposer";
 import { OpenLinkDialog } from "./ThreadDialogs";
 import { ThreadHeader } from "./ThreadHeader";
@@ -282,6 +290,12 @@ export function ThreadView({
   useEffect(() => setRemoving(undefined), [threadId]);
   const [deletingWorktree, setDeletingWorktree] = useState<Thread>();
   useEffect(() => setDeletingWorktree(undefined), [threadId]);
+  // Undoing turns (R4g): the working copy put back as it was before a turn, or the last restore
+  // undone; and the reverse patch of a turn of a thread in its project's own folder.
+  const [restoring, setRestoring] = useState<RestoreTarget>();
+  useEffect(() => setRestoring(undefined), [threadId]);
+  const [reversing, setReversing] = useState<ReversePatchTarget>();
+  useEffect(() => setReversing(undefined), [threadId]);
 
   // A rename asked for from the list starts once its thread is the open one.
   const handledRenameRef = useRef<number | undefined>(undefined);
@@ -403,6 +417,18 @@ export function ThreadView({
   }
 
   const activeThreadId = thread.id;
+  const desktop = store.client.desktop === true;
+  const projectPath = project?.path;
+  const onUndoFrom = canUndoFromHere(thread, desktop)
+    ? (turn: number) => setRestoring({ thread, turn })
+    : undefined;
+  const onReversePatch = liveWorktree(thread)
+    ? undefined
+    : (turn: number) =>
+        setReversing({
+          turn,
+          patch: reversePatch(turnEdits(items, turn), projectPath),
+        });
 
   return (
     <section
@@ -438,6 +464,18 @@ export function ThreadView({
         }
       />
 
+      {thread.restore && (
+        <RestoreNotice
+          restore={thread.restore}
+          onUndo={
+            // The desktop's only, and only while the copy is there.
+            desktop && liveWorktree(thread)
+              ? () => setRestoring({ thread })
+              : undefined
+          }
+        />
+      )}
+
       <Timeline
         thread={thread}
         projectPath={project?.path}
@@ -452,6 +490,8 @@ export function ThreadView({
         onRetryPending={(clientMsgId) =>
           void store.retrySend(activeThreadId, clientMsgId)
         }
+        onUndoFrom={onUndoFrom}
+        onReversePatch={onReversePatch}
       />
 
       <ComposerDock
@@ -537,6 +577,16 @@ export function ThreadView({
         thread={deletingWorktree}
         homeDir={store.client.homeDir}
         onClose={() => setDeletingWorktree(undefined)}
+      />
+
+      <RestoreDialog
+        target={restoring}
+        onClose={() => setRestoring(undefined)}
+      />
+
+      <ReversePatchDialog
+        target={reversing}
+        onClose={() => setReversing(undefined)}
       />
 
       <FullAccessDialog
