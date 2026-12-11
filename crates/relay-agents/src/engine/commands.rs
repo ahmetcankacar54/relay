@@ -50,7 +50,9 @@ pub(super) struct CommandsBook {
     failures: HashMap<String, u32>,
     every: Duration,
     backoff_max: Duration,
-    /// By thread, how many `thread.stopCommands` end its commands now: no turn of it starts.
+    /// By thread, how many holds keep its turns from starting now: each `thread.stopCommands`
+    /// that ends its commands, and each `worktree.remove` that deletes its working copy
+    /// ([`Ending`]).
     ending: HashMap<String, usize>,
 }
 
@@ -137,10 +139,28 @@ struct CommandsRead {
     turn: i64,
 }
 
-/// Lets turns of a thread start again once `thread.stopCommands` is done with its commands.
-struct Ending<'a> {
+/// Keeps turns of a thread from starting while it lives ([`Ending::hold`]), and lets them start
+/// again once dropped: while `thread.stopCommands` ends its commands, or `worktree.remove`
+/// deletes its working copy. Dropped outside the engine's lock.
+pub(super) struct Ending<'a> {
     engine: &'a Engine,
     thread_id: String,
+}
+
+impl<'a> Ending<'a> {
+    /// From now until the hold is dropped, no turn of thread `thread_id` starts: a message sent
+    /// or resumed meanwhile waits, as for a free slot.
+    pub(super) fn hold(engine: &'a Engine, core: &mut Core, thread_id: &str) -> Self {
+        *core
+            .commands
+            .ending
+            .entry(thread_id.to_owned())
+            .or_insert(0) += 1;
+        Ending {
+            engine,
+            thread_id: thread_id.to_owned(),
+        }
+    }
 }
 
 impl Drop for Ending<'_> {
@@ -308,15 +328,7 @@ impl Engine {
                 .cloned()
                 .ok_or(EngineError::NoProvider)?;
             // From here until the commands are ended, no turn of the thread starts.
-            *core
-                .commands
-                .ending
-                .entry(thread_id.to_owned())
-                .or_insert(0) += 1;
-            let ending = Ending {
-                engine: self,
-                thread_id: thread_id.to_owned(),
-            };
+            let ending = Ending::hold(self, &mut core, thread_id);
             (
                 provider,
                 thread.native_id.filter(|id| !id.is_empty()),

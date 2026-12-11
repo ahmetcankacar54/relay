@@ -5,9 +5,12 @@
 //! and `relay:sessions-set-cli-path`. The menu bar panel has two of its own, read-only toward the
 //! engine: `relay:sessions-summary` (what needs the owner, as the app reads it) and
 //! `relay:sessions-open-thread` (the main window with that session open). The Sessions page's
-//! command palette has `relay:sessions-open-folder`, main window only: a project's folder, found
-//! by the project's id in the engine and checked by it, shown in Finder (the file manager) or, on
-//! macOS, opened in Terminal.
+//! command palette has `relay:sessions-open-folder`, main window only: a project's folder (or,
+//! from a session with a working copy, the copy's), found by its id in the engine and checked by
+//! it, shown in Finder (the file manager) or, on macOS, opened in Terminal. Settings → Sessions
+//! has the working copies folder: `relay:sessions-worktree-folder`,
+//! `relay:sessions-pick-worktree-folder` and `relay:sessions-set-worktree-folder`, main window
+//! only.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,46 @@ pub fn register(registry: &mut Registry) {
     registry.handle_for("sessions-open-thread", Callers::Panel, sessions_open_thread);
     // The Sessions page's command palette: never the panel or any other window.
     registry.handle_for("sessions-open-folder", Callers::Main, sessions_open_folder);
+    // Settings → Sessions' working copies folder: the main window's alone.
+    registry.handle_for(
+        "sessions-worktree-folder",
+        Callers::Main,
+        sessions_worktree_folder,
+    );
+    registry.handle_for(
+        "sessions-pick-worktree-folder",
+        Callers::Main,
+        sessions_pick_worktree_folder,
+    );
+    registry.handle_for(
+        "sessions-set-worktree-folder",
+        Callers::Main,
+        sessions_set_worktree_folder,
+    );
+}
+
+fn sessions_worktree_folder(_call: &Call) -> IpcResult {
+    Ok(crate::services::sessions::worktree_folder())
+}
+
+fn sessions_pick_worktree_folder(_call: &Call) -> IpcResult {
+    crate::services::sessions::pick_worktree_folder()
+}
+
+/// `[path | null]`: a path of 1 to [`SESSION_CLI_PATH_MAX`] characters, or none (the default).
+fn worktree_folder_arg(call: &Call) -> Result<Option<String>, String> {
+    if call.args.len() > 1 {
+        return Err("Expected one folder path or null.".to_owned());
+    }
+    if call.absent(0) {
+        Ok(None)
+    } else {
+        call.string(0, 1, SESSION_CLI_PATH_MAX).map(Some)
+    }
+}
+
+fn sessions_set_worktree_folder(call: &Call) -> IpcResult {
+    crate::services::sessions::set_worktree_folder(worktree_folder_arg(call)?)
 }
 
 /// What opens a project's folder.
@@ -62,10 +105,45 @@ enum FolderApp {
     Terminal,
 }
 
-/// `[projectId, "finder" | "terminal"]`, `terminal` only where `macos`; each refusal is one
-/// plain sentence.
+/// What the palette opens: a project's folder, or from one of its sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderTarget {
+    project_id: String,
+    app: FolderApp,
+    /// The session the palette was opened from, when it names one: its working copy opens.
+    thread_id: Option<String>,
+}
+
+/// `[projectId, "finder" | "terminal", threadId?]`, `terminal` only where `macos`, the session
+/// id one the engine makes (or `null`); each refusal is one plain sentence.
+fn open_folder_target(call: &Call, macos: bool) -> Result<FolderTarget, String> {
+    if !(2..=3).contains(&call.args.len()) {
+        return Err(
+            "Expected a project id, what opens its folder and maybe a session id.".to_owned(),
+        );
+    }
+    let (project_id, app) = open_folder_args(call, macos)?;
+    let thread_id = if call.absent(2) {
+        None
+    } else {
+        let id = call
+            .arg(2)
+            .as_str()
+            .and_then(ThreadId::parse)
+            .ok_or_else(|| "Session id must be 32 lowercase hexadecimal characters.".to_owned())?;
+        Some(id.as_str().to_owned())
+    };
+    Ok(FolderTarget {
+        project_id,
+        app,
+        thread_id,
+    })
+}
+
+/// `[projectId, "finder" | "terminal"]` (and what follows, read by [`open_folder_target`]),
+/// `terminal` only where `macos`; each refusal is one plain sentence.
 fn open_folder_args(call: &Call, macos: bool) -> Result<(String, FolderApp), String> {
-    if call.args.len() != 2 {
+    if call.args.len() < 2 {
         return Err("Expected a project id and what opens its folder.".to_owned());
     }
     let id = call
@@ -123,11 +201,13 @@ fn folder_action(
     }
 }
 
-/// Shows a project's folder in Finder (the file manager elsewhere) or opens it in Terminal.
+/// Shows a project's folder in Finder (the file manager elsewhere) or opens it in Terminal; from
+/// a session with a working copy, the copy's folder.
 fn sessions_open_folder(call: &Call) -> IpcResult {
-    let (id, app) = open_folder_args(call, cfg!(target_os = "macos"))?;
-    let folder = crate::services::sessions::project_folder(&id)?;
-    match folder_action(folder, app, |key| std::env::var_os(key)) {
+    let target = open_folder_target(call, cfg!(target_os = "macos"))?;
+    let folder =
+        crate::services::sessions::session_folder(&target.project_id, target.thread_id.as_deref())?;
+    match folder_action(folder, target.app, |key| std::env::var_os(key)) {
         FolderAction::Reveal(folder) => STATE.shell().show_item_in_folder(&folder),
         FolderAction::Terminal(mut command) => {
             let opened = command.status().is_ok_and(|status| status.success());
@@ -336,22 +416,36 @@ mod tests {
     }
 
     #[test]
-    fn the_open_folder_call_takes_a_project_id_and_finder_or_terminal() {
+    fn the_open_folder_call_takes_a_project_id_finder_or_terminal_and_maybe_a_session() {
         const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        const THREAD: &str = "00112233445566778899aabbccddeeff";
         let args = |values: Vec<Value>, macos: bool| {
-            open_folder_args(&Call::new(Sender::Main, values), macos)
+            open_folder_target(&Call::new(Sender::Main, values), macos)
+                .map(|target| (target.project_id, target.app, target.thread_id))
         };
         for macos in [true, false] {
             assert_eq!(
                 args(vec![json!(ID), json!("finder")], macos),
-                Ok((ID.to_owned(), FolderApp::Finder))
+                Ok((ID.to_owned(), FolderApp::Finder, None))
             );
         }
         assert_eq!(
             args(vec![json!(ID), json!("terminal")], true),
-            Ok((ID.to_owned(), FolderApp::Terminal))
+            Ok((ID.to_owned(), FolderApp::Terminal, None))
+        );
+        assert_eq!(
+            args(vec![json!(ID), json!("finder"), json!(THREAD)], true),
+            Ok((ID.to_owned(), FolderApp::Finder, Some(THREAD.to_owned())))
+        );
+        assert_eq!(
+            args(vec![json!(ID), json!("terminal"), Value::Null], true),
+            Ok((ID.to_owned(), FolderApp::Terminal, None))
         );
         for bad in [
+            vec![json!(ID), json!("finder"), json!(THREAD.to_uppercase())],
+            vec![json!(ID), json!("finder"), json!(&THREAD[..31])],
+            vec![json!(ID), json!("finder"), json!(42)],
+            vec![json!(ID), json!("finder"), json!(THREAD), json!("extra")],
             vec![],
             vec![json!(ID)],
             vec![json!(ID), json!("finder"), json!("extra")],
@@ -365,6 +459,25 @@ mod tests {
             let error = args(bad.clone(), true).unwrap_err();
             assert!(error.ends_with('.'), "{bad:?}: {error}");
         }
+    }
+
+    #[test]
+    fn the_set_worktree_folder_call_takes_a_path_or_null() {
+        let arg = |values: Vec<Value>| worktree_folder_arg(&Call::new(Sender::Main, values));
+        assert_eq!(
+            arg(vec![json!("/Users/me/Copies")]),
+            Ok(Some("/Users/me/Copies".to_owned()))
+        );
+        assert_eq!(arg(vec![Value::Null]), Ok(None));
+        assert_eq!(arg(vec![]), Ok(None));
+        let long = format!("/{}", "a".repeat(SESSION_CLI_PATH_MAX));
+        for bad in [vec![json!("")], vec![json!(42)], vec![json!(long)]] {
+            assert!(arg(bad.clone()).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            arg(vec![json!("/a"), json!("/b")]),
+            Err("Expected one folder path or null.".to_owned())
+        );
     }
 
     #[test]

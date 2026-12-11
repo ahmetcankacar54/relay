@@ -948,6 +948,7 @@ export default {
   "electronMain.selectTheClaudeCodeCliFile": "Claude Code CLI 파일 선택",
   "electronMain.selectTheCodexCliFile": "Codex CLI 파일 선택",
   "electronMain.selectTheProjectFolder": "프로젝트 폴더 선택",
+  "electronMain.selectTheWorktreeFolder": "작업 사본용 폴더 선택",
   "electronMain.sessionsRunning": "에이전트 세션 {count}개가 작업 중이에요.",
   "electronMain.sessionsWaitingLost": "그중 {count}개는 승인이나 답변을 기다리고 있고, 종료하면 사라져요.",
   "electronMain.signInNotFinished": "로그인 완료 안 됨",

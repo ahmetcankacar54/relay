@@ -951,6 +951,7 @@ export default {
   "electronMain.selectTheClaudeCodeCliFile": "Choisir le fichier Claude Code CLI",
   "electronMain.selectTheCodexCliFile": "Choisir le fichier Codex CLI",
   "electronMain.selectTheProjectFolder": "Choisir le dossier du projet",
+  "electronMain.selectTheWorktreeFolder": "Choisir le dossier des copies de travail",
   "electronMain.sessionsRunning": "{count, plural, one {# session d’agent est en cours.} other {# sessions d’agent sont en cours.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# d’entre elles attend un accord ou une réponse, qui sera perdu en quittant.} other {# d’entre elles attendent un accord ou une réponse, qui seront perdus en quittant.}}",
   "electronMain.signInNotFinished": "Connexion inachevée",

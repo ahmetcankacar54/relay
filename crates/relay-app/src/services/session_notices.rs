@@ -560,6 +560,7 @@ mod tests {
             not_for_phones: false,
             background_commands: 0,
             continue_at: None,
+            worktree: None,
         }
     }
 

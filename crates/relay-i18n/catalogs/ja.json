@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "Claude Code CLI のファイルを選択",
   "electronMain.selectTheCodexCliFile": "Codex CLI のファイルを選択",
   "electronMain.selectTheProjectFolder": "プロジェクトフォルダを選択",
+  "electronMain.selectTheWorktreeFolder": "作業コピー用のフォルダを選択",
   "electronMain.sessionsRunning": "{count, plural, other {# 個のエージェントセッションが作業中です。}}",
   "electronMain.sessionsWaitingLost": "{count, plural, other {そのうち # 個は承認または回答を待っており、終了するとそれは失われます。}}",
   "electronMain.signInNotFinished": "サインインが完了していません",

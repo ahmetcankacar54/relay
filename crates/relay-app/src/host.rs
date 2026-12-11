@@ -98,9 +98,17 @@ fn file_builder(
 
 /// An open panel for a folder; `None` when cancelled (Electron's `openDirectory`).
 pub fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
+    pick_folder_in(app, title, None)
+}
+
+/// [`pick_folder`], opening at `start` when given.
+pub fn pick_folder_in(app: &AppHandle, title: &str, start: Option<&Path>) -> Option<PathBuf> {
     let mut builder = app.dialog().file().set_can_create_directories(true);
     if !title.is_empty() {
         builder = builder.set_title(title);
+    }
+    if let Some(start) = start {
+        builder = builder.set_directory(start);
     }
     builder.blocking_pick_folder()?.into_path().ok()
 }

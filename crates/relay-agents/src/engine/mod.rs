@@ -19,6 +19,7 @@ mod projects;
 mod subscriptions;
 mod threads;
 mod turns;
+mod worktrees;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -61,6 +62,7 @@ pub use messages::{
 pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
     DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
+    resolved as resolved_folder,
 };
 #[cfg(feature = "http")]
 pub(crate) use subscriptions::Devices;
@@ -129,6 +131,10 @@ pub enum EngineError {
     NoProvider,
     #[error("{0}")]
     Invalid(String),
+    /// What was asked cannot be done while something of the thread still runs; the sentence
+    /// says what.
+    #[error("{0}")]
+    Busy(String),
     #[error("Item is not waiting for an answer")]
     NotWaiting,
     #[error("Sessions engine is shut down")]
@@ -301,6 +307,9 @@ struct Core {
     /// The folders no project may be, hold or lie inside: the host's data folder
     /// ([`Engine::set_data_folder`]), resolved.
     data_folders: Vec<PathBuf>,
+    /// The folder working copies are made in ([`Engine::set_worktree_folder`]); none until the
+    /// host names one.
+    worktree_folder: Option<PathBuf>,
     /// By thread, the waiting message the thread last said it holds back ([`messages`]), so it
     /// says so once.
     held_said: HashMap<String, String>,
@@ -390,6 +399,7 @@ impl Core {
             phone_projects,
             phone_threads: HashMap::new(),
             data_folders: Vec::new(),
+            worktree_folder: None,
             held_said: HashMap::new(),
             quiet_start: None,
             models_cache: HashMap::new(),
@@ -504,6 +514,9 @@ pub struct Engine {
     limits_wake: Mutex<LimitsWake>,
     /// The listing of sessions started elsewhere each agent runs, at most one at a time.
     listings: Arc<Listings>,
+    /// One working copy made or deleted at a time ([`worktrees`]). Taken before `core`, never
+    /// while holding it; git runs while it is held, `core` never is.
+    worktree_git: Mutex<()>,
 }
 
 impl Drop for Engine {
@@ -581,6 +594,7 @@ impl Engine {
             limits_reads: Mutex::new(()),
             limits_wake: Mutex::new(LimitsWake::default()),
             listings: Arc::new(Listings::default()),
+            worktree_git: Mutex::new(()),
         });
         // Every provider may say that its capabilities changed; the page learns it as
         // `agents-changed`.
@@ -769,6 +783,11 @@ impl Engine {
 
     fn lock_core(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The turn to make or delete a working copy; never taken while holding `core`.
+    fn lock_worktree_git(&self) -> MutexGuard<'_, ()> {
+        self.worktree_git.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn wake_timer(&self) {

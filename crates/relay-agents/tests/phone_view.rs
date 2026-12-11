@@ -406,20 +406,33 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
         "project.remove" => one(json!({ "id": project }), Expect::Forbidden),
         "project.phone" => one(json!({ "id": project, "on": true }), Expect::Forbidden),
         "thread.create" => {
+            // A working copy is the desktop's to make, in any project.
+            let copy = (
+                json!({ "projectId": project, "agent": "codex", "access": "edit",
+                        "worktree": { "base": "0".repeat(40), "name": "from-a-phone" } }),
+                Expect::Forbidden,
+            );
             if thread == w.closed_account {
-                one(
-                    json!({ "projectId": project, "agent": "claude",
-                            "accountId": CLOSED_ACCOUNT, "access": "edit" }),
-                    Expect::NotFound,
-                )
+                vec![
+                    (
+                        json!({ "projectId": project, "agent": "claude",
+                                "accountId": CLOSED_ACCOUNT, "access": "edit" }),
+                        Expect::NotFound,
+                    ),
+                    copy,
+                ]
             } else if thread == w.in_closed_project {
-                one(
-                    json!({ "projectId": project, "agent": "codex", "access": "edit" }),
-                    Expect::NotFound,
-                )
+                vec![
+                    (
+                        json!({ "projectId": project, "agent": "codex", "access": "edit" }),
+                        Expect::NotFound,
+                    ),
+                    copy,
+                ]
             } else {
-                // A thread marked "not for phones" is not a place to create one: nothing to walk.
-                Vec::new()
+                // A thread marked "not for phones" is not a place to create one: only the copy,
+                // refused before anything is looked at.
+                vec![copy]
             }
         }
         "thread.open" => vec![
@@ -488,6 +501,14 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
         ),
         "limits.get" => one(json!({ "refresh": true }), Expect::Answers),
         "changes.get" => one(json!({ "threadId": thread }), Expect::NotFound),
+        // Working copies are the desktop's alone: a device is refused before anything is looked
+        // at, a thread it may see or not.
+        "worktree.base" => one(json!({ "projectId": project }), Expect::Forbidden),
+        "worktree.inspect" => one(json!({ "threadId": thread }), Expect::Forbidden),
+        "worktree.remove" => one(
+            json!({ "threadId": thread, "fingerprint": "f" }),
+            Expect::Forbidden,
+        ),
         other => panic!("the walk has no case for {other}: add one"),
     }
 }

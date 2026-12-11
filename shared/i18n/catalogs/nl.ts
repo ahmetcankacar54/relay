@@ -950,6 +950,7 @@ export default {
   "electronMain.selectTheClaudeCodeCliFile": "Kies het bestand van de Claude Code CLI",
   "electronMain.selectTheCodexCliFile": "Kies het bestand van de Codex CLI",
   "electronMain.selectTheProjectFolder": "Kies de projectmap",
+  "electronMain.selectTheWorktreeFolder": "Kies de map voor werkkopieën",
   "electronMain.sessionsRunning": "{count, plural, one {Er werkt # agentsessie.} other {Er werken # agentsessies.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# daarvan wacht op een goedkeuring of een antwoord, die bij het afsluiten verloren gaat.} other {# daarvan wachten op een goedkeuring of een antwoord, die bij het afsluiten verloren gaan.}}",
   "electronMain.signInNotFinished": "Aanmelding niet voltooid",

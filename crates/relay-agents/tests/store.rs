@@ -164,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '10' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '11' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -177,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 10,
-                supported: 9
+                found: 11,
+                supported: 10
             }
         ),
         "unexpected error: {err:?}"
@@ -367,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "9");
+        assert_eq!(found, "10");
     }
 }
 
@@ -417,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "9");
+    assert_eq!(version, "10");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1533,7 +1533,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "9");
+    assert_eq!(version, "10");
     drop(db);
 
     // A turn that starts takes both away, in the same step.
@@ -1718,4 +1718,91 @@ fn a_continuation_kept_by_version_8_says_nothing_of_what_it_runs_and_is_taken_aw
     let store = open_test_store(&dir);
     assert!(store.continuations().unwrap().is_empty());
     assert_eq!(store.thread(&thread_id).unwrap().unwrap().continue_at, None);
+}
+
+#[test]
+fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let (project_id, ids) = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        let ids: Vec<String> = ["One", "Two"]
+            .iter()
+            .map(|title| {
+                store
+                    .create_thread(new_thread(&project.id, Agent::Codex, title))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        (project.id, ids)
+    };
+    // As version 9 kept its threads: no working copy columns.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN worktree_path;
+         ALTER TABLE threads DROP COLUMN worktree_branch;
+         ALTER TABLE threads DROP COLUMN worktree_base;
+         ALTER TABLE threads DROP COLUMN worktree_removed;
+         ALTER TABLE threads DROP COLUMN worktree_real_path;
+         UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    let threads = store.threads(true).unwrap();
+    let mut kept: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    kept.sort();
+    let mut expected: Vec<&str> = ids.iter().map(String::as_str).collect();
+    expected.sort();
+    assert_eq!(kept, expected);
+    assert!(threads.iter().all(|t| t.worktree.is_none()));
+    assert_eq!(store.worktree_real_path(&ids[0]).unwrap(), None);
+    let version: String = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "10");
+
+    // A thread with a working copy keeps it, and where it resolved; only the mark changes it.
+    let copy = relay_agents::store::NewWorktree {
+        path: "/copies/p/work".to_owned(),
+        branch: "relay/work".to_owned(),
+        base: "a".repeat(40),
+        real_path: "/private/copies/p/work".to_owned(),
+    };
+    let made = store
+        .create_thread_in(new_thread(&project_id, Agent::Codex, "Copy"), &copy)
+        .unwrap();
+    let worktree = made.worktree.clone().unwrap();
+    assert_eq!(
+        (
+            worktree.path.as_str(),
+            worktree.branch.as_str(),
+            worktree.removed
+        ),
+        ("/copies/p/work", "relay/work", false)
+    );
+    assert_eq!(store.thread(&made.id).unwrap().unwrap(), made);
+    assert_eq!(
+        store.worktree_real_path(&made.id).unwrap().as_deref(),
+        Some("/private/copies/p/work")
+    );
+    let mut renamed = made.clone();
+    renamed.title = "Renamed".to_owned();
+    renamed.worktree = None;
+    assert_eq!(store.save_thread(&renamed).unwrap().worktree, made.worktree);
+    let marked = store.set_worktree_removed(&made.id).unwrap();
+    assert!(marked.worktree.unwrap().removed);
+    assert!(matches!(
+        store.set_worktree_removed(&ids[0]),
+        Err(StoreError::NotFound(_))
+    ));
 }

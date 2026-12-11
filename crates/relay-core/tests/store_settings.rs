@@ -516,6 +516,63 @@ mod session_settings {
         assert_eq!(without.sessions, None);
     }
 
+    /// One door for the working copies folder too: the Sessions settings' own calls.
+    #[test]
+    fn a_patch_can_neither_set_nor_drop_the_working_copies_folder() {
+        use relay_core::shared::session_settings::{keep_worktree_folder, session_settings};
+        for folder in [json!("/Users/me/Copies"), json!(""), Value::Null] {
+            assert!(patch(json!({ "sessions": { "worktreeFolder": folder } })).is_err());
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "sessions": { "worktreeFolder": folder } })
+                )
+                .is_err()
+            );
+        }
+        // The registry keeps it, as the checked calls write it; an empty one is refused there.
+        let stored = json!({ "keepAwake": false, "worktreeFolder": "/Users/me/Copies" });
+        assert_eq!(
+            parse_settings(&defaults_with("sessions", stored.clone()))["sessions"],
+            stored
+        );
+        let before: RelaySettings =
+            serde_json::from_value(defaults_with("sessions", stored)).unwrap();
+        assert_eq!(
+            session_settings(before.sessions.as_ref())
+                .worktree_folder
+                .as_deref(),
+            Some("/Users/me/Copies")
+        );
+        for group in [
+            json!({ "keepAwake": true }),
+            json!({ "defaultAccess": "edit" }),
+            json!({}),
+        ] {
+            let mut next = before.clone();
+            next.sessions = serde_json::from_value(
+                patch(json!({ "sessions": group })).unwrap()["sessions"].clone(),
+            )
+            .unwrap();
+            keep_worktree_folder(&before, &mut next);
+            assert_eq!(
+                next.sessions.unwrap().worktree_folder.as_deref(),
+                Some("/Users/me/Copies"),
+                "{group}"
+            );
+        }
+        // A patch that drops the group keeps it too, and one without it adds none.
+        let mut dropped = before.clone();
+        dropped.sessions = None;
+        keep_worktree_folder(&before, &mut dropped);
+        assert_eq!(
+            dropped.sessions.unwrap().worktree_folder.as_deref(),
+            Some("/Users/me/Copies")
+        );
+        let mut without = default_settings();
+        keep_worktree_folder(&default_settings(), &mut without);
+        assert_eq!(without.sessions, None);
+    }
+
     #[test]
     fn a_stored_full_or_unknown_default_access_reads_as_ask() {
         for word in [json!("full"), json!("refuse"), json!("whatever"), json!(3)] {

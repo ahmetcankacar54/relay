@@ -946,6 +946,7 @@ export const en = {
   "electronMain.selectTheClaudeCodeCliFile": "Select the Claude Code CLI file",
   "electronMain.selectTheCodexCliFile": "Select the Codex CLI file",
   "electronMain.selectTheProjectFolder": "Select the project folder",
+  "electronMain.selectTheWorktreeFolder": "Choose the folder for working copies",
   "electronMain.sessionsRunning": "{count, plural, one {# agent session is working.} other {# agent sessions are working.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# of them waits for an approval or an answer, which quitting drops.} other {# of them wait for an approval or an answer, which quitting drops.}}",
   "electronMain.signInNotFinished": "Sign-in not finished",

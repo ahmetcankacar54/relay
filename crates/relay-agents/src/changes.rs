@@ -2,7 +2,8 @@
 //! nothing here stages, commits or writes to the repository.
 //!
 //! Every doubt ends in "not shown", never in "read anyway": only a folder whose own `.git` is a
-//! real directory is read, git runs with an environment and a configuration of its own, and a
+//! real directory, or a working copy git made of a repository whose own record leads back to it
+//! ([`repository`]), is read; git runs with an environment and a configuration of its own, and a
 //! repository whose own configuration names anything git would run (a filter, a diff command,
 //! hooks, an include) is not read at all.
 
@@ -117,12 +118,13 @@ enum Run {
     Late,
 }
 
-/// git on the repository that is this very folder, with its own `.git` named outright, so that
-/// nothing above it, no other work tree and no submodule is looked at.
+/// git on the repository of this very folder, with its git folder named outright
+/// ([`repository`]), so that nothing above it, no other work tree and no submodule is looked at.
 struct Git {
     exe: PathBuf,
     env: Env,
     folder: PathBuf,
+    git_dir: PathBuf,
     deadline: Instant,
 }
 
@@ -139,7 +141,7 @@ impl Git {
         };
         let deadline = Instant::now() + left;
         let mut git_dir = OsString::from("--git-dir=");
-        git_dir.push(self.folder.join(".git"));
+        git_dir.push(&self.git_dir);
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.folder);
         let mut command = Command::new(&self.exe);
@@ -214,7 +216,7 @@ impl Git {
 }
 
 /// Ends `child` and everything in its process group at once, and reaps it.
-fn end_group(child: &mut std::process::Child) {
+pub(crate) fn end_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let group = child.id() as libc::pid_t;
@@ -255,7 +257,7 @@ const GIT_KEEP: &[&str] = &[
 /// inherited `PATH`), of that only [`GIT_KEEP`] and the `LC_*` settings, and no system or global
 /// configuration, so no filter, alias, credential or other helper of the owner's runs either.
 /// `HOME` is left as it is.
-fn git_env(env: &Env, exe: &Path) -> Env {
+pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
     let mut out: Env = provider_env(env, exe)
         .into_iter()
         .filter(|(key, _)| {
@@ -290,16 +292,135 @@ fn runs_something(name: &str) -> bool {
         )
 }
 
-/// Only a folder whose `.git` is a real directory of its own is read; a symbolic link or a
-/// `.git` file that points elsewhere (a linked work tree, a submodule) is not. The check of the
-/// repository's own configuration comes before anything else and must succeed to count.
-fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
-    match std::fs::symlink_metadata(folder.join(".git")) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Gate::NotRepository,
-        Err(_) => return Gate::Hidden,
-        Ok(meta) if !meta.file_type().is_dir() => return Gate::Hidden,
-        Ok(_) => {}
+/// The most a `.git` file that points to a working copy's record may hold.
+const MAX_POINTER: u64 = 4 * 1024;
+/// The most one of the files of a working copy's record (`gitdir`, `commondir`) may hold.
+const MAX_RECORD: u64 = 4 * 1024;
+
+/// The repository of a folder, as git is pointed at it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Repository {
+    /// The folder has no `.git` of its own.
+    None,
+    /// It has one that is not read: a link, a submodule's pointer, a pointer elsewhere, or a
+    /// record that does not lead back.
+    Hidden,
+    /// Its git folder (what `--git-dir` names) and the repository's common folder: both its own
+    /// `.git` for a repository, `<common>/worktrees/<id>` and `<common>` for a working copy git
+    /// made of one.
+    At { git_dir: PathBuf, common: PathBuf },
+}
+
+/// The repository of `folder` (as given): its own `.git` when that is a real directory;
+/// otherwise, when `.git` is a file, only a working copy whose pointer and whose repository's
+/// record lead to each other:
+///
+/// 1. `.git` is a regular file (not a link) of at most 4 KB whose first line is
+///    `gitdir: <path>` (relative to the folder when relative), and that path resolves to
+///    `<common>/worktrees/<id>`, a real directory, with `<common>` a real directory too;
+/// 2. in that record, the `gitdir` file resolves to this folder's `.git`, and the `commondir`
+///    file, when present, to `<common>` (both relative to the record when relative, as git 2.48
+///    and later may write them).
+///
+/// Anything else is [`Repository::Hidden`]: a submodule's pointer, one that leads elsewhere, or a
+/// record that does not lead back. A folder with no `.git` is [`Repository::None`].
+pub(crate) fn repository(folder: &Path) -> Repository {
+    let dot_git = folder.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Repository::None,
+        Err(_) => return Repository::Hidden,
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_dir() {
+        return Repository::At {
+            git_dir: dot_git.clone(),
+            common: dot_git,
+        };
     }
+    if !meta.file_type().is_file() || meta.len() > MAX_POINTER {
+        return Repository::Hidden;
+    }
+    linked(folder, &dot_git).unwrap_or(Repository::Hidden)
+}
+
+/// Both checks of [`repository`] for a `.git` file; `None` when either fails.
+fn linked(folder: &Path, dot_git: &Path) -> Option<Repository> {
+    let pointer = small_file(dot_git, MAX_POINTER)?;
+    let target = first_line(&pointer)?.strip_prefix("gitdir: ")?;
+    if target.is_empty() {
+        return None;
+    }
+    let record = std::fs::canonicalize(folder.join(target)).ok()?;
+    if !record.is_dir() {
+        return None;
+    }
+    let worktrees = record.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    let common = worktrees.parent()?.to_path_buf();
+    if !common.is_dir() {
+        return None;
+    }
+    // The repository's own record of where this copy is leads back to this very `.git`.
+    let recorded = small_file(&record.join("gitdir"), MAX_RECORD)?;
+    let recorded = first_line(&recorded)?;
+    let back = std::fs::canonicalize(record.join(recorded)).ok()?;
+    if back != std::fs::canonicalize(dot_git).ok()? {
+        return None;
+    }
+    let commondir = record.join("commondir");
+    match std::fs::symlink_metadata(&commondir) {
+        // Missing: git's own default, the folder two levels up.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            let named = small_file(&commondir, MAX_RECORD)?;
+            let named = first_line(&named)?;
+            if std::fs::canonicalize(record.join(named)).ok()? != common {
+                return None;
+            }
+        }
+    }
+    Some(Repository::At {
+        git_dir: record,
+        common,
+    })
+}
+
+/// The first line of `text`, without its line ending; `None` when it is empty.
+fn first_line(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.trim_end_matches('\r');
+    (!line.is_empty()).then_some(line)
+}
+
+/// The text of a regular file (not a link) of at most `max` bytes; `None` otherwise.
+fn small_file(path: &Path, max: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Only a folder whose repository is its own `.git`, or a working copy whose record leads back to
+/// it ([`repository`]), is read; a link, a submodule's pointer or one that points elsewhere is
+/// not. The check of the repository's own configuration comes before anything else and must
+/// succeed to count.
+fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
+    let git_dir = match repository(folder) {
+        Repository::None => return Gate::NotRepository,
+        Repository::Hidden => return Gate::Hidden,
+        Repository::At { git_dir, .. } => git_dir,
+    };
     // A computer without git has no repositories to show.
     let Some(exe) = find_executable(env, "git") else {
         return Gate::NotRepository;
@@ -308,6 +429,7 @@ fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
         env: git_env(env, &exe),
         exe,
         folder: folder.to_path_buf(),
+        git_dir,
         deadline,
     };
     // Every name git would read here (the system and global configuration are off), and none

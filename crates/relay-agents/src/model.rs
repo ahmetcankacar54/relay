@@ -156,6 +156,25 @@ pub struct Thread {
     /// any turn or `thread.continueCancel` takes it away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_at: Option<i64>,
+    /// The working copy Relay made for this thread alone (`thread.create` with `worktree`): its
+    /// turns run there, never in the project's folder. Kept after the copy is deleted, marked so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ThreadWorktree>,
+}
+
+/// A thread's working copy: a git worktree Relay made for it on a branch of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadWorktree {
+    /// The copy's folder, absolute, as Relay made it.
+    pub path: String,
+    /// The branch Relay made for it: `relay/<name>`.
+    pub branch: String,
+    /// The full id of the commit it started from.
+    pub base: String,
+    /// Relay deleted it (`worktree.remove`). Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
