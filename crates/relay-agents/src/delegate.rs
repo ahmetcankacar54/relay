@@ -340,7 +340,14 @@ pub fn agy_usage_rows(stdout: &str) -> Vec<AgyUsageRow> {
         .collect()
 }
 
-/// Starts `exe` in its own process group with all three pipes, as a protocol client needs.
+/// How long a program that is "text file busy" is tried again: it is being written (an update of
+/// the CLI), or another process started at that moment still holds it open for writing until it
+/// runs its own program.
+#[cfg(unix)]
+const BUSY_RETRY: Duration = Duration::from_secs(1);
+
+/// Starts `exe` in its own process group with all three pipes, as a protocol client needs. A
+/// program that is "text file busy" is tried again for up to [`BUSY_RETRY`].
 pub fn spawn_piped(
     exe: &Path,
     args: &[String],
@@ -360,7 +367,19 @@ pub fn spawn_piped(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        let deadline = Instant::now() + BUSY_RETRY;
+        loop {
+            match command.spawn() {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                spawned => return spawned,
+            }
+        }
     }
+    #[cfg(not(unix))]
     command.spawn()
 }
 
