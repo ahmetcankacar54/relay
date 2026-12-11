@@ -557,7 +557,8 @@ fn folder_of(engine: &Engine, id: &str) -> Result<PathBuf, String> {
 /// The folder the command palette opens for project `project_id` from session `thread_id`: the
 /// session's working copy, when it is a session of that project with a copy that was not
 /// deleted, checked as the start of its turn checks it; otherwise the project's folder, as
-/// [`project_folder`] answers it. Every path is the engine's, never one a window sends.
+/// [`project_folder`] answers it. A session that cannot be read is refused, never taken for one
+/// without a copy. Every path is the engine's, never one a window sends.
 pub fn session_folder(project_id: &str, thread_id: Option<&str>) -> Result<PathBuf, String> {
     let engine = engine().ok_or_else(|| NO_ENGINE_MESSAGE.to_owned())?;
     session_folder_of(&engine, project_id, thread_id)
@@ -569,16 +570,20 @@ fn session_folder_of(
     project_id: &str,
     thread_id: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let copy = thread_id.filter(|thread_id| {
-        engine
-            .with_store(|store| store.thread(thread_id))
-            .ok()
-            .flatten()
-            .is_some_and(|thread| {
-                thread.project_id == project_id
-                    && thread.worktree.as_ref().is_some_and(|copy| !copy.removed)
-            })
-    });
+    let copy = match thread_id {
+        Some(thread_id) => {
+            let thread = engine
+                .with_store(|store| store.thread(thread_id))
+                .map_err(|_| FOLDER_NOT_CHECKED.to_owned())?;
+            thread
+                .is_some_and(|thread| {
+                    thread.project_id == project_id
+                        && thread.worktree.as_ref().is_some_and(|copy| !copy.removed)
+                })
+                .then_some(thread_id)
+        }
+        None => None,
+    };
     let Some(thread_id) = copy else {
         return folder_of(engine, project_id);
     };

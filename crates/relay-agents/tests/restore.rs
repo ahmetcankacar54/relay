@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use relay_agents::restore::{
     RESTORE_BUSY_TEXT, RESTORE_CHANGED_TEXT, RESTORE_DESKTOP_ONLY_TEXT, TYPE_CHANGED_TEXT,
 };
 use relay_agents::store::{RestorePoint, Store};
-use relay_agents::worktrees::{COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
+use relay_agents::worktrees::{COPY_BUSY_TEXT, COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -82,12 +82,17 @@ fn fake_git() -> &'static Path {
 }
 
 /// The fake agent, remembering the folder each turn ran in; while held, a turn waits to be let go
-/// (or stopped) before it runs, so a test can change the copy as the agent would.
+/// (or stopped, unless `stubborn`) before it runs, so a test can change the copy as the agent
+/// would. With `keeps`, it says that it keeps commands between turns; while `unlisted`, it cannot
+/// list them.
 struct Recorder {
     inner: FakeProvider,
     seen: Mutex<Vec<PathBuf>>,
     held: Mutex<bool>,
     let_go: Condvar,
+    stubborn: AtomicBool,
+    keeps: AtomicBool,
+    unlisted: AtomicBool,
 }
 
 impl Recorder {
@@ -97,6 +102,9 @@ impl Recorder {
             seen: Mutex::default(),
             held: Mutex::new(false),
             let_go: Condvar::new(),
+            stubborn: AtomicBool::new(false),
+            keeps: AtomicBool::new(false),
+            unlisted: AtomicBool::new(false),
         }
     }
 
@@ -120,7 +128,7 @@ impl Provider for Recorder {
     fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
         self.seen.lock().unwrap().push(request.folder.clone());
         let mut held = self.held.lock().unwrap();
-        while *held && !stop.is_set() {
+        while *held && (!stop.is_set() || self.stubborn.load(Ordering::SeqCst)) {
             held = self
                 .let_go
                 .wait_timeout(held, Duration::from_millis(20))
@@ -129,6 +137,15 @@ impl Provider for Recorder {
         }
         drop(held);
         self.inner.run_turn(request, sink, stop)
+    }
+    fn reports_background_commands(&self) -> bool {
+        self.keeps.load(Ordering::SeqCst)
+    }
+    fn background_commands(
+        &self,
+        _native_id: &str,
+    ) -> Option<Vec<relay_agents::model::BackgroundCommand>> {
+        (!self.unlisted.load(Ordering::SeqCst)).then(Vec::new)
     }
 }
 
@@ -341,6 +358,10 @@ impl Setup {
                 )
         });
         assert_eq!(thread.state, ThreadState::Idle, "{thread:?}");
+        // The turn's worker returns just after its turn ended; until then nothing is restored.
+        self.wait_until("the turn's worker to return", || {
+            self.engine.activity().running == 0
+        });
         thread
     }
 
@@ -759,8 +780,14 @@ fn a_preview_refuses_what_cannot_be_put_back() {
         ApiCode::Busy,
         RESTORE_BUSY_TEXT,
     );
+    // Its commands are read once it ended: only then is a count set here not read over.
+    s.codex.keeps.store(true, Ordering::SeqCst);
     s.codex.hold(false);
     s.wait_for(&c.thread, |t| t.state == ThreadState::Idle);
+    s.wait_until("the commands to be read", || {
+        s.preview(&c.thread, Some(1)).is_ok()
+    });
+    s.codex.keeps.store(false, Ordering::SeqCst);
     s.engine
         .with_store(|store| store.set_background_commands(&c.thread, 1))
         .unwrap();
@@ -995,6 +1022,9 @@ fn a_restore_changes_nothing_when_the_copy_changed_while_a_turn_runs_or_without_
     assert_eq!(Setup::files(&c), files);
     s.codex.hold(false);
     s.wait_for(&c.thread, |t| t.state == ThreadState::Idle);
+    s.wait_until("the turn's worker to return", || {
+        s.engine.activity().running == 0
+    });
 
     // T7a: the recovery point cannot be written (its folder of refs is read-only).
     let refs = PathBuf::from(s.git(&c.folder, &["rev-parse", "--absolute-git-dir"]))
@@ -1154,4 +1184,317 @@ fn deleting_the_copy_deletes_its_restore_points() {
     assert_eq!(thread.restore, None);
     assert!(s.refs(&c.folder, &c.thread).is_empty());
     assert!(s.points(&c.thread).is_empty());
+}
+
+#[test]
+fn a_deletion_never_walks_through_a_folder_swapped_for_a_link_back_into_the_copy() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    // Not the agent's: there before its turn and after.
+    c.write("other/f.txt", "keep\n");
+    s.turn(&c.thread, || {
+        c.write("a.txt", "two\n");
+        c.write("sub/f.txt", "the agent's\n");
+    });
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    assert!(Setup::listed(&preview).contains(&("sub/f.txt".to_owned(), "gone".to_owned(), false)));
+    // Between writing back and deleting, `sub` becomes a link to the copy's own `other`: the
+    // file to delete would be `other/f.txt` through it.
+    std::fs::write(c.marker("swap"), c.path("other").display().to_string()).unwrap();
+    refused(
+        s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap()),
+        ApiCode::Invalid,
+        PART_WAY_TEXT,
+    );
+    std::fs::remove_file(c.marker("swap")).unwrap();
+    assert_eq!(c.read("other/f.txt"), "keep\n");
+}
+
+#[test]
+fn a_symbolic_ref_planted_under_refs_relay_never_moves_a_branch() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    let main = s.git(&c.folder, &["rev-parse", "refs/heads/main"]);
+    let plant = |name: &str| {
+        let reference = format!("refs/relay/{}/{name}", c.thread);
+        s.git(&c.folder, &["symbolic-ref", &reference, "refs/heads/main"]);
+        reference
+    };
+    let start = plant("1/start");
+    let end = plant("1/end");
+    let recovery = plant("recovery");
+
+    // The points of a turn, and the recovery point of a restore, are written as refs of their
+    // own.
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    s.restore(&c.thread, Some(1)).unwrap();
+    assert_eq!(s.git(&c.folder, &["rev-parse", "refs/heads/main"]), main);
+    for reference in [&start, &end, &recovery] {
+        assert!(
+            !s.git_ok(&c.folder, &["symbolic-ref", "-q", reference]),
+            "{reference} is still symbolic"
+        );
+    }
+    let point = s.git(&c.folder, &["rev-parse", &start]);
+    assert_ne!(point, main);
+
+    // Deleting the copy deletes the refs themselves, never the branch one leads to.
+    let old = plant("0/end");
+    let found = s
+        .call("worktree.inspect", json!({ "threadId": c.thread }))
+        .unwrap();
+    s.call(
+        "worktree.remove",
+        json!({ "threadId": c.thread, "fingerprint": found["worktree"]["fingerprint"] }),
+    )
+    .unwrap();
+    assert!(!s.git_ok(&c.folder, &["rev-parse", "--verify", "--quiet", &old]));
+    assert!(s.refs(&c.folder, &c.thread).is_empty());
+    assert_eq!(s.git(&c.folder, &["rev-parse", "refs/heads/main"]), main);
+}
+
+#[test]
+fn nothing_is_restored_or_deleted_while_an_old_worker_or_its_commands_may_still_write() {
+    let s = Setup::new();
+    s.engine.set_stop_grace(Duration::from_millis(100));
+    s.engine.set_commands_every(Duration::from_millis(50));
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    let remove = |s: &Setup| {
+        let found = s
+            .call("worktree.inspect", json!({ "threadId": c.thread }))
+            .unwrap();
+        s.call(
+            "worktree.remove",
+            json!({ "threadId": c.thread, "fingerprint": found["worktree"]["fingerprint"] }),
+        )
+    };
+
+    // A worker that does not stop when asked: its turn is ended after the grace, the worker
+    // still runs.
+    s.codex.stubborn.store(true, Ordering::SeqCst);
+    s.codex.hold(true);
+    s.send(&c.thread);
+    s.wait_until("the agent to run", || s.codex.runs() == 2);
+    s.call("thread.stop", json!({ "id": c.thread })).unwrap();
+    s.wait_for(&c.thread, |t| t.state == ThreadState::Idle);
+    assert_eq!(s.engine.activity().running, 1);
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Busy,
+        RESTORE_BUSY_TEXT,
+    );
+    refused(remove(&s), ApiCode::Busy, COPY_BUSY_TEXT);
+    s.codex.hold(false);
+    s.wait_until("the worker to return", || s.engine.activity().running == 0);
+    s.codex.stubborn.store(false, Ordering::SeqCst);
+    s.preview(&c.thread, Some(1)).unwrap();
+
+    // An agent that keeps commands between turns, and whose commands could not be listed since
+    // the last turn ended: what they write is not known.
+    s.codex.keeps.store(true, Ordering::SeqCst);
+    s.codex.unlisted.store(true, Ordering::SeqCst);
+    s.turn(&c.thread, || {});
+    std::thread::sleep(Duration::from_millis(200));
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Busy,
+        RESTORE_BUSY_TEXT,
+    );
+    refused(remove(&s), ApiCode::Busy, COPY_BUSY_TEXT);
+    // Listed at last: none run.
+    s.codex.unlisted.store(false, Ordering::SeqCst);
+    s.wait_until("the commands to be listed", || {
+        s.preview(&c.thread, Some(1)).is_ok()
+    });
+    remove(&s).unwrap();
+}
+
+#[test]
+fn a_restore_waits_while_a_message_of_the_session_waits() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    // A turn runs, a message waits behind it; the turn is stopped, so the message stays.
+    s.codex.hold(true);
+    s.send(&c.thread);
+    s.wait_until("the agent to run", || s.codex.runs() == 2);
+    s.send(&c.thread);
+    s.call("thread.stop", json!({ "id": c.thread })).unwrap();
+    s.wait_for(&c.thread, |t| t.state == ThreadState::Idle);
+    s.codex.hold(false);
+    s.wait_until("the worker to return", || s.engine.activity().running == 0);
+    let queued = s
+        .engine
+        .with_store(|store| store.queued(&c.thread))
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Busy,
+        RESTORE_BUSY_TEXT,
+    );
+    refused(
+        s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap()),
+        ApiCode::Busy,
+        RESTORE_BUSY_TEXT,
+    );
+    s.call(
+        "queue.remove",
+        json!({ "threadId": c.thread, "messageId": queued[0].id }),
+    )
+    .unwrap();
+    s.restore(&c.thread, Some(1)).unwrap();
+}
+
+#[test]
+fn a_path_ignored_since_the_preview_is_still_compared_and_the_undo_takes_it_away() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    // The owner's, there before the turn; the agent deletes it.
+    c.write("notes.txt", "mine\n");
+    s.turn(&c.thread, || {
+        std::fs::remove_file(c.path("notes.txt")).unwrap();
+        c.write("a.txt", "two\n");
+    });
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    assert!(Setup::listed(&preview).contains(&("notes.txt".to_owned(), "back".to_owned(), false)));
+    // Ignored from now on, by the repository's own exclude file.
+    let exclude = c.folder.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "notes.txt\n").unwrap();
+    let thread = s
+        .apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(thread.restore.map(|r| r.partial), Some(false));
+    assert_eq!(c.read("notes.txt"), "mine\n");
+
+    // The undo takes away what the restore put back, ignored or not.
+    let undo = s.preview(&c.thread, None).unwrap();
+    assert!(Setup::listed(&undo).contains(&("notes.txt".to_owned(), "gone".to_owned(), false)));
+    s.apply(&c.thread, None, undo["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert!(!c.path("notes.txt").exists());
+    assert_eq!(c.read("a.txt"), "two\n");
+    assert_eq!(s.thread(&c.thread).restore, None);
+}
+
+#[test]
+fn an_undo_that_stops_part_way_says_so() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("ro/f.txt", "two\n"));
+    s.restore(&c.thread, Some(1)).unwrap();
+    assert_eq!(c.read("ro/f.txt"), "one\n");
+    // The undo cannot write the agent's file back.
+    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refusal = s.restore(&c.thread, None);
+    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    refused(refusal, ApiCode::Invalid, PART_WAY_TEXT);
+    let restore = s.thread(&c.thread).restore.unwrap();
+    assert_eq!((restore.turn, restore.partial), (1, true));
+    // Tried again, it is done.
+    s.restore(&c.thread, None).unwrap();
+    assert_eq!(c.read("ro/f.txt"), "two\n");
+    assert_eq!(s.thread(&c.thread).restore, None);
+}
+
+#[test]
+fn a_file_marked_assume_unchanged_is_still_read_and_a_sparse_copy_gets_no_point() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.git(&c.real, &["update-index", "--assume-unchanged", "a.txt"]);
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    assert_eq!(
+        Setup::listed(&preview),
+        [("a.txt".to_owned(), "changed".to_owned(), false)]
+    );
+    s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(c.read("a.txt"), "one\n");
+
+    // A copy git checks out only in part: its points could not hold what is on disk.
+    let sparse = s.with_copy("sparse");
+    s.git(&sparse.real, &["update-index", "--skip-worktree", "b.txt"]);
+    s.turn(&sparse.thread, || sparse.write("a.txt", "two\n"));
+    let points = s.points(&sparse.thread);
+    assert_eq!(
+        point(&points, 1, PointKind::Start).map(|p| p.state),
+        Some(PointState::Failed)
+    );
+    refused(
+        s.preview(&sparse.thread, Some(1)),
+        ApiCode::Invalid,
+        NO_POINT_TEXT,
+    );
+    s.git(
+        &sparse.real,
+        &["update-index", "--no-skip-worktree", "b.txt"],
+    );
+    s.git(&sparse.folder, &["config", "core.sparseCheckout", "true"]);
+    s.turn(&sparse.thread, || sparse.write("a.txt", "three\n"));
+    refused(
+        s.preview(&sparse.thread, Some(2)),
+        ApiCode::Invalid,
+        NO_POINT_TEXT,
+    );
+}
+
+#[test]
+fn a_name_that_comes_back_beside_one_that_differs_only_in_case_is_refused() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    c.write("Notes.txt", "mine\n");
+    s.turn(&c.thread, || {
+        std::fs::remove_file(c.path("Notes.txt")).unwrap();
+        c.write("notes.txt", "the agent's\n");
+    });
+    let files = Setup::files(&c);
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Invalid,
+        TYPE_CHANGED_TEXT,
+    );
+    assert_eq!(Setup::files(&c), files);
+}
+
+#[test]
+fn points_that_got_old_while_relay_was_closed_go_when_it_starts() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    assert_eq!(s.refs(&c.folder, &c.thread).len(), 2);
+    s.engine.shutdown();
+
+    // Made long ago, as the store keeps them.
+    let store_dir = s.dir.path().join("store");
+    let store = Store::open(&store_dir, LockBy::Cli).unwrap();
+    for mut point in store.restore_points(&c.thread).unwrap() {
+        point.at = 1;
+        store.save_restore_point(&point).unwrap();
+    }
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Codex, s.codex.clone());
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
+    s.wait_until("the old points to go", || {
+        engine
+            .with_store(|store| store.restore_points(&c.thread))
+            .unwrap()
+            .is_empty()
+    });
+    assert!(s.refs(&c.folder, &c.thread).is_empty());
+    refused(
+        engine.call(
+            &Caller::Desktop,
+            "restore.preview",
+            json!({ "threadId": c.thread, "turn": 1 }),
+        ),
+        ApiCode::Invalid,
+        POINT_DROPPED_TEXT,
+    );
+    engine.shutdown();
 }

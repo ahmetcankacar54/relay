@@ -2126,9 +2126,13 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let old = input.get("old_string").and_then(Value::as_str);
             let new = input.get("new_string").and_then(Value::as_str);
+            // An edit changes text of a file that stays: an empty or missing side is empty text
+            // of that file, never the file made or deleted.
             let diffs = match (path, old, new) {
-                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
-                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                (Some(p), old, Some(new)) => {
+                    vec![build_file_diff(p, Some(old.unwrap_or_default()), Some(new))]
+                }
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), Some(""))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2163,7 +2167,7 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let content = input.get("content").and_then(Value::as_str);
             let diffs = match (path, content) {
-                (Some(p), Some(c)) => vec![build_file_diff(p, None, c)],
+                (Some(p), Some(c)) => vec![build_file_diff(p, None, Some(c))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2181,9 +2185,12 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["notebook_path", "file_path", "path"]);
             let old = input.get("old_source").and_then(Value::as_str);
             let new = input.get("new_source").and_then(Value::as_str);
+            // A cell's text changes in a notebook that stays, as for an edit.
             let diffs = match (path, old, new) {
-                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
-                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                (Some(p), old, Some(new)) => {
+                    vec![build_file_diff(p, Some(old.unwrap_or_default()), Some(new))]
+                }
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), Some(""))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2257,9 +2264,14 @@ fn combine_multi_edit_diffs(path: &str, edits: &[Value]) -> Vec<FileDiff> {
         .filter_map(|edit| {
             let old = edit.get("old_string").and_then(Value::as_str);
             let new = edit.get("new_string").and_then(Value::as_str);
+            // Each edit changes text of a file that stays, as for one edit.
             match (old, new) {
-                (old, Some(new)) => Some(build_file_diff(path, old, new)),
-                (Some(old), None) => Some(build_file_diff(path, Some(old), "")),
+                (old, Some(new)) => Some(build_file_diff(
+                    path,
+                    Some(old.unwrap_or_default()),
+                    Some(new),
+                )),
+                (Some(old), None) => Some(build_file_diff(path, Some(old), Some(""))),
                 (None, None) => None,
             }
         })

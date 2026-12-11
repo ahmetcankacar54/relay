@@ -54,6 +54,10 @@ pub(super) struct CommandsBook {
     /// that ends its commands, each `worktree.remove` that deletes its working copy, and each
     /// `restore.apply` that restores it ([`Ending`]).
     ending: HashMap<String, usize>,
+    /// The threads whose last turn ended on an agent that keeps commands between turns
+    /// ([`Provider::reports_background_commands`]) and whose commands were not listed completely
+    /// since: what they left running is not known yet.
+    unread: HashSet<String>,
 }
 
 impl Default for CommandsBook {
@@ -65,6 +69,7 @@ impl Default for CommandsBook {
             every: COMMANDS_EVERY,
             backoff_max: COMMANDS_BACKOFF_MAX,
             ending: HashMap::new(),
+            unread: HashSet::new(),
         }
     }
 }
@@ -86,6 +91,18 @@ impl CommandsBook {
     /// Whether `thread.stopCommands` ends thread `thread_id`'s commands now.
     pub(super) fn ending(&self, thread_id: &str) -> bool {
         self.ending.contains_key(thread_id)
+    }
+
+    /// Thread `thread_id`'s last turn has ended on an agent that keeps commands between turns:
+    /// until the first complete listing after it, what it left running is not known.
+    pub(super) fn mark_unread(&mut self, thread_id: &str) {
+        self.unread.insert(thread_id.to_owned());
+    }
+
+    /// Whether what thread `thread_id`'s last turn left running is not known yet
+    /// ([`CommandsBook::mark_unread`]).
+    pub(super) fn unread(&self, thread_id: &str) -> bool {
+        self.unread.contains(thread_id)
     }
 
     /// The wait before the next read of a thread whose last `failures` reads failed in a row:
@@ -227,7 +244,7 @@ impl Engine {
     /// The agent is asked outside the engine's lock.
     pub(super) fn read_commands(&self, thread_id: &str) {
         let read = {
-            let core = self.lock_core();
+            let mut core = self.lock_core();
             if core.running.contains_key(thread_id) {
                 return;
             }
@@ -238,6 +255,9 @@ impl Engine {
                 return;
             };
             let Some(provider) = core.providers.get(&thread.agent).cloned() else {
+                // An agent taken away is shut down once its last worker returned, and with it
+                // whatever it kept running.
+                core.commands.unread.remove(thread_id);
                 return;
             };
             CommandsRead {
@@ -288,6 +308,7 @@ impl Engine {
             return;
         };
         core.commands.failures.remove(thread_id);
+        core.commands.unread.remove(thread_id);
         if thread.background_commands != count
             && let Ok(saved) = core.store().and_then(|store| {
                 store

@@ -292,6 +292,14 @@ pub(crate) struct AgentAvailability {
     pub capabilities: Capabilities,
 }
 
+/// A turn's worker while it runs ([`Core::workers`]).
+pub(super) struct Worker {
+    /// The provider it runs on.
+    pub(super) provider: Arc<dyn Provider>,
+    /// The thread whose turn it runs.
+    pub(super) thread_id: String,
+}
+
 struct Core {
     epoch: String,
     seq: u64,
@@ -335,10 +343,10 @@ struct Core {
     /// The id the last subscription got.
     next_subscription: u64,
     running: HashMap<String, ActiveTurn>,
-    /// The provider each turn's worker runs on, by the turn's token: from the moment the turn is
-    /// started until its worker has returned, however the turn ended (the engine may end a
-    /// stopped turn before its provider returns).
-    workers: HashMap<u64, Arc<dyn Provider>>,
+    /// Each turn's worker, by the turn's token: from the moment the turn is started until its
+    /// worker has returned, however the turn ended (the engine may end a stopped turn before its
+    /// provider returns, and the old worker may still write in the thread's folder meanwhile).
+    workers: HashMap<u64, Worker>,
     /// Providers [`Engine::set_provider`] replaced while workers still ran on them, with their
     /// agent: each is shut down once its last worker has returned.
     retiring: Vec<(Agent, Arc<dyn Provider>)>,
@@ -460,6 +468,18 @@ impl Core {
         self.device_rights
             .as_ref()
             .is_some_and(|rights| rights.known())
+    }
+
+    /// Whether something of thread `thread_id` may still write in its folder: a turn of it runs
+    /// or stops, a worker of one of its turns has not returned yet (even after its turn was
+    /// ended), or the commands its last turn left running are not known yet ([`commands`]).
+    pub(super) fn may_be_writing(&self, thread_id: &str) -> bool {
+        self.running.contains_key(thread_id)
+            || self
+                .workers
+                .values()
+                .any(|worker| worker.thread_id == thread_id)
+            || self.commands.unread(thread_id)
     }
 
     /// Whether thread `thread_id` waits for a free slot.
@@ -628,6 +648,8 @@ impl Engine {
         engine.lock_core().timer_thread = Some(handle);
         // A thread whose time to continue passed while Relay was closed continues at once.
         engine.wake_timer();
+        // Restore points that got old while Relay was closed go, in the background.
+        engine.drop_old_points_at_start();
         Ok(engine)
     }
 

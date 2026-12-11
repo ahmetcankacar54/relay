@@ -1686,6 +1686,11 @@ impl Provider for CodexProvider {
         Some(out)
     }
 
+    /// Codex keeps the commands a turn started running on its server between turns.
+    fn reports_background_commands(&self) -> bool {
+        true
+    }
+
     /// Ends the commands thread `native_id` left running, as the removal of the thread does. When
     /// the clean fails and other sessions still work on the server, the commands are left and
     /// [`COMMANDS_NOT_ENDED_TEXT`] says so.
