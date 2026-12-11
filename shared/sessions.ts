@@ -1,0 +1,594 @@
+/** Shared session wire types mirrored from `crates/relay-agents/src/model.rs`. */
+
+export type Agent = "claude" | "codex" | "antigravity";
+
+export type AccessMode = "read" | "ask" | "edit" | "auto" | "full" | "refuse";
+
+export type ThreadState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "waiting-approval"
+  | "waiting-input"
+  | "failed"
+  | "interrupted";
+
+export type FailureClass =
+  | "usage-limit"
+  | "signed-out"
+  | "provider"
+  | "transport"
+  | "permission"
+  | "validation"
+  | "unknown";
+
+export interface Failure {
+  class: FailureClass;
+  text: string;
+  resetsAt?: number;
+}
+
+export interface Project {
+  id: string;
+  path: string;
+  name: string;
+  phone: boolean;
+  createdAt: number;
+}
+
+export interface Thread {
+  id: string;
+  projectId: string;
+  agent: Agent;
+  accountId?: string;
+  accountName?: string;
+  nativeId?: string;
+  title: string;
+  model?: string;
+  effort?: string;
+  access: AccessMode;
+  state: ThreadState;
+  unread: boolean;
+  pinned: boolean;
+  archived: boolean;
+  error?: Failure;
+  turn: number;
+  createdAt: number;
+  updatedAt: number;
+  /** Kept from paired phones although its project is open to them (C1a-2): an imported session
+   * starts so, and the desktop sets and clears it with `thread.update`. Present only when set,
+   * and only on the desktop: a phone never receives a thread that has it. */
+  notForPhones?: boolean;
+}
+
+export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
+
+export type ToolKind =
+  | "command"
+  | "edit"
+  | "read"
+  | "search"
+  | "fetch"
+  | "mcp"
+  | "subagent"
+  | "think"
+  | "other";
+
+export interface FileDiff {
+  path: string;
+  patch: string;
+  added: number;
+  removed: number;
+}
+
+export type PlanStatus = "pending" | "in-progress" | "completed";
+
+export interface PlanEntry {
+  text: string;
+  status: PlanStatus;
+}
+
+export type ApprovalChoice = "allow-once" | "allow-session" | "deny";
+
+export interface ApprovalOption {
+  id: string;
+  choice: ApprovalChoice;
+}
+
+export type NoticeLevel = "info" | "warning" | "error";
+
+export interface TurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  contextUsed?: number;
+  contextSize?: number;
+}
+
+export type ItemKind =
+  | {
+      type: "user-message";
+      text: string;
+      attachments: string[];
+      clientMsgId?: string;
+    }
+  | {
+      type: "assistant-message";
+      text: string;
+      truncated: boolean;
+    }
+  | {
+      type: "reasoning";
+      text: string;
+      truncated: boolean;
+    }
+  | {
+      type: "tool-call";
+      tool: ToolKind;
+      title: string;
+      input?: string;
+      output?: string;
+      truncated: boolean;
+      exitCode?: number;
+      diffs: FileDiff[];
+    }
+  | {
+      type: "plan";
+      entries: PlanEntry[];
+    }
+  | {
+      type: "approval";
+      tool: string;
+      detail: string;
+      /** The file changes the action makes, as exact diffs (empty when no file text changes). */
+      diffs: FileDiff[];
+      options: ApprovalOption[];
+      decision?: ApprovalChoice;
+    }
+  | {
+      type: "question";
+      prompt: string;
+      choices: string[];
+      answer?: string;
+    }
+  | {
+      type: "notice";
+      level: NoticeLevel;
+      code: string;
+      text: string;
+    }
+  | {
+      type: "turn-summary";
+      durationMs: number;
+      steps: number;
+      files: string[];
+      usage?: TurnUsage;
+    };
+
+export interface ItemBase {
+  id: string;
+  threadId: string;
+  seq: number;
+  turn: number;
+  status: ItemStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type Item = ItemBase & ItemKind;
+
+export type MessageState =
+  "queued" | "started" | "completed" | "failed" | "interrupted" | "removed";
+
+export interface TurnOptions {
+  model?: string;
+  effort?: string;
+  access: AccessMode;
+}
+
+export interface Message {
+  id: string;
+  threadId: string;
+  text: string;
+  attachments: string[];
+  options: TurnOptions;
+  state: MessageState;
+  itemId?: string;
+  device?: string;
+  createdAt: number;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface Attachment {
+  id: string;
+  threadId: string;
+  name: string;
+  mime: string;
+  bytes: number;
+}
+
+export type Enforcer =
+  "plan-mode" | "sandbox" | "prompts" | "classifier" | "none";
+
+export interface AccessOffer {
+  mode: AccessMode;
+  by: Enforcer;
+}
+
+export interface Capabilities {
+  agent: Agent;
+  access: AccessOffer[];
+  images: boolean;
+  /** The largest single image this agent takes, in bytes (0 when `images` is false). */
+  imageMaxBytes: number;
+  questions: boolean;
+  interrupt: boolean;
+  steer: boolean;
+  resume: boolean;
+  import: boolean;
+  accounts: boolean;
+}
+
+export interface ModelVariant {
+  effort: string;
+  id: string;
+}
+
+export interface Model {
+  id: string;
+  name: string;
+  note?: string;
+  efforts: string[];
+  defaultEffort?: string;
+  isDefault: boolean;
+  variants: ModelVariant[];
+}
+
+export interface Cursor {
+  epoch: string;
+  seq: number;
+}
+
+export type AppendField = "text" | "output";
+
+/** Where a limits entry's account comes from (B5a): a Relay account the session runs as, or
+ * whoever the agent's own CLI is signed in as (Relay does not choose that account). */
+export type LimitSource = "account" | "cli";
+
+/** One limit window of an entry, worded neutrally: the page decides the words. */
+export interface LimitWindow {
+  /** "five-hour", "weekly", or the vendor's own key. */
+  id: string;
+  /** The vendor's own words, for a window with no known id. */
+  label: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** Unix ms. */
+  resetsAt?: number;
+}
+
+/** How much of each limit one account (or CLI sign-in) has used, and whether it is signed in. */
+export interface Limits {
+  agent: Agent;
+  source: LimitSource;
+  accountId?: string;
+  /** The account's name; for `cli` the CLI's own label when it gives one. */
+  name?: string;
+  /** Absent when unknown. */
+  signedIn?: boolean;
+  windows: LimitWindow[];
+  /** Unix ms the numbers were read. */
+  asOf?: number;
+  /** Older than 15 minutes, or the last read failed. */
+  stale: boolean;
+  /** The last turn on this entry failed because a limit was reached (Unix ms). The engine takes
+   * it away when it reads figures that are not full, or once `resetsAt` has passed. */
+  hit?: { at: number; resetsAt?: number };
+}
+
+export type Op =
+  | { op: "thread-upsert"; thread: Thread }
+  | { op: "thread-remove"; id: string }
+  | { op: "project-upsert"; project: Project }
+  | { op: "project-remove"; id: string }
+  | { op: "item-upsert"; item: Item }
+  | {
+      op: "item-append";
+      threadId: string;
+      itemId: string;
+      field: AppendField;
+      chunk: string;
+    }
+  | { op: "item-remove"; threadId: string; itemId: string }
+  /** An entry's numbers, sign-in state or `stale` flag changed (B5a). With `removed`, the entry is
+   * gone (its account was removed, or its agent's CLI is no longer there): `limits` then only
+   * names it (`agent`, `source`, `accountId`) and the page drops it (G6b). */
+  | { op: "limits-changed"; limits: Limits; removed?: true }
+  /** Which agents are there, or what one of them can do, changed: read `agents.get` again (B7). */
+  | { op: "agents-changed" }
+  /** A message waits in its thread's queue, sent from this page or another (C1a-2). */
+  | { op: "queue-upsert"; message: Message }
+  /** A message left its thread's queue: it started, was removed, or failed before it ran
+   * (C1a-2). */
+  | { op: "queue-remove"; threadId: string; messageId: string };
+
+export interface EnvelopeBase {
+  epoch: string;
+  seq: number;
+  /** The `seq` of the envelope this subscriber was sent just before this one (`0` when there was none). */
+  prev: number;
+}
+
+export type Envelope = EnvelopeBase & Op;
+
+export type ApiCode =
+  "not-found" | "forbidden" | "invalid" | "busy" | "internal";
+
+export interface ApiError {
+  code: ApiCode;
+  message: string;
+}
+
+export interface AgentInfo {
+  agent: Agent;
+  available: boolean;
+  capabilities: Capabilities;
+}
+
+export interface AccountInfo {
+  id: string;
+  name: string;
+}
+
+/** Mirrored from `crates/relay-agents/src/changes.rs`. */
+export type ChangeStatus =
+  "added" | "modified" | "deleted" | "renamed" | "untracked";
+
+export interface ChangedFile {
+  /** Relative to the project folder, as git prints it, with `/` separators. */
+  path: string;
+  /** Where a renamed file was before; present only for a renamed file. */
+  oldPath?: string;
+  status: ChangeStatus;
+  /** Lines added; absent for a binary file and for an untracked one (never opened). */
+  added?: number;
+  /** Lines removed; absent for a binary file and for an untracked one (never opened). */
+  removed?: number;
+}
+
+/** What changed in a thread's project folder since its last commit. */
+export interface Changes {
+  /** The folder is itself a git repository. */
+  repository: boolean;
+  /** Its own configuration names something git would run, or could not be checked: nothing was read. */
+  hidden: boolean;
+  files: ChangedFile[];
+  /** Unified diff against `HEAD` (or of the work tree when there is no `HEAD`). */
+  diff: string;
+  /** A cap or the time limit cut something. */
+  truncated: boolean;
+}
+
+/** A conversation an agent keeps for a project's folder, started outside this page (B4a). */
+export interface ExternalSession {
+  agent: Agent;
+  /** The agent's own id for the conversation. */
+  nativeId: string;
+  /** The agent's title, or the first words of the first message. */
+  title: string;
+  /** Unix ms. */
+  updatedAt: number;
+  /** Claude only: the account the conversation was found under. */
+  accountId?: string;
+  accountName?: string;
+  /** Looks open in another program right now. */
+  live: boolean;
+  /** Present when the conversation already is a thread here. */
+  threadId?: string;
+}
+
+/** A user or assistant message that holds the words searched for (B6a). */
+export interface SearchMessage {
+  threadId: string;
+  itemId: string;
+  /** Up to 160 characters around the first match, on one line: text an agent may have written. */
+  snippet: string;
+  /** Unix ms: when the item was written. */
+  at: number;
+}
+
+/** What `POST /api/v2/pair` takes: the one-time code (from the address's fragment, never sent in a
+ * request line) and the device's name (cut to 60 characters). */
+export interface PairParams {
+  code: string;
+  name: string;
+}
+
+/** A device just paired (C1a-1). */
+export interface PairedDevice {
+  id: string;
+  name: string;
+}
+
+/** The `result` of `POST /api/v2/pair`; the device's cookie comes in `Set-Cookie` only
+ * (`HttpOnly`, never readable by the page). */
+export interface PairAnswer {
+  device: PairedDevice;
+}
+
+export interface SessionsMethods {
+  "state.get": {
+    params: { archived?: boolean };
+    result: { projects: Project[]; threads: Thread[]; cursor: Cursor };
+  };
+  "agents.get": {
+    params: Record<string, never>;
+    /** `defaultAccess`: the access a new session starts with where its project has no remembered
+     * choice (the owner's setting); absent when the host names none, and for a device when it
+     * may not use that mode. */
+    result: { agents: AgentInfo[]; defaultAccess?: AccessMode };
+  };
+  "accounts.get": {
+    params: { agent: Agent };
+    result: { accounts: AccountInfo[] };
+  };
+  "models.get": {
+    params: { agent: Agent; accountId?: string };
+    result: { models: Model[] };
+  };
+  "project.add": {
+    params: { path: string };
+    result: { project: Project };
+  };
+  "project.remove": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "project.phone": {
+    params: { id: string; on: boolean };
+    result: { project: Project };
+  };
+  "thread.create": {
+    params: {
+      projectId: string;
+      agent: Agent;
+      accountId?: string;
+      accountName?: string;
+      model?: string;
+      effort?: string;
+      access: AccessMode;
+      title?: string;
+    };
+    result: { thread: Thread };
+  };
+  "thread.open": {
+    /** `before`: the page that ends just before that `seq`. `after`: the page that starts just
+     * after it. `around`: the page that holds that item (B6a), to open a thread at a search result.
+     * At most one of the three. */
+    params: {
+      id: string;
+      before?: number;
+      after?: number;
+      around?: string;
+      limit?: number;
+    };
+    result: {
+      thread: Thread;
+      items: Item[];
+      queued: Message[];
+      /** Earlier items exist than the page holds. */
+      more: boolean;
+      /** Later items exist than the page holds: only an `around` or `after` page can say so;
+       * absent reads as `false` (the page ends at the newest item). */
+      moreAfter?: boolean;
+      cursor: Cursor;
+    };
+  };
+  "thread.send": {
+    params: {
+      id: string;
+      clientMsgId: string;
+      text: string;
+      attachments?: string[];
+      options?: TurnOptions;
+    };
+    result: { message: Message; queued: boolean };
+  };
+  "thread.stop": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  "thread.resume": {
+    /** `full` with `messageId`: the owner confirmed full access again for that waiting message,
+     * the one the page showed. The engine runs it only while it is still the first waiting message
+     * and asks for full access; otherwise it refuses with `invalid` ("The waiting message changed;
+     * look at it again."). Without `messageId`, `full` confirms nothing, and a first waiting
+     * message that asks for full access is refused. */
+    params: { id: string; full?: boolean; messageId?: string };
+    result: Record<string, never>;
+  };
+  "thread.remove": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  /** The thread this subscriber has in view right now, or `null` (B6a): the engine does not mark a
+   * thread unread while a subscriber has it in focus. */
+  "thread.focus": {
+    params: { id: string | null };
+    result: Record<string, never>;
+  };
+  /** Titles and messages holding the words (B6a): a plain substring after lower-casing, at most 50
+   * of each, newest first; a query under three characters searches titles only. */
+  search: {
+    params: { query: string; limit?: number };
+    result: { threads: string[]; messages: SearchMessage[] };
+  };
+  "thread.update": {
+    params: {
+      id: string;
+      title?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      unread?: boolean;
+      /** The desktop's only: keep the thread from paired phones (a phone is refused). */
+      notForPhones?: boolean;
+    };
+    result: { thread: Thread };
+  };
+  "approval.answer": {
+    params: { threadId: string; itemId: string; choice: ApprovalChoice };
+    result: Record<string, never>;
+  };
+  "question.answer": {
+    params: { threadId: string; itemId: string; answer: string };
+    result: Record<string, never>;
+  };
+  "queue.remove": {
+    params: { threadId: string; messageId: string };
+    result: Record<string, never>;
+  };
+  "changes.get": {
+    params: { threadId: string };
+    result: Changes;
+  };
+  /** The conversations the agents keep for a project's folder, newest first; desktop only.
+   * An agent that could not be read is named in `failed` and the rest still answer. */
+  "external.list": {
+    params: { projectId: string };
+    result: { sessions: ExternalSession[]; failed: Agent[] };
+  };
+  /** Takes one of those conversations over as a thread with its earlier messages; desktop only.
+   * Refused (`invalid`) when a thread for that conversation exists. */
+  "thread.import": {
+    params: {
+      projectId: string;
+      agent: Agent;
+      nativeId: string;
+      accountId?: string;
+    };
+    result: { thread: Thread };
+  };
+  /** Adds an image to a thread, unsent until a `thread.send` names it. `data` is base64. Over
+   * HTTP an image goes to `POST /attachments` instead, with its bytes as the body. */
+  "attachment.add": {
+    params: { threadId: string; name: string; data: string };
+    result: { attachment: Attachment };
+  };
+  /** An image's bytes, base64, for the page to draw. */
+  "attachment.get": {
+    params: { id: string };
+    result: { attachment: Attachment; data: string };
+  };
+  /** Removes an image no message owns. */
+  "attachment.remove": {
+    params: { id: string };
+    result: Record<string, never>;
+  };
+  /** Every Claude account the caller may use, then Codex and Antigravity when installed. Without
+   * `refresh` it answers what is known and starts nothing; with it, a source whose last read is
+   * old may read again, and its new numbers arrive later as a `limits-changed` operation. */
+  "limits.get": {
+    params: { refresh?: boolean };
+    result: { limits: Limits[] };
+  };
+}

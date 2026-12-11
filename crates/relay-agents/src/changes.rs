@@ -1,0 +1,662 @@
+//! What changed in a thread's project folder since its last commit, as git tells it. Only reads:
+//! nothing here stages, commits or writes to the repository.
+//!
+//! Every doubt ends in "not shown", never in "read anyway": only a folder whose own `.git` is a
+//! real directory is read, git runs with an environment and a configuration of its own, and a
+//! repository whose own configuration names anything git would run (a filter, a diff command,
+//! hooks, an include) is not read at all.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::delegate::find_executable;
+use crate::env::Env;
+use crate::providers::provider_env;
+
+/// How much of a folder's changes one answer carries.
+pub const MAX_DIFF: usize = 300 * 1024;
+
+/// How much of the status one answer carries, and how long git may take for the whole answer.
+pub const MAX_STATUS: usize = 64 * 1024;
+pub const GIT_TIME: Duration = Duration::from_secs(15);
+
+/// The most files one answer lists.
+pub const MAX_FILES: usize = 2_000;
+/// How much of the NUL-separated file list, and of the line counts, one answer reads: room for
+/// [`MAX_FILES`] files with long paths.
+pub const MAX_LIST: usize = 512 * 1024;
+/// How much of the names in the repository's own configuration the check reads.
+const MAX_CONFIG: usize = 64 * 1024;
+
+/// Settings every reading git call gets: no file-system monitor and no hooks.
+const GUARDS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+/// The diff's shape: plain text, nothing outside git run for it, submodules not entered.
+const SHAPE: &[&str] = &[
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+];
+
+/// What changed in a folder since its last commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Changes {
+    /// The folder is itself a git repository.
+    pub repository: bool,
+    /// Its own configuration names something git would run, or it could not be checked:
+    /// nothing was read.
+    pub hidden: bool,
+    pub files: Vec<ChangedFile>,
+    /// Unified diff against `HEAD` (or against the empty tree when there is no commit yet).
+    pub diff: String,
+    /// A cap or the time limit cut something.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    /// Relative to the folder, as git prints it, with `/` separators.
+    pub path: String,
+    /// Where a renamed file was before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: ChangeStatus,
+    /// Lines added; `None` for a binary file and for an untracked one (never opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+impl Changes {
+    fn outside() -> Self {
+        Self::default()
+    }
+
+    fn hidden() -> Self {
+        Self {
+            repository: true,
+            hidden: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// How one git call ended.
+enum Run {
+    /// It printed this (at most the cap) and ended well, or was ended because it printed more
+    /// (`true`).
+    Done(Vec<u8>, bool),
+    /// It could not start, failed, or printed nothing readable.
+    Failed,
+    /// The answer's time ran out.
+    Late,
+}
+
+/// git on the repository that is this very folder, with its own `.git` named outright, so that
+/// nothing above it, no other work tree and no submodule is looked at.
+struct Git {
+    exe: PathBuf,
+    env: Env,
+    folder: PathBuf,
+    deadline: Instant,
+}
+
+impl Git {
+    /// Runs git with `settings` and `args`, reads at most `cap` bytes of what it prints and ends
+    /// it. Every call shares the answer's one deadline.
+    fn run(&self, settings: &[&str], args: &[&str], cap: usize) -> Run {
+        let Some(left) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Run::Late;
+        };
+        let deadline = Instant::now() + left;
+        let mut git_dir = OsString::from("--git-dir=");
+        git_dir.push(self.folder.join(".git"));
+        let mut work_tree = OsString::from("--work-tree=");
+        work_tree.push(&self.folder);
+        let mut command = Command::new(&self.exe);
+        command
+            .arg(git_dir)
+            .arg(work_tree)
+            .arg("--no-pager")
+            .args(settings)
+            .args(args)
+            .current_dir(&self.folder)
+            .env_clear()
+            .envs(&self.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // In a group of its own, so whatever git starts ends with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let Ok(mut child) = command.spawn() else {
+            return Run::Failed;
+        };
+        let Some(pipe) = child.stdout.take() else {
+            end_group(&mut child);
+            return Run::Failed;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.take(cap as u64 + 1).read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        let read = rx.recv_timeout(left).ok();
+        let cut = read.as_ref().is_some_and(|bytes| bytes.len() > cap);
+        // Whatever it still wanted to print is not wanted.
+        if cut || read.is_none() {
+            end_group(&mut child);
+        }
+        // The deadline covers git's whole run: one that is still running once its output ended
+        // is ended at the deadline too.
+        let done = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    end_group(&mut child);
+                    break None;
+                }
+                Err(_) => {
+                    end_group(&mut child);
+                    break child.try_wait().ok().flatten();
+                }
+            }
+        };
+        let Some(mut bytes) = read else {
+            return Run::Late;
+        };
+        if cut {
+            bytes.truncate(cap);
+            return Run::Done(bytes, true);
+        }
+        match done {
+            Some(status) if status.success() => Run::Done(bytes, false),
+            Some(_) => Run::Failed,
+            None => Run::Late,
+        }
+    }
+}
+
+/// Ends `child` and everything in its process group at once, and reaps it.
+fn end_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: killpg only sends a signal; the group is the one this child was started in.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Whether a folder may be read, and the git to read it with.
+enum Gate {
+    NotRepository,
+    Hidden,
+    Open(Git),
+}
+
+/// The only inherited variables git gets: where it runs, who for, and how it prints. Nothing
+/// else reaches it: no credential or token (`GH_TOKEN`, `AWS_SESSION_TOKEN`), no agent socket
+/// (`SSH_AUTH_SOCK`), no helper (`GIT_ASKPASS`, `SSH_ASKPASS`).
+const GIT_KEEP: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+/// The environment git runs with: the providers' child rule (the usual folders before the
+/// inherited `PATH`), of that only [`GIT_KEEP`] and the `LC_*` settings, and no system or global
+/// configuration, so no filter, alias, credential or other helper of the owner's runs either.
+/// `HOME` is left as it is.
+fn git_env(env: &Env, exe: &Path) -> Env {
+    let mut out: Env = provider_env(env, exe)
+        .into_iter()
+        .filter(|(key, _)| {
+            let key = key.to_ascii_uppercase();
+            GIT_KEEP.contains(&key.as_str()) || key.starts_with("LC_")
+        })
+        .collect();
+    for (key, value) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ] {
+        out.insert(key.to_owned(), value.to_owned());
+    }
+    out
+}
+
+/// A setting in the repository's own configuration that makes git run something, or reach for
+/// configuration this check did not see. Names come as git prints them: section and key in
+/// lower case.
+fn runs_something(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("filter.")
+        || name.starts_with("include.")
+        || name.starts_with("includeif.")
+        || (name.starts_with("diff.")
+            && (name.ends_with(".textconv") || name.ends_with(".command")))
+        || matches!(
+            name.as_str(),
+            "core.fsmonitor" | "core.hookspath" | "core.sshcommand"
+        )
+}
+
+/// Only a folder whose `.git` is a real directory of its own is read; a symbolic link or a
+/// `.git` file that points elsewhere (a linked work tree, a submodule) is not. The check of the
+/// repository's own configuration comes before anything else and must succeed to count.
+fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
+    match std::fs::symlink_metadata(folder.join(".git")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Gate::NotRepository,
+        Err(_) => return Gate::Hidden,
+        Ok(meta) if !meta.file_type().is_dir() => return Gate::Hidden,
+        Ok(_) => {}
+    }
+    // A computer without git has no repositories to show.
+    let Some(exe) = find_executable(env, "git") else {
+        return Gate::NotRepository;
+    };
+    let git = Git {
+        env: git_env(env, &exe),
+        exe,
+        folder: folder.to_path_buf(),
+        deadline,
+    };
+    // Every name git would read here (the system and global configuration are off), and none
+    // of our own settings, so that one the repository names itself is seen.
+    let names = git.run(
+        &[],
+        &["config", "--list", "--no-includes", "--name-only"],
+        MAX_CONFIG,
+    );
+    match names {
+        Run::Done(names, false)
+            if !String::from_utf8_lossy(&names)
+                .lines()
+                .any(|name| runs_something(name.trim())) =>
+        {
+            Gate::Open(git)
+        }
+        _ => Gate::Hidden,
+    }
+}
+
+/// What changed in `folder` since its last commit, finding and running git with `env`.
+pub fn read(folder: &Path, env: &Env) -> Changes {
+    read_within(folder, env, GIT_TIME)
+}
+
+/// As [`read`], with `limit` for the whole answer instead of [`GIT_TIME`].
+pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
+    let git = match open(folder, env, Instant::now() + limit) {
+        Gate::NotRepository => return Changes::outside(),
+        Gate::Hidden => return Changes::hidden(),
+        Gate::Open(git) => git,
+    };
+    let mut out = Changes {
+        repository: true,
+        ..Changes::default()
+    };
+    let has_head = match git.run(
+        GUARDS,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        256,
+    ) {
+        Run::Done(..) => true,
+        Run::Failed => false,
+        Run::Late => return late(out),
+    };
+    match git.run(
+        GUARDS,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
+        MAX_LIST,
+    ) {
+        Run::Done(bytes, cut) => {
+            let (files, more) = parse_status(&bytes);
+            out.files = files;
+            out.truncated |= cut || more;
+        }
+        Run::Failed => return Changes::hidden(),
+        Run::Late => return late(out),
+    }
+
+    // Without a commit yet, the work tree is compared with the empty tree, so what is staged
+    // shows as added, with its patch and counts (a plain `git diff` would compare it with the
+    // index and show nothing of it).
+    let empty_tree = if has_head {
+        None
+    } else {
+        match git.run(GUARDS, &["hash-object", "-t", "tree", "--stdin"], 256) {
+            Run::Done(bytes, false) => {
+                let id = String::from_utf8_lossy(&bytes).trim().to_owned();
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Changes::hidden();
+                }
+                Some(id)
+            }
+            Run::Late => return late(out),
+            _ => return Changes::hidden(),
+        }
+    };
+    let base: Vec<&str> = match &empty_tree {
+        None => vec!["diff", "HEAD"],
+        Some(tree) => vec!["diff", tree.as_str()],
+    };
+    let shape = || base.iter().chain(SHAPE).chain(&["--find-renames"]).copied();
+    let numstat: Vec<&str> = shape().chain(["--numstat", "-z"]).collect();
+    match git.run(GUARDS, &numstat, MAX_LIST) {
+        Run::Done(bytes, cut) => {
+            let counts = parse_numstat(&bytes);
+            for file in &mut out.files {
+                if file.status == ChangeStatus::Untracked {
+                    continue;
+                }
+                if let Some((added, removed)) = counts.get(&file.path) {
+                    file.added = *added;
+                    file.removed = *removed;
+                }
+            }
+            out.truncated |= cut;
+        }
+        Run::Failed => return Changes::hidden(),
+        Run::Late => return late(out),
+    }
+    let patch: Vec<&str> = shape().collect();
+    match git.run(GUARDS, &patch, MAX_DIFF) {
+        Run::Done(bytes, cut) => {
+            out.diff = String::from_utf8_lossy(&bytes).into_owned();
+            out.truncated |= cut;
+        }
+        Run::Failed => return Changes::hidden(),
+        Run::Late => return late(out),
+    }
+    out
+}
+
+fn late(mut out: Changes) -> Changes {
+    out.truncated = true;
+    out
+}
+
+/// The old phone page's answer: git's short status and the diff as text. Finds and runs git
+/// with this process's environment.
+pub fn summary(folder: &Path) -> Value {
+    let env: Env = std::env::vars().collect();
+    let git = match open(folder, &env, Instant::now() + GIT_TIME) {
+        Gate::NotRepository => return json!({ "repository": false }),
+        Gate::Hidden => return json!({ "repository": true, "hidden": true }),
+        Gate::Open(git) => git,
+    };
+    let status = git.run(
+        GUARDS,
+        &[
+            "status",
+            "--short",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
+        MAX_STATUS,
+    );
+    let Run::Done(status, status_cut) = status else {
+        return json!({ "repository": false });
+    };
+    let against_head: Vec<&str> = ["diff", "HEAD"].iter().chain(SHAPE).copied().collect();
+    let unstaged: Vec<&str> = ["diff"].iter().chain(SHAPE).copied().collect();
+    let (diff, diff_cut) = match git.run(GUARDS, &against_head, MAX_DIFF) {
+        Run::Done(bytes, cut) => (bytes, cut),
+        Run::Failed => match git.run(GUARDS, &unstaged, MAX_DIFF) {
+            Run::Done(bytes, cut) => (bytes, cut),
+            Run::Failed | Run::Late => Default::default(),
+        },
+        Run::Late => Default::default(),
+    };
+    json!({
+        "repository": true,
+        "status": String::from_utf8_lossy(&status),
+        "diff": String::from_utf8_lossy(&diff),
+        "truncated": status_cut || diff_cut,
+    })
+}
+
+/// The whole fields of NUL-separated output: what follows the last NUL is either nothing or an
+/// entry the cap cut, and is dropped.
+fn fields(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    fields.pop();
+    fields
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The status of a file against `HEAD`, from the index (`x`) and work tree (`y`) letters of
+/// `git status --porcelain`. `None`: nothing changed against `HEAD` (added, then deleted again).
+fn status_of(x: u8, y: u8) -> Option<ChangeStatus> {
+    Some(match (x, y) {
+        (b'?', b'?') => ChangeStatus::Untracked,
+        (b'A', b'D') => return None,
+        _ if x == b'R' || y == b'R' => ChangeStatus::Renamed,
+        _ if x == b'D' || y == b'D' => ChangeStatus::Deleted,
+        _ if x == b'A' || x == b'C' || y == b'A' || y == b'C' => ChangeStatus::Added,
+        _ => ChangeStatus::Modified,
+    })
+}
+
+/// Files from `git status --porcelain=v1 -z`: `XY path`, followed by the old path for a rename
+/// or a copy. The flag: there were more than [`MAX_FILES`].
+fn parse_status(bytes: &[u8]) -> (Vec<ChangedFile>, bool) {
+    let mut files = Vec::new();
+    let mut fields = fields(bytes).into_iter();
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (entry[0], entry[1]);
+        let old_path = if [x, y].iter().any(|c| matches!(c, b'R' | b'C')) {
+            match fields.next() {
+                Some(old) => Some(text(old)),
+                None => break,
+            }
+        } else {
+            None
+        };
+        let Some(status) = status_of(x, y) else {
+            continue;
+        };
+        if files.len() == MAX_FILES {
+            return (files, true);
+        }
+        files.push(ChangedFile {
+            path: text(&entry[3..]),
+            old_path: old_path.filter(|_| status == ChangeStatus::Renamed),
+            status,
+            added: None,
+            removed: None,
+        });
+    }
+    (files, false)
+}
+
+/// Lines added and removed per path from `git diff --numstat -z`: `added\tremoved\tpath`, or
+/// `added\tremoved\t` followed by the old and the new path for a rename; `-` for a binary file.
+fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
+    let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u32>().ok();
+    let mut counts = HashMap::new();
+    let mut fields = fields(bytes).into_iter();
+    while let Some(head) = fields.next() {
+        let mut parts = head.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            break;
+        };
+        let path = if path.is_empty() {
+            match (fields.next(), fields.next()) {
+                (Some(_old), Some(new)) => new,
+                _ => break,
+            }
+        } else {
+            path
+        };
+        counts.insert(text(path), (number(added), number(removed)));
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_entries_with_renames_and_odd_names_are_read_whole() {
+        let out =
+            b" M a.txt\0R  new name.txt\0old\nname.txt\0?? caf\xc3\xa9.txt\0AD gone\0 D del\0?? cu";
+        let (files, more) = parse_status(out);
+        assert!(!more);
+        let shown: Vec<(&str, Option<&str>, ChangeStatus)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.old_path.as_deref(), f.status))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("a.txt", None, ChangeStatus::Modified),
+                ("new name.txt", Some("old\nname.txt"), ChangeStatus::Renamed),
+                ("café.txt", None, ChangeStatus::Untracked),
+                ("del", None, ChangeStatus::Deleted),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rename_cut_before_its_old_path_is_dropped() {
+        let (files, _) = parse_status(b" M a\0R  b\0");
+        assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn numstat_reads_counts_binaries_and_renames() {
+        let out = b"3\t1\ta.txt\0-\t-\tbin.dat\x002\t0\t\0old.txt\0new.txt\0";
+        let counts = parse_numstat(out);
+        assert_eq!(counts["a.txt"], (Some(3), Some(1)));
+        assert_eq!(counts["bin.dat"], (None, None));
+        assert_eq!(counts["new.txt"], (Some(2), Some(0)));
+        assert!(!counts.contains_key("old.txt"));
+    }
+
+    #[test]
+    fn settings_that_run_something_are_seen_in_any_case() {
+        for name in [
+            "filter.lfs.clean",
+            "include.path",
+            "includeIf.gitdir:/x/.path",
+            "diff.pdf.textconv",
+            "diff.x.command",
+            "core.fsmonitor",
+            "core.hooksPath",
+            "core.sshCommand",
+        ] {
+            assert!(runs_something(name), "{name}");
+        }
+        for name in [
+            "core.bare",
+            "diff.renames",
+            "user.name",
+            "remote.origin.url",
+        ] {
+            assert!(!runs_something(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn git_runs_without_inherited_git_variables_or_outside_configuration() {
+        let env = Env::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("HOME".to_owned(), "/Users/me".to_owned()),
+            ("GIT_DIR".to_owned(), "/elsewhere".to_owned()),
+            ("GIT_EXTERNAL_DIFF".to_owned(), "/bin/evil".to_owned()),
+            ("Git_Config_Parameters".to_owned(), "'x.y=z'".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "secret".to_owned()),
+            ("GH_TOKEN".to_owned(), "made-up".to_owned()),
+            ("AWS_SESSION_TOKEN".to_owned(), "made-up".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
+            ("SSH_ASKPASS".to_owned(), "/bin/askpass".to_owned()),
+            ("GIT_ASKPASS".to_owned(), "/bin/askpass".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+        ]);
+        let built = git_env(&env, Path::new("/usr/bin/git"));
+        for gone in [
+            "GH_TOKEN",
+            "AWS_SESSION_TOKEN",
+            "SSH_AUTH_SOCK",
+            "SSH_ASKPASS",
+            "GIT_ASKPASS",
+        ] {
+            assert!(!built.contains_key(gone), "{gone}");
+        }
+        assert_eq!(built["LC_ALL"], "C");
+        assert!(!built.contains_key("GIT_DIR"));
+        assert!(!built.contains_key("GIT_EXTERNAL_DIFF"));
+        assert!(!built.contains_key("Git_Config_Parameters"));
+        assert!(!built.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(built["HOME"], "/Users/me");
+        assert_eq!(built["GIT_CONFIG_NOSYSTEM"], "1");
+        assert_eq!(built["GIT_CONFIG_GLOBAL"], "/dev/null");
+        assert_eq!(built["GIT_OPTIONAL_LOCKS"], "0");
+        assert_eq!(built["GIT_TERMINAL_PROMPT"], "0");
+    }
+}

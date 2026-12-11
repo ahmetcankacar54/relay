@@ -54,6 +54,11 @@ export interface BackupImportResult {
   signIns: number;
   /** Sign-ins in the file that could not be put back. */
   signInsFailed: number;
+  /**
+   * Claude accounts that were open to phones and no longer are: every one after a replace, and
+   * after a merge those whose id no longer names the same account. Only the owner opens them again.
+   */
+  phoneAccountsClosed: number;
   /** A replace first saves what was here, with the same passphrase: that file's name. */
   before?: string;
 }

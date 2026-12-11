@@ -698,7 +698,7 @@ export interface RelayAPI {
   /** Menu bar panel only: main reports each time the panel is shown or hidden. */
   onPanelVisibility(callback: (shown: boolean) => void): () => void;
   quit(): Promise<void>;
-  updateSettings(input: Partial<Omit<RelaySettings, "proxy" | "riskAcknowledged">>): Promise<RelaySettings>;
+  updateSettings(input: SettingsPatch): Promise<RelaySettings>;
   /** Records that the user read and accepted these features' risk texts; main refuses them until then. */
   acknowledgeRisk(ids: FeatureRiskId[]): Promise<RelaySettings>;
   /** The Proxy Gateway's live state: whether it runs, its client key, counters and routing. */
@@ -839,6 +839,58 @@ export interface RelayAPI {
   onTerminal(
     callback: (event: TerminalEvent & { sequence?: number }) => void,
   ): () => void;
+  /** Calls a sessions engine method on the local app and returns its JSON result. */
+  sessionsCall(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown>;
+  /** Opens a validated http or https link from a session in the default browser. */
+  sessionsOpenLink(url: string): Promise<void>;
+  /**
+   * Codex and Antigravity as Settings → Sessions shows them; each version is read now (at most
+   * 5 seconds), never when Relay starts.
+   */
+  sessionsCliInfo(): Promise<SessionCliInfoAnswer>;
+  /** Asks for an agent's CLI with the file dialog and keeps it as `sessionsSetCliPath` does; `null` when nothing was chosen. */
+  sessionsPickCli(agent: SessionCliAgent): Promise<SessionCliPathAnswer | null>;
+  /**
+   * Keeps `path` as the agent's CLI once it is checked (absolute, there, a file, runnable), for its
+   * next turn; `null` goes back to the one Relay finds.
+   */
+  sessionsSetCliPath(
+    agent: SessionCliAgent,
+    path: string | null,
+  ): Promise<SessionCliPathAnswer>;
+  /**
+   * Phone access as Settings shows it, with Tailscale read now (each command ends after 5 seconds):
+   * on or off, listening or why not, the address a phone opens, the tailnet name or what is
+   * missing, and whether `tailscale serve` forwards to Relay, with the command that would.
+   */
+  phoneStatus(): Promise<PhoneStatus>;
+  /** Turns phone access on (listening on 127.0.0.1 only) or off (ending every stream). */
+  phoneSetEnabled(on: boolean): Promise<PhoneStatus>;
+  /** A new one-time pairing code (it replaces any other); refused while phone access does not listen. */
+  phonePair(): Promise<PhonePairing>;
+  /** The paired devices. */
+  phoneDevices(): Promise<PhoneDevice[]>;
+  /** Removes a device: it is refused at once and its open streams end. */
+  phoneRemoveDevice(id: string): Promise<PhoneDevice[]>;
+  /** Whether a device may use Full access (off for every device until the owner turns it on). */
+  phoneSetDeviceFullAccess(id: string, on: boolean): Promise<PhoneDevice[]>;
+  /**
+   * Opens a Claude account to phones, or closes it. A work account opens only with
+   * `confirmWork: true`, given after the page asked the owner; without it the answer is
+   * `refused: "work-account"` and nothing changes.
+   */
+  phoneSetAccount(
+    accountId: string,
+    open: boolean,
+    confirmWork?: boolean,
+  ): Promise<PhoneAccountAnswer>;
+  /** Whether phones see the limits of the accounts the Codex and Antigravity CLIs are signed in with. */
+  phoneSetCliLimits(on: boolean): Promise<RelaySettings>;
+  /** Subscribes to live batches of operations pushed from the sessions engine. */
+  onSessions(listener: (batch: unknown) => void): () => void;
 }
 
 /** Desktop continuation's state, as the main window and the panel show it. */
@@ -944,11 +996,165 @@ export interface RelaySettings {
    */
   meters?: MeterProvider[];
   /**
+   * The Sessions page's settings (shared/session-settings.ts); missing, or a missing key, means
+   * its default.
+   */
+  sessions?: SessionSettings;
+  /**
+   * Phone access (shared/phone-settings.ts); missing, or a missing key, means its default, which
+   * opens nothing.
+   */
+  phone?: PhoneSettings;
+  /**
    * The risk text version the user accepted, by risky feature (shared/feature-risk.ts). Changed only
    * through acknowledgeRisk; a feature missing here, or at an older version, asks again.
    */
   riskAcknowledged: RiskAcknowledgements;
 }
+/**
+ * The access a new session starts with in a project that has no remembered choice. Never full
+ * access: Relay reads a stored word that is not one of these as "ask".
+ */
+export type SessionAccess = "read" | "ask" | "edit" | "auto";
+/** Which session events Relay tells with a notification; a missing key means its default. */
+export interface SessionNotifySettings {
+  /** An agent asks for approval. */
+  approval?: boolean;
+  /** An agent asks a question. */
+  answer?: boolean;
+  /** A turn fails. */
+  failure?: boolean;
+  /** A turn finishes. */
+  finished?: boolean;
+}
+/** The CLI the owner chose for an agent; missing means the one Relay finds. Claude Code's is `executable`. */
+export interface SessionCliPaths {
+  codex?: string;
+  antigravity?: string;
+}
+/** The agents whose CLI Settings → Sessions may set (Claude Code's is `pickExecutable`). */
+export type SessionCliAgent = "codex" | "antigravity";
+/** Why a CLI path was refused; the page words it. */
+export type SessionCliPathRefusal = "not-found" | "not-a-file" | "not-runnable";
+export interface SessionCliInfo {
+  /** The path in use: the chosen one (even when it is not there), else the one found. */
+  path?: string;
+  /** The owner chose it. */
+  chosen: boolean;
+  /** It is there and can be run. */
+  found: boolean;
+  /** Its `--version`, first line, at most 80 characters; missing when it said none in 5 seconds. */
+  version?: string;
+}
+export type SessionCliInfoAnswer = Record<SessionCliAgent, SessionCliInfo>;
+export type SessionCliPathAnswer =
+  { saved: true } | { saved: false; refused: SessionCliPathRefusal };
+export interface SessionSettings {
+  /** Missing means "ask". */
+  defaultAccess?: SessionAccess;
+  notify?: SessionNotifySettings;
+  /** Keep this Mac awake while an agent works (never the display); missing means on. */
+  keepAwake?: boolean;
+  /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
+  cliPaths?: SessionCliPaths;
+}
+/**
+ * What `updateSettings` may change of the Sessions settings: everything but the CLI paths, which
+ * the patch refuses and keeps as stored.
+ */
+export type SessionSettingsPatch = Omit<SessionSettings, "cliPaths">;
+/** The `updateSettings` patch. */
+export type SettingsPatch = Partial<
+  Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions" | "phone">
+> & { sessions?: SessionSettingsPatch; phone?: PhoneSettingsPatch };
+/**
+ * Phone access, each missing key meaning its default. What opens something to a phone (`enabled`,
+ * `accounts`, `cliLimits`) changes only through its own `phone*` call; a backup carries none of it.
+ */
+export interface PhoneSettings {
+  /** Relay serves paired phones (on loopback; `tailscale serve` brings them in). Missing means off. */
+  enabled?: boolean;
+  /** The loopback port, 1024 to 65535; missing means 8318. */
+  port?: number;
+  /** The Claude accounts open to phones, by id; missing means none. */
+  accounts?: string[];
+  /** Phones see the limits of the accounts the Codex and Antigravity CLIs use; missing means off. */
+  cliLimits?: boolean;
+}
+/** What `updateSettings` may change of phone access: its port only. */
+export type PhoneSettingsPatch = Pick<PhoneSettings, "port">;
+/** What Tailscale on this Mac allows, read when asked. */
+export type PhoneTailscaleState =
+  /** No `tailscale` CLI on the path nor in the Tailscale app. */
+  | "missing"
+  /** Tailscale is not connected (stopped, signed out or not answering). */
+  | "not-running"
+  /** Tailscale gives this Mac no `*.ts.net` name. */
+  | "no-name"
+  /** The tailnet gives this Mac's name no HTTPS certificate. */
+  | "no-https"
+  | "ready";
+/** Why phone access does not listen while it is on. */
+export type PhoneProblem = "port-in-use" | "cannot-listen" | "no-sessions";
+export interface PhoneStatus {
+  enabled: boolean;
+  listening: boolean;
+  /** Set while it is on and not listening. */
+  problem: PhoneProblem | null;
+  port: number;
+  /** This Mac's own address, `http://127.0.0.1:<port>/`. */
+  localAddress: string;
+  /**
+   * The address a phone opens, `https://<tailnet name>/`: only when Tailscale runs, the name has
+   * HTTPS certificates and Funnel is off for it.
+   */
+  address: string | null;
+  tailscale: { state: PhoneTailscaleState; name: string | null };
+  serve: {
+    /** `tailscale serve` forwards HTTPS on the name to Relay; `null` when it could not be read. */
+    forwarding: boolean | null;
+    /** Funnel is on for the name (it would be on the internet): the name is then not answered. */
+    funnel: boolean | null;
+    /** The one command that makes `tailscale serve` forward to Relay. */
+    command: string;
+  };
+  /**
+   * What Relay did about the CLI's old phone server at its first start after the update: said
+   * once, during the run of the app in which Settings first asked. `null` (or missing, from an
+   * older app) when there is nothing to say.
+   */
+  oldServer?: PhoneOldServerNote | null;
+}
+/** The old phone server's launch agent removed, and its sessions brought in or left out. */
+export interface PhoneOldServerNote {
+  launchAgentRemoved: boolean;
+  imported: number;
+  skipped: number;
+  /** The old server still answered: nothing was brought in yet, Relay tries again at its next
+   * start. Missing from an older app. */
+  stillRunning?: boolean;
+}
+export interface PhonePairing {
+  /** The one-time code. */
+  code: string;
+  /** The address with the code in its fragment (`…/pair#<code>`). */
+  address: string;
+  /** When the code ends (epoch ms): five minutes after it was made. */
+  expiresAt: number;
+}
+export interface PhoneDevice {
+  id: string;
+  name: string;
+  /** When it was paired (epoch ms). */
+  pairedAt: number;
+  /** When it was last let in since Relay started (epoch ms); `null` when not since then. */
+  lastSeen: number | null;
+  /** It may use Full access. */
+  fullAccess: boolean;
+}
+export type PhoneAccountAnswer =
+  | { saved: true; settings: RelaySettings }
+  | { saved: false; refused: "work-account" };
 /** One choice per item a switch keeps the same across the accounts' Claude Code profiles. */
 export interface ConfigSyncSettings {
   /** User MCP servers (`mcpServers` in the profile's `.claude.json`), merged by name. */
@@ -980,18 +1186,31 @@ export type ShortcutState = "off" | "on" | "taken";
  */
 export type AutoSwitchStrategy = "best" | "weekly-first" | "consume-first";
 export type RemoteNotifyKind = "ntfy" | "webhook";
-/** Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins. */
+/**
+ * Which events are posted: limit warnings, "ready again", automatic switches, ending sign-ins,
+ * and the sessions' four events (a session needs an approval, asks a question, its turn failed
+ * or finished). A missing session event is off, so a registry from before them posts none.
+ */
 export interface RemoteNotifyEvents {
   limit: boolean;
   reset: boolean;
   autoSwitch: boolean;
   signIn: boolean;
+  sessionApproval?: boolean;
+  sessionAnswer?: boolean;
+  sessionFailure?: boolean;
+  sessionFinished?: boolean;
 }
 export interface RemoteNotifySettings {
   /** https, or http to this computer (a self-hosted ntfy); missing means off. */
   url?: string;
   kind: RemoteNotifyKind;
   events: RemoteNotifyEvents;
+  /**
+   * The sessions engine's projects whose sessions' posts carry the session's title; missing or
+   * empty, a session's post says only the kind of event.
+   */
+  sessionTitleProjects?: string[];
 }
 /** A post's outcome; `error` is redacted and never names the URL. */
 export type RemoteNotifyResult =

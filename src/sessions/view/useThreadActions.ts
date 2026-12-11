@@ -1,0 +1,90 @@
+import type { Dispatch, RefObject, SetStateAction } from "react";
+import type { Item, Thread } from "../../../shared/sessions";
+import type { SessionsStore } from "../store";
+import type { ThreadImagesBridge } from "./useComposerImages";
+import type { ComposerOptionsState } from "./useComposerOptions";
+import { useMenuActions } from "./useMenuActions";
+import { useRunActions } from "./useRunActions";
+import { useSendActions } from "./useSendActions";
+import type { ThreadDraftState } from "./useThreadDraft";
+
+export type ThreadActionKind =
+  | "pin"
+  | "archive"
+  | "unread"
+  | "phones"
+  | "rename"
+  | "stop"
+  | "resume"
+  | "remove-queued"
+  | "create"
+  | "add-project";
+
+export interface ActionError {
+  id: number;
+  action: ThreadActionKind;
+  message: string;
+}
+
+export interface UseThreadActionsParams {
+  store: SessionsStore;
+  threadId: string | undefined;
+  thread: Thread | undefined;
+  running: boolean;
+  effectiveProjectId: string;
+  setSelectedProjectId: Dispatch<SetStateAction<string>>;
+  lastTurnUserMessage: Extract<Item, { type: "user-message" }> | undefined;
+  submitActionRef?: RefObject<(() => void) | null>;
+  stopActionRef?: RefObject<(() => void) | null>;
+  draftState: ThreadDraftState;
+  composerOptions: ComposerOptionsState;
+  /** Why a message must not be sent now (shown under the composer, the engine is not called). */
+  sendBlockedReason?: () => string | undefined;
+  /** An engine error in the page's own words where it has them; the text as it came otherwise. */
+  describeError?: (message: string) => string;
+  /** The composer's images, sent with the message. */
+  images?: ThreadImagesBridge;
+}
+
+/** The thread's actions: sending (with the error banner), the run and its queue, the menu. The
+ * hooks are called in this order so their effects run in the order they always did. */
+export function useThreadActions({
+  stopActionRef,
+  ...params
+}: UseThreadActionsParams) {
+  const send = useSendActions(params);
+  const run = useRunActions({
+    store: params.store,
+    threadId: params.threadId,
+    stopActionRef,
+    reportActionError: send.reportActionError,
+    clearActionErrorFor: send.clearActionErrorFor,
+  });
+  const menu = useMenuActions({
+    store: params.store,
+    thread: params.thread,
+    reportActionError: send.reportActionError,
+    clearActionErrorFor: send.clearActionErrorFor,
+  });
+
+  return {
+    actionError: send.actionError,
+    dismissActionError: send.dismissActionError,
+    reportActionError: send.reportActionError,
+    creating: send.creating,
+    removingQueuedIds: run.removingQueuedIds,
+    resuming: run.resuming,
+    retryingFailure: send.retryingFailure,
+    handleRemoveQueued: run.handleRemoveQueued,
+    handleTryAgainFailure: send.handleTryAgainFailure,
+    handleSendOpenThread: send.handleSendOpenThread,
+    handleSendNewSession: send.handleSendNewSession,
+    handleStop: run.handleStop,
+    handleResume: run.handleResume,
+    handleAddProject: send.handleAddProject,
+    handleTogglePin: menu.handleTogglePin,
+    handleToggleArchive: menu.handleToggleArchive,
+    handleMarkUnread: menu.handleMarkUnread,
+    handleTogglePhones: menu.handleTogglePhones,
+  };
+}

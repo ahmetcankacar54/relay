@@ -14,7 +14,7 @@ use relay_core::account_removal::{
 use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
 use relay_core::shared::error_text::localize_error;
 use relay_core::shared::types::{
-    AccountAuth, AccountDesktop, AccountKind, AccountRemoved, CreateAccount, Locale,
+    AccountAuth, AccountDesktop, AccountKind, AccountRemoved, CreateAccount, Locale, PhoneSettings,
     PlanningAccount,
 };
 use relay_core::store::{Store, StoreOptions};
@@ -124,6 +124,11 @@ fn fixture() -> Fixture {
                     first_start: None,
                 },
             ];
+            s.settings.phone = Some(PhoneSettings {
+                enabled: Some(true),
+                accounts: Some(vec![a.id.clone(), b.id.clone()]),
+                ..PhoneSettings::default()
+            });
         })
         .unwrap();
     let state = RefCell::new(DesktopFacts {
@@ -215,6 +220,11 @@ fn removing_an_account_deletes_its_profile_and_its_sealed_sign_ins_and_drops_it_
             id: f.a.id.clone(),
             first_start: None
         }]
+    );
+    // It is open to no phone any more; the other account still is.
+    assert_eq!(
+        s.settings.phone.and_then(|p| p.accounts),
+        Some(vec![f.a.id.clone()])
     );
     // Its lock folder goes too.
     assert!(!f.locks.join(&f.b.id).exists());

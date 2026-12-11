@@ -28,7 +28,8 @@ pub type DraftLog = dyn Fn(&str, Option<&Map<String, Value>>) + Send + Sync;
 pub fn log_draft(log: Option<&DraftLog>, event: &str, fields: Option<&Map<String, Value>>) {
     if let Some(log) = log {
         // The log is an aid, never a part of a restore.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log(event, fields)));
+        let _ =
+            crate::panic_containment::contain(std::panic::AssertUnwindSafe(|| log(event, fields)));
     }
 }
 

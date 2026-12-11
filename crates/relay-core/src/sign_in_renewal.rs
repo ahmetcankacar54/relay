@@ -367,7 +367,7 @@ impl SignInRenewal {
             });
             if notify {
                 let deps = &self.deps;
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = crate::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
                     (deps.notify)(account, due.ends_at.as_deref())
                 }));
             }

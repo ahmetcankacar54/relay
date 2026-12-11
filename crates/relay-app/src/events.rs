@@ -27,6 +27,8 @@ fn to_value(value: impl Serialize) -> Value {
 pub fn changed() {
     emit(MAIN, "relay:changed", Vec::new());
     emit(PANEL, "relay:changed", Vec::new());
+    // The Sessions page's Limits row reads the accounts it shows from the sessions engine.
+    crate::services::sessions::app_changed();
 }
 
 /// The main window goes to `target` (a page of src/app/routes.ts) with an optional intent.
@@ -58,4 +60,10 @@ pub fn panel_visibility(shown: bool) {
 /// The switch window's next scene (`SwitchSceneView`).
 pub fn switch_scene(view: impl Serialize) {
     emit(SWITCH, "relay:switch-scene", vec![to_value(view)]);
+}
+
+/// Live session engine operations (a batch of envelopes or `{ "resync": true }`), to the main
+/// window only.
+pub fn sessions(batch: impl Serialize) {
+    emit(MAIN, "relay:sessions", vec![to_value(batch)]);
 }

@@ -32,6 +32,7 @@ test("sidebar lists the pages, marks the current one and puts the automation dot
   );
   for (const label of [
     "Genel bakış",
+    "Oturumlar",
     "Hesaplar",
     "Geçiş",
     "Planlama",
@@ -125,15 +126,15 @@ test("sidebar buttons override the legacy centred button style and the summary c
     );
   const html = sidebar(true);
   const buttons = html.match(/<button[\s\S]*?<\/button>/g) ?? [];
-  assert.equal(buttons.length, 10, "the pages, Proxy & Gateway, the summary card and Settings");
+  assert.equal(buttons.length, 11, "the pages, Proxy & Gateway, the summary card and Settings");
   for (const b of buttons) {
     const tag = /^<button[^>]*>/.exec(b)?.[0] ?? "";
     assert.match(tag, /class="[^"]*text-left/);
     assert.doesNotMatch(tag, /justify-center/);
   }
-  // The nine pages start their row on the left.
+  // The ten pages start their row on the left.
   const pages = buttons.filter((b) => !b.includes("Kişisel · Max"));
-  assert.equal(pages.length, 9);
+  assert.equal(pages.length, 10);
   for (const b of pages) assert.match(b, /class="[^"]*justify-start[^"]*text-left/);
   // The summary card: the name, the percent line, then the same bar as every limit in Relay, inside
   // the card's button. The ring is gone.
@@ -245,18 +246,22 @@ test("compact rail centres its icon buttons", () => {
 
 // Hidden `sr-only` labels are absolutely positioned. If the page scroller is not their containing
 // block they escape it and stretch the window, which then scrolls the whole shell into empty space.
-test("the page scroller contains absolutely positioned page content", () => {
+test("the page scroller contains absolutely positioned page content and sessions owns its own scrolling", () => {
   const shell = fs.readFileSync(path.join(import.meta.dirname, "../src/app/Shell.tsx"), "utf8");
-  const main = shell.match(/<main\s+className="([^"]*)"/)?.[1].split(/\s+/) ?? [];
-  assert.ok(main.includes("overflow-y-auto"));
-  assert.ok(main.includes("relative"));
+  const main = /<main\s+className=\{cn\(([\s\S]*?)\)\}/.exec(shell)?.[1] ?? "";
+  assert.match(main, /\brelative\b/);
+  assert.match(main, /sessions \? "overflow-hidden" : "overflow-y-auto"/);
+  // On the Sessions page the sidebar stays on the icon rail without changing its saved size.
+  assert.match(shell, /const sessions = page === "oturumlar";/);
+  assert.match(shell, /const forcedRail = narrow \|\| sessions;/);
+  assert.match(shell, /const compact = forcedRail \|\| sidebar\.collapsed;/);
 });
 
 // A short fade between pages. The wrapper is keyed by the page so the animation replays on every switch,
 // keeps the page's flex column so nothing shifts, and stands still when the system asks for less motion.
 test("the shell fades the current page in inside a keyed wrapper; the page toolbar and the sidebar strip drag the window", () => {
   const shell = fs.readFileSync(path.join(import.meta.dirname, "../src/app/Shell.tsx"), "utf8");
-  const wrapper = /<div\s+key=\{page\}\s+className="([^"]*)"\s*>/.exec(shell);
+  const wrapper = /<div\s+key=\{page\}\s+className=\{cn\(\s*"([^"]*)"[\s\S]*?\)\}\s*>/.exec(shell);
   assert.ok(wrapper, "pages sit in a <div key={page}> wrapper");
   const classes = wrapper[1].split(/\s+/);
   for (const c of ["flex", "flex-1", "flex-col", "animate-in", "fade-in-0", "duration-150", "motion-reduce:animate-none"])
@@ -266,7 +271,7 @@ test("the shell fades the current page in inside a keyed wrapper; the page toolb
   const read = (file: string) => fs.readFileSync(path.join(import.meta.dirname, "../src/app", file), "utf8");
   assert.match(read("PageHeader.tsx"), /data-slot="toolbar"[\s\S]*data-tauri-drag-region="deep"[\s\S]*sticky top-0/);
   assert.match(read("Sidebar.tsx"), /data-tauri-drag-region="deep" className="relative h-13 w-full shrink-0"/);
-  for (const page of ["genel", "hesaplar", "kullanim", "ayarlar"]) {
+  for (const page of ["genel", "oturumlar", "hesaplar", "kullanim", "ayarlar"]) {
     const at = shell.indexOf(`{page === "${page}"`);
     assert.ok(at > open && at < close, `${page} renders inside the wrapper`);
   }
@@ -275,7 +280,7 @@ test("the shell fades the current page in inside a keyed wrapper; the page toolb
 // <main> is the page scroller and outlives the page, so it would keep the old page's scroll position.
 test("the shell starts each page at the top by resetting the scroller when the page changes", () => {
   const shell = fs.readFileSync(path.join(import.meta.dirname, "../src/app/Shell.tsx"), "utf8");
-  assert.match(shell, /<main\s+className="[^"]*"\s+ref=\{mainRef\}/);
+  assert.match(shell, /<main\s+className=\{cn\([\s\S]*?\)\}\s+ref=\{mainRef\}/);
   assert.match(shell, /useRef<HTMLElement>\(null\)/);
   assert.match(
     shell,

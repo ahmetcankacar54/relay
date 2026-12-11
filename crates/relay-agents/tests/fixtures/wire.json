@@ -1,0 +1,1241 @@
+{
+  "agents": [
+    "claude",
+    "codex",
+    "antigravity"
+  ],
+  "accessModes": [
+    "read",
+    "ask",
+    "edit",
+    "auto",
+    "full",
+    "refuse"
+  ],
+  "threadStates": [
+    "idle",
+    "queued",
+    "running",
+    "waiting-approval",
+    "waiting-input",
+    "failed",
+    "interrupted"
+  ],
+  "failureClasses": [
+    "usage-limit",
+    "signed-out",
+    "provider",
+    "transport",
+    "permission",
+    "validation",
+    "unknown"
+  ],
+  "itemStatuses": [
+    "in-progress",
+    "completed",
+    "failed",
+    "cancelled"
+  ],
+  "toolKinds": [
+    "command",
+    "edit",
+    "read",
+    "search",
+    "fetch",
+    "mcp",
+    "subagent",
+    "think",
+    "other"
+  ],
+  "planStatuses": [
+    "pending",
+    "in-progress",
+    "completed"
+  ],
+  "approvalChoices": [
+    "allow-once",
+    "allow-session",
+    "deny"
+  ],
+  "noticeLevels": [
+    "info",
+    "warning",
+    "error"
+  ],
+  "messageStates": [
+    "queued",
+    "started",
+    "completed",
+    "failed",
+    "interrupted",
+    "removed"
+  ],
+  "enforcers": [
+    "plan-mode",
+    "sandbox",
+    "prompts",
+    "classifier",
+    "none"
+  ],
+  "appendFields": [
+    "text",
+    "output"
+  ],
+  "failureFull": {
+    "class": "usage-limit",
+    "text": "Rate limit reached",
+    "resetsAt": 1760000000000
+  },
+  "failureMinimal": {
+    "class": "unknown",
+    "text": "Unexpected error"
+  },
+  "project": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "path": "/Users/me/workspace/relay",
+    "name": "relay",
+    "phone": true,
+    "createdAt": 1750000000000
+  },
+  "threadFull": {
+    "id": "11111111222222223333333344444444",
+    "projectId": "0123456789abcdef0123456789abcdef",
+    "agent": "claude",
+    "accountId": "acct-1",
+    "accountName": "Personal",
+    "nativeId": "sess_abc123",
+    "title": "Refactor store",
+    "model": "claude-sonnet-4-5",
+    "effort": "high",
+    "access": "edit",
+    "state": "waiting-approval",
+    "unread": true,
+    "pinned": true,
+    "archived": false,
+    "error": {
+      "class": "usage-limit",
+      "text": "Rate limit reached",
+      "resetsAt": 1760000000000
+    },
+    "turn": 3,
+    "createdAt": 1750000001000,
+    "updatedAt": 1750000009000,
+    "notForPhones": true
+  },
+  "threadMinimal": {
+    "id": "55555555666666667777777788888888",
+    "projectId": "0123456789abcdef0123456789abcdef",
+    "agent": "codex",
+    "title": "Quick check",
+    "access": "read",
+    "state": "idle",
+    "unread": false,
+    "pinned": false,
+    "archived": true,
+    "turn": 0,
+    "createdAt": 1750000002000,
+    "updatedAt": 1750000002000
+  },
+  "fileDiff": {
+    "path": "src/lib.rs",
+    "patch": "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n",
+    "added": 1,
+    "removed": 0
+  },
+  "planEntry": {
+    "text": "Write wire fixture",
+    "status": "in-progress"
+  },
+  "approvalOption": {
+    "id": "opt-allow-once",
+    "choice": "allow-once"
+  },
+  "turnUsageFull": {
+    "inputTokens": 1200,
+    "outputTokens": 450,
+    "contextUsed": 18500,
+    "contextSize": 200000
+  },
+  "turnUsageMinimal": {},
+  "itemKinds": [
+    {
+      "type": "user-message",
+      "text": "Please run the test suite",
+      "attachments": [
+        "att001"
+      ],
+      "clientMsgId": "msg001"
+    },
+    {
+      "type": "user-message",
+      "text": "Follow-up without client id",
+      "attachments": []
+    },
+    {
+      "type": "assistant-message",
+      "text": "All tests pass.",
+      "truncated": false
+    },
+    {
+      "type": "reasoning",
+      "text": "Checking edge cases...",
+      "truncated": true
+    },
+    {
+      "type": "tool-call",
+      "tool": "command",
+      "title": "cargo test",
+      "input": "cargo test -p relay-agents",
+      "output": "test result: ok.",
+      "truncated": false,
+      "exitCode": 0,
+      "diffs": [
+        {
+          "path": "src/lib.rs",
+          "patch": "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n",
+          "added": 1,
+          "removed": 0
+        }
+      ]
+    },
+    {
+      "type": "tool-call",
+      "tool": "read",
+      "title": "Read model.rs",
+      "truncated": false,
+      "diffs": []
+    },
+    {
+      "type": "plan",
+      "entries": [
+        {
+          "text": "Write wire fixture",
+          "status": "in-progress"
+        },
+        {
+          "text": "Run clippy",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "type": "approval",
+      "tool": "bash",
+      "detail": "rm -rf target/tmp",
+      "diffs": [],
+      "options": [
+        {
+          "id": "opt-allow-once",
+          "choice": "allow-once"
+        },
+        {
+          "id": "opt-deny",
+          "choice": "deny"
+        }
+      ],
+      "decision": "allow-once"
+    },
+    {
+      "type": "approval",
+      "tool": "edit",
+      "detail": "{\n  \"file_path\": \"Cargo.toml\",\n  \"replace_all\": false\n}",
+      "diffs": [
+        {
+          "path": "Cargo.toml",
+          "patch": "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n",
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "options": [
+        {
+          "id": "opt-session",
+          "choice": "allow-session"
+        }
+      ]
+    },
+    {
+      "type": "question",
+      "prompt": "Which target should be built?",
+      "choices": [
+        "debug",
+        "release"
+      ],
+      "answer": "debug"
+    },
+    {
+      "type": "question",
+      "prompt": "Proceed with cleanup?",
+      "choices": [
+        "yes",
+        "no"
+      ]
+    },
+    {
+      "type": "notice",
+      "level": "warning",
+      "code": "context-high",
+      "text": "Context window is 85% full."
+    },
+    {
+      "type": "turn-summary",
+      "durationMs": 4200,
+      "steps": 5,
+      "files": [
+        "crates/relay-agents/src/model.rs"
+      ],
+      "usage": {
+        "inputTokens": 1200,
+        "outputTokens": 450,
+        "contextUsed": 18500,
+        "contextSize": 200000
+      }
+    },
+    {
+      "type": "turn-summary",
+      "durationMs": 150,
+      "steps": 1,
+      "files": []
+    }
+  ],
+  "items": [
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0001",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 1,
+      "turn": 1,
+      "status": "completed",
+      "type": "user-message",
+      "text": "Please run the test suite",
+      "attachments": [
+        "att001"
+      ],
+      "clientMsgId": "msg001",
+      "createdAt": 1750000010000,
+      "updatedAt": 1750000010050
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0002",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 2,
+      "turn": 1,
+      "status": "in-progress",
+      "type": "user-message",
+      "text": "Follow-up without client id",
+      "attachments": [],
+      "createdAt": 1750000010100,
+      "updatedAt": 1750000010150
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0003",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 3,
+      "turn": 1,
+      "status": "failed",
+      "type": "assistant-message",
+      "text": "All tests pass.",
+      "truncated": false,
+      "createdAt": 1750000010200,
+      "updatedAt": 1750000010250
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0004",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 4,
+      "turn": 1,
+      "status": "cancelled",
+      "type": "reasoning",
+      "text": "Checking edge cases...",
+      "truncated": true,
+      "createdAt": 1750000010300,
+      "updatedAt": 1750000010350
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0005",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 5,
+      "turn": 1,
+      "status": "completed",
+      "type": "tool-call",
+      "tool": "command",
+      "title": "cargo test",
+      "input": "cargo test -p relay-agents",
+      "output": "test result: ok.",
+      "truncated": false,
+      "exitCode": 0,
+      "diffs": [
+        {
+          "path": "src/lib.rs",
+          "patch": "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n",
+          "added": 1,
+          "removed": 0
+        }
+      ],
+      "createdAt": 1750000010400,
+      "updatedAt": 1750000010450
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0006",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 6,
+      "turn": 1,
+      "status": "in-progress",
+      "type": "tool-call",
+      "tool": "read",
+      "title": "Read model.rs",
+      "truncated": false,
+      "diffs": [],
+      "createdAt": 1750000010500,
+      "updatedAt": 1750000010550
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0007",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 7,
+      "turn": 1,
+      "status": "failed",
+      "type": "plan",
+      "entries": [
+        {
+          "text": "Write wire fixture",
+          "status": "in-progress"
+        },
+        {
+          "text": "Run clippy",
+          "status": "pending"
+        }
+      ],
+      "createdAt": 1750000010600,
+      "updatedAt": 1750000010650
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0008",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 8,
+      "turn": 1,
+      "status": "cancelled",
+      "type": "approval",
+      "tool": "bash",
+      "detail": "rm -rf target/tmp",
+      "diffs": [],
+      "options": [
+        {
+          "id": "opt-allow-once",
+          "choice": "allow-once"
+        },
+        {
+          "id": "opt-deny",
+          "choice": "deny"
+        }
+      ],
+      "decision": "allow-once",
+      "createdAt": 1750000010700,
+      "updatedAt": 1750000010750
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0009",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 9,
+      "turn": 1,
+      "status": "completed",
+      "type": "approval",
+      "tool": "edit",
+      "detail": "{\n  \"file_path\": \"Cargo.toml\",\n  \"replace_all\": false\n}",
+      "diffs": [
+        {
+          "path": "Cargo.toml",
+          "patch": "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n",
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "options": [
+        {
+          "id": "opt-session",
+          "choice": "allow-session"
+        }
+      ],
+      "createdAt": 1750000010800,
+      "updatedAt": 1750000010850
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0010",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 10,
+      "turn": 1,
+      "status": "in-progress",
+      "type": "question",
+      "prompt": "Which target should be built?",
+      "choices": [
+        "debug",
+        "release"
+      ],
+      "answer": "debug",
+      "createdAt": 1750000010900,
+      "updatedAt": 1750000010950
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0011",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 11,
+      "turn": 1,
+      "status": "failed",
+      "type": "question",
+      "prompt": "Proceed with cleanup?",
+      "choices": [
+        "yes",
+        "no"
+      ],
+      "createdAt": 1750000011000,
+      "updatedAt": 1750000011050
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0012",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 12,
+      "turn": 1,
+      "status": "cancelled",
+      "type": "notice",
+      "level": "warning",
+      "code": "context-high",
+      "text": "Context window is 85% full.",
+      "createdAt": 1750000011100,
+      "updatedAt": 1750000011150
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0013",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 13,
+      "turn": 1,
+      "status": "completed",
+      "type": "turn-summary",
+      "durationMs": 4200,
+      "steps": 5,
+      "files": [
+        "crates/relay-agents/src/model.rs"
+      ],
+      "usage": {
+        "inputTokens": 1200,
+        "outputTokens": 450,
+        "contextUsed": 18500,
+        "contextSize": 200000
+      },
+      "createdAt": 1750000011200,
+      "updatedAt": 1750000011250
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0014",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 14,
+      "turn": 1,
+      "status": "in-progress",
+      "type": "turn-summary",
+      "durationMs": 150,
+      "steps": 1,
+      "files": [],
+      "createdAt": 1750000011300,
+      "updatedAt": 1750000011350
+    }
+  ],
+  "turnOptionsFull": {
+    "model": "gpt-5-codex",
+    "effort": "medium",
+    "access": "auto"
+  },
+  "turnOptionsMinimal": {
+    "access": "ask"
+  },
+  "messageFull": {
+    "id": "msg00000000000000000000000000001",
+    "threadId": "11111111222222223333333344444444",
+    "text": "Ship it",
+    "attachments": [
+      "att00000000000000000000000000001"
+    ],
+    "options": {
+      "model": "gpt-5-codex",
+      "effort": "medium",
+      "access": "auto"
+    },
+    "state": "completed",
+    "itemId": "aaaa0000bbbb0000cccc0000dddd0001",
+    "device": "iphone-16",
+    "createdAt": 1750000020000,
+    "startedAt": 1750000020500,
+    "endedAt": 1750000025000
+  },
+  "messageMinimal": {
+    "id": "msg00000000000000000000000000002",
+    "threadId": "55555555666666667777777788888888",
+    "text": "Queued from desktop",
+    "attachments": [],
+    "options": {
+      "access": "ask"
+    },
+    "state": "queued",
+    "createdAt": 1750000030000
+  },
+  "attachment": {
+    "id": "att00000000000000000000000000001",
+    "threadId": "11111111222222223333333344444444",
+    "name": "screenshot.png",
+    "mime": "image/png",
+    "bytes": 4096
+  },
+  "accessOffer": {
+    "mode": "edit",
+    "by": "sandbox"
+  },
+  "capabilities": {
+    "agent": "antigravity",
+    "access": [
+      {
+        "mode": "edit",
+        "by": "sandbox"
+      },
+      {
+        "mode": "read",
+        "by": "plan-mode"
+      }
+    ],
+    "images": true,
+    "imageMaxBytes": 5242880,
+    "questions": true,
+    "interrupt": true,
+    "steer": false,
+    "resume": true,
+    "import": false,
+    "accounts": false
+  },
+  "modelVariant": {
+    "effort": "high",
+    "id": "agy-pro-high"
+  },
+  "modelFull": {
+    "id": "agy-pro",
+    "name": "Antigravity Pro",
+    "note": "Recommended for coding",
+    "efforts": [
+      "low",
+      "high"
+    ],
+    "defaultEffort": "high",
+    "isDefault": true,
+    "variants": [
+      {
+        "effort": "high",
+        "id": "agy-pro-high"
+      }
+    ]
+  },
+  "modelMinimal": {
+    "id": "agy-fast",
+    "name": "Antigravity Fast",
+    "efforts": [],
+    "isDefault": false,
+    "variants": []
+  },
+  "cursor": {
+    "epoch": "ep000000000000000000000000000001",
+    "seq": 42
+  },
+  "ops": [
+    {
+      "op": "thread-upsert",
+      "thread": {
+        "id": "11111111222222223333333344444444",
+        "projectId": "0123456789abcdef0123456789abcdef",
+        "agent": "claude",
+        "accountId": "acct-1",
+        "accountName": "Personal",
+        "nativeId": "sess_abc123",
+        "title": "Refactor store",
+        "model": "claude-sonnet-4-5",
+        "effort": "high",
+        "access": "edit",
+        "state": "waiting-approval",
+        "unread": true,
+        "pinned": true,
+        "archived": false,
+        "error": {
+          "class": "usage-limit",
+          "text": "Rate limit reached",
+          "resetsAt": 1760000000000
+        },
+        "turn": 3,
+        "createdAt": 1750000001000,
+        "updatedAt": 1750000009000,
+        "notForPhones": true
+      }
+    },
+    {
+      "op": "thread-remove",
+      "id": "55555555666666667777777788888888"
+    },
+    {
+      "op": "project-upsert",
+      "project": {
+        "id": "0123456789abcdef0123456789abcdef",
+        "path": "/Users/me/workspace/relay",
+        "name": "relay",
+        "phone": true,
+        "createdAt": 1750000000000
+      }
+    },
+    {
+      "op": "project-remove",
+      "id": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "op": "item-upsert",
+      "item": {
+        "id": "aaaa0000bbbb0000cccc0000dddd0005",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 5,
+        "turn": 1,
+        "status": "completed",
+        "type": "tool-call",
+        "tool": "command",
+        "title": "cargo test",
+        "input": "cargo test -p relay-agents",
+        "output": "test result: ok.",
+        "truncated": false,
+        "exitCode": 0,
+        "diffs": [
+          {
+            "path": "src/lib.rs",
+            "patch": "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n",
+            "added": 1,
+            "removed": 0
+          }
+        ],
+        "createdAt": 1750000010400,
+        "updatedAt": 1750000010450
+      }
+    },
+    {
+      "op": "item-append",
+      "threadId": "11111111222222223333333344444444",
+      "itemId": "aaaa0000bbbb0000cccc0000dddd0003",
+      "field": "text",
+      "chunk": " more text"
+    },
+    {
+      "op": "item-remove",
+      "threadId": "11111111222222223333333344444444",
+      "itemId": "aaaa0000bbbb0000cccc0000dddd0002"
+    },
+    {
+      "op": "agents-changed"
+    },
+    {
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      }
+    },
+    {
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acc-removed",
+        "windows": [],
+        "stale": false
+      },
+      "removed": true
+    },
+    {
+      "op": "queue-upsert",
+      "message": {
+        "id": "msg00000000000000000000000000001",
+        "threadId": "11111111222222223333333344444444",
+        "text": "Ship it",
+        "attachments": [
+          "att00000000000000000000000000001"
+        ],
+        "options": {
+          "model": "gpt-5-codex",
+          "effort": "medium",
+          "access": "auto"
+        },
+        "state": "completed",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0001",
+        "device": "iphone-16",
+        "createdAt": 1750000020000,
+        "startedAt": 1750000020500,
+        "endedAt": 1750000025000
+      }
+    },
+    {
+      "op": "queue-remove",
+      "threadId": "11111111222222223333333344444444",
+      "messageId": "msg00000000000000000000000000001"
+    }
+  ],
+  "envelopes": [
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 1,
+      "prev": 0,
+      "op": "thread-upsert",
+      "thread": {
+        "id": "11111111222222223333333344444444",
+        "projectId": "0123456789abcdef0123456789abcdef",
+        "agent": "claude",
+        "accountId": "acct-1",
+        "accountName": "Personal",
+        "nativeId": "sess_abc123",
+        "title": "Refactor store",
+        "model": "claude-sonnet-4-5",
+        "effort": "high",
+        "access": "edit",
+        "state": "waiting-approval",
+        "unread": true,
+        "pinned": true,
+        "archived": false,
+        "error": {
+          "class": "usage-limit",
+          "text": "Rate limit reached",
+          "resetsAt": 1760000000000
+        },
+        "turn": 3,
+        "createdAt": 1750000001000,
+        "updatedAt": 1750000009000,
+        "notForPhones": true
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 2,
+      "prev": 1,
+      "op": "thread-remove",
+      "id": "55555555666666667777777788888888"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 3,
+      "prev": 2,
+      "op": "project-upsert",
+      "project": {
+        "id": "0123456789abcdef0123456789abcdef",
+        "path": "/Users/me/workspace/relay",
+        "name": "relay",
+        "phone": true,
+        "createdAt": 1750000000000
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 4,
+      "prev": 3,
+      "op": "project-remove",
+      "id": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 5,
+      "prev": 4,
+      "op": "item-upsert",
+      "item": {
+        "id": "aaaa0000bbbb0000cccc0000dddd0005",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 5,
+        "turn": 1,
+        "status": "completed",
+        "type": "tool-call",
+        "tool": "command",
+        "title": "cargo test",
+        "input": "cargo test -p relay-agents",
+        "output": "test result: ok.",
+        "truncated": false,
+        "exitCode": 0,
+        "diffs": [
+          {
+            "path": "src/lib.rs",
+            "patch": "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n",
+            "added": 1,
+            "removed": 0
+          }
+        ],
+        "createdAt": 1750000010400,
+        "updatedAt": 1750000010450
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 6,
+      "prev": 5,
+      "op": "item-append",
+      "threadId": "11111111222222223333333344444444",
+      "itemId": "aaaa0000bbbb0000cccc0000dddd0003",
+      "field": "text",
+      "chunk": " more text"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 7,
+      "prev": 6,
+      "op": "item-remove",
+      "threadId": "11111111222222223333333344444444",
+      "itemId": "aaaa0000bbbb0000cccc0000dddd0002"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 8,
+      "prev": 7,
+      "op": "agents-changed"
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 9,
+      "prev": 8,
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 10,
+      "prev": 9,
+      "op": "limits-changed",
+      "limits": {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acc-removed",
+        "windows": [],
+        "stale": false
+      },
+      "removed": true
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 11,
+      "prev": 10,
+      "op": "queue-upsert",
+      "message": {
+        "id": "msg00000000000000000000000000001",
+        "threadId": "11111111222222223333333344444444",
+        "text": "Ship it",
+        "attachments": [
+          "att00000000000000000000000000001"
+        ],
+        "options": {
+          "model": "gpt-5-codex",
+          "effort": "medium",
+          "access": "auto"
+        },
+        "state": "completed",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0001",
+        "device": "iphone-16",
+        "createdAt": 1750000020000,
+        "startedAt": 1750000020500,
+        "endedAt": 1750000025000
+      }
+    },
+    {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 12,
+      "prev": 11,
+      "op": "queue-remove",
+      "threadId": "11111111222222223333333344444444",
+      "messageId": "msg00000000000000000000000000001"
+    }
+  ],
+  "changes": {
+    "repository": true,
+    "hidden": false,
+    "files": [
+      {
+        "path": "src/new name.rs",
+        "oldPath": "src/old name.rs",
+        "status": "renamed",
+        "added": 2,
+        "removed": 1
+      },
+      {
+        "path": "src/added.rs",
+        "status": "added",
+        "added": 3,
+        "removed": 0
+      },
+      {
+        "path": "docs/gone.md",
+        "status": "deleted",
+        "added": 0,
+        "removed": 4
+      },
+      {
+        "path": "notes.txt",
+        "status": "untracked"
+      },
+      {
+        "path": "assets/logo.png",
+        "status": "modified"
+      }
+    ],
+    "diff": "diff --git a/src/added.rs b/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1,3 @@\n+fn main() {\n+    println!(\"hi\");\n+}\n",
+    "truncated": false
+  },
+  "attachmentAdd": {
+    "attachment": {
+      "id": "att00000000000000000000000000001",
+      "threadId": "11111111222222223333333344444444",
+      "name": "screenshot.png",
+      "mime": "image/png",
+      "bytes": 4096
+    }
+  },
+  "attachmentGet": {
+    "attachment": {
+      "id": "att00000000000000000000000000001",
+      "threadId": "11111111222222223333333344444444",
+      "name": "screenshot.png",
+      "mime": "image/png",
+      "bytes": 4096
+    },
+    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+  },
+  "externalList": {
+    "sessions": [
+      {
+        "agent": "codex",
+        "nativeId": "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b",
+        "title": "Fix the flaky test on Windows",
+        "updatedAt": 1750000020000,
+        "live": true
+      },
+      {
+        "agent": "claude",
+        "nativeId": "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5",
+        "title": "Tidy the release notes",
+        "updatedAt": 1750000010000,
+        "accountId": "acct-1",
+        "accountName": "Personal",
+        "live": false,
+        "threadId": "99999999aaaaaaaabbbbbbbbcccccccc"
+      }
+    ],
+    "failed": [
+      "antigravity"
+    ]
+  },
+  "threadImport": {
+    "thread": {
+      "id": "99999999aaaaaaaabbbbbbbbcccccccc",
+      "projectId": "proj-wire",
+      "agent": "claude",
+      "accountId": "acct-1",
+      "accountName": "Personal",
+      "nativeId": "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5",
+      "title": "Tidy the release notes",
+      "access": "ask",
+      "state": "idle",
+      "unread": false,
+      "pinned": false,
+      "archived": false,
+      "turn": 0,
+      "createdAt": 1750000030000,
+      "updatedAt": 1750000030000
+    }
+  },
+  "limitsGet": {
+    "limits": [
+      {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-1",
+        "name": "Personal",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "five-hour",
+            "label": "five_hour",
+            "usedPercent": 62.5,
+            "resetsAt": 1765200000000
+          },
+          {
+            "id": "weekly",
+            "label": "seven_day",
+            "usedPercent": 0.0
+          }
+        ],
+        "asOf": 1765190000000,
+        "stale": false,
+        "hit": {
+          "at": 1765195000000,
+          "resetsAt": 1765200000000
+        }
+      },
+      {
+        "agent": "claude",
+        "source": "account",
+        "accountId": "acct-2",
+        "name": "Work",
+        "signedIn": false,
+        "windows": [],
+        "asOf": 1765000000000,
+        "stale": true
+      },
+      {
+        "agent": "codex",
+        "source": "cli",
+        "windows": [],
+        "stale": false
+      },
+      {
+        "agent": "antigravity",
+        "source": "cli",
+        "signedIn": true,
+        "windows": [
+          {
+            "id": "agy-gemini-models-weekly",
+            "label": "Gemini Models (weekly)",
+            "usedPercent": 70.0,
+            "resetsAt": 1765582302000
+          }
+        ],
+        "asOf": 1765100000000,
+        "stale": true,
+        "hit": {
+          "at": 1765150000000
+        }
+      }
+    ]
+  },
+  "search": {
+    "threads": [
+      "11111111222222223333333344444444"
+    ],
+    "messages": [
+      {
+        "threadId": "11111111222222223333333344444444",
+        "itemId": "aaaa0000bbbb0000cccc0000dddd0002",
+        "snippet": "Streaming the answer: the needle is in src/lib.rs",
+        "at": 1750000010100
+      },
+      {
+        "threadId": "55555555666666667777777788888888",
+        "itemId": "eeee0000ffff00001111000022220001",
+        "snippet": "where is the needle? 100% sure it was here_",
+        "at": 1750000002500
+      }
+    ]
+  },
+  "threadOpenAround": {
+    "thread": {
+      "id": "11111111222222223333333344444444",
+      "projectId": "0123456789abcdef0123456789abcdef",
+      "agent": "claude",
+      "accountId": "acct-1",
+      "accountName": "Personal",
+      "nativeId": "sess_abc123",
+      "title": "Refactor store",
+      "model": "claude-sonnet-4-5",
+      "effort": "high",
+      "access": "edit",
+      "state": "waiting-approval",
+      "unread": true,
+      "pinned": true,
+      "archived": false,
+      "error": {
+        "class": "usage-limit",
+        "text": "Rate limit reached",
+        "resetsAt": 1760000000000
+      },
+      "turn": 3,
+      "createdAt": 1750000001000,
+      "updatedAt": 1750000009000,
+      "notForPhones": true
+    },
+    "items": [
+      {
+        "id": "aaaa0000bbbb0000cccc0000dddd0001",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 1,
+        "turn": 1,
+        "status": "completed",
+        "type": "user-message",
+        "text": "Please run the test suite",
+        "attachments": [
+          "att001"
+        ],
+        "clientMsgId": "msg001",
+        "createdAt": 1750000010000,
+        "updatedAt": 1750000010050
+      },
+      {
+        "id": "aaaa0000bbbb0000cccc0000dddd0002",
+        "threadId": "11111111222222223333333344444444",
+        "seq": 2,
+        "turn": 1,
+        "status": "in-progress",
+        "type": "user-message",
+        "text": "Follow-up without client id",
+        "attachments": [],
+        "createdAt": 1750000010100,
+        "updatedAt": 1750000010150
+      }
+    ],
+    "queued": [],
+    "more": true,
+    "moreAfter": true,
+    "cursor": {
+      "epoch": "ep000000000000000000000000000001",
+      "seq": 42
+    }
+  },
+  "pair": {
+    "device": {
+      "id": "a1b2c3d4",
+      "name": "iPhone"
+    }
+  }
+}

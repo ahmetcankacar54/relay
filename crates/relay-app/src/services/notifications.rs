@@ -315,7 +315,15 @@ fn remote(event: RemoteEventName, account_name: &str, title: &str, message: &str
         resets_at: None,
         title: title.to_owned(),
         message: message.to_owned(),
+        session_title: None,
     });
+}
+
+/// Posts a session's event (built by `session_notices::remote_notice`) to the saved ntfy topic or
+/// webhook, when its event is on. Its session's title, when it carries one, goes only while
+/// `title_allowed` says so each time the request is built (the retry included).
+pub fn remote_session(notice: RemoteNotice, title_allowed: relay_core::remote_notify::TitleCheck) {
+    REMOTE_NOTIFIER.notify_checked(notice, Some(title_allowed));
 }
 
 /// Weekday names as `Intl` prints `{ weekday: "long" }` in each format locale, Sunday first.
@@ -492,6 +500,7 @@ fn notify_limit_near(account: &Account, kind: LimitWindowKind, window: &UsageWin
         resets_at: window.resets_at.clone(),
         title: title.clone(),
         message: body.clone(),
+        session_title: None,
     });
     show(title, body, Some("genel"));
 }
@@ -515,6 +524,7 @@ fn notify_limit_ready(account: &Account, kind: LimitWindowKind) {
         resets_at: None,
         title: title.clone(),
         message: body.clone(),
+        session_title: None,
     });
     show(title, body, Some("genel"));
 }

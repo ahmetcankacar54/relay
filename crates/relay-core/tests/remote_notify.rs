@@ -42,6 +42,7 @@ fn notice(event: RemoteEventName, title: &str, message: &str) -> RemoteNotice {
         resets_at: None,
         title: title.into(),
         message: message.into(),
+        session_title: None,
     }
 }
 
@@ -167,10 +168,12 @@ fn neither_the_webhook_json_nor_the_ntfy_post_carries_a_token_an_email_or_an_id(
             "event",
             "relayVersion",
             "resetsAt",
+            "session",
             "usedPercent",
             "window"
         ]
     );
+    assert_eq!(json["session"], serde_json::Value::Null);
     assert_eq!(json["account"], serde_json::json!({ "name": "[email]" }));
     assert_eq!(payload.used_percent, Some(91.0));
     assert_eq!(json["usedPercent"], serde_json::json!(91));
@@ -396,7 +399,9 @@ fn the_notifier_posts_only_the_events_that_are_on_and_only_with_a_url() {
             reset: true,
             auto_switch: true,
             sign_in: true,
+            ..RemoteNotifyEvents::default()
         },
+        session_title_projects: None,
     });
     settle(notifier.notify(leaky()));
     settle(notifier.notify(notice(RemoteEventName::Test, "x", "")));
@@ -432,6 +437,212 @@ fn the_notifier_posts_only_the_events_that_are_on_and_only_with_a_url() {
         notifier.test("https://ntfy.sh/relay", RemoteNotifyKind::Ntfy, &leaky()),
         ok(200.0)
     );
+}
+
+/// The sessions' four events, with the kind of event each says (as the app's English catalog).
+const SESSION_EVENTS: [(RemoteEventName, &str, &str); 4] = [
+    (
+        RemoteEventName::SessionApproval,
+        "A session needs your approval",
+        "raised_hand,relay",
+    ),
+    (
+        RemoteEventName::SessionQuestion,
+        "A session asked a question",
+        "speech_balloon,relay",
+    ),
+    (
+        RemoteEventName::SessionFailed,
+        "A session's turn failed",
+        "x,relay",
+    ),
+    (
+        RemoteEventName::SessionFinished,
+        "A session's turn finished",
+        "checkered_flag,relay",
+    ),
+];
+
+#[test]
+fn a_session_event_posts_once_only_while_its_switch_is_on_and_a_url_is_saved() {
+    let (calls, fetch) = recorder(vec![Answer::Status(200)]);
+    let remote_notify: Arc<Mutex<Option<RemoteNotifySettings>>> = Arc::default();
+    let notifier = RemoteNotifier::new(quiet(fetch), {
+        let remote_notify = Arc::clone(&remote_notify);
+        move || remote_notify.lock().unwrap().clone()
+    });
+    let post_all = || {
+        for (event, text, _) in SESSION_EVENTS {
+            if let Some(handle) = notifier.notify(notice(event, text, "")) {
+                handle.join().unwrap();
+            }
+        }
+    };
+    // No group at all, then a registry from before the sessions' events: a URL and every
+    // account event on, the four read as off.
+    post_all();
+    *remote_notify.lock().unwrap() = Some(
+        serde_json::from_value(serde_json::json!({
+            "url": "https://ntfy.sh/relay",
+            "kind": "ntfy",
+            "events": { "limit": true, "reset": true, "autoSwitch": true, "signIn": true }
+        }))
+        .unwrap(),
+    );
+    post_all();
+    assert_eq!(calls.lock().unwrap().len(), 0);
+    // Each switch on alone: its event posts once, saying the kind of event only.
+    for (index, (event, text, tags)) in SESSION_EVENTS.into_iter().enumerate() {
+        calls.lock().unwrap().clear();
+        let on = |i: usize| (i == index).then_some(true);
+        *remote_notify.lock().unwrap() = Some(RemoteNotifySettings {
+            url: Some("https://ntfy.sh/relay".into()),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                session_approval: on(0),
+                session_answer: on(1),
+                session_failure: on(2),
+                session_finished: on(3),
+                ..RemoteNotifyEvents::default()
+            },
+            session_title_projects: None,
+        });
+        post_all();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{event:?}");
+        assert_eq!(calls[0].header("Title"), Some(text));
+        assert_eq!(calls[0].body, text);
+        assert_eq!(calls[0].header("Tags"), Some(tags));
+    }
+    // Every switch on and no URL: nothing.
+    calls.lock().unwrap().clear();
+    *remote_notify.lock().unwrap() = Some(RemoteNotifySettings {
+        url: None,
+        kind: RemoteNotifyKind::Ntfy,
+        events: RemoteNotifyEvents {
+            session_approval: Some(true),
+            session_answer: Some(true),
+            session_failure: Some(true),
+            session_finished: Some(true),
+            ..RemoteNotifyEvents::default()
+        },
+        session_title_projects: None,
+    });
+    post_all();
+    assert_eq!(calls.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn a_session_post_carries_the_session_s_title_only_when_given_and_scrubbed() {
+    let (event, text, _) = SESSION_EVENTS[2];
+    let generic = notice(event, text, "");
+    let titled = RemoteNotice {
+        session_title: Some(format!("Fix the sign-in for {EMAIL} {TOKEN}")),
+        ..generic.clone()
+    };
+    // ntfy: the kind of event as its title, the session's title as its body, scrubbed.
+    let ntfy = ntfy_request(&titled);
+    assert_eq!(ntfy.header("Title"), Some(text));
+    assert!(
+        ntfy.body.starts_with("Fix the sign-in for [email]"),
+        "{}",
+        ntfy.body
+    );
+    assert_eq!(ntfy_request(&generic).body, text);
+    // The webhook: the session's title in `session`, null without one; no account.
+    let json = serde_json::to_value(webhook_payload(&titled, now(), "0.29.0")).unwrap();
+    assert_eq!(json["event"], "session-failed");
+    assert_eq!(json["account"], serde_json::Value::Null);
+    assert!(
+        json["session"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fix the sign-in for [email]")
+    );
+    for text in [ntfy.body.clone(), json.to_string()] {
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    let json = serde_json::to_value(webhook_payload(&generic, now(), "0.29.0")).unwrap();
+    assert_eq!(json["session"], serde_json::Value::Null);
+}
+
+/// The session's title is asked for each time a post is built: a session kept from phones after
+/// its post was queued sends no title, neither on the first try nor on the retry of one that
+/// failed while it was still allowed.
+#[test]
+fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
+    use relay_core::remote_notify::{TitleCheck, post_remote_notice_checked};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (event, text, _) = SESSION_EVENTS[0];
+    let titled = RemoteNotice {
+        session_title: Some("Payroll export".into()),
+        ..notice(event, text, "")
+    };
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check: TitleCheck = Arc::new({
+        let allowed = Arc::clone(&allowed);
+        move || allowed.load(Ordering::SeqCst)
+    });
+    // The first try fails while the title is allowed; the session is kept from phones before
+    // the retry.
+    for kind in [RemoteNotifyKind::Ntfy, RemoteNotifyKind::Webhook] {
+        allowed.store(true, Ordering::SeqCst);
+        let (calls, fetch) = recorder(vec![Answer::Status(503), Answer::Status(200)]);
+        let sleeps: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let deps = RemoteDeps {
+            sleep: Some(Arc::new({
+                let allowed = Arc::clone(&allowed);
+                move |ms| {
+                    sleeps.lock().unwrap().push(ms);
+                    allowed.store(false, Ordering::SeqCst);
+                }
+            })),
+            ..quiet(fetch)
+        };
+        let result = post_remote_notice_checked(
+            target("https://ntfy.sh/relay", kind),
+            &titled,
+            &deps,
+            Some(&check),
+        );
+        assert_eq!(result, ok(200.0));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].body.contains("Payroll export"),
+            "{}",
+            calls[0].body
+        );
+        assert!(
+            !calls[1].body.contains("Payroll export"),
+            "{}",
+            calls[1].body
+        );
+    }
+    // Kept from phones before it was built: no title from the start, the post still goes out.
+    let (calls, fetch) = recorder(vec![Answer::Status(200)]);
+    let notifier = RemoteNotifier::new(quiet(fetch), || {
+        Some(RemoteNotifySettings {
+            url: Some("https://ntfy.sh/relay".into()),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                session_approval: Some(true),
+                ..RemoteNotifyEvents::default()
+            },
+            session_title_projects: None,
+        })
+    });
+    let kept: TitleCheck = Arc::new(|| false);
+    notifier
+        .notify_checked(titled.clone(), Some(kept))
+        .expect("posted")
+        .join()
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, text);
 }
 
 // A one-route HTTP server on 127.0.0.1 for the default fetch.

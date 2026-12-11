@@ -295,6 +295,8 @@ pub fn boot_usage() -> Result<(), String> {
         crate::services::notifications::observe_limits(account, value);
         lock(STATE.usage_history()).record(account, value);
         crate::services::statusline::schedule_statusline();
+        // The sessions' Limits row shows the same figures.
+        crate::services::sessions::account_usage_changed(account);
     });
     let refreshing = refresher.clone();
     deps.refresh_credential = Some(Arc::new(
@@ -316,6 +318,8 @@ pub fn boot_usage() -> Result<(), String> {
     // A short private log, so the cause of a sign-in warning can be found later.
     let issues = data_dir.join("usage-issues.json");
     deps.on_issue = Some(Arc::new(move |account, issue, detail| {
+        // A reading that failed in a new way: the sessions' Limits row marks it stale.
+        crate::services::sessions::account_usage_changed(account);
         append_usage_issue(
             &issues,
             &UsageIssueInput {

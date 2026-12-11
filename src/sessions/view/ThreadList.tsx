@@ -1,0 +1,481 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import type { Project, Thread } from "../../../shared/sessions";
+import { PlusIcon } from "@/components/icons";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useI18n } from "@/data/i18n";
+import { cn } from "@/lib/utils";
+import { threadDraftKey, useDraftKeys } from "../lib/drafts";
+import { engineText } from "../lib/engine-text";
+import { clearLastThreadId } from "../lib/last-thread";
+import { groupThreads } from "../lib/threads";
+import { useSessions, useSessionsStore } from "../store";
+import { ContinueSessionDialog } from "./ContinueSessionDialog";
+import { EmptyState } from "./EmptyState";
+import { ProjectSections } from "./ProjectSections";
+import { RemoveProjectDialog } from "./RemoveProjectDialog";
+import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { SearchResults, type MessageResult } from "./SearchResults";
+import { ThreadListFooter } from "./ThreadListFooter";
+import { ThreadRow } from "./ThreadRow";
+import { ThreadRowMenu } from "./ThreadRowMenu";
+import { ThreadSearchField } from "./ThreadSearchField";
+import { useListSearch } from "./useListSearch";
+import { useRowActions } from "./useRowActions";
+
+const RELATIVE_TICK_MS = 30_000;
+
+export interface ThreadListProps {
+  search?: string;
+  onSearchChange?: (query: string) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
+  onNewSession?: (projectId?: string) => void;
+  onSelectThread?: (thread: Thread) => void;
+  /** Rename from a row (its menu, or F2): the page opens the thread with its title as a field. */
+  onRenameThread?: (thread: Thread, returnFocus: () => void) => void;
+  inDrawer?: boolean;
+  className?: string;
+}
+
+export function ThreadList({
+  search: controlledSearch,
+  onSearchChange,
+  searchInputRef,
+  onNewSession,
+  onSelectThread,
+  onRenameThread,
+  inDrawer = false,
+  className,
+}: ThreadListProps = {}) {
+  const { t, language } = useI18n();
+  const store = useSessionsStore();
+  const ready = useSessions((s) => s.ready);
+  const loading = useSessions((s) => s.loading);
+  const storeError = useSessions((s) => s.error);
+  const includeArchived = useSessions((s) => s.includeArchived);
+  const projects = useSessions((s) => s.projects);
+  const openThreadId = useSessions((s) => s.openThreadId);
+  // Continuing a session started elsewhere: only where an agent can and the engine allows it
+  // (a paired device is refused, so it is not offered there).
+  const canContinue = useSessions(
+    (s) =>
+      store.client.desktop === true &&
+      s.agents.some((a) => a.available && a.capabilities.import),
+  );
+  const [continuing, setContinuing] = useState<Project>();
+
+  const [uncontrolledSearch, setUncontrolledSearch] = useState("");
+  const query = controlledSearch ?? uncontrolledSearch;
+  const setQuery = onSearchChange ?? setUncontrolledSearch;
+
+  const [actionError, setActionError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [removingProject, setRemovingProject] = useState<Project>();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  /** Every row, thread and message alike, by its key (a thread's id, or a message row's key). */
+  const rowRefs = useRef(new Map<string, HTMLAnchorElement>());
+  const registerRow = (key: string, element: HTMLAnchorElement | null) => {
+    if (element) rowRefs.current.set(key, element);
+    else rowRefs.current.delete(key);
+  };
+  const canPickFolder = Boolean(store.client.pickFolder);
+  const draftKeys = useDraftKeys();
+
+  // The rows' ages move on while the page can be seen; hidden, nothing ticks (a timer for nothing
+  // on screen is a defect), and they are brought up to date when it is seen again.
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const sync = (seenAgain: boolean) => {
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+      if (document.visibilityState === "hidden") return;
+      if (seenAgain) setNowMs(Date.now());
+      timer = setInterval(() => setNowMs(Date.now()), RELATIVE_TICK_MS);
+    };
+    const onVisibility = () => sync(true);
+    sync(false);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== undefined) clearInterval(timer);
+    };
+  }, []);
+
+  const fieldRef = useRef<HTMLInputElement | null>(null);
+  const setFieldRef = (element: HTMLInputElement | null) => {
+    fieldRef.current = element;
+    if (searchInputRef) searchInputRef.current = element;
+  };
+
+  const found = useListSearch({
+    store,
+    query,
+    setQuery,
+    inDrawer,
+    onFirstRow: () => {
+      const first = rowKeys[0];
+      if (first) rowRefs.current.get(first)?.focus();
+    },
+    focusField: () => fieldRef.current?.focus(),
+  });
+  const listThreads = found.listThreads;
+
+  const untitled = t("sessions.untitled");
+  const grouped = useMemo(
+    () => groupThreads(projects, listThreads, query, untitled),
+    [projects, listThreads, query, untitled],
+  );
+  /** Up and Down walk the thread rows, then the message rows under them. */
+  const rowKeys = useMemo(
+    () => [...grouped.orderedIds, ...found.messageRows.map((row) => row.key)],
+    [grouped.orderedIds, found.messageRows],
+  );
+  const nothingFound =
+    found.searching &&
+    !grouped.hasMatches &&
+    found.messageRows.length === 0 &&
+    !found.waiting &&
+    found.search.status !== "error";
+
+  // Focus given back to a row after its menu or dialog: to the row itself, or, once it is gone
+  // (removed, archived out of the list), to the row that took its place, else the search field.
+  const orderRef = useRef<readonly string[]>(rowKeys);
+  const followRef = useRef<{
+    id: string;
+    order: readonly string[];
+    at: number;
+  }>(undefined);
+  function focusNear(id: string, order: readonly string[]): boolean {
+    const at = order.indexOf(id);
+    const after = at < 0 ? [] : order.slice(at + 1);
+    const before = at < 0 ? [] : order.slice(0, at).reverse();
+    for (const key of [...after, ...before]) {
+      const element = rowRefs.current.get(key);
+      if (element) {
+        element.focus();
+        return true;
+      }
+    }
+    fieldRef.current?.focus();
+    return false;
+  }
+  function refocusRow(id: string, order: readonly string[]) {
+    followRef.current = { id, order, at: Date.now() };
+    requestAnimationFrame(() => {
+      const own = rowRefs.current.get(id);
+      if (own) own.focus();
+      else focusNear(id, order);
+    });
+  }
+  useEffect(() => {
+    orderRef.current = rowKeys;
+    const follow = followRef.current;
+    if (!follow || rowKeys.includes(follow.id)) return;
+    followRef.current = undefined;
+    // The row went away after focus came back to it (its removal arrived later): the focus,
+    // left on nothing, moves to the row that took its place.
+    if (Date.now() - follow.at > 5000 || typeof document === "undefined")
+      return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected !== false) {
+      return;
+    }
+    focusNear(follow.id, follow.order);
+  }, [rowKeys]);
+
+  const rows = useRowActions({
+    store,
+    threads: listThreads,
+    onRename: onRenameThread,
+    order: () => orderRef.current,
+    refocusRow,
+    onError: setActionError,
+  });
+
+  async function handleAddProject() {
+    if (!store.client.pickFolder) return;
+    setActionError(undefined);
+    setBusy(true);
+    try {
+      const picked = await store.client.pickFolder();
+      if (picked) {
+        const project = await store.addProject(picked);
+        onNewSession?.(project.id);
+      }
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmRemoveProject() {
+    if (!removingProject) return;
+    setActionError(undefined);
+    setBusy(true);
+    try {
+      await store.removeProject(removingProject.id);
+      setRemovingProject(undefined);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function startNewSession(projectId?: string) {
+    setActionError(undefined);
+    clearLastThreadId();
+    store.closeThread();
+    onNewSession?.(projectId);
+  }
+
+  function openThread(thread: Thread) {
+    setActionError(undefined);
+    void store.openThread(thread.id);
+    onSelectThread?.(thread);
+  }
+
+  /** A message found by search: its thread opens at that message. */
+  function openMessage(row: MessageResult) {
+    setActionError(undefined);
+    void store.openThreadAt(row.thread.id, row.message.itemId);
+    onSelectThread?.(row.thread);
+  }
+
+  /** Up, Down, Home and End move between rows; true when the key was one of them. */
+  function moveFocus(event: KeyboardEvent<HTMLAnchorElement>, key: string) {
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const index = rowKeys.indexOf(key);
+    if (index < 0) return;
+    event.preventDefault();
+    let nextIndex = index;
+    if (event.key === "ArrowDown") {
+      nextIndex = Math.min(rowKeys.length - 1, index + 1);
+    } else if (event.key === "ArrowUp") {
+      nextIndex = Math.max(0, index - 1);
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = rowKeys.length - 1;
+    }
+    rowRefs.current.get(rowKeys[nextIndex])?.focus();
+  }
+
+  function handleRowKeyDown(
+    event: KeyboardEvent<HTMLAnchorElement>,
+    thread: Thread,
+  ) {
+    if (rows.rowProps(thread).handleKey(event)) return;
+    if (found.leaveFromRow(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      openThread(thread);
+      return;
+    }
+    moveFocus(event, thread.id);
+  }
+
+  function renderThreadRow(thread: Thread) {
+    return (
+      <ThreadRow
+        key={thread.id}
+        thread={thread}
+        openThreadId={openThreadId}
+        untitled={untitled}
+        hasDraft={draftKeys.has(threadDraftKey(thread.id))}
+        nowMs={nowMs}
+        t={t}
+        canRename={Boolean(onRenameThread)}
+        registerRow={registerRow}
+        onOpen={openThread}
+        onContextMenu={rows.rowProps(thread).onContextMenu}
+        onKeyDown={handleRowKeyDown}
+      />
+    );
+  }
+
+  const errorBanner = actionError ?? storeError;
+
+  return (
+    <nav
+      aria-label={t("sessions.title")}
+      data-slot="thread-list"
+      className={cn(
+        "flex h-full min-h-0 flex-col bg-background",
+        !inDrawer && "w-70 shrink-0 border-r border-border",
+        className,
+      )}
+    >
+      <div
+        data-tauri-drag-region="deep"
+        className="flex h-13 shrink-0 items-center gap-2 border-b border-border px-3"
+      >
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-tauri-drag-region="false"
+          onClick={() => startNewSession()}
+          className="shrink-0 px-2.5 shadow-none"
+        >
+          <PlusIcon className="size-3.5" />
+          <span>{t("sessions.newSession")}</span>
+        </Button>
+        <ThreadSearchField
+          setFieldRef={setFieldRef}
+          query={query}
+          setQuery={setQuery}
+          fieldProps={found.fieldProps}
+          t={t}
+        />
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        {errorBanner && (
+          <div
+            role="alert"
+            className="mb-2 rounded-sm border border-destructive/30 bg-destructive/8 px-2.5 py-2 text-xs text-crit"
+          >
+            {engineText(errorBanner, t, language)}
+          </div>
+        )}
+
+        {!ready && loading && (
+          <div className="flex flex-col gap-2 px-1 py-1" aria-busy="true">
+            <Skeleton className="h-4 w-24" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+          </div>
+        )}
+
+        {/* The new-session view beside the list says what to do, with the button that does it;
+            the list only says it is empty, so the page says it once. */}
+        {ready && projects.length === 0 && (
+          <p
+            data-slot="thread-list-empty"
+            className="px-1 py-1 text-xs text-muted-foreground"
+          >
+            {t("sessions.noProjectsShort")}
+          </p>
+        )}
+
+        {ready && projects.length > 0 && nothingFound && (
+          <EmptyState
+            slot="search-nothing"
+            action={
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                data-slot="search-clear"
+                className="h-auto px-0"
+                onClick={() => {
+                  setQuery("");
+                  fieldRef.current?.focus();
+                }}
+              >
+                {t("sessions.search.clear")}
+              </Button>
+            }
+          >
+            {t("sessions.search.nothingFound", { query: found.words })}
+          </EmptyState>
+        )}
+
+        <ProjectSections
+          grouped={grouped}
+          canContinue={canContinue}
+          canRemove={store.client.desktop === true}
+          showPhoneMark={store.client.desktop === true}
+          t={t}
+          renderThreadRow={renderThreadRow}
+          startNewSession={startNewSession}
+          onContinue={(project) => {
+            setActionError(undefined);
+            setContinuing(project);
+          }}
+          onRemoveProject={setRemovingProject}
+        />
+
+        {found.searching && (
+          <SearchResults
+            rows={found.messageRows}
+            search={found.search}
+            nowMs={nowMs}
+            t={t}
+            registerRow={registerRow}
+            onOpen={openMessage}
+            onRowKeyDown={(event, key) => {
+              if (found.leaveFromRow(event)) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                const row = found.messageRows.find((r) => r.key === key);
+                if (row) openMessage(row);
+                return;
+              }
+              moveFocus(event, key);
+            }}
+          />
+        )}
+      </div>
+
+      <ThreadListFooter
+        store={store}
+        projects={projects}
+        canPickFolder={canPickFolder}
+        busy={busy}
+        includeArchived={includeArchived}
+        t={t}
+        handleAddProject={handleAddProject}
+      />
+
+      <RemoveProjectDialog
+        removingProject={removingProject}
+        busy={busy}
+        t={t}
+        onClose={() => setRemovingProject(undefined)}
+        confirmRemoveProject={confirmRemoveProject}
+      />
+
+      <ThreadRowMenu
+        target={rows.target}
+        canRename={Boolean(onRenameThread)}
+        onAction={rows.run}
+        onClose={rows.closeMenu}
+      />
+
+      <RemoveThreadDialog
+        thread={rows.removing}
+        onClose={rows.closeRemove}
+        returnFocus={rows.afterRemove}
+      />
+
+      <ContinueSessionDialog
+        project={continuing}
+        homeDir={store.client.homeDir}
+        onClose={() => setContinuing(undefined)}
+        onOpened={(thread) => {
+          setContinuing(undefined);
+          if (thread) onSelectThread?.(thread);
+        }}
+      />
+    </nav>
+  );
+}

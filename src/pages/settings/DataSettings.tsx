@@ -24,8 +24,36 @@ import {
   MIN_BACKUP_PASSPHRASE,
   type BackupFileChoice,
   type BackupImportMode,
+  type BackupImportResult,
   type BackupSummary,
 } from "../../../shared/backup";
+
+/**
+ * What an import says it did: the accounts and sign-ins, the sign-ins it could not put back, the
+ * Claude accounts it closed to phones, and where it saved what was here.
+ */
+export function importedText(result: BackupImportResult, t: T): string {
+  return [
+    t("dataBackup.imported", {
+      added: result.added,
+      skipped: result.skipped,
+      signIns: result.signIns,
+    }),
+    ...(result.signInsFailed
+      ? [t("dataBackup.signInsFailed", { count: result.signInsFailed })]
+      : []),
+    ...(result.phoneAccountsClosed
+      ? [
+          t("dataBackup.phoneAccountsClosed", {
+            count: result.phoneAccountsClosed,
+          }),
+        ]
+      : []),
+    ...(result.before
+      ? [t("dataBackup.savedBefore", { name: result.before })]
+      : []),
+  ].join(" ");
+}
 
 /** An error shown inside a dialog, where the user is looking. */
 function DialogError({ text }: { text: string }) {
@@ -285,21 +313,7 @@ function ImportBackupDialog({
       )
         return;
       const result = await api.importBackup(mode);
-      setNotice(
-        [
-          t("dataBackup.imported", {
-            added: result.added,
-            skipped: result.skipped,
-            signIns: result.signIns,
-          }),
-          ...(result.signInsFailed
-            ? [t("dataBackup.signInsFailed", { count: result.signInsFailed })]
-            : []),
-          ...(result.before
-            ? [t("dataBackup.savedBefore", { name: result.before })]
-            : []),
-        ].join(" "),
-      );
+      setNotice(importedText(result, t));
       close(false);
       await refresh();
     });

@@ -146,6 +146,19 @@ export const CHANNELS = {
   transcript: "relay:transcript",
   terminalBuffer: "relay:buffer",
   stop: "relay:stop",
+  sessionsCall: "relay:sessions-call",
+  sessionsOpenLink: "relay:sessions-open-link",
+  sessionsCliInfo: "relay:sessions-cli-info",
+  sessionsPickCli: "relay:sessions-pick-cli",
+  sessionsSetCliPath: "relay:sessions-set-cli-path",
+  phoneStatus: "relay:phone-status",
+  phoneSetEnabled: "relay:phone-set-enabled",
+  phonePair: "relay:phone-pair",
+  phoneDevices: "relay:phone-devices",
+  phoneRemoveDevice: "relay:phone-remove-device",
+  phoneSetDeviceFullAccess: "relay:phone-set-device-full-access",
+  phoneSetAccount: "relay:phone-set-account",
+  phoneSetCliLimits: "relay:phone-set-cli-limits",
 } as const satisfies Record<InvokeMethod, string>;
 
 /** Fire-and-forget calls, through `relay_send`. */
@@ -164,6 +177,7 @@ export const EVENT_CHANNELS = {
   onChanged: "relay:changed",
   onAuth: "relay:auth",
   onTerminal: "relay:terminal",
+  onSessions: "relay:sessions",
 } as const satisfies Record<ListenerMethod, string>;
 
 /** The channel that hands Electron's localStorage over once (crates/relay-app legacy_storage). */

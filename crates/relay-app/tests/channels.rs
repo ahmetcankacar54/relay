@@ -66,6 +66,118 @@ fn only_the_main_window_and_the_panel_may_invoke() {
         dispatch("relay:snapshot", &call),
         Err("Invalid IPC source.".to_owned())
     );
+    let panel = Call::new(Sender::Panel, vec![json!("state.get"), json!({})]);
+    assert_eq!(
+        dispatch("relay:sessions-call", &panel),
+        Err("Invalid IPC source.".to_owned())
+    );
+    let panel_link = Call::new(Sender::Panel, vec![json!("https://example.com")]);
+    assert_eq!(
+        dispatch("relay:sessions-open-link", &panel_link),
+        Err("Invalid IPC source.".to_owned())
+    );
+    let switch_link = Call::new(Sender::Switch, vec![json!("https://example.com")]);
+    assert_eq!(
+        dispatch("relay:sessions-open-link", &switch_link),
+        Err("Invalid IPC source.".to_owned())
+    );
+    // Settings → Sessions' CLI calls are the main window's alone.
+    for (channel, args) in [
+        ("relay:sessions-cli-info", vec![]),
+        ("relay:sessions-pick-cli", vec![json!("codex")]),
+        (
+            "relay:sessions-set-cli-path",
+            vec![json!("antigravity"), Value::Null],
+        ),
+    ] {
+        assert!(registered_invoke().contains(channel), "{channel}");
+        for sender in [Sender::Panel, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{channel}"
+            );
+        }
+    }
+}
+
+/// The panel may call `update-settings`, but no call it may make carries a CLI path: the settings
+/// patch has no `sessions.cliPaths`, and the two calls that set one are the main window's.
+#[test]
+fn the_panel_cannot_set_a_cli_path_by_any_call() {
+    let patch = relay_core::store::settings_patch_schema();
+    for paths in [
+        json!({ "codex": "/tmp/codex" }),
+        json!({ "antigravity": "/tmp/agy" }),
+    ] {
+        assert!(
+            patch
+                .parse(&json!({ "sessions": { "cliPaths": paths } }))
+                .is_err()
+        );
+    }
+    assert!(
+        patch
+            .parse(&json!({ "sessions": { "keepAwake": false } }))
+            .is_ok()
+    );
+    let panel = |args: Vec<Value>| Call::new(Sender::Panel, args);
+    assert_eq!(
+        dispatch(
+            "relay:sessions-set-cli-path",
+            &panel(vec![json!("codex"), json!("/tmp/codex")])
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
+    assert_eq!(
+        dispatch(
+            "relay:sessions-pick-cli",
+            &panel(vec![json!("antigravity")])
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
+}
+
+/// Settings → Phone access's calls are the main window's alone, and the panel's one settings
+/// call (`update-settings`) cannot turn phone access on, open an account to phones or show the
+/// CLIs' limits on them.
+#[test]
+fn only_the_main_window_opens_anything_to_a_phone() {
+    const ACCOUNT: &str = "7b0f1c8e-1111-4c3a-9a55-000000000001";
+    for (channel, args) in [
+        ("relay:phone-status", vec![]),
+        ("relay:phone-set-enabled", vec![json!(true)]),
+        ("relay:phone-pair", vec![]),
+        ("relay:phone-devices", vec![]),
+        ("relay:phone-remove-device", vec![json!("abcd1234")]),
+        (
+            "relay:phone-set-device-full-access",
+            vec![json!("abcd1234"), json!(true)],
+        ),
+        (
+            "relay:phone-set-account",
+            vec![json!(ACCOUNT), json!(true), json!(true)],
+        ),
+        ("relay:phone-set-cli-limits", vec![json!(true)]),
+    ] {
+        assert!(registered_invoke().contains(channel), "{channel}");
+        for sender in [Sender::Panel, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{channel}"
+            );
+        }
+    }
+    let patch = relay_core::store::settings_patch_schema();
+    for phone in [
+        json!({ "enabled": true }),
+        json!({ "accounts": [ACCOUNT] }),
+        json!({ "cliLimits": true }),
+    ] {
+        assert!(patch.parse(&json!({ "phone": phone })).is_err(), "{phone}");
+    }
+    assert!(patch.parse(&json!({ "phone": { "port": 9000 } })).is_ok());
 }
 
 #[test]

@@ -164,105 +164,66 @@ It gives the agent three tools:
 
 | Tool | What it does |
 | --- | --- |
-| `limits` | The 5-hour and weekly use of every Claude and Codex account saved in Relay, and the remaining quota of the account signed in to the Antigravity CLI (`agy usage`). |
-| `delegate` | Hands one task to Codex (`codex exec`) or Antigravity (`agy -p`) and returns the answer, the session id for a follow-up, and the files it produced. |
+| `limits` | The 5-hour and weekly use of every Claude and Codex account saved in Relay, and the remaining quota of the account signed in to the Antigravity CLI (`agy usage`). Each account is read at most once a minute; a call sooner gets the last reading. |
+| `delegate` | Hands one task to Codex (`codex exec`) or Antigravity (`agy -p`) and returns the answer, the session id for a follow-up, and the files it produced. A delegate that was stopped or failed still returns its session id when it is known. |
 | `delegate_result` | The outcome of a `delegate` call started in the background. |
 
 A delegate is the vendor's own CLI, unmodified, on the sign-in it already has. Relay passes the task
 text on as it is, reads no credential for it and sends no model request itself, and the call does
-not go through the gateway. The delegate runs in its CLI's sandbox (`codex -s workspace-write`,
-`agy --sandbox`), or read-only when asked. A headless run cannot ask for a permission: when the
-delegate is refused one, the result says `ok: false` and lists what was refused. When the agent
-that called the server goes away, delegates still running are stopped.
+not go through the gateway: the variables `relay proxy env` exports (`ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL` and the rest) are not passed on to it. The delegate runs in its CLI's sandbox
+(`codex -s workspace-write`, `agy --sandbox`), or read-only when asked. A delegate cannot ask you
+for a permission: when it is refused one, the result says `ok: false` and lists what was refused.
+Images, audio, video and PDFs the delegate leaves in its own folder are copied into `out_dir` as new
+files: a name that is taken gets a number (`kite (2).png`), and nothing already there is replaced.
+When the agent that called the server cancels a `delegate` call, that delegate is stopped. When the
+agent goes away, or stops the server with a signal, every delegate still running is stopped.
 
 ## Sessions from your phone
 
-`relay remote start` serves a small page from which your own paired devices start agent sessions on
-this computer, send messages to them and read the answers and every account's limits.
+Phone access is part of the Relay app: turn it on in **Settings → Phone access**. Your own paired
+phones then open the same Sessions page the app shows, inside your tailnet only. It is off until
+you turn it on, and stays as you left it across updates.
 
-```bash
-relay remote start --host 100.x.y.z --accounts "Personal" --root ~/code
-```
+- **Where it listens:** on `127.0.0.1` only, on port 8318 unless you choose another in Settings.
+  A phone reaches it through [Tailscale](https://tailscale.com)'s own `tailscale serve`, which ends
+  HTTPS on this Mac's tailnet name (`<machine>.<tailnet>.ts.net`) and forwards it to that loopback
+  port. Settings shows the one command to run, ready to copy. Relay answers that one name and this
+  Mac's loopback names, nothing else; it is never on another address. Funnel would put the name on
+  the internet: while Funnel is on for it, Relay does not answer it.
+- **Pairing:** **Pair a device** in Settings makes a one-time code that pairs one device within five
+  minutes, shown as an address with the code in it and as a QR code. `relay remote pair` makes one
+  from the terminal and prints the same address Settings gives, `https://<machine>.<tailnet>.ts.net`,
+  while the app answers phones on that name. Otherwise it prints the address on this Mac
+  (`http://127.0.0.1:<port>`) and says that it opens on this Mac only; `--host` and `--port` name
+  another address.
+- **What a phone sees:** only the projects you open to phones, and in them only the sessions that
+  are open to phones: a Claude session also needs its account open to phones (Settings → Phone
+  access → Claude accounts). Projects and accounts start closed. Sessions brought in from elsewhere
+  start closed to phones even in an open project.
+- **What a phone can do there:** read the sessions, start one, send messages, answer the agent's
+  approvals and questions, stop a turn, attach images. Opening a project to phones lets a phone
+  start agents in it; what an agent can then reach on this Mac is set by its access mode, not by
+  the folder. A phone cannot add or remove projects, bring in sessions, change settings or renew a
+  sign-in ("Renew on your Mac").
+- **Full access:** off for every device until you turn on **May use Full access** for that device in
+  Settings. Full access runs the agent without asking: it may change any file and run any command
+  as you.
+- **Removing a device:** **Remove** in Settings, or `relay remote revoke <id>` (`relay remote
+  devices` lists the ids). The device's open pages stop at once and its next request is refused.
+- **On the home screen:** the page can be added to a phone's home screen and opens like an app.
+- **Notifications:** Relay's notification settings (**Phone and webhook**) can also send a session's
+  events (an approval, a question, a failed or finished turn) to an [ntfy](https://ntfy.sh) topic
+  or a webhook, each off until you turn it on. They say only what kind of event it is, unless you
+  include the session's title for a project, and never for a session kept from phones. A topic or
+  a webhook is not a paired device: removing a device does not stop them.
 
-- **Where it listens:** `127.0.0.1` by default, or this computer's Tailscale address with `--host`.
-  No other address is accepted. With Tailscale on the computer and the phone, the phone reaches the
-  page over your tailnet.
-- **Pairing:** the command prints a link that pairs one device within five minutes. Open it on the
-  device. `relay remote pair` prints a new link while the server runs; `relay remote devices` lists
-  paired devices and `relay remote revoke <id>` removes one at once.
-- **What a session is:** each message is one turn of the vendor's own CLI (`claude -p`,
-  `codex exec`, `agy -p`), continued by that CLI's session id. Relay reads no credential for it and
-  nothing goes through the gateway. A session keeps working across account switches: Codex and
-  Antigravity use the sign-in their CLI has, and Claude Code runs as the account you picked, on that
-  account's own profile, as `relay run` does.
-- **Which Claude accounts:** only the ones named in `--accounts`. Without it, no Claude Code session
-  can be started remotely. Leave out an account whose organisation has not allowed remote use.
-- **Which folders:** the folder given with `--root` (default: the current one) and the folders
-  directly inside it.
-- **While a turn runs** the page shows what the agent is doing: the commands and files it touches and
-  its words as they come.
-- **Access:** each session, and each later message, says how freely the agent may act. These are
-  the CLIs' own modes:
-
-  | Access | Claude Code | Codex | Antigravity |
-  | --- | --- | --- | --- |
-  | Read only | `plan` | `read-only` sandbox | `plan` mode |
-  | Ask first | `manual` | `untrusted` approvals | default mode |
-  | Can edit (default) | `acceptEdits` | `on-request` approvals | `accept-edits` mode |
-  | Auto | `auto` | Codex's auto review answers its questions | `auto` mode |
-  | Full access | `bypassPermissions` | `danger-full-access`, never asks | `--dangerously-skip-permissions` |
-  | Don't ask | `dontAsk` | — | — |
-
-  Except on full access, turns run in each CLI's sandbox. What an agent would ask at a terminal
-  it asks on the device instead: the page shows the tool and the command, and you allow or deny
-  that one step. An unanswered question is a no after ten minutes. For this a turn that may change
-  files runs over the agent's own protocol: Claude Code with a permission tool, Codex through
-  `codex app-server`, Antigravity through `agy acp`. A read-only session asks nothing and changes
-  nothing. Full access asks nothing either: the agent may change any file and run any command as
-  you. The page asks before a session is given it and never keeps it as the choice for the next.
-- **This computer's own sessions:** the Claude Code sessions of the allowed accounts, and the Codex
-  and Antigravity CLI conversations, that work in the open folders are listed too. You can read the
-  last messages of one and continue it from the device. A session still open in a terminal is not
-  locked: continue it from one place at a time. Codex's and Antigravity's lists are read by starting
-  their CLI, so they are read again at most every five minutes.
-- **The page:** the open folders are projects in a list, each with its sessions and their state
-  (working, needs approval, failed). On a wide screen the list stays beside the open session; on a
-  phone it is its own screen. A new session is the message box with its choices on it: agent and
-  model, how hard the model thinks, whether files may change, and the folder. A later message may
-  change the model, the effort and the access. An answer keeps the steps the agent took, folded
-  away. With a keyboard, Enter sends and Shift+Enter starts a new line. Remove takes a session off
-  Relay's list; the agent's own conversation stays on the computer.
-- **Models:** the lists are the CLIs' own: Codex's from `codex app-server`, Antigravity's from
-  `agy models`, and for Claude Code the newest model of each kind by its short name plus the
-  models Claude Code was told of for the open accounts, read from their profiles. The effort goes to Claude Code as `--effort` and to
-  Codex as its reasoning effort; Antigravity names it in the model.
-- **Language:** the page is in the phone's language, one of the 15 Relay is translated into.
-- **Changes:** a session's page shows what git says changed in its folder: the status and the diff
-  against the last commit. Only a folder that is itself a repository is read, and a repository
-  whose own settings name filters is not read at all, because git would run them.
-- **What a question shows:** the whole action, with hidden and direction-changing characters written
-  out. An action too long to show whole (8000 characters) is refused without asking.
-- **Not Relay's own folder:** `--root` may not be, hold or lie inside Relay's data folder.
-- **On the home screen:** the page can be added to a phone's home screen and opens like an app. An
-  iPhone keeps a home-screen app's sign-in apart from Safari's, so pair once more from inside it:
-  run `relay remote pair` and type the code after the `#` of the link.
-- **Starting by itself:** on macOS, `relay remote install` with the same options as `start` makes the
-  server start when you log in and start again if it stops; `relay remote uninstall` ends that. Its
-  output goes to `remote/server.log` in Relay's data folder.
-- **Images:** a message may carry up to four images, picked, pasted or dropped on the message
-  box. They are kept in Relay's data folder under `remote/uploads` until the turn is
-  over. Codex and Antigravity are handed an image as an image, beside your words, which stay as you
-  wrote them. Claude Code has no such way in: your message ends with where the images are.
-- **A notification when a turn ends:** `--notify https://ntfy.sh/<your-topic>` posts one line to an
-  [ntfy](https://ntfy.sh) topic when a turn finishes by itself or stops with a problem. It says
-  which agent, never anything from the conversation. The address must be `https://`.
-- **Limits:** at most four turns run at once, and the limits screen reads the accounts again at most
-  once a minute.
-- **Tailnet names:** a device that pairs through the computer's `…ts.net` name is answered on that
-  name and on the address itself, not on another name that points here.
-
-Starting it asks for confirmation (`--yes` in a script): a paired device can make agents change
-files and run commands in the folders you opened.
+`relay remote start`, `install` and `uninstall` (the CLI's own phone server before phone access
+moved into the app) are gone: they print where phone access is now; `uninstall` still removes
+that server's login item first when it is there. At its first start after the
+update the app stops that server's login item and removes it, and brings the sessions of its old
+page into the Sessions page once, closed to phones; the old `remote/sessions.json` is kept in
+Relay's data folder as `remote/sessions.json.imported`.
 
 ## Commands
 
@@ -285,9 +246,7 @@ files and run commands in the folders you opened.
 | `relay tokens [--days 7\|30\|90] [--account <name>] [--json]` | Daily token usage recorded by Relay.app. |
 | `relay doctor [--json]` | Check the setup. |
 | `relay mcp` | Tools for coding agents over MCP: limits, delegate. |
-| `relay remote start [--host <address>] [--port <n>] [--accounts <a,b>] [--root <folder>] [--notify <ntfy-url>]` | Serve agent sessions to your own paired devices. |
-| `relay remote pair` / `devices` / `revoke <id>` | Print a new pairing link, list paired devices, remove one. |
-| `relay remote install [options of start]` / `uninstall` | Start the server at login (macOS), or stop doing so. |
+| `relay remote pair [--host <address>] [--port <n>]` / `devices` / `revoke <id>` | Pair a phone for phone access (Relay's Settings), list paired devices, remove one. |
 | `relay statusline [--color]` | The line Claude Code shows under its prompt (reads Claude Code's JSON on stdin). |
 | `relay statusline install` / `uninstall` | Add Relay to Claude Code's status line, or take it out. |
 | `relay reset-vault [--yes]` | Start the vault over when its Keychain key is lost. |

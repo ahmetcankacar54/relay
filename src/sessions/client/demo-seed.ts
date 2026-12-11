@@ -1,0 +1,800 @@
+// The demo's seed: two projects and threads in every state (idle, waiting for an approval and
+// a question, running, failed, interrupted, queued, archived, with images), as a first run of
+// the page shows them.
+
+import type {
+  ApprovalChoice,
+  Message,
+  Project,
+  Thread,
+} from "../../../shared/sessions";
+import { demoMigrationApproval } from "./demo-approvals";
+import type { ActiveTurn, DemoState } from "./demo-engine";
+import { demoTallPicture, demoWidePicture } from "./demo-images";
+import type { DemoRecords } from "./demo-records";
+import type { DemoTurns } from "./demo-turn";
+
+export function seedDemoData(
+  s: DemoState,
+  records: DemoRecords,
+  turns: DemoTurns,
+): void {
+  const {
+    projects,
+    threads,
+    itemsByThread,
+    messagesById,
+    queuedByThread,
+    running,
+    attachments,
+  } = s;
+  const { appendItem } = records;
+  const { waitStep, streamText, finishTurn } = turns;
+  const now = Date.now();
+  const pRelay: Project = {
+    id: "demo-project-relay",
+    path: "/Users/demo/projects/relay",
+    name: "relay",
+    phone: true,
+    createdAt: now - 86_400_000,
+  };
+  const pStorefront: Project = {
+    id: "demo-project-storefront",
+    path: "/Users/demo/projects/storefront",
+    name: "storefront",
+    phone: false,
+    createdAt: now - 43_200_000,
+  };
+  projects.set(pRelay.id, pRelay);
+  projects.set(pStorefront.id, pStorefront);
+
+  const addThread = (t: Thread) => {
+    threads.set(t.id, t);
+    itemsByThread.set(t.id, []);
+    queuedByThread.set(t.id, []);
+  };
+
+  // 1. Idle (completed) thread with rich items and markdown.
+  addThread({
+    id: "demo-thread-idle",
+    projectId: pRelay.id,
+    agent: "claude",
+    accountId: "demo-account-personal",
+    accountName: "Personal",
+    nativeId: "demo-native-1",
+    title: "Add sessions client and store",
+    model: "fake-pro",
+    effort: "medium",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: true,
+    archived: false,
+    turn: 1,
+    createdAt: now - 3_600_000,
+    updatedAt: now - 120_000,
+  });
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "user-message",
+      text: "Wire up the sessions store and run the checks.",
+      attachments: [],
+      clientMsgId: "seed-msg-1",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "reasoning",
+      text: "Checking the wire cursor rules before writing the store.",
+      truncated: false,
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "tool-call",
+      tool: "command",
+      title: "npm test",
+      input: "npm test",
+      output: "$ npm test\nAll tests passed.\n",
+      truncated: false,
+      exitCode: 0,
+      diffs: [],
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "tool-call",
+      tool: "edit",
+      title: "edit src/sessions/store/index.ts",
+      input: "src/sessions/store/index.ts",
+      truncated: false,
+      diffs: [
+        {
+          path: "src/sessions/store/index.ts",
+          patch:
+            "--- a/src/sessions/store/index.ts\n+++ b/src/sessions/store/index.ts\n@@ -1 +1 @@\n-old\n+new\n",
+          added: 1,
+          removed: 1,
+        },
+      ],
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "assistant-message",
+      text: [
+        "## Sessions client and store",
+        "",
+        "The client, store, and live subscription loop are wired up and all checks pass:",
+        "",
+        "- Envelopes apply in cursor order and trigger a resync if the epoch changes or a `prev` gap appears.",
+        "- Pending messages reconcile by `clientMsgId` as soon as the persisted user item arrives.",
+        "- Model and account lists cache per agent so a slow provider never blocks the others.",
+        "",
+        "| Layer | Module | Responsibility |",
+        "| --- | --- | --- |",
+        "| Transport | `src/sessions/client/tauri.ts` | Bridges Tauri calls and parses `ApiError` |",
+        "| State | `src/sessions/store/store.ts` | Holds projects, threads, items, and caches |",
+        "| View | `src/sessions/view/ThreadView.tsx` | Renders the timeline and composer pickers |",
+        "",
+        "```ts",
+        "export function modelsCacheKey(agent: Agent, accountId?: string): string {",
+        '  return `${agent}:${accountId ?? ""}`;',
+        "}",
+        "```",
+      ].join("\n"),
+      truncated: false,
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-idle",
+    1,
+    {
+      type: "turn-summary",
+      durationMs: 4200,
+      steps: 2,
+      files: ["src/sessions/store/index.ts"],
+    },
+    "completed",
+    false,
+  );
+
+  // 2. Waiting-approval thread (interactive in preview).
+  addThread({
+    id: "demo-thread-approval",
+    projectId: pRelay.id,
+    agent: "claude",
+    accountId: "demo-account-personal",
+    accountName: "Personal",
+    nativeId: "demo-native-2",
+    title: "Run database migration",
+    model: "fake-pro",
+    effort: "high",
+    access: "ask",
+    state: "waiting-approval",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 1_800_000,
+    updatedAt: now - 60_000,
+  });
+  appendItem(
+    "demo-thread-approval",
+    1,
+    {
+      type: "user-message",
+      text: "Apply the latest SQLite migration.",
+      attachments: [],
+      clientMsgId: "seed-msg-2",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-approval",
+    1,
+    {
+      type: "approval",
+      tool: "read",
+      detail: "migrations/004.sql",
+      diffs: [],
+      options: [
+        { id: "allow-once", choice: "allow-once" },
+        { id: "deny", choice: "deny" },
+      ],
+      decision: "allow-once",
+    },
+    "completed",
+    false,
+  );
+  // The agent asks to rewrite the migration, then to run it: two approvals wait at once.
+  const migration = demoMigrationApproval(pRelay.path);
+  const seedEditApproval = appendItem(
+    "demo-thread-approval",
+    1,
+    {
+      type: "approval",
+      tool: migration.tool,
+      detail: migration.detail,
+      diffs: migration.diffs,
+      options: [
+        { id: "allow-once", choice: "allow-once" },
+        { id: "allow-session", choice: "allow-session" },
+        { id: "deny", choice: "deny" },
+      ],
+    },
+    "in-progress",
+    false,
+  );
+  const seedApproval = appendItem(
+    "demo-thread-approval",
+    1,
+    {
+      type: "approval",
+      tool: "bash",
+      detail: "sqlite3 relay.db < migrations/004.sql",
+      diffs: [],
+      options: [
+        { id: "allow-once", choice: "allow-once" },
+        { id: "allow-session", choice: "allow-session" },
+        { id: "deny", choice: "deny" },
+      ],
+    },
+    "in-progress",
+    false,
+  );
+  s.nextToken += 1;
+  const approvalActive: ActiveTurn = {
+    token: s.nextToken,
+    threadId: "demo-thread-approval",
+    turn: 1,
+    messageId: "seed-msg-2",
+    startedAt: now - 60_000,
+    stopped: false,
+    timers: new Set(),
+    stopWaiters: new Set(),
+    itemIds: [seedEditApproval.id, seedApproval.id],
+    pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+  };
+  // A deny or a stop ends the turn; the turn completes once both are allowed.
+  const settleSeedApproval =
+    (tool: string) => (choice: ApprovalChoice | null) => {
+      void waitStep(approvalActive).then((interrupted) => {
+        if (choice === null || interrupted) {
+          finishTurn("demo-thread-approval", approvalActive.token, {
+            kind: "interrupted",
+          });
+        } else if (choice === "deny") {
+          finishTurn("demo-thread-approval", approvalActive.token, {
+            kind: "failed",
+            failure: {
+              class: "permission",
+              text: `Permission denied for ${tool}`,
+            },
+          });
+        } else if (approvalActive.pendingApprovals.size === 0) {
+          streamText(approvalActive, "Migration applied cleanly.", false);
+          finishTurn("demo-thread-approval", approvalActive.token, {
+            kind: "completed",
+          });
+        }
+      });
+    };
+  approvalActive.pendingApprovals.set(
+    seedEditApproval.id,
+    settleSeedApproval(migration.tool),
+  );
+  approvalActive.pendingApprovals.set(
+    seedApproval.id,
+    settleSeedApproval("bash"),
+  );
+  running.set("demo-thread-approval", approvalActive);
+
+  // 3. Waiting-input thread (interactive in preview).
+  addThread({
+    id: "demo-thread-question",
+    projectId: pRelay.id,
+    agent: "codex",
+    nativeId: "demo-native-3",
+    title: "Choose cache backend",
+    model: "fake-pro",
+    access: "edit",
+    state: "waiting-input",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 900_000,
+    updatedAt: now - 45_000,
+  });
+  appendItem(
+    "demo-thread-question",
+    1,
+    {
+      type: "user-message",
+      text: "Add a response cache for usage queries.",
+      attachments: [],
+      clientMsgId: "seed-msg-3",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-question",
+    1,
+    {
+      type: "question",
+      prompt: "How long should cached usage readings stay fresh?",
+      choices: [],
+      answer: "5 minutes",
+    },
+    "completed",
+    false,
+  );
+  const seedQuestion = appendItem(
+    "demo-thread-question",
+    1,
+    {
+      type: "question",
+      prompt: "Which cache backend should I use?",
+      choices: ["SQLite", "In-memory"],
+    },
+    "in-progress",
+    false,
+  );
+  s.nextToken += 1;
+  const questionActive: ActiveTurn = {
+    token: s.nextToken,
+    threadId: "demo-thread-question",
+    turn: 1,
+    messageId: "seed-msg-3",
+    startedAt: now - 45_000,
+    stopped: false,
+    timers: new Set(),
+    stopWaiters: new Set(),
+    itemIds: [seedQuestion.id],
+    pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+  };
+  questionActive.pendingQuestions.set(seedQuestion.id, (answer) => {
+    void waitStep(questionActive).then((interrupted) => {
+      if (answer === null || interrupted) {
+        finishTurn("demo-thread-question", questionActive.token, {
+          kind: "interrupted",
+        });
+      } else {
+        streamText(questionActive, `Configured ${answer} cache.`, false);
+        finishTurn("demo-thread-question", questionActive.token, {
+          kind: "completed",
+        });
+      }
+    });
+  });
+  running.set("demo-thread-question", questionActive);
+
+  // 4. Running thread (parked until Stop so preview stays deterministic).
+  addThread({
+    id: "demo-thread-running",
+    projectId: pRelay.id,
+    agent: "antigravity",
+    nativeId: "demo-native-4",
+    title: "Scan workspace diagnostics",
+    model: "fake-fast",
+    access: "auto",
+    state: "running",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 600_000,
+    updatedAt: now - 15_000,
+  });
+  appendItem(
+    "demo-thread-running",
+    1,
+    {
+      type: "user-message",
+      text: "Run workspace checks and report warnings.",
+      attachments: [],
+      clientMsgId: "seed-msg-4",
+    },
+    "completed",
+    false,
+  );
+  const seedRunningTool = appendItem(
+    "demo-thread-running",
+    1,
+    {
+      type: "tool-call",
+      tool: "command",
+      title: "cargo test --workspace",
+      input: "cargo test --workspace",
+      output: "$ cargo test --workspace\nrunning...\n",
+      truncated: false,
+      diffs: [],
+    },
+    "in-progress",
+    false,
+  );
+  s.nextToken += 1;
+  const runningActive: ActiveTurn = {
+    token: s.nextToken,
+    threadId: "demo-thread-running",
+    turn: 1,
+    messageId: "seed-msg-4",
+    startedAt: now - 15_000,
+    stopped: false,
+    timers: new Set(),
+    stopWaiters: new Set(),
+    itemIds: [seedRunningTool.id],
+    pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+  };
+  runningActive.stopWaiters.add(() => {
+    finishTurn("demo-thread-running", runningActive.token, {
+      kind: "interrupted",
+    });
+  });
+  running.set("demo-thread-running", runningActive);
+
+  // 5. Unread idle thread in second project.
+  addThread({
+    id: "demo-thread-unread",
+    projectId: pStorefront.id,
+    agent: "codex",
+    nativeId: "demo-native-5",
+    title: "Review checkout layout",
+    model: "fake-pro",
+    access: "read",
+    state: "idle",
+    unread: true,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 7_200_000,
+    updatedAt: now - 300_000,
+  });
+  appendItem(
+    "demo-thread-unread",
+    1,
+    {
+      type: "user-message",
+      text: "Check spacing on the checkout summary.",
+      attachments: [],
+      clientMsgId: "seed-msg-5",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-unread",
+    1,
+    {
+      type: "assistant-message",
+      text: "The summary rows align cleanly down to 390 px with no horizontal overflow.",
+      truncated: false,
+    },
+    "completed",
+    false,
+  );
+
+  // 6. Failed threads covering usage-limit, signed-out, and transport errors.
+  addThread({
+    id: "demo-thread-failed",
+    projectId: pStorefront.id,
+    agent: "claude",
+    accountId: "demo-account-work",
+    accountName: "Work",
+    title: "Generate product copy",
+    model: "fake-pro",
+    access: "edit",
+    state: "failed",
+    unread: false,
+    pinned: false,
+    archived: false,
+    error: {
+      class: "usage-limit",
+      text: "Usage limit reached",
+      resetsAt: now + 3_600_000,
+    },
+    turn: 1,
+    createdAt: now - 5_400_000,
+    updatedAt: now - 900_000,
+  });
+  appendItem(
+    "demo-thread-failed",
+    1,
+    {
+      type: "user-message",
+      text: "Draft copy for the seasonal bundle.",
+      attachments: [],
+      clientMsgId: "seed-msg-6",
+    },
+    "completed",
+    false,
+  );
+
+  addThread({
+    id: "demo-thread-signed-out",
+    projectId: pStorefront.id,
+    agent: "claude",
+    accountId: "demo-account-work",
+    accountName: "Work",
+    title: "Summarize release notes",
+    model: "fake-pro",
+    access: "read",
+    state: "failed",
+    unread: false,
+    pinned: false,
+    archived: false,
+    error: {
+      class: "signed-out",
+      text: "Signed out",
+    },
+    turn: 1,
+    createdAt: now - 5_200_000,
+    updatedAt: now - 840_000,
+  });
+  appendItem(
+    "demo-thread-signed-out",
+    1,
+    {
+      type: "user-message",
+      text: "Summarize the changes since the last tag.",
+      attachments: [],
+      clientMsgId: "seed-msg-6b",
+    },
+    "completed",
+    false,
+  );
+
+  addThread({
+    id: "demo-thread-transport",
+    projectId: pRelay.id,
+    agent: "codex",
+    title: "Check IPC reconnection",
+    model: "fake-pro",
+    access: "edit",
+    state: "failed",
+    unread: false,
+    pinned: false,
+    archived: false,
+    error: {
+      class: "transport",
+      text: "Agent process exited unexpectedly.",
+    },
+    turn: 1,
+    createdAt: now - 5_000_000,
+    updatedAt: now - 780_000,
+  });
+  appendItem(
+    "demo-thread-transport",
+    1,
+    {
+      type: "user-message",
+      text: "say Reconnected after retry.",
+      attachments: [],
+      clientMsgId: "seed-msg-6c",
+    },
+    "completed",
+    false,
+  );
+
+  // 7. Interrupted thread (with a queued follow-up ready to Continue).
+  addThread({
+    id: "demo-thread-interrupted",
+    projectId: pStorefront.id,
+    agent: "claude",
+    accountId: "demo-account-personal",
+    accountName: "Personal",
+    title: "Refactor cart reducer",
+    model: "fake-pro",
+    access: "edit",
+    state: "interrupted",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 4_800_000,
+    updatedAt: now - 1_200_000,
+  });
+  appendItem(
+    "demo-thread-interrupted",
+    1,
+    {
+      type: "user-message",
+      text: "Split the cart reducer into smaller actions.",
+      attachments: [],
+      clientMsgId: "seed-msg-7",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-interrupted",
+    1,
+    {
+      type: "notice",
+      level: "info",
+      code: "stopped",
+      text: "Turn stopped.",
+    },
+    "completed",
+    false,
+  );
+  const interruptedQueuedMsg: Message = {
+    id: "seed-msg-7-queued",
+    threadId: "demo-thread-interrupted",
+    text: "say Finished splitting the cart reducer.",
+    attachments: [],
+    options: { model: "fake-pro", access: "edit" },
+    state: "queued",
+    createdAt: now - 1_100_000,
+  };
+  messagesById.set(interruptedQueuedMsg.id, interruptedQueuedMsg);
+  queuedByThread.get("demo-thread-interrupted")!.push(interruptedQueuedMsg);
+
+  // 7b. Stopped thread whose next waiting message asks for full access: Continue asks to
+  // confirm full access again, and a new message is held until it runs or is removed.
+  addThread({
+    id: "demo-thread-full-waiting",
+    projectId: pRelay.id,
+    agent: "claude",
+    accountId: "demo-account-personal",
+    accountName: "Personal",
+    title: "Clean build caches",
+    model: "fake-pro",
+    access: "ask",
+    state: "interrupted",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 4_600_000,
+    updatedAt: now - 1_000_000,
+  });
+  appendItem(
+    "demo-thread-full-waiting",
+    1,
+    {
+      type: "user-message",
+      text: "List the cache folders under target/ and node_modules/.",
+      attachments: [],
+      clientMsgId: "seed-msg-7b",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-full-waiting",
+    1,
+    {
+      type: "notice",
+      level: "info",
+      code: "stopped",
+      text: "Turn stopped.",
+    },
+    "completed",
+    false,
+  );
+  const fullWaitingMsg: Message = {
+    id: "seed-msg-7b-queued",
+    threadId: "demo-thread-full-waiting",
+    text: "run cargo clean\nsay Cleaned the build caches; the next build starts fresh.",
+    attachments: [],
+    options: { model: "fake-pro", access: "full" },
+    state: "queued",
+    createdAt: now - 990_000,
+  };
+  messagesById.set(fullWaitingMsg.id, fullWaitingMsg);
+  queuedByThread.get("demo-thread-full-waiting")!.push(fullWaitingMsg);
+
+  // 8. Queued thread.
+  addThread({
+    id: "demo-thread-queued",
+    projectId: pStorefront.id,
+    agent: "codex",
+    title: "Update shipping rates",
+    model: "fake-fast",
+    access: "edit",
+    state: "queued",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 0,
+    createdAt: now - 2_400_000,
+    updatedAt: now - 180_000,
+  });
+  const queuedMsg: Message = {
+    id: "seed-msg-8",
+    threadId: "demo-thread-queued",
+    text: "say Shipping rates updated.",
+    attachments: [],
+    options: { model: "fake-fast", access: "edit" },
+    state: "queued",
+    createdAt: now - 180_000,
+  };
+  messagesById.set(queuedMsg.id, queuedMsg);
+  queuedByThread.get("demo-thread-queued")!.push(queuedMsg);
+
+  // 12. A message with images: a wide one and a tall one, both larger than the window.
+  addThread({
+    id: "demo-thread-images",
+    projectId: pStorefront.id,
+    agent: "codex",
+    nativeId: "demo-native-12",
+    title: "Match the login page to the mock-ups",
+    model: "fake-pro",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 5_400_000,
+    updatedAt: now - 1_800_000,
+  });
+  const seedImage = (name: string, bytes: Uint8Array): string => {
+    const id = `demo-image-${attachments.size + 1}`;
+    attachments.set(id, {
+      attachment: {
+        id,
+        threadId: "demo-thread-images",
+        name,
+        mime: "image/png",
+        bytes: bytes.length,
+      },
+      bytes,
+      owners: new Set(["seed-msg-12"]),
+    });
+    return id;
+  };
+  appendItem(
+    "demo-thread-images",
+    1,
+    {
+      type: "user-message",
+      text: "Make the login page match these two mock-ups.",
+      attachments: [
+        seedImage("login-desktop.png", demoWidePicture()),
+        seedImage("login-phone.png", demoTallPicture()),
+      ],
+      clientMsgId: "seed-msg-12",
+    },
+    "completed",
+    false,
+  );
+  appendItem(
+    "demo-thread-images",
+    1,
+    {
+      type: "assistant-message",
+      text: "The card now keeps the mock-ups’ widths: a centred column on wide windows and full width on a phone.",
+      truncated: false,
+    },
+    "completed",
+    false,
+  );
+}

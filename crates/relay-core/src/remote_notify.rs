@@ -14,7 +14,9 @@ use url::Url;
 
 use crate::limit_notice::LimitWindowKind;
 use crate::redact::redact;
-use crate::shared::remote_notify::{remote_notify_settings, remote_notify_url};
+use crate::shared::remote_notify::{
+    remote_notify_settings, remote_notify_url, remote_session_events,
+};
 use crate::shared::types::js::{date_parse, iso, ser_opt_num};
 use crate::shared::types::{
     RemoteNotifyEvents, RemoteNotifyFailure, RemoteNotifyKind, RemoteNotifyResult,
@@ -30,17 +32,27 @@ literal_enum!(
         AutoSwitch = "auto-switch",
         SignInEnding = "sign-in-ending",
         SignInEnded = "sign-in-ended",
+        SessionApproval = "session-approval",
+        SessionQuestion = "session-question",
+        SessionFailed = "session-failed",
+        SessionFinished = "session-finished",
         Test = "test",
     }
 );
 
-/// The event choice that turns an event on; `None` for "test", which is always posted.
+/// The event choice that turns an event on; `None` for "test", which is always posted. A
+/// session's event missing from the choices is off.
 fn event_choice(event: RemoteEventName, events: &RemoteNotifyEvents) -> Option<bool> {
+    let session = remote_session_events(events);
     match event {
         RemoteEventName::LimitNear => Some(events.limit),
         RemoteEventName::LimitReady => Some(events.reset),
         RemoteEventName::AutoSwitch => Some(events.auto_switch),
         RemoteEventName::SignInEnding | RemoteEventName::SignInEnded => Some(events.sign_in),
+        RemoteEventName::SessionApproval => Some(session.approval),
+        RemoteEventName::SessionQuestion => Some(session.answer),
+        RemoteEventName::SessionFailed => Some(session.failure),
+        RemoteEventName::SessionFinished => Some(session.finished),
         RemoteEventName::Test => None,
     }
 }
@@ -53,13 +65,18 @@ fn ntfy_tags(event: RemoteEventName) -> &'static str {
         RemoteEventName::LimitReady => "white_check_mark,relay",
         RemoteEventName::AutoSwitch => "twisted_rightwards_arrows,relay",
         RemoteEventName::SignInEnding | RemoteEventName::SignInEnded => "key,relay",
+        RemoteEventName::SessionApproval => "raised_hand,relay",
+        RemoteEventName::SessionQuestion => "speech_balloon,relay",
+        RemoteEventName::SessionFailed => "x,relay",
+        RemoteEventName::SessionFinished => "checkered_flag,relay",
         RemoteEventName::Test => "bell,relay",
     }
 }
 
 /// One event as the local notification says it: the account's name and figures, the title and
 /// the text. It is built from those alone, never from an Account, so a token, an email in the
-/// sign-in, an account id or an org id has no way into a post.
+/// sign-in, an account id or an org id has no way into a post. A session's event carries the kind
+/// of event as its title, and the session's title only where the owner turned that on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteNotice {
@@ -78,12 +95,24 @@ pub struct RemoteNotice {
     pub resets_at: Option<String>,
     pub title: String,
     pub message: String,
+    /// The session's title, already cleaned for display; `None` for every other event and for a
+    /// session whose project does not include it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookAccount {
     pub name: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookSession {
+    pub title: String,
+}
+
+/// The longest session title a post carries, in characters, after it was cleaned.
+const SESSION_TITLE_MAX: usize = 200;
 
 /// The webhook body; a field an event lacks is null, so every post has the same shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +124,8 @@ pub struct WebhookPayload {
     #[serde(serialize_with = "ser_opt_num")]
     pub used_percent: Option<f64>,
     pub resets_at: Option<String>,
+    /// A session's title, only where the owner included it.
+    pub session: Option<WebhookSession>,
     pub at: String,
     pub relay_version: String,
 }
@@ -140,6 +171,12 @@ pub fn webhook_payload(notice: &RemoteNotice, at: f64, relay_version: &str) -> W
             .filter(|u| u.is_finite())
             .map(|u| u.clamp(0.0, 100.0).floor()),
         resets_at: reset.is_finite().then(|| iso(reset)),
+        session: notice
+            .session_title
+            .as_deref()
+            .map(|t| scrub_remote_text(t, SESSION_TITLE_MAX))
+            .filter(|t| !t.is_empty())
+            .map(|title| WebhookSession { title }),
         at: iso(at),
         relay_version: scrub_remote_text(relay_version, 40),
     }
@@ -173,10 +210,16 @@ impl RemoteRequest {
 }
 
 /// ntfy's publish request (https://docs.ntfy.sh/publish/): the text as the body, Title and Tags
-/// as headers.
+/// as headers. A session's event without a text of its own shows the session's title as its body
+/// when it carries one.
 pub fn ntfy_request(notice: &RemoteNotice) -> RemoteRequest {
     let title = scrub_remote_text(&notice.title, 200);
-    let message = scrub_remote_text(&notice.message, 1_000);
+    let mut message = scrub_remote_text(&notice.message, 1_000);
+    if message.is_empty()
+        && let Some(session_title) = &notice.session_title
+    {
+        message = scrub_remote_text(session_title, SESSION_TITLE_MAX);
+    }
     let mut headers = vec![
         (
             "Content-Type".to_string(),
@@ -333,6 +376,33 @@ fn failed(status: Option<f64>, error: Option<String>) -> RemoteNotifyResult {
     }
 }
 
+/// Whether a session's post may still carry the session's title, asked each time the post is
+/// built (before each try): the session may have been kept from phones since the post was queued.
+pub type TitleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The request a try sends for `notice`.
+fn remote_request(
+    kind: RemoteNotifyKind,
+    notice: &RemoteNotice,
+    deps: &RemoteDeps,
+) -> RemoteRequest {
+    match kind {
+        RemoteNotifyKind::Ntfy => ntfy_request(notice),
+        RemoteNotifyKind::Webhook => {
+            let now = deps
+                .now
+                .as_ref()
+                .map_or_else(|| crate::clock::now_ms() as f64, |now| now());
+            let version = (deps.version)();
+            RemoteRequest {
+                body: serde_json::to_string(&webhook_payload(notice, now, &version))
+                    .unwrap_or_default(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+            }
+        }
+    }
+}
+
 /// Posts one event to `target`, at most twice: a network failure, a timeout, a 429 or a 5xx is
 /// tried once more after `retry_ms`. Each try ends after `timeout_ms`; redirects are refused, so
 /// an https URL never lands on plain http. Never fails: the outcome says what happened.
@@ -340,6 +410,18 @@ pub fn post_remote_notice(
     target: RemoteTarget<'_>,
     notice: &RemoteNotice,
     deps: &RemoteDeps,
+) -> RemoteNotifyResult {
+    post_remote_notice_checked(target, notice, deps, None)
+}
+
+/// [`post_remote_notice`], with the session's title asked for again (`title_allowed`) each time
+/// the request is built, before each try: once it is refused the title stays out, the retry
+/// included.
+pub fn post_remote_notice_checked(
+    target: RemoteTarget<'_>,
+    notice: &RemoteNotice,
+    deps: &RemoteDeps,
+    title_allowed: Option<&TitleCheck>,
 ) -> RemoteNotifyResult {
     let refused = |reason| RemoteNotifyResult::Failed {
         ok: false,
@@ -356,21 +438,7 @@ pub fn post_remote_notice(
     let Some(url) = remote_notify_url(target.url) else {
         return refused(RemoteNotifyFailure::InvalidUrl);
     };
-    let request = match target.kind {
-        RemoteNotifyKind::Ntfy => ntfy_request(notice),
-        RemoteNotifyKind::Webhook => {
-            let now = deps
-                .now
-                .as_ref()
-                .map_or_else(|| crate::clock::now_ms() as f64, |now| now());
-            let version = (deps.version)();
-            RemoteRequest {
-                body: serde_json::to_string(&webhook_payload(notice, now, &version))
-                    .unwrap_or_default(),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-            }
-        }
-    };
+    let mut notice = notice.clone();
     let timeout = Duration::from_millis(deps.timeout_ms.unwrap_or(REMOTE_NOTIFY_TIMEOUT_MS));
     let mut result = failed(None, None);
     for attempt in 0..2 {
@@ -381,6 +449,10 @@ pub fn post_remote_notice(
                 None => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
+        if notice.session_title.is_some() && title_allowed.is_some_and(|allowed| !allowed()) {
+            notice.session_title = None;
+        }
+        let request = remote_request(target.kind, &notice, deps);
         let req = FetchRequest {
             url: &url,
             request: &request,
@@ -447,6 +519,16 @@ impl RemoteNotifier {
     /// Posts `notice` in the background when its event is on. The thread is returned so a caller
     /// may wait for it (the TS returns nothing); `None` when nothing was posted.
     pub fn notify(&self, notice: RemoteNotice) -> Option<JoinHandle<()>> {
+        self.notify_checked(notice, None)
+    }
+
+    /// [`RemoteNotifier::notify`] for a session's post: its title goes only while
+    /// `title_allowed` says so when the request is built ([`post_remote_notice_checked`]).
+    pub fn notify_checked(
+        &self,
+        notice: RemoteNotice,
+        title_allowed: Option<TitleCheck>,
+    ) -> Option<JoinHandle<()>> {
         let settings = remote_notify_settings((self.settings)().as_ref());
         let url = settings.url.as_deref().filter(|u| !u.is_empty())?;
         if !event_choice(notice.event, &settings.events)? {
@@ -474,7 +556,7 @@ impl RemoteNotifier {
                     url: Some(&url),
                     kind,
                 };
-                post_remote_notice(target, &notice, &deps);
+                post_remote_notice_checked(target, &notice, &deps, title_allowed.as_ref());
                 in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         match handle {

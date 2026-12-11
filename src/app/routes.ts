@@ -1,6 +1,7 @@
 /** Every page id another window may name. */
 export const PAGES = [
   "genel",
+  "oturumlar",
   "hesaplar",
   "proxy",
   "kullanim",
@@ -14,6 +15,7 @@ export type PageId = (typeof PAGES)[number];
 /** The pages in the sidebar, in order. Usage is three pages: limits, tokens and cost, pins. */
 export const NAV_PAGES = [
   "genel",
+  "oturumlar",
   "hesaplar",
   "gecis",
   "planlama",
@@ -60,8 +62,20 @@ export function settingsTab(hash: string): SettingsTab {
   return (SETTINGS_TABS as readonly string[]).includes(tab) ? (tab as SettingsTab) : SETTINGS_TABS[0];
 }
 export const routeHash = (page: Destination) => `#/${page}`;
+/** A sessions thread's id, as the engine makes it: 32 hexadecimal characters. */
+const THREAD_ID = /^[0-9a-f]{32}$/;
 /**
- * ⌘1–⌘8 open the sidebar's pages in order; ⌘, opens settings. None while a dialog or sheet is
+ * The thread a Sessions address opens, written the way a Settings tab is: `#/oturumlar/<thread id>`
+ * (what a notification's click shows). Anything else after the slash opens no thread.
+ */
+export function sessionsThread(hash: string): string | undefined {
+  const [id, thread] = parts(hash);
+  return id === "oturumlar" && thread && THREAD_ID.test(thread) ? thread : undefined;
+}
+/** `#/oturumlar/<thread id>`: the Sessions page with that thread open. */
+export const sessionsThreadHash = (threadId: string) => `${routeHash("oturumlar")}/${threadId}`;
+/**
+ * ⌘1–⌘9 open the sidebar's pages in order; ⌘, opens settings. None while a dialog or sheet is
  * open, so a confirmation can’t be navigated away from.
  */
 export function shortcutPage(

@@ -323,6 +323,360 @@ mod notification_settings {
     }
 }
 
+/// The Sessions page's settings (B7): their defaults for a registry from before them, a patch,
+/// and a stored default access Relay does not offer.
+mod session_settings {
+    use super::*;
+    use relay_core::shared::session_settings::{
+        DEFAULT_SESSION_NOTIFY, SessionNotifyChoices, default_session_settings, session_settings,
+    };
+    use relay_core::shared::types::{SessionAccess, SessionCliPaths, SessionSettings};
+
+    #[test]
+    fn a_registry_from_before_reads_as_the_defaults_and_is_left_as_it_was() {
+        let root = folder("relay-sessions-");
+        write_state(root.path(), Some(Value::Object(defaults())));
+        let store = open(root.path());
+        assert_eq!(store.state().settings.sessions, None);
+        assert_eq!(store.state().settings, default_settings());
+        let choices = session_settings(store.state().settings.sessions.as_ref());
+        assert_eq!(choices, default_session_settings());
+        // As a new session started before the setting existed: it can edit.
+        assert_eq!(choices.default_access, SessionAccess::Edit);
+        assert_eq!(
+            choices.notify,
+            SessionNotifyChoices {
+                approval: true,
+                answer: true,
+                failure: true,
+                finished: false,
+            }
+        );
+        assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        assert!(choices.keep_awake);
+        assert_eq!(choices.cli_paths, SessionCliPaths::default());
+        assert_eq!(
+            parse_settings(&Value::Object(defaults())).get("sessions"),
+            None
+        );
+        // A missing key, or an empty path, is the default.
+        let partial = SessionSettings {
+            keep_awake: Some(false),
+            cli_paths: Some(SessionCliPaths {
+                codex: Some(String::new()),
+                antigravity: Some("/opt/agy/bin/agy".into()),
+            }),
+            ..SessionSettings::default()
+        };
+        let choices = session_settings(Some(&partial));
+        assert!(!choices.keep_awake);
+        assert_eq!(choices.default_access, SessionAccess::Edit);
+        assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        assert_eq!(choices.cli_paths.codex, None);
+        assert_eq!(
+            choices.cli_paths.antigravity.as_deref(),
+            Some("/opt/agy/bin/agy")
+        );
+    }
+
+    #[test]
+    fn a_patch_round_trips_through_the_schema_the_store_and_the_types() {
+        // Not the default (`edit`), so the round trip shows a stored choice, not a default.
+        let sessions = json!({
+            "defaultAccess": "auto",
+            "notify": { "approval": false, "finished": true },
+            "keepAwake": false,
+            "cliPaths": { "codex": "/opt/homebrew/bin/codex", "antigravity": "/Users/me/.local/bin/agy" },
+        });
+        // A patch carries everything but the CLI paths.
+        let mut patchable = sessions.clone();
+        patchable.as_object_mut().unwrap().shift_remove("cliPaths");
+        assert_eq!(
+            patch(json!({ "sessions": patchable })).unwrap(),
+            json!({ "sessions": patchable })
+        );
+        let typed: relay_core::shared::types::SettingsPatch =
+            serde_json::from_value(json!({ "sessions": patchable })).unwrap();
+        assert_eq!(
+            serde_json::to_value(typed).unwrap(),
+            json!({ "sessions": patchable })
+        );
+        // The registry keeps them.
+        let parsed = parse_settings(&defaults_with("sessions", sessions.clone()));
+        assert_eq!(parsed["sessions"], sessions);
+        let settings: RelaySettings = serde_json::from_value(parsed).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["sessions"],
+            sessions
+        );
+
+        let root = folder("relay-sessions-");
+        write_state(
+            root.path(),
+            Some(defaults_with("sessions", sessions.clone())),
+        );
+        let store = open(root.path());
+        let choices = session_settings(store.state().settings.sessions.as_ref());
+        assert_eq!(choices.default_access, SessionAccess::Auto);
+        assert!(!choices.notify.approval);
+        assert!(choices.notify.answer);
+        assert!(choices.notify.finished);
+        assert!(!choices.keep_awake);
+        assert_eq!(
+            choices.cli_paths.codex.as_deref(),
+            Some("/opt/homebrew/bin/codex")
+        );
+        store
+            .update(|s| {
+                s.settings.sessions = Some(SessionSettings {
+                    keep_awake: Some(true),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            open(root.path()).state().settings.sessions,
+            Some(SessionSettings {
+                keep_awake: Some(true),
+                ..SessionSettings::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_patch_refuses_full_access_unknown_words_and_unknown_keys() {
+        for word in ["full", "refuse", "sometimes", ""] {
+            assert!(
+                patch(json!({ "sessions": { "defaultAccess": word } })).is_err(),
+                "{word}"
+            );
+        }
+        for access in ["read", "ask", "edit", "auto"] {
+            assert!(patch(json!({ "sessions": { "defaultAccess": access } })).is_ok());
+        }
+        assert!(patch(json!({ "sessions": { "notify": { "always": true } } })).is_err());
+        assert!(patch(json!({ "sessions": { "keepAwake": "yes" } })).is_err());
+        assert!(patch(json!({ "sessions": { "displayAwake": true } })).is_err());
+    }
+
+    /// One door for a CLI path: the Sessions settings' own calls, which check the file.
+    #[test]
+    fn a_patch_cannot_carry_cli_paths_and_keeps_the_stored_ones() {
+        use relay_core::shared::session_settings::keep_cli_paths;
+        for paths in [
+            json!({ "codex": "/opt/homebrew/bin/codex" }),
+            json!({ "antigravity": "/Users/me/.local/bin/agy" }),
+            json!({ "claude": "/bin/claude" }),
+            json!({}),
+        ] {
+            assert!(patch(json!({ "sessions": { "cliPaths": paths } })).is_err());
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "sessions": { "cliPaths": paths } })
+                )
+                .is_err()
+            );
+        }
+        // The registry still keeps them, as the Sessions settings' checked calls write it (a backup never carries them).
+        let stored =
+            json!({ "keepAwake": false, "cliPaths": { "codex": "/opt/homebrew/bin/codex" } });
+        assert_eq!(
+            parse_settings(&defaults_with("sessions", stored.clone()))["sessions"],
+            stored
+        );
+
+        let before: RelaySettings =
+            serde_json::from_value(defaults_with("sessions", stored)).unwrap();
+        let kept = before.sessions.clone().unwrap().cli_paths;
+        for group in [
+            json!({ "notify": { "finished": true } }),
+            json!({ "keepAwake": true }),
+            json!({ "defaultAccess": "edit" }),
+            json!({}),
+        ] {
+            let mut next = before.clone();
+            next.sessions = serde_json::from_value(
+                patch(json!({ "sessions": group })).unwrap()["sessions"].clone(),
+            )
+            .unwrap();
+            keep_cli_paths(&before, &mut next);
+            assert_eq!(next.sessions.unwrap().cli_paths, kept, "{group}");
+        }
+        let mut untouched = before.clone();
+        keep_cli_paths(&before, &mut untouched);
+        assert_eq!(untouched, before);
+        let mut without = default_settings();
+        keep_cli_paths(&default_settings(), &mut without);
+        assert_eq!(without.sessions, None);
+    }
+
+    #[test]
+    fn a_stored_full_or_unknown_default_access_reads_as_ask() {
+        for word in [json!("full"), json!("refuse"), json!("whatever"), json!(3)] {
+            let stored = defaults_with("sessions", json!({ "defaultAccess": word }));
+            assert_eq!(
+                parse_settings(&stored)["sessions"],
+                json!({ "defaultAccess": "ask" })
+            );
+            let settings: RelaySettings = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(
+                settings.sessions.and_then(|s| s.default_access),
+                Some(SessionAccess::Ask)
+            );
+
+            let root = folder("relay-sessions-");
+            write_state(root.path(), Some(stored));
+            assert_eq!(
+                session_settings(open(root.path()).state().settings.sessions.as_ref())
+                    .default_access,
+                SessionAccess::Ask,
+                "{word}"
+            );
+        }
+    }
+}
+
+/// Phone access (C1b): off for a registry from before it, and nothing that opens something to a
+/// phone travels in a settings patch.
+mod phone_settings {
+    use super::*;
+    use relay_core::shared::phone_settings::{
+        DEFAULT_PHONE_PORT, default_phone_settings, keep_phone_choices, phone_settings,
+    };
+    use relay_core::shared::types::PhoneSettings;
+
+    const ACCOUNT: &str = "7b0f1c8e-1111-4c3a-9a55-000000000001";
+
+    #[test]
+    fn a_registry_from_before_reads_as_off_and_is_left_as_it_was() {
+        let root = folder("relay-phone-");
+        write_state(root.path(), Some(Value::Object(defaults())));
+        let store = open(root.path());
+        assert_eq!(store.state().settings.phone, None);
+        assert_eq!(store.state().settings, default_settings());
+        let choices = phone_settings(store.state().settings.phone.as_ref());
+        assert_eq!(choices, default_phone_settings());
+        assert!(!choices.enabled);
+        assert_eq!(choices.port, DEFAULT_PHONE_PORT);
+        assert_eq!(choices.port, 8318);
+        assert!(choices.accounts.is_empty());
+        assert!(!choices.cli_limits);
+        assert_eq!(
+            parse_settings(&Value::Object(defaults())).get("phone"),
+            None
+        );
+        // A missing key is its default.
+        let partial = PhoneSettings {
+            port: Some(9000),
+            ..PhoneSettings::default()
+        };
+        let choices = phone_settings(Some(&partial));
+        assert!(!choices.enabled);
+        assert_eq!(choices.port, 9000);
+    }
+
+    #[test]
+    fn the_registry_keeps_phone_access_as_written() {
+        let phone = json!({
+            "enabled": true,
+            "port": 9000,
+            "accounts": [ACCOUNT],
+            "cliLimits": true,
+        });
+        let parsed = parse_settings(&defaults_with("phone", phone.clone()));
+        assert_eq!(parsed["phone"], phone);
+        let root = folder("relay-phone-");
+        write_state(root.path(), Some(defaults_with("phone", phone)));
+        let choices = phone_settings(open(root.path()).state().settings.phone.as_ref());
+        assert!(choices.enabled);
+        assert_eq!(choices.port, 9000);
+        assert_eq!(choices.accounts, vec![ACCOUNT.to_owned()]);
+        assert!(choices.cli_limits);
+    }
+
+    #[test]
+    fn the_registry_refuses_a_port_out_of_range_an_account_twice_or_an_unknown_key() {
+        let schema = relay_core::store::settings_schema();
+        for phone in [
+            json!({ "port": 80 }),
+            json!({ "port": 1023 }),
+            json!({ "port": 65_536 }),
+            json!({ "port": "8318" }),
+            json!({ "accounts": ["not-an-id"] }),
+            json!({ "accounts": [ACCOUNT, ACCOUNT] }),
+            json!({ "enabled": "yes" }),
+            json!({ "host": "0.0.0.0" }),
+        ] {
+            assert!(
+                schema
+                    .parse(&defaults_with("phone", phone.clone()))
+                    .is_err(),
+                "{phone}"
+            );
+        }
+        for port in [1024, 8318, 65_535] {
+            assert!(
+                schema
+                    .parse(&defaults_with("phone", json!({ "port": port })))
+                    .is_ok()
+            );
+        }
+    }
+
+    /// One door for what opens something to a phone: phone access's own calls.
+    #[test]
+    fn a_patch_carries_the_port_only_and_keeps_the_rest_as_stored() {
+        for phone in [
+            json!({ "enabled": true }),
+            json!({ "accounts": [ACCOUNT] }),
+            json!({ "cliLimits": true }),
+            json!({ "port": 9000, "enabled": true }),
+            json!({ "port": 80 }),
+        ] {
+            assert!(patch(json!({ "phone": phone })).is_err(), "{phone}");
+        }
+        for phone in [json!({ "enabled": true }), json!({ "accounts": [ACCOUNT] })] {
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "phone": phone })
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            patch(json!({ "phone": { "port": 9000 } })).unwrap(),
+            json!({ "phone": { "port": 9000 } })
+        );
+
+        let stored = json!({ "enabled": true, "accounts": [ACCOUNT], "cliLimits": true });
+        let before: RelaySettings = serde_json::from_value(defaults_with("phone", stored)).unwrap();
+        for (group, port) in [(json!({ "port": 9000 }), Some(9000)), (json!({}), None)] {
+            let mut next = before.clone();
+            next.phone =
+                serde_json::from_value(patch(json!({ "phone": group })).unwrap()["phone"].clone())
+                    .unwrap();
+            keep_phone_choices(&before, &mut next);
+            let phone = next.phone.unwrap();
+            assert_eq!(phone.enabled, Some(true), "{group}");
+            assert_eq!(phone.accounts, Some(vec![ACCOUNT.to_owned()]), "{group}");
+            assert_eq!(phone.cli_limits, Some(true), "{group}");
+            assert_eq!(phone.port, port, "{group}");
+        }
+        // A patch that names none of it cannot turn it on: what was stored stays.
+        let mut next = default_settings();
+        next.phone = Some(PhoneSettings {
+            enabled: Some(true),
+            accounts: Some(vec![ACCOUNT.to_owned()]),
+            ..PhoneSettings::default()
+        });
+        keep_phone_choices(&default_settings(), &mut next);
+        assert_eq!(next.phone, None);
+        let mut untouched = before.clone();
+        keep_phone_choices(&before, &mut untouched);
+        assert_eq!(untouched, before);
+    }
+}
+
 /// tests/planning-settings.test.ts; the DST case is in shared_planning_settings.rs.
 mod planning_settings {
     use super::*;
@@ -695,6 +1049,64 @@ mod remote_notify {
             patch(json!({ "remoteNotify": { "kind": "ntfy", "events": { "limit": true } } }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_sessions_events_and_the_title_projects_are_optional_and_checked() {
+        let old = json!({ "limit": true, "reset": false, "autoSwitch": true, "signIn": true });
+        let group = |events: Value, extra: Value| {
+            let mut group =
+                json!({ "url": "https://ntfy.sh/relay", "kind": "ntfy", "events": events });
+            if let Value::Object(extra) = extra {
+                group.as_object_mut().unwrap().extend(extra);
+            }
+            json!({ "remoteNotify": group })
+        };
+        // A registry from before them reads without them, and keeps none.
+        let parsed = patch(group(old.clone(), json!({}))).unwrap();
+        assert_eq!(parsed["remoteNotify"]["events"], old);
+        assert_eq!(parsed["remoteNotify"].get("sessionTitleProjects"), None);
+        let mut settings = defaults_without(&[]);
+        settings.insert(
+            "remoteNotify".into(),
+            group(old.clone(), json!({}))["remoteNotify"].clone(),
+        );
+        assert!(settings_schema().parse(&Value::Object(settings)).is_ok());
+        // Each of the four, and the projects whose posts carry the session's title.
+        let mut events = old.clone();
+        for key in [
+            "sessionApproval",
+            "sessionAnswer",
+            "sessionFailure",
+            "sessionFinished",
+        ] {
+            events[key] = json!(true);
+        }
+        let parsed = patch(group(
+            events.clone(),
+            json!({ "sessionTitleProjects": ["0f1e2d3c4b5a69788796a5b4c3d2e1f0"] }),
+        ))
+        .unwrap();
+        assert_eq!(parsed["remoteNotify"]["events"], events);
+        assert_eq!(
+            parsed["remoteNotify"]["sessionTitleProjects"],
+            json!(["0f1e2d3c4b5a69788796a5b4c3d2e1f0"])
+        );
+        // Refused: a word for a switch, an unknown event, a project twice, an empty id, too many.
+        let mut word = old.clone();
+        word["sessionApproval"] = json!("yes");
+        assert!(patch(group(word, json!({}))).is_err());
+        let mut unknown = old.clone();
+        unknown["sessionStarted"] = json!(true);
+        assert!(patch(group(unknown, json!({}))).is_err());
+        for list in [
+            json!(["p1", "p1"]),
+            json!([""]),
+            json!(["x".repeat(65)]),
+            json!((0..501).map(|i| format!("p{i}")).collect::<Vec<_>>()),
+        ] {
+            assert!(patch(group(old.clone(), json!({ "sessionTitleProjects": list }))).is_err());
+        }
     }
 }
 

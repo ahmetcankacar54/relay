@@ -13,8 +13,11 @@ import { DEFAULT_MENU_BAR_ITEMS, menuBarItems } from "../shared/tray";
 import { resolveLocale } from "../shared/i18n/locales";
 import { acknowledgeRisks } from "../shared/feature-risk";
 import { remoteNotifyUrl } from "../shared/remote-notify";
+import { phoneSettings } from "../shared/phone-settings";
 import { enabledMeters, type MeterReading } from "../shared/meters";
 import { OVERFLOW_PRESETS, keyHint, overflowModel, type OverflowSettings, type OverflowStatus } from "../shared/overflow";
+import type { SessionsMethods } from "../shared/sessions";
+import { createDemoClient } from "./sessions/client/demo";
 import type {
   Account,
   AuthFlow,
@@ -22,11 +25,17 @@ import type {
   UpdateState,
   ExtensionStatus,
   MenuBarItem,
+  PhoneDevice,
+  PhoneStatus,
   ProxyClientId,
   ProxyRequestLog,
   ProxyStatus,
   RelayAPI,
   Session,
+  SessionCliAgent,
+  SessionCliInfoAnswer,
+  SessionCliPathAnswer,
+  SessionCliPaths,
   Snapshot,
 } from "../shared/types";
 // Browser preview is deliberately explicit and never communicates with the machine.
@@ -385,6 +394,14 @@ const state: Snapshot = {
   settings: {
     ...structuredClone(DEFAULT_SETTINGS),
     meters: ["copilot", "cursor"],
+    // The Sessions settings as a store written after them keeps them (Settings → General).
+    sessions: {
+      defaultAccess: "edit",
+      notify: { approval: true, answer: true, failure: true, finished: false },
+      keepAwake: true,
+    },
+    // Phone access on, the first (personal) account open to phones (Settings → Phone access).
+    phone: { enabled: true, accounts: [ids[0]] },
     riskAcknowledged: acknowledgeRisks({}, ["meter-copilot", "meter-cursor"]),
   },
   usage: Object.fromEntries(
@@ -462,6 +479,80 @@ const state: Snapshot = {
 let previewMenuBar: MenuBarItem[] = [...DEFAULT_MENU_BAR_ITEMS];
 /** Whether the preview's Claude Code status line shows Relay. */
 let previewStatusline = false;
+/**
+ * The Sessions CLIs in Settings → Advanced: Codex found (at a long path, to show how one is cut)
+ * with its version, Antigravity not found; a path chosen by hand is "there" unless it ends in
+ * `.txt`, which is refused as not runnable.
+ */
+const PREVIEW_CODEX_PATH =
+  "/Users/demo/.local/share/mise/installs/node/22.11.0/lib/node_modules/@openai/codex/bin/codex.js";
+const previewCliInfo = (paths: SessionCliPaths): SessionCliInfoAnswer => ({
+  codex: paths.codex
+    ? { path: paths.codex, chosen: true, found: true, version: "codex-cli 0.63.0" }
+    : { path: PREVIEW_CODEX_PATH, chosen: false, found: true, version: "codex-cli 0.63.0" },
+  antigravity: paths.antigravity
+    ? { path: paths.antigravity, chosen: true, found: true, version: "agy 1.4.2" }
+    : { chosen: false, found: false },
+});
+const previewSetCliPath = (agent: SessionCliAgent, path: string | null): SessionCliPathAnswer => {
+  if (path !== null && !path.startsWith("/")) return { saved: false, refused: "not-found" };
+  if (path?.endsWith(".txt")) return { saved: false, refused: "not-runnable" };
+  const { cliPaths = {}, ...rest } = state.settings.sessions ?? {};
+  const next: SessionCliPaths = { ...cliPaths };
+  if (path === null) delete next[agent];
+  else next[agent] = path;
+  state.settings.sessions = { ...rest, ...(Object.keys(next).length ? { cliPaths: next } : {}) };
+  return { saved: true };
+};
+/**
+ * Phone access (Settings → Phone access): on, with a ready tailnet name whose `tailscale serve`
+ * does not forward to Relay yet, and two paired devices, one seen since Relay started. Made-up
+ * names and codes; nothing listens.
+ */
+const PREVIEW_TAILNET = "demo-mac.example-tailnet.ts.net";
+const previewDevices: PhoneDevice[] = [
+  {
+    id: "d1a2b3c4e5f6a7b8c9d0e1f2",
+    name: "iPhone",
+    pairedAt: Date.now() - 6 * 86_400_000,
+    lastSeen: Date.now() - 20 * 60_000,
+    fullAccess: false,
+  },
+  {
+    id: "a9b8c7d6e5f4a3b2c1d0e9f8",
+    name: "iPad",
+    pairedAt: Date.now() - 31 * 86_400_000,
+    lastSeen: null,
+    fullAccess: true,
+  },
+];
+const previewPhoneStatus = (): PhoneStatus => {
+  const { enabled, port } = phoneSettings(state.settings);
+  return {
+    enabled,
+    listening: enabled,
+    problem: null,
+    port,
+    localAddress: `http://127.0.0.1:${port}/`,
+    address: `https://${PREVIEW_TAILNET}/`,
+    tailscale: { state: "ready", name: PREVIEW_TAILNET },
+    serve: {
+      forwarding: false,
+      funnel: false,
+      command: `tailscale serve --bg --https=443 http://127.0.0.1:${port}`,
+    },
+  };
+};
+const previewPhoneDevice = (id: string) => {
+  const device = previewDevices.find((d) => d.id === id);
+  if (!device) throw new Error("That device is not paired.");
+  return device;
+};
+/** A made-up one-time code of 20 letters and digits, as the app's codes are. */
+const previewPairCode = () => {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => alphabet[b % alphabet.length]).join("");
+};
 const desktopOnly = async (): Promise<never> => {
   throw new Error(
     "Bu bir arayüz önizlemesi. Gerçek hesap ve terminal işlemleri için Relay masaüstü uygulamasını aç.",
@@ -1001,6 +1092,24 @@ const previewProxyStatus = (): ProxyStatus => ({
   })),
 });
 
+// `?sessions=empty`: the Sessions page with nothing yet, where "Add project" adds a sample folder;
+// `?sessions=empty-thread`: that folder with one session and no message in it (as a session whose
+// first message was refused stays); `?sessions=no-limits`: an engine that does not answer
+// `limits.get`.
+const previewSessionsMode = new URLSearchParams(location.search).get("sessions");
+const EMPTY_SESSIONS_FOLDER = "/Users/demo/Projects/sample";
+const previewSessions = createDemoClient({
+  ...(previewSessionsMode === "empty" || previewSessionsMode === "empty-thread" ? { seed: false } : {}),
+  ...(previewSessionsMode === "no-limits" ? { limits: "fail" as const } : {}),
+});
+if (previewSessionsMode === "empty-thread") {
+  void previewSessions
+    .call("project.add", { path: EMPTY_SESSIONS_FOLDER })
+    .then(({ project }) =>
+      previewSessions.call("thread.create", { projectId: project.id, agent: "claude", access: "ask", title: "Sample" }),
+    );
+}
+
 export const previewApi: RelayAPI = {
   proxyStatus: async () => previewProxyStatus(),
   proxyToggle: async (enabled) => {
@@ -1250,6 +1359,7 @@ export const previewApi: RelayAPI = {
     skipped: mode === "merge" ? state.accounts.length : 0,
     signIns: mode === "replace" ? state.accounts.length : 0,
     signInsFailed: 0,
+    phoneAccountsClosed: 0,
     ...(mode === "replace" ? { before: "before-import-2026-11-23.relaybackup" } : {}),
   }),
   cancelBackup: async () => {},
@@ -1316,7 +1426,13 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings.planning);
   },
   updateSettings: async (patch) => {
+    // As the app's store: the Sessions group is replaced whole, except its CLI paths.
+    const cliPaths = state.settings.sessions?.cliPaths;
+    // A patch of phone access carries its port only; what opens something to phones is kept.
+    const phone = state.settings.phone;
     Object.assign(state.settings, patch);
+    if (patch.sessions && cliPaths) state.settings.sessions = { ...patch.sessions, cliPaths };
+    if (patch.phone) state.settings.phone = { ...phone, ...patch.phone };
     state.autoSwitch =
       state.settings.autoSwitchMode === "off"
         ? { status: "off", reason: "disabled" }
@@ -1469,7 +1585,7 @@ export const previewApi: RelayAPI = {
   onAuth: () => () => {},
   launch: desktopOnly,
   switchAccount: desktopOnly,
-  pickFolder: desktopOnly,
+  pickFolder: previewSessionsMode === "empty" ? async () => EMPTY_SESSIONS_FOLDER : desktopOnly,
   pickExecutable: desktopOnly,
   pickClaudeApp: desktopOnly,
   importHistory: desktopOnly,
@@ -1499,4 +1615,84 @@ export const previewApi: RelayAPI = {
   terminalResize: () => {},
   stop: desktopOnly,
   onTerminal: () => () => {},
+  sessionsCall: (method, params) =>
+    previewSessions.call(
+      method as keyof SessionsMethods,
+      params as never,
+    ),
+  sessionsOpenLink: async (url) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("Link is not a valid URL.");
+    }
+    if (
+      [...url].length > 2048 ||
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      throw new Error(
+        "Only http and https links without a user name or password can be opened.",
+      );
+    }
+    window.open(parsed.href, "_blank", "noopener");
+  },
+  // A moment to read, so the rows' "Checking…" can be seen.
+  sessionsCliInfo: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return previewCliInfo(state.settings.sessions?.cliPaths ?? {});
+  },
+  // No file dialog in a browser: the path is typed instead, then checked as the app checks it.
+  sessionsPickCli: async (agent) => {
+    const path = window.prompt(`Path to the ${agent} CLI (preview)`);
+    return path === null ? null : previewSetCliPath(agent, path.trim());
+  },
+  sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
+  // Phone access with demo data: nothing listens and no Tailscale is read. A moment to read, so
+  // "Checking…" can be seen.
+  phoneStatus: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return previewPhoneStatus();
+  },
+  phoneSetEnabled: async (on) => {
+    state.settings.phone = { ...state.settings.phone, enabled: on || undefined };
+    return previewPhoneStatus();
+  },
+  phonePair: async () => {
+    if (!phoneSettings(state.settings).enabled)
+      throw new Error("Turn on phone access before pairing a device.");
+    const code = previewPairCode();
+    return {
+      code,
+      address: `https://${PREVIEW_TAILNET}/pair#${code}`,
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+  },
+  phoneDevices: async () => structuredClone(previewDevices),
+  phoneRemoveDevice: async (id) => {
+    previewDevices.splice(previewDevices.indexOf(previewPhoneDevice(id)), 1);
+    return structuredClone(previewDevices);
+  },
+  phoneSetDeviceFullAccess: async (id, on) => {
+    previewPhoneDevice(id).fullAccess = on;
+    return structuredClone(previewDevices);
+  },
+  // As the app: a work account opens only when the page says the owner confirmed it.
+  phoneSetAccount: async (id, open, confirmWork) => {
+    const account = accounts.find((a) => a.id === id && (a.provider ?? "claude") === "claude");
+    if (!account) throw new Error("Select an existing Claude account.");
+    if (open && account.kind === "work" && confirmWork !== true)
+      return { saved: false, refused: "work-account" };
+    const opened = phoneSettings(state.settings).accounts.filter((a) => a !== id);
+    if (open) opened.push(id);
+    state.settings.phone = { ...state.settings.phone, accounts: opened.length ? opened : undefined };
+    return { saved: true, settings: structuredClone(state.settings) };
+  },
+  phoneSetCliLimits: async (on) => {
+    state.settings.phone = { ...state.settings.phone, cliLimits: on || undefined };
+    return structuredClone(state.settings);
+  },
+  onSessions: (listener) => previewSessions.subscribe(listener),
 };

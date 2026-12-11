@@ -1,0 +1,407 @@
+import type {
+  AccessMode,
+  AccountInfo,
+  Agent,
+  AgentInfo,
+  ApprovalChoice,
+  Changes,
+  Cursor,
+  Item,
+  Limits,
+  Message,
+  Model,
+  Project,
+  SessionsMethods,
+  Thread,
+  TurnOptions,
+} from "../../../shared/sessions";
+import type { SessionsClient } from "../client/types";
+import { createThreadActions } from "./actions";
+import { createCatalogController } from "./catalog";
+import {
+  createChangesController,
+  systemClock,
+  type ChangesEntry,
+  type StoreClock,
+} from "./changes";
+import { createExternalController, type ExternalController } from "./external";
+import { createFocusController } from "./focus";
+import { createImageCache, type ImageCache } from "./images";
+import { openAtItem } from "./jump";
+import { createLimitsController } from "./limits";
+import { createOpenController, createThreadClearer } from "./open";
+import { createSendController } from "./pending";
+import type { StoreRun } from "./run";
+import {
+  EMPTY_SEARCH,
+  createSearchController,
+  type SearchState,
+} from "./search";
+import { createSyncController } from "./sync";
+
+export { modelsCacheKey } from "./catalog";
+
+export interface PendingMessage {
+  clientMsgId: string;
+  threadId: string;
+  text: string;
+  attachments: string[];
+  options?: TurnOptions;
+  status: "sending" | "failed";
+  error?: string;
+}
+
+export interface OpenThreadState {
+  id: string;
+  thread?: Thread;
+  items: Item[];
+  queued: Message[];
+  more: boolean;
+  /** Newer items exist than are loaded: the thread was opened at an older item (B6a's `around`). */
+  moreAfter?: boolean;
+  cursor: Cursor;
+  loading: boolean;
+  loadingMore: boolean;
+  loadingLater?: boolean;
+  /** The item the thread was opened at from a search result: scrolled to and marked once per
+   * `key`. `found` is false when it could not be loaded and `itemId` is the nearest loaded one. */
+  jump?: { itemId: string; found: boolean; key: number };
+  error?: string;
+}
+
+export interface ModelsCacheEntry {
+  status: "loading" | "ready" | "error";
+  models: Model[];
+  error?: string;
+}
+
+export interface AccountsCacheEntry {
+  status: "loading" | "ready" | "error";
+  accounts: AccountInfo[];
+  error?: string;
+}
+
+export interface SessionsState {
+  ready: boolean;
+  loading: boolean;
+  error?: string;
+  cursor?: Cursor;
+  includeArchived: boolean;
+  projects: Project[];
+  threads: Thread[];
+  openThreadId?: string;
+  openThread?: OpenThreadState;
+  pending: Record<string, PendingMessage[]>;
+  agents: AgentInfo[];
+  /** The access a new session starts with where its project has no remembered choice, as the
+   * engine's `agents.get` last answered it (the owner's setting; absent when it names none). */
+  defaultAccess?: AccessMode;
+  models: Record<string, ModelsCacheEntry>;
+  accounts: Partial<Record<Agent, AccountsCacheEntry>>;
+  /** What `changes.get` last answered, per thread. */
+  changes: Record<string, ChangesEntry>;
+  /** Threads whose Changes panel is open; kept while the page lives, never stored. */
+  changesOpen: Record<string, boolean>;
+  /** What `limits.get` and `limits-changed` say, one entry per agent and account. */
+  limits: Limits[];
+  /**
+   * Whether `limits.get` has answered once. Until it does (an engine without it, or a call that
+   * fails), nothing is known about any limit and the Limits row is not drawn.
+   */
+  limitsRead: boolean;
+  /** The search field's words and what the engine found inside messages. */
+  search: SearchState;
+  /**
+   * Approvals the owner answered whose answer never reached the agent, by `threadId:itemId`: the
+   * engine took the answer back (the card came back cancelled with no decision). The stored item
+   * reads like a withdrawn approval, so only a page that saw it happen knows; kept while the page
+   * lives, never stored.
+   */
+  notPassedOn: Record<string, true>;
+}
+
+export interface SessionsStoreOptions {
+  /** Time and timers; the system's by default. */
+  clock?: StoreClock;
+  /** What the open thread's images may hold in memory (30 MB by default). */
+  imageCacheBytes?: number;
+}
+
+export interface SendResult {
+  clientMsgId: string;
+  ok: boolean;
+  queued?: boolean;
+  error?: string;
+}
+
+export interface SessionsStore {
+  readonly client: SessionsClient;
+  /** The open thread's message images; emptied whenever another thread opens or it closes. */
+  readonly images: ImageCache;
+  /** Sessions started elsewhere: listing them for a project and taking one over. */
+  readonly external: ExternalController;
+  getSnapshot(): SessionsState;
+  subscribe(listener: () => void): () => void;
+  start(): Promise<void>;
+  dispose(): void;
+  resync(): Promise<void>;
+  setIncludeArchived(archived: boolean): Promise<void>;
+  openThread(id: string): Promise<void>;
+  /** Opens a thread at one of its items (a search result), loading the page that holds it. */
+  openThreadAt(id: string, itemId: string): Promise<void>;
+  closeThread(): void;
+  loadEarlier(): Promise<void>;
+  /** Loads the items after the loaded ones, when the thread was opened at an older item. */
+  loadLater(): Promise<void>;
+  /** The window was shown or hidden: the engine is told what is in view (`thread.focus`). */
+  setVisible(visible: boolean): void;
+  /** Marks a thread unread; kept even while it stays in view. */
+  markUnread(id: string): Promise<Thread>;
+  /** The search field's text changed: titles filter at once, messages are asked for. */
+  setSearchQuery(query: string): void;
+  addProject(path: string): Promise<Project>;
+  removeProject(id: string): Promise<void>;
+  createThread(
+    params: SessionsMethods["thread.create"]["params"],
+  ): Promise<Thread>;
+  updateThread(
+    params: SessionsMethods["thread.update"]["params"],
+  ): Promise<Thread>;
+  removeThread(id: string): Promise<void>;
+  send(
+    threadId: string,
+    text: string,
+    options?: TurnOptions,
+    attachments?: string[],
+  ): Promise<SendResult>;
+  retrySend(threadId: string, clientMsgId: string): Promise<SendResult>;
+  dismissPending(threadId: string, clientMsgId: string): void;
+  stop(threadId: string): Promise<void>;
+  /** `full`: the owner confirmed full access again for the waiting message `messageId`, the one
+   * the confirm showed. */
+  resume(
+    threadId: string,
+    options?: { full?: boolean; messageId?: string },
+  ): Promise<void>;
+  answerApproval(
+    threadId: string,
+    itemId: string,
+    choice: ApprovalChoice,
+  ): Promise<void>;
+  answerQuestion(
+    threadId: string,
+    itemId: string,
+    answer: string,
+  ): Promise<void>;
+  removeQueued(threadId: string, messageId: string): Promise<void>;
+  loadModels(agent: Agent, accountId?: string): Promise<Model[]>;
+  loadAccounts(agent: Agent): Promise<AccountInfo[]>;
+  /** Asks for a thread's changes; a call while one runs joins it. */
+  loadChanges(threadId: string): Promise<Changes>;
+  /** Opens or closes a thread's Changes panel; opening it while the thread is open fetches. */
+  setChangesOpen(threadId: string, open: boolean): void;
+  /** Asks for what the engine knows about limits, without making it read again. */
+  loadLimits(): Promise<Limits[]>;
+  /** The Limits popover opened or closed: only while it is open are fresh numbers asked for. */
+  setLimitsOpen(open: boolean): void;
+}
+
+export function createSessionsStore(
+  client: SessionsClient,
+  options: SessionsStoreOptions = {},
+): SessionsStore {
+  let state: SessionsState = {
+    ready: false,
+    loading: false,
+    includeArchived: false,
+    projects: [],
+    threads: [],
+    pending: {},
+    agents: [],
+    models: {},
+    accounts: {},
+    changes: {},
+    changesOpen: {},
+    limits: [],
+    limitsRead: false,
+    search: EMPTY_SEARCH,
+    notPassedOn: {},
+  };
+
+  const listeners = new Set<() => void>();
+  const run: StoreRun = {
+    started: false,
+    openGen: 0,
+    openInFlight: false,
+    openBuffer: [],
+  };
+
+  const focus = createFocusController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    live: () => run.started,
+  });
+
+  function setState(next: SessionsState): void {
+    state = next;
+    for (const listener of [...listeners]) {
+      listener();
+    }
+    focus.sync();
+  }
+
+  const search = createSearchController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => run.started,
+  });
+
+  const changes = createChangesController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => run.started,
+  });
+
+  const limits = createLimitsController({
+    client,
+    clock: options.clock ?? systemClock,
+    getState: () => state,
+    setState,
+    live: () => run.started,
+  });
+
+  const images = createImageCache({
+    client,
+    ...(options.imageCacheBytes !== undefined
+      ? { maxBytes: options.imageCacheBytes }
+      : {}),
+  });
+
+  // The parts below read `view.state`, the latest state on each read.
+  const view = {
+    get state() {
+      return state;
+    },
+  };
+  const clearThreadState = createThreadClearer({ changes, images, run });
+  const { loadModels, loadAccounts, dropModels } = createCatalogController({
+    client,
+    view,
+    setState,
+  });
+  const { start, dispose, resync, setIncludeArchived } = createSyncController({
+    client,
+    view,
+    setState,
+    run,
+    focus,
+    search,
+    changes,
+    limits,
+    images,
+    clearThreadState,
+    dropModels,
+  });
+  const { openThread, closeThread, loadEarlier, loadLater } =
+    createOpenController({
+      client,
+      view,
+      setState,
+      run,
+      changes,
+      images,
+      resync,
+      clearThreadState,
+    });
+  const { send, retrySend, dismissPending } = createSendController({
+    client,
+    view,
+    setState,
+    openThread,
+  });
+  const {
+    addProject,
+    removeProject,
+    createThread,
+    updateThread,
+    removeThread,
+    stop,
+    resume,
+    answerApproval,
+    answerQuestion,
+    removeQueued,
+  } = createThreadActions({ client, view, setState });
+
+  const external = createExternalController({
+    client,
+    getState: () => state,
+    setState,
+    openThread: (id) => openThread(id),
+  });
+
+  let jumpKey = 0;
+  function openThreadAt(id: string, itemId: string): Promise<void> {
+    jumpKey += 1;
+    return openAtItem(
+      {
+        getState: () => state,
+        setState,
+        openThread,
+        loadEarlier,
+        generation: () => run.openGen,
+      },
+      id,
+      itemId,
+      jumpKey,
+    );
+  }
+
+  return {
+    client,
+    images,
+    external,
+    getSnapshot: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    start,
+    dispose,
+    resync,
+    setIncludeArchived,
+    openThread: (id) => openThread(id),
+    openThreadAt,
+    closeThread,
+    loadEarlier,
+    loadLater,
+    setVisible: (visible) => focus.setVisible(visible),
+    markUnread: (id) => focus.markUnread(id),
+    setSearchQuery: (query) => search.setQuery(query),
+    addProject,
+    removeProject,
+    createThread,
+    updateThread,
+    removeThread,
+    send,
+    retrySend,
+    dismissPending,
+    stop,
+    resume,
+    answerApproval,
+    answerQuestion,
+    removeQueued,
+    loadModels,
+    loadAccounts,
+    loadChanges: (threadId) => changes.load(threadId),
+    setChangesOpen: (threadId, open) => changes.setOpen(threadId, open),
+    loadLimits: () => limits.load(),
+    setLimitsOpen: (open) => limits.setOpen(open),
+  };
+}
