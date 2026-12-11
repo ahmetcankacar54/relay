@@ -25,6 +25,23 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// Starts `script` in `cwd`. A process another test starts at the moment the script is written
+/// may hold it open for writing until it runs its own program ("text file busy" on Linux): try
+/// again until it can be run.
+fn spawn_script(script: &Path, cwd: &Path, dialect: Dialect) -> RpcClient {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match RpcClient::spawn(script, &[], cwd, base_env(), dialect) {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            spawned => return spawned.unwrap(),
+        }
+    }
+}
+
 fn base_env() -> Env {
     Env::from([(
         "PATH".to_owned(),
@@ -65,7 +82,7 @@ sys.stdin.read()
 "#,
     );
 
-    let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client = spawn_script(&script, temp.path(), Dialect::Bare);
 
     // Response must resolve before we read a single notification, even with 4096 queued
     // and 5000 total unread notifications emitted by the child.
@@ -107,8 +124,7 @@ sys.stdin.read()
 "#,
     );
 
-    let client =
-        Arc::new(RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap());
+    let client = Arc::new(spawn_script(&script, temp.path(), Dialect::Bare));
 
     let req_client = Arc::clone(&client);
     let req_handle = thread::spawn(move || req_client.request("slow", json!({}), WAIT));
@@ -149,7 +165,7 @@ sys.stdin.read()
 "#,
     );
 
-    let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client = spawn_script(&script, temp.path(), Dialect::Bare);
     let err = client
         .request("wait", json!({}), WAIT)
         .expect_err("oversized line must fail pending request");
@@ -204,7 +220,7 @@ sys.stdin.read()
         ),
     );
 
-    let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client = spawn_script(&script, temp.path(), Dialect::Bare);
 
     match client.next(WAIT) {
         Incoming::Notification { method, params } => {
@@ -248,7 +264,7 @@ exit 42
 "#,
     );
 
-    let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client = spawn_script(&script, temp.path(), Dialect::Bare);
     let err = client
         .request("do_work", json!({}), WAIT)
         .expect_err("dying child must fail waiting request");
@@ -311,7 +327,7 @@ sys.stdin.read()
             ),
         );
 
-        let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), dialect).unwrap();
+        let client = spawn_script(&script, temp.path(), dialect);
         client.notify("initialized", Value::Null).unwrap();
 
         let Incoming::Request {
@@ -399,7 +415,7 @@ sleep 60
         ),
     );
 
-    let client = RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client = spawn_script(&script, temp.path(), Dialect::Bare);
     match client.next(WAIT) {
         Incoming::Notification { method, .. } => assert_eq!(method, "ready"),
         other => panic!("expected ready notification, got {other:?}"),
@@ -443,7 +459,7 @@ sleep 60
             child_pid2.display()
         ),
     );
-    let client2 = RpcClient::spawn(&script2, &[], temp.path(), base_env(), Dialect::Bare).unwrap();
+    let client2 = spawn_script(&script2, temp.path(), Dialect::Bare);
     assert!(matches!(
         client2.next(WAIT),
         Incoming::Notification { method, .. } if method == "ready"
@@ -486,8 +502,7 @@ fn close_ends_a_child_that_stopped_reading_while_a_write_to_it_blocks() {
             pid_file.display()
         ),
     );
-    let client =
-        Arc::new(RpcClient::spawn(&script, &[], temp.path(), base_env(), Dialect::Bare).unwrap());
+    let client = Arc::new(spawn_script(&script, temp.path(), Dialect::Bare));
     let deadline = Instant::now() + WAIT;
     let pid = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_file)
@@ -539,19 +554,8 @@ fn deaf_child(temp: &Path) -> (Arc<RpcClient>, KillOnDrop, String) {
             pid_file.display()
         ),
     );
+    let client = Arc::new(spawn_script(&script, temp, Dialect::Bare));
     let deadline = Instant::now() + WAIT;
-    // A process another test starts at the moment the script is written may hold it open for
-    // writing until it runs its own program ("text file busy"): try again until it can be run.
-    let client = loop {
-        match RpcClient::spawn(&script, &[], temp, base_env(), Dialect::Bare) {
-            Err(error)
-                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            spawned => break Arc::new(spawned.unwrap()),
-        }
-    };
     let pid = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_file)
             && !pid.trim().is_empty()
