@@ -36,6 +36,14 @@ reporting, and check that the problem is still there.
   Tailscale address.
 - Code history transcripts in `~/.claude` are shared by all accounts and are
   never copied or rewritten.
+- **Remote sessions (`relay remote`):** off unless you start it. Relay's data
+  folder then holds, under `remote/` with mode `0600`, the paired devices (a
+  hash of each device's secret, never the secret), the current pairing code's
+  hash, the text of the remote sessions, the images sent with them, and while
+  a Claude Code turn waits, the permission question it asked (the tool and its
+  command). The server listens on `127.0.0.1`
+  unless you choose a Tailscale address, and answers only the names it listens
+  on. It uses its own device secrets, not the gateway key.
 
 ## Threat model
 
@@ -48,6 +56,20 @@ network. It does not protect them from programs running as your own user:
 - The gateway key is readable by anything that can read your home folder's
   tool configurations; the `0600` mode keeps out other users only.
 - The usage credentials in each CLI profile are as exposed as Claude Code's own.
+- A device paired with `relay remote` can start coding agents that change files
+  and run commands in the folder you opened, in each CLI's sandbox. It can also
+  give a session full access, which runs the agent outside any sandbox and
+  without asking: it can then change any file and run any command as you. The
+  page asks before each session it is given to. Treat a pairing link as a
+  password. The page is plain HTTP: on a Tailscale address the
+  tailnet encrypts it, and Relay does not offer it on any other network. The
+  text of a remote session leaves this computer for the paired device; nothing
+  else Relay sends off the device carries conversation text. The optional
+  `--notify` post names the agent and whether its turn went well, nothing more.
+- A remote turn's permission question and its answer are files in Relay's data
+  folder. An agent kept to its folder by its CLI's sandbox cannot write there,
+  and Relay refuses to open a folder that holds its data; a program running as
+  you outside such a sandbox could answer a question itself.
 
 Reports that need code already running as the same user, physical access to an
 unlocked session, or a compromised operating system are outside this model.

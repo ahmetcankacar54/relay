@@ -1,12 +1,15 @@
 //! Every command by name, aliases included (`cli/src/commands/index.ts`).
 
 mod add;
+pub mod approver;
 mod connect;
 mod doctor;
 mod history;
 mod list;
+pub mod mcp;
 mod proxy;
 mod recover;
+pub mod remote;
 mod remove;
 mod rename;
 mod reset_vault;
@@ -39,6 +42,9 @@ pub fn command(name: &str) -> Option<Command> {
         "run" => run::run,
         "tokens" => tokens::tokens,
         "doctor" => doctor::doctor,
+        "mcp" => mcp::mcp,
+        "remote" => remote::remote,
+        "__approver" => approver::approver,
         "proxy" => proxy::proxy_command,
         "statusline" => statusline::statusline_command,
         "reset-vault" => reset_vault::reset_vault,
