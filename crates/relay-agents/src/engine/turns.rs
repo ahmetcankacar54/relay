@@ -697,9 +697,10 @@ pub(super) fn start_turn_locked(
 
     // The project's folder is resolved again: one that no longer leads where it led when the
     // project was added runs nothing, nor one that overlaps Relay's own data folder for a message
-    // a phone sent. The provider runs in the folder as resolved and checked here, never in the
-    // stored path, which a link changed meanwhile could lead elsewhere.
-    let folder = match core.checked_folder(&thread.project_id, message.device.is_some())? {
+    // a phone sent. A thread with a working copy runs in the copy, checked the same way, never in
+    // the project's folder. The provider runs in the folder as resolved and checked here, never
+    // in the stored path, which a link changed meanwhile could lead elsewhere.
+    let folder = match core.checked_thread_folder(&thread, message.device.is_some())? {
         Ok(folder) => folder,
         Err(why) => {
             let failure = Failure {

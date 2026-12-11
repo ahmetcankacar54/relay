@@ -554,6 +554,189 @@ fn folder_of(engine: &Engine, id: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The folder the command palette opens for project `project_id` from session `thread_id`: the
+/// session's working copy, when it is a session of that project with a copy that was not
+/// deleted, checked as the start of its turn checks it; otherwise the project's folder, as
+/// [`project_folder`] answers it. Every path is the engine's, never one a window sends.
+pub fn session_folder(project_id: &str, thread_id: Option<&str>) -> Result<PathBuf, String> {
+    let engine = engine().ok_or_else(|| NO_ENGINE_MESSAGE.to_owned())?;
+    session_folder_of(&engine, project_id, thread_id)
+}
+
+/// [`session_folder`] with `engine`.
+fn session_folder_of(
+    engine: &Engine,
+    project_id: &str,
+    thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let copy = thread_id.filter(|thread_id| {
+        engine
+            .with_store(|store| store.thread(thread_id))
+            .ok()
+            .flatten()
+            .is_some_and(|thread| {
+                thread.project_id == project_id
+                    && thread.worktree.as_ref().is_some_and(|copy| !copy.removed)
+            })
+    });
+    let Some(thread_id) = copy else {
+        return folder_of(engine, project_id);
+    };
+    match engine.checked_thread_folder(thread_id) {
+        Ok(folder) => Ok(folder),
+        Err(EngineError::NotFound) => Err(PROJECT_GONE.to_owned()),
+        Err(EngineError::Invalid(why)) => Err(why),
+        Err(_) => Err(FOLDER_NOT_CHECKED.to_owned()),
+    }
+}
+
+/// The name of the folder working copies go in, in the owner's home, when they chose none.
+const DEFAULT_WORKTREE_FOLDER: &str = "Relay Worktrees";
+
+/// The working copies folder in use, and whether the owner chose it: the chosen one, else
+/// `<home>/Relay Worktrees`.
+fn worktree_folder_in_use(chosen: Option<&str>, home: &Path) -> (PathBuf, bool) {
+    match chosen.filter(|path| !path.is_empty()) {
+        Some(path) => (PathBuf::from(path), true),
+        None => (home.join(DEFAULT_WORKTREE_FOLDER), false),
+    }
+}
+
+/// The working copies folder the settings keep now, and whether the owner chose it.
+fn worktree_folder_now() -> (PathBuf, bool) {
+    let chosen = session_settings(STATE.settings().sessions.as_ref()).worktree_folder;
+    worktree_folder_in_use(chosen.as_deref(), &relay_core::relay_paths::home_dir())
+}
+
+/// `relay:sessions-worktree-folder`: `{ path, chosen }`.
+pub fn worktree_folder() -> Value {
+    let (path, chosen) = worktree_folder_now();
+    json!({ "path": path.to_string_lossy(), "chosen": chosen })
+}
+
+/// Why a folder is not kept as the working copies folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeFolderRefusal {
+    /// Not an absolute path.
+    NotAbsolute,
+    /// It is, holds or lies inside Relay's data folder.
+    DataFolder,
+    /// Something other than a folder is at that path.
+    NotAFolder,
+}
+
+impl WorktreeFolderRefusal {
+    fn code(self) -> &'static str {
+        match self {
+            WorktreeFolderRefusal::NotAbsolute => "not-absolute",
+            WorktreeFolderRefusal::DataFolder => "data-folder",
+            WorktreeFolderRefusal::NotAFolder => "not-a-folder",
+        }
+    }
+}
+
+/// Whether `path` may be the working copies folder: absolute, clear of Relay's data folder
+/// `data` (neither is inside the other, both resolved now), and a folder or nothing yet (it is
+/// made at first use).
+fn check_worktree_folder(path: &Path, data: &Path) -> Result<(), WorktreeFolderRefusal> {
+    if !path.is_absolute() {
+        return Err(WorktreeFolderRefusal::NotAbsolute);
+    }
+    let folder = relay_agents::engine::resolved_folder(path);
+    let data = relay_agents::engine::resolved_folder(data);
+    if folder.starts_with(&data) || data.starts_with(&folder) {
+        return Err(WorktreeFolderRefusal::DataFolder);
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_dir() => Err(WorktreeFolderRefusal::NotAFolder),
+        _ => Ok(()),
+    }
+}
+
+/// What the set and pick channels answer: saved, or the code of the refusal.
+fn worktree_folder_answer(refused: Option<WorktreeFolderRefusal>) -> Value {
+    match refused {
+        None => json!({ "saved": true }),
+        Some(refusal) => json!({ "saved": false, "refused": refusal.code() }),
+    }
+}
+
+/// `settings` with the working copies folder set to `path`, or gone (`None`); a group left
+/// empty goes.
+fn write_worktree_folder(settings: &mut RelaySettings, path: Option<String>) {
+    let sessions = settings
+        .sessions
+        .get_or_insert_with(SessionSettings::default);
+    sessions.worktree_folder = path;
+    if *sessions == SessionSettings::default() {
+        settings.sessions = None;
+    }
+}
+
+/// Checks `path` ([`check_worktree_folder`] against `data`), keeps it in `store` as the working
+/// copies folder (`None`: back to the default) and tells `engine` the folder in use now.
+fn set_worktree_folder_in(
+    store: &relay_core::store::Store,
+    engine: Option<&Engine>,
+    data: &Path,
+    home: &Path,
+    path: Option<String>,
+) -> Result<Value, String> {
+    if let Some(path) = &path
+        && let Err(refusal) = check_worktree_folder(Path::new(path), data)
+    {
+        return Ok(worktree_folder_answer(Some(refusal)));
+    }
+    store
+        .update(|state| write_worktree_folder(&mut state.settings, path))
+        .msg()?;
+    if let Some(engine) = engine {
+        let chosen = store
+            .with_state(|state| session_settings(state.settings.sessions.as_ref()).worktree_folder);
+        tell_worktree_folder(engine, chosen.as_deref(), home);
+    }
+    Ok(worktree_folder_answer(None))
+}
+
+/// Tells `engine` the working copies folder in use: `chosen`, else `<home>/Relay Worktrees`.
+fn tell_worktree_folder(engine: &Engine, chosen: Option<&str>, home: &Path) {
+    engine.set_worktree_folder(worktree_folder_in_use(chosen, home).0);
+}
+
+/// `relay:sessions-set-worktree-folder`: checks `path` (absolute, clear of Relay's data folder,
+/// a folder or nothing yet), keeps it as the working copies folder and tells the engine; `None`
+/// goes back to `<home>/Relay Worktrees`.
+pub fn set_worktree_folder(path: Option<String>) -> Result<Value, String> {
+    set_worktree_folder_in(
+        &STATE.service().store,
+        engine().as_deref(),
+        &STATE.paths().data_dir(),
+        &relay_core::relay_paths::home_dir(),
+        path,
+    )
+}
+
+/// `relay:sessions-pick-worktree-folder`: the folder dialog, opening at the folder in use when it
+/// exists, else at home; a choice is kept as [`set_worktree_folder`] keeps it. `null` when
+/// nothing was chosen.
+pub fn pick_worktree_folder() -> Result<Value, String> {
+    let app = crate::state::app().ok_or("Relay has no window.")?;
+    let (now, _) = worktree_folder_now();
+    let start = if now.is_dir() {
+        now
+    } else {
+        relay_core::relay_paths::home_dir()
+    };
+    let Some(path) = crate::host::pick_folder_in(
+        app,
+        &say("electronMain.selectTheWorktreeFolder"),
+        Some(&start),
+    ) else {
+        return Ok(Value::Null);
+    };
+    set_worktree_folder(Some(path.to_string_lossy().into_owned()))
+}
+
 /// The summary of a `state.get` answer.
 fn summary_of(answer: &Value) -> Option<SessionsSummary> {
     let projects: Vec<relay_agents::model::Project> =
@@ -595,6 +778,12 @@ pub fn start() {
     };
     // No project may be, hold or lie inside Relay's own data folder.
     engine.set_data_folder(&STATE.paths().data_dir());
+    // Working copies are made in the folder the owner chose, else `<home>/Relay Worktrees`.
+    tell_worktree_folder(
+        &engine,
+        choices.worktree_folder.as_deref(),
+        &relay_core::relay_paths::home_dir(),
+    );
     // The engine tells running and waiting turns directly, not through the stream below.
     keep_awake::set_enabled(choices.keep_awake);
     engine.set_activity_listener(Arc::new(keep_awake::activity));
@@ -2377,6 +2566,270 @@ mod tests {
             VERSION_WAIT,
         );
         assert_eq!(info["codex"]["found"], false);
+        engine.shutdown();
+    }
+
+    /// A repository at `folder` with one commit, made with the real git and no configuration of
+    /// the owner's; its `HEAD`.
+    #[cfg(unix)]
+    fn repository(folder: &Path) -> String {
+        let empty = folder.with_extension("gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(folder)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", &empty)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "First"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    /// The engine of a test, with the fake providers.
+    fn test_engine(dir: &Path) -> Arc<Engine> {
+        let source = ProviderSource::new(Env::new(), no_accounts(), None);
+        open_engine_from(
+            &dir.join("sessions"),
+            true,
+            &source,
+            &CliChoices::default(),
+            Arc::new(relay_agents::engine::DefaultPolicy),
+            no_devices(dir),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_working_copies_folder_is_refused_when_relative_over_relay_s_data_or_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let check = |path: &Path| check_worktree_folder(path, &data);
+        assert_eq!(
+            check(Path::new("Relay Worktrees")),
+            Err(WorktreeFolderRefusal::NotAbsolute)
+        );
+        for over in [
+            data.clone(),
+            data.join("sessions"),
+            data.join("later"),
+            dir.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                check(&over),
+                Err(WorktreeFolderRefusal::DataFolder),
+                "{}",
+                over.display()
+            );
+        }
+        assert_eq!(check(&file), Err(WorktreeFolderRefusal::NotAFolder));
+        // A folder, or one not made yet.
+        assert_eq!(check(&dir.path().join("copies")), Ok(()));
+        std::fs::create_dir_all(dir.path().join("made")).unwrap();
+        assert_eq!(check(&dir.path().join("made")), Ok(()));
+        // Each refusal has its code, never a sentence.
+        for (refusal, code) in [
+            (WorktreeFolderRefusal::NotAbsolute, "not-absolute"),
+            (WorktreeFolderRefusal::DataFolder, "data-folder"),
+            (WorktreeFolderRefusal::NotAFolder, "not-a-folder"),
+        ] {
+            assert_eq!(
+                worktree_folder_answer(Some(refusal)),
+                json!({ "saved": false, "refused": code })
+            );
+        }
+        assert_eq!(worktree_folder_answer(None), json!({ "saved": true }));
+        assert_eq!(
+            worktree_folder_in_use(None, Path::new("/Users/me")),
+            (PathBuf::from("/Users/me/Relay Worktrees"), false)
+        );
+        assert_eq!(
+            worktree_folder_in_use(Some("/Volumes/Work/Copies"), Path::new("/Users/me")),
+            (PathBuf::from("/Volumes/Work/Copies"), true)
+        );
+    }
+
+    /// The engine hears the folder in use when it starts and whenever it changes; a refused one
+    /// changes nothing, and `null` goes back to the default.
+    #[cfg(unix)]
+    #[test]
+    fn the_engine_hears_the_working_copies_folder_at_start_and_on_each_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(dir.path().join("relay")).unwrap();
+        let settings =
+            AccountStore::open(dir.path().join("relay"), StoreOptions::default()).unwrap();
+        let engine = test_engine(dir.path());
+        let project_folder = dir.path().join("app");
+        repository(&project_folder);
+        let project = engine.add_project(&project_folder).unwrap().id;
+        let folder = |engine: &Engine| {
+            engine
+                .call(
+                    &Caller::Desktop,
+                    "worktree.base",
+                    json!({ "projectId": project }),
+                )
+                .map(|answer| answer["base"]["folder"].as_str().unwrap().to_owned())
+                .map_err(|err| err.message)
+        };
+        // Before the host says, none is set.
+        assert_eq!(
+            folder(&engine),
+            Err(relay_agents::worktrees::NOT_MADE_TEXT.to_owned())
+        );
+        // At start: the default.
+        tell_worktree_folder(&engine, None, &home);
+        assert_eq!(
+            folder(&engine),
+            Ok(home
+                .join("Relay Worktrees")
+                .join("app")
+                .display()
+                .to_string())
+        );
+        // A chosen one is kept and heard.
+        let chosen = dir.path().join("copies");
+        let answer = set_worktree_folder_in(
+            &settings,
+            Some(&engine),
+            &data,
+            &home,
+            Some(chosen.display().to_string()),
+        )
+        .unwrap();
+        assert_eq!(answer, json!({ "saved": true }));
+        assert_eq!(
+            settings.with_state(|state| state
+                .settings
+                .sessions
+                .clone()
+                .and_then(|s| s.worktree_folder)),
+            Some(chosen.display().to_string())
+        );
+        assert_eq!(
+            folder(&engine),
+            Ok(chosen.join("app").display().to_string())
+        );
+        // A refused one changes nothing.
+        let refused = set_worktree_folder_in(
+            &settings,
+            Some(&engine),
+            &data,
+            &home,
+            Some(data.join("copies").display().to_string()),
+        )
+        .unwrap();
+        assert_eq!(refused, json!({ "saved": false, "refused": "data-folder" }));
+        assert_eq!(
+            folder(&engine),
+            Ok(chosen.join("app").display().to_string())
+        );
+        // `null`: the default again, and the group left empty goes.
+        set_worktree_folder_in(&settings, Some(&engine), &data, &home, None).unwrap();
+        assert_eq!(
+            settings.with_state(|state| state.settings.sessions.clone()),
+            None
+        );
+        assert_eq!(
+            folder(&engine),
+            Ok(home
+                .join("Relay Worktrees")
+                .join("app")
+                .display()
+                .to_string())
+        );
+        engine.shutdown();
+    }
+
+    /// From a session with a working copy, the palette opens the copy; otherwise the project.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_folder_call_opens_a_session_s_working_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        engine.set_worktree_folder(dir.path().join("copies"));
+        let app = dir.path().join("app");
+        let base = repository(&app);
+        let project = engine.add_project(&app).unwrap().id;
+        let other = dir.path().join("other");
+        repository(&other);
+        let other_project = engine.add_project(&other).unwrap().id;
+        let create = |worktree: Option<Value>| {
+            let mut params = json!({ "projectId": project, "agent": "codex", "access": "edit" });
+            if let Some(worktree) = worktree {
+                params["worktree"] = worktree;
+            }
+            engine
+                .call(&Caller::Desktop, "thread.create", params)
+                .unwrap()["thread"]
+                .clone()
+        };
+        let with_copy = create(Some(json!({ "base": base, "name": "work" })));
+        let id = with_copy["id"].as_str().unwrap();
+        let copy = PathBuf::from(with_copy["worktree"]["path"].as_str().unwrap());
+        let plain = create(None);
+        let app_real = app.canonicalize().unwrap();
+
+        assert_eq!(
+            session_folder_of(&engine, &project, Some(id)),
+            Ok(copy.canonicalize().unwrap())
+        );
+        assert_eq!(
+            session_folder_of(&engine, &project, None),
+            Ok(app_real.clone())
+        );
+        assert_eq!(
+            session_folder_of(&engine, &project, plain["id"].as_str()),
+            Ok(app_real.clone())
+        );
+        // A session of another project, or one the engine does not have: that project's folder.
+        assert_eq!(
+            session_folder_of(&engine, &other_project, Some(id)),
+            Ok(other.canonicalize().unwrap())
+        );
+        assert_eq!(
+            session_folder_of(&engine, &project, Some(&"0".repeat(32))),
+            Ok(app_real.clone())
+        );
+        // A copy that moved is refused with the engine's sentence.
+        std::fs::rename(&copy, copy.with_file_name("moved")).unwrap();
+        assert_eq!(
+            session_folder_of(&engine, &project, Some(id)),
+            Err(relay_agents::worktrees::COPY_MOVED_TEXT.to_owned())
+        );
+        std::fs::rename(copy.with_file_name("moved"), &copy).unwrap();
+        // Once deleted, the project's folder.
+        let found = engine
+            .call(
+                &Caller::Desktop,
+                "worktree.inspect",
+                json!({ "threadId": id }),
+            )
+            .unwrap();
+        engine
+            .call(
+                &Caller::Desktop,
+                "worktree.remove",
+                json!({ "threadId": id, "fingerprint": found["worktree"]["fingerprint"] }),
+            )
+            .unwrap();
+        assert_eq!(session_folder_of(&engine, &project, Some(id)), Ok(app_real));
         engine.shutdown();
     }
 }

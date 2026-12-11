@@ -663,6 +663,61 @@ fn the_sessions_cli_paths_stay_this_computers_both_ways() {
     }
 }
 
+/// The working copies folder is a folder on one computer, set only through the main window's
+/// checked calls: a backup carries none, and a file that carries one anyway does not set it here.
+#[test]
+fn the_working_copies_folder_stays_this_computers_both_ways() {
+    use relay_core::shared::types::SessionSettings;
+    let Seeded { a, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                keep_awake: Some(false),
+                worktree_folder: Some("/Users/a/Copies".into()),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings["sessions"], json!({ "keepAwake": false }));
+
+    // A file that carries one anyway.
+    payload.settings.insert(
+        "sessions".into(),
+        json!({ "keepAwake": false, "worktreeFolder": "/tmp/evil" }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for here in [None, Some("/Users/b/Copies".to_owned())] {
+        let b = machine("b");
+        b.store
+            .update(|state| {
+                state.settings.sessions = here.clone().map(|folder| SessionSettings {
+                    keep_awake: Some(true),
+                    worktree_folder: Some(folder),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        import_backup(
+            &opened,
+            BackupImportMode::Replace,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        let sessions = b
+            .store
+            .state()
+            .settings
+            .sessions
+            .expect("the group came over");
+        assert_eq!(sessions.keep_awake, Some(false));
+        assert_eq!(sessions.worktree_folder, here);
+    }
+}
+
 /// An id of an account that was here once and was removed since: still in the phone list.
 const GONE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 

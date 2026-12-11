@@ -1,0 +1,910 @@
+//! A working copy of its own for a session: a git worktree Relay makes for that one session, on a
+//! branch of its own (`relay/<name>`), outside the project's folder, and deletes again only as the
+//! owner last saw it. This is the git side; the engine decides who may ask and when
+//! (`engine::worktrees`).
+//!
+//! Every call here runs git with the environment of [`crate::changes`] (no system or global
+//! configuration, a short list of kept variables, no credentials or agent sockets), in a process
+//! group of its own that ends with it, under one deadline for the whole operation. Each call also
+//! turns off on its own command line what could run a program of the owner's: hooks (husky's
+//! `core.hooksPath` included), the file-system monitor, the global attributes file and automatic
+//! housekeeping, and it empties every filter driver the repository's configuration names. A
+//! repository whose base commit (or `info/attributes`) asks for a filter, or that has submodules,
+//! gets no working copy at all.
+//!
+//! Nothing here holds the engine's lock: the engine calls in only once it has let go of it.
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::changes::{GIT_TIME, MAX_LIST, Repository, end_group, git_env, repository};
+use crate::delegate::find_executable;
+use crate::env::Env;
+
+/// S1: the project's folder has no repository Relay reads.
+pub const NOT_A_REPOSITORY_TEXT: &str = "This project's folder is not a git repository.";
+/// S2.
+pub const NO_COMMIT_TEXT: &str = "This repository has no commit yet.";
+/// S3.
+pub const SUBMODULES_TEXT: &str =
+    "Relay does not make working copies of a repository with submodules.";
+/// S4.
+pub const FILTERS_TEXT: &str =
+    "Relay does not make working copies of a repository that uses filters, such as Git LFS.";
+/// S5.
+pub const COPIES_FOLDER_TEXT: &str = "Working copies cannot be made inside a project's folder or Relay's data folder. Choose another folder for them in Settings.";
+/// S6.
+pub const NO_GIT_TEXT: &str = "Relay could not find git.";
+/// S7.
+pub const NOT_MADE_TEXT: &str = "Relay could not make the working copy.";
+/// S8.
+pub const TOO_LONG_TEXT: &str = "Making the working copy took too long, so Relay stopped.";
+/// S9.
+pub const NOT_A_COMMIT_TEXT: &str = "That commit is not in this repository.";
+/// S10.
+pub const COPY_DELETED_TEXT: &str = "This session's working copy was deleted.";
+/// S11.
+pub const COPY_MOVED_TEXT: &str = "This session's working copy is no longer where it was made.";
+/// S12.
+pub const COPY_CHANGED_TEXT: &str = "The working copy changed since you looked. Check it again.";
+/// S13.
+pub const COPY_BUSY_TEXT: &str = "The working copy cannot be deleted while the session runs or while commands it started still run.";
+/// S14.
+pub const NOT_DELETED_TEXT: &str = "Relay could not delete the working copy.";
+/// S15.
+pub const DESKTOP_ONLY_TEXT: &str = "Working copies are made and deleted only on the desktop.";
+/// S16.
+pub const NO_COPY_TEXT: &str = "This session has no working copy.";
+
+/// How long making a working copy may take, from the first git call to the last.
+pub const CREATE_TIME: Duration = Duration::from_secs(120);
+/// How long deleting one may take.
+pub const REMOVE_TIME: Duration = Duration::from_secs(60);
+/// The most changed paths an inspection lists.
+pub const MAX_FILES_SHOWN: usize = 20;
+/// The most characters of a base commit's subject.
+pub const MAX_SUBJECT_CHARS: usize = 200;
+/// The most characters of a copy's name before it is made unique.
+pub const MAX_NAME_CHARS: usize = 40;
+/// The most names tried for one copy: `<name>`, `<name>-2`, … `<name>-99`.
+pub const MAX_NAMES: usize = 99;
+/// What every branch Relay makes for a copy starts with.
+pub const BRANCH_PREFIX: &str = "relay/";
+/// Why git keeps a copy locked: so `git worktree prune` never forgets it while its folder is away.
+const LOCK_REASON: &str = "Made by Relay for one of its sessions";
+/// The most of a commit object read for its subject, of `info/attributes`, and of the names a
+/// configuration lists.
+const MAX_OBJECT: usize = 256 * 1024;
+
+/// Why a working copy could not be looked at, made or deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// S1.
+    NotRepository,
+    /// S2.
+    NoCommit,
+    /// S3.
+    Submodules,
+    /// S4.
+    Filters,
+    /// S5.
+    Overlap,
+    /// S6.
+    NoGit,
+    /// S7: git failed, or what it made is not what was asked for.
+    Failed,
+    /// S8: the operation's time ran out.
+    TooLong,
+    /// S9.
+    NotACommit,
+}
+
+impl Refusal {
+    /// The engine's sentence for it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::NotRepository => NOT_A_REPOSITORY_TEXT,
+            Refusal::NoCommit => NO_COMMIT_TEXT,
+            Refusal::Submodules => SUBMODULES_TEXT,
+            Refusal::Filters => FILTERS_TEXT,
+            Refusal::Overlap => COPIES_FOLDER_TEXT,
+            Refusal::NoGit => NO_GIT_TEXT,
+            Refusal::Failed => NOT_MADE_TEXT,
+            Refusal::TooLong => TOO_LONG_TEXT,
+            Refusal::NotACommit => NOT_A_COMMIT_TEXT,
+        }
+    }
+}
+
+/// The commit a working copy of a project would start from: its folder's `HEAD`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Base {
+    /// The full id.
+    pub commit: String,
+    /// The id as git abbreviates it.
+    pub short: String,
+    /// The commit's first line, at most [`MAX_SUBJECT_CHARS`], cut with "…".
+    pub subject: String,
+    /// The branch checked out in the folder, without `refs/heads/`; `None` when `HEAD` is
+    /// detached.
+    pub branch: Option<String>,
+}
+
+/// A working copy Relay made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// Its folder, as Relay named it to git.
+    pub path: PathBuf,
+    /// `relay/<name>`.
+    pub branch: String,
+    /// Where its folder resolved once made, every link followed: a turn runs there only while it
+    /// still resolves there.
+    pub real: PathBuf,
+}
+
+/// What a working copy holds now, for the owner to decide whether to delete it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspected {
+    /// Its folder is still there and is still a working copy of the project's repository.
+    pub exists: bool,
+    /// Its uncommitted changes, as `git status --porcelain` lists them (untracked files too,
+    /// ignored ones not); 0 when it does not exist.
+    pub changed: usize,
+    /// The first [`MAX_FILES_SHOWN`] of their paths, relative to the copy.
+    pub files: Vec<String>,
+    /// False only when its branch still points at its base: deleting the copy then deletes the
+    /// branch too, and nothing is lost.
+    pub keeps_branch: bool,
+    /// Changes whenever `exists`, the status lines, the copy's `HEAD` or the branch's tip do.
+    pub fingerprint: String,
+}
+
+/// A working copy Relay made, as the engine keeps it.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkingCopy<'a> {
+    /// The project's folder, as checked now.
+    pub project: &'a Path,
+    /// Where the copy's folder resolved when it was made.
+    pub real: &'a Path,
+    pub branch: &'a str,
+    pub base: &'a str,
+}
+
+/// What [`create`] makes.
+pub struct Plan<'a> {
+    /// The project's folder, as checked now.
+    pub project: &'a Path,
+    /// `<working copies folder>/<project name>`: made first when it is not there yet.
+    pub parent: &'a Path,
+    /// The full id of the commit the copy starts from.
+    pub base: &'a str,
+    /// The copy's name ([`copy_name`]), made unique here.
+    pub name: &'a str,
+    /// Whether a copy may be made at this folder (as given), asked once its parent exists: not
+    /// inside any project's folder, clear of Relay's data folders.
+    pub allowed: &'a dyn Fn(&Path) -> bool,
+}
+
+/// A copy's name from the page's hint: only `[a-z0-9-]` kept (any other character becomes "-"),
+/// a run of "-" made one, none at either end, at most [`MAX_NAME_CHARS`]; "session" when nothing
+/// is left.
+pub fn copy_name(hint: Option<&str>) -> String {
+    let mut name = String::new();
+    for c in hint.unwrap_or_default().chars() {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && (name.is_empty() || name.ends_with('-')) {
+            continue;
+        }
+        name.push(c);
+    }
+    let mut name: String = name
+        .trim_matches('-')
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect();
+    while name.ends_with('-') {
+        name.pop();
+    }
+    if name.is_empty() {
+        "session".to_owned()
+    } else {
+        name
+    }
+}
+
+/// Whether `text` is a full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hexadecimal
+/// characters.
+pub fn is_full_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The commit a working copy of the repository at `folder` would start from, and whether one may
+/// be made of it at all: [`Refusal::NoCommit`], [`Refusal::Submodules`], [`Refusal::Filters`]
+/// and the rest are said here, before the owner asks for one. Takes at most
+/// [`GIT_TIME`](crate::changes::GIT_TIME).
+pub fn base(folder: &Path, env: &Env) -> Result<Base, Refusal> {
+    let git = Git::open(folder, env, Instant::now() + GIT_TIME)?;
+    // Time running out here is git failing, not a copy taking too long.
+    let late = |refusal| match refusal {
+        Refusal::TooLong => Refusal::Failed,
+        other => other,
+    };
+    let commit = match git.run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 256) {
+        Ran::Ended(0, out) => full_id(&out).ok_or(Refusal::Failed)?,
+        Ran::Ended(..) => return Err(Refusal::NoCommit),
+        other => return Err(late(other.refusal())),
+    };
+    git.gates(&commit).map_err(late)?;
+    let short = match git.run(&["rev-parse", "--short", &commit], 256) {
+        Ran::Ended(0, out) => String::from_utf8_lossy(&out).trim().to_owned(),
+        other => return Err(late(other.refusal())),
+    };
+    let subject = match git.run(&["cat-file", "commit", &commit], MAX_OBJECT) {
+        Ran::Ended(0, out) | Ran::Cut(out) => subject_of(&out),
+        other => return Err(late(other.refusal())),
+    };
+    let branch = match git.run(&["symbolic-ref", "--quiet", "HEAD"], 1024) {
+        Ran::Ended(0, out) => String::from_utf8_lossy(&out)
+            .trim()
+            .strip_prefix("refs/heads/")
+            .map(str::to_owned),
+        Ran::Ended(..) => None,
+        other => return Err(late(other.refusal())),
+    };
+    Ok(Base {
+        commit,
+        short,
+        subject,
+        branch,
+    })
+}
+
+/// Makes a working copy of the repository at `plan.project`, locked, on the new branch
+/// `relay/<name>` at `plan.base`, in `plan.parent`. Before git writes anything: the base must be
+/// a commit of the repository ([`Refusal::NotACommit`]), the gates of [`base`] must pass for it,
+/// and the copy's folder must not exist yet and be one `plan.allowed` lets through
+/// ([`Refusal::Overlap`]). What git made is checked to lead back to the repository. A copy git
+/// refused, or that ran out of [`CREATE_TIME`] ([`Refusal::TooLong`]), is undone ([`undo`]).
+pub fn create(plan: &Plan<'_>, env: &Env) -> Result<Made, Refusal> {
+    if !is_full_id(plan.base) {
+        return Err(Refusal::NotACommit);
+    }
+    let git = Git::open(plan.project, env, Instant::now() + CREATE_TIME)?;
+    let named = format!("{}^{{commit}}", plan.base);
+    match git.run(&["rev-parse", "--verify", "--quiet", &named], 256) {
+        Ran::Ended(0, out) if full_id(&out).as_deref() == Some(plan.base) => {}
+        Ran::Ended(..) => return Err(Refusal::NotACommit),
+        other => return Err(other.refusal()),
+    }
+    git.gates(plan.base)?;
+    if std::fs::create_dir_all(plan.parent).is_err() || !plan.parent.is_dir() {
+        return Err(Refusal::Failed);
+    }
+    let (folder, branch) = git.free_name(plan.parent, plan.name)?;
+    if !(plan.allowed)(&folder) {
+        return Err(Refusal::Overlap);
+    }
+    let mut add: Vec<OsString> = ["worktree", "add", "--lock", "--reason", LOCK_REASON, "-b"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    add.push(branch.clone().into());
+    add.push(folder.clone().into_os_string());
+    add.push(plan.base.into());
+    let added = git.run_os(&add, 64 * 1024);
+    let ended = match added {
+        Ran::Ended(0, _) => match std::fs::canonicalize(&folder) {
+            Ok(real) if git.holds(&real) => {
+                return Ok(Made {
+                    path: folder,
+                    branch,
+                    real,
+                });
+            }
+            _ => Refusal::Failed,
+        },
+        other => other.refusal(),
+    };
+    undo(plan.project, &folder, &branch, plan.base, env);
+    Err(ended)
+}
+
+/// Undoes a copy [`create`] made: unlocks it and removes it by force, then deletes its branch
+/// only while it still points at `base`. Whatever is left behind is logged with its folder and
+/// branch; git never deletes a folder it does not know as a copy of the repository.
+pub fn undo(project: &Path, folder: &Path, branch: &str, base: &str, env: &Env) {
+    let ok = match Git::open(project, env, Instant::now() + REMOVE_TIME) {
+        Ok(git) => {
+            let path = folder.as_os_str();
+            let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
+            let removed = matches!(
+                git.run_os(
+                    &[
+                        "worktree".into(),
+                        "remove".into(),
+                        "--force".into(),
+                        "--force".into(),
+                        path.into(),
+                    ],
+                    4096,
+                ),
+                Ran::Ended(0, _)
+            ) || std::fs::symlink_metadata(folder).is_err();
+            let reference = format!("refs/heads/{branch}");
+            let deleted = matches!(
+                git.run(&["update-ref", "-d", &reference, base], 4096),
+                Ran::Ended(0, _)
+            ) || !git.has_ref(&reference);
+            removed && deleted
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        eprintln!(
+            "Relay could not undo the working copy it made at {} (branch {branch}).",
+            folder.display()
+        );
+    }
+}
+
+/// What the copy holds now ([`Inspected`]). Takes at most
+/// [`GIT_TIME`](crate::changes::GIT_TIME); `Err` when git could not read it.
+pub fn inspect(copy: &WorkingCopy<'_>, env: &Env) -> Result<Inspected, Refusal> {
+    let git = Git::open(copy.project, env, Instant::now() + GIT_TIME)?;
+    git.look(copy)
+}
+
+/// Deletes the copy: unlocks it and lets git remove it, by force only when `force` (it has
+/// changes the owner saw) or when its folder is no longer the copy (git then only forgets its
+/// entry, and refuses a folder at its place that is not the copy); then deletes its branch only
+/// while it still points at its base. A copy git would not remove is locked again. Takes at most
+/// [`REMOVE_TIME`].
+pub fn remove(copy: &WorkingCopy<'_>, force: bool, env: &Env) -> Result<(), Refusal> {
+    let git = Git::open(copy.project, env, Instant::now() + REMOVE_TIME)?;
+    let exists = git.holds(copy.real);
+    let path = copy.real.as_os_str();
+    let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
+    let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
+    if force || !exists {
+        args.push("--force".into());
+    }
+    args.push(path.into());
+    if !matches!(git.run_os(&args, 4096), Ran::Ended(0, _)) {
+        if git.holds(copy.real) {
+            let _ = git.run_os(
+                &[
+                    "worktree".into(),
+                    "lock".into(),
+                    "--reason".into(),
+                    LOCK_REASON.into(),
+                    path.into(),
+                ],
+                4096,
+            );
+        }
+        return Err(Refusal::Failed);
+    }
+    let reference = format!("refs/heads/{}", copy.branch);
+    if !matches!(
+        git.run(&["update-ref", "-d", &reference, copy.base], 4096),
+        Ran::Ended(0, _)
+    ) && git.tip(&reference).as_deref() == Some(copy.base)
+    {
+        eprintln!(
+            "Relay deleted a working copy but could not delete its branch {}.",
+            copy.branch
+        );
+    }
+    Ok(())
+}
+
+/// Whether the folder `copy` is a working copy of the repository of the folder `project`: the
+/// copy's pointer and its record lead to each other ([`repository`]), and that record is one of
+/// the project's repository. Reads files only; runs no git.
+pub fn is_copy_of(copy: &Path, project: &Path) -> bool {
+    let common_of = |folder: &Path| match repository(folder) {
+        Repository::At { git_dir, common } => Some((
+            std::fs::canonicalize(git_dir).ok()?,
+            std::fs::canonicalize(common).ok()?,
+        )),
+        _ => None,
+    };
+    match (common_of(copy), common_of(project)) {
+        (Some((git_dir, copy_common)), Some((_, project_common))) => {
+            git_dir != copy_common && copy_common == project_common
+        }
+        _ => false,
+    }
+}
+
+/// Whether a line of a `.gitattributes` file names a filter driver: any of its words starts with
+/// `filter=` (a pattern that does is counted too, as `git grep` counts it below).
+fn names_filter(line: &str) -> bool {
+    line.split_whitespace()
+        .any(|word| word.starts_with("filter="))
+}
+
+/// The pattern [`names_filter`] is to `git grep -E`.
+const FILTER_PATTERN: &str = "(^|[[:space:]])filter=";
+
+/// The full id at the start of git's output, when it is one.
+fn full_id(out: &[u8]) -> Option<String> {
+    let id = String::from_utf8_lossy(out).trim().to_owned();
+    is_full_id(&id).then_some(id)
+}
+
+/// The first line of a commit's message from `git cat-file commit`: what follows the headers and
+/// the empty line after them; cut to [`MAX_SUBJECT_CHARS`] with "…".
+fn subject_of(object: &[u8]) -> String {
+    let text = String::from_utf8_lossy(object);
+    let message = text.split_once("\n\n").map(|(_, m)| m).unwrap_or_default();
+    let line = message.lines().next().unwrap_or_default().trim_end();
+    if line.chars().count() <= MAX_SUBJECT_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(MAX_SUBJECT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The entries of `git status --porcelain=v1 -z` and the first [`MAX_FILES_SHOWN`] of their
+/// paths: `XY path`, followed by the old path for a rename or a copy (one entry).
+fn status_entries(bytes: &[u8]) -> (usize, Vec<String>) {
+    let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    // What follows the last NUL is either nothing or an entry the cap cut.
+    fields.pop();
+    let mut count = 0;
+    let mut files = Vec::new();
+    let mut fields = fields.into_iter();
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        if entry[..2].iter().any(|c| matches!(c, b'R' | b'C')) {
+            let _old = fields.next();
+        }
+        count += 1;
+        if files.len() < MAX_FILES_SHOWN {
+            files.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        }
+    }
+    (count, files)
+}
+
+/// How one git call ended.
+enum Ran {
+    /// It ended by itself with this code, having printed this.
+    Ended(i32, Vec<u8>),
+    /// It printed more than was wanted: this much was kept, and it was ended.
+    Cut(Vec<u8>),
+    /// It could not start, or was ended by a signal.
+    Failed,
+    /// The operation's time ran out, and it was ended.
+    Late,
+}
+
+impl Ran {
+    /// The refusal for a call that did not end as wanted.
+    fn refusal(&self) -> Refusal {
+        match self {
+            Ran::Late => Refusal::TooLong,
+            _ => Refusal::Failed,
+        }
+    }
+}
+
+/// git on one repository, as every call here runs it (see the module): its git folder named
+/// outright, its work tree the project's folder, one deadline for the whole operation, and on
+/// each command line the settings that keep the owner's programs from running.
+struct Git {
+    exe: PathBuf,
+    env: Env,
+    /// The project's folder.
+    folder: PathBuf,
+    git_dir: PathBuf,
+    /// The repository's common folder, resolved.
+    common: PathBuf,
+    deadline: Instant,
+    /// `-c` settings every call gets.
+    guards: Vec<OsString>,
+}
+
+/// The settings every call gets, before the filter drivers are emptied.
+const GUARDS: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.attributesFile=/dev/null",
+    "gc.auto=0",
+    "submodule.recurse=false",
+];
+
+impl Git {
+    /// git on the repository of `folder` ([`repository`]), with `deadline` for the operation.
+    fn open(folder: &Path, env: &Env, deadline: Instant) -> Result<Git, Refusal> {
+        let (git_dir, common) = match repository(folder) {
+            Repository::At { git_dir, common } => (git_dir, common),
+            Repository::None | Repository::Hidden => return Err(Refusal::NotRepository),
+        };
+        let common = std::fs::canonicalize(&common).map_err(|_| Refusal::NotRepository)?;
+        let exe = find_executable(env, "git").ok_or(Refusal::NoGit)?;
+        let mut env = git_env(env, &exe);
+        // No system attributes file either (the global one is off on each command line).
+        env.insert("GIT_ATTR_NOSYSTEM".to_owned(), "1".to_owned());
+        let mut git = Git {
+            exe,
+            env,
+            folder: folder.to_path_buf(),
+            git_dir,
+            common,
+            deadline,
+            guards: Vec::new(),
+        };
+        for guard in GUARDS {
+            git.guards.push("-c".into());
+            git.guards.push((*guard).into());
+        }
+        git.empty_filters()?;
+        Ok(git)
+    }
+
+    /// Empties every filter driver the repository's configuration names, on each later command
+    /// line: a driver whose commands are empty runs nothing. A driver whose name cannot be
+    /// written as a setting is [`Refusal::Filters`].
+    fn empty_filters(&mut self) -> Result<(), Refusal> {
+        let names = match self.run(
+            &["config", "--name-only", "--get-regexp", "^filter\\."],
+            MAX_OBJECT,
+        ) {
+            Ran::Ended(0, out) => out,
+            // None named.
+            Ran::Ended(1, _) => return Ok(()),
+            other => return Err(other.refusal()),
+        };
+        let names = String::from_utf8(names).map_err(|_| Refusal::Filters)?;
+        let mut drivers: Vec<&str> = Vec::new();
+        for name in names.lines().filter(|name| !name.is_empty()) {
+            let driver = name
+                .strip_prefix("filter.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .map(|(driver, _)| driver)
+                .ok_or(Refusal::Filters)?;
+            if driver.is_empty() || driver.contains(['=', '\n', '\0']) {
+                return Err(Refusal::Filters);
+            }
+            if !drivers.contains(&driver) {
+                drivers.push(driver);
+            }
+        }
+        for driver in drivers {
+            for (key, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                self.guards.push("-c".into());
+                self.guards
+                    .push(format!("filter.{driver}.{key}={value}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The gates of a copy of `commit`: no submodules ([`Refusal::Submodules`]), and no filter
+    /// asked for by any `.gitattributes` of the commit, at any depth (macros included), or by the
+    /// repository's `info/attributes` ([`Refusal::Filters`]). The attributes files are found by
+    /// `git grep` on the commit with a pathspec, without listing the whole tree.
+    fn gates(&self, commit: &str) -> Result<(), Refusal> {
+        match self.run(
+            &["ls-tree", "--name-only", commit, "--", ".gitmodules"],
+            4096,
+        ) {
+            Ran::Ended(0, out) if out.iter().all(u8::is_ascii_whitespace) => {}
+            Ran::Ended(0, _) | Ran::Cut(_) => return Err(Refusal::Submodules),
+            other => return Err(other.refusal()),
+        }
+        match self.run(
+            &[
+                "grep",
+                "-l",
+                "-E",
+                "-e",
+                FILTER_PATTERN,
+                commit,
+                "--",
+                ".gitattributes",
+                ":(glob)**/.gitattributes",
+            ],
+            4096,
+        ) {
+            Ran::Ended(0, _) | Ran::Cut(_) => return Err(Refusal::Filters),
+            Ran::Ended(1, _) => {}
+            other => return Err(other.refusal()),
+        }
+        let info = self.common.join("info").join("attributes");
+        match std::fs::File::open(&info) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Refusal::Failed),
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_OBJECT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Refusal::Failed)?;
+                if bytes.len() > MAX_OBJECT {
+                    return Err(Refusal::Failed);
+                }
+                if String::from_utf8_lossy(&bytes).lines().any(names_filter) {
+                    return Err(Refusal::Filters);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The first of `<name>`, `<name>-2`, … `<name>-99` whose folder in `parent` and whose branch
+    /// `relay/<…>` do not exist yet: the folder and the branch.
+    fn free_name(&self, parent: &Path, name: &str) -> Result<(PathBuf, String), Refusal> {
+        for n in 1..=MAX_NAMES {
+            let candidate = if n == 1 {
+                name.to_owned()
+            } else {
+                format!("{name}-{n}")
+            };
+            let folder = parent.join(&candidate);
+            if std::fs::symlink_metadata(&folder).is_ok() {
+                continue;
+            }
+            let branch = format!("{BRANCH_PREFIX}{candidate}");
+            if self.has_ref(&format!("refs/heads/{branch}")) {
+                continue;
+            }
+            if Instant::now() >= self.deadline {
+                return Err(Refusal::TooLong);
+            }
+            return Ok((folder, branch));
+        }
+        Err(Refusal::Failed)
+    }
+
+    /// Whether `reference` exists (a failed read counts as existing, so it is never taken).
+    fn has_ref(&self, reference: &str) -> bool {
+        !matches!(
+            self.run(&["rev-parse", "--verify", "--quiet", reference], 256),
+            Ran::Ended(1, _)
+        )
+    }
+
+    /// The commit `reference` points at, when it can be read.
+    fn tip(&self, reference: &str) -> Option<String> {
+        match self.run(&["rev-parse", "--verify", "--quiet", reference], 256) {
+            Ran::Ended(0, out) => full_id(&out),
+            _ => None,
+        }
+    }
+
+    /// Whether the folder at `real` is still a working copy of this repository: it resolves to
+    /// itself, and its pointer and the repository's record lead to each other.
+    fn holds(&self, real: &Path) -> bool {
+        if std::fs::canonicalize(real).ok().as_deref() != Some(real) {
+            return false;
+        }
+        match repository(real) {
+            Repository::At { git_dir, common } => {
+                git_dir != common && std::fs::canonicalize(common).ok() == Some(self.common.clone())
+            }
+            _ => false,
+        }
+    }
+
+    /// [`inspect`] with this repository.
+    fn look(&self, copy: &WorkingCopy<'_>) -> Result<Inspected, Refusal> {
+        let exists = self.holds(copy.real);
+        let (status, head) = if exists {
+            let Repository::At { git_dir, .. } = repository(copy.real) else {
+                return Err(Refusal::Failed);
+            };
+            let inside = Git {
+                exe: self.exe.clone(),
+                env: self.env.clone(),
+                folder: copy.real.to_path_buf(),
+                git_dir,
+                common: self.common.clone(),
+                deadline: self.deadline,
+                guards: self.guards.clone(),
+            };
+            let status = match inside.run(
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                ],
+                MAX_LIST,
+            ) {
+                Ran::Ended(0, out) | Ran::Cut(out) => out,
+                other => return Err(other.refusal()),
+            };
+            (status, inside.tip("HEAD").unwrap_or_default())
+        } else {
+            (Vec::new(), String::new())
+        };
+        let tip = self.tip(&format!("refs/heads/{}", copy.branch));
+        let (changed, files) = status_entries(&status);
+        let mut hash = Sha256::new();
+        hash.update(if exists { b"1" } else { b"0" });
+        for part in [
+            head.as_bytes(),
+            tip.as_deref().unwrap_or_default().as_bytes(),
+        ] {
+            hash.update([0]);
+            hash.update(part);
+        }
+        hash.update([0]);
+        hash.update(&status);
+        let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Inspected {
+            exists,
+            changed,
+            files,
+            keeps_branch: tip.as_deref() != Some(copy.base),
+            fingerprint,
+        })
+    }
+
+    fn run(&self, args: &[&str], cap: usize) -> Ran {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.run_os(&args, cap)
+    }
+
+    /// Runs git with the guards and `args`, reads at most `cap` bytes of what it prints, and ends
+    /// it (and all it started) when it prints more or the deadline comes.
+    fn run_os(&self, args: &[OsString], cap: usize) -> Ran {
+        let Some(left) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Ran::Late;
+        };
+        let mut git_dir = OsString::from("--git-dir=");
+        git_dir.push(&self.git_dir);
+        let mut work_tree = OsString::from("--work-tree=");
+        work_tree.push(&self.folder);
+        let mut command = Command::new(&self.exe);
+        command
+            .arg(git_dir)
+            .arg(work_tree)
+            .arg("--no-pager")
+            .args(&self.guards)
+            .args(args)
+            .current_dir(&self.folder)
+            .env_clear()
+            .envs(&self.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // In a group of its own, so whatever git starts ends with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let Ok(mut child) = command.spawn() else {
+            return Ran::Failed;
+        };
+        let Some(pipe) = child.stdout.take() else {
+            end_group(&mut child);
+            return Ran::Failed;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.take(cap as u64 + 1).read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        let read = rx.recv_timeout(left).ok();
+        let cut = read.as_ref().is_some_and(|bytes| bytes.len() > cap);
+        if cut || read.is_none() {
+            end_group(&mut child);
+        }
+        let deadline = self.deadline;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    end_group(&mut child);
+                    break None;
+                }
+            }
+        };
+        let Some(mut bytes) = read else {
+            return Ran::Late;
+        };
+        if cut {
+            bytes.truncate(cap);
+            return Ran::Cut(bytes);
+        }
+        match status.and_then(|status| status.code()) {
+            Some(code) => Ran::Ended(code, bytes),
+            None if status.is_none() => Ran::Late,
+            None => Ran::Failed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_keeps_lowercase_letters_digits_and_single_dashes() {
+        assert_eq!(copy_name(Some("fix-the-login")), "fix-the-login");
+        assert_eq!(copy_name(Some("  Fix the LOGIN bug!! ")), "ix-the-bug");
+        assert_eq!(copy_name(Some("çok--güzel_iş")), "ok-g-zel-i");
+        assert_eq!(copy_name(Some("---")), "session");
+        assert_eq!(copy_name(Some("")), "session");
+        assert_eq!(copy_name(None), "session");
+        let long = "a".repeat(39) + "-bcd";
+        assert_eq!(copy_name(Some(&long)), "a".repeat(39));
+        assert_eq!(copy_name(Some(&"x".repeat(80))), "x".repeat(40));
+    }
+
+    #[test]
+    fn only_full_lowercase_ids_are_commits() {
+        assert!(is_full_id(&"a".repeat(40)));
+        assert!(is_full_id(&"0".repeat(64)));
+        assert!(!is_full_id(&"A".repeat(40)));
+        assert!(!is_full_id(&"a".repeat(39)));
+        assert!(!is_full_id("HEAD"));
+        assert!(!is_full_id(&format!("{}^", "a".repeat(39))));
+    }
+
+    #[test]
+    fn a_subject_is_the_first_line_of_the_message_cut_at_200() {
+        let object = b"tree 1\nparent 2\nauthor a\ncommitter c\n\nFirst line\n\nBody\n";
+        assert_eq!(subject_of(object), "First line");
+        let long = format!("tree 1\n\n{}\n", "é".repeat(300));
+        let cut = subject_of(long.as_bytes());
+        assert_eq!(cut.chars().count(), MAX_SUBJECT_CHARS);
+        assert!(cut.ends_with('…'));
+        assert_eq!(subject_of(b"tree 1\n\n"), "");
+    }
+
+    #[test]
+    fn filter_words_are_seen_in_patterns_and_macros_alike() {
+        assert!(names_filter("*.psd filter=lfs diff=lfs merge=lfs -text"));
+        assert!(names_filter("[attr]big\tfilter=lfs"));
+        assert!(names_filter("filter=x"));
+        assert!(!names_filter("*.txt text eol=lf"));
+        assert!(!names_filter("*.bin -filter !filter myfilter=x"));
+    }
+
+    #[test]
+    fn status_entries_count_renames_once_and_list_twenty() {
+        let (count, files) = status_entries(b" M a\0R  b\0old\0?? c\0");
+        assert_eq!(count, 3);
+        assert_eq!(files, ["a", "b", "c"]);
+        let many: Vec<u8> = (0..30)
+            .flat_map(|i| format!("?? f{i}\0").into_bytes())
+            .collect();
+        let (count, files) = status_entries(&many);
+        assert_eq!(count, 30);
+        assert_eq!(files.len(), MAX_FILES_SHOWN);
+    }
+}

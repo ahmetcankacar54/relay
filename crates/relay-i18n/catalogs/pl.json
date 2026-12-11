@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "Wybierz plik Claude Code CLI",
   "electronMain.selectTheCodexCliFile": "Wybierz plik Codex CLI",
   "electronMain.selectTheProjectFolder": "Wybierz folder projektu",
+  "electronMain.selectTheWorktreeFolder": "Wybierz folder na kopie robocze",
   "electronMain.sessionsRunning": "{count, plural, one {Pracuje # sesja agenta.} few {Pracują # sesje agenta.} many {Pracuje # sesji agenta.} other {Pracuje # sesji agenta.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# z nich czeka na zgodę lub odpowiedź, która przepadnie po zamknięciu.} few {# z nich czekają na zgodę lub odpowiedź, które przepadną po zamknięciu.} many {# z nich czeka na zgodę lub odpowiedź, które przepadną po zamknięciu.} other {# z nich czeka na zgodę lub odpowiedź, które przepadną po zamknięciu.}}",
   "electronMain.signInNotFinished": "Logowanie niedokończone",

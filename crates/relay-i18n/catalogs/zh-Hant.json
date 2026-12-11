@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "選擇 Claude Code CLI 檔案",
   "electronMain.selectTheCodexCliFile": "選擇 Codex CLI 檔案",
   "electronMain.selectTheProjectFolder": "選擇專案資料夾",
+  "electronMain.selectTheWorktreeFolder": "選擇工作副本所在的資料夾",
   "electronMain.sessionsRunning": "{count, plural, other {有 # 個代理工作階段正在工作。}}",
   "electronMain.sessionsWaitingLost": "{count, plural, other {其中 # 個正在等待核准或回答，結束後將會遺失。}}",
   "electronMain.signInNotFinished": "登入未完成",

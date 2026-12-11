@@ -18,13 +18,13 @@ use rusqlite::{
 
 use crate::model::{
     AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
-    Project, Thread, ThreadState, TurnOptions, new_id,
+    Project, Thread, ThreadState, ThreadWorktree, TurnOptions, new_id,
 };
 use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -39,6 +39,7 @@ const MIGRATIONS: &[Migration] = &[
     (7, migrate_v7),
     (8, migrate_v8),
     (9, migrate_v9),
+    (10, migrate_v10),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +106,19 @@ pub struct OrphanSweep {
     pub rows: usize,
     /// Files under the attachments folder with no row.
     pub files: usize,
+}
+
+/// The working copy a new thread runs in ([`Store::create_thread_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorktree {
+    /// Its folder, as Relay made it.
+    pub path: String,
+    /// `relay/<name>`.
+    pub branch: String,
+    /// The full id of the commit it started from.
+    pub base: String,
+    /// Where its folder resolved once made, every link followed.
+    pub real_path: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -555,6 +569,68 @@ impl Store {
         })
     }
 
+    /// [`Store::create_thread`] for a thread that runs in the working copy `worktree` Relay just
+    /// made for it, kept with the thread in the same step.
+    pub fn create_thread_in(
+        &self,
+        new_thread: NewThread,
+        worktree: &NewWorktree,
+    ) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let mut thread = insert_thread_tx(tx, (now, now), new_thread, false)?;
+            tx.execute(
+                "UPDATE threads SET worktree_path = ?2, worktree_branch = ?3, worktree_base = ?4,
+                        worktree_removed = 0, worktree_real_path = ?5
+                 WHERE id = ?1",
+                params![
+                    thread.id,
+                    worktree.path,
+                    worktree.branch,
+                    worktree.base,
+                    worktree.real_path
+                ],
+            )?;
+            thread.worktree = Some(ThreadWorktree {
+                path: worktree.path.clone(),
+                branch: worktree.branch.clone(),
+                base: worktree.base.clone(),
+                removed: false,
+            });
+            Ok(thread)
+        })
+    }
+
+    /// Where thread `id`'s working copy resolved when it was made (every link followed); `None`
+    /// for a thread without one. Never sent: a turn's check compares against it.
+    pub fn worktree_real_path(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT worktree_real_path FROM threads WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Marks thread `id`'s working copy as deleted ([`ThreadWorktree::removed`]); nothing else of
+    /// the thread changes. [`Store::save_thread`] never changes its working copy.
+    pub fn set_worktree_removed(&self, id: &str) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET worktree_removed = 1
+                 WHERE id = ?1 AND worktree_path IS NOT NULL",
+                [id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
     /// The thread that carries the conversation `native_id` of `agent` (of `account_id` for an
     /// agent with accounts), if one does.
     pub fn thread_for_native(
@@ -659,7 +735,8 @@ impl Store {
                 "SELECT id, project_id, agent, account_id, account_name, native_id,
                         title, model, effort, access, state, unread, pinned, archived,
                         error_json, turn, created_at, updated_at, not_for_phones,
-                        background_commands, continue_at
+                        background_commands, continue_at, worktree_path, worktree_branch,
+                        worktree_base, worktree_removed
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -956,6 +1033,7 @@ fn insert_thread_tx(
         not_for_phones,
         background_commands: 0,
         continue_at: None,
+        worktree: None,
     };
     tx.execute(
         "INSERT INTO threads (
@@ -2112,6 +2190,31 @@ fn migrate_v9(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 10: a thread may run in a working copy Relay made for it: its folder as made
+/// (`worktree_path`), its branch and base commit, whether Relay deleted it (`worktree_removed`),
+/// and where its folder resolved once made (`worktree_real_path`, never sent). No earlier thread
+/// has one; every row is kept.
+fn migrate_v10(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("worktree_path", "TEXT"),
+        ("worktree_branch", "TEXT"),
+        ("worktree_base", "TEXT"),
+        ("worktree_removed", "INTEGER NOT NULL DEFAULT 0"),
+        ("worktree_real_path", "TEXT"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
 /// folder.
 pub fn real_folder(path: &Path) -> Option<String> {
@@ -2443,7 +2546,8 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
         "SELECT id, project_id, agent, account_id, account_name, native_id,
                 title, model, effort, access, state, unread, pinned, archived,
                 error_json, turn, created_at, updated_at, not_for_phones,
-                background_commands, continue_at
+                background_commands, continue_at, worktree_path, worktree_branch,
+                worktree_base, worktree_removed
          FROM threads
          WHERE id = ?1",
     )?;
@@ -2469,6 +2573,16 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?;
+    // A thread has a working copy when its folder is kept; the other three come with it.
+    let worktree = match row.get::<_, Option<String>>(21)? {
+        Some(path) => Some(ThreadWorktree {
+            path,
+            branch: row.get::<_, Option<String>>(22)?.unwrap_or_default(),
+            base: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            removed: row.get(24)?,
+        }),
+        None => None,
+    };
 
     Ok(Thread {
         id: row.get(0)?,
@@ -2492,6 +2606,7 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         not_for_phones: row.get(18)?,
         background_commands: u32::try_from(row.get::<_, i64>(19)?.max(0)).unwrap_or(u32::MAX),
         continue_at: row.get(20)?,
+        worktree,
     })
 }
 

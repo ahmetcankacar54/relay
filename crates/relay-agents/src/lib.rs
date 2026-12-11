@@ -23,3 +23,4 @@ pub mod provider;
 pub mod providers;
 pub mod search;
 pub mod store;
+pub mod worktrees;

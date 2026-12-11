@@ -950,6 +950,7 @@ export default {
   "electronMain.selectTheClaudeCodeCliFile": "选择 Claude Code CLI 文件",
   "electronMain.selectTheCodexCliFile": "选择 Codex CLI 文件",
   "electronMain.selectTheProjectFolder": "选择项目文件夹",
+  "electronMain.selectTheWorktreeFolder": "选择工作副本所在的文件夹",
   "electronMain.sessionsRunning": "{count} 个智能体会话正在工作。",
   "electronMain.sessionsWaitingLost": "其中 {count} 个正在等待批准或回答，退出后将会丢失。",
   "electronMain.signInNotFinished": "登录未完成",

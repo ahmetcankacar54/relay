@@ -1165,10 +1165,14 @@ pub struct SessionSettings {
     pub keep_awake: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_paths: Option<SessionCliPaths>,
+    /// The folder the owner chose for sessions' working copies; missing means
+    /// `<home>/Relay Worktrees`. Like the CLI paths, only the Sessions settings' own calls set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<String>,
 }
 
-/// What `updateSettings` may change of [`SessionSettings`]: everything but the CLI paths, which
-/// only the Sessions settings' own calls set (after checking the file).
+/// What `updateSettings` may change of [`SessionSettings`]: everything but the CLI paths and the
+/// working copies folder, which only the Sessions settings' own calls set (after checking them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSettingsPatch {

@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "Claude-Code-CLI-Datei auswählen",
   "electronMain.selectTheCodexCliFile": "Codex-CLI-Datei auswählen",
   "electronMain.selectTheProjectFolder": "Projektordner auswählen",
+  "electronMain.selectTheWorktreeFolder": "Ordner für Arbeitskopien auswählen",
   "electronMain.sessionsRunning": "{count, plural, one {# Agent-Sitzung arbeitet.} other {# Agent-Sitzungen arbeiten.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# davon wartet auf eine Freigabe oder eine Antwort, die beim Beenden verloren geht.} other {# davon warten auf eine Freigabe oder eine Antwort, die beim Beenden verloren gehen.}}",
   "electronMain.signInNotFinished": "Anmeldung nicht abgeschlossen",

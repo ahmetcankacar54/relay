@@ -21,6 +21,26 @@ pub fn keep_cli_paths(before: &RelaySettings, next: &mut RelaySettings) {
     }
 }
 
+/// `next` (the settings after a patch) with the working copies folder `before` kept, as
+/// [`keep_cli_paths`] keeps the CLI paths: a patch can neither set nor drop it. Only the Sessions
+/// settings' own calls, which check the folder, set it.
+pub fn keep_worktree_folder(before: &RelaySettings, next: &mut RelaySettings) {
+    let kept = before
+        .sessions
+        .as_ref()
+        .and_then(|s| s.worktree_folder.clone());
+    match next.sessions.as_mut() {
+        Some(sessions) => sessions.worktree_folder = kept,
+        None if kept.is_some() => {
+            next.sessions = Some(SessionSettings {
+                worktree_folder: kept,
+                ..SessionSettings::default()
+            });
+        }
+        None => {}
+    }
+}
+
 /// `Required<SessionNotifySettings>`: every session event with its choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +61,9 @@ pub struct SessionChoices {
     pub notification_titles: bool,
     pub keep_awake: bool,
     pub cli_paths: SessionCliPaths,
+    /// The working copies folder the owner chose; `None` for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<String>,
 }
 
 /// A notification when a session needs the owner (an approval, an answer) or fails, none when it
@@ -63,6 +86,7 @@ pub fn default_session_settings() -> SessionChoices {
         notification_titles: true,
         keep_awake: true,
         cli_paths: SessionCliPaths::default(),
+        worktree_folder: None,
     }
 }
 
@@ -88,5 +112,6 @@ pub fn session_settings(sessions: Option<&SessionSettings>) -> SessionChoices {
             codex: path(cli_paths.codex),
             antigravity: path(cli_paths.antigravity),
         },
+        worktree_folder: path(s.worktree_folder.clone()),
     }
 }

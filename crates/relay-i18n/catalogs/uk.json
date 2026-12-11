@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "Виберіть файл Claude Code CLI",
   "electronMain.selectTheCodexCliFile": "Виберіть файл Codex CLI",
   "electronMain.selectTheProjectFolder": "Виберіть папку проєкту",
+  "electronMain.selectTheWorktreeFolder": "Виберіть папку для робочих копій",
   "electronMain.sessionsRunning": "{count, plural, one {Працює # сеанс агента.} few {Працюють # сеанси агента.} many {Працює # сеансів агента.} other {Працює # сеансу агента.}}",
   "electronMain.sessionsWaitingLost": "{count, plural, one {# з них чекає на дозвіл або відповідь, і після виходу це зникне.} few {# з них чекають на дозвіл або відповідь, і після виходу це зникне.} many {# з них чекають на дозвіл або відповідь, і після виходу це зникне.} other {# з них чекають на дозвіл або відповідь, і після виходу це зникне.}}",
   "electronMain.signInNotFinished": "Вхід не завершено",

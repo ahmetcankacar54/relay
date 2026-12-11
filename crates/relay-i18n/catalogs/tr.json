@@ -942,6 +942,7 @@
   "electronMain.selectTheClaudeCodeCliFile": "Claude Code CLI dosyasını seç",
   "electronMain.selectTheCodexCliFile": "Codex CLI dosyasını seç",
   "electronMain.selectTheProjectFolder": "Proje klasörünü seç",
+  "electronMain.selectTheWorktreeFolder": "Çalışma kopyaları için klasörü seç",
   "electronMain.sessionsRunning": "{count} ajan oturumu çalışıyor.",
   "electronMain.sessionsWaitingLost": "Bunlardan {count} tanesi bir onay ya da yanıt bekliyor; çıkınca bu bekleyenler kaybolur.",
   "electronMain.signInNotFinished": "Giriş tamamlanamadı",
