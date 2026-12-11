@@ -1,11 +1,17 @@
 import { FileDiff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
+import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 
-/** How many files the last answer lists, once there is one to count. */
+/** How many files the last answer lists, once there is one to count; none once the thread's
+ * working copy was deleted (that answer was of a folder that is gone). */
 function useChangedFileCount(threadId: string): number | undefined {
   return useSessions((s) => {
+    const thread =
+      s.threads.find((candidate) => candidate.id === threadId) ??
+      (s.openThread?.id === threadId ? s.openThread.thread : undefined);
+    if (worktreeDeleted(thread)) return undefined;
     const result = s.changes[threadId]?.result;
     if (!result || !result.repository || result.hidden) return undefined;
     return result.files.length;

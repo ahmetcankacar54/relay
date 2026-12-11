@@ -877,6 +877,33 @@ test("delete dialog: with changes it lists them and says how many more; Delete c
   }
 });
 
+test("once the copy is deleted, Changes says so instead of showing the deleted copy's last diff, and the header counts no files", async () => {
+  const page = await mountPage();
+  try {
+    await page.openThread(DEMO_WORKTREE_THREAD);
+    await page.click(page.slot("changes-button")!);
+    await page.settle();
+    assert.ok(page.slot("changes-panel"), "the panel is open");
+    assert.equal(page.slot("changes-worktree-deleted"), undefined);
+
+    await page.openHeaderMenu();
+    await page.choose("Delete working copy…");
+    await page.settle();
+    await page.click(page.slot("delete-worktree-confirm")!);
+    await page.settle();
+
+    assert.equal(
+      textOf(page.slot("changes-worktree-deleted")).trim(),
+      "This session’s working copy was deleted.",
+    );
+    assert.equal(page.slot("changes-failed"), undefined);
+    assert.equal(page.slot("changes-file"), undefined);
+    assert.equal(page.slot("changes-count"), undefined);
+  } finally {
+    await page.unmount();
+  }
+});
+
 test("delete dialog: a folder already gone says Relay forgets it", async () => {
   const page = await deletePage({
     inspect: [{ ...SEEDED, exists: false, changed: 0, files: [] }],

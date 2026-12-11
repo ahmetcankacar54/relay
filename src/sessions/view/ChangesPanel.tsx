@@ -14,6 +14,7 @@ import {
   useThreadComments,
 } from "../lib/comment-store";
 import { commentFiles, rangeText, type CommentFile } from "../lib/comments";
+import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import {
   RepositoryChanges,
@@ -263,18 +264,35 @@ export function ChangesPanel({
       : undefined;
   });
 
+  // A working copy Relay deleted has nothing left to show: never the last answer from before it.
+  const copyDeleted = useSessions((s) =>
+    worktreeDeleted(
+      s.threads.find((candidate) => candidate.id === threadId) ??
+        (s.openThread?.id === threadId ? s.openThread.thread : undefined),
+    ),
+  );
   const result = entry?.result;
   const comments = usePanelComments(threadId, result);
 
   const loading =
-    !entry || entry.status === "idle" || entry.status === "loading";
-  const failed = entry?.status === "failed";
+    !copyDeleted &&
+    (!entry || entry.status === "idle" || entry.status === "loading");
+  const failed = !copyDeleted && entry?.status === "failed";
   const refresh = () => {
     store.loadChanges(threadId).catch(() => {});
   };
 
   let body;
-  if (!result) {
+  if (copyDeleted) {
+    body = (
+      <p
+        data-slot="changes-worktree-deleted"
+        className="text-xs text-muted-foreground"
+      >
+        {t("sessions.engine.worktreeDeleted")}
+      </p>
+    );
+  } else if (!result) {
     body = failed ? null : <SkeletonRows />;
   } else if (!result.repository) {
     body = (
