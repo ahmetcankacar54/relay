@@ -355,8 +355,10 @@ impl Engine {
         if fresh.fingerprint != fingerprint {
             return Err(invalid(COPY_CHANGED_TEXT));
         }
-        // By force only over the changes the owner saw: the fingerprint says they are these.
-        worktrees::remove(&copy, fresh.changed > 0, env).map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        // By force only over the changes the owner saw, and the branch kept or deleted as they were
+        // told: the fingerprint says both are as shown.
+        worktrees::remove(&copy, fresh.changed > 0, fresh.keeps_branch, env)
+            .map_err(|_| invalid(NOT_DELETED_TEXT))?;
         let saved = {
             let mut core = self.lock_core();
             let saved = core

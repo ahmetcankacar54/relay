@@ -190,12 +190,13 @@ pub struct Plan<'a> {
     pub allowed: &'a dyn Fn(&Path) -> bool,
 }
 
-/// A copy's name from the page's hint: only `[a-z0-9-]` kept (any other character becomes "-"),
-/// a run of "-" made one, none at either end, at most [`MAX_NAME_CHARS`]; "session" when nothing
-/// is left.
+/// A copy's name from the page's hint: ASCII letters in lower case, then only `[a-z0-9-]` kept
+/// (any other character becomes "-"), a run of "-" made one, none at either end, at most
+/// [`MAX_NAME_CHARS`]; "session" when nothing is left.
 pub fn copy_name(hint: Option<&str>) -> String {
     let mut name = String::new();
     for c in hint.unwrap_or_default().chars() {
+        let c = c.to_ascii_lowercase();
         let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
             c
         } else {
@@ -368,10 +369,16 @@ pub fn inspect(copy: &WorkingCopy<'_>, env: &Env) -> Result<Inspected, Refusal> 
 
 /// Deletes the copy: unlocks it and lets git remove it, by force only when `force` (it has
 /// changes the owner saw) or when its folder is no longer the copy (git then only forgets its
-/// entry, and refuses a folder at its place that is not the copy); then deletes its branch only
-/// while it still points at its base. A copy git would not remove is locked again. Takes at most
+/// entry, and refuses a folder at its place that is not the copy); then, unless `keep_branch`
+/// (what the owner was shown: [`Inspected::keeps_branch`]), deletes its branch only while it
+/// still points at its base. A copy git would not remove is locked again. Takes at most
 /// [`REMOVE_TIME`].
-pub fn remove(copy: &WorkingCopy<'_>, force: bool, env: &Env) -> Result<(), Refusal> {
+pub fn remove(
+    copy: &WorkingCopy<'_>,
+    force: bool,
+    keep_branch: bool,
+    env: &Env,
+) -> Result<(), Refusal> {
     let git = Git::open(copy.project, env, Instant::now() + REMOVE_TIME)?;
     let exists = git.holds(copy.real);
     let path = copy.real.as_os_str();
@@ -395,6 +402,9 @@ pub fn remove(copy: &WorkingCopy<'_>, force: bool, env: &Env) -> Result<(), Refu
             );
         }
         return Err(Refusal::Failed);
+    }
+    if keep_branch {
+        return Ok(());
     }
     let reference = format!("refs/heads/{}", copy.branch);
     if !matches!(
@@ -741,10 +751,15 @@ impl Git {
         } else {
             (Vec::new(), String::new())
         };
-        let tip = self.tip(&format!("refs/heads/{}", copy.branch));
+        let reference = format!("refs/heads/{}", copy.branch);
+        let tip = self.tip(&reference);
+        // Another working copy of the repository on this branch keeps it: deleting it would leave
+        // that copy on a branch that is gone.
+        let elsewhere = self.checked_out_elsewhere(&reference, copy.real);
         let (changed, files) = status_entries(&status);
         let mut hash = Sha256::new();
         hash.update(if exists { b"1" } else { b"0" });
+        hash.update(if elsewhere { b"e" } else { b"-" });
         for part in [
             head.as_bytes(),
             tip.as_deref().unwrap_or_default().as_bytes(),
@@ -759,9 +774,34 @@ impl Git {
             exists,
             changed,
             files,
-            keeps_branch: tip.as_deref() != Some(copy.base),
+            keeps_branch: elsewhere || tip.as_deref() != Some(copy.base),
             fingerprint,
         })
+    }
+
+    /// Whether a working copy of this repository other than the one at `except` has `reference`
+    /// checked out, as `git worktree list` says; a list git could not give counts as yes, so the
+    /// branch is kept.
+    fn checked_out_elsewhere(&self, reference: &str, except: &Path) -> bool {
+        let out = match self.run(&["worktree", "list", "--porcelain", "-z"], MAX_LIST) {
+            Ran::Ended(0, out) => out,
+            _ => return true,
+        };
+        let ours = |listed: &Path| {
+            listed == except || std::fs::canonicalize(listed).ok().as_deref() == Some(except)
+        };
+        let mut current: Option<PathBuf> = None;
+        for field in out.split(|b| *b == 0) {
+            let field = String::from_utf8_lossy(field);
+            if let Some(path) = field.strip_prefix("worktree ") {
+                current = Some(PathBuf::from(path));
+            } else if field.strip_prefix("branch ") == Some(reference)
+                && !current.as_deref().is_some_and(ours)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn run(&self, args: &[&str], cap: usize) -> Ran {
@@ -855,7 +895,10 @@ mod tests {
     #[test]
     fn a_name_keeps_lowercase_letters_digits_and_single_dashes() {
         assert_eq!(copy_name(Some("fix-the-login")), "fix-the-login");
-        assert_eq!(copy_name(Some("  Fix the LOGIN bug!! ")), "ix-the-bug");
+        assert_eq!(
+            copy_name(Some("  Fix the LOGIN bug!! ")),
+            "fix-the-login-bug"
+        );
         assert_eq!(copy_name(Some("çok--güzel_iş")), "ok-g-zel-i");
         assert_eq!(copy_name(Some("---")), "session");
         assert_eq!(copy_name(Some("")), "session");

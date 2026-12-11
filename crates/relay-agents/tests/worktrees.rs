@@ -512,13 +512,13 @@ fn a_copy_is_made_locked_on_its_own_branch_at_the_base_and_its_name_is_made_uniq
     let copy = first.worktree.clone().unwrap();
     assert_eq!(
         PathBuf::from(&copy.path),
-        s.copies.join("app").join("ix-the-login")
+        s.copies.join("app").join("fix-the-login")
     );
-    assert_eq!(copy.branch, "relay/ix-the-login");
+    assert_eq!(copy.branch, "relay/fix-the-login");
     assert_eq!(copy.base, base);
     assert!(!copy.removed);
     assert_eq!(
-        s.branch_tip(&folder, "relay/ix-the-login").as_deref(),
+        s.branch_tip(&folder, "relay/fix-the-login").as_deref(),
         Some(base.as_str())
     );
     assert_eq!(s.head(Path::new(&copy.path)), base);
@@ -542,12 +542,12 @@ fn a_copy_is_made_locked_on_its_own_branch_at_the_base_and_its_name_is_made_uniq
         json!({ "path": copy.path, "branch": copy.branch, "base": base })
     );
 
-    // The same name again, and one with nothing left of it.
+    // The same name again (twice, the second time in capitals), and one with nothing left of it.
     let second = s.create(&project, &base, "fix-the-login").unwrap();
     let second = second.worktree.unwrap();
-    assert_eq!(second.branch, "relay/fix-the-login");
-    let third = s.create(&project, &base, "ix-the-login").unwrap();
-    assert_eq!(third.worktree.unwrap().branch, "relay/ix-the-login-2");
+    assert_eq!(second.branch, "relay/fix-the-login-2");
+    let third = s.create(&project, &base, "FIX THE LOGIN").unwrap();
+    assert_eq!(third.worktree.unwrap().branch, "relay/fix-the-login-3");
     let fourth = s.create(&project, &base, "!!!").unwrap();
     assert_eq!(fourth.worktree.unwrap().branch, "relay/session");
 }
@@ -933,6 +933,43 @@ fn a_clean_copy_is_deleted_with_its_branch_only_while_the_branch_is_at_its_base(
         .unwrap();
     assert!(!Path::new(&kept.path).exists());
     assert_eq!(s.branch_tip(&folder, &kept.branch), Some(tip));
+}
+
+#[test]
+fn a_branch_another_working_copy_has_checked_out_is_kept() {
+    let s = Setup::new();
+    let (folder, _project, thread) = s.with_copy("app");
+    let copy = thread.worktree.clone().unwrap();
+    let base = s.head(&folder);
+    // The copy moves to a branch of its own, and the project's folder takes the copy's branch,
+    // still at the base.
+    s.git(
+        Path::new(&copy.path),
+        &["checkout", "-q", "-b", "elsewhere"],
+    );
+    let before = s.inspect(&thread.id).unwrap();
+    assert_eq!(before["keepsBranch"], false);
+    s.git(&folder, &["checkout", "-q", &copy.branch]);
+
+    // What the owner saw no longer holds: nothing is deleted.
+    refused(
+        s.remove(&thread.id, before["fingerprint"].as_str().unwrap()),
+        ApiCode::Invalid,
+        COPY_CHANGED_TEXT,
+    );
+    assert!(Path::new(&copy.path).exists());
+
+    // Looked at again, the branch stays, and it does.
+    let found = s.inspect(&thread.id).unwrap();
+    assert_eq!(found["keepsBranch"], true);
+    s.remove(&thread.id, found["fingerprint"].as_str().unwrap())
+        .unwrap();
+    assert!(!Path::new(&copy.path).exists());
+    assert_eq!(s.branch_tip(&folder, &copy.branch), Some(base));
+    assert_eq!(
+        s.git(&folder, &["symbolic-ref", "--short", "HEAD"]),
+        copy.branch
+    );
 }
 
 #[test]
