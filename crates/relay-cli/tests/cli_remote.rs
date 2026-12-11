@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use relay_cli::remote::{
     AccountChoice, Config, Incoming, PAIR_TTL_MS, Remote, RemoteFiles, Reply, Turn, TurnRunner,
-    host_allowed,
+    host_allowed, real_root,
 };
 use relay_cli::remote_server::serve;
 use serde_json::{Value, json};
@@ -59,7 +59,9 @@ struct Rig {
 
 fn rig(accounts: Vec<AccountChoice>) -> Rig {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    // Resolved as `relay remote start` resolves its roots: on Windows a plain `canonicalize`
+    // keeps the `\\?\` prefix, which the server's folder check would never match.
+    let base = real_root(temp.path()).unwrap();
     let root = base.join("projects");
     std::fs::create_dir_all(root.join("app/deep")).unwrap();
     std::fs::create_dir_all(root.join(".hidden")).unwrap();
@@ -608,7 +610,7 @@ fn a_turn_that_ends_by_itself_is_told_without_its_text_and_a_stopped_one_is_not(
 #[test]
 fn a_tailnet_name_is_answered_only_for_the_device_that_paired_through_it() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = real_root(temp.path()).unwrap();
     let files = RemoteFiles {
         dir: base.join("remote"),
     };
@@ -699,7 +701,7 @@ fn limits_are_read_once_a_minute_at_most() {
         }
     }
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = real_root(temp.path()).unwrap();
     let files = RemoteFiles {
         dir: base.join("remote"),
     };
@@ -818,7 +820,7 @@ struct RichRig {
 
 fn rich() -> RichRig {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = real_root(temp.path()).unwrap();
     let root = base.join("projects");
     std::fs::create_dir_all(root.join("app")).unwrap();
     // SAFETY: the one test that reads it sets it first and no other thread uses it.
@@ -1204,7 +1206,7 @@ fn codex_and_antigravity_conversations_in_an_open_folder_are_listed_read_and_con
         }
     }
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = real_root(temp.path()).unwrap();
     let root = base.join("projects");
     std::fs::create_dir_all(root.join("app")).unwrap();
     let files = RemoteFiles {
