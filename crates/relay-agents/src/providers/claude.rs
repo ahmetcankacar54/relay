@@ -2601,8 +2601,6 @@ fn open_transcript(
     root: &Path,
     file: &Path,
 ) -> Result<std::fs::File, relay_core::sessions::SessionError> {
-    use relay_core::sessions::SessionError;
-
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2615,7 +2613,7 @@ fn open_transcript(
         Ok(opened) => opened,
         #[cfg(unix)]
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(SessionError::SymbolicLink);
+            return Err(relay_core::sessions::SessionError::SymbolicLink);
         }
         Err(err) => return Err(err.into()),
     };

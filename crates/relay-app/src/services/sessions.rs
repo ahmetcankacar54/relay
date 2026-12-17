@@ -2602,6 +2602,7 @@ mod tests {
     }
 
     /// The engine of a test, with the fake providers.
+    #[cfg(unix)]
     fn test_engine(dir: &Path) -> Arc<Engine> {
         let source = ProviderSource::new(Env::new(), no_accounts(), None);
         open_engine_from(
