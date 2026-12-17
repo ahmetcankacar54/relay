@@ -22,12 +22,17 @@ path = "src/main.rs"
 relay-core = { path = "../relay-core" }
 relay-gateway = { path = "../relay-gateway" }
 async-trait = "0.1.92"
+base64 = "0.23.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 relay-i18n = { path = "../relay-i18n" }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-std", "io-util", "time", "sync", "macros"] }
+sha2 = "0.11.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-std", "io-util", "net", "time", "sync", "macros"] }
 unicode-normalization = "0.1.26"
 uuid = { version = "1.26.1", features = ["v4"] }
 
