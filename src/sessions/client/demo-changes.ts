@@ -189,6 +189,12 @@ function answer(files: CannedFile[], truncated: boolean): Changes {
   };
 }
 
+/** What `git diff` shows for the files a thread's edit steps changed, as a repository's answer: a
+ * working copy's Changes (a copy is always a repository). */
+export function demoEditChanges(edits: readonly FileDiff[]): Changes {
+  return answer(editedFiles(edits), false);
+}
+
 /** The demo engine's answer for one thread; `edits` are the diffs its steps carry, in order. */
 export function demoChanges({
   threadId,

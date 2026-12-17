@@ -20,6 +20,7 @@ import {
 import { useI18n, type T } from "@/data/i18n";
 import { macWording } from "@/data/platform";
 import { cn } from "@/lib/utils";
+import { canOfferCommit } from "../lib/commit";
 import { continueCommand } from "../lib/continue-command";
 import { engineText } from "../lib/engine-text";
 import {
@@ -28,6 +29,7 @@ import {
   paletteFolderEntries,
   paletteSessions,
 } from "../lib/palette";
+import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import { useReturnFocus } from "./useReturnFocus";
 import { useRowActions } from "./useRowActions";
@@ -115,6 +117,9 @@ export function CommandPalette({
   const openThread = useSessions((s) => s.openThread);
   const changesOpen = useSessions((s) =>
     s.openThreadId ? s.changesOpen[s.openThreadId] === true : false,
+  );
+  const changesRead = useSessions((s) =>
+    s.openThreadId ? s.changes[s.openThreadId] : undefined,
   );
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -235,6 +240,18 @@ export function CommandPalette({
           : t("sessions.palette.showChanges"),
         { run: () => store.setChangesOpen(thread.id, !changesOpen) },
       );
+      // A commit from the thread's Changes, unless what Changes last read rules it out.
+      const read = changesRead?.stale ? undefined : changesRead?.result;
+      if (
+        client.desktop === true &&
+        !worktreeDeleted(thread) &&
+        (read === undefined || canOfferCommit(read))
+      ) {
+        label("commit", t("sessions.commit.open"), {
+          movesFocus: true,
+          run: () => store.askCommit(thread.id),
+        });
+      }
     }
     const openFolder = client.openFolder?.bind(client);
     if (thread && project && openFolder) {
@@ -319,6 +336,7 @@ export function CommandPalette({
     thread,
     project,
     changesOpen,
+    changesRead,
     client,
     query,
     untitled,

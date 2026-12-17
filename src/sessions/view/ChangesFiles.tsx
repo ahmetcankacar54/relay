@@ -102,7 +102,13 @@ export function ChangeStatusMark({
 }
 
 /** A path with its folder muted and its name kept: a long path loses its folder first. */
-function PathLabel({ path, tooltip }: { path: string; tooltip?: string }) {
+export function PathLabel({
+  path,
+  tooltip,
+}: {
+  path: string;
+  tooltip?: string;
+}) {
   const { folder, name } = splitPath(path);
   return (
     <span
@@ -151,15 +157,15 @@ function revealBehavior(): ScrollBehavior {
 }
 
 /**
- * Which blocks are open (the first five unless the owner chose otherwise) and show all their
- * lines, and scrolling to one.
+ * Which blocks are open (the first `openFirst`, five by default, unless the owner chose otherwise)
+ * and show all their lines, and scrolling to one.
  */
-function useBlocks() {
+export function useBlocks(openFirst = OPEN_BLOCKS) {
   const [chosen, setChosen] = useState<Record<string, boolean>>({});
   const [full, setFull] = useState<Record<string, boolean>>({});
   const triggers = useRef(new Map<string, HTMLElement>());
   const isOpen = (key: string, index: number) =>
-    chosen[key] ?? index < OPEN_BLOCKS;
+    chosen[key] ?? index < openFirst;
   const setOpen = (key: string, open: boolean) =>
     setChosen((prev) => ({ ...prev, [key]: open }));
   const isFull = (key: string) => full[key] === true;
@@ -183,7 +189,8 @@ function useBlocks() {
   return { isOpen, setOpen, isFull, showAll, triggerRef, reveal };
 }
 
-function FileBlock({
+/** One file's diff, folded to its header line, which opens and closes it. */
+export function FileBlock({
   path,
   tooltip,
   counts,

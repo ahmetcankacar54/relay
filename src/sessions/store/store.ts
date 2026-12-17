@@ -5,6 +5,8 @@ import type {
   AgentInfo,
   ApprovalChoice,
   Changes,
+  CommitPreview,
+  CommitResult,
   Cursor,
   Item,
   Limits,
@@ -121,6 +123,12 @@ export interface SessionsState {
    * lives, never stored.
    */
   notPassedOn: Record<string, true>;
+  /** The last commit made from the open thread's Changes (R4h), until it is dismissed or another
+   * thread opens. */
+  committed?: { threadId: string; short: string; branch?: string };
+  /** The palette asked the thread's Changes panel to open the commit dialog; `key` is new for each
+   * ask. */
+  commitAsk?: { threadId: string; key: number };
 }
 
 export interface SessionsStoreOptions {
@@ -227,6 +235,29 @@ export interface SessionsStore {
   removeQueued(threadId: string, messageId: string): Promise<void>;
   loadModels(agent: Agent, accountId?: string): Promise<Model[]>;
   loadAccounts(agent: Agent): Promise<AccountInfo[]>;
+  /** What a commit from the thread's folder would hold (`commit.preview`); desktop only. */
+  previewCommit(threadId: string): Promise<CommitPreview>;
+  /** Stages or unstages `paths` when the folder is as the preview that gave `fingerprint` showed
+   * it (`commit.stage`); answers the preview read again. Desktop only. */
+  stageCommit(
+    threadId: string,
+    paths: string[],
+    staged: boolean,
+    fingerprint: string,
+  ): Promise<CommitPreview>;
+  /** Commits what is staged with `message` as typed (`commit.apply`); Changes read again at once
+   * and the panel says what was committed. Desktop only. */
+  applyCommit(
+    threadId: string,
+    message: string,
+    fingerprint: string,
+  ): Promise<CommitResult>;
+  /** The owner dismissed the line that says what was committed. */
+  dismissCommitted(): void;
+  /** Opens the thread's Changes panel and asks it to open the commit dialog (the palette). */
+  askCommit(threadId: string): void;
+  /** The Changes panel took the ask that `key` names. */
+  commitAsked(key: number): void;
   /** Asks for a thread's changes; a call while one runs joins it. */
   loadChanges(threadId: string): Promise<Changes>;
   /** Opens or closes a thread's Changes panel; opening it while the thread is open fetches. */
@@ -275,6 +306,10 @@ export function createSessionsStore(
   });
 
   function setState(next: SessionsState): void {
+    // What was committed is said only while its thread stays open.
+    if (next.committed && next.openThreadId !== next.committed.threadId) {
+      next = { ...next, committed: undefined };
+    }
     state = next;
     for (const listener of [...listeners]) {
       listener();
@@ -390,6 +425,64 @@ export function createSessionsStore(
     openThread: (id) => openThread(id),
   });
 
+  async function previewCommit(threadId: string): Promise<CommitPreview> {
+    const { preview } = await client.call("commit.preview", { threadId });
+    return preview;
+  }
+
+  async function stageCommit(
+    threadId: string,
+    paths: string[],
+    staged: boolean,
+    fingerprint: string,
+  ): Promise<CommitPreview> {
+    const { preview } = await client.call("commit.stage", {
+      threadId,
+      paths,
+      staged,
+      fingerprint,
+    });
+    return preview;
+  }
+
+  async function applyCommit(
+    threadId: string,
+    message: string,
+    fingerprint: string,
+  ): Promise<CommitResult> {
+    const { commit } = await client.call("commit.apply", {
+      threadId,
+      message,
+      fingerprint,
+    });
+    changes.invalidate(threadId);
+    setState({
+      ...state,
+      committed: {
+        threadId,
+        short: commit.short,
+        ...(commit.branch !== undefined ? { branch: commit.branch } : {}),
+      },
+    });
+    return commit;
+  }
+
+  let commitAskKey = 0;
+  function askCommit(threadId: string): void {
+    commitAskKey += 1;
+    setState({ ...state, commitAsk: { threadId, key: commitAskKey } });
+    changes.setOpen(threadId, true);
+  }
+
+  function commitAsked(key: number): void {
+    if (state.commitAsk?.key !== key) return;
+    setState({ ...state, commitAsk: undefined });
+  }
+
+  function dismissCommitted(): void {
+    if (state.committed) setState({ ...state, committed: undefined });
+  }
+
   let jumpKey = 0;
   function openThreadAt(id: string, itemId: string): Promise<void> {
     jumpKey += 1;
@@ -453,6 +546,12 @@ export function createSessionsStore(
     removeQueued,
     loadModels,
     loadAccounts,
+    previewCommit,
+    stageCommit,
+    applyCommit,
+    dismissCommitted,
+    askCommit,
+    commitAsked,
     loadChanges: (threadId) => changes.load(threadId),
     setChangesOpen: (threadId, open) => changes.setOpen(threadId, open),
     loadLimits: () => limits.load(),

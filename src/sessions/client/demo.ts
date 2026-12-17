@@ -22,7 +22,7 @@ import {
   capabilitiesFor,
   modelsFor,
 } from "./demo-agents";
-import { demoChanges } from "./demo-changes";
+import { createDemoCommits, type DemoCommitRefusal } from "./demo-commit";
 import {
   IMPORT_MESSAGES,
   demoExternalMessages,
@@ -66,6 +66,8 @@ export interface DemoClientOptions {
   desktop?: boolean;
   /** `fail`: `limits.get` is refused, as by an engine that does not answer it yet. */
   limits?: "fail";
+  /** Every commit call is refused with this sentence (R4h's C2, C4 or C5). */
+  commitRefusal?: DemoCommitRefusal;
 }
 
 export interface DemoSessionsClient extends SessionsClient {
@@ -134,6 +136,7 @@ export function createDemoClient(
   const { signalStop, finishTurn } = turns;
   const worktrees = createDemoWorktrees(s, records);
   const restore = createDemoRestore(s, records);
+  const commits = createDemoCommits(s, options.commitRefusal);
   const { threadCall, clearContinuations } = createDemoThreadCalls(
     s,
     records,
@@ -274,18 +277,11 @@ export function createDemoClient(
         const p = params as SessionsMethods["changes.get"]["params"];
         const thread = threads.get(p.threadId);
         if (!thread) throw new SessionsError("not-found", "Not found.");
-        const edits = (itemsByThread.get(p.threadId) ?? []).flatMap((item) =>
-          item.type === "tool-call" ? item.diffs : [],
-        );
         // git takes a moment, so the panel's loading state can be seen.
         await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        // The demo's Changes, less what a commit from the thread took out of them.
         return clone(
-          demoChanges({
-            threadId: thread.id,
-            projectId: thread.projectId,
-            seeded: thread.id.startsWith("demo-thread-"),
-            edits,
-          }),
+          commits.changes(threads.get(p.threadId) ?? thread),
         ) as SessionsMethods[M]["result"];
       }
 
@@ -453,6 +449,22 @@ export function createDemoClient(
       case "restore.apply":
         return (await restore.apply(
           params as SessionsMethods["restore.apply"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      // A local commit from Changes (R4h): desktop only.
+      case "commit.preview":
+        return (await commits.preview(
+          params as SessionsMethods["commit.preview"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "commit.stage":
+        return (await commits.stage(
+          params as SessionsMethods["commit.stage"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "commit.apply":
+        return (await commits.apply(
+          params as SessionsMethods["commit.apply"]["params"],
         )) as SessionsMethods[M]["result"];
 
       case "thread.create": {

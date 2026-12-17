@@ -4376,3 +4376,91 @@ for (const viewport of SIZES) {
     await expect(dialog).toHaveCount(0);
   });
 }
+
+// Stage 4h: a local commit from the Changes panel.
+
+test("sessions commit: Commit… in Changes stages a file, commits it with ⌘Enter, says what was committed and lists fewer changes, with nothing cut and axe clean, at 1280 px", async ({
+  page,
+}) => {
+  const viewport = { width: 1280, height: 800 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Clean build caches/);
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  const rows = panel.locator('[data-slot="changes-row"]');
+  await expect(rows).toHaveCount(8);
+  await panel.getByRole("button", { name: "Commit…" }).click();
+
+  const dialog = page.locator('[data-slot="commit-dialog"]');
+  await expect(dialog.locator('[data-slot="commit-look"]')).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Commit to main" }),
+  ).toBeVisible();
+  await expect(
+    dialog.locator('[data-slot="commit-default-branch"]'),
+  ).toHaveText("This commits straight to main, the repository’s main branch.");
+  // `.env.local`, and `config/.env` on disk next to its staged deletion.
+  await expect(dialog.locator('[data-slot="commit-secret"]')).toHaveText([
+    "Relay does not commit this file: it looks like it holds a secret.",
+    "Relay does not commit this file: it looks like it holds a secret.",
+  ]);
+  await expect(dialog.locator('[data-slot="commit-filtered"]')).toHaveText(
+    "git filters this file (for example Git LFS): stage it with git.",
+  );
+  // Something is staged: the message has the focus.
+  await expect(dialog.locator('[data-slot="commit-message"]')).toBeFocused();
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the commit dialog");
+  let serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  // Stage the file that is not in git yet.
+  const untracked = dialog.locator(
+    '[data-slot="commit-file"][data-path="notes/todo.txt"] [data-slot="commit-box"]',
+  );
+  await expect(untracked).toHaveAttribute("data-box", "empty");
+  await untracked.click();
+  await expect(untracked).toHaveAttribute("data-box", "checked");
+  const confirm = dialog.locator('[data-slot="commit-confirm"]');
+  await expect(confirm).toBeDisabled();
+  const message = dialog.locator('[data-slot="commit-message"]');
+  await message.fill("Add the retry helper and the notes");
+  await expect(confirm).toBeEnabled();
+  await message.press("ControlOrMeta+Enter");
+
+  await expect(dialog).toHaveCount(0);
+  const notice = panel.locator('[data-slot="commit-notice"]');
+  await expect(notice).toContainText(/^Committed [0-9a-f]{7} to main\.$/);
+  await expect(notice.getByRole("button", { name: "Dismiss" })).toBeFocused();
+  // What was committed left Changes: the secrets, the filtered file and the unstaged part stay.
+  await expect(rows).toHaveCount(4);
+  await expect(rows).toContainText([
+    ".env.local",
+    "assets/hero.png",
+    "config/.env",
+    "docs/security.md",
+  ]);
+  await expectNothingCut(panel, "the Changes panel after a commit");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  await notice.getByRole("button", { name: "Dismiss" }).click();
+  await expect(notice).toHaveCount(0);
+  expect(await pageScrollsSideways(page)).toBe(false);
+});
+
+test("phone page: Changes offers no Commit…", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPhone(page);
+  await page.getByRole("button", { name: "Open sessions list" }).click();
+  await page
+    .locator('[data-slot="thread-row"]')
+    .filter({ hasText: "Clean build caches" })
+    .click();
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  await expect(panel.locator('[data-slot="changes-list"]')).toBeVisible();
+  await expect(panel.locator('[data-slot="changes-commit"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Commit…" })).toHaveCount(0);
+});

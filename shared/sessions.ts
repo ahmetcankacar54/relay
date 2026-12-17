@@ -175,6 +175,57 @@ export interface WorktreeInspection {
   fingerprint: string;
 }
 
+/** One path `git status` lists in the thread's folder, staged or not (`commit.preview`, R4h). */
+export interface CommitFile {
+  /** Relative to the folder, `/` separators. */
+  path: string;
+  /** A staged rename's old path. */
+  oldPath?: string;
+  /** What is staged for it; absent when nothing is. */
+  staged?: "added" | "modified" | "deleted" | "renamed";
+  /** What is not staged; absent when nothing is. */
+  unstaged?: "modified" | "deleted" | "untracked";
+  /** Lines added and removed by what is staged; absent for a binary file and when nothing is
+   * staged. */
+  added?: number;
+  removed?: number;
+  /** Its name or content looks like a secret: Relay never stages or commits it. */
+  secret?: true;
+  /** git runs a filter for it (such as Git LFS): Relay does not stage it. */
+  filtered?: true;
+}
+
+/** What a commit from the thread's folder would hold (`commit.preview`, R4h). */
+export interface CommitPreview {
+  /** The checked-out branch without `refs/heads/`; absent when `HEAD` is detached. */
+  branch?: string;
+  /** The branch is the repository's default branch. */
+  defaultBranch?: true;
+  /** The commit `HEAD` names; absent when the branch has no commit yet. */
+  head?: { commit: string; short: string; subject: string };
+  /** Author and committer of the commit, from the owner's git settings. */
+  identity: { name: string; email: string };
+  /** Every listed path, in git's order. */
+  files: CommitFile[];
+  /** The unified diff of what is staged (`HEAD` to the index), at most 300 KB. */
+  diff: string;
+  /** The diff was cut at 300 KB. */
+  diffCut?: true;
+  /** The commit hooks git would run in this folder, which Relay does not run. */
+  hooks: string[];
+  /** Opaque; `commit.stage` and `commit.apply` must give it back. */
+  fingerprint: string;
+}
+
+/** The commit `commit.apply` made (R4h). */
+export interface CommitResult {
+  commit: string;
+  short: string;
+  subject: string;
+  /** Absent when `HEAD` is detached. */
+  branch?: string;
+}
+
 export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
 
 export type ToolKind =
@@ -761,5 +812,27 @@ export interface SessionsMethods {
   "restore.apply": {
     params: { threadId: string; turn?: number; fingerprint: string };
     result: { thread: Thread };
+  };
+  /** What a commit from the thread's folder would hold. Desktop only (R4h). */
+  "commit.preview": {
+    params: { threadId: string };
+    result: { preview: CommitPreview };
+  };
+  /** Stages (`staged: true`) or unstages listed paths, when the folder is still as the preview
+   * that gave `fingerprint` showed it; answers the preview read again. Desktop only (R4h). */
+  "commit.stage": {
+    params: {
+      threadId: string;
+      paths: string[];
+      staged: boolean;
+      fingerprint: string;
+    };
+    result: { preview: CommitPreview };
+  };
+  /** Commits what is staged with the owner's message, when the folder is still as the preview
+   * that gave `fingerprint` showed it. Nothing is pushed. Desktop only (R4h). */
+  "commit.apply": {
+    params: { threadId: string; message: string; fingerprint: string };
+    result: { commit: CommitResult };
   };
 }

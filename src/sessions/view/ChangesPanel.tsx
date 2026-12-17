@@ -1,7 +1,7 @@
 // The Changes panel beside a thread: what changed in its project folder since the last commit.
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, X } from "lucide-react";
+import { GitCommitHorizontal, RefreshCw, X } from "lucide-react";
 import type { Changes, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -14,6 +14,7 @@ import {
   useThreadComments,
 } from "../lib/comment-store";
 import { commentFiles, rangeText, type CommentFile } from "../lib/comments";
+import { canOfferCommit } from "../lib/commit";
 import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import {
@@ -29,6 +30,7 @@ import {
   type PickSelection,
   type PickerActions,
 } from "./CommentLines";
+import { CommitDialog } from "./CommitDialog";
 import { DetachedComments } from "./DetachedComments";
 
 const NO_ITEMS: Item[] = [];
@@ -232,6 +234,52 @@ function AwayBox({
   );
 }
 
+/** Runs after the next frame, once what changed is drawn. */
+function focusSoon(find: () => HTMLElement | null | undefined): void {
+  afterFrame(() => find()?.focus?.());
+}
+
+/** "Committed 4f9c2e1 to main." until the owner dismisses it or opens another thread. */
+function CommitNotice({
+  committed,
+  onDismiss,
+  t,
+}: {
+  committed: { short: string; branch?: string };
+  onDismiss: () => void;
+  t: T;
+}) {
+  return (
+    <div
+      data-slot="commit-notice"
+      className="flex min-w-0 items-center gap-2 rounded-sm border border-border bg-muted/50 px-2.5 py-1.5 text-xs text-foreground"
+    >
+      <GitCommitHorizontal
+        aria-hidden="true"
+        className="size-3.5 shrink-0 text-muted-foreground"
+      />
+      <p role="status" className="min-w-0 flex-1 break-words">
+        {committed.branch !== undefined
+          ? t("sessions.commit.done", {
+              short: committed.short,
+              branch: committed.branch,
+            })
+          : t("sessions.commit.doneDetached", { short: committed.short })}
+      </p>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        aria-label={t("sessions.dismiss")}
+        data-slot="commit-notice-dismiss"
+        onClick={onDismiss}
+      >
+        <X aria-hidden="true" />
+      </Button>
+    </div>
+  );
+}
+
 function SkeletonRows() {
   return (
     <div data-slot="changes-loading" className="flex flex-col gap-2">
@@ -275,6 +323,35 @@ export function ChangesPanel({
   // waits for the one after it.
   const result = entry?.stale ? undefined : entry?.result;
   const comments = usePanelComments(threadId, result);
+
+  // A local commit (desktop only): the dialog, the palette's ask for it, and the line after it.
+  const desktop = store.client.desktop === true;
+  const committed = useSessions((s) =>
+    s.committed?.threadId === threadId ? s.committed : undefined,
+  );
+  const commitAsk = useSessions((s) =>
+    s.commitAsk?.threadId === threadId ? s.commitAsk : undefined,
+  );
+  const [committing, setCommitting] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const askKey = commitAsk?.key;
+  useEffect(() => {
+    if (askKey === undefined) return;
+    store.commitAsked(askKey);
+    if (desktop && !copyDeleted) setCommitting(true);
+    // Only a new ask is acted on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askKey]);
+  const closeCommit = (made: boolean) => {
+    setCommitting(false);
+    if (made) {
+      focusSoon(() =>
+        panelRef.current?.querySelector<HTMLElement>(
+          '[data-slot="commit-notice-dismiss"]',
+        ),
+      );
+    }
+  };
 
   const loading =
     !copyDeleted &&
@@ -324,6 +401,7 @@ export function ChangesPanel({
 
   return (
     <section
+      ref={panelRef}
       data-slot="changes-panel"
       aria-label={t("sessions.changes.title")}
       aria-busy={loading || undefined}
@@ -334,6 +412,18 @@ export function ChangesPanel({
           {t("sessions.changes.title")}
         </h2>
         <div className="flex shrink-0 items-center gap-1">
+          {desktop && !copyDeleted && canOfferCommit(result) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-slot="changes-commit"
+              onClick={() => setCommitting(true)}
+            >
+              <GitCommitHorizontal aria-hidden="true" />
+              {t("sessions.commit.open")}
+            </Button>
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -361,6 +451,25 @@ export function ChangesPanel({
       </header>
       <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3">
         <div ref={comments.sectionRef} className="flex min-w-0 flex-col gap-3">
+          {committed && (
+            <CommitNotice
+              committed={committed}
+              onDismiss={() => {
+                store.dismissCommitted();
+                // The line goes: the focus goes to Commit… or, with no file left, Refresh.
+                focusSoon(
+                  () =>
+                    panelRef.current?.querySelector<HTMLElement>(
+                      '[data-slot="changes-commit"]',
+                    ) ??
+                    panelRef.current?.querySelector<HTMLElement>(
+                      '[data-slot="changes-refresh"]',
+                    ),
+                );
+              }}
+              t={t}
+            />
+          )}
           <AwayBox
             threadId={threadId}
             editor={comments.editor}
@@ -397,6 +506,13 @@ export function ChangesPanel({
           {body}
         </div>
       </div>
+      {desktop && (
+        <CommitDialog
+          threadId={threadId}
+          open={committing}
+          onClose={closeCommit}
+        />
+      )}
     </section>
   );
 }

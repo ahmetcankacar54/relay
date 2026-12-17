@@ -9,6 +9,7 @@
 
 import type { Agent, Item } from "../../../shared/sessions";
 import type { MessageId, T } from "@/data/i18n";
+import { COMMIT_SENTENCES, type CommitSentenceId } from "./commit";
 import { megabytes, wholeNumber, type ImageRefusal } from "./images";
 import { RESTORE_SENTENCES, type RestoreSentenceId } from "./restore";
 import { WORKTREE_SENTENCES, type WorktreeSentenceId } from "./worktree";
@@ -576,6 +577,31 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     ] as const satisfies ReadonlyArray<[RestoreSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(RESTORE_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
+  // A local commit from Changes (R4h contract §8: C1–C17).
+  ...(
+    [
+      ["C1", "sessions.engine.commitDesktopOnly"],
+      ["C2", "sessions.engine.commitBusy"],
+      ["C3", "sessions.engine.commitConflicts"],
+      ["C4", "sessions.engine.commitNoIdentity"],
+      ["C5", "sessions.engine.commitSigns"],
+      ["C6", "sessions.engine.commitChanged"],
+      ["C7", "sessions.engine.commitNothingStaged"],
+      ["C8", "sessions.engine.commitNoMessage"],
+      ["C9", "sessions.engine.commitMessageTooLong"],
+      ["C10", "sessions.engine.commitSecretStaged"],
+      ["C11", "sessions.engine.commitNoSecrets"],
+      ["C12", "sessions.engine.commitFiltered"],
+      ["C13", "sessions.engine.commitTooMany"],
+      ["C14", "sessions.engine.commitNotMade"],
+      ["C15", "sessions.engine.commitNotStaged"],
+      ["C16", "sessions.engine.commitTooLong"],
+      ["C17", "sessions.engine.commitLocked"],
+    ] as const satisfies ReadonlyArray<[CommitSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(COMMIT_SENTENCES[id]),
     (_, t) => t(key),
   ]),
 ];

@@ -754,6 +754,8 @@ test("with a session open: archive, changes, the folder in Finder and Terminal, 
       "Next session waiting for you",
       "Archive this session",
       "Show changes",
+      // A commit from the thread's Changes (R4h): the desktop, with nothing read that rules it out.
+      "Commit…",
       "Show the project’s folder in Finder",
       "Open the project’s folder in Terminal",
       "Copy the command that continues this session in a terminal",
