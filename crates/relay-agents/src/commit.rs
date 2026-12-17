@@ -1,0 +1,1587 @@
+//! A local commit from the Changes panel: what is staged in a session's folder, staging and
+//! unstaging listed files, and one commit of the staging area on whatever `HEAD` the folder has.
+//! This is the git side; the engine decides who may ask and when (`engine::commit`).
+//!
+//! Every git call runs through the working copies' runner ([`Git`]): no hooks (not even
+//! `reference-transaction`), no file-system monitor, no system or global configuration, every
+//! filter driver emptied, its process group and one deadline for the whole operation
+//! ([`COMMIT_TIME`]). The one exception is the first call of each operation, which reads the
+//! owner's own settings ([`OWNER_SETTINGS`]) with the owner's configuration and runs nothing but
+//! `git config`; four of them are then passed on to every later call, so files are staged and
+//! listed as the owner's git would.
+//!
+//! A commit is made of the staging area exactly as git would commit it, and only as the owner was
+//! shown it (the fingerprint of [`preview`]): `write-tree`, `commit-tree` with the owner's
+//! identity and the owner's message, then `update-ref` from the `HEAD` the owner saw. Relay never
+//! runs `git commit`, never signs, never pushes and never adds a line to the message.
+//!
+//! Paths given to git go NUL-separated on standard input, read literally
+//! (`GIT_LITERAL_PATHSPECS=1`). A file that looks like it holds a secret is never staged or
+//! committed ([`is_secret_name`], [`holds_private_key`]); one git runs a filter for is never
+//! staged. Nothing here holds the engine's lock.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::changes::{MAX_DIFF, parse_numstat};
+use crate::env::{Env, env_get};
+use crate::worktrees::{
+    COPY_MOVED_TEXT, Git, MAX_SUBJECT_CHARS, NO_GIT_TEXT, NOT_A_REPOSITORY_TEXT, Ran, full_id,
+    is_record, native_path, subject_of,
+};
+
+/// C1.
+pub const COMMIT_DESKTOP_ONLY_TEXT: &str = "Commits are made only on the desktop.";
+/// C2.
+pub const COMMIT_BUSY_TEXT: &str = "Relay does not commit while a session in this folder runs or while commands it started still run.";
+/// C3.
+pub const UNRESOLVED_TEXT: &str =
+    "The repository has unresolved conflicts. Resolve them with git first.";
+/// C4.
+pub const NO_IDENTITY_TEXT: &str =
+    "git does not know your name and email. Set user.name and user.email in git, then check again.";
+/// C5.
+pub const SIGNS_TEXT: &str =
+    "Your git signs commits, and Relay does not sign them. Commit with git.";
+/// C6.
+pub const COMMIT_CHANGED_TEXT: &str = "The files changed since you looked. Check them again.";
+/// C7.
+pub const NOTHING_STAGED_TEXT: &str = "Nothing is staged.";
+/// C8.
+pub const NO_MESSAGE_TEXT: &str = "Write a commit message.";
+/// C9.
+pub const MESSAGE_TOO_LONG_TEXT: &str = "The commit message is too long.";
+/// C10.
+pub const STAGED_SECRET_TEXT: &str =
+    "A staged file looks like it holds a secret, so Relay does not commit it. Unstage it first.";
+/// C11.
+pub const SECRET_TEXT: &str = "Relay does not stage files that look like they hold secrets.";
+/// C12.
+pub const FILTERED_TEXT: &str =
+    "Relay does not stage files that git filters, such as Git LFS files. Stage them with git.";
+/// C13.
+pub const TOO_MANY_TEXT: &str =
+    "There are too many changes for Relay to show. Commit them with git.";
+/// C14.
+pub const NOT_COMMITTED_TEXT: &str = "Relay could not make the commit.";
+/// C15.
+pub const NOT_STAGED_TEXT: &str = "Relay could not change what is staged.";
+/// C16.
+pub const GIT_TOO_LONG_TEXT: &str = "git took too long, so Relay stopped.";
+/// C17.
+pub const LOCKED_TEXT: &str =
+    "Another git command is using this repository. Try again in a moment.";
+
+/// How long one preview, stage or commit may take, from its first git call to its last.
+pub const COMMIT_TIME: Duration = Duration::from_secs(60);
+/// The most entries a listing may have.
+pub const MAX_ENTRIES: usize = 2_000;
+/// The most of the listing Relay reads.
+pub const MAX_STATUS_LIST: usize = 2 * 1024 * 1024;
+/// The longest message, after cleanup, in bytes.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+/// How much of one file's staged content, and of its working-tree file, the secret check reads.
+pub const SECRET_READ: usize = 256 * 1024;
+/// How much the secret check reads for one preview in all.
+pub const SECRET_BUDGET: u64 = 64 * 1024 * 1024;
+/// The owner's settings read before anything else, and no other: as `git config --get-regexp`
+/// names them (section and key in lower case).
+pub const OWNER_SETTINGS: &str =
+    r"^(user\.(name|email)|commit\.gpgsign|core\.(autocrlf|eol|safecrlf|excludesfile|hookspath))$";
+/// The owner's settings passed on as `-c` settings to every later call of an operation.
+const PASSED_ON: [&str; 4] = [
+    "core.autocrlf",
+    "core.eol",
+    "core.safecrlf",
+    "core.excludesfile",
+];
+/// The commit hooks git would run, in this order.
+const HOOKS: [&str; 4] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+];
+/// The most of the owner's settings, of a hooks path, of a remote listing and of the attributes
+/// listing read.
+const MAX_SMALL: usize = 256 * 1024;
+/// The most of the line counts read: room for [`MAX_ENTRIES`] files with long paths.
+const MAX_COUNTS: usize = 2 * 1024 * 1024;
+/// Every name of a file that holds a secret, in lower case.
+const SECRET_NAMES: [&str; 9] = [
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_ecdsa_sk",
+    "id_ed25519_sk",
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+];
+/// Every ending of the name of a file that holds a secret, in lower case.
+const SECRET_ENDINGS: [&str; 8] = [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".ppk",
+    ".kdbx",
+];
+/// The `.env.` files that hold examples, not secrets.
+const ENV_EXAMPLES: [&str; 4] = [".env.example", ".env.sample", ".env.template", ".env.dist"];
+
+/// Why a preview, a stage or a commit was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// S1.
+    NotRepository,
+    /// S6.
+    NoGit,
+    /// S11: the working copy's folder is no longer the copy Relay made.
+    Moved,
+    /// C3.
+    Conflicts,
+    /// C4.
+    NoIdentity,
+    /// C5.
+    Signs,
+    /// C6.
+    Changed,
+    /// C7.
+    NothingStaged,
+    /// C8.
+    NoMessage,
+    /// C9.
+    MessageTooLong,
+    /// C10.
+    StagedSecret,
+    /// C11.
+    Secret,
+    /// C12.
+    Filtered,
+    /// C13.
+    TooMany,
+    /// C14: git failed while the folder was read or the commit made.
+    NotCommitted,
+    /// C15.
+    NotStaged,
+    /// C16.
+    TooLong,
+    /// C17.
+    Locked,
+}
+
+impl Refusal {
+    /// The engine's sentence for it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::NotRepository => NOT_A_REPOSITORY_TEXT,
+            Refusal::NoGit => NO_GIT_TEXT,
+            Refusal::Moved => COPY_MOVED_TEXT,
+            Refusal::Conflicts => UNRESOLVED_TEXT,
+            Refusal::NoIdentity => NO_IDENTITY_TEXT,
+            Refusal::Signs => SIGNS_TEXT,
+            Refusal::Changed => COMMIT_CHANGED_TEXT,
+            Refusal::NothingStaged => NOTHING_STAGED_TEXT,
+            Refusal::NoMessage => NO_MESSAGE_TEXT,
+            Refusal::MessageTooLong => MESSAGE_TOO_LONG_TEXT,
+            Refusal::StagedSecret => STAGED_SECRET_TEXT,
+            Refusal::Secret => SECRET_TEXT,
+            Refusal::Filtered => FILTERED_TEXT,
+            Refusal::TooMany => TOO_MANY_TEXT,
+            Refusal::NotCommitted => NOT_COMMITTED_TEXT,
+            Refusal::NotStaged => NOT_STAGED_TEXT,
+            Refusal::TooLong => GIT_TOO_LONG_TEXT,
+            Refusal::Locked => LOCKED_TEXT,
+        }
+    }
+}
+
+/// What is staged for a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Staged {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+/// What is not staged for a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unstaged {
+    Modified,
+    Deleted,
+    Untracked,
+}
+
+/// One path `git status` lists in the folder, staged or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitFile {
+    /// Relative to the folder, `/` separators.
+    pub path: String,
+    /// A staged rename's old path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// What is staged for it; absent when nothing is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<Staged>,
+    /// What is not staged; absent when nothing is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstaged: Option<Unstaged>,
+    /// Lines added and removed by what is staged; absent for a binary file and when nothing is
+    /// staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
+    /// Its name or content looks like a secret: Relay never stages or commits it. Sent only
+    /// when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// git runs a filter for it (such as Git LFS): Relay does not stage it. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filtered: bool,
+}
+
+/// The commit `HEAD` names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitHead {
+    /// The full id.
+    pub commit: String,
+    /// As `git rev-parse --short` gives it.
+    pub short: String,
+    /// Its first line, cut at 200 characters with "…".
+    pub subject: String,
+}
+
+/// Author and committer of a commit, from the owner's git settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+/// What a commit of the folder would hold now, as `commit.preview` answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitPreview {
+    /// The checked-out branch without `refs/heads/`; absent when `HEAD` is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The branch is the repository's default branch. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_branch: bool,
+    /// The commit `HEAD` names; absent when the branch has no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<CommitHead>,
+    pub identity: CommitIdentity,
+    /// Every listed path, in git's order.
+    pub files: Vec<CommitFile>,
+    /// The unified diff of what is staged (`HEAD` to the index), at most 300 KB.
+    pub diff: String,
+    /// The diff was cut at 300 KB. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff_cut: bool,
+    /// The commit hooks git would run in this folder, which Relay does not run.
+    pub hooks: Vec<String>,
+    /// Opaque; `commit.stage` and `commit.apply` must give it back.
+    pub fingerprint: String,
+}
+
+/// The commit `commit.apply` made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Committed {
+    pub commit: String,
+    pub short: String,
+    pub subject: String,
+    /// The branch it is on; absent when `HEAD` was detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// The folder an operation works in.
+#[derive(Clone, Copy, Debug)]
+pub struct Folder<'a> {
+    /// The thread's folder, resolved and checked now: its project's, or its working copy's.
+    pub path: &'a Path,
+    /// For a working copy, the folder of git's record of it, as kept when it was made: git runs
+    /// in the copy only while its record is this one.
+    pub record: Option<&'a Path>,
+}
+
+/// What [`preview`] answers.
+pub fn preview(folder: &Folder<'_>, env: &Env) -> Result<CommitPreview, Refusal> {
+    let (git, settings) = open(folder, env)?;
+    Ok(look(&git, &settings, env)?.preview)
+}
+
+/// Stages (`staged`) or unstages the listed `paths` (each a listed `path` or `oldPath`) when the
+/// folder is still as the owner was shown it (`fingerprint`); then what [`preview`] answers.
+/// Checks first, in this order, before anything is written: conflicts, identity, signing, the
+/// fingerprint and the paths ([`Refusal::Changed`]), then for staging no secret
+/// ([`Refusal::Secret`]) and no filtered file ([`Refusal::Filtered`]). Unstaging is allowed for
+/// every listed path.
+pub fn stage(
+    folder: &Folder<'_>,
+    paths: &[String],
+    staged: bool,
+    fingerprint: &str,
+    env: &Env,
+) -> Result<CommitPreview, Refusal> {
+    let failed = |refusal| match refusal {
+        Refusal::NotCommitted => Refusal::NotStaged,
+        other => other,
+    };
+    let (git, settings) = open(folder, env).map_err(failed)?;
+    let looked = look(&git, &settings, env).map_err(failed)?;
+    if looked.preview.fingerprint != fingerprint {
+        return Err(Refusal::Changed);
+    }
+    let mut chosen: Vec<&[u8]> = Vec::new();
+    let mut entries: Vec<&CommitFile> = Vec::new();
+    for asked in paths {
+        // Every listed entry of the path counts: git lists one path twice when its deletion is
+        // staged and its file is back as untracked, and staging the path stages that file.
+        let mut matched = false;
+        for (file, entry) in looked.preview.files.iter().zip(&looked.entries) {
+            let raw = if file.path == *asked {
+                Some(entry.path.as_slice())
+            } else if file.old_path.as_deref() == Some(asked.as_str()) {
+                // A staged rename's old path is gone from the staging area already: staging it
+                // has nothing to do (and git would refuse it), unstaging puts it back.
+                (!staged).then_some(entry.old.as_deref()).flatten()
+            } else {
+                continue;
+            };
+            matched = true;
+            entries.push(file);
+            if let Some(raw) = raw.filter(|raw| !chosen.contains(raw)) {
+                chosen.push(raw);
+            }
+        }
+        if !matched {
+            return Err(Refusal::Changed);
+        }
+    }
+    if staged {
+        if entries.iter().any(|file| file.secret) {
+            return Err(Refusal::Secret);
+        }
+        if entries.iter().any(|file| file.filtered) {
+            return Err(Refusal::Filtered);
+        }
+    }
+    // No path at all would be the whole folder to git: nothing is done instead.
+    if chosen.is_empty() {
+        return Ok(looked.preview);
+    }
+    let mut input = Vec::new();
+    for raw in &chosen {
+        input.extend_from_slice(raw);
+        input.push(0);
+    }
+    let args: &[&str] = match (staged, looked.preview.head.is_some()) {
+        (true, _) => &["add", "-A"],
+        (false, true) => &["reset", "-q"],
+        // `-f`: without it git refuses a file whose staged content differs from its working-tree
+        // file; with `--cached` it still only touches the staging area.
+        (false, false) => &["rm", "--cached", "-q", "-r", "-f", "--ignore-unmatch"],
+    };
+    let args: Vec<OsString> = args
+        .iter()
+        .chain(&["--pathspec-from-file=-", "--pathspec-file-nul"])
+        .map(OsString::from)
+        .collect();
+    match git.run_with(&args, 64 * 1024, &[literal()], Some(&input)) {
+        Ran::Ended(0, _) => {}
+        Ran::Late => return Err(Refusal::TooLong),
+        _ => return Err(locked_or(&git, Refusal::NotStaged)),
+    }
+    Ok(look(&git, &settings, env).map_err(failed)?.preview)
+}
+
+/// Commits what is staged, with `message` cleaned up ([`clean_message`]), when the folder is
+/// still as the owner was shown it (`fingerprint`). Checks first, before anything is written:
+/// conflicts, identity, signing, the message, the fingerprint, something staged, no staged
+/// secret. Then `write-tree`, `commit-tree` with the owner's identity and `update-ref` of `HEAD`
+/// from the commit the owner saw: a `HEAD` that moved meanwhile changes nothing
+/// ([`Refusal::Changed`]). The staging area is not written.
+pub fn apply(
+    folder: &Folder<'_>,
+    message: &str,
+    fingerprint: &str,
+    env: &Env,
+) -> Result<Committed, Refusal> {
+    let (git, settings) = open(folder, env)?;
+    let looked = look(&git, &settings, env)?;
+    let message = clean_message(message);
+    if message.is_empty() {
+        return Err(Refusal::NoMessage);
+    }
+    if message.len() > MAX_MESSAGE {
+        return Err(Refusal::MessageTooLong);
+    }
+    if looked.preview.fingerprint != fingerprint {
+        return Err(Refusal::Changed);
+    }
+    let files = &looked.preview.files;
+    if !files.iter().any(|file| file.staged.is_some()) {
+        return Err(Refusal::NothingStaged);
+    }
+    if files
+        .iter()
+        .any(|file| file.staged.is_some() && file.secret)
+    {
+        return Err(Refusal::StagedSecret);
+    }
+    let failed = |ran: Ran| match ran {
+        Ran::Late => Refusal::TooLong,
+        _ => locked_or(&git, Refusal::NotCommitted),
+    };
+    let tree = match git.run(&["write-tree"], 256) {
+        Ran::Ended(0, out) => full_id(&out).ok_or(Refusal::NotCommitted)?,
+        other => return Err(failed(other)),
+    };
+    // What was just written is what the owner was shown: the staging area (and the files) did
+    // not change between the check and `write-tree`.
+    if status(&git)? != looked.status {
+        return Err(Refusal::Changed);
+    }
+    let old = looked.preview.head.as_ref().map(|head| head.commit.clone());
+    if let Some(old) = &old {
+        let named = format!("{old}^{{tree}}");
+        match git.run(&["rev-parse", "--verify", "--quiet", &named], 256) {
+            Ran::Ended(0, out) if full_id(&out).as_deref() == Some(tree.as_str()) => {
+                return Err(Refusal::NothingStaged);
+            }
+            Ran::Ended(0, _) => {}
+            other => return Err(failed(other)),
+        }
+    }
+    let identity = &looked.preview.identity;
+    let name = OsStr::new(&identity.name);
+    let email = OsStr::new(&identity.email);
+    let who = [
+        ("GIT_AUTHOR_NAME", name),
+        ("GIT_AUTHOR_EMAIL", email),
+        ("GIT_COMMITTER_NAME", name),
+        ("GIT_COMMITTER_EMAIL", email),
+    ];
+    let mut args: Vec<OsString> = vec!["commit-tree".into(), tree.into()];
+    if let Some(old) = &old {
+        args.push("-p".into());
+        args.push(old.into());
+    }
+    // Never signed, whatever the repository's own configuration says.
+    args.push("--no-gpg-sign".into());
+    let commit = match git.run_with(&args, 256, &who, Some(message.as_bytes())) {
+        Ran::Ended(0, out) => full_id(&out).ok_or(Refusal::NotCommitted)?,
+        other => return Err(failed(other)),
+    };
+    let subject = cut_subject(message.lines().next().unwrap_or_default());
+    let reflog = match &old {
+        Some(_) => format!("commit: {subject}"),
+        None => format!("commit (initial): {subject}"),
+    };
+    let expected = old.clone().unwrap_or_else(|| "0".repeat(commit.len()));
+    let updated = git.run_os(
+        &[
+            "update-ref".into(),
+            "-m".into(),
+            reflog.into(),
+            "HEAD".into(),
+            commit.clone().into(),
+            expected.into(),
+        ],
+        4096,
+    );
+    match updated {
+        Ran::Ended(0, _) => {}
+        Ran::Late => return Err(Refusal::TooLong),
+        _ => {
+            if head_commit(&git)? != old {
+                return Err(Refusal::Changed);
+            }
+            return Err(locked_or(&git, Refusal::NotCommitted));
+        }
+    }
+    if head_commit(&git).ok().flatten().as_deref() != Some(commit.as_str()) {
+        return Err(Refusal::NotCommitted);
+    }
+    let short = match git.run(&["rev-parse", "--short", &commit], 256) {
+        Ran::Ended(0, out) => String::from_utf8_lossy(&out).trim().to_owned(),
+        _ => commit.chars().take(7).collect(),
+    };
+    Ok(Committed {
+        commit,
+        short,
+        subject,
+        branch: looked.preview.branch,
+    })
+}
+
+/// The message as git's `whitespace` cleanup leaves it: trailing spaces, tabs and carriage
+/// returns cut from each line; leading and trailing empty lines dropped; a run of empty lines
+/// made one; one newline at the end. Lines starting with `#` are kept. Empty when nothing is
+/// left.
+pub fn clean_message(message: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for line in message.split('\n') {
+        let line = line.trim_end_matches([' ', '\t', '\r']);
+        if line.is_empty() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push('\n');
+            gap = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A commit's subject: `line` cut at [`MAX_SUBJECT_CHARS`] characters with "…".
+pub fn cut_subject(line: &str) -> String {
+    if line.chars().count() <= MAX_SUBJECT_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(MAX_SUBJECT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Whether the last part of `path` names a file that holds a secret (any case): `.env` or
+/// `.env.<anything>` but the example ones; a key or keystore by its ending; or a key, `.netrc`
+/// or `.git-credentials` by its whole name.
+pub fn is_secret_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    if name == ".env" || (name.starts_with(".env.") && !ENV_EXAMPLES.contains(&name.as_str())) {
+        return true;
+    }
+    SECRET_NAMES.contains(&name.as_str())
+        || SECRET_ENDINGS.iter().any(|ending| name.ends_with(ending))
+}
+
+/// Whether `bytes` hold a line with `-----BEGIN ` followed by `PRIVATE KEY-----` (any words
+/// between).
+pub fn holds_private_key(bytes: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"PRIVATE KEY-----";
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], BEGIN) {
+        let start = from + at + BEGIN.len();
+        let end = bytes[start..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |n| start + n);
+        if find(&bytes[start..end], END).is_some() {
+            return true;
+        }
+        from = start;
+    }
+    false
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Reads git's boolean as git does: no value, `true`, `yes`, `on` or a number other than 0 is
+/// true. A value git could not read counts as true, so a commit is never made unsigned that the
+/// owner's git would refuse or sign.
+fn git_bool(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() || matches!(value.as_str(), "false" | "no" | "off") {
+        return false;
+    }
+    let digits = value.trim_end_matches(['k', 'm', 'g']);
+    let digits = digits
+        .strip_prefix(['-', '+'])
+        .unwrap_or(digits)
+        .trim_start_matches('0');
+    !(digits.is_empty() && value.trim_start_matches(['-', '+']).starts_with('0'))
+}
+
+/// `GIT_LITERAL_PATHSPECS=1`, for every call that takes paths.
+fn literal() -> (&'static str, &'static OsStr) {
+    ("GIT_LITERAL_PATHSPECS", OsStr::new("1"))
+}
+
+/// The owner's settings ([`OWNER_SETTINGS`]): each key's last value, `None` for a key set
+/// without one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Settings(BTreeMap<String, Option<String>>);
+
+impl Settings {
+    /// From `git config -z --get-regexp`: `key\nvalue\0`, or `key\0` for a key with no value.
+    fn parse(bytes: &[u8]) -> Settings {
+        let mut out = BTreeMap::new();
+        let mut entries: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+        entries.pop();
+        for entry in entries {
+            let entry = String::from_utf8_lossy(entry);
+            match entry.split_once('\n') {
+                Some((key, value)) => out.insert(key.to_owned(), Some(value.to_owned())),
+                None => out.insert(entry.into_owned(), None),
+            };
+        }
+        Settings(out)
+    }
+
+    fn get(&self, key: &str) -> Option<Option<&str>> {
+        self.0.get(key).map(Option::as_deref)
+    }
+
+    /// A key set to text that is not empty.
+    fn text(&self, key: &str) -> Option<&str> {
+        self.get(key).flatten().filter(|value| !value.is_empty())
+    }
+
+    fn identity(&self) -> Option<CommitIdentity> {
+        Some(CommitIdentity {
+            name: self.text("user.name")?.to_owned(),
+            email: self.text("user.email")?.to_owned(),
+        })
+    }
+
+    fn signs(&self) -> bool {
+        self.get("commit.gpgsign").is_some_and(git_bool)
+    }
+
+    fn passed_on(&self) -> Vec<(&str, Option<&str>)> {
+        PASSED_ON
+            .iter()
+            .filter_map(|key| Some((*key, self.get(key)?)))
+            .collect()
+    }
+}
+
+/// git on the folder, with the owner's settings read first and those passed on added.
+fn open(folder: &Folder<'_>, env: &Env) -> Result<(Git, Settings), Refusal> {
+    let mut git =
+        Git::open(folder.path, env, Instant::now() + COMMIT_TIME).map_err(
+            |refusal| match refusal {
+                crate::worktrees::Refusal::NotRepository => Refusal::NotRepository,
+                crate::worktrees::Refusal::NoGit => Refusal::NoGit,
+                crate::worktrees::Refusal::TooLong => Refusal::TooLong,
+                _ => Refusal::NotCommitted,
+            },
+        )?;
+    if folder
+        .record
+        .is_some_and(|record| !is_record(git.git_dir(), record))
+    {
+        return Err(Refusal::Moved);
+    }
+    let settings = owner_settings(&git, env)?;
+    let passed = settings.passed_on();
+    git.add_settings(&passed);
+    Ok((git, settings))
+}
+
+/// The owner's settings, read with the owner's own configuration (system, global and the
+/// repository's, includes followed): the runner's environment without what turns the system and
+/// global configuration off, with `XDG_CONFIG_HOME` when `env` has it.
+fn owner_settings(git: &Git, env: &Env) -> Result<Settings, Refusal> {
+    let mut own = git.env().clone();
+    own.retain(|key, _| {
+        !key.eq_ignore_ascii_case("GIT_CONFIG_GLOBAL")
+            && !key.eq_ignore_ascii_case("GIT_CONFIG_NOSYSTEM")
+    });
+    if let Some(xdg) = env_get(env, "XDG_CONFIG_HOME") {
+        own.insert("XDG_CONFIG_HOME".to_owned(), xdg.to_owned());
+    }
+    let args: Vec<OsString> = ["config", "-z", "--get-regexp", OWNER_SETTINGS]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    match git.run_plain(&args, MAX_SMALL, &own) {
+        Ran::Ended(0, out) => Ok(Settings::parse(&out)),
+        // None of them is set.
+        Ran::Ended(1, _) => Ok(Settings::default()),
+        Ran::Late => Err(Refusal::TooLong),
+        _ => Err(Refusal::NotCommitted),
+    }
+}
+
+/// `refusal`, or [`Refusal::Locked`] when the staging area's lock is in the git folder now.
+fn locked_or(git: &Git, refusal: Refusal) -> Refusal {
+    if std::fs::symlink_metadata(git.git_dir().join("index.lock")).is_ok() {
+        Refusal::Locked
+    } else {
+        refusal
+    }
+}
+
+/// The commit `HEAD` names; `None` when the branch has no commit yet.
+fn head_commit(git: &Git) -> Result<Option<String>, Refusal> {
+    match git.run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 256) {
+        Ran::Ended(0, out) => full_id(&out).map(Some).ok_or(Refusal::NotCommitted),
+        Ran::Ended(1, _) => Ok(None),
+        Ran::Late => Err(Refusal::TooLong),
+        _ => Err(Refusal::NotCommitted),
+    }
+}
+
+/// The listing: `git status --porcelain=v2 -z`, every untracked file, no submodule, staged
+/// renames found. Past [`MAX_STATUS_LIST`]: [`Refusal::TooMany`].
+fn status(git: &Git) -> Result<Vec<u8>, Refusal> {
+    match git.run(
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "--renames",
+        ],
+        MAX_STATUS_LIST,
+    ) {
+        Ran::Ended(0, out) => Ok(out),
+        Ran::Cut(_) => Err(Refusal::TooMany),
+        Ran::Late => Err(Refusal::TooLong),
+        _ => Err(Refusal::NotCommitted),
+    }
+}
+
+/// One listed path as git named it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Entry {
+    /// Its path's bytes.
+    path: Vec<u8>,
+    /// A staged rename's old path's bytes.
+    old: Option<Vec<u8>>,
+    /// The object id of its staged content, when it has a file's content staged.
+    blob: Option<String>,
+}
+
+/// The listing read: its files, with what git named for each, and whether any is unmerged.
+struct Listing {
+    files: Vec<CommitFile>,
+    entries: Vec<Entry>,
+    unmerged: bool,
+    /// Entries past [`MAX_ENTRIES`] were left out.
+    more: bool,
+}
+
+/// Reads `git status --porcelain=v2 -z`: `1 XY sub mH mI mW hH hI path`, `2 XY sub mH mI mW hH
+/// hI Xscore path` and its old path as the next field, `u XY …` for an unmerged path, `? path`.
+fn parse_status(bytes: &[u8]) -> Listing {
+    let mut listing = Listing {
+        files: Vec::new(),
+        entries: Vec::new(),
+        unmerged: false,
+        more: false,
+    };
+    let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    fields.pop();
+    let mut fields = fields.into_iter();
+    while let Some(field) = fields.next() {
+        let (kind, words) = match field.first() {
+            Some(b'1') => (b'1', 8),
+            Some(b'2') => (b'2', 9),
+            Some(b'?') => (b'?', 1),
+            Some(b'u') => {
+                listing.unmerged = true;
+                continue;
+            }
+            _ => continue,
+        };
+        let mut parts = field.splitn(words + 1, |b| *b == b' ');
+        let head: Vec<&[u8]> = parts.by_ref().take(words).collect();
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let old = if kind == b'2' { fields.next() } else { None };
+        if listing.files.len() == MAX_ENTRIES {
+            listing.more = true;
+            continue;
+        }
+        let (staged, unstaged, blob) = if kind == b'?' {
+            (None, Some(Unstaged::Untracked), None)
+        } else {
+            let xy = head.get(1).copied().unwrap_or_default();
+            let (x, y) = (
+                xy.first().copied().unwrap_or(b'.'),
+                xy.get(1).copied().unwrap_or(b'.'),
+            );
+            let staged = match x {
+                b'A' | b'C' => Some(Staged::Added),
+                b'M' | b'T' => Some(Staged::Modified),
+                b'D' => Some(Staged::Deleted),
+                b'R' => Some(Staged::Renamed),
+                _ => None,
+            };
+            let unstaged = match y {
+                b'M' | b'T' => Some(Unstaged::Modified),
+                b'D' => Some(Unstaged::Deleted),
+                b'A' | b'R' | b'C' => Some(Unstaged::Untracked),
+                _ => None,
+            };
+            let mode = head.get(4).copied().unwrap_or_default();
+            let blob = head
+                .get(7)
+                .map(|id| String::from_utf8_lossy(id).into_owned())
+                .filter(|id| !id.is_empty() && id.bytes().any(|b| b != b'0'))
+                .filter(|_| mode != b"160000" && mode != b"000000");
+            (staged, unstaged, blob)
+        };
+        let renamed = staged == Some(Staged::Renamed);
+        let old = old.filter(|_| renamed);
+        listing.files.push(CommitFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            old_path: old.map(|old| String::from_utf8_lossy(old).into_owned()),
+            staged,
+            unstaged,
+            added: None,
+            removed: None,
+            secret: false,
+            filtered: false,
+        });
+        listing.entries.push(Entry {
+            path: path.to_vec(),
+            old: old.map(<[u8]>::to_vec),
+            blob,
+        });
+    }
+    listing
+}
+
+/// What one look at the folder found.
+struct Looked {
+    preview: CommitPreview,
+    /// What git named for each of `preview.files`.
+    entries: Vec<Entry>,
+    /// The listing as git printed it.
+    status: Vec<u8>,
+}
+
+/// Reads everything a preview answers, refusing in this order: an unmerged path
+/// ([`Refusal::Conflicts`]), a listing too long ([`Refusal::TooMany`]), no identity
+/// ([`Refusal::NoIdentity`]), signing ([`Refusal::Signs`]).
+fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
+    let status = status(git)?;
+    let listing = parse_status(&status);
+    if listing.unmerged {
+        return Err(Refusal::Conflicts);
+    }
+    if listing.more {
+        return Err(Refusal::TooMany);
+    }
+    let identity = settings.identity().ok_or(Refusal::NoIdentity)?;
+    if settings.signs() {
+        return Err(Refusal::Signs);
+    }
+    let Listing {
+        mut files, entries, ..
+    } = listing;
+    let head = match head_commit(git)? {
+        Some(commit) => Some(head_of(git, commit)?),
+        None => None,
+    };
+    let branch = match git.run(&["symbolic-ref", "-q", "--short", "HEAD"], 4096) {
+        Ran::Ended(0, out) => Some(String::from_utf8_lossy(&out).trim().to_owned()),
+        Ran::Ended(1, _) => None,
+        other => return Err(ran_refusal(other)),
+    };
+    let default_branch = match &branch {
+        Some(branch) => is_default_branch(git, branch)?,
+        None => false,
+    };
+    let counts = staged_counts(git)?;
+    for file in &mut files {
+        if let Some((added, removed)) = counts.get(&file.path).filter(|_| file.staged.is_some()) {
+            file.added = *added;
+            file.removed = *removed;
+        }
+    }
+    let (diff, diff_cut) = staged_diff(git)?;
+    let filtered = filtered(git, &entries)?;
+    let secrets = secrets(git, &files, &entries)?;
+    for (index, file) in files.iter_mut().enumerate() {
+        file.filtered = filtered.contains(&index);
+        file.secret = secrets.contains(&index);
+    }
+    let hooks = hooks(git, settings, env)?;
+    let fingerprint = fingerprint(
+        git.folder(),
+        settings,
+        head.as_ref(),
+        branch.as_deref(),
+        &status,
+        &files,
+        &entries,
+        &hooks,
+    );
+    Ok(Looked {
+        preview: CommitPreview {
+            branch,
+            default_branch,
+            head,
+            identity,
+            files,
+            diff,
+            diff_cut,
+            hooks,
+            fingerprint,
+        },
+        entries,
+        status,
+    })
+}
+
+fn ran_refusal(ran: Ran) -> Refusal {
+    match ran {
+        Ran::Late => Refusal::TooLong,
+        _ => Refusal::NotCommitted,
+    }
+}
+
+/// `commit` with its short id and subject.
+fn head_of(git: &Git, commit: String) -> Result<CommitHead, Refusal> {
+    let short = match git.run(&["rev-parse", "--short", &commit], 256) {
+        Ran::Ended(0, out) => String::from_utf8_lossy(&out).trim().to_owned(),
+        other => return Err(ran_refusal(other)),
+    };
+    let subject = match git.run(&["cat-file", "commit", &commit], SECRET_READ) {
+        Ran::Ended(0, out) | Ran::Cut(out) => subject_of(&out),
+        other => return Err(ran_refusal(other)),
+    };
+    Ok(CommitHead {
+        commit,
+        short,
+        subject,
+    })
+}
+
+/// Whether `branch` is the repository's default branch: the one some remote's `HEAD` points at;
+/// when no remote has a `HEAD`, `main` or `master`.
+fn is_default_branch(git: &Git, branch: &str) -> Result<bool, Refusal> {
+    let out = match git.run(
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)",
+            "refs/remotes/",
+        ],
+        MAX_SMALL,
+    ) {
+        Ran::Ended(0, out) | Ran::Cut(out) => out,
+        other => return Err(ran_refusal(other)),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut defaults = Vec::new();
+    for line in text.lines() {
+        let Some((name, target)) = line.split_once('\0') else {
+            continue;
+        };
+        let Some(remote) = name
+            .strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.strip_suffix("/HEAD"))
+        else {
+            continue;
+        };
+        if let Some(default) = target
+            .strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.strip_prefix(remote))
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            defaults.push(default.to_owned());
+        }
+    }
+    Ok(if defaults.is_empty() {
+        matches!(branch, "main" | "master")
+    } else {
+        defaults.iter().any(|default| default == branch)
+    })
+}
+
+/// The diff's shape, as Changes reads it: plain text, nothing outside git run for it,
+/// submodules not entered, the usual prefixes; `HEAD` to the staging area, renames found.
+const STAGED_DIFF: &[&str] = &[
+    "diff",
+    "--cached",
+    "-M",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Lines added and removed, by path; `None` for a binary file.
+type Counts = HashMap<String, (Option<u32>, Option<u32>)>;
+
+/// Lines added and removed by what is staged, by path.
+fn staged_counts(git: &Git) -> Result<Counts, Refusal> {
+    let args: Vec<&str> = STAGED_DIFF
+        .iter()
+        .chain(&["--numstat", "-z"])
+        .copied()
+        .collect();
+    match git.run(&args, MAX_COUNTS) {
+        Ran::Ended(0, out) | Ran::Cut(out) => Ok(parse_numstat(&out)),
+        other => Err(ran_refusal(other)),
+    }
+}
+
+/// The diff of what is staged, at most [`MAX_DIFF`], and whether it was cut.
+fn staged_diff(git: &Git) -> Result<(String, bool), Refusal> {
+    match git.run(STAGED_DIFF, MAX_DIFF) {
+        Ran::Ended(0, out) => Ok((String::from_utf8_lossy(&out).into_owned(), false)),
+        Ran::Cut(out) => Ok((String::from_utf8_lossy(&out).into_owned(), true)),
+        other => Err(ran_refusal(other)),
+    }
+}
+
+/// The indexes of the entries git runs a filter for: `git check-attr -z --stdin filter` gives
+/// them any value but `unspecified` and `unset`.
+fn filtered(git: &Git, entries: &[Entry]) -> Result<HashSet<usize>, Refusal> {
+    if entries.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut input = Vec::new();
+    for entry in entries {
+        input.extend_from_slice(&entry.path);
+        input.push(0);
+    }
+    let args: Vec<OsString> = ["check-attr", "-z", "--stdin", "filter"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let out = match git.run_with(&args, MAX_STATUS_LIST, &[literal()], Some(&input)) {
+        Ran::Ended(0, out) => out,
+        other => return Err(ran_refusal(other)),
+    };
+    let by_path: HashMap<&[u8], usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.path.as_slice(), index))
+        .collect();
+    let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    let mut found = HashSet::new();
+    for triple in fields.chunks_exact(3) {
+        let (path, value) = (triple[0], triple[2]);
+        if value == b"unspecified" || value == b"unset" {
+            continue;
+        }
+        if let Some(index) = by_path.get(path) {
+            found.insert(*index);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether staging or committing `file` would put content of it into the repository: something
+/// other than its deletion is staged or not staged. A file whose only change is its deletion
+/// takes content out, so a secret's name alone does not stop it.
+fn carries_content(file: &CommitFile) -> bool {
+    matches!(
+        file.staged,
+        Some(Staged::Added | Staged::Modified | Staged::Renamed)
+    ) || matches!(
+        file.unstaged,
+        Some(Unstaged::Modified | Unstaged::Untracked)
+    )
+}
+
+/// The indexes of the files that look like they hold a secret: by name ([`is_secret_name`]),
+/// unless their only change is their deletion ([`carries_content`]), or by content
+/// ([`holds_private_key`]): the first [`SECRET_READ`] of their staged content, read by object
+/// id, or of their working-tree file, read only as a regular file. At most [`SECRET_BUDGET`] is
+/// read in all, in the listing's order; the files past it are not checked by content.
+fn secrets(git: &Git, files: &[CommitFile], entries: &[Entry]) -> Result<HashSet<usize>, Refusal> {
+    let mut found: HashSet<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| is_secret_name(&file.path) && carries_content(file))
+        .map(|(index, _)| index)
+        .collect();
+    let sizes = blob_sizes(git, entries)?;
+    let mut budget = SECRET_BUDGET;
+    let mut take = |size: u64| {
+        let size = size.min(SECRET_READ as u64);
+        if size > budget {
+            budget = 0;
+            return false;
+        }
+        budget -= size;
+        true
+    };
+    // Which staged blob, and which working-tree file, of each entry is read.
+    let mut blobs: Vec<(usize, String, u64)> = Vec::new();
+    let mut worktree: Vec<(usize, PathBuf)> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if found.contains(&index) {
+            continue;
+        }
+        let staged = entry
+            .blob
+            .as_ref()
+            .and_then(|blob| Some((blob, *sizes.get(blob)?)));
+        if let Some((blob, size)) = staged {
+            if !take(size) {
+                break;
+            }
+            blobs.push((index, blob.clone(), size));
+        }
+        let path = git.folder().join(native_path(&entry.path));
+        let regular = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        if let Some(meta) = regular {
+            if !take(meta.len()) {
+                break;
+            }
+            worktree.push((index, path));
+        }
+    }
+    let read = read_blobs(git, &blobs)?;
+    for (index, blob, _) in &blobs {
+        if read.get(blob).is_some_and(|bytes| holds_private_key(bytes)) {
+            found.insert(*index);
+        }
+    }
+    for (index, path) in worktree {
+        if read_regular(&path).is_some_and(|bytes| holds_private_key(&bytes)) {
+            found.insert(index);
+        }
+    }
+    Ok(found)
+}
+
+/// The size of each staged blob of `entries`, by id (`git cat-file --batch-check`); one git
+/// does not have is left out.
+fn blob_sizes(git: &Git, entries: &[Entry]) -> Result<HashMap<String, u64>, Refusal> {
+    let mut ids: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.blob.as_deref())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let args = [OsString::from("cat-file"), OsString::from("--batch-check")];
+    let out = match git.run_with(&args, MAX_STATUS_LIST, &[], Some(input.as_bytes())) {
+        Ran::Ended(0, out) => out,
+        other => return Err(ran_refusal(other)),
+    };
+    let mut sizes = HashMap::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        let mut words = line.split(' ');
+        if let (Some(id), Some("blob"), Some(size)) = (words.next(), words.next(), words.next()) {
+            if let Ok(size) = size.parse::<u64>() {
+                sizes.insert(id.to_owned(), size);
+            }
+        }
+    }
+    Ok(sizes)
+}
+
+/// The first [`SECRET_READ`] of each of `blobs` (index, id, size), by id: the ones that fit
+/// whole in one `git cat-file --batch`, each larger one in a `git cat-file blob` of its own, cut.
+fn read_blobs(
+    git: &Git,
+    blobs: &[(usize, String, u64)],
+) -> Result<HashMap<String, Vec<u8>>, Refusal> {
+    let mut read = HashMap::new();
+    let mut small: Vec<(&str, u64)> = Vec::new();
+    for (_, id, size) in blobs {
+        if *size as usize <= SECRET_READ {
+            if !small.iter().any(|(seen, _)| seen == id) {
+                small.push((id, *size));
+            }
+        } else if !read.contains_key(id) {
+            match git.run(&["cat-file", "blob", id], SECRET_READ) {
+                Ran::Ended(0, out) | Ran::Cut(out) => {
+                    read.insert(id.clone(), out);
+                }
+                Ran::Late => return Err(Refusal::TooLong),
+                _ => {}
+            }
+        }
+    }
+    if small.is_empty() {
+        return Ok(read);
+    }
+    let input: String = small.iter().map(|(id, _)| format!("{id}\n")).collect();
+    let cap = small
+        .iter()
+        .map(|(id, size)| *size as usize + id.len() + 32)
+        .sum::<usize>();
+    let args = [OsString::from("cat-file"), OsString::from("--batch")];
+    let out = match git.run_with(&args, cap, &[], Some(input.as_bytes())) {
+        Ran::Ended(0, out) | Ran::Cut(out) => out,
+        other => return Err(ran_refusal(other)),
+    };
+    // Each object: `<id> <type> <size>\n<content>\n`.
+    let mut at = 0;
+    while at < out.len() {
+        let Some(end) = out[at..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&out[at..at + end]).into_owned();
+        at += end + 1;
+        let mut words = header.split(' ');
+        let (Some(id), Some(_), Some(size)) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            continue;
+        };
+        let content = &out[at..(at + size).min(out.len())];
+        read.insert(id.to_owned(), content.to_vec());
+        at += size + 1;
+    }
+    Ok(read)
+}
+
+/// The first [`SECRET_READ`] bytes of the regular file at `path`, never through a link.
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(SECRET_READ as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The commit hooks git would run in the folder ([`HOOKS`], in order): a regular file of that
+/// name in the owner's `core.hooksPath` (a relative one taken from the folder, `~/` from `HOME`)
+/// or, when it is not set, in `git rev-parse --git-path hooks`; on Unix, an executable one.
+fn hooks(git: &Git, settings: &Settings, env: &Env) -> Result<Vec<String>, Refusal> {
+    let dir = match settings.text("core.hookspath") {
+        Some(path) => match (path.strip_prefix("~/"), env_get(env, "HOME")) {
+            (Some(rest), Some(home)) => Path::new(home).join(rest),
+            _ => git.folder().join(path),
+        },
+        None => {
+            // Without the guards: the one that turns hooks off would be the answer.
+            let args = [
+                OsString::from("rev-parse"),
+                OsString::from("--git-path"),
+                OsString::from("hooks"),
+            ];
+            match git.run_plain(&args, MAX_SMALL, git.env()) {
+                Ran::Ended(0, out) => git.folder().join(native_path(
+                    String::from_utf8_lossy(&out).trim_end().as_bytes(),
+                )),
+                other => return Err(ran_refusal(other)),
+            }
+        }
+    };
+    Ok(HOOKS
+        .iter()
+        .filter(|name| is_hook(&dir.join(name)))
+        .map(|name| (*name).to_owned())
+        .collect())
+}
+
+/// Whether git would run the file at `path` as a hook: a regular file (a link to one
+/// included); on Unix, executable.
+fn is_hook(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// A hash that changes whenever the owner's settings, `HEAD`, the branch, the listing (which
+/// holds the staged content's object ids), the size and time of change of a listed path's
+/// working-tree file (read without following a link), the marks or the hooks do.
+#[allow(clippy::too_many_arguments)]
+fn fingerprint(
+    folder: &Path,
+    settings: &Settings,
+    head: Option<&CommitHead>,
+    branch: Option<&str>,
+    status: &[u8],
+    files: &[CommitFile],
+    entries: &[Entry],
+    hooks: &[String],
+) -> String {
+    let mut hash = Sha256::new();
+    for (key, value) in &settings.0 {
+        hash.update(key.as_bytes());
+        match value {
+            Some(value) => {
+                hash.update(b"=");
+                hash.update(value.as_bytes());
+            }
+            None => hash.update(b"-"),
+        }
+        hash.update([0]);
+    }
+    hash.update([1]);
+    hash.update(head.map(|head| head.commit.as_str()).unwrap_or_default());
+    hash.update([0]);
+    match branch {
+        Some(branch) => {
+            hash.update(b"b:");
+            hash.update(branch.as_bytes());
+        }
+        None => hash.update(b"detached"),
+    }
+    hash.update([1]);
+    hash.update(status);
+    hash.update([1]);
+    for (file, entry) in files.iter().zip(entries) {
+        for path in std::iter::once(&entry.path).chain(&entry.old) {
+            match std::fs::symlink_metadata(folder.join(native_path(path))) {
+                Ok(meta) => {
+                    let at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |at| at.as_nanos());
+                    hash.update(format!("{}:{at}", meta.len()).as_bytes());
+                }
+                Err(_) => hash.update(b"-"),
+            }
+            hash.update([0]);
+        }
+        hash.update([u8::from(file.secret), u8::from(file.filtered)]);
+    }
+    hash.update([1]);
+    for hook in hooks {
+        hash.update(hook.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_cleaned_up_as_git_s_whitespace_mode_does() {
+        assert_eq!(clean_message("Subject"), "Subject\n");
+        assert_eq!(
+            clean_message("\n\n  \nSubject  \t\r\n\n\n\nBody line \n# kept\n\n\n"),
+            "Subject\n\nBody line\n# kept\n"
+        );
+        assert_eq!(
+            clean_message("a\r\n\r\n\r\nb\r\n"),
+            "a\n\nb\n",
+            "carriage returns are cut and empty lines made one"
+        );
+        assert_eq!(
+            clean_message("  leading spaces kept"),
+            "  leading spaces kept\n"
+        );
+        assert_eq!(clean_message("#only a comment"), "#only a comment\n");
+        assert_eq!(clean_message(""), "");
+        assert_eq!(clean_message(" \n\t\n\r\n  "), "");
+    }
+
+    #[test]
+    fn a_subject_is_cut_at_200_characters() {
+        assert_eq!(cut_subject("Short"), "Short");
+        let exact = "é".repeat(200);
+        assert_eq!(cut_subject(&exact), exact);
+        let cut = cut_subject(&"é".repeat(201));
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn secret_names_are_seen_in_any_case_and_examples_are_not() {
+        for path in [
+            ".env",
+            "app/.ENV",
+            ".env.local",
+            "config/.env.production",
+            "certs/server.pem",
+            "a/b/Private.KEY",
+            "store.p12",
+            "store.pfx",
+            "release.jks",
+            "android.keystore",
+            "putty.ppk",
+            "vault.kdbx",
+            "id_rsa",
+            "home/.ssh/id_ed25519",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ecdsa_sk",
+            "id_ed25519_sk",
+            ".netrc",
+            "_netrc",
+            ".git-credentials",
+        ] {
+            assert!(is_secret_name(path), "{path}");
+        }
+        for path in [
+            ".env.example",
+            "app/.env.sample",
+            ".env.template",
+            ".env.DIST",
+            "id_rsa.pub",
+            "environment.rs",
+            "keys.txt",
+            "my.env",
+            "pem",
+        ] {
+            assert!(!is_secret_name(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_private_key_line_is_found_with_any_words_between() {
+        assert!(holds_private_key(b"-----BEGIN PRIVATE KEY-----\nabc"));
+        assert!(holds_private_key(
+            b"x\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        ));
+        assert!(holds_private_key(
+            b"key = \"-----BEGIN RSA PRIVATE KEY-----\\nMII\""
+        ));
+        assert!(!holds_private_key(b"-----BEGIN PUBLIC KEY-----\n"));
+        assert!(!holds_private_key(
+            b"-----BEGIN CERTIFICATE-----\nPRIVATE KEY-----\n"
+        ));
+        assert!(!holds_private_key(b"-----BEGIN"));
+        assert!(!holds_private_key(b""));
+    }
+
+    #[test]
+    fn booleans_are_read_as_git_reads_them() {
+        for value in [
+            None,
+            Some("true"),
+            Some("YES"),
+            Some("on"),
+            Some("1"),
+            Some("2k"),
+            Some("x"),
+        ] {
+            assert!(git_bool(value), "{value:?}");
+        }
+        for value in [
+            Some("false"),
+            Some("No"),
+            Some("off"),
+            Some("0"),
+            Some("00"),
+            Some(""),
+        ] {
+            assert!(!git_bool(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn settings_keep_the_last_value_and_keys_without_one() {
+        let settings = Settings::parse(
+            b"user.name\nFirst\0user.name\nSecond Name\0user.email\na@b.c\0commit.gpgsign\0core.autocrlf\ninput\0",
+        );
+        let identity = settings.identity().unwrap();
+        assert_eq!(identity.name, "Second Name");
+        assert_eq!(identity.email, "a@b.c");
+        assert!(settings.signs());
+        assert_eq!(settings.passed_on(), vec![("core.autocrlf", Some("input"))]);
+        assert!(
+            Settings::parse(b"user.name\nx\0user.email\n\0")
+                .identity()
+                .is_none()
+        );
+        assert!(!Settings::default().signs());
+    }
+
+    #[test]
+    fn the_listing_reads_every_kind_of_entry() {
+        let zero = "0".repeat(40);
+        let blob = "a".repeat(40);
+        let out = format!(
+            "1 A. N... 000000 100644 100644 {zero} {blob} new file.txt\0\
+             1 MM N... 100644 100644 100644 {blob} {blob} both\0\
+             1 D. N... 100644 000000 000000 {blob} {zero} gone\0\
+             2 R. N... 100644 100644 100644 {blob} {blob} R100 to\0from\0\
+             1 .D N... 100644 100644 000000 {blob} {blob} deleted\0\
+             1 .A N... 000000 000000 100644 {zero} {zero} intent\0\
+             ? untracked\0"
+        );
+        let listing = parse_status(out.as_bytes());
+        assert!(!listing.unmerged && !listing.more);
+        type Row<'a> = (&'a str, Option<&'a str>, Option<Staged>, Option<Unstaged>);
+        let shown: Vec<Row<'_>> = listing
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.old_path.as_deref(), f.staged, f.unstaged))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("new file.txt", None, Some(Staged::Added), None),
+                (
+                    "both",
+                    None,
+                    Some(Staged::Modified),
+                    Some(Unstaged::Modified)
+                ),
+                ("gone", None, Some(Staged::Deleted), None),
+                ("to", Some("from"), Some(Staged::Renamed), None),
+                ("deleted", None, None, Some(Unstaged::Deleted)),
+                ("intent", None, None, Some(Unstaged::Untracked)),
+                ("untracked", None, None, Some(Unstaged::Untracked)),
+            ]
+        );
+        assert_eq!(listing.entries[0].blob.as_deref(), Some(blob.as_str()));
+        assert_eq!(listing.entries[2].blob, None);
+        assert_eq!(listing.entries[3].old.as_deref(), Some(&b"from"[..]));
+        assert_eq!(listing.entries[6].blob, None);
+
+        let conflicted = parse_status(
+            format!("u UU N... 100644 100644 100644 100644 {blob} {blob} {blob} c\0").as_bytes(),
+        );
+        assert!(conflicted.unmerged);
+
+        let many: String = (0..=MAX_ENTRIES).map(|i| format!("? f{i}\0")).collect();
+        let listing = parse_status(many.as_bytes());
+        assert!(listing.more);
+        assert_eq!(listing.files.len(), MAX_ENTRIES);
+    }
+}
