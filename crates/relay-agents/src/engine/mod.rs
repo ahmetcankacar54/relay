@@ -8,6 +8,7 @@ mod answers;
 mod attachments;
 mod coalesce;
 mod commands;
+mod commit;
 mod continuation;
 mod events;
 mod external;

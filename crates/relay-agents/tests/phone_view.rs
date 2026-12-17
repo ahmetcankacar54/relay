@@ -524,6 +524,24 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
                 Expect::Forbidden,
             ),
         ],
+        // So are commits, staging and unstaging included.
+        "commit.preview" => one(json!({ "threadId": thread }), Expect::Forbidden),
+        "commit.stage" => vec![
+            (
+                json!({ "threadId": thread, "paths": ["a.txt"], "staged": true,
+                        "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+            (
+                json!({ "threadId": thread, "paths": ["a.txt"], "staged": false,
+                        "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+        ],
+        "commit.apply" => one(
+            json!({ "threadId": thread, "message": "Fix it", "fingerprint": "f" }),
+            Expect::Forbidden,
+        ),
         other => panic!("the walk has no case for {other}: add one"),
     }
 }

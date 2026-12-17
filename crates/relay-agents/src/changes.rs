@@ -655,7 +655,7 @@ fn parse_status(bytes: &[u8]) -> (Vec<ChangedFile>, bool) {
 
 /// Lines added and removed per path from `git diff --numstat -z`: `added\tremoved\tpath`, or
 /// `added\tremoved\t` followed by the old and the new path for a rename; `-` for a binary file.
-fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
+pub(crate) fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
     let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u32>().ok();
     let mut counts = HashMap::new();
     let mut fields = fields(bytes).into_iter();

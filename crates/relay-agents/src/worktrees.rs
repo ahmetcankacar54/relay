@@ -563,7 +563,7 @@ pub(crate) fn full_id(out: &[u8]) -> Option<String> {
 
 /// The first line of a commit's message from `git cat-file commit`: what follows the headers and
 /// the empty line after them; cut to [`MAX_SUBJECT_CHARS`] with "…".
-fn subject_of(object: &[u8]) -> String {
+pub(crate) fn subject_of(object: &[u8]) -> String {
     let text = String::from_utf8_lossy(object);
     let message = text.split_once("\n\n").map(|(_, m)| m).unwrap_or_default();
     let line = message.lines().next().unwrap_or_default().trim_end();
@@ -1083,6 +1083,25 @@ impl Git {
         false
     }
 
+    /// The environment every call runs with.
+    pub(crate) fn env(&self) -> &Env {
+        &self.env
+    }
+
+    /// Adds `-c <key>=<value>` (`-c <key>` for a key set without a value) for each of `settings`
+    /// to every later call of this runner, after the guards: such as the owner's own
+    /// `core.autocrlf`, so that files are staged as the owner's git stages them. A key of the
+    /// guards is never given here.
+    pub(crate) fn add_settings(&mut self, settings: &[(&str, Option<&str>)]) {
+        for (key, value) in settings {
+            self.guards.push("-c".into());
+            self.guards.push(match value {
+                Some(value) => format!("{key}={value}").into(),
+                None => (*key).into(),
+            });
+        }
+    }
+
     pub(crate) fn run(&self, args: &[&str], cap: usize) -> Ran {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         self.run_os(&args, cap)
@@ -1104,6 +1123,26 @@ impl Git {
         extra: &[(&str, &OsStr)],
         input: Option<&[u8]>,
     ) -> Ran {
+        self.spawn(args, cap, true, &self.env, extra, input)
+    }
+
+    /// A call that only reads, such as `git config` reading the owner's own settings: run as
+    /// [`Git::run_os`] is (its git folder, work tree, process group and deadline), but with none
+    /// of the guards on its command line, which it would list as settings, and with `env` as its
+    /// whole environment. Only for a git command that runs no program of the owner's.
+    pub(crate) fn run_plain(&self, args: &[OsString], cap: usize, env: &Env) -> Ran {
+        self.spawn(args, cap, false, env, &[], None)
+    }
+
+    fn spawn(
+        &self,
+        args: &[OsString],
+        cap: usize,
+        guarded: bool,
+        env: &Env,
+        extra: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+    ) -> Ran {
         let Some(left) = self
             .deadline
             .checked_duration_since(Instant::now())
@@ -1115,16 +1154,17 @@ impl Git {
         git_dir.push(&self.git_dir);
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.folder);
+        let guards: &[OsString] = if guarded { &self.guards } else { &[] };
         let mut command = Command::new(&self.exe);
         command
             .arg(git_dir)
             .arg(work_tree)
             .arg("--no-pager")
-            .args(&self.guards)
+            .args(guards)
             .args(args)
             .current_dir(&self.folder)
             .env_clear()
-            .envs(&self.env)
+            .envs(env)
             .envs(extra.iter().copied())
             .stdin(if input.is_some() {
                 Stdio::piped()

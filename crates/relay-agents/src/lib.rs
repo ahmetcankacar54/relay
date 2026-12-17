@@ -9,6 +9,7 @@ pub mod approval;
 pub mod assets;
 pub mod changes;
 pub mod codex_app;
+pub mod commit;
 pub mod delegate;
 #[cfg(feature = "http")]
 pub mod devices;

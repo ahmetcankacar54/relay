@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use base64::Engine as _;
 
+use crate::commit::{COMMIT_DESKTOP_ONLY_TEXT, CommitPreview, Committed};
 use crate::engine::{
     Engine, EngineError, ImportRequest, ItemsPage, NewMessage, NewThread, ThreadPatch,
 };
@@ -384,6 +385,40 @@ pub struct RestorePreviewAnswer {
     pub preview: RestorePreview,
 }
 
+/// `commit.stage`: the listed paths to stage (`staged`) or unstage, and the preview's
+/// fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitStageParams {
+    thread_id: String,
+    paths: Vec<String>,
+    staged: bool,
+    fingerprint: String,
+}
+
+/// `commit.apply`: the owner's message and the preview's fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitApplyParams {
+    thread_id: String,
+    message: String,
+    fingerprint: String,
+}
+
+/// The answer to `commit.preview` and `commit.stage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitPreviewAnswer {
+    pub preview: CommitPreview,
+}
+
+/// The answer to `commit.apply`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitApplyAnswer {
+    pub commit: Committed,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadAnswer {
@@ -691,6 +726,9 @@ pub const METHODS: &[&str] = &[
     "worktree.remove",
     "restore.preview",
     "restore.apply",
+    "commit.preview",
+    "commit.stage",
+    "commit.apply",
 ];
 
 impl Engine {
@@ -1167,6 +1205,42 @@ impl Engine {
                     .restore_apply_for(caller, &p.thread_id, p.turn, &p.fingerprint, &env)
                     .map_err(map_engine_err)?;
                 to_json(ThreadAnswer { thread })
+            }
+            "commit.preview" => {
+                // A device is refused before anything else is checked.
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: ThreadIdParams = parse_params(method, params)?;
+                // git runs outside the engine's lock.
+                let env: Env = std::env::vars().collect();
+                let preview = self
+                    .commit_preview_for(caller, &p.thread_id, &env)
+                    .map_err(map_engine_err)?;
+                to_json(CommitPreviewAnswer { preview })
+            }
+            "commit.stage" => {
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: CommitStageParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let preview = self
+                    .commit_stage_for(
+                        caller,
+                        &p.thread_id,
+                        &p.paths,
+                        p.staged,
+                        &p.fingerprint,
+                        &env,
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(CommitPreviewAnswer { preview })
+            }
+            "commit.apply" => {
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: CommitApplyParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let commit = self
+                    .commit_apply_for(caller, &p.thread_id, &p.message, &p.fingerprint, &env)
+                    .map_err(map_engine_err)?;
+                to_json(CommitApplyAnswer { commit })
             }
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }
