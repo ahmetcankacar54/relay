@@ -5,12 +5,14 @@
 //!
 //! Nothing is staged or committed while anything may write in the folder ([`Core::commit_busy`]):
 //! for a thread with a live working copy, the thread itself; for a thread in its project's own
-//! folder, every thread of the project without one. While a stage or a commit runs, no turn of
-//! those threads starts ([`Ending`], taken for each of them under the same lock that found them
-//! idle). The engine's lock is never held while git runs. Nothing is kept in the store and no
-//! event goes out: the page reads Changes again itself.
+//! folder, every thread without one of the project and of every project whose folder lies inside
+//! that folder (a package of a monorepo added as a project of its own). While a stage or a commit
+//! runs, no turn of those threads starts ([`Ending`], taken for each of them under the same lock
+//! that found them idle). The engine's lock is never held while git runs. Nothing is kept in the
+//! store and no event goes out: the page reads Changes again itself.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use crate::commit::{
     self, COMMIT_BUSY_TEXT, COMMIT_DESKTOP_ONLY_TEXT, CommitPreview, Committed, Folder, Refusal,
@@ -19,6 +21,7 @@ use crate::env::Env;
 use crate::model::{Caller, Thread};
 
 use super::commands::Ending;
+use super::phone::resolved;
 use super::threads::load_visible_thread;
 use super::{Core, Engine, EngineError, map_store_err};
 
@@ -64,17 +67,39 @@ fn has_live_copy(thread: &Thread) -> bool {
 
 impl Core {
     /// The threads that may write in `thread`'s folder: `thread` itself when it has a live
-    /// working copy; otherwise every thread of its project without one.
+    /// working copy; otherwise every thread without one of its project and of every project whose
+    /// folder lies inside its project's folder (resolved now, or where it resolved when added).
     fn commit_writers(&self, thread: &Thread) -> Result<Vec<Thread>, EngineError> {
         if has_live_copy(thread) {
             return Ok(vec![thread.clone()]);
         }
-        Ok(self
-            .store()?
+        let store = self.store()?;
+        let projects = store.projects().map_err(map_store_err)?;
+        let folder = projects
+            .iter()
+            .find(|project| project.id == thread.project_id)
+            .map(|project| resolved(Path::new(&project.path)));
+        let mut inside: HashSet<String> = HashSet::from([thread.project_id.clone()]);
+        if let Some(folder) = &folder {
+            for project in &projects {
+                let recorded = store
+                    .project_real_path(&project.id)
+                    .map_err(map_store_err)?
+                    .map(PathBuf::from);
+                let now = resolved(Path::new(&project.path));
+                if std::iter::once(now)
+                    .chain(recorded)
+                    .any(|at| at.starts_with(folder))
+                {
+                    inside.insert(project.id.clone());
+                }
+            }
+        }
+        Ok(store
             .threads(true)
             .map_err(map_store_err)?
             .into_iter()
-            .filter(|other| other.project_id == thread.project_id && !has_live_copy(other))
+            .filter(|other| inside.contains(&other.project_id) && !has_live_copy(other))
             .collect())
     }
 

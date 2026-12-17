@@ -7,11 +7,14 @@
 //! configuration, a short list of kept variables, no credentials or agent sockets), in a process
 //! group of its own that ends with it, under one deadline for the whole operation. Each call also
 //! turns off on its own command line what could run a program of the owner's: hooks (husky's
-//! `core.hooksPath` included), the file-system monitor, the global attributes file and automatic
-//! housekeeping, and it empties every filter driver the repository's configuration names (and,
-//! in a copy, the drivers its own `config.worktree` names). A partial clone never fetches what it
-//! lacks ([`git_env`]). A repository whose base commit (or `info/attributes`) asks for a filter,
-//! that has submodules or any gitlink, or that is a partial clone, gets no working copy at all.
+//! `core.hooksPath` included, and hooks defined in configuration, event by event), the file-system
+//! monitor, every transport, the global attributes file and automatic housekeeping, and it
+//! empties every filter driver the repository's configuration names (and, in a copy, the drivers
+//! its own `config.worktree` names). A partial clone never fetches what it lacks ([`git_env`]).
+//! Every call names `Relay <relay@localhost>` as its author and committer unless it gives a name
+//! of its own, so a reflog line git writes never carries the computer account's name and host. A
+//! repository whose base commit (or `info/attributes`) asks for a filter, that has submodules or
+//! any gitlink, or that is a partial clone, gets no working copy at all.
 //!
 //! A copy is known by the folder git keeps its record in (`<common>/worktrees/<id>`), kept when
 //! it is made, and by a file Relay leaves in that record then ([`RECORD_MARK`]): a folder at its
@@ -730,6 +733,7 @@ impl Ran {
 /// outright, its work tree the folder it was opened on, one deadline for the whole operation, and
 /// on each command line the settings that keep the owner's programs from running. Restore points
 /// ([`crate::restore`]) run through it too.
+#[derive(Clone)]
 pub(crate) struct Git {
     exe: PathBuf,
     env: Env,
@@ -743,13 +747,37 @@ pub(crate) struct Git {
     guards: Vec<OsString>,
 }
 
-/// The settings every call gets, before the filter drivers are emptied.
-const GUARDS: &[&str] = &[
+/// The settings every call gets, before the filter drivers are emptied. `core.hooksPath` turns
+/// off the hooks of the hooks folder; `hook.<event>.enabled=false` turns off every hook of that
+/// event, those defined in configuration too (`hook.<name>.command`, which `core.hooksPath` does
+/// not stop), for each event a command Relay runs or a commit can fire (a git that does not know
+/// these keys ignores them). `protocol.allow=never` keeps every transport closed, with
+/// [`git_env`]'s `GIT_ALLOW_PROTOCOL`, which a repository's own `protocol.<name>.allow` cannot
+/// open again.
+pub(crate) const GUARDS: &[&str] = &[
     "core.hooksPath=/dev/null",
+    "hook.reference-transaction.enabled=false",
+    "hook.post-index-change.enabled=false",
+    "hook.post-checkout.enabled=false",
+    "hook.pre-auto-gc.enabled=false",
+    "hook.pre-commit.enabled=false",
+    "hook.prepare-commit-msg.enabled=false",
+    "hook.commit-msg.enabled=false",
+    "hook.post-commit.enabled=false",
     "core.fsmonitor=false",
     "core.attributesFile=/dev/null",
+    "protocol.allow=never",
     "gc.auto=0",
     "submodule.recurse=false",
+];
+
+/// The author and committer of every call that names none of its own: git writes them in the
+/// reflog lines of the refs it changes (a working copy's new branch, for one).
+const RELAY_IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "Relay"),
+    ("GIT_AUTHOR_EMAIL", "relay@localhost"),
+    ("GIT_COMMITTER_NAME", "Relay"),
+    ("GIT_COMMITTER_EMAIL", "relay@localhost"),
 ];
 
 impl Git {
@@ -764,6 +792,10 @@ impl Git {
         let mut env = git_env(env, &exe);
         // No system attributes file either (the global one is off on each command line).
         env.insert("GIT_ATTR_NOSYSTEM".to_owned(), "1".to_owned());
+        // Never the computer account's name and host; a call that names its own overrides it.
+        for (key, value) in RELAY_IDENTITY {
+            env.insert(key.to_owned(), value.to_owned());
+        }
         let mut git = Git {
             exe,
             env,
@@ -1083,6 +1115,15 @@ impl Git {
         false
     }
 
+    /// This runner with `deadline` for its later calls instead: for a read that must still be
+    /// made once the operation's time ran out, such as of the ref a commit updated.
+    pub(crate) fn until(&self, deadline: Instant) -> Git {
+        Git {
+            deadline,
+            ..self.clone()
+        }
+    }
+
     /// The environment every call runs with.
     pub(crate) fn env(&self) -> &Env {
         &self.env
@@ -1090,8 +1131,9 @@ impl Git {
 
     /// Adds `-c <key>=<value>` (`-c <key>` for a key set without a value) for each of `settings`
     /// to every later call of this runner, after the guards: such as the owner's own
-    /// `core.autocrlf`, so that files are staged as the owner's git stages them. A key of the
-    /// guards is never given here.
+    /// `core.autocrlf`, so that files are staged as the owner's git stages them. Coming later, a
+    /// key given here overrides a guard of the same key: only the owner's `core.attributesFile`
+    /// is ever given so (a commit's, [`crate::commit`]), which runs no program.
     pub(crate) fn add_settings(&mut self, settings: &[(&str, Option<&str>)]) {
         for (key, value) in settings {
             self.guards.push("-c".into());
@@ -1294,5 +1336,56 @@ mod tests {
         let (count, files) = status_entries(&many);
         assert_eq!(count, 30);
         assert_eq!(files.len(), MAX_FILES_SHOWN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_object_never_starts_a_transport_even_where_git_would_fetch_it() {
+        use crate::changes::partial_clone;
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let env: Env = std::env::vars().collect();
+        let args: Vec<OsString> = ["diff", "--cached", "--numstat"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        // Without the guards and with lazy fetching left on, git reaches the remote.
+        let (folder, mark) = partial_clone::make(&root, "control", None);
+        let git = Git::open(&folder, &env, Instant::now() + Duration::from_secs(30)).unwrap();
+        let mut open_env = git.env().clone();
+        open_env.remove("GIT_NO_LAZY_FETCH");
+        open_env.remove("GIT_ALLOW_PROTOCOL");
+        let _ = git.run_plain(&args, MAX_LIST, &open_env);
+        assert!(mark.exists());
+        // The guards alone keep it closed, also where the repository allows the protocol itself;
+        // and with the environment's `GIT_ALLOW_PROTOCOL` alone too.
+        for (name, allowed) in [("plain", None), ("allowed", Some("file"))] {
+            let (folder, mark) = partial_clone::make(&root, name, allowed);
+            let mut git =
+                Git::open(&folder, &env, Instant::now() + Duration::from_secs(30)).unwrap();
+            git.env.remove("GIT_NO_LAZY_FETCH");
+            let _ = git.run_os(&args, MAX_LIST);
+            assert!(!mark.exists(), "{name}");
+            let _ = git.run_plain(&args, MAX_LIST, &git.env.clone());
+            assert!(!mark.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_guarded_call_turns_off_hooks_of_every_kind_and_transports() {
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "hook.reference-transaction.enabled=false",
+            "hook.post-index-change.enabled=false",
+            "hook.post-checkout.enabled=false",
+            "hook.pre-auto-gc.enabled=false",
+            "hook.pre-commit.enabled=false",
+            "hook.prepare-commit-msg.enabled=false",
+            "hook.commit-msg.enabled=false",
+            "hook.post-commit.enabled=false",
+            "protocol.allow=never",
+        ] {
+            assert!(GUARDS.contains(&setting), "{setting}");
+        }
     }
 }

@@ -2,20 +2,23 @@
 //! unstaging listed files, and one commit of the staging area on whatever `HEAD` the folder has.
 //! This is the git side; the engine decides who may ask and when (`engine::commit`).
 //!
-//! Every git call runs through the working copies' runner ([`Git`]): no hooks (not even
-//! `reference-transaction`), no file-system monitor, no system or global configuration, every
-//! filter driver emptied, its process group and one deadline for the whole operation
-//! ([`COMMIT_TIME`]). The one exception is the first call of each operation, which reads the
-//! owner's own settings ([`OWNER_SETTINGS`]) with the owner's configuration and runs nothing but
-//! `git config`; four of them are then passed on to every later call, so files are staged and
-//! listed as the owner's git would.
+//! Every git call runs through the working copies' runner ([`Git`]): no hooks of any kind (not
+//! even `reference-transaction`), no file-system monitor, no transport, no system or global
+//! configuration, every filter driver emptied, its process group and one deadline for the whole
+//! operation ([`COMMIT_TIME`]). The one exception is the first call of each operation, which
+//! reads the owner's own settings ([`OWNER_SETTINGS`]) with the owner's configuration and runs
+//! nothing but `git config`; five of them are then passed on to every later call (the owner's
+//! attributes file among them, overriding the runner's, or git's default one when it exists), so
+//! files are staged and listed as the owner's git would.
 //!
 //! A commit is made of the staging area exactly as git would commit it, and only as the owner was
 //! shown it (the fingerprint of [`preview`]): `write-tree`, `commit-tree` with the owner's
-//! identity and the owner's message, then `update-ref` from the `HEAD` the owner saw. Relay never
-//! runs `git commit`, never signs, never pushes and never adds a line to the message.
+//! identity and the owner's message, then `update-ref` of the branch the owner was shown (or of a
+//! detached `HEAD`) from the commit the owner saw. Relay never runs `git commit`, never signs,
+//! never pushes and never adds a line to the message. Neither a submodule (a gitlink) nor another
+//! repository inside this one is ever staged or committed ([`Refusal::Nested`]).
 //!
-//! Paths given to git go NUL-separated on standard input, read literally
+//! Paths given to git go NUL-separated on standard input where git allows it, read literally
 //! (`GIT_LITERAL_PATHSPECS=1`). A file that looks like it holds a secret is never staged or
 //! committed ([`is_secret_name`], [`holds_private_key`]); one git runs a filter for is never
 //! staged. Nothing here holds the engine's lock.
@@ -77,6 +80,9 @@ pub const GIT_TOO_LONG_TEXT: &str = "git took too long, so Relay stopped.";
 /// C17.
 pub const LOCKED_TEXT: &str =
     "Another git command is using this repository. Try again in a moment.";
+/// C18.
+pub const NESTED_TEXT: &str =
+    "Relay does not commit submodules or repositories inside this one. Commit them with git.";
 
 /// How long one preview, stage or commit may take, from its first git call to its last.
 pub const COMMIT_TIME: Duration = Duration::from_secs(60);
@@ -87,19 +93,24 @@ pub const MAX_STATUS_LIST: usize = 2 * 1024 * 1024;
 /// The longest message, after cleanup, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 /// How much of one file's staged content, and of its working-tree file, the secret check reads.
-pub const SECRET_READ: usize = 256 * 1024;
-/// How much the secret check reads for one preview in all.
-pub const SECRET_BUDGET: u64 = 64 * 1024 * 1024;
+/// Every listed file is read so far, however many there are.
+pub const SECRET_READ: usize = 64 * 1024;
+/// How much of a staged file git calls binary is looked at for a NUL byte, as git itself does.
+const BINARY_PROBE: usize = 8_000;
+/// The most staged content one `git cat-file --batch` reads.
+const BATCH: usize = 8 * 1024 * 1024;
+/// How long the ref a commit updated may still be read once the operation's time ran out.
+const READ_BACK: Duration = Duration::from_secs(5);
 /// The owner's settings read before anything else, and no other: as `git config --get-regexp`
 /// names them (section and key in lower case).
-pub const OWNER_SETTINGS: &str =
-    r"^(user\.(name|email)|commit\.gpgsign|core\.(autocrlf|eol|safecrlf|excludesfile|hookspath))$";
+pub const OWNER_SETTINGS: &str = r"^(user\.(name|email)|commit\.gpgsign|core\.(autocrlf|eol|safecrlf|excludesfile|hookspath|attributesfile))$";
 /// The owner's settings passed on as `-c` settings to every later call of an operation.
-const PASSED_ON: [&str; 4] = [
+const PASSED_ON: [&str; 5] = [
     "core.autocrlf",
     "core.eol",
     "core.safecrlf",
     "core.excludesfile",
+    "core.attributesfile",
 ];
 /// The commit hooks git would run, in this order.
 const HOOKS: [&str; 4] = [
@@ -178,6 +189,8 @@ pub enum Refusal {
     TooLong,
     /// C17.
     Locked,
+    /// C18: a gitlink is staged, or staging was asked of another repository inside this one.
+    Nested,
 }
 
 impl Refusal {
@@ -202,6 +215,7 @@ impl Refusal {
             Refusal::NotStaged => NOT_STAGED_TEXT,
             Refusal::TooLong => GIT_TOO_LONG_TEXT,
             Refusal::Locked => LOCKED_TEXT,
+            Refusal::Nested => NESTED_TEXT,
         }
     }
 }
@@ -253,6 +267,10 @@ pub struct CommitFile {
     /// git runs a filter for it (such as Git LFS): Relay does not stage it. Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub filtered: bool,
+    /// An untracked folder git lists as `dir/`: another repository inside this one, which Relay
+    /// never stages. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested: bool,
 }
 
 /// The commit `HEAD` names.
@@ -326,16 +344,16 @@ pub struct Folder<'a> {
 
 /// What [`preview`] answers.
 pub fn preview(folder: &Folder<'_>, env: &Env) -> Result<CommitPreview, Refusal> {
-    let (git, settings) = open(folder, env)?;
+    let (git, settings) = open(folder, env, Instant::now() + COMMIT_TIME)?;
     Ok(look(&git, &settings, env)?.preview)
 }
 
 /// Stages (`staged`) or unstages the listed `paths` (each a listed `path` or `oldPath`) when the
 /// folder is still as the owner was shown it (`fingerprint`); then what [`preview`] answers.
 /// Checks first, in this order, before anything is written: conflicts, identity, signing, the
-/// fingerprint and the paths ([`Refusal::Changed`]), then for staging no secret
-/// ([`Refusal::Secret`]) and no filtered file ([`Refusal::Filtered`]). Unstaging is allowed for
-/// every listed path.
+/// fingerprint and the paths ([`Refusal::Changed`]), then for staging no other repository inside
+/// this one ([`Refusal::Nested`]), no secret ([`Refusal::Secret`]) and no filtered file
+/// ([`Refusal::Filtered`]). Unstaging is allowed for every listed path.
 pub fn stage(
     folder: &Folder<'_>,
     paths: &[String],
@@ -347,7 +365,7 @@ pub fn stage(
         Refusal::NotCommitted => Refusal::NotStaged,
         other => other,
     };
-    let (git, settings) = open(folder, env).map_err(failed)?;
+    let (git, settings) = open(folder, env, Instant::now() + COMMIT_TIME).map_err(failed)?;
     let looked = look(&git, &settings, env).map_err(failed)?;
     if looked.preview.fingerprint != fingerprint {
         return Err(Refusal::Changed);
@@ -379,6 +397,9 @@ pub fn stage(
         }
     }
     if staged {
+        if entries.iter().any(|file| file.nested) {
+            return Err(Refusal::Nested);
+        }
         if entries.iter().any(|file| file.secret) {
             return Err(Refusal::Secret);
         }
@@ -417,17 +438,36 @@ pub fn stage(
 
 /// Commits what is staged, with `message` cleaned up ([`clean_message`]), when the folder is
 /// still as the owner was shown it (`fingerprint`). Checks first, before anything is written:
-/// conflicts, identity, signing, the message, the fingerprint, something staged, no staged
-/// secret. Then `write-tree`, `commit-tree` with the owner's identity and `update-ref` of `HEAD`
-/// from the commit the owner saw: a `HEAD` that moved meanwhile changes nothing
-/// ([`Refusal::Changed`]). The staging area is not written.
+/// conflicts, identity, signing, gitlinks, the message, the fingerprint, something staged, no
+/// staged secret. Then `write-tree`, `commit-tree` with the owner's identity and `update-ref`,
+/// from the commit the owner saw, of the branch the owner was shown, or of `HEAD` when it was and
+/// still is detached: a ref that moved meanwhile changes nothing ([`Refusal::Changed`]). The ref
+/// is read afterwards: when it names the new commit, that is the answer, whatever `update-ref`'s
+/// end. The staging area is not written.
 pub fn apply(
     folder: &Folder<'_>,
     message: &str,
     fingerprint: &str,
     env: &Env,
 ) -> Result<Committed, Refusal> {
-    let (git, settings) = open(folder, env)?;
+    apply_until(
+        folder,
+        message,
+        fingerprint,
+        env,
+        Instant::now() + COMMIT_TIME,
+    )
+}
+
+/// [`apply`] with `deadline` for the whole operation.
+fn apply_until(
+    folder: &Folder<'_>,
+    message: &str,
+    fingerprint: &str,
+    env: &Env,
+    deadline: Instant,
+) -> Result<Committed, Refusal> {
+    let (git, settings) = open(folder, env, deadline)?;
     let looked = look(&git, &settings, env)?;
     let message = clean_message(message);
     if message.is_empty() {
@@ -476,6 +516,7 @@ pub fn apply(
     let identity = &looked.preview.identity;
     let name = OsStr::new(&identity.name);
     let email = OsStr::new(&identity.email);
+    // The commit's author and committer, and the name the reflog lines of `update-ref` carry.
     let who = [
         ("GIT_AUTHOR_NAME", name),
         ("GIT_AUTHOR_EMAIL", email),
@@ -499,31 +540,49 @@ pub fn apply(
         None => format!("commit (initial): {subject}"),
     };
     let expected = old.clone().unwrap_or_else(|| "0".repeat(commit.len()));
-    let updated = git.run_os(
-        &[
-            "update-ref".into(),
-            "-m".into(),
-            reflog.into(),
-            "HEAD".into(),
-            commit.clone().into(),
-            expected.into(),
-        ],
-        4096,
-    );
-    match updated {
-        Ran::Ended(0, _) => {}
-        Ran::Late => return Err(Refusal::TooLong),
-        _ => {
-            if head_commit(&git)? != old {
-                return Err(Refusal::Changed);
+    let mut args: Vec<OsString> = vec!["update-ref".into(), "-m".into(), reflog.into()];
+    let target = match &looked.target {
+        // The branch the owner was shown, wherever `HEAD` points now; git still writes `HEAD`'s
+        // reflog while `HEAD` points at it.
+        Some(target) => target.clone(),
+        None => {
+            // Still detached: a `HEAD` that points at a branch now is not what was shown.
+            match git.run(&["symbolic-ref", "-q", "HEAD"], 4096) {
+                Ran::Ended(1, _) => {}
+                Ran::Ended(0, _) => return Err(Refusal::Changed),
+                other => return Err(failed(other)),
             }
-            return Err(locked_or(&git, Refusal::NotCommitted));
+            // `HEAD` itself, never a branch it might point at by now.
+            args.push("--no-deref".into());
+            "HEAD".to_owned()
+        }
+    };
+    args.extend([
+        OsString::from(&target),
+        OsString::from(&commit),
+        OsString::from(expected),
+    ]);
+    let updated = git.run_with(&args, 4096, &who, None);
+    // What the ref names now decides, also when `update-ref` ended badly or late after it was
+    // written.
+    let after = git.until(Instant::now() + READ_BACK);
+    // `None` when it could not be read; `Some(None)` when it does not exist.
+    let now = match after.run(&["rev-parse", "--verify", "--quiet", &target], 256) {
+        Ran::Ended(0, out) => full_id(&out).map(Some),
+        Ran::Ended(1, _) => Some(None),
+        _ => None,
+    };
+    match now {
+        Some(Some(now)) if now == commit => {}
+        Some(now) if now != old => return Err(Refusal::Changed),
+        _ => {
+            return Err(match updated {
+                Ran::Late => Refusal::TooLong,
+                _ => locked_or(&git, Refusal::NotCommitted),
+            });
         }
     }
-    if head_commit(&git).ok().flatten().as_deref() != Some(commit.as_str()) {
-        return Err(Refusal::NotCommitted);
-    }
-    let short = match git.run(&["rev-parse", "--short", &commit], 256) {
+    let short = match after.run(&["rev-parse", "--short", &commit], 256) {
         Ran::Ended(0, out) => String::from_utf8_lossy(&out).trim().to_owned(),
         _ => commit.chars().take(7).collect(),
     };
@@ -679,17 +738,16 @@ impl Settings {
     }
 }
 
-/// git on the folder, with the owner's settings read first and those passed on added.
-fn open(folder: &Folder<'_>, env: &Env) -> Result<(Git, Settings), Refusal> {
-    let mut git =
-        Git::open(folder.path, env, Instant::now() + COMMIT_TIME).map_err(
-            |refusal| match refusal {
-                crate::worktrees::Refusal::NotRepository => Refusal::NotRepository,
-                crate::worktrees::Refusal::NoGit => Refusal::NoGit,
-                crate::worktrees::Refusal::TooLong => Refusal::TooLong,
-                _ => Refusal::NotCommitted,
-            },
-        )?;
+/// git on the folder until `deadline`, with the owner's settings read first and those passed on
+/// added: when the owner names no attributes file, git's default one ([`default_attributes`])
+/// when it exists.
+fn open(folder: &Folder<'_>, env: &Env, deadline: Instant) -> Result<(Git, Settings), Refusal> {
+    let mut git = Git::open(folder.path, env, deadline).map_err(|refusal| match refusal {
+        crate::worktrees::Refusal::NotRepository => Refusal::NotRepository,
+        crate::worktrees::Refusal::NoGit => Refusal::NoGit,
+        crate::worktrees::Refusal::TooLong => Refusal::TooLong,
+        _ => Refusal::NotCommitted,
+    })?;
     if folder
         .record
         .is_some_and(|record| !is_record(git.git_dir(), record))
@@ -697,9 +755,30 @@ fn open(folder: &Folder<'_>, env: &Env) -> Result<(Git, Settings), Refusal> {
         return Err(Refusal::Moved);
     }
     let settings = owner_settings(&git, env)?;
-    let passed = settings.passed_on();
+    let mut passed = settings.passed_on();
+    let default = default_attributes(env);
+    if settings.get("core.attributesfile").is_none() {
+        if let Some(default) = &default {
+            passed.push(("core.attributesfile", Some(default.as_str())));
+        }
+    }
     git.add_settings(&passed);
     Ok((git, settings))
+}
+
+/// git's own place for the owner's attributes file when `core.attributesFile` is not set:
+/// `$XDG_CONFIG_HOME/git/attributes`, or `$HOME/.config/git/attributes` without one; only when a
+/// file is there.
+fn default_attributes(env: &Env) -> Option<String> {
+    let base = match env_get(env, "XDG_CONFIG_HOME").filter(|xdg| !xdg.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg),
+        None => Path::new(env_get(env, "HOME").filter(|home| !home.is_empty())?).join(".config"),
+    };
+    let path = base.join("git").join("attributes");
+    std::fs::metadata(&path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    path.to_str().map(str::to_owned)
 }
 
 /// The owner's settings, read with the owner's own configuration (system, global and the
@@ -851,6 +930,8 @@ fn parse_status(bytes: &[u8]) -> Listing {
         };
         let renamed = staged == Some(Staged::Renamed);
         let old = old.filter(|_| renamed);
+        // git lists another repository inside this one as an untracked folder.
+        let nested = kind == b'?' && path.ends_with(b"/");
         listing.files.push(CommitFile {
             path: String::from_utf8_lossy(path).into_owned(),
             old_path: old.map(|old| String::from_utf8_lossy(old).into_owned()),
@@ -860,6 +941,7 @@ fn parse_status(bytes: &[u8]) -> Listing {
             removed: None,
             secret: false,
             filtered: false,
+            nested,
         });
         listing.entries.push(Entry {
             path: path.to_vec(),
@@ -877,11 +959,14 @@ struct Looked {
     entries: Vec<Entry>,
     /// The listing as git printed it.
     status: Vec<u8>,
+    /// The ref `HEAD` points at, in full (`refs/heads/<branch>`); `None` when it is detached.
+    target: Option<String>,
 }
 
 /// Reads everything a preview answers, refusing in this order: an unmerged path
 /// ([`Refusal::Conflicts`]), a listing too long ([`Refusal::TooMany`]), no identity
-/// ([`Refusal::NoIdentity`]), signing ([`Refusal::Signs`]).
+/// ([`Refusal::NoIdentity`]), signing ([`Refusal::Signs`]), a staged gitlink
+/// ([`Refusal::Nested`]).
 fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
     let status = status(git)?;
     let listing = parse_status(&status);
@@ -895,6 +980,9 @@ fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
     if settings.signs() {
         return Err(Refusal::Signs);
     }
+    if staged_gitlinks(git)? {
+        return Err(Refusal::Nested);
+    }
     let Listing {
         mut files, entries, ..
     } = listing;
@@ -902,11 +990,18 @@ fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
         Some(commit) => Some(head_of(git, commit)?),
         None => None,
     };
-    let branch = match git.run(&["symbolic-ref", "-q", "--short", "HEAD"], 4096) {
+    let target = match git.run(&["symbolic-ref", "-q", "HEAD"], 4096) {
         Ran::Ended(0, out) => Some(String::from_utf8_lossy(&out).trim().to_owned()),
         Ran::Ended(1, _) => None,
         other => return Err(ran_refusal(other)),
     };
+    // Without `refs/heads/`.
+    let branch = target.as_deref().map(|target| {
+        target
+            .strip_prefix("refs/heads/")
+            .unwrap_or(target)
+            .to_owned()
+    });
     let default_branch = match &branch {
         Some(branch) => is_default_branch(git, branch)?,
         None => false,
@@ -918,9 +1013,45 @@ fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
             file.removed = *removed;
         }
     }
-    let (diff, diff_cut) = staged_diff(git)?;
+    let scanned = scan_blobs(git, &entries)?;
+    let (mut diff, mut diff_cut) = staged_diff(git)?;
+    // Staged content git calls binary only because an attribute says so (`-diff`, `binary`):
+    // shown as text, with its counts.
+    let mut as_text: Vec<&[u8]> = Vec::new();
+    let mut shown: Vec<usize> = Vec::new();
+    for (index, (file, entry)) in files.iter().zip(&entries).enumerate() {
+        let binary = file.staged.is_some()
+            && counts.get(&file.path) == Some(&(None, None))
+            && entry
+                .blob
+                .as_ref()
+                .and_then(|blob| scanned.get(blob))
+                .is_some_and(|scan| scan.text);
+        if binary {
+            shown.push(index);
+            as_text.push(&entry.path);
+            as_text.extend(entry.old.as_deref());
+        }
+    }
+    if !as_text.is_empty() {
+        // git's line counts ignore `--text` for such a file: they are taken from the patch.
+        let (patch, cut) = text_patch(git, &as_text)?;
+        let counts = count_patch(&patch, cut);
+        for index in &shown {
+            if let Some((added, removed)) = counts.get(&files[*index].path) {
+                files[*index].added = Some(*added);
+                files[*index].removed = Some(*removed);
+            }
+        }
+        if !diff_cut {
+            let room = MAX_DIFF.saturating_sub(diff.len());
+            let shown = &patch[..patch.len().min(room)];
+            diff.push_str(&String::from_utf8_lossy(shown));
+            diff_cut = cut || shown.len() < patch.len();
+        }
+    }
     let filtered = filtered(git, &entries)?;
-    let secrets = secrets(git, &files, &entries)?;
+    let secrets = secrets(&files, &entries, &scanned, git.folder());
     for (index, file) in files.iter_mut().enumerate() {
         file.filtered = filtered.contains(&index);
         file.secret = secrets.contains(&index);
@@ -950,6 +1081,7 @@ fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
         },
         entries,
         status,
+        target,
     })
 }
 
@@ -966,7 +1098,7 @@ fn head_of(git: &Git, commit: String) -> Result<CommitHead, Refusal> {
         Ran::Ended(0, out) => String::from_utf8_lossy(&out).trim().to_owned(),
         other => return Err(ran_refusal(other)),
     };
-    let subject = match git.run(&["cat-file", "commit", &commit], SECRET_READ) {
+    let subject = match git.run(&["cat-file", "commit", &commit], MAX_SMALL) {
         Ran::Ended(0, out) | Ran::Cut(out) => subject_of(&out),
         other => return Err(ran_refusal(other)),
     };
@@ -1035,6 +1167,34 @@ const STAGED_DIFF: &[&str] = &[
 /// Lines added and removed, by path; `None` for a binary file.
 type Counts = HashMap<String, (Option<u32>, Option<u32>)>;
 
+/// The most bytes of paths one call names on its command line.
+const MAX_ARGS: usize = 128 * 1024;
+
+/// `paths` in groups whose bytes fit on one command line ([`MAX_ARGS`]).
+fn path_groups<'a>(paths: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> {
+    let mut groups: Vec<Vec<&[u8]>> = Vec::new();
+    let mut size = 0;
+    for path in paths {
+        if groups.is_empty() || size + path.len() > MAX_ARGS {
+            groups.push(Vec::new());
+            size = 0;
+        }
+        size += path.len() + 1;
+        groups.last_mut().expect("a group").push(path);
+    }
+    groups
+}
+
+/// `args`, then `--` and `paths` when there are any.
+fn with_paths(args: &[&str], paths: &[&[u8]]) -> Vec<OsString> {
+    let mut out: Vec<OsString> = args.iter().map(OsString::from).collect();
+    if !paths.is_empty() {
+        out.push("--".into());
+        out.extend(paths.iter().map(|path| native_path(path).into_os_string()));
+    }
+    out
+}
+
 /// Lines added and removed by what is staged, by path.
 fn staged_counts(git: &Git) -> Result<Counts, Refusal> {
     let args: Vec<&str> = STAGED_DIFF
@@ -1055,6 +1215,169 @@ fn staged_diff(git: &Git) -> Result<(String, bool), Refusal> {
         Ran::Cut(out) => Ok((String::from_utf8_lossy(&out).into_owned(), true)),
         other => Err(ran_refusal(other)),
     }
+}
+
+/// The most of the text diff of the files git calls binary by an attribute read, for their counts.
+const MAX_TEXT_PATCH: usize = 16 * 1024 * 1024;
+
+/// The diff of what is staged for `paths` only, read as text (`--text`) whatever their attributes
+/// say, at most [`MAX_TEXT_PATCH`] in all, and whether it was cut.
+fn text_patch(git: &Git, paths: &[&[u8]]) -> Result<(Vec<u8>, bool), Refusal> {
+    let args: Vec<&str> = STAGED_DIFF.iter().chain(&["--text"]).copied().collect();
+    let mut patch: Vec<u8> = Vec::new();
+    for group in path_groups(paths) {
+        let left = MAX_TEXT_PATCH.saturating_sub(patch.len());
+        if left == 0 {
+            return Ok((patch, true));
+        }
+        match git.run_with(&with_paths(&args, &group), left, &[literal()], None) {
+            Ran::Ended(0, out) => patch.extend(out),
+            Ran::Cut(out) => {
+                patch.extend(out);
+                return Ok((patch, true));
+            }
+            other => return Err(ran_refusal(other)),
+        }
+    }
+    Ok((patch, false))
+}
+
+/// Lines added and removed in each file of a unified diff, by its new path (`+++ b/<path>`, as git
+/// writes and quotes it), counted hunk by hunk from their headers' lengths. A file the diff ends
+/// in when it was `cut` is left out.
+fn count_patch(patch: &[u8], cut: bool) -> HashMap<String, (u32, u32)> {
+    let mut counts = HashMap::new();
+    let mut current: Option<(String, u32, u32)> = None;
+    // Lines of the hunk still to come: old side, new side.
+    let mut left = (0u32, 0u32);
+    for line in patch.split(|b| *b == b'\n') {
+        if left != (0, 0) {
+            match line.first() {
+                Some(b'+') => left.1 = left.1.saturating_sub(1),
+                Some(b'-') => left.0 = left.0.saturating_sub(1),
+                Some(b'\\') => continue,
+                _ => {
+                    left.0 = left.0.saturating_sub(1);
+                    left.1 = left.1.saturating_sub(1);
+                }
+            }
+            if let Some((_, added, removed)) = &mut current {
+                match line.first() {
+                    Some(b'+') => *added += 1,
+                    Some(b'-') => *removed += 1,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if line.starts_with(b"diff --git ") {
+            if let Some((path, added, removed)) = current.take() {
+                counts.insert(path, (added, removed));
+            }
+        } else if let Some(name) = line.strip_prefix(b"+++ ") {
+            current = git_unquote(name)
+                .and_then(|name| name.strip_prefix("b/").map(str::to_owned))
+                .map(|path| (path, 0, 0));
+        } else if let Some(header) = line.strip_prefix(b"@@ -") {
+            left = hunk_lengths(header).unwrap_or((0, 0));
+        }
+    }
+    if let Some((path, added, removed)) = current.filter(|_| !cut) {
+        counts.insert(path, (added, removed));
+    }
+    counts
+}
+
+/// The old and new lengths of a hunk from its header after `@@ -`: `a[,b] +c[,d] @@…`, a length
+/// left out being 1.
+fn hunk_lengths(header: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(header.split(|b| *b == b'@').next()?).ok()?;
+    let mut sides = text.split_whitespace();
+    let length = |side: &str| -> Option<u32> {
+        match side.split_once(',') {
+            Some((_, length)) => length.parse().ok(),
+            None => side.parse::<u32>().ok().map(|_| 1),
+        }
+    };
+    let old = length(sides.next()?)?;
+    let new = length(sides.next()?.strip_prefix('+')?)?;
+    Some((old, new))
+}
+
+/// A name as git writes it in a diff: as it is, or in double quotes with C escapes (`\\`, `\"`,
+/// `\t`, `\n`, … and `\ooo` octal bytes).
+fn git_unquote(name: &[u8]) -> Option<String> {
+    let Some(inner) = name
+        .strip_prefix(b"\"")
+        .and_then(|rest| rest.strip_suffix(b"\""))
+    else {
+        return String::from_utf8(name.to_vec()).ok();
+    };
+    let mut out = Vec::new();
+    let mut bytes = inner.iter().copied();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let escaped = bytes.next()?;
+        out.push(match escaped {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'0'..=b'7' => {
+                let mut value = u32::from(escaped - b'0');
+                for _ in 0..2 {
+                    let digit = bytes.next()?;
+                    if !(b'0'..=b'7').contains(&digit) {
+                        return None;
+                    }
+                    value = value * 8 + u32::from(digit - b'0');
+                }
+                u8::try_from(value).ok()?
+            }
+            other => other,
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether the staging area differs from `HEAD` (or, before the first commit, from nothing) in
+/// any gitlink (mode 160000 on either side), which the listing and the diff do not show: `git
+/// diff --cached --raw` with every submodule seen. A listing longer than Relay reads:
+/// [`Refusal::TooMany`].
+fn staged_gitlinks(git: &Git) -> Result<bool, Refusal> {
+    let out = match git.run(
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ],
+        MAX_COUNTS,
+    ) {
+        Ran::Ended(0, out) => out,
+        Ran::Cut(_) => return Err(Refusal::TooMany),
+        other => return Err(ran_refusal(other)),
+    };
+    // Each change: `:<old mode> <new mode> <old id> <new id> <status>` and its path, NUL-ended.
+    Ok(out
+        .split(|b| *b == 0)
+        .filter_map(|field| field.strip_prefix(b":"))
+        .any(|header| {
+            header
+                .split(|b| *b == b' ')
+                .take(2)
+                .any(|mode| mode == b"160000")
+        }))
 }
 
 /// The indexes of the entries git runs a filter for: `git check-attr -z --stdin filter` gives
@@ -1108,80 +1431,102 @@ fn carries_content(file: &CommitFile) -> bool {
     )
 }
 
-/// The indexes of the files that look like they hold a secret: by name ([`is_secret_name`]),
-/// unless their only change is their deletion ([`carries_content`]), or by content
-/// ([`holds_private_key`]): the first [`SECRET_READ`] of their staged content, read by object
-/// id, or of their working-tree file, read only as a regular file. At most [`SECRET_BUDGET`] is
-/// read in all, in the listing's order; the files past it are not checked by content.
-fn secrets(git: &Git, files: &[CommitFile], entries: &[Entry]) -> Result<HashSet<usize>, Refusal> {
-    let mut found: HashSet<usize> = files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| is_secret_name(&file.path) && carries_content(file))
-        .map(|(index, _)| index)
-        .collect();
-    let sizes = blob_sizes(git, entries)?;
-    let mut budget = SECRET_BUDGET;
-    let mut take = |size: u64| {
-        let size = size.min(SECRET_READ as u64);
-        if size > budget {
-            budget = 0;
-            return false;
+/// What the start of one staged blob holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Scanned {
+    /// A private key's first line, in its first [`SECRET_READ`] ([`holds_private_key`]).
+    key: bool,
+    /// No NUL byte in its first [`BINARY_PROBE`]: text, as git itself tells.
+    text: bool,
+}
+
+impl Scanned {
+    fn of(bytes: &[u8]) -> Scanned {
+        Scanned {
+            key: holds_private_key(bytes),
+            text: !bytes[..bytes.len().min(BINARY_PROBE)].contains(&0),
         }
-        budget -= size;
-        true
-    };
-    // Which staged blob, and which working-tree file, of each entry is read.
-    let mut blobs: Vec<(usize, String, u64)> = Vec::new();
-    let mut worktree: Vec<(usize, PathBuf)> = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if found.contains(&index) {
+    }
+}
+
+/// The indexes of the files that look like they hold a secret: by the name of their path or, for
+/// a staged rename, of their old path ([`is_secret_name`]), unless their only change is their
+/// deletion ([`carries_content`]); or by content ([`holds_private_key`]): the first
+/// [`SECRET_READ`] of their staged content (`scanned`), or of their working-tree file in `folder`,
+/// read only as a regular file. Every listed file is checked.
+fn secrets(
+    files: &[CommitFile],
+    entries: &[Entry],
+    scanned: &HashMap<String, Scanned>,
+    folder: &Path,
+) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    for (index, (file, entry)) in files.iter().zip(entries).enumerate() {
+        let named = std::iter::once(file.path.as_str())
+            .chain(file.old_path.as_deref())
+            .any(is_secret_name);
+        if named && carries_content(file) {
+            found.insert(index);
             continue;
         }
         let staged = entry
             .blob
             .as_ref()
-            .and_then(|blob| Some((blob, *sizes.get(blob)?)));
-        if let Some((blob, size)) = staged {
-            if !take(size) {
-                break;
-            }
-            blobs.push((index, blob.clone(), size));
-        }
-        let path = git.folder().join(native_path(&entry.path));
-        let regular = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(std::fs::Metadata::is_file);
-        if let Some(meta) = regular {
-            if !take(meta.len()) {
-                break;
-            }
-            worktree.push((index, path));
-        }
-    }
-    let read = read_blobs(git, &blobs)?;
-    for (index, blob, _) in &blobs {
-        if read.get(blob).is_some_and(|bytes| holds_private_key(bytes)) {
-            found.insert(*index);
-        }
-    }
-    for (index, path) in worktree {
-        if read_regular(&path).is_some_and(|bytes| holds_private_key(&bytes)) {
+            .and_then(|blob| scanned.get(blob))
+            .is_some_and(|scan| scan.key);
+        if staged
+            || read_regular(&folder.join(native_path(&entry.path)))
+                .is_some_and(|bytes| holds_private_key(&bytes))
+        {
             found.insert(index);
         }
     }
-    Ok(found)
+    found
 }
 
-/// The size of each staged blob of `entries`, by id (`git cat-file --batch-check`); one git
-/// does not have is left out.
-fn blob_sizes(git: &Git, entries: &[Entry]) -> Result<HashMap<String, u64>, Refusal> {
+/// The start of every staged blob of `entries`, by id ([`Scanned`]): the first [`SECRET_READ`] of
+/// each, the ones that fit whole read by `git cat-file --batch` at most [`BATCH`] at a time, each
+/// larger one by a `git cat-file blob` of its own, cut. A blob git does not have is left out.
+fn scan_blobs(git: &Git, entries: &[Entry]) -> Result<HashMap<String, Scanned>, Refusal> {
     let mut ids: Vec<&str> = entries
         .iter()
         .filter_map(|entry| entry.blob.as_deref())
         .collect();
     ids.sort_unstable();
     ids.dedup();
+    let sizes = blob_sizes(git, &ids)?;
+    let mut scanned = HashMap::new();
+    let mut batch: Vec<(&str, u64)> = Vec::new();
+    let mut batched = 0;
+    for id in ids {
+        let Some(size) = sizes.get(id).copied() else {
+            continue;
+        };
+        if size as usize > SECRET_READ {
+            match git.run(&["cat-file", "blob", id], SECRET_READ) {
+                Ran::Ended(0, out) | Ran::Cut(out) => {
+                    scanned.insert(id.to_owned(), Scanned::of(&out));
+                }
+                Ran::Late => return Err(Refusal::TooLong),
+                _ => {}
+            }
+            continue;
+        }
+        if batched + size as usize > BATCH {
+            read_batch(git, &batch, &mut scanned)?;
+            batch.clear();
+            batched = 0;
+        }
+        batch.push((id, size));
+        batched += size as usize;
+    }
+    read_batch(git, &batch, &mut scanned)?;
+    Ok(scanned)
+}
+
+/// The size of each of the blobs `ids`, by id (`git cat-file --batch-check`); one git does not
+/// have is left out.
+fn blob_sizes(git: &Git, ids: &[&str]) -> Result<HashMap<String, u64>, Refusal> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1203,34 +1548,17 @@ fn blob_sizes(git: &Git, entries: &[Entry]) -> Result<HashMap<String, u64>, Refu
     Ok(sizes)
 }
 
-/// The first [`SECRET_READ`] of each of `blobs` (index, id, size), by id: the ones that fit
-/// whole in one `git cat-file --batch`, each larger one in a `git cat-file blob` of its own, cut.
-fn read_blobs(
+/// Reads the blobs `batch` (id, size), each whole, in one `git cat-file --batch`, into `scanned`.
+fn read_batch(
     git: &Git,
-    blobs: &[(usize, String, u64)],
-) -> Result<HashMap<String, Vec<u8>>, Refusal> {
-    let mut read = HashMap::new();
-    let mut small: Vec<(&str, u64)> = Vec::new();
-    for (_, id, size) in blobs {
-        if *size as usize <= SECRET_READ {
-            if !small.iter().any(|(seen, _)| seen == id) {
-                small.push((id, *size));
-            }
-        } else if !read.contains_key(id) {
-            match git.run(&["cat-file", "blob", id], SECRET_READ) {
-                Ran::Ended(0, out) | Ran::Cut(out) => {
-                    read.insert(id.clone(), out);
-                }
-                Ran::Late => return Err(Refusal::TooLong),
-                _ => {}
-            }
-        }
+    batch: &[(&str, u64)],
+    scanned: &mut HashMap<String, Scanned>,
+) -> Result<(), Refusal> {
+    if batch.is_empty() {
+        return Ok(());
     }
-    if small.is_empty() {
-        return Ok(read);
-    }
-    let input: String = small.iter().map(|(id, _)| format!("{id}\n")).collect();
-    let cap = small
+    let input: String = batch.iter().map(|(id, _)| format!("{id}\n")).collect();
+    let cap = batch
         .iter()
         .map(|(id, size)| *size as usize + id.len() + 32)
         .sum::<usize>();
@@ -1239,7 +1567,7 @@ fn read_blobs(
         Ran::Ended(0, out) | Ran::Cut(out) => out,
         other => return Err(ran_refusal(other)),
     };
-    // Each object: `<id> <type> <size>\n<content>\n`.
+    // Each object: `<id> <type> <size>\n<content>\n`; one git does not have: `<id> missing\n`.
     let mut at = 0;
     while at < out.len() {
         let Some(end) = out[at..].iter().position(|b| *b == b'\n') else {
@@ -1255,10 +1583,10 @@ fn read_blobs(
             continue;
         };
         let content = &out[at..(at + size).min(out.len())];
-        read.insert(id.to_owned(), content.to_vec());
+        scanned.insert(id.to_owned(), Scanned::of(content));
         at += size + 1;
     }
-    Ok(read)
+    Ok(())
 }
 
 /// The first [`SECRET_READ`] bytes of the regular file at `path`, never through a link.
@@ -1583,5 +1911,126 @@ mod tests {
         let listing = parse_status(many.as_bytes());
         assert!(listing.more);
         assert_eq!(listing.files.len(), MAX_ENTRIES);
+    }
+
+    /// A commit's `update-ref` that writes the ref and then runs past the operation's time.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_update_ref_wrote_is_answered_even_when_it_ran_late() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let process: Env = std::env::vars().collect();
+        let real = crate::delegate::find_executable(&process, "git").expect("git is installed");
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let done = Command::new(&real)
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        let folder = root.join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        git(&folder, &["init", "-q"]);
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        git(&folder, &["add", "-A"]);
+        git(&folder, &["commit", "-q", "-m", "One"]);
+        std::fs::write(folder.join("a.txt"), "two\n").unwrap();
+        git(&folder, &["add", "-A"]);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = Late Owner\n\temail = late@example.com\n",
+        )
+        .unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("git");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) '{0}' \"$@\"; sleep 30;; esac\n\
+                 exec '{0}' \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = process.clone();
+        env.insert("HOME".to_owned(), home.display().to_string());
+        env.insert(
+            "XDG_CONFIG_HOME".to_owned(),
+            root.join("xdg").display().to_string(),
+        );
+        env.insert(
+            "PATH".to_owned(),
+            format!(
+                "{}:{}",
+                bin.display(),
+                env_get(&process, "PATH").unwrap_or_default()
+            ),
+        );
+        let at = Folder {
+            path: &folder,
+            record: None,
+        };
+        let shown = preview(&at, &env).unwrap();
+        let started = Instant::now();
+        let made = apply_until(
+            &at,
+            "Late",
+            &shown.fingerprint,
+            &env,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), made.commit);
+        assert_eq!(made.subject, "Late");
+        assert_eq!(made.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_patch_s_lines_are_counted_by_file_and_quoted_names_read() {
+        let patch = b"diff --git a/a.txt b/a.txt\n\
+index 1..2 100644\n\
+--- a/a.txt\n\
++++ b/a.txt\n\
+@@ -1,3 +1,3 @@\n\
+ a\n\
+--- not a header\n\
++++ not a header either\n\
+ c\n\
+diff --git \"a/t\\tb\" \"b/t\\tb\"\n\
+--- /dev/null\n\
++++ \"b/t\\tb\\303\\251\"\n\
+@@ -0,0 +1 @@\n\
++new\n\
+\\ No newline at end of file\n";
+        let counts = count_patch(patch, false);
+        assert_eq!(counts["a.txt"], (1, 1));
+        assert_eq!(counts["t\tbé"], (1, 0));
+        assert_eq!(counts.len(), 2);
+        // The file a cut diff ends in is not counted.
+        let counts = count_patch(patch, true);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(hunk_lengths(b"12 +7,0 @@ fn x"), Some((1, 0)));
+        assert_eq!(git_unquote(b"plain name"), Some("plain name".to_owned()));
+        assert_eq!(git_unquote(b"\"q\\\"\\\\\""), Some("q\"\\".to_owned()));
     }
 }
