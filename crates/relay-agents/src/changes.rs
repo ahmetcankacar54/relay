@@ -36,12 +36,16 @@ pub const MAX_LIST: usize = 512 * 1024;
 /// How much of the names in the repository's own configuration the check reads.
 const MAX_CONFIG: usize = 64 * 1024;
 
-/// Settings every reading git call gets: no file-system monitor and no hooks.
+/// Settings every reading git call gets: no file-system monitor, no hooks and no transport (with
+/// [`git_env`]'s `GIT_ALLOW_PROTOCOL`, which a repository's own `protocol.<name>.allow` cannot
+/// open again).
 const GUARDS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "protocol.allow=never",
 ];
 /// The diff's shape: plain text, nothing outside git run for it, submodules not entered.
 const SHAPE: &[&str] = &[
@@ -270,9 +274,12 @@ pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
-        // A partial clone never fetches an object it lacks (git 2.44 and later): that would run a
-        // transport, and the credential helper it asks.
+        // A partial clone never fetches an object it lacks (git 2.44, and the 2.39.4 and later
+        // maintenance releases): that would run a transport, and the credential helper it asks.
         ("GIT_NO_LAZY_FETCH", "1"),
+        // No transport at all, on any git version: a list that names no protocol. It overrides
+        // every `protocol.allow` and `protocol.<name>.allow`, a repository's own included.
+        ("GIT_ALLOW_PROTOCOL", ""),
     ] {
         out.insert(key.to_owned(), value.to_owned());
     }
@@ -678,6 +685,86 @@ pub(crate) fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Optio
     counts
 }
 
+/// A partial clone without a checkout, for the tests of the guards: every file of its `HEAD` is a
+/// staged deletion whose content it does not have, and its local remote runs a command that
+/// leaves a mark when git reaches it.
+#[cfg(all(test, unix))]
+pub(crate) mod partial_clone {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use crate::env::Env;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let env: Env = std::env::vars().collect();
+        let exe = crate::delegate::find_executable(&env, "git").expect("git is installed");
+        let done = Command::new(exe)
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// The clone at `<root>/<name>` and the mark its remote would leave; with `allowed`, the
+    /// clone's own configuration allows that protocol outright.
+    pub(crate) fn make(root: &Path, name: &str, allowed: Option<&str>) -> (PathBuf, PathBuf) {
+        let origin = root.join(format!("{name}-origin"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("a.txt"), "one\n").unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "One"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let folder = root.join(name);
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--filter=blob:none",
+                &format!("file://{}", origin.display()),
+                &folder.display().to_string(),
+            ],
+        );
+        let mark = root.join(format!("{name}.mark"));
+        git(
+            &folder,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("touch '{}'; git-upload-pack", mark.display()),
+            ],
+        );
+        if let Some(protocol) = allowed {
+            git(
+                &folder,
+                &["config", &format!("protocol.{protocol}.allow"), "always"],
+            );
+        }
+        (std::fs::canonicalize(folder).unwrap(), mark)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +866,37 @@ mod tests {
         assert_eq!(built["GIT_CONFIG_GLOBAL"], "/dev/null");
         assert_eq!(built["GIT_OPTIONAL_LOCKS"], "0");
         assert_eq!(built["GIT_TERMINAL_PROMPT"], "0");
+        assert_eq!(built["GIT_ALLOW_PROTOCOL"], "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_object_never_starts_a_transport_even_where_git_would_fetch_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let env: Env = std::env::vars().collect();
+        // Without the guards and with lazy fetching left on, git reaches the remote: the clone
+        // really lacks what the diff reads.
+        let (folder, mark) = partial_clone::make(&root, "control", None);
+        let Gate::Open(mut git) = open(&folder, &env, Instant::now() + GIT_TIME) else {
+            panic!("the clone is read");
+        };
+        git.env.remove("GIT_NO_LAZY_FETCH");
+        git.env.remove("GIT_ALLOW_PROTOCOL");
+        let _ = git.run(&[], &["diff", "HEAD", "--numstat"], MAX_LIST);
+        assert!(mark.exists());
+        // With them, on a git that would still fetch lazily, it does not: also where the
+        // repository allows the protocol itself.
+        for (name, allowed) in [("plain", None), ("allowed", Some("file"))] {
+            let (folder, mark) = partial_clone::make(&root, name, allowed);
+            let Gate::Open(mut git) = open(&folder, &env, Instant::now() + GIT_TIME) else {
+                panic!("the clone is read");
+            };
+            git.env.remove("GIT_NO_LAZY_FETCH");
+            let _ = git.run(GUARDS, &["diff", "HEAD", "--numstat"], MAX_LIST);
+            assert!(!mark.exists(), "{name}");
+            let _ = read(&folder, &env);
+            assert!(!mark.exists(), "{name}");
+        }
     }
 }

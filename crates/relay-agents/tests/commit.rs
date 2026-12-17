@@ -9,7 +9,11 @@
 //! tree `<w>` has, beside it,
 //! - `<w>.slow-commit`: marks `<w>.committing` and waits two seconds first;
 //! - `<w>.move-head`: first points `HEAD` at the commit that file names, as another git command
-//!   would between Relay's check and its `update-ref`.
+//!   would between Relay's check and its `update-ref`;
+//! - `<w>.switch-head`: first points `HEAD` at the branch that file names, as `git switch` would.
+//!
+//! An `update-ref` whose work tree has `<w>.fail-update` beside it updates the ref and then fails.
+//! Every call whose work tree has `<w>.args` beside it adds its command line to that file.
 
 #![cfg(unix)]
 
@@ -27,7 +31,7 @@ use std::time::{Duration, Instant};
 use relay_agents::api::{ApiCode, ApiError, CommitApplyAnswer, CommitPreviewAnswer};
 use relay_agents::commit::{
     self, COMMIT_BUSY_TEXT, COMMIT_CHANGED_TEXT, COMMIT_DESKTOP_ONLY_TEXT, CommitFile,
-    CommitPreview, Folder, LOCKED_TEXT, MAX_MESSAGE, Refusal, Staged, Unstaged,
+    CommitPreview, Folder, LOCKED_TEXT, MAX_MESSAGE, NESTED_TEXT, Refusal, Staged, Unstaged,
 };
 use relay_agents::engine::Engine;
 use relay_agents::env::Env;
@@ -78,10 +82,14 @@ fn prepare() {
             format!(
                 "#!/bin/sh\n\
                  for a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
+                 if [ -n \"$w\" ] && [ -e \"$w.args\" ]; then printf '%s\\n' \"$*\" >> \"$w.args\"; fi\n\
                  case \" $* \" in *\" commit-tree \"*)\n\
                  if [ -e \"$w.slow-commit\" ]; then : > \"$w.committing\"; sleep 2; fi\n\
                  if [ -e \"$w.move-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
-                 update-ref HEAD \"$(cat \"$w.move-head\")\"; fi;;\n\
+                 update-ref HEAD \"$(cat \"$w.move-head\")\"; fi\n\
+                 if [ -e \"$w.switch-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
+                 symbolic-ref HEAD \"refs/heads/$(cat \"$w.switch-head\")\"; fi;;\n\
+                 *\" update-ref \"*) if [ -e \"$w.fail-update\" ]; then '{real}' \"$@\"; exit 1; fi;;\n\
                  esac\n\
                  exec '{real}' \"$@\"\n"
             ),
@@ -1062,6 +1070,356 @@ fn a_commit_needs_something_staged_a_message_and_no_staged_secret() {
     );
 }
 
+// The git side: what the gate C review found.
+
+#[test]
+fn submodules_and_repositories_inside_this_one_are_never_staged_or_committed() {
+    let owner = Owner::known();
+    let folder = owner.repo("gitlinks");
+    let inner = folder.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    write(&inner, "s.txt", "inside\n");
+    git(&inner, &["add", "-A"]);
+    git(&inner, &["commit", "-q", "-m", "Inside"]);
+    write(&folder, "a.txt", "changed\n");
+
+    // Untracked, git lists it as a folder: marked, and never staged, alone or with other paths.
+    let preview = owner.preview(&folder).unwrap();
+    let nested = file(&preview, "inner/");
+    assert!(nested.nested);
+    assert_eq!(nested.unstaged, Some(Unstaged::Untracked));
+    assert!(!file(&preview, "a.txt").nested);
+    let wire = serde_json::to_value(&preview).unwrap();
+    for entry in wire["files"].as_array().unwrap() {
+        assert_eq!(entry.get("nested").is_some(), entry["path"] == "inner/");
+    }
+    let index = git(&folder, &["write-tree"]);
+    for paths in [&["inner/"][..], &["a.txt", "inner/"]] {
+        assert_eq!(
+            owner.stage(&folder, paths, true, &preview.fingerprint),
+            Err(Refusal::Nested)
+        );
+    }
+    assert_eq!(git(&folder, &["write-tree"]), index);
+    assert_eq!(Refusal::Nested.text(), NESTED_TEXT);
+
+    // Staged with git, it is a gitlink, which the listing does not show: nothing goes on.
+    git(&folder, &["add", "inner"]);
+    let head = git(&folder, &["rev-parse", "HEAD"]);
+    let index = git(&folder, &["write-tree"]);
+    assert_eq!(owner.preview(&folder), Err(Refusal::Nested));
+    assert_eq!(
+        owner.stage(&folder, &["a.txt"], true, &preview.fingerprint),
+        Err(Refusal::Nested)
+    );
+    assert_eq!(
+        owner.apply(&folder, "With a gitlink", &preview.fingerprint),
+        Err(Refusal::Nested)
+    );
+    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&folder, &["write-tree"]), index);
+}
+
+#[test]
+fn a_secret_renamed_away_from_its_name_is_still_a_secret() {
+    let owner = Owner::known();
+    let folder = owner.repo("renamed-secret");
+    write(&folder, ".env", "TOKEN=made-up\n");
+    git(&folder, &["add", ".env"]);
+    git(&folder, &["commit", "-q", "-m", "Env"]);
+    git(&folder, &["mv", ".env", "notes.txt"]);
+    let preview = owner.preview(&folder).unwrap();
+    let notes = file(&preview, "notes.txt");
+    assert_eq!(notes.staged, Some(Staged::Renamed));
+    assert_eq!(notes.old_path.as_deref(), Some(".env"));
+    assert!(notes.secret);
+    assert_eq!(
+        owner.apply(&folder, "Renamed", &preview.fingerprint),
+        Err(Refusal::StagedSecret)
+    );
+}
+
+#[test]
+fn every_listed_file_is_checked_by_content_however_many_large_ones_come_first() {
+    let owner = Owner::known();
+    let folder = owner.repo("many-large");
+    let large = "x".repeat(300 * 1024);
+    for i in 0..130 {
+        write(&folder, &format!("big/{i:03}.txt"), &large);
+    }
+    git(&folder, &["add", "big"]);
+    // Listed after every staged file.
+    write(&folder, "zz/late.txt", &format!("late\n{KEY_LINE}"));
+    let preview = owner.preview(&folder).unwrap();
+    assert_eq!(file(&preview, "big/000.txt").staged, Some(Staged::Added));
+    assert!(!file(&preview, "big/129.txt").secret);
+    assert!(file(&preview, "zz/late.txt").secret);
+}
+
+#[test]
+fn the_owner_s_attributes_file_counts() {
+    // Named by `core.attributesFile`: a filter there marks the file.
+    let owner = Owner::known();
+    let attributes = owner.dir.path().join("my-attributes");
+    std::fs::write(&attributes, "*.psd filter=lfs diff=lfs -text\n").unwrap();
+    std::fs::write(
+        owner.home().join(".gitconfig"),
+        format!(
+            "{}[core]\n\tattributesFile = {}\n",
+            identity(),
+            attributes.display()
+        ),
+    )
+    .unwrap();
+    let folder = owner.repo("owner-attributes");
+    write(&folder, "art.psd", "picture\n");
+    write(&folder, "notes.txt", "text\n");
+    let preview = owner.preview(&folder).unwrap();
+    assert!(file(&preview, "art.psd").filtered);
+    assert!(!file(&preview, "notes.txt").filtered);
+    assert_eq!(
+        owner.stage(&folder, &["art.psd"], true, &preview.fingerprint),
+        Err(Refusal::Filtered)
+    );
+
+    // Not set: git's own place for it, in the owner's `XDG_CONFIG_HOME`.
+    let owner = Owner::known();
+    write(
+        &owner.dir.path().join("xdg"),
+        "git/attributes",
+        "*.txt text eol=lf\n",
+    );
+    let folder = owner.repo("default-attributes");
+    write(&folder, "crlf.txt", "one\r\ntwo\r\n");
+    owner.stage_now(&folder, &["crlf.txt"], true);
+    let raw = git_command(&folder, &["cat-file", "-p", ":crlf.txt"]).stdout;
+    assert_eq!(raw, b"one\ntwo\n");
+}
+
+/// A partial clone of a new repository of `owner`'s, made without a checkout: every file of its
+/// `HEAD` is a staged deletion whose content it does not have.
+fn partial_clone(owner: &Owner, name: &str) -> PathBuf {
+    let origin = owner.repo(&format!("{name}-origin"));
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(
+        &origin,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    let folder = owner.dir.path().join(name);
+    git(
+        owner.dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &format!("file://{}", origin.display()),
+            &folder.display().to_string(),
+        ],
+    );
+    std::fs::canonicalize(folder).unwrap()
+}
+
+#[test]
+fn no_git_call_reaches_a_transport_in_a_partial_clone() {
+    let owner = Owner::known();
+    let marks = owner.dir.path().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    // A remote over ssh runs the repository's own ssh command; the repository may also allow ssh
+    // itself, which a default rule on the command line does not overrule.
+    for (name, allowed) in [("over-ssh", None), ("over-ssh-allowed", Some("ssh"))] {
+        let folder = partial_clone(&owner, name);
+        git(
+            &folder,
+            &["config", "remote.origin.url", "ssh://example.invalid/x"],
+        );
+        let mark = marks.join(name);
+        git(
+            &folder,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch '{}'; false", mark.display()),
+            ],
+        );
+        if let Some(protocol) = allowed {
+            git(
+                &folder,
+                &["config", &format!("protocol.{protocol}.allow"), "always"],
+            );
+        }
+        let _ = owner.preview(&folder);
+        let _ = owner.stage(&folder, &["a.txt"], false, "stale");
+        let _ = owner.apply(&folder, "Fetched", "stale");
+        let _ = relay_agents::changes::read(&folder, &owner.env);
+    }
+    // A local remote runs the repository's own upload-pack command, and Changes reads such a
+    // repository.
+    for (name, allowed) in [("over-file", None), ("over-file-allowed", Some("file"))] {
+        let folder = partial_clone(&owner, name);
+        let mark = marks.join(name);
+        git(
+            &folder,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("touch '{}'; git-upload-pack", mark.display()),
+            ],
+        );
+        if let Some(protocol) = allowed {
+            git(
+                &folder,
+                &["config", &format!("protocol.{protocol}.allow"), "always"],
+            );
+        }
+        let _ = relay_agents::changes::read(&folder, &owner.env);
+        let _ = owner.preview(&folder);
+        let _ = owner.stage(&folder, &["a.txt"], false, "stale");
+        let _ = owner.apply(&folder, "Fetched", "stale");
+    }
+    let left: Vec<_> = std::fs::read_dir(&marks)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn every_guarded_git_call_turns_hooks_and_transports_off() {
+    let owner = Owner::known();
+    let folder = owner.repo("guarded");
+    let log = PathBuf::from(format!("{}.args", folder.display()));
+    std::fs::write(&log, "").unwrap();
+    write(&folder, "a.txt", "changed\n");
+    let preview = owner.stage_now(&folder, &["a.txt"], true);
+    owner
+        .apply(&folder, "Guarded", &preview.fingerprint)
+        .unwrap();
+    let lines = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let mut guarded = 0;
+    for line in lines.lines() {
+        // The two calls that only read, without the guards (which they would list).
+        if line.contains(" config -z --get-regexp ") || line.contains(" rev-parse --git-path hooks")
+        {
+            continue;
+        }
+        guarded += 1;
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "protocol.allow=never",
+            "hook.reference-transaction.enabled=false",
+            "hook.post-index-change.enabled=false",
+            "hook.post-checkout.enabled=false",
+            "hook.pre-auto-gc.enabled=false",
+            "hook.pre-commit.enabled=false",
+            "hook.prepare-commit-msg.enabled=false",
+            "hook.commit-msg.enabled=false",
+            "hook.post-commit.enabled=false",
+        ] {
+            assert!(
+                line.contains(&format!("-c {setting} ")),
+                "{setting}: {line}"
+            );
+        }
+    }
+    assert!(guarded > 10, "{lines}");
+}
+
+#[test]
+fn a_commit_lands_on_the_branch_the_owner_was_shown() {
+    let owner = Owner::known();
+    let folder = owner.repo("pinned");
+    let old = git(&folder, &["rev-parse", "HEAD"]);
+    git(&folder, &["branch", "other"]);
+    write(&folder, "a.txt", "changed\n");
+    git(&folder, &["add", "a.txt"]);
+    let preview = owner.preview(&folder).unwrap();
+    assert_eq!(preview.branch.as_deref(), Some("main"));
+    // `HEAD` is switched to another branch at the same commit between the check and `update-ref`.
+    let marker = PathBuf::from(format!("{}.switch-head", folder.display()));
+    std::fs::write(&marker, "other").unwrap();
+    let made = owner.apply(&folder, "Pinned", &preview.fingerprint);
+    std::fs::remove_file(&marker).unwrap();
+    let made = made.unwrap();
+    assert_eq!(made.branch.as_deref(), Some("main"));
+    assert_eq!(git(&folder, &["rev-parse", "refs/heads/main"]), made.commit);
+    assert_eq!(git(&folder, &["rev-parse", "refs/heads/other"]), old);
+    assert_eq!(git(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/other");
+}
+
+#[test]
+fn a_commit_git_made_is_answered_even_when_update_ref_then_fails() {
+    let owner = Owner::known();
+    let folder = owner.repo("failed-update");
+    write(&folder, "a.txt", "changed\n");
+    git(&folder, &["add", "a.txt"]);
+    let preview = owner.preview(&folder).unwrap();
+    let marker = PathBuf::from(format!("{}.fail-update", folder.display()));
+    std::fs::write(&marker, "").unwrap();
+    let made = owner.apply(&folder, "Made anyway", &preview.fingerprint);
+    std::fs::remove_file(&marker).unwrap();
+    let made = made.unwrap();
+    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), made.commit);
+    assert_eq!(made.subject, "Made anyway");
+}
+
+/// The last line of the reflog file at `path` in `folder`'s git folder.
+fn last_reflog_line(folder: &Path, path: &str) -> String {
+    let text = std::fs::read_to_string(folder.join(".git/logs").join(path)).unwrap();
+    text.lines().last().unwrap().to_owned()
+}
+
+#[test]
+fn reflog_lines_name_the_identity_the_owner_was_shown() {
+    let owner = Owner::known();
+    let folder = owner.repo("reflog");
+    write(&folder, "a.txt", "changed\n");
+    let preview = owner.stage_now(&folder, &["a.txt"], true);
+    owner.apply(&folder, "Named", &preview.fingerprint).unwrap();
+    for log in ["HEAD", "refs/heads/main"] {
+        let line = last_reflog_line(&folder, log);
+        assert!(
+            line.contains(&format!(" {NAME} <{EMAIL}> ")) && line.ends_with("\tcommit: Named"),
+            "{log}: {line}"
+        );
+    }
+    // Detached: `HEAD`'s own reflog.
+    git(&folder, &["checkout", "-q", "--detach"]);
+    write(&folder, "b.txt", "changed\n");
+    let preview = owner.stage_now(&folder, &["b.txt"], true);
+    owner
+        .apply(&folder, "Detached", &preview.fingerprint)
+        .unwrap();
+    let line = last_reflog_line(&folder, "HEAD");
+    assert!(line.contains(&format!(" {NAME} <{EMAIL}> ")), "{line}");
+}
+
+#[test]
+fn content_git_calls_binary_by_an_attribute_is_shown() {
+    let owner = Owner::known();
+    let folder = owner.repo("not-diffed");
+    write(&folder, ".git/info/attributes", "* -diff\n");
+    write(&folder, "a.txt", "a.txt\nchanged line\n");
+    std::fs::write(folder.join("real.bin"), b"\x00\x01made-up binary\x00\n").unwrap();
+    git(&folder, &["add", "a.txt", "real.bin"]);
+    let preview = owner.preview(&folder).unwrap();
+    let text = file(&preview, "a.txt");
+    assert_eq!((text.added, text.removed), (Some(1), Some(1)));
+    assert!(
+        preview.diff.contains("\n+changed line\n"),
+        "{}",
+        preview.diff
+    );
+    assert!(preview.diff.contains("\n-line two\n"), "{}", preview.diff);
+    assert!(!preview.diff_cut);
+    let binary = file(&preview, "real.bin");
+    assert_eq!(binary.staged, Some(Staged::Added));
+    assert_eq!((binary.added, binary.removed), (None, None));
+    assert!(!preview.diff.contains("made-up binary"), "{}", preview.diff);
+}
+
 // The engine.
 
 /// The fake agent; while held, a turn waits to be let go (or stopped) before it runs.
@@ -1457,4 +1815,46 @@ fn a_message_sent_while_a_commit_runs_waits_for_it() {
     assert_eq!(made["commit"]["subject"], "Held");
     s.wait_until("the turn after the commit", || s.codex.runs() == 1);
     s.idle(&thread);
+}
+
+#[test]
+fn a_session_of_a_project_inside_the_folder_holds_a_commit_there() {
+    let s = Setup::new();
+    let folder = s.owner.repo("monorepo");
+    let package = folder.join("packages/a");
+    write(&package, "index.txt", "package\n");
+    let project = s.project(&folder);
+    let thread = s.thread(&project);
+    let inner_project = s.project(&package);
+    let inner = s.thread(&inner_project);
+    write(&folder, "a.txt", "changed\n");
+    let fingerprint = s.preview(&thread).unwrap()["fingerprint"].clone();
+
+    s.codex.hold(true);
+    s.send(&inner, "m-1");
+    s.wait_until("the package's turn", || s.codex.runs() == 1);
+    refused(s.preview(&thread), ApiCode::Busy, COMMIT_BUSY_TEXT);
+    refused(
+        s.stage(&thread, &["a.txt"], &fingerprint),
+        ApiCode::Busy,
+        COMMIT_BUSY_TEXT,
+    );
+    refused(
+        s.apply(&thread, "Now", &fingerprint),
+        ApiCode::Busy,
+        COMMIT_BUSY_TEXT,
+    );
+    s.codex.hold(false);
+    s.idle(&inner);
+    assert!(s.preview(&thread).is_ok());
+}
+
+#[test]
+fn a_working_copy_s_branch_names_relay_in_its_reflog() {
+    let s = Setup::new();
+    let folder = s.owner.repo("copy-reflog");
+    let project = s.project(&folder);
+    let (_copy, _real) = s.copy_thread(&project, &folder);
+    let line = last_reflog_line(&folder, "refs/heads/relay/work");
+    assert!(line.contains(" Relay <relay@localhost> "), "{line}");
 }
