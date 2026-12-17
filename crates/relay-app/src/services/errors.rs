@@ -37,11 +37,14 @@ pub fn record_main_error(kind: &str, error: &str) {
     })();
 }
 
-/// Records every panic, from now until Relay quits (Node's `uncaughtException`).
+/// Records every panic, from now until Relay quits (Node's `uncaughtException`). Then a panic
+/// outside a contained scope ends Relay at once (`relay_core::panic_containment`), after it was
+/// recorded; one inside such a scope is contained there.
 pub fn install_process_error_handlers() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         record_main_error("panic", &info.to_string());
         previous(info);
     }));
+    relay_core::panic_containment::install_abort_on_uncontained_panic();
 }

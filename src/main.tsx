@@ -5,9 +5,12 @@ import { ErrorBoundary } from "./app/ErrorBoundary";
 import { bootI18n } from "./data/i18n";
 import { applyLegacyStorage, inTauri } from "./data/tauri-bridge";
 import { api } from "./data/useRelay";
+import { guardFileDrops } from "./lib/file-drop-guard";
 import { pauseMotionWithoutAttention } from "./lib/motion";
 import "./styles/theme.css";
 pauseMotionWithoutAttention();
+// File drags reach the page (the window's own drop handling is off): a stray drop never replaces it.
+guardFileDrops();
 // The main window on macOS has a vibrant sidebar (crates/relay-app); the browser preview has none.
 if (inTauri() && navigator.platform.startsWith("Mac"))
   document.documentElement.dataset.vibrancy = "";

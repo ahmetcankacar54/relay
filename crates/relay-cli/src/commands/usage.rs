@@ -7,6 +7,7 @@ use relay_core::shared::percent::{format_used, percent_used};
 use relay_core::shared::types::{
     Account, AccountProvider, AccountUsage, UsageIssue, UsageStatus, UsageWindow,
 };
+use relay_core::usage::UsageManager;
 use relay_core::usage_credentials::UsageError;
 use relay_i18n::Args;
 use serde_json::{Map, Value, json};
@@ -104,16 +105,20 @@ fn window_of(w: &UsageWindow) -> Map<String, Value> {
     window(w.used_percent, w.resets_at.as_deref())
 }
 
-pub fn usage(run: &CommandRun<'_>) -> CliResult<i32> {
-    let (io, t, lang) = (run.io, run.t, run.lang);
-    let ctx = open_context(io, run.deps, &run.parsed.flags, Needs::READ)?;
-    let all = ctx.store.state().accounts;
-    let accounts: Vec<Account> = match run.parsed.positionals.first() {
-        Some(query) if !query.is_empty() => vec![resolve_account(&all, query, t)?.clone()],
-        _ => all.clone(),
-    };
+/// What `relay usage` reads with: the opened registry and the usage reader over it. A caller
+/// that reads again and again (`relay mcp`'s `limits`) keeps it, so that the reader's spacing
+/// of reads per account, its backoff after a failure and a server's Retry-After hold between
+/// reads.
+pub struct UsageReading {
+    ctx: CliContext,
+    manager: UsageManager,
+}
+
+/// Opens the registry and builds the usage reader `relay usage` reads with.
+pub fn open_usage(run: &CommandRun<'_>) -> CliResult<UsageReading> {
+    let ctx = open_context(run.io, run.deps, &run.parsed.flags, Needs::READ)?;
     let store = ctx.store.clone();
-    let now = io.now.clone();
+    let now = ctx.io.now.clone();
     let fetch = ctx.deps.fetch.clone();
     // Codex as the app reads it, through its ChatGPT sign-in. The plan it reports is left for
     // the app to save. Antigravity needs the app's CLIProxyAPI sidecar, which relay never starts.
@@ -140,6 +145,26 @@ pub fn usage(run: &CommandRun<'_>) -> CliResult<i32> {
         },
     );
     let manager = usage_manager(&ctx, Some(provider));
+    Ok(UsageReading { ctx, manager })
+}
+
+pub fn usage(run: &CommandRun<'_>) -> CliResult<i32> {
+    let reading = open_usage(run)?;
+    usage_with(run, &reading)
+}
+
+/// `relay usage` with a reader opened before; the registry is read again first when another
+/// process changed it.
+pub fn usage_with(run: &CommandRun<'_>, reading: &UsageReading) -> CliResult<i32> {
+    let (io, t, lang) = (run.io, run.t, run.lang);
+    let (ctx, manager) = (&reading.ctx, &reading.manager);
+    // A registry that can no longer be read is left as it was last read.
+    let _ = ctx.store.reload();
+    let all = ctx.store.state().accounts;
+    let accounts: Vec<Account> = match run.parsed.positionals.first() {
+        Some(query) if !query.is_empty() => vec![resolve_account(&all, query, t)?.clone()],
+        _ => all.clone(),
+    };
     let mut results: Vec<(Account, Option<AccountUsage>)> = Vec::new();
     for account in accounts.iter() {
         let reading = if account.auth.as_ref().is_some_and(|a| a.logged_in) {
@@ -246,7 +271,7 @@ pub fn usage(run: &CommandRun<'_>) -> CliResult<i32> {
             Some(usage) if usage.status != UsageStatus::Ready => {
                 vec![
                     account.name.clone(),
-                    issue_text(&ctx, account, usage.issue),
+                    issue_text(ctx, account, usage.issue),
                     String::new(),
                     String::new(),
                 ]

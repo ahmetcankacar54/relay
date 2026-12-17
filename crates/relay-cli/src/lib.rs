@@ -2,15 +2,11 @@
 //! `cli/src/**`; `run_cli` is `runCli` (cli/src/main.ts) with an injectable terminal and deps.
 
 pub mod accounts;
-pub mod agy_acp;
-pub mod approval;
 pub mod args;
 pub mod claude_cli;
-pub mod codex_app;
 pub mod commands;
 pub mod confirm;
 pub mod context;
-pub mod delegate;
 pub mod deps;
 pub mod describe;
 pub mod desktop_op;
@@ -26,15 +22,14 @@ pub mod json;
 pub mod mcp;
 pub mod output;
 pub mod process_io;
-pub mod remote;
-pub mod remote_server;
-pub mod remote_strings;
 pub mod risk;
 pub mod shield;
 pub mod statusline;
 pub mod time;
 pub mod usage_reader;
 pub mod util;
+
+pub use relay_agents::{agy_acp, approval, codex_app, delegate};
 
 use relay_i18n::Locale;
 

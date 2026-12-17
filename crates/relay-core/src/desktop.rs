@@ -570,7 +570,7 @@ fn fields(value: Value) -> Map<String, Value> {
 
 /// Calls a listener; one that panics never changes how a Desktop operation ends.
 fn tell(f: impl FnOnce()) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let _ = crate::panic_containment::contain(std::panic::AssertUnwindSafe(f));
 }
 
 fn units(text: &str) -> usize {
@@ -2491,9 +2491,10 @@ impl DesktopManager {
             return Ok(None);
         };
         let begun = self.now();
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch.wait(PAGE_BOOT_MS)))
-                .unwrap_or(PageOutcome::Unknown);
+        let outcome = crate::panic_containment::contain(std::panic::AssertUnwindSafe(|| {
+            watch.wait(PAGE_BOOT_MS)
+        }))
+        .unwrap_or(PageOutcome::Unknown);
         self.diag(
             "claude-boot",
             json!({ "attempt": attempt, "outcome": outcome, "quicOff": quic_off, "waitedMs": self.now() - begun }),
@@ -3432,7 +3433,9 @@ impl DesktopManager {
             return true;
         }
         let offline = self.hooks().extension_offline;
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| offline())).unwrap_or(false) {
+        if crate::panic_containment::contain(std::panic::AssertUnwindSafe(|| offline()))
+            .unwrap_or(false)
+        {
             self.diag(
                 "extension-verify-offline",
                 json!({ "account": short_id(Some(uuid)) }),

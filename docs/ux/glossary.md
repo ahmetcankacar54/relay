@@ -19,6 +19,52 @@ uses "sen". English uses curly apostrophes (’).
 | Starting a limit period ahead of work | önceden başlatma | early start | Never "ısıtma" / "warm-up" on screen. |
 | A label Claude itself shows | Claude’s own words | Claude’s own words | Quoted exactly as Claude shows it, in both languages: “Auto-continue when limits reset”, “Auto”, “Manual”. |
 
+## Sessions
+
+| Thing | Türkçe | English | Notes |
+| --- | --- | --- | --- |
+| A conversation on the Sessions page | oturum | session | Page title: "Oturumlar" / "Sessions". |
+| A project folder | proje | project | |
+| A session with no title yet | Başlıksız oturum | Untitled session | |
+| The coding agent running a session | ajan | agent | |
+| The model an agent runs | model | model | |
+| How much thinking the model does | Düşünme düzeyi | Effort | |
+| What an agent is allowed to do | Erişim | Access | Mode names are the same for every agent; what a mode does differs per agent and is said in the note under the name. "mod" is the Turkish word for "mode"; never "kip". "sandbox" stays "sandbox" in Turkish. |
+| Access mode: read only | Salt okunur | Read only | |
+| Access mode: ask first | Önce sor | Ask first | |
+| Access mode: can edit | Düzenleyebilir | Can edit | |
+| Access mode: automatic | Otomatik | Auto | |
+| Access mode: full access | Tam erişim | Full access | Applies to one message. |
+| Access mode: refuse | Sormadan reddet | Refuse without asking | |
+| The Relay account a Claude session runs as | hesap | account | Label: "Hesap" / "Account". Stays with the session it started with. |
+| A permission request from an agent | onay | approval | Label: "Onay" / "Approval". |
+| A question from an agent | soru | question | Label: "Soru" / "Question". |
+| A message waiting for the current turn | sıradaki mesaj | queued message | Label: "Sırada" / "Queued". |
+| Unsent message text | Taslak | Draft | |
+| One message and the agent’s reply | tur | turn | |
+| A session stopped before finishing | Yarıda kaldı | Stopped midway | Banner: "Bu oturum yarıda kaldı" / "This session was stopped midway". |
+| State mark: agent is running | Çalışıyor | Working | |
+| State mark: waiting for approval | Onay bekliyor | Needs approval | |
+| State mark: waiting for your reply | Yanıt bekliyor | Needs an answer | |
+| State mark: unseen reply | Okunmadı | Unread | |
+| State mark: turn failed | Başarısız | Failed | |
+
+## Phone access
+
+| Thing | Türkçe | English | Notes |
+| --- | --- | --- | --- |
+| Sessions from the owner's own phones | Telefon erişimi | Phone access | The Settings group and its switch. Never "uzak oturumlar" / "remote sessions": that was the CLI's old server. |
+| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI's older strings say "eşleştirilmiş cihaz". |
+| Making a device paired | Cihaz eşle / Eşleştir | Pair a device / Pair | |
+| The code that pairs one device | Tek kullanımlık kod | One-time code | On the phone's own screen: "Eşleştirme kodu" / "Pairing code". Ends after five minutes. |
+| A project, session or Claude account a phone may see | Telefonlara açık | Open to phones | Everything starts closed; only the owner opens it. |
+| A session that stays off phones in an open project | telefonlara kapalı | kept from phones / off phones | Sessions brought in from elsewhere start so. |
+| Full access allowed for one device | Tam erişim kullanabilir | May use Full access | Off for every device until the owner turns it on. |
+| Taking a device's access away | Kaldır | Remove | Its open pages stop at once. |
+| This Mac's name in the tailnet | bu Mac’in adı | this Mac’s name | `machine.tailnet.ts.net`; "tailnet" stays "tailnet". |
+| What a phone says for a sign-in to renew | Mac’inde yenile | Renew on your Mac | A phone never renews a sign-in. |
+| The CLI's old phone server and its page | eski telefon sunucusu, eski telefon sayfası | the old phone server, the old phone page | Only in the one-time note in Settings → Phone access and the CLI's line that replaced `relay remote start`. |
+
 ## Actions
 
 Each action keeps one name everywhere it appears: banners, the Accounts table and its ⋯ menu, the

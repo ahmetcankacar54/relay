@@ -14,6 +14,7 @@ mod remove;
 mod rename;
 mod reset_vault;
 mod run;
+mod sessions_dev;
 mod status;
 mod statusline;
 mod switch;
@@ -45,6 +46,7 @@ pub fn command(name: &str) -> Option<Command> {
         "mcp" => mcp::mcp,
         "remote" => remote::remote,
         "__approver" => approver::approver,
+        "__sessions-dev" => sessions_dev::sessions_dev,
         "proxy" => proxy::proxy_command,
         "statusline" => statusline::statusline_command,
         "reset-vault" => reset_vault::reset_vault,

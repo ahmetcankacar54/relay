@@ -15,6 +15,7 @@ use relay_core::shared::backup::{
     BackupSummary, MIN_BACKUP_PASSPHRASE,
 };
 use relay_core::shared::proxy_types::ProxyConfig;
+use relay_core::shared::types::RelaySettings;
 use relay_core::vault_crypto::Sealer;
 use relay_core::vault_migration::VaultSealer;
 
@@ -229,8 +230,9 @@ fn merged_gateway(gateway: relay_core::backup::BackupGateway) -> ProxyConfig {
 }
 
 /// Import, last step, under the Desktop lock: brings the opened backup in (relay_core::backup),
-/// then applies a replace's gateway settings through the gateway's own path and lets go of the
-/// accounts a replace took out of the list.
+/// with the phones' policy taking what it left open to them in the same step, then applies a
+/// replace's gateway settings through the gateway's own path and lets go of the accounts a
+/// replace took out of the list.
 pub fn apply_backup(mode: BackupImportMode) -> Result<BackupImportResult, String> {
     let opened = lock(&PENDING_BACKUP)
         .as_mut()
@@ -238,14 +240,25 @@ pub fn apply_backup(mode: BackupImportMode) -> Result<BackupImportResult, String
         .ok_or_else(|| say("dataBackup.errorNoFile"))?;
     let service = STATE.service();
     let before: Vec<String> = STATE.accounts().into_iter().map(|a| a.id).collect();
-    let imported = with_context(|context| {
-        manual_desktop_lock(|| {
-            service.transaction(|| {
-                import_backup(&opened, mode, &service.store, &proxy_settings(), context)
-                    .map_err(failure)
+    // The import may close Claude accounts to phones: the engine's policy takes the settings it
+    // leaves in the same step. A replace takes the backup's Sessions settings, which take effect
+    // at once, as a settings patch's do.
+    let imported = import_then_follow(
+        || STATE.settings(),
+        || {
+            crate::services::phone::change_what_is_open(|| {
+                with_context(|context| {
+                    manual_desktop_lock(|| {
+                        service.transaction(|| {
+                            import_backup(&opened, mode, &service.store, &proxy_settings(), context)
+                                .map_err(failure)
+                        })
+                    })
+                })
             })
-        })
-    });
+        },
+        crate::services::sessions::settings_changed,
+    );
     let imported = match imported {
         Ok(imported) => imported,
         Err(error) => {
@@ -279,7 +292,62 @@ pub fn apply_backup(mode: BackupImportMode) -> Result<BackupImportResult, String
     Ok(imported.result)
 }
 
+/// Runs `import`, then, when it went through, `follow` with the settings before and after it
+/// (read through `settings`): what the import changed in them takes effect at once.
+fn import_then_follow<T, E>(
+    settings: impl Fn() -> RelaySettings,
+    import: impl FnOnce() -> Result<T, E>,
+    follow: impl FnOnce(&RelaySettings, &RelaySettings),
+) -> Result<T, E> {
+    let before = settings();
+    let done = import()?;
+    follow(&before, &settings());
+    Ok(done)
+}
+
 /// The import dialog was closed: the picked backup is dropped.
 pub fn forget_pending_backup() {
     *lock(&PENDING_BACKUP) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relay_core::shared::types::SessionSettings;
+
+    fn keeping_awake(on: bool) -> RelaySettings {
+        RelaySettings {
+            sessions: Some(SessionSettings {
+                keep_awake: Some(on),
+                ..SessionSettings::default()
+            }),
+            ..RelaySettings::default()
+        }
+    }
+
+    /// A replace import that brings other Sessions settings: "Keep this Mac awake" follows them
+    /// at once, as after a settings patch; a failed import changes nothing and follows nothing.
+    #[test]
+    fn the_sessions_follow_the_settings_an_import_leaves() {
+        let saved = Mutex::new(keeping_awake(true));
+        let followed = Mutex::new(Vec::new());
+        let follow = |before: &RelaySettings, after: &RelaySettings| {
+            lock(&followed).push(crate::services::sessions::keep_awake_after(before, after));
+        };
+        let done: Result<(), String> = import_then_follow(
+            || lock(&saved).clone(),
+            || {
+                *lock(&saved) = keeping_awake(false);
+                Ok(())
+            },
+            follow,
+        );
+        assert!(done.is_ok());
+        assert_eq!(*lock(&followed), [Some(false)]);
+
+        let failed: Result<(), String> =
+            import_then_follow(|| lock(&saved).clone(), || Err("damaged".into()), follow);
+        assert!(failed.is_err());
+        assert_eq!(lock(&followed).len(), 1);
+    }
 }

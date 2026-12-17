@@ -2,7 +2,7 @@
 //! time across the app's threads, in the order they ask, with the cross-process file lock taken
 //! by each holder.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -280,6 +280,6 @@ impl DesktopLock {
 
     fn tell(&self) {
         // A listener never changes how a Desktop operation ends.
-        let _ = catch_unwind(AssertUnwindSafe(|| (self.changed)()));
+        let _ = crate::panic_containment::contain(AssertUnwindSafe(|| (self.changed)()));
     }
 }

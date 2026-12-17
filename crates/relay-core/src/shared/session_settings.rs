@@ -1,0 +1,88 @@
+//! Port of `shared/session-settings.ts`.
+
+use serde::{Deserialize, Serialize};
+
+use super::types::{RelaySettings, SessionAccess, SessionCliPaths, SessionSettings};
+
+/// `next` (the settings after a patch) with the CLI paths `before` kept. A settings patch never
+/// changes them: it cannot carry them, and patching the group must not drop them. Only the
+/// Sessions settings' own calls, which check the file, set them.
+pub fn keep_cli_paths(before: &RelaySettings, next: &mut RelaySettings) {
+    let kept = before.sessions.as_ref().and_then(|s| s.cli_paths.clone());
+    match next.sessions.as_mut() {
+        Some(sessions) => sessions.cli_paths = kept,
+        None if kept.is_some() => {
+            next.sessions = Some(SessionSettings {
+                cli_paths: kept,
+                ..SessionSettings::default()
+            });
+        }
+        None => {}
+    }
+}
+
+/// `Required<SessionNotifySettings>`: every session event with its choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNotifyChoices {
+    pub approval: bool,
+    pub answer: bool,
+    pub failure: bool,
+    pub finished: bool,
+}
+
+/// Every session setting with its choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChoices {
+    pub default_access: SessionAccess,
+    pub notify: SessionNotifyChoices,
+    pub keep_awake: bool,
+    pub cli_paths: SessionCliPaths,
+}
+
+/// A notification when a session needs the owner (an approval, an answer) or fails, none when it
+/// just finishes.
+pub const DEFAULT_SESSION_NOTIFY: SessionNotifyChoices = SessionNotifyChoices {
+    approval: true,
+    answer: true,
+    failure: true,
+    finished: false,
+};
+
+/// What a registry from before the Sessions settings reads as: a new session that can edit (as
+/// one started before the setting existed), the notifications above, the Mac kept awake while an
+/// agent works, and the CLIs Relay finds. A stored access word that is not offered is another
+/// matter: it reads as `ask` ([`SessionAccess::read`]).
+pub fn default_session_settings() -> SessionChoices {
+    SessionChoices {
+        default_access: SessionAccess::Edit,
+        notify: DEFAULT_SESSION_NOTIFY,
+        keep_awake: true,
+        cli_paths: SessionCliPaths::default(),
+    }
+}
+
+/// The saved choices over the defaults: a registry from before the settings, or a missing key,
+/// reads as the default; an empty CLI path as none.
+pub fn session_settings(sessions: Option<&SessionSettings>) -> SessionChoices {
+    let d = default_session_settings();
+    let Some(s) = sessions else { return d };
+    let notify = s.notify.unwrap_or_default();
+    let cli_paths = s.cli_paths.clone().unwrap_or_default();
+    let path = |p: Option<String>| p.filter(|p| !p.is_empty());
+    SessionChoices {
+        default_access: s.default_access.unwrap_or(d.default_access),
+        notify: SessionNotifyChoices {
+            approval: notify.approval.unwrap_or(d.notify.approval),
+            answer: notify.answer.unwrap_or(d.notify.answer),
+            failure: notify.failure.unwrap_or(d.notify.failure),
+            finished: notify.finished.unwrap_or(d.notify.finished),
+        },
+        keep_awake: s.keep_awake.unwrap_or(d.keep_awake),
+        cli_paths: SessionCliPaths {
+            codex: path(cli_paths.codex),
+            antigravity: path(cli_paths.antigravity),
+        },
+    }
+}

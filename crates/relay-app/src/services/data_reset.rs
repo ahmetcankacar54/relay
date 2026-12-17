@@ -85,6 +85,10 @@ impl ResetPorts for AppResetPorts {
     }
 
     fn relaunch(&self) {
+        // End the sessions engine before restarting so no agent process or open SQLite handle
+        // races with finish_pending_reset removing `<data_dir>/sessions` on the next launch.
+        crate::services::phone::shutdown();
+        crate::services::sessions::shutdown();
         STATE.set_quitting(true);
         if let Some(app) = crate::state::app() {
             app.request_restart();

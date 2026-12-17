@@ -40,8 +40,74 @@ fn only_https_or_http_to_this_computer_without_a_user_name_or_password_is_a_targ
                 limit: true,
                 reset: true,
                 auto_switch: true,
-                sign_in: true
+                sign_in: true,
+                session_approval: None,
+                session_answer: None,
+                session_failure: None,
+                session_finished: None,
             },
+            session_title_projects: None,
         }
     );
+}
+
+#[test]
+fn the_sessions_events_are_off_in_an_old_registry_and_without_a_url_and_titles_follow_the_list() {
+    use relay_core::shared::remote_notify::remote_session_choices;
+    use relay_core::shared::session_settings::SessionNotifyChoices;
+
+    let off = SessionNotifyChoices {
+        approval: false,
+        answer: false,
+        failure: false,
+        finished: false,
+    };
+    // No group, and a group saved before the sessions' events.
+    assert_eq!(remote_session_choices(None).events, off);
+    let old: RemoteNotifySettings = serde_json::from_value(serde_json::json!({
+        "url": "https://ntfy.sh/relay",
+        "kind": "ntfy",
+        "events": { "limit": true, "reset": true, "autoSwitch": true, "signIn": true }
+    }))
+    .unwrap();
+    let choices = remote_session_choices(Some(&old));
+    assert_eq!(choices.events, off);
+    assert!(choices.title_projects.is_empty());
+    // It is written back as it was read: no session key appears by itself.
+    assert_eq!(
+        serde_json::to_value(&old).unwrap(),
+        serde_json::json!({
+            "url": "https://ntfy.sh/relay",
+            "kind": "ntfy",
+            "events": { "limit": true, "reset": true, "autoSwitch": true, "signIn": true }
+        })
+    );
+    // Turned on: each event as saved, and the title for the projects listed only.
+    let on: RemoteNotifySettings = serde_json::from_value(serde_json::json!({
+        "url": "https://ntfy.sh/relay",
+        "kind": "ntfy",
+        "events": {
+            "limit": false, "reset": false, "autoSwitch": false, "signIn": false,
+            "sessionApproval": true, "sessionAnswer": false, "sessionFinished": true
+        },
+        "sessionTitleProjects": ["p1"]
+    }))
+    .unwrap();
+    let choices = remote_session_choices(Some(&on));
+    assert_eq!(
+        choices.events,
+        SessionNotifyChoices {
+            approval: true,
+            answer: false,
+            failure: false,
+            finished: true,
+        }
+    );
+    assert!(choices.titles("p1"));
+    assert!(!choices.titles("p2"));
+    // The same switches without a URL Relay may post to: every event off.
+    for url in [None, Some("http://example.com/relay".to_string())] {
+        let without = RemoteNotifySettings { url, ..on.clone() };
+        assert_eq!(remote_session_choices(Some(&without)).events, off);
+    }
 }

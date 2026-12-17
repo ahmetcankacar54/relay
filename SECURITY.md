@@ -36,14 +36,21 @@ reporting, and check that the problem is still there.
   Tailscale address.
 - Code history transcripts in `~/.claude` are shared by all accounts and are
   never copied or rewritten.
-- **Remote sessions (`relay remote`):** off unless you start it. Relay's data
-  folder then holds, under `remote/` with mode `0600`, the paired devices (a
-  hash of each device's secret, never the secret), the current pairing code's
-  hash, the text of the remote sessions, the images sent with them, and while
-  a Claude Code turn waits, the permission question it asked (the tool and its
-  command). The server listens on `127.0.0.1`
-  unless you choose a Tailscale address, and answers only the names it listens
-  on. It uses its own device secrets, not the gateway key.
+- **Phone access (Settings → Phone access):** off until you turn it on. Relay's
+  data folder holds, under `remote/` with mode `0600`, the paired devices (a hash
+  of each device's secret, never the secret, and whether it may use Full
+  access) and the current pairing code's hash; `relay remote pair`, `devices`
+  and `revoke` change the same files. The sessions a phone reaches are the
+  Sessions page's own, in the app's sessions store. While it is on, the app
+  listens on `127.0.0.1` only. A phone reaches it through Tailscale's own
+  `tailscale serve`, which ends HTTPS on this Mac's tailnet name and forwards to
+  that port; Relay answers that one name and the loopback names, nothing else.
+  It uses its own device secrets, not the gateway key.
+- **The old phone server:** `relay remote start` and `install` are gone. At its
+  first start after the update the app stops the login item `relay remote
+  install` made (`launchctl bootout`), checks that it is gone, removes its file,
+  and brings the old server's sessions into the Sessions page once, closed to
+  phones. Their file is kept as `remote/sessions.json.imported`.
 
 ## Threat model
 
@@ -56,20 +63,41 @@ network. It does not protect them from programs running as your own user:
 - The gateway key is readable by anything that can read your home folder's
   tool configurations; the `0600` mode keeps out other users only.
 - The usage credentials in each CLI profile are as exposed as Claude Code's own.
-- A device paired with `relay remote` can start coding agents that change files
-  and run commands in the folder you opened, in each CLI's sandbox. It can also
-  give a session full access, which runs the agent outside any sandbox and
-  without asking: it can then change any file and run any command as you. The
-  page asks before each session it is given to. Treat a pairing link as a
-  password. The page is plain HTTP: on a Tailscale address the
-  tailnet encrypts it, and Relay does not offer it on any other network. The
-  text of a remote session leaves this computer for the paired device; nothing
-  else Relay sends off the device carries conversation text. The optional
-  `--notify` post names the agent and whether its turn went well, nothing more.
-- A remote turn's permission question and its answer are files in Relay's data
-  folder. An agent kept to its folder by its CLI's sandbox cannot write there,
-  and Relay refuses to open a folder that holds its data; a program running as
-  you outside such a sandbox could answer a question itself.
+- A paired phone sees only the projects you opened to phones, and in them only
+  the sessions open to phones (a Claude session also needs its account open to
+  phones); the engine checks this on every call, stream and file, not the page.
+  In an open project a phone can start coding agents that change files and run
+  commands. An open project is not a fence: what an agent can reach on this
+  Mac is set by its access mode, not by the folder. A folder that is, holds or
+  lies inside Relay's data folder cannot be opened to phones, and a turn is
+  refused when a project's folder no longer leads where it led when it was
+  added.
+- Every device, also one paired with the old `relay remote` server, starts
+  without Full access; you turn it on per device in Settings. Full access runs
+  the agent without asking: it can then change any file and run any command as
+  you. Treat a pairing code as a password. Removing a device ends its open
+  pages at once and refuses its next request.
+- The phone page is served by the app's sessions engine under a strict content
+  security policy: scripts, styles, fonts and images from itself only, no
+  framing, no forms. It is served over HTTPS on the tailnet name; plain HTTP is
+  answered on this Mac's loopback only, for development. Relay does not answer
+  the tailnet name while Tailscale Funnel is on for it, since Funnel would put
+  it on the internet.
+- The device cookie is `HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS, and
+  has no `Domain`. Accepted risk: cookies are not port-specific, so another
+  service you publish with `tailscale serve` on another port of the same
+  machine name receives the device cookie (and for a device paired on
+  loopback, so does any other server on `127.0.0.1`). Do not publish services
+  you do not trust on the same machine name.
+- The text of a session open to phones leaves this computer for the paired
+  device. An ntfy topic or a webhook is not a paired device: removing a device
+  does not stop its posts. A session event sent there says only what kind it
+  is, unless you included the session's title for that project, and never for
+  a session kept from phones.
+- A turn's permission question and its answer are files in Relay's data
+  folder. An agent kept to its folder by its CLI's sandbox cannot write there;
+  a program running as you outside such a sandbox could answer a question
+  itself.
 
 Reports that need code already running as the same user, physical access to an
 unlocked session, or a compromised operating system are outside this model.

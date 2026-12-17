@@ -3,6 +3,11 @@ import { mock, test } from "node:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { errorMessage } from "../src/data/error-message";
 import {
+  createTauriClient,
+  homeDirFromDiagnostics,
+} from "../src/sessions/client/tauri";
+import { SessionsError } from "../src/sessions/client/types";
+import {
   applyLegacyStorage,
   CHANNELS,
   EVENT_CHANNELS,
@@ -68,7 +73,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 test("every bridge method has one channel and one kind of call, and the built APIs have exactly those methods", () => {
   const tables = [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].map(Object.keys);
   const methods = tables.flat();
-  assert.equal(methods.length, 128);
+  assert.equal(methods.length, 142);
   assert.equal(new Set(methods).size, methods.length, "a method in two tables");
   for (const channel of [CHANNELS, SEND_CHANNELS, EVENT_CHANNELS].flatMap(
     Object.values,
@@ -252,6 +257,152 @@ test("a refused call rejects with the Error Electron gives, which errorMessage r
   clearMocks();
 });
 
+test("sessionsCall goes through relay:sessions-call and keeps ApiError JSON text on rejection", async () => {
+  const fake = fakeTauri((_cmd, args) => ({
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+    echoed: args.channel,
+  }));
+  const api = tauriRelayApi();
+  const reply = await api.sessionsCall("state.get", { archived: false });
+  assert.deepEqual(reply, {
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+    echoed: "relay:sessions-call",
+  });
+  assert.deepEqual(fake.calls, [
+    {
+      cmd: "relay_invoke",
+      args: {
+        channel: "relay:sessions-call",
+        args: ["state.get", { archived: false }],
+      },
+    },
+  ]);
+  clearMocks();
+
+  const busy = JSON.stringify({
+    code: "busy",
+    message: "Sessions are not available in this Relay process.",
+  });
+  fakeTauri(() => Promise.reject(busy));
+  const error = await tauriRelayApi()
+    .sessionsCall("state.get", {})
+    .then(
+      () => assert.fail("resolved"),
+      (rejected: unknown) => rejected,
+    );
+  assert.equal(errorMessage(error), busy);
+  clearMocks();
+});
+
+test("onSessions listens on relay:sessions and delivers batches and resync until unsubscribed", async () => {
+  const fake = fakeTauri(undefined, "main");
+  const api = tauriRelayApi();
+  const received: unknown[] = [];
+  const off = api.onSessions((batch) => received.push(batch));
+  await flush();
+  const listens = fake.calls.filter(
+    (call) => call.cmd === "plugin:event|listen",
+  );
+  assert.deepEqual(
+    listens.map((call) => [call.args.event, call.args.target]),
+    [["relay:sessions", { kind: "Webview", label: "main" }]],
+  );
+  const ops = [{ epoch: "e1", seq: 1, op: "project-remove", id: "p1" }];
+  fake.emit("relay:sessions", [ops]);
+  fake.emit("relay:sessions", [{ resync: true }]);
+  assert.deepEqual(received, [ops, { resync: true }]);
+
+  off();
+  await flush();
+  const warn = mock.method(console, "warn", () => {});
+  fake.emit("relay:sessions", [[{ epoch: "e1", seq: 2 }]]);
+  warn.mock.restore();
+  assert.equal(received.length, 2);
+  clearMocks();
+});
+
+test("createTauriClient wraps sessionsCall, parses bridged ApiError JSON into SessionsError, forwards batches, pickFolder and openPage", async () => {
+  const fake = fakeTauri((_cmd, args) => {
+    if (args.channel === "relay:sessions-call") {
+      const [method] = args.args as [string, Record<string, unknown>];
+      if (method === "state.get")
+        return { projects: [], threads: [], cursor: { epoch: "e1", seq: 0 } };
+      if (method === "thread.open")
+        return Promise.reject(
+          JSON.stringify({ code: "not-found", message: "Not found." }),
+        );
+      if (method === "thread.stop")
+        return Promise.reject("Plain unexpected crash");
+    }
+    if (args.channel === "relay:pick-folder") return null;
+    return null;
+  });
+
+  const navigated: string[] = [];
+  const client = createTauriClient(tauriRelayApi(), (page) =>
+    navigated.push(page),
+  );
+
+  assert.equal(typeof client.openExternal, "function");
+  assert.equal(client.desktop, true, "the app's own window is the desktop");
+  client.openExternal?.("https://example.com/docs");
+  await flush();
+  assert.ok(
+    fake.calls.some(
+      (call) =>
+        call.cmd === "relay_invoke" &&
+        call.args.channel === "relay:sessions-open-link" &&
+        JSON.stringify(call.args.args) ===
+          JSON.stringify(["https://example.com/docs"]),
+    ),
+  );
+  assert.equal(await client.pickFolder?.(), undefined);
+  client.openPage?.("hesaplar");
+  assert.deepEqual(navigated, ["hesaplar"]);
+
+  const state = await client.call("state.get", {});
+  assert.deepEqual(state, {
+    projects: [],
+    threads: [],
+    cursor: { epoch: "e1", seq: 0 },
+  });
+
+  await assert.rejects(
+    () => client.call("thread.open", { id: "missing" }),
+    (err: unknown) => {
+      assert.ok(err instanceof SessionsError);
+      assert.equal(err.code, "not-found");
+      assert.equal(err.message, "Not found.");
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => client.call("thread.stop", { id: "x" }),
+    (err: unknown) => {
+      assert.ok(err instanceof SessionsError);
+      assert.equal(err.code, "internal");
+      assert.match(err.message, /Plain unexpected crash/);
+      return true;
+    },
+  );
+
+  const batches: unknown[] = [];
+  const off = client.subscribe((batch) => batches.push(batch));
+  await flush();
+  const ops = [{ epoch: "e1", seq: 1, op: "project-remove", id: "p1" }];
+  fake.emit("relay:sessions", [ops]);
+  fake.emit("relay:sessions", [{ resync: true }]);
+  assert.deepEqual(batches, [ops, { resync: true }]);
+  off();
+  await flush();
+  clearMocks();
+});
+
 test("Electron's saved window preferences fill only the keys this webview lacks", async () => {
   const stored = new Map([["relay.language", "tr"]]);
   Object.defineProperty(globalThis, "localStorage", {
@@ -284,5 +435,55 @@ test("Electron's saved window preferences fill only the keys this webview lacks"
   legacy = null;
   await applyLegacyStorage();
   assert.equal(stored.size, 3);
+  clearMocks();
+});
+
+test("homeDirFromDiagnostics derives home folder on macOS, Linux and Windows and createTauriClient exposes homeDir", () => {
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "darwin",
+      dataDir: "/Users/alice/Library/Application Support/Relay",
+    }),
+    "/Users/alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "linux",
+      dataDir: "/home/alice/.config/Relay",
+    }),
+    "/home/alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "win32",
+      dataDir: "C:\\Users\\alice\\AppData\\Roaming\\Relay",
+    }),
+    "C:\\Users\\alice",
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "preview",
+      dataDir: "Masaüstü uygulamasında yerel olarak saklanır",
+    }),
+    undefined,
+  );
+  assert.equal(
+    homeDirFromDiagnostics({
+      platform: "darwin",
+      dataDir: "/tmp/custom-relay-home",
+    }),
+    undefined,
+  );
+
+  fakeTauri();
+  let currentHome: string | undefined = "/Users/alice";
+  const client = createTauriClient(tauriRelayApi(), undefined, {
+    homeDir: () => currentHome,
+  });
+  assert.equal(client.homeDir, "/Users/alice");
+  currentHome = "/Users/bob";
+  assert.equal(client.homeDir, "/Users/bob");
+  const withoutHome = createTauriClient(tauriRelayApi());
+  assert.equal(withoutHome.homeDir, undefined);
   clearMocks();
 });

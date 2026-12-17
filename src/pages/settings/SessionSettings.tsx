@@ -1,0 +1,403 @@
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { LoaderCircle, RefreshCw } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import {
+  Note,
+  OptionSelect,
+  SettingGroup,
+  SettingRow,
+  SettingStatus,
+} from "@/components/SettingRow";
+import { useI18n, type MessageId } from "@/data/i18n";
+import { useRelay } from "@/data/relay-context";
+import { shortenMiddlePath } from "@/sessions/lib/paths";
+import {
+  accessModeLabel,
+  accessModeNote,
+  agentLabel,
+} from "@/sessions/view/labels";
+import type { Agent } from "../../../shared/sessions";
+import {
+  sessionSettings,
+  type SessionChoices,
+} from "../../../shared/session-settings";
+import type {
+  SessionAccess,
+  SessionCliAgent,
+  SessionCliInfoAnswer,
+  SessionCliPathAnswer,
+  SessionCliPathRefusal,
+  SessionSettingsPatch,
+} from "../../../shared/types";
+
+type T = ReturnType<typeof useI18n>["t"];
+
+/** The modes a new session may start with, in the access picker's order; never Full access. */
+export const DEFAULT_ACCESS_MODES: readonly SessionAccess[] = [
+  "read",
+  "ask",
+  "edit",
+  "auto",
+];
+/** Whose note of the chosen mode is shown: what a mode does differs per agent. */
+const AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
+/** The session events that can notify, each with its switch's label and when it fires. */
+const NOTIFY = [
+  [
+    "approval",
+    "settings.sessions.notifyApproval",
+    "settings.sessions.notifyApprovalDescription",
+  ],
+  [
+    "answer",
+    "settings.sessions.notifyAnswer",
+    "settings.sessions.notifyAnswerDescription",
+  ],
+  [
+    "failure",
+    "settings.sessions.notifyFailure",
+    "settings.sessions.notifyFailureDescription",
+  ],
+  [
+    "finished",
+    "settings.sessions.notifyFinished",
+    "settings.sessions.notifyFinishedDescription",
+  ],
+] as const satisfies readonly (readonly [
+  keyof SessionChoices["notify"],
+  MessageId,
+  MessageId,
+])[];
+
+/**
+ * What a change of the Sessions group sends: a patch of `sessions` replaces the whole group but
+ * the CLI paths, so it always carries all three, the ones not changed as stored.
+ */
+export function sessionsPatch(
+  current: SessionChoices,
+  change: Partial<
+    Pick<SessionChoices, "defaultAccess" | "notify" | "keepAwake">
+  >,
+): SessionSettingsPatch {
+  return {
+    defaultAccess: change.defaultAccess ?? current.defaultAccess,
+    notify: change.notify ?? current.notify,
+    keepAwake: change.keepAwake ?? current.keepAwake,
+  };
+}
+
+/**
+ * Settings → General → Sessions: the access a new session starts with, which session events
+ * notify, and (macOS) keeping the Mac awake while an agent works.
+ */
+export function SessionsGroup() {
+  const { api, settings, busy, desktop, action, data } = useRelay();
+  const { t } = useI18n();
+  const disabled = !!busy || !!desktop?.busy;
+  const current = sessionSettings(settings);
+  const save = (change: Parameters<typeof sessionsPatch>[1]) =>
+    void action("settings", () =>
+      api.updateSettings({ sessions: sessionsPatch(current, change) }),
+    );
+  const notes = AGENTS.flatMap((agent) => {
+    const note = accessModeNote(agent, current.defaultAccess, t);
+    return note ? [{ agent, note }] : [];
+  });
+  return (
+    <SettingGroup id="settings-sessions" title={t("settings.sessions.title")}>
+      <SettingRow
+        label={t("settings.sessions.defaultAccess")}
+        htmlFor="sessions-default-access"
+      >
+        <OptionSelect<SessionAccess>
+          id="sessions-default-access"
+          value={current.defaultAccess}
+          disabled={disabled}
+          onChange={(defaultAccess) => save({ defaultAccess })}
+          options={DEFAULT_ACCESS_MODES.map((mode) => ({
+            value: mode,
+            label: accessModeLabel(mode, t),
+          }))}
+        />
+      </SettingRow>
+      {/* What the chosen mode does, in the access picker's words: one line per agent, since each
+          agent enforces a mode its own way. */}
+      <ul
+        data-slot="default-access-notes"
+        aria-label={accessModeLabel(current.defaultAccess, t)}
+        className="grid gap-0.5 pb-1 text-xs text-muted-foreground"
+      >
+        {notes.map(({ agent, note }) => (
+          <li key={agent}>
+            <span className="font-medium text-foreground">
+              {agentLabel(agent, t)}
+            </span>
+            {": "}
+            {note}
+          </li>
+        ))}
+      </ul>
+      <Note className="pb-2">{t("settings.sessions.defaultAccessKept")}</Note>
+      {NOTIFY.map(([key, label, description]) => (
+        <SettingRow
+          key={key}
+          label={t(label)}
+          htmlFor={`sessions-notify-${key}`}
+          description={t(description)}
+        >
+          <Switch
+            id={`sessions-notify-${key}`}
+            checked={current.notify[key]}
+            disabled={disabled}
+            onCheckedChange={(on) =>
+              save({ notify: { ...current.notify, [key]: on } })
+            }
+          />
+        </SettingRow>
+      ))}
+      {data?.diagnostics.platform === "darwin" && (
+        <SettingRow
+          label={t("settings.sessions.keepAwake")}
+          htmlFor="sessions-keep-awake"
+          description={t("settings.sessions.keepAwakeDescription")}
+        >
+          <Switch
+            id="sessions-keep-awake"
+            checked={current.keepAwake}
+            disabled={disabled}
+            onCheckedChange={(keepAwake) => save({ keepAwake })}
+          />
+        </SettingRow>
+      )}
+    </SettingGroup>
+  );
+}
+
+/** The CLIs Settings → Advanced → System lists after Claude Code's, in that order. */
+const CLI_AGENTS: readonly SessionCliAgent[] = ["codex", "antigravity"];
+const CLI_NAMES: Record<SessionCliAgent, string> = {
+  codex: "Codex CLI",
+  antigravity: "Antigravity CLI",
+};
+/** A path past this many characters is cut in the middle; its whole text is the tooltip. */
+const PATH_MAX_CHARS = 44;
+
+/** The sentence for a path Relay refused, by its code; never built from the path. */
+export function cliRefusalText(refusal: SessionCliPathRefusal, t: T): string {
+  switch (refusal) {
+    case "not-found":
+      return t("settings.sessions.cliNotFound");
+    case "not-a-file":
+      return t("settings.sessions.cliNotAFile");
+    case "not-runnable":
+      return t("settings.sessions.cliNotRunnable");
+  }
+}
+
+/**
+ * Settings → Advanced → System: the Codex and Antigravity CLIs, in the Claude Code CLI row's
+ * pattern. Their versions are read when the tab is shown and again by "Check again"; "Choose
+ * file" and "Use the one Relay finds" go through the two calls that check and keep a path (the
+ * settings patch cannot carry one). A refusal is said under the row by its code; a change is
+ * used from the next message on, which the row says once.
+ */
+export function SessionCliRows({
+  api,
+  action,
+  busy,
+  t,
+}: Pick<ReturnType<typeof useRelay>, "api" | "action" | "busy"> & { t: T }) {
+  const [info, setInfo] = useState<SessionCliInfoAnswer>();
+  const [failed, setFailed] = useState(false);
+  // Read as soon as the tab is shown: until the first answer both rows are checking.
+  const [checking, setChecking] =
+    useState<readonly SessionCliAgent[]>(CLI_AGENTS);
+  const [refused, setRefused] = useState<
+    Partial<Record<SessionCliAgent, SessionCliPathRefusal>>
+  >({});
+  const [changed, setChanged] = useState<SessionCliAgent>();
+  const live = useRef(true);
+  const reads = useRef(0);
+
+  /** One read answers both CLIs; `agents` are the rows that show it running. Only the last lands. */
+  const read = useCallback(
+    (agents: readonly SessionCliAgent[]) => {
+      const n = ++reads.current;
+      setChecking(agents);
+      // A bridge without the call (an older window) leaves the rows saying they could not check.
+      void Promise.resolve()
+        .then(() => api.sessionsCliInfo())
+        .then(
+          (answer) => {
+            if (!live.current || n !== reads.current) return;
+            setInfo(answer);
+            setFailed(false);
+          },
+          () => {
+            if (live.current && n === reads.current) setFailed(true);
+          },
+        )
+        .finally(() => {
+          if (live.current && n === reads.current) setChecking([]);
+        });
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    live.current = true;
+    read(CLI_AGENTS);
+    return () => {
+      live.current = false;
+    };
+  }, [read]);
+
+  const change = async (
+    agent: SessionCliAgent,
+    call: () => Promise<SessionCliPathAnswer | null>,
+  ) => {
+    setRefused((prev) => ({ ...prev, [agent]: undefined }));
+    setChanged(undefined);
+    const box: { answer?: SessionCliPathAnswer | null } = {};
+    await action("sessions-cli", async () => {
+      box.answer = await call();
+    });
+    const answer = box.answer;
+    // Nothing chosen in the dialog, a call that failed (the app says why) or a page gone.
+    if (!live.current || !answer) return;
+    if (answer.saved) {
+      setChanged(agent);
+      read([agent]);
+    } else {
+      setRefused((prev) => ({ ...prev, [agent]: answer.refused }));
+    }
+  };
+
+  return (
+    <>
+      {CLI_AGENTS.map((agent) => {
+        const entry = info?.[agent];
+        const labelId = `sessions-cli-${agent}-label`;
+        const refusal = refused[agent];
+        const status = checking.includes(agent) ? (
+          <span
+            role="status"
+            data-slot="cli-checking"
+            className="flex items-center text-muted-foreground"
+          >
+            <LoaderCircle
+              aria-hidden="true"
+              className="size-4 animate-spin motion-reduce:animate-none"
+            />
+            <span className="sr-only">
+              {t("settings.sessions.cliChecking")}
+            </span>
+          </span>
+        ) : entry ? (
+          <SettingStatus ok={entry.found}>
+            {entry.found
+              ? (entry.version ?? t("settings.found"))
+              : t("common.notFound")}
+          </SettingStatus>
+        ) : (
+          <SettingStatus ok={false}>
+            {failed
+              ? t("settings.sessions.cliCheckFailed")
+              : t("common.notFound")}
+          </SettingStatus>
+        );
+        return (
+          // A fragment, not a box: the rows keep the group's hairline between them.
+          <Fragment key={agent}>
+            <SettingRow
+              label={<span id={labelId}>{CLI_NAMES[agent]}</span>}
+              description={
+                (entry?.path || entry?.chosen || changed === agent) && (
+                  <>
+                    {entry?.path && (
+                      <code
+                        data-slot="cli-path"
+                        translate="no"
+                        title={entry.path}
+                        // `w-0 min-w-full`: as wide as the row gives it, never wider, so a
+                        // long path cannot make the page wider than the window.
+                        className="block w-0 min-w-full truncate font-mono text-xs"
+                      >
+                        {shortenMiddlePath(entry.path, PATH_MAX_CHARS)}
+                      </code>
+                    )}
+                    {entry?.chosen && (
+                      <Button
+                        variant="link"
+                        size="xs"
+                        data-slot="cli-use-found"
+                        disabled={!!busy}
+                        className="h-auto px-0 text-foreground underline"
+                        onClick={() =>
+                          void change(agent, () =>
+                            api.sessionsSetCliPath(agent, null),
+                          )
+                        }
+                      >
+                        {t("settings.sessions.cliUseFound")}
+                      </Button>
+                    )}
+                    {changed === agent && (
+                      <span
+                        role="status"
+                        data-slot="cli-changed"
+                        className="block"
+                      >
+                        {t("settings.sessions.cliNextMessage")}
+                      </span>
+                    )}
+                  </>
+                )
+              }
+            >
+              <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+                {status}
+                <span className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    data-slot="cli-check-again"
+                    aria-label={t("settings.sessions.cliCheckAgain")}
+                    aria-describedby={labelId}
+                    title={t("settings.sessions.cliCheckAgain")}
+                    disabled={checking.length > 0}
+                    onClick={() => read([agent])}
+                  >
+                    <RefreshCw aria-hidden="true" className="size-3.5" />
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    data-slot="cli-choose"
+                    aria-describedby={labelId}
+                    disabled={!!busy}
+                    onClick={() =>
+                      void change(agent, () => api.sessionsPickCli(agent))
+                    }
+                  >
+                    {t("settings.chooseFile")}
+                  </Button>
+                </span>
+              </span>
+            </SettingRow>
+            {refusal && (
+              <p
+                role="alert"
+                data-slot="cli-refused"
+                className="pb-2 text-xs text-destructive"
+              >
+                {cliRefusalText(refusal, t)}
+              </p>
+            )}
+          </Fragment>
+        );
+      })}
+    </>
+  );
+}

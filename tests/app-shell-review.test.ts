@@ -233,7 +233,7 @@ test("the theme declares color-scheme and a success text colour", () => {
 // 9. Page shortcuts stay inside an open dialog.
 test("page shortcuts are ignored while a dialog is open", () => {
   const key = { key: "2", metaKey: true, ctrlKey: false };
-  assert.equal(shortcutPage(key), "hesaplar");
+  assert.equal(shortcutPage(key), "oturumlar");
   assert.equal(shortcutPage(key, true), undefined);
   assert.equal(shortcutPage({ ...key, key: "," }, true), undefined);
 });
@@ -245,7 +245,8 @@ test("only the shell provides tooltips", () => {
     .filter((f) => f.endsWith(".tsx") && !f.includes(`components${path.sep}ui`));
   const users = files.filter((f) => /<TooltipProvider/.test(fs.readFileSync(path.join(dir, f), "utf8")));
   // A section's ⓘ (InfoTip) brings its own, so it explains itself in the tray and in tests too.
-  assert.deepEqual(users.sort(), [path.join("app", "Shell.tsx"), path.join("components", "PageSection.tsx")].sort());
+  // The phone page (phone.html) has no app shell: its entry is its shell.
+  assert.deepEqual(users.sort(), [path.join("app", "Shell.tsx"), path.join("components", "PageSection.tsx"), path.join("phone", "main.tsx")].sort());
 });
 
 // 11. Percent formatting follows the language, and every limit percentage is what is used, as on Claude's usage page.

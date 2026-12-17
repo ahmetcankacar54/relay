@@ -191,6 +191,23 @@ fn the_login_shell_is_asked_with_a_deadline_and_what_its_startup_files_print_is_
     )
     .unwrap();
     fs::set_permissions(&chatty, fs::Permissions::from_mode(0o755)).unwrap();
+    // A shell that never answers when asked (`-ilc …`); `warm` only starts it.
+    let stuck = home.join("stuck-sh");
+    fs::write(&stuck, "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nsleep 10\n").unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    // Each stand-in runs once before the timed part: macOS may check a new program at its first
+    // start, which can take longer than the deadline on a busy computer and is not the shell's
+    // answer being waited for.
+    for (shell, arg) in [(&chatty, "-c"), (&stuck, "warm")] {
+        let warmed = std::process::Command::new(shell)
+            .args([arg, "true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(warmed.success(), "{}", shell.display());
+    }
     let mut env = path_env(&format!(
         "{}:/usr/bin:/bin",
         relay.parent().unwrap().display()
@@ -198,9 +215,6 @@ fn the_login_shell_is_asked_with_a_deadline_and_what_its_startup_files_print_is_
     env.insert("SHELL".into(), chatty.to_string_lossy().into_owned());
     assert_eq!(login_shell_relay(&env, 2_000), Some(relay));
     // A shell that never answers is given up on at the deadline.
-    let stuck = home.join("stuck-sh");
-    fs::write(&stuck, "#!/bin/sh\nsleep 10\n").unwrap();
-    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
     let started = Instant::now();
     let mut env = path_env("/usr/bin:/bin");
     env.insert("SHELL".into(), stuck.to_string_lossy().into_owned());

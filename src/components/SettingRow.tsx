@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Check, CircleAlert } from "lucide-react";
 import {
   Select,
   SelectContent,
@@ -96,6 +97,26 @@ export function SettingRow({
       </div>
       <div className="ms-auto flex min-w-0 max-w-full shrink-0 justify-end">{children}</div>
     </div>
+  );
+}
+
+/** A system row's value: a check when it is in place, a mark when it is not. */
+export function SettingStatus({
+  ok,
+  children,
+}: {
+  ok: boolean;
+  children: string;
+}) {
+  const Icon = ok ? Check : CircleAlert;
+  return (
+    <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+      <Icon
+        aria-hidden="true"
+        className={ok ? "size-4 text-ok" : "size-4 text-warn"}
+      />
+      {children}
+    </span>
   );
 }
 

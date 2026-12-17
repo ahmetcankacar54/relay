@@ -1,0 +1,311 @@
+// The Changes panel's side of the store: what `changes.get` last answered for each thread, and
+// when to ask again. Nothing is fetched for a thread whose panel is not open in view.
+
+import type { Changes, Envelope, Item, Thread } from "../../../shared/sessions";
+import type { SessionsClient } from "../client/types";
+import { isActiveThreadState } from "../lib/threads";
+
+export type ChangesStatus = "idle" | "loading" | "ready" | "failed";
+
+export interface ChangesEntry {
+  status: ChangesStatus;
+  /** The last good answer; a later failed fetch keeps it. */
+  result?: Changes;
+  /** When the last good answer arrived, in ms since the epoch. */
+  fetchedAt?: number;
+  /** Why the last fetch failed, while `status` is `failed`. */
+  error?: string;
+}
+
+/** While a turn runs, edit steps that complete ask for the changes at most this often. */
+export const CHANGES_REFRESH_MS = 2_000;
+
+/** Time and timers, so tests can drive them. */
+export interface StoreClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export const systemClock: StoreClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms),
+  clearTimeout: (handle) =>
+    globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** The parts of the store's state this module reads and writes. */
+export interface ChangesSlice {
+  openThreadId?: string;
+  threads: Thread[];
+  openThread?: { id: string; thread?: Thread; items: Item[] };
+  changes: Record<string, ChangesEntry>;
+  changesOpen: Record<string, boolean>;
+}
+
+export interface ChangesController {
+  /** Asks for a thread's changes; a call while one runs joins it. */
+  load(threadId: string): Promise<Changes>;
+  /** Opens or closes a thread's panel; opening it in view fetches. */
+  setOpen(threadId: string, open: boolean): void;
+  /** The open thread changed: fetch when its panel was left open. */
+  threadOpened(threadId: string): void;
+  /** Notes an envelope about to be applied, with the state before it; acts on `flush`. */
+  observe(env: Envelope, before: ChangesSlice): void;
+  /** Runs what `observe` noted. Call once the batch's state is set. */
+  flush(): void;
+  /** A thread was removed: drop its timers and ignore its late answers. */
+  forget(threadId: string): void;
+  /** The store stopped: timers end and answers still on their way are dropped. */
+  dispose(): void;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function threadBefore(before: ChangesSlice, id: string): Thread | undefined {
+  return (
+    before.threads.find((thread) => thread.id === id) ??
+    (before.openThread?.id === id ? before.openThread.thread : undefined)
+  );
+}
+
+export function createChangesController<S extends ChangesSlice>({
+  client,
+  clock,
+  getState,
+  setState,
+  live,
+}: {
+  client: SessionsClient;
+  clock: StoreClock;
+  getState: () => S;
+  setState: (next: S) => void;
+  /** Whether the store is started; nothing is fetched while it is not. */
+  live: () => boolean;
+}): ChangesController {
+  const inflight = new Map<string, Promise<Changes>>();
+  const lastStart = new Map<string, number>();
+  const timers = new Map<string, unknown>();
+  /** Threads that asked for another fetch while one was running. */
+  const again = new Set<string>();
+  /** Bumped when a thread is forgotten, so a late answer for it is dropped. */
+  const generations = new Map<string, number>();
+  const noted: Array<{ threadId: string; now: boolean }> = [];
+  /** Bumped by `dispose`, so an answer from before it is dropped. */
+  let epoch = 0;
+
+  function inView(threadId: string): boolean {
+    const state = getState();
+    return (
+      state.openThreadId === threadId && state.changesOpen[threadId] === true
+    );
+  }
+
+  function putEntry(threadId: string, entry: ChangesEntry): void {
+    const state = getState();
+    setState({ ...state, changes: { ...state.changes, [threadId]: entry } });
+  }
+
+  function cancelTimer(threadId: string): void {
+    const timer = timers.get(threadId);
+    if (timer === undefined) return;
+    clock.clearTimeout(timer);
+    timers.delete(threadId);
+  }
+
+  function load(threadId: string): Promise<Changes> {
+    const running = inflight.get(threadId);
+    if (running) return running;
+    const generation = generations.get(threadId) ?? 0;
+    const startedIn = epoch;
+    lastStart.set(threadId, clock.now());
+    const previous = getState().changes[threadId];
+    putEntry(threadId, {
+      ...(previous?.result
+        ? { result: previous.result, fetchedAt: previous.fetchedAt }
+        : {}),
+      status: "loading",
+    });
+    const current = () =>
+      live() &&
+      epoch === startedIn &&
+      (generations.get(threadId) ?? 0) === generation;
+    const request = client.call("changes.get", { threadId }).then(
+      (result) => {
+        if (inflight.get(threadId) === request) inflight.delete(threadId);
+        if (current()) {
+          putEntry(threadId, {
+            status: "ready",
+            result,
+            fetchedAt: clock.now(),
+          });
+          followUp(threadId);
+        }
+        return result;
+      },
+      (error: unknown) => {
+        if (inflight.get(threadId) === request) inflight.delete(threadId);
+        if (current()) {
+          const last = getState().changes[threadId];
+          putEntry(threadId, {
+            ...(last?.result
+              ? { result: last.result, fetchedAt: last.fetchedAt }
+              : {}),
+            status: "failed",
+            error: errorText(error),
+          });
+          followUp(threadId);
+        }
+        throw error;
+      },
+    );
+    inflight.set(threadId, request);
+    return request;
+  }
+
+  function quietLoad(threadId: string): void {
+    load(threadId).catch(() => {});
+  }
+
+  /** Another fetch was asked for while one ran: one more, at the paced rate. */
+  function followUp(threadId: string): void {
+    if (again.delete(threadId)) paced(threadId);
+  }
+
+  /** A fetch now unless one started less than `CHANGES_REFRESH_MS` ago; then one when it is due. */
+  function paced(threadId: string): void {
+    if (!live() || !inView(threadId)) return;
+    if (inflight.has(threadId)) {
+      again.add(threadId);
+      return;
+    }
+    if (timers.has(threadId)) return;
+    const started = lastStart.get(threadId);
+    const wait =
+      started === undefined ? 0 : started + CHANGES_REFRESH_MS - clock.now();
+    if (wait <= 0) {
+      quietLoad(threadId);
+      return;
+    }
+    timers.set(
+      threadId,
+      clock.setTimeout(() => {
+        timers.delete(threadId);
+        paced(threadId);
+      }, wait),
+    );
+  }
+
+  /** A turn ended: a fetch now, whatever the pace. */
+  function promptly(threadId: string): void {
+    if (!live() || !inView(threadId)) return;
+    cancelTimer(threadId);
+    if (inflight.has(threadId)) {
+      again.add(threadId);
+      return;
+    }
+    quietLoad(threadId);
+  }
+
+  function setOpen(threadId: string, open: boolean): void {
+    const state = getState();
+    if ((state.changesOpen[threadId] === true) !== open) {
+      const changesOpen = { ...state.changesOpen };
+      if (open) changesOpen[threadId] = true;
+      else delete changesOpen[threadId];
+      setState({ ...state, changesOpen });
+    }
+    if (open) {
+      if (live() && inView(threadId)) quietLoad(threadId);
+    } else {
+      cancelTimer(threadId);
+      again.delete(threadId);
+    }
+  }
+
+  function threadOpened(threadId: string): void {
+    for (const id of [...timers.keys()]) if (id !== threadId) cancelTimer(id);
+    if (live() && inView(threadId)) quietLoad(threadId);
+  }
+
+  function observe(env: Envelope, before: ChangesSlice): void {
+    if (env.op === "thread-upsert") {
+      const prior = threadBefore(before, env.thread.id);
+      if (
+        prior &&
+        isActiveThreadState(prior.state) &&
+        !isActiveThreadState(env.thread.state)
+      ) {
+        noted.push({ threadId: env.thread.id, now: true });
+      }
+      return;
+    }
+    if (env.op !== "item-upsert") return;
+    const item = env.item;
+    if (
+      item.type !== "tool-call" ||
+      item.status !== "completed" ||
+      (item.tool !== "edit" && item.diffs.length === 0)
+    ) {
+      return;
+    }
+    // The same finished step sent again is not a new edit.
+    const known =
+      before.openThread?.id === item.threadId
+        ? before.openThread.items.find((candidate) => candidate.id === item.id)
+        : undefined;
+    if (known?.status === "completed") return;
+    noted.push({ threadId: item.threadId, now: false });
+  }
+
+  function flush(): void {
+    const work = noted.splice(0);
+    for (const { threadId, now } of work) {
+      if (now) promptly(threadId);
+      else paced(threadId);
+    }
+  }
+
+  function forget(threadId: string): void {
+    generations.set(threadId, (generations.get(threadId) ?? 0) + 1);
+    cancelTimer(threadId);
+    again.delete(threadId);
+    inflight.delete(threadId);
+    lastStart.delete(threadId);
+  }
+
+  function dispose(): void {
+    epoch += 1;
+    for (const id of [...timers.keys()]) cancelTimer(id);
+    again.clear();
+    inflight.clear();
+    noted.length = 0;
+  }
+
+  return {
+    load,
+    setOpen,
+    threadOpened,
+    observe,
+    flush,
+    forget,
+    dispose,
+  };
+}
+
+/** The state without a removed thread's changes. */
+export function withoutThreadChanges<S extends ChangesSlice>(
+  state: S,
+  threadId: string,
+): S {
+  if (!(threadId in state.changes) && !(threadId in state.changesOpen)) {
+    return state;
+  }
+  const changes = { ...state.changes };
+  delete changes[threadId];
+  const changesOpen = { ...state.changesOpen };
+  delete changesOpen[threadId];
+  return { ...state, changes, changesOpen };
+}

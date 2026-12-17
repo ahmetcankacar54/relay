@@ -41,10 +41,11 @@ test("arrow keys on the edge unfold the rail and fold it from the narrowest widt
   assert.deepEqual(keySidebar({ width: 350, collapsed: false }, 1, 48), { width: SIDEBAR.max, collapsed: false });
 });
 
-test("the sidebar shortcut changes nothing while a narrow window forces the rail", () => {
+test("the sidebar shortcut changes nothing while a narrow window or Sessions forces the rail", () => {
   const shell = readFileSync(new URL("../src/app/Shell.tsx", import.meta.url), "utf8");
+  assert.match(shell, /const forcedRail = narrow \|\| sessions;/);
   assert.match(shell, /if \(!forced\) setSidebar\(\{ \.\.\.current, collapsed: !current\.collapsed \}\);/);
-  assert.match(shell, /onToggle=\{narrow \? undefined : toggleSidebar\}/);
+  assert.match(shell, /onToggle=\{forcedRail \? undefined : toggleSidebar\}/);
 });
 
 test("toolbar controls and badges are outside the window's drag region", () => {
