@@ -1111,14 +1111,17 @@ const previewProxyStatus = (): ProxyStatus => ({
 // `?sessions=empty`: the Sessions page with nothing yet, where "Add project" adds a sample folder;
 // `?sessions=empty-thread`: that folder with one session and no message in it (as a session whose
 // first message was refused stays); `?sessions=no-limits`: an engine that does not answer
-// `limits.get`. `?commit=C2` (or C4, C5): every commit call is refused with that sentence.
+// `limits.get`. `?commit=C2` (or C4, C5, C18): every commit call is refused with that sentence.
 const previewSessionsMode = new URLSearchParams(location.search).get("sessions");
 const previewCommitRefusal = new URLSearchParams(location.search).get("commit");
 const EMPTY_SESSIONS_FOLDER = "/Users/demo/Projects/sample";
 const previewSessions = createDemoClient({
   ...(previewSessionsMode === "empty" || previewSessionsMode === "empty-thread" ? { seed: false } : {}),
   ...(previewSessionsMode === "no-limits" ? { limits: "fail" as const } : {}),
-  ...(previewCommitRefusal === "C2" || previewCommitRefusal === "C4" || previewCommitRefusal === "C5"
+  ...(previewCommitRefusal === "C2" ||
+  previewCommitRefusal === "C4" ||
+  previewCommitRefusal === "C5" ||
+  previewCommitRefusal === "C18"
     ? { commitRefusal: previewCommitRefusal }
     : {}),
 });

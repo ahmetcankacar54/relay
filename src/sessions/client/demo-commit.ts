@@ -4,8 +4,9 @@
 // - "Clean build caches" (`DEMO_COMMIT_THREAD`) is the thread to commit from: on the repository's
 //   default branch `main`, with two hooks Relay does not run, and its Changes list a file of each
 //   kind: one staged, one with staged and unstaged parts, one not in git yet, one staged rename,
-//   one that looks like it holds a secret, one git filters (Git LFS), and one path listed twice
-//   (a staged deletion, and the same file untracked, after `git rm --cached`).
+//   one staged rename that keeps its content, one staged binary file, one that looks like it
+//   holds a secret, one git filters (Git LFS), another repository inside this one, and one path
+//   listed twice (a staged deletion, and the same file untracked, after `git rm --cached`).
 // - Every other thread of a repository commits what its Changes list (files git already knows
 //   staged, the rest not), on `main`; "Add sessions client and store" has a detached `HEAD`, so
 //   that warning can be seen. A thread with a working copy commits on its copy's branch, from the
@@ -14,7 +15,7 @@
 //   where the engine also counts the other sessions of the folder.
 //
 // A commit drops what it committed from that thread's Changes. `refuse` makes every call answer
-// C2, C4 or C5, so the page's refusals can be seen and tested.
+// C2, C4, C5 or C18, so the page's refusals can be seen and tested.
 
 import type {
   ChangedFile,
@@ -43,7 +44,7 @@ export const DEMO_COMMIT_THREAD = "demo-thread-full-waiting";
 /** A thread whose `HEAD` is detached in the demo. */
 export const DEMO_DETACHED_THREAD = "demo-thread-idle";
 /** The refusals tests can make every commit call answer. */
-export type DemoCommitRefusal = "C2" | "C4" | "C5";
+export type DemoCommitRefusal = "C2" | "C4" | "C5" | "C18";
 
 const IDENTITY = { name: "Demo Owner", email: "owner@example.com" };
 const HEAD_SUBJECT =
@@ -71,6 +72,8 @@ interface Entry {
   part?: { staged: Side; rest: Side };
   secret?: true;
   filtered?: true;
+  /** Another repository inside this one, listed as a folder: never staged (C18). */
+  nested?: true;
   /** A rename's two sides, once unstaged: its old path deleted and its new one not in git yet. */
   halves?: { old: Entry; new: Entry };
   /** A half of an unstaged rename: the rename both halves make again once both are staged. */
@@ -147,6 +150,42 @@ const TIME_FORMAT = [
   "}",
 ];
 
+/** A staged rename, and the two sides git lists once it is unstaged. */
+function renamed(
+  oldPath: string,
+  path: string,
+  whole: Side,
+  oldBody: string[],
+  newBody: string[],
+): Entry {
+  const rename: Entry = {
+    path,
+    oldPath,
+    kind: "renamed",
+    whole,
+    stage: "all",
+  };
+  rename.halves = {
+    old: {
+      path: oldPath,
+      kind: "deleted",
+      whole: deletedFile(oldPath, oldBody),
+      stage: "none",
+      halfOf: rename,
+    },
+    new: {
+      path,
+      kind: "added",
+      whole: newFile(path, newBody),
+      stage: "none",
+      halfOf: rename,
+    },
+  };
+  return rename;
+}
+
+const SETUP = ["# Setup", "", "Run `npm install`, then `npm run dev`."];
+
 /** The commit thread's files, as `git status` lists them. */
 function seededEntries(): Entry[] {
   const renameHalves = {
@@ -222,6 +261,21 @@ function seededEntries(): Entry[] {
       stage: "none",
       secret: true,
     },
+    // A staged binary file: "What goes in" names it, with no lines.
+    {
+      path: "assets/badge.png",
+      kind: "added",
+      whole: {
+        diff: [
+          "diff --git a/assets/badge.png b/assets/badge.png",
+          "new file mode 100644",
+          "index 0000000..9f8e7d6",
+          "Binary files /dev/null and b/assets/badge.png differ",
+          "",
+        ].join("\n"),
+      },
+      stage: "all",
+    },
     {
       path: "assets/hero.png",
       kind: "modified",
@@ -264,6 +318,24 @@ function seededEntries(): Entry[] {
         rest: modified("docs/security.md", secondHunk),
       },
     },
+    // A staged rename that keeps its content: no lines either.
+    renamed(
+      "docs/install.md",
+      "docs/setup.md",
+      {
+        diff: [
+          "diff --git a/docs/install.md b/docs/setup.md",
+          "similarity index 100%",
+          "rename from docs/install.md",
+          "rename to docs/setup.md",
+          "",
+        ].join("\n"),
+        added: 0,
+        removed: 0,
+      },
+      SETUP,
+      SETUP,
+    ),
     {
       path: "notes/todo.txt",
       kind: "added",
@@ -285,6 +357,14 @@ function seededEntries(): Entry[] {
         "}",
       ]),
       stage: "all",
+    },
+    // Another repository inside this one: git lists it as a folder, and Relay never stages it.
+    {
+      path: "vendor/plugin-kit/",
+      kind: "added",
+      whole: { diff: "" },
+      stage: "none",
+      nested: true,
     },
   ];
 }
@@ -385,6 +465,7 @@ function fileOf(entry: Entry): CommitFile {
       : {}),
     ...(entry.secret ? { secret: true as const } : {}),
     ...(entry.filtered ? { filtered: true as const } : {}),
+    ...(entry.nested ? { nested: true as const } : {}),
   };
 }
 
@@ -533,6 +614,8 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
     }
     if (refusal === "C4") throw refuse("invalid", "C4");
     if (refusal === "C5") throw refuse("invalid", "C5");
+    // As a gitlink staged elsewhere: every call refuses until git takes it out.
+    if (refusal === "C18") throw refuse("invalid", "C18");
     return thread;
   }
 
@@ -617,6 +700,8 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
     if (params.staged) {
       if ([...moved].some((entry) => entry.secret))
         throw refuse("invalid", "C11");
+      if ([...moved].some((entry) => entry.nested))
+        throw refuse("invalid", "C18");
       if ([...moved].some((entry) => entry.filtered))
         throw refuse("invalid", "C12");
     }

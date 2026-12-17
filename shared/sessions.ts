@@ -193,6 +193,9 @@ export interface CommitFile {
   secret?: true;
   /** git runs a filter for it (such as Git LFS): Relay does not stage it. */
   filtered?: true;
+  /** An untracked folder git lists as one entry (`dir/`): another git repository inside this
+   * one. Relay never stages it (C18). */
+  nested?: true;
 }
 
 /** What a commit from the thread's folder would hold (`commit.preview`, R4h). */

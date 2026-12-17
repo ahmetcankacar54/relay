@@ -1,11 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
 } from "react";
 import type { CommitFile, CommitPreview } from "../../../shared/sessions";
+import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,7 +20,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
-import { COMMIT_SENTENCES, boxClick, canCommit } from "../lib/commit";
+import {
+  COMMIT_SENTENCES,
+  boxClick,
+  canCommit,
+  isLongCommitMessage,
+} from "../lib/commit";
 import { engineText } from "../lib/engine-text";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import { liveWorktree } from "../lib/worktree";
@@ -55,7 +62,8 @@ function isCommitKey(event: KeyboardEvent): boolean {
  * branch and its warnings, who commits, every file git lists with a box that stages or unstages
  * it (`commit.stage`, each answer the new look), what is staged as a diff, and the hooks Relay
  * does not run. Commit sends the message as typed with the look's fingerprint (`commit.apply`);
- * when the files changed since, the engine refuses, the dialog says so and looks again.
+ * when the files changed since, the engine refuses, the dialog says so and looks again. A refused
+ * look offers "Check again".
  */
 export function CommitDialog({
   threadId,
@@ -229,6 +237,8 @@ function CommitBody({
   }
 
   const enabled = preview ? canCommit(preview.files, message, waiting) : false;
+  /** Over 64 KB after cleanup: the engine would refuse it (C9), so it is said under the message. */
+  const tooLong = useMemo(() => isLongCommitMessage(message), [message]);
 
   async function commit() {
     if (!preview || !enabled) return;
@@ -277,13 +287,32 @@ function CommitBody({
           <Skeleton className="h-3.5 w-2/3" />
         </div>
       ) : look.status === "refused" ? (
-        <p
-          role="status"
-          data-slot="commit-refused"
-          className="text-sm break-words text-crit"
-        >
-          {engineText(look.message, t, language)}
-        </p>
+        <div className="flex min-w-0 flex-col items-start gap-2">
+          <p
+            role="status"
+            data-slot="commit-refused"
+            className="max-w-full text-sm break-words text-crit"
+          >
+            {engineText(look.message, t, language)}
+          </p>
+          {/* Stays enabled while it looks, so it keeps the focus; a click then does nothing. */}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-slot="commit-check-again"
+            aria-busy={reading || undefined}
+            onClick={() => {
+              if (!reading) lookAgain();
+            }}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={cn(reading && "motion-safe:animate-spin")}
+            />
+            {t("sessions.worktree.checkAgain")}
+          </Button>
+        </div>
       ) : (
         <div
           ref={scrollFocus}
@@ -353,10 +382,23 @@ function CommitBody({
             value={message}
             required
             aria-keyshortcuts="Meta+Enter Control+Enter"
+            aria-invalid={tooLong || undefined}
+            aria-describedby={
+              tooLong ? `commit-message-long-${threadId}` : undefined
+            }
             spellCheck
             onChange={(event) => setMessage(event.target.value)}
             className="max-h-40 min-h-20 resize-none font-mono text-xs"
           />
+          {tooLong && (
+            <p
+              id={`commit-message-long-${threadId}`}
+              data-slot="commit-message-long"
+              className="text-xs break-words text-crit"
+            >
+              {engineText(COMMIT_SENTENCES.C9, t, language)}
+            </p>
+          )}
         </div>
       )}
 

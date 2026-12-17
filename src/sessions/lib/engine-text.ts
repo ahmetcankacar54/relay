@@ -579,7 +579,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     exactly(RESTORE_SENTENCES[id]),
     (_, t) => t(key),
   ]),
-  // A local commit from Changes (R4h contract §8: C1–C17).
+  // A local commit from Changes (R4h contract §8 and its amendments: C1–C18).
   ...(
     [
       ["C1", "sessions.engine.commitDesktopOnly"],
@@ -599,6 +599,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
       ["C15", "sessions.engine.commitNotStaged"],
       ["C16", "sessions.engine.commitTooLong"],
       ["C17", "sessions.engine.commitLocked"],
+      ["C18", "sessions.engine.commitNested"],
     ] as const satisfies ReadonlyArray<[CommitSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(COMMIT_SENTENCES[id]),

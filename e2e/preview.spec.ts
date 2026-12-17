@@ -4379,7 +4379,7 @@ for (const viewport of SIZES) {
 
 // Stage 4h: a local commit from the Changes panel.
 
-test("sessions commit: Commit… in Changes stages a file, commits it with ⌘Enter, says what was committed and lists fewer changes, with nothing cut and axe clean, at 1280 px", async ({
+test("sessions commit: Commit… in Changes stages a file with the focus kept on its box, refuses a message that is too long, commits with ⌘Enter, says what was committed and lists fewer changes, with nothing cut and axe clean, at 1280 px", async ({
   page,
 }) => {
   const viewport = { width: 1280, height: 800 };
@@ -4390,7 +4390,7 @@ test("sessions commit: Commit… in Changes stages a file, commits it with ⌘En
   await page.locator('[data-slot="changes-button"]').click();
   const panel = page.locator('[data-slot="changes-panel"]');
   const rows = panel.locator('[data-slot="changes-row"]');
-  await expect(rows).toHaveCount(8);
+  await expect(rows).toHaveCount(11);
   await panel.getByRole("button", { name: "Commit…" }).click();
 
   const dialog = page.locator('[data-slot="commit-dialog"]');
@@ -4409,6 +4409,25 @@ test("sessions commit: Commit… in Changes stages a file, commits it with ⌘En
   await expect(dialog.locator('[data-slot="commit-filtered"]')).toHaveText(
     "git filters this file (for example Git LFS): stage it with git.",
   );
+  // Another repository inside this one: its box cannot change.
+  const nested = dialog.locator(
+    '[data-slot="commit-file"][data-path="vendor/plugin-kit/"]',
+  );
+  await expect(nested.locator('[data-slot="commit-nested"]')).toHaveText(
+    "This is another git repository inside this one: Relay does not add it.",
+  );
+  await expect(nested.locator('[data-slot="commit-box"]')).toBeDisabled();
+  // What goes in names the staged binary file and the rename that keeps its content.
+  const named = dialog.locator('[data-slot="commit-named"]');
+  await expect(named).toHaveCount(2);
+  await expect(named.nth(0)).toHaveAttribute("data-path", "assets/badge.png");
+  await expect(named.nth(0)).toContainText(
+    "Binary file: its content is not shown.",
+  );
+  await expect(named.nth(1)).toHaveAttribute("data-path", "docs/setup.md");
+  await expect(named.nth(1)).toContainText(
+    "Renamed from docs/install.md, with the same content.",
+  );
   // Something is staged: the message has the focus.
   await expect(dialog.locator('[data-slot="commit-message"]')).toBeFocused();
   expect(inside(await settledBox(dialog), window)).toBe(true);
@@ -4421,12 +4440,27 @@ test("sessions commit: Commit… in Changes stages a file, commits it with ⌘En
     '[data-slot="commit-file"][data-path="notes/todo.txt"] [data-slot="commit-box"]',
   );
   await expect(untracked).toHaveAttribute("data-box", "empty");
-  await untracked.click();
+  await untracked.focus();
+  await page.keyboard.press("Space");
+  // While it stages, the list is busy and the box keeps the focus.
+  const list = dialog.locator('[data-slot="commit-list"]');
+  await expect(list).toHaveAttribute("aria-busy", "true");
+  await expect(untracked).toBeFocused();
+  await expect(untracked).toBeEnabled();
   await expect(untracked).toHaveAttribute("data-box", "checked");
+  await expect(list).not.toHaveAttribute("aria-busy", "true");
+  await expect(untracked).toBeFocused();
   const confirm = dialog.locator('[data-slot="commit-confirm"]');
   await expect(confirm).toBeDisabled();
   const message = dialog.locator('[data-slot="commit-message"]');
+  // Over 64 KB: Commit waits, and the message says why.
+  await message.fill("x".repeat(64 * 1024));
+  const long = dialog.locator('[data-slot="commit-message-long"]');
+  await expect(long).toHaveText("The commit message is too long.");
+  await expect(confirm).toBeDisabled();
+  await expectNothingCut(dialog, "the commit dialog with a long message");
   await message.fill("Add the retry helper and the notes");
+  await expect(long).toHaveCount(0);
   await expect(confirm).toBeEnabled();
   await message.press("ControlOrMeta+Enter");
 
@@ -4434,13 +4468,15 @@ test("sessions commit: Commit… in Changes stages a file, commits it with ⌘En
   const notice = panel.locator('[data-slot="commit-notice"]');
   await expect(notice).toContainText(/^Committed [0-9a-f]{7} to main\.$/);
   await expect(notice.getByRole("button", { name: "Dismiss" })).toBeFocused();
-  // What was committed left Changes: the secrets, the filtered file and the unstaged part stay.
-  await expect(rows).toHaveCount(4);
+  // What was committed left Changes: the secrets, the filtered file, the unstaged part and the
+  // repository inside this one stay.
+  await expect(rows).toHaveCount(5);
   await expect(rows).toContainText([
     ".env.local",
     "assets/hero.png",
     "config/.env",
     "docs/security.md",
+    "vendor/plugin-kit/",
   ]);
   await expectNothingCut(panel, "the Changes panel after a commit");
   serious = await seriousViolations(page);
@@ -4449,6 +4485,44 @@ test("sessions commit: Commit… in Changes stages a file, commits it with ⌘En
   await expect(notice).toHaveCount(0);
   expect(await pageScrollsSideways(page)).toBe(false);
 });
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 800, height: 700 },
+]) {
+  test(`sessions commit: a refused look says why and offers Check again; refused again, the sentence and the focus stay, with nothing cut and axe clean, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions", "&commit=C18");
+    await openThread(page, /Clean build caches/);
+    await page.locator('[data-slot="changes-button"]').click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    await panel.getByRole("button", { name: "Commit…" }).click();
+    const dialog = page.locator('[data-slot="commit-dialog"]');
+    const refused = dialog.locator('[data-slot="commit-refused"]');
+    await expect(refused).toHaveText(
+      "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+    );
+    const again = dialog.getByRole("button", { name: "Check again" });
+    await expect(again).toBeVisible();
+    expect(inside(await settledBox(dialog), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(dialog, "the refused commit look");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    // The demo refuses again at once: the sentence stays, and so does the focus.
+    await again.focus();
+    await page.keyboard.press("Enter");
+    await expect(refused).toHaveText(
+      "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+    );
+    await expect(again).toBeFocused();
+    await expect(dialog.locator('[data-slot="commit-confirm"]')).toBeDisabled();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
 
 test("phone page: Changes offers no Commit…", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });

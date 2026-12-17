@@ -1,9 +1,15 @@
 // A local commit from the Changes panel (R4h): the engine's sentences about it, exactly as it
 // writes them (engine-text.ts says them in the page's words), each file's box in the dialog and
-// the paths a click on it sends, the box above the list, when Commit is enabled, and the cleanup
-// the engine gives a message, so the page and the engine agree on an empty one.
+// the paths a click on it sends, the box above the list, when Commit is enabled, the cleanup the
+// engine gives a message, so the page and the engine agree on an empty or a long one, and what
+// "What goes in" shows for each staged file.
 
-import type { Changes, CommitFile } from "../../../shared/sessions";
+import type {
+  Changes,
+  CommitFile,
+  CommitPreview,
+} from "../../../shared/sessions";
+import { parseUnifiedDiff, type ParsedFile } from "./diff";
 
 /** The engine's sentences about a commit (R4h contract §8). */
 export const COMMIT_SENTENCES = {
@@ -24,6 +30,7 @@ export const COMMIT_SENTENCES = {
   C15: "Relay could not change what is staged.",
   C16: "git took too long, so Relay stopped.",
   C17: "Another git command is using this repository. Try again in a moment.",
+  C18: "Relay does not commit submodules or repositories inside this one. Commit them with git.",
 } as const;
 
 export type CommitSentenceId = keyof typeof COMMIT_SENTENCES;
@@ -54,18 +61,27 @@ export interface BoxAction {
   box: CommitBox;
   /** The `staged` a click sends: true stages, false unstages; absent when the box cannot change. */
   next?: boolean;
-  /** Why it cannot be checked: Relay never stages a secret, and leaves a filtered file to git. */
-  why?: "secret" | "filtered";
+  /** Why it cannot be checked: Relay never stages a secret or another repository inside this
+   * one, and leaves a filtered file to git. */
+  why?: "secret" | "filtered" | "nested";
+}
+
+/** Why Relay does not stage a file, if it does not. */
+function notStaged(file: CommitFile): BoxAction["why"] {
+  if (file.secret) return "secret";
+  if (file.nested) return "nested";
+  if (file.filtered) return "filtered";
+  return undefined;
 }
 
 /**
  * A file's box and what a click on it does. An empty box stages the file and a checked one
- * unstages it; a mixed box stages the rest. A secret or filtered file is never staged: its box
- * can only be unchecked (a mixed one too), and an empty one cannot change.
+ * unstages it; a mixed box stages the rest. A secret, nested or filtered file is never staged:
+ * its box can only be unchecked (a mixed one too), and an empty one cannot change.
  */
 export function boxAction(file: CommitFile): BoxAction {
   const box = commitBox(file);
-  const why = file.secret ? "secret" : file.filtered ? "filtered" : undefined;
+  const why = notStaged(file);
   if (box === "checked")
     return why ? { box, next: false, why } : { box, next: false };
   if (why) return box === "mixed" ? { box, next: false, why } : { box, why };
@@ -90,7 +106,7 @@ export function boxClick(
 
 /** Whether a file may be staged and is not all staged yet. */
 function stageable(file: CommitFile): boolean {
-  return !file.secret && !file.filtered && file.unstaged !== undefined;
+  return notStaged(file) === undefined && file.unstaged !== undefined;
 }
 
 /** Each path once: one path can be listed twice (a staged deletion and the file untracked). */
@@ -157,6 +173,17 @@ export function isEmptyCommitMessage(message: string): boolean {
   return cleanCommitMessage(message) === "";
 }
 
+const utf8 = new TextEncoder();
+
+/** Whether the engine would refuse it as too long (C9): over 64 KB in UTF-8 after cleanup. */
+export function isLongCommitMessage(message: string): boolean {
+  // Each UTF-16 unit is at most 3 bytes: a short message needs no encoding.
+  if (message.length * 3 <= MAX_COMMIT_MESSAGE_BYTES) return false;
+  return (
+    utf8.encode(cleanCommitMessage(message)).length > MAX_COMMIT_MESSAGE_BYTES
+  );
+}
+
 /** A cleaned message's subject: its first line, cut to 200 characters with "…" as the engine
  * cuts it (199 of the line and the "…"). */
 export function commitSubject(cleaned: string): string {
@@ -168,8 +195,8 @@ export function commitSubject(cleaned: string): string {
 }
 
 /**
- * Whether Commit may be pressed: at least one staged file, no staged secret, a message, and no
- * call in flight.
+ * Whether Commit may be pressed: at least one staged file, no staged secret, a message that is
+ * not too long, and no call in flight.
  */
 export function canCommit(
   files: readonly CommitFile[],
@@ -180,5 +207,97 @@ export function canCommit(
   const staged = files.filter((file) => file.staged !== undefined);
   if (staged.length === 0) return false;
   if (staged.some((file) => file.secret)) return false;
-  return !isEmptyCommitMessage(message);
+  return !isEmptyCommitMessage(message) && !isLongCommitMessage(message);
+}
+
+/** Why a staged file has no lines in "What goes in". */
+export type NoLines =
+  /** git shows it as binary. */
+  | "binary"
+  /** A rename that keeps the content. */
+  | "renamed"
+  /** No lines on either side: an empty file added or deleted. */
+  | "empty"
+  /** The diff was cut before it. */
+  | "cut";
+
+/** One entry of "What goes in": a file's diff with lines, or a staged file named without any. */
+export type StagedEntry =
+  | { kind: "diff"; path: string; file: ParsedFile }
+  | {
+      kind: "named";
+      path: string;
+      /** A rename's old path. */
+      oldPath?: string;
+      why: NoLines;
+    };
+
+/** The path a diff section is about: the new one, or the old one for a deletion. */
+const sectionPath = (section: ParsedFile) =>
+  section.newPath ?? section.oldPath ?? "";
+
+/**
+ * What "What goes in" shows: every staged file, in the diff's order and then the listing's. A
+ * path with a section that has lines shows only that section (the engine adds a text diff after
+ * the binary section of a file an attribute made look binary). A staged file with no lines is
+ * named with why: binary, a rename that keeps the content, an empty file, or cut from the diff.
+ */
+export function stagedEntries(preview: CommitPreview): StagedEntry[] {
+  const staged = preview.files.filter((file) => file.staged !== undefined);
+  const listed = new Map(staged.map((file) => [file.path, file]));
+  const sections = new Map<string, ParsedFile[]>();
+  for (const section of parseUnifiedDiff(preview.diff)) {
+    const path = sectionPath(section);
+    const known = sections.get(path);
+    if (known) known.push(section);
+    else sections.set(path, [section]);
+  }
+  const entries: StagedEntry[] = [];
+  for (const [path, parts] of sections) {
+    const withLines = parts.find((part) => part.lines.length > 0);
+    if (withLines) {
+      entries.push({ kind: "diff", path, file: withLines });
+      continue;
+    }
+    const file = listed.get(path);
+    const first = parts[0]!;
+    const oldPath =
+      file?.oldPath ??
+      (first.oldPath !== undefined &&
+      first.newPath !== undefined &&
+      first.oldPath !== first.newPath
+        ? first.oldPath
+        : undefined);
+    const why: NoLines = parts.some((part) => part.binary)
+      ? "binary"
+      : oldPath !== undefined
+        ? "renamed"
+        : "empty";
+    entries.push({
+      kind: "named",
+      path,
+      ...(why === "renamed" && oldPath !== undefined ? { oldPath } : {}),
+      why,
+    });
+  }
+  // Staged files the diff has no section for.
+  for (const file of staged) {
+    if (sections.has(file.path)) continue;
+    const why: NoLines = preview.diffCut
+      ? "cut"
+      : file.added === undefined || file.removed === undefined
+        ? "binary"
+        : file.staged === "renamed" && file.oldPath !== undefined
+          ? "renamed"
+          : "empty";
+    entries.push({
+      kind: "named",
+      path: file.path,
+      ...(why === "renamed" && file.oldPath !== undefined
+        ? { oldPath: file.oldPath }
+        : {}),
+      why,
+    });
+  }
+  return entries;
 }

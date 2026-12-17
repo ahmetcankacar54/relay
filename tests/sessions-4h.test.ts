@@ -1,8 +1,8 @@
 // Stage 4h on the Sessions page: a local commit from the Changes panel. The page's helpers (each
 // box, the paths a click sends, the box above the list, when Commit is enabled, the message's
-// cleanup), the engine's sentences C1–C17, the demo engine's commits, the dialog over a scripted
-// engine, the panel's Commit… and the line after a commit, the palette's entry, and what a device
-// sees.
+// cleanup, what "What goes in" shows), the engine's sentences C1–C18, the demo engine's commits,
+// the dialog over a scripted engine, the panel's Commit… and the line after a commit, the
+// palette's entry, and what a device sees.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -34,6 +34,8 @@ import {
   commitBox,
   commitSubject,
   isEmptyCommitMessage,
+  isLongCommitMessage,
+  stagedEntries,
   type CommitSentenceId,
 } from "../src/sessions/lib/commit";
 import { engineText } from "../src/sessions/lib/engine-text";
@@ -85,6 +87,11 @@ const filtered: CommitFile = {
   unstaged: "modified",
   filtered: true,
 };
+const nested: CommitFile = {
+  path: "vendor/kit/",
+  unstaged: "untracked",
+  nested: true,
+};
 
 test("a file's box is checked when all of it is staged, mixed with a part, empty with none", () => {
   assert.equal(commitBox(staged), "checked");
@@ -129,6 +136,21 @@ test("a secret or filtered file is never staged: its box can only be unchecked, 
     boxClick({ ...filtered, staged: "modified", unstaged: undefined }),
     { paths: ["art/hero.psd"], staged: false },
   );
+});
+
+test("another repository inside this one is never staged: its box cannot change, and the box above the list leaves it out", () => {
+  assert.deepEqual(boxAction(nested), { box: "empty", why: "nested" });
+  assert.equal(boxClick(nested), undefined);
+  assert.deepEqual(allBox([untracked, nested]), {
+    box: "empty",
+    click: { paths: ["c.txt"], staged: true },
+  });
+  assert.deepEqual(allBox([nested]), { box: "empty" });
+  // Every file that may be staged is: checked, and a click unstages them, not the nested one.
+  assert.deepEqual(allBox([staged, nested]), {
+    box: "checked",
+    click: { paths: ["a.ts"], staged: false },
+  });
 });
 
 test("unstaging a staged rename sends its path and its old path; staging sends the path alone", () => {
@@ -208,6 +230,132 @@ test("Commit is enabled with a staged file, no staged secret, a message, and not
   assert.equal(canCommit([staged, secret], "Message", false), true);
 });
 
+test("a message over 64 KB in UTF-8 after cleanup is too long, and Commit waits for a shorter one", () => {
+  const limit = 64 * 1024;
+  // The cleaned message ends in a newline, which counts, as the engine counts it.
+  assert.equal(isLongCommitMessage("x".repeat(limit - 1)), false);
+  assert.equal(isLongCommitMessage("x".repeat(limit)), true);
+  // Counted after cleanup: trailing spaces and empty lines do not count.
+  assert.equal(
+    isLongCommitMessage(`${"x".repeat(limit - 1)}${" ".repeat(500)}\n\n\n`),
+    false,
+  );
+  // Counted in UTF-8 bytes: "é" is two.
+  assert.equal(isLongCommitMessage("é".repeat(limit / 2)), true);
+  assert.equal(isLongCommitMessage("é".repeat(limit / 2 - 1)), false);
+  assert.equal(canCommit([staged], "x".repeat(limit + 1), false), false);
+  assert.equal(canCommit([staged], "x".repeat(limit - 1), false), true);
+});
+
+test("What goes in names every staged file: a section with lines, else binary, a rename with the same content, empty, or cut", () => {
+  const look = (patch: Partial<CommitPreview>): CommitPreview => ({
+    identity: { name: "A", email: "a@example.com" },
+    files: [],
+    diff: "",
+    hooks: [],
+    fingerprint: "f",
+    ...patch,
+  });
+  const files: CommitFile[] = [
+    { path: "a.ts", staged: "modified", added: 1, removed: 0 },
+    { path: "assets/logo.png", staged: "added" },
+    { path: "data.csv", staged: "modified", added: 1, removed: 1 },
+    {
+      path: "docs/setup.md",
+      oldPath: "docs/install.md",
+      staged: "renamed",
+      added: 0,
+      removed: 0,
+    },
+    { path: "empty.txt", staged: "added", added: 0, removed: 0 },
+    { path: "gone.txt", staged: "deleted", added: 0, removed: 0 },
+    { path: "notes.txt", unstaged: "untracked" },
+  ];
+  const diff = [
+    "diff --git a/a.ts b/a.ts",
+    "index 1111111..2222222 100644",
+    "--- a/a.ts",
+    "+++ b/a.ts",
+    "@@ -1 +1,2 @@",
+    " keep",
+    "+new",
+    "diff --git a/assets/logo.png b/assets/logo.png",
+    "new file mode 100644",
+    "index 0000000..9f8e7d6",
+    "Binary files /dev/null and b/assets/logo.png differ",
+    // An attribute made it look binary; the engine adds its text diff after.
+    "diff --git a/data.csv b/data.csv",
+    "index 3333333..4444444 100644",
+    "Binary files a/data.csv and b/data.csv differ",
+    "diff --git a/data.csv b/data.csv",
+    "index 3333333..4444444 100644",
+    "--- a/data.csv",
+    "+++ b/data.csv",
+    "@@ -1 +1 @@",
+    "-a,b",
+    "+a,c",
+    "diff --git a/docs/install.md b/docs/setup.md",
+    "similarity index 100%",
+    "rename from docs/install.md",
+    "rename to docs/setup.md",
+    "diff --git a/empty.txt b/empty.txt",
+    "new file mode 100644",
+    "index 0000000..e69de29",
+    "diff --git a/gone.txt b/gone.txt",
+    "deleted file mode 100644",
+    "index e69de29..0000000",
+    "",
+  ].join("\n");
+  const entries = stagedEntries(look({ files, diff }));
+  assert.deepEqual(
+    entries.map((entry) =>
+      entry.kind === "diff"
+        ? [entry.path, "diff", entry.file.added, entry.file.removed]
+        : [entry.path, entry.why, entry.oldPath ?? "-"],
+    ),
+    [
+      ["a.ts", "diff", 1, 0],
+      ["assets/logo.png", "binary", "-"],
+      // Only the section with lines.
+      ["data.csv", "diff", 1, 1],
+      ["docs/setup.md", "renamed", "docs/install.md"],
+      ["empty.txt", "empty", "-"],
+      ["gone.txt", "empty", "-"],
+    ],
+  );
+  // A staged file the diff has no section for: from its listing, or cut when the diff was cut.
+  const missing: CommitFile[] = [
+    { path: "a.bin", staged: "modified" },
+    {
+      path: "new.md",
+      oldPath: "old.md",
+      staged: "renamed",
+      added: 0,
+      removed: 0,
+    },
+    { path: "e.txt", staged: "added", added: 0, removed: 0 },
+  ];
+  assert.deepEqual(
+    stagedEntries(look({ files: missing })).map((entry) => [
+      entry.path,
+      entry.kind === "named" ? entry.why : "diff",
+    ]),
+    [
+      ["a.bin", "binary"],
+      ["new.md", "renamed"],
+      ["e.txt", "empty"],
+    ],
+  );
+  assert.deepEqual(
+    stagedEntries(look({ files: missing, diffCut: true })).map((entry) =>
+      entry.kind === "named" ? entry.why : "diff",
+    ),
+    ["cut", "cut", "cut"],
+  );
+  // Nothing staged: nothing in it.
+  assert.deepEqual(stagedEntries(look({ files: [files[6]!] })), []);
+});
+
 test("the message is cleaned as the engine cleans it, so an empty one is empty on both sides", () => {
   assert.equal(cleanCommitMessage(""), "");
   assert.equal(cleanCommitMessage(" \t\r\n\n  \n"), "");
@@ -245,9 +393,9 @@ test("Commit… is offered only for a repository Changes read with a file in it"
   assert.equal(canOfferCommit(undefined), false);
 });
 
-test("the engine's sentences C1–C17 read in the page's words, in English and in Turkish", () => {
+test("the engine's sentences C1–C18 read in the page's words, in English and in Turkish", () => {
   const ids = Object.keys(COMMIT_SENTENCES) as CommitSentenceId[];
-  assert.equal(ids.length, 17);
+  assert.equal(ids.length, 18);
   for (const id of ids) {
     const sentence = COMMIT_SENTENCES[id];
     const english = engineText(sentence, en, "en");
@@ -268,6 +416,14 @@ test("the engine's sentences C1–C17 read in the page's words, in English and i
   assert.equal(
     engineText(COMMIT_SENTENCES.C11, tr, "tr"),
     "Relay, gizli bilgi tutuyor gibi görünen dosyaları hazırlık alanına almaz.",
+  );
+  assert.equal(
+    COMMIT_SENTENCES.C18,
+    "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+  );
+  assert.equal(
+    engineText(COMMIT_SENTENCES.C18, tr, "tr"),
+    "Relay alt modülleri ve bu deponun içindeki depoları commit’lemez. Onları git ile commit’le.",
   );
 });
 
@@ -296,26 +452,57 @@ test("the demo's commit thread lists a file of every kind, and Changes say the s
         file.path,
         file.staged ?? "-",
         file.unstaged ?? "-",
-        file.secret ? "secret" : file.filtered ? "filtered" : "",
+        file.secret
+          ? "secret"
+          : file.filtered
+            ? "filtered"
+            : file.nested
+              ? "nested"
+              : "",
       ]),
       [
         [".env.local", "-", "untracked", "secret"],
+        ["assets/badge.png", "added", "-", ""],
         ["assets/hero.png", "-", "modified", "filtered"],
         // One path twice: its deletion staged (never a secret by name), and the file untracked.
         ["config/.env", "deleted", "-", ""],
         ["config/.env", "-", "untracked", "secret"],
         ["docs/security.md", "modified", "modified", ""],
+        ["docs/setup.md", "renamed", "-", ""],
         ["notes/todo.txt", "-", "untracked", ""],
         ["src/lib/format-time.ts", "renamed", "-", ""],
         ["src/sessions/lib/retry.ts", "added", "-", ""],
+        ["vendor/plugin-kit/", "-", "untracked", "nested"],
       ],
     );
-    assert.equal(preview.files[6]!.oldPath, "src/lib/time-format.ts");
+    const byPath = (path: string) =>
+      preview.files.find((file) => file.path === path);
+    assert.equal(
+      byPath("src/lib/format-time.ts")!.oldPath,
+      "src/lib/time-format.ts",
+    );
+    assert.equal(byPath("docs/setup.md")!.oldPath, "docs/install.md");
+    // The binary file has no counts; the rename that keeps its content has none to count.
+    assert.equal(byPath("assets/badge.png")!.added, undefined);
+    assert.deepEqual(
+      [byPath("docs/setup.md")!.added, byPath("docs/setup.md")!.removed],
+      [0, 0],
+    );
+    // What goes in names both.
+    assert.deepEqual(
+      stagedEntries(preview)
+        .filter((entry) => entry.kind === "named")
+        .map((entry) => [entry.path, entry.kind === "named" ? entry.why : ""]),
+      [
+        ["assets/badge.png", "binary"],
+        ["docs/setup.md", "renamed"],
+      ],
+    );
     const changes = await demo.call("changes.get", {
       threadId: DEMO_COMMIT_THREAD,
     });
     assert.equal(changes.repository, true);
-    assert.equal(changes.files.length, 8);
+    assert.equal(changes.files.length, 11);
   } finally {
     demo.shutdown();
   }
@@ -371,6 +558,7 @@ test("the demo stages and unstages files, a rename by both paths, and moves the 
       [["nowhere.txt"], COMMIT_SENTENCES.C6],
       [[".env.local"], COMMIT_SENTENCES.C11],
       [["assets/hero.png"], COMMIT_SENTENCES.C12],
+      [["vendor/plugin-kit/"], COMMIT_SENTENCES.C18],
     ] as const) {
       await assert.rejects(
         demo.call("commit.stage", {
@@ -504,10 +692,14 @@ test("the demo commits what is staged, drops it from Changes, and refuses as the
       after.files.map((file) => file.path),
       [
         ".env.local",
+        "assets/badge.png",
         "assets/hero.png",
+        "docs/install.md",
         "docs/security.md",
+        "docs/setup.md",
         "src/lib/format-time.ts",
         "src/lib/time-format.ts",
+        "vendor/plugin-kit/",
       ],
     );
     const next = (await demo.call("commit.preview", { threadId })).preview;
@@ -556,7 +748,7 @@ test("the demo refuses a device with C1, a busy thread with C2, and the sentence
   } finally {
     demo.shutdown();
   }
-  for (const refusal of ["C2", "C4", "C5"] as const) {
+  for (const refusal of ["C2", "C4", "C5", "C18"] as const) {
     const refusing = createDemoClient({ stepMs: 0, commitRefusal: refusal });
     try {
       await assert.rejects(
@@ -933,16 +1125,28 @@ test("a box sends commit.stage with its paths and the look's fingerprint, and th
   });
   try {
     await page.openDialog(DEMO_COMMIT_THREAD);
-    await page.tick(page.box("c.txt"));
-    // While the call is in flight every box waits.
-    assert.ok(
-      page.all("commit-box").every((box) => attr(box, "disabled") === ""),
+    const box = page.box("c.txt")!;
+    await act(async () => (box.focus as () => void)());
+    await page.tick(box);
+    // While the call is in flight the list is busy, and a box that can change stays enabled,
+    // so the focus stays on it; a click then sends nothing.
+    assert.equal(attr(page.slot("commit-list"), "aria-busy"), "true");
+    assert.deepEqual(
+      page.all("commit-box").map((n) => attr(n, "disabled") === ""),
+      [false, false, false, false, true, true],
     );
-    assert.equal(attr(page.slot("commit-all"), "disabled"), "");
+    assert.equal(attr(page.slot("commit-all"), "disabled"), undefined);
+    assert.equal(page.env.activeElement(), box);
+    await page.tick(page.box("a.ts"));
+    await page.tick(page.slot("commit-all"));
+    assert.equal(page.methodCalls("commit.stage").length, 1);
+    assert.equal(attr(page.box("a.ts"), "data-box"), "checked");
     await act(async () => release?.());
     await page.settle();
+    assert.equal(attr(page.slot("commit-list"), "aria-busy"), undefined);
     assert.equal(attr(page.box("c.txt"), "data-box"), "checked");
     assert.equal(attr(page.box("c.txt"), "disabled"), undefined);
+    assert.equal(page.env.activeElement(), page.box("c.txt"));
     await page.tick(page.box("src/new.ts"));
     await act(async () => release?.());
     await page.settle();
@@ -1182,6 +1386,205 @@ test("a refused look says the engine's sentence and offers no Commit", async () 
     );
     assert.equal(page.slot("commit-message"), undefined);
     assert.equal(attr(page.slot("commit-confirm"), "disabled"), "");
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("a refused look offers Check again, which looks again: refused again it stays, answered it shows the look", async () => {
+  const answers: Array<() => Promise<CommitPreview>> = [
+    () => Promise.reject(new SessionsError("invalid", COMMIT_SENTENCES.C18)),
+    () => Promise.reject(new SessionsError("busy", COMMIT_SENTENCES.C2)),
+  ];
+  let release: (() => void) | undefined;
+  const page = await mountPage({
+    intercept: (method) => {
+      if (method !== "commit.preview") return undefined;
+      const next = answers.shift();
+      if (next) return next().then((preview) => ({ preview }));
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      }).then(() => ({ preview: PREVIEW }));
+    },
+  });
+  try {
+    await page.openDialog(DEMO_COMMIT_THREAD);
+    assert.equal(
+      textOf(page.slot("commit-refused")),
+      "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+    );
+    const again = page.slot("commit-check-again")!;
+    assert.equal(textOf(again).trim(), "Check again");
+    await page.click(again);
+    assert.equal(page.methodCalls("commit.preview").length, 2);
+    assert.equal(
+      textOf(page.slot("commit-refused")),
+      "Relay does not commit while a session in this folder runs or while commands it started still run.",
+    );
+    // The same button, still there.
+    assert.equal(page.slot("commit-check-again"), again);
+    await page.click(again);
+    assert.equal(page.methodCalls("commit.preview").length, 3);
+    // While it looks, the button says so and a click does nothing.
+    assert.equal(attr(again, "aria-busy"), "true");
+    assert.equal(attr(again, "disabled"), undefined);
+    await page.click(again);
+    assert.equal(page.methodCalls("commit.preview").length, 3);
+    await act(async () => release?.());
+    await page.settle();
+    assert.equal(page.slot("commit-refused"), undefined);
+    assert.equal(page.slot("commit-check-again"), undefined);
+    assert.ok(page.slot("commit-look"));
+    // The look takes the focus: something is staged, so the message.
+    assert.equal(page.env.activeElement(), page.slot("commit-message"));
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("another repository inside this one has a box that cannot change, says why, and the box above the list leaves it out", async () => {
+  const page = await mountPage({
+    intercept: scripted({
+      preview: () => ({ ...PREVIEW, files: [untracked, nested], diff: "" }),
+      stage: async () => ({
+        ...PREVIEW,
+        files: [{ ...untracked, staged: "added", unstaged: undefined }, nested],
+        diff: "",
+        fingerprint: "f2",
+      }),
+    }),
+  });
+  try {
+    await page.openDialog(DEMO_COMMIT_THREAD);
+    const row = page.row("vendor/kit/")!;
+    assert.equal(attr(row, "data-nested"), "true");
+    assert.equal(attr(page.box("vendor/kit/"), "disabled"), "");
+    assert.equal(attr(page.box("vendor/kit/"), "data-box"), "empty");
+    assert.equal(
+      textOf(page.slot("commit-nested", row)),
+      "This is another git repository inside this one: Relay does not add it.",
+    );
+    // Read with the box.
+    const note = page.slot("commit-nested", row)!;
+    assert.ok(
+      (attr(page.box("vendor/kit/"), "aria-describedby") ?? "")
+        .split(" ")
+        .includes(attr(note, "id") ?? "-"),
+    );
+    await page.tick(page.slot("commit-all"));
+    assert.deepEqual(page.methodCalls("commit.stage"), [
+      {
+        threadId: DEMO_COMMIT_THREAD,
+        paths: ["c.txt"],
+        staged: true,
+        fingerprint: "f1",
+      },
+    ]);
+    // All that may be staged is: the box above the list is checked.
+    assert.equal(attr(page.slot("commit-all"), "data-box"), "checked");
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("What goes in names a staged binary file, a rename with the same content and an empty file, and shows one section per path", async () => {
+  const files: CommitFile[] = [
+    staged,
+    { path: "assets/logo.png", staged: "added" },
+    { path: "data.csv", staged: "modified", added: 1, removed: 1 },
+    {
+      path: "docs/setup.md",
+      oldPath: "docs/install.md",
+      staged: "renamed",
+      added: 0,
+      removed: 0,
+    },
+    { path: "empty.txt", staged: "added", added: 0, removed: 0 },
+  ];
+  const diff = [
+    "diff --git a/a.ts b/a.ts",
+    "index 1111111..2222222 100644",
+    "--- a/a.ts",
+    "+++ b/a.ts",
+    "@@ -1,2 +1,3 @@",
+    "-old",
+    "+new",
+    "+more",
+    " same",
+    "diff --git a/assets/logo.png b/assets/logo.png",
+    "new file mode 100644",
+    "index 0000000..9f8e7d6",
+    "Binary files /dev/null and b/assets/logo.png differ",
+    "diff --git a/data.csv b/data.csv",
+    "index 3333333..4444444 100644",
+    "Binary files a/data.csv and b/data.csv differ",
+    "diff --git a/data.csv b/data.csv",
+    "index 3333333..4444444 100644",
+    "--- a/data.csv",
+    "+++ b/data.csv",
+    "@@ -1 +1 @@",
+    "-a,b",
+    "+a,c",
+    "diff --git a/docs/install.md b/docs/setup.md",
+    "similarity index 100%",
+    "rename from docs/install.md",
+    "rename to docs/setup.md",
+    "diff --git a/empty.txt b/empty.txt",
+    "new file mode 100644",
+    "index 0000000..e69de29",
+    "",
+  ].join("\n");
+  const page = await mountPage({
+    intercept: scripted({ preview: () => ({ ...PREVIEW, files, diff }) }),
+  });
+  try {
+    await page.openDialog(DEMO_COMMIT_THREAD);
+    const section = page.slot("commit-diff")!;
+    const shown = collect(section)
+      .filter((n) => {
+        const name = attr(n, "data-slot");
+        return name === "changes-file" || name === "commit-named";
+      })
+      .map((n) =>
+        attr(n, "data-slot") === "commit-named"
+          ? [attr(n, "data-path"), textOf(page.slot("commit-named-why", n))]
+          : [textOf(page.slot("change-path", n)), "diff"],
+      );
+    assert.deepEqual(shown, [
+      ["a.ts", "diff"],
+      ["assets/logo.png", "Binary file: its content is not shown."],
+      ["data.csv", "diff"],
+      ["docs/setup.md", "Renamed from docs/install.md, with the same content."],
+      ["empty.txt", "Empty file: there are no lines to show."],
+    ]);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("a message over 64 KB disables Commit and says so under the message", async () => {
+  const page = await mountPage({ intercept: scripted({}) });
+  try {
+    await page.openDialog(DEMO_COMMIT_THREAD);
+    const confirm = () => attr(page.slot("commit-confirm"), "disabled");
+    await page.type("x".repeat(64 * 1024 - 1));
+    assert.equal(confirm(), undefined);
+    assert.equal(page.slot("commit-message-long"), undefined);
+    await page.type("x".repeat(64 * 1024));
+    assert.equal(confirm(), "");
+    const note = page.slot("commit-message-long")!;
+    assert.equal(textOf(note), "The commit message is too long.");
+    const area = page.slot("commit-message")!;
+    assert.equal(attr(area, "aria-invalid"), "true");
+    assert.equal(attr(area, "aria-describedby"), attr(note, "id"));
+    // It follows the message and comes after it.
+    const order = collect(page.slot("commit-dialog")!)
+      .map((n) => attr(n, "data-slot"))
+      .filter((n) => n === "commit-message" || n === "commit-message-long");
+    assert.deepEqual(order, ["commit-message", "commit-message-long"]);
+    await page.type("Short again");
+    assert.equal(confirm(), undefined);
+    assert.equal(page.slot("commit-message-long"), undefined);
   } finally {
     await page.unmount();
   }

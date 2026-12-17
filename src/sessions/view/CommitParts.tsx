@@ -5,8 +5,14 @@ import { useId, useMemo } from "react";
 import { TriangleAlert } from "lucide-react";
 import type { CommitFile, CommitPreview } from "../../../shared/sessions";
 import { type MessageId, type T } from "@/data/i18n";
-import { allBox, boxAction, type CommitBox } from "../lib/commit";
-import { parseUnifiedDiff } from "../lib/diff";
+import {
+  allBox,
+  boxAction,
+  stagedEntries,
+  type BoxAction,
+  type CommitBox,
+  type NoLines,
+} from "../lib/commit";
 import { FileBlock, PathLabel, useBlocks } from "./ChangesFiles";
 import { DiffCounts, parsedRows } from "./DiffBlock";
 
@@ -108,7 +114,12 @@ function Box({
       disabled={disabled}
       aria-label={label}
       aria-describedby={describedBy}
-      onChange={onToggle}
+      onChange={(event) => {
+        onToggle();
+        // A click that changed nothing (a call in flight) leaves the box as it was drawn: React
+        // puts `checked` back, and a mixed box needs its look back too.
+        event.currentTarget.indeterminate = box === "mixed";
+      }}
       className="mt-0.5 size-4 shrink-0 accent-primary disabled:cursor-not-allowed"
     />
   );
@@ -134,39 +145,42 @@ function sidesText(file: CommitFile, t: T): string {
   return parts.join(" · ");
 }
 
+/** Why a row's box cannot be checked, in words. */
+const WHY_NOTE: Record<NonNullable<BoxAction["why"]>, MessageId> = {
+  secret: "sessions.commit.secret",
+  filtered: "sessions.commit.filtered",
+  nested: "sessions.commit.nested",
+};
+
 function FileRow({
   file,
-  busy,
   onToggle,
   boxRef,
   t,
 }: {
   file: CommitFile;
-  busy: boolean;
   onToggle: (file: CommitFile) => void;
   boxRef?: (element: HTMLInputElement | null) => void;
   t: T;
 }) {
   const id = useId();
   const action = boxAction(file);
-  const note =
-    action.why === "secret"
-      ? t("sessions.commit.secret")
-      : action.why === "filtered"
-        ? t("sessions.commit.filtered")
-        : undefined;
+  const note = action.why ? t(WHY_NOTE[action.why]) : undefined;
   return (
     <li
       data-slot="commit-file"
       data-path={file.path}
       data-secret={file.secret ? "true" : undefined}
       data-filtered={file.filtered ? "true" : undefined}
+      data-nested={file.nested ? "true" : undefined}
       className="flex min-w-0 items-start gap-2 px-2 py-1.5"
     >
+      {/* A box that can change stays enabled while a call is in flight, so it keeps the focus;
+          the dialog then does nothing on a click. */}
       <Box
         box={action.box}
         slot="commit-box"
-        disabled={busy || action.next === undefined}
+        disabled={action.next === undefined}
         describedBy={`${id}-sides${note ? ` ${id}-note` : ""}`}
         onToggle={() => onToggle(file)}
         boxRef={boxRef}
@@ -208,9 +222,7 @@ function FileRow({
         {note && (
           <p
             id={`${id}-note`}
-            data-slot={
-              action.why === "secret" ? "commit-secret" : "commit-filtered"
-            }
+            data-slot={`commit-${action.why}`}
             className="min-w-0 text-2xs break-words text-warn-foreground"
           >
             {note}
@@ -221,7 +233,8 @@ function FileRow({
   );
 }
 
-/** The box above the list and one row per file. */
+/** The box above the list and one row per file. While a call is in flight the list says it is
+ * busy, and a click on a box does nothing. */
 export function CommitFiles({
   files,
   busy,
@@ -250,7 +263,7 @@ export function CommitFiles({
           id={allId}
           box={all.box}
           slot="commit-all"
-          disabled={busy || click === undefined}
+          disabled={click === undefined}
           onToggle={() => click && onToggleAll(click)}
         />
         <label htmlFor={allId} className="min-w-0 flex-1 truncate">
@@ -259,6 +272,7 @@ export function CommitFiles({
       </div>
       <ul
         aria-label={t("sessions.commit.files")}
+        aria-busy={busy || undefined}
         data-slot="commit-list"
         className="flex min-w-0 flex-col divide-y divide-border"
       >
@@ -267,7 +281,6 @@ export function CommitFiles({
             // One path can be listed twice: a row is its place in the list.
             key={`${index}:${file.path}`}
             file={file}
-            busy={busy}
             onToggle={onToggle}
             boxRef={index === 0 ? firstBoxRef : undefined}
             t={t}
@@ -278,13 +291,57 @@ export function CommitFiles({
   );
 }
 
-/** What goes in: the staged diff, one folded block per file, as Changes shows diffs. */
-export function StagedDiff({ preview, t }: { preview: CommitPreview; t: T }) {
-  const parsed = useMemo(
-    () =>
-      parseUnifiedDiff(preview.diff).filter((file) => file.lines.length > 0),
-    [preview.diff],
+const NO_LINES: Record<NoLines, MessageId> = {
+  binary: "sessions.commit.inBinary",
+  renamed: "sessions.commit.inRenamed",
+  empty: "sessions.commit.inEmpty",
+  cut: "sessions.commit.inCut",
+};
+
+/** A staged file with no lines to show, named with why. */
+function NamedFile({
+  path,
+  oldPath,
+  why,
+  t,
+}: {
+  path: string;
+  oldPath?: string;
+  why: NoLines;
+  t: T;
+}) {
+  const tooltip =
+    oldPath !== undefined
+      ? `${path} · ${t("sessions.changes.renamedFrom", { path: oldPath })}`
+      : path;
+  return (
+    <div
+      data-slot="commit-named"
+      data-path={path}
+      data-why={why}
+      className="flex min-w-0 items-start gap-2 rounded-sm border border-border bg-muted/60 px-2.5 py-1 text-2xs"
+    >
+      {/* Where a folded block has its arrow: the paths line up. */}
+      <span aria-hidden="true" className="size-3 shrink-0" />
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <PathLabel path={path} tooltip={tooltip} />
+        <p
+          data-slot="commit-named-why"
+          className="min-w-0 break-words text-muted-foreground"
+        >
+          {t(NO_LINES[why], { path: oldPath ?? "" })}
+        </p>
+      </div>
+    </div>
   );
+}
+
+/**
+ * What goes in: the staged diff, one folded block per file, as Changes shows diffs, and every
+ * staged file with no lines to show named with why.
+ */
+export function StagedDiff({ preview, t }: { preview: CommitPreview; t: T }) {
+  const entries = useMemo(() => stagedEntries(preview), [preview]);
   const blocks = useBlocks(0);
   const staged = preview.files.some((file) => file.staged !== undefined);
   return (
@@ -300,13 +357,24 @@ export function StagedDiff({ preview, t }: { preview: CommitPreview; t: T }) {
           {t("sessions.engine.commitNothingStaged")}
         </p>
       ) : (
-        parsed.map((file, index) => {
-          const path = file.newPath ?? file.oldPath ?? "";
-          const key = `${index}:${path}`;
+        entries.map((entry, index) => {
+          const key = `${index}:${entry.path}`;
+          if (entry.kind === "named") {
+            return (
+              <NamedFile
+                key={key}
+                path={entry.path}
+                oldPath={entry.oldPath}
+                why={entry.why}
+                t={t}
+              />
+            );
+          }
+          const { file } = entry;
           return (
             <FileBlock
               key={key}
-              path={path}
+              path={entry.path}
               counts={
                 <DiffCounts
                   added={file.added}
