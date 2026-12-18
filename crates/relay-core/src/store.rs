@@ -49,7 +49,8 @@ use crate::shared::types::{
 
 /// The registry layout this build writes (see the TS for bumps up to 8). A file without the field
 /// was written before 0.12 and counts as 1. 9 added `settings.sessions`, `settings.phone`, the
-/// session events of `remoteNotify.events` and `remoteNotify.sessionTitleProjects`: a schema-8
+/// session events of `remoteNotify.events`, `remoteNotify.sessionTitleProjects` and
+/// `remoteNotify.phoneLink`: a schema-8
 /// build parses strictly, so it reads a 9 file through its newer-schema path and never writes it.
 pub const STATE_SCHEMA: i64 = 9;
 /// A new install starts with "same-group"; a saved registry that never wrote the mode shared
@@ -424,6 +425,8 @@ pub fn settings_schema() -> Schema {
                     .refine(|list| unique_by(list, Value::clone), "Each project once.")
                     .optional(),
                 ),
+                // A session's post links to the phone page; missing means off.
+                ("phoneLink", boolean().optional()),
             ])
             .optional(),
         ),
@@ -468,14 +471,18 @@ fn session_settings_schema() -> Schema {
     let path = || text(Some(1), Some(SESSION_CLI_PATH_MAX)).optional();
     session_settings_fields(
         enumeration(SessionAccess::ALL.map(SessionAccess::as_str)).preprocess(known_session_access),
-        Some(strict(vec![("codex", path()), ("antigravity", path())]).optional()),
+        Some((
+            strict(vec![("codex", path()), ("antigravity", path())]).optional(),
+            path(),
+        )),
     )
 }
 
 /// What `updateSettings` may change of them: a default access Relay does not offer is refused,
-/// and the CLI paths are not there at all. They change only through the Sessions settings' own
-/// calls, which check the file (`relay:sessions-set-cli-path`, `relay:sessions-pick-cli`); a patch
-/// of the group keeps them as stored.
+/// and the CLI paths and the working copies folder are not there at all. They change only through
+/// the Sessions settings' own calls, which check them (`relay:sessions-set-cli-path`,
+/// `relay:sessions-pick-cli`, `relay:sessions-set-worktree-folder`,
+/// `relay:sessions-pick-worktree-folder`); a patch of the group keeps them as stored.
 fn session_settings_patch_schema() -> Schema {
     session_settings_fields(
         enumeration(SessionAccess::ALL.map(SessionAccess::as_str)),
@@ -483,7 +490,9 @@ fn session_settings_patch_schema() -> Schema {
     )
 }
 
-fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema {
+/// The Sessions settings' fields; `own` (the CLI paths and the working copies folder) only where
+/// a registry keeps them, never in a patch.
+fn session_settings_fields(access: Schema, own: Option<(Schema, Schema)>) -> Schema {
     let mut fields = vec![
         ("defaultAccess", access.optional()),
         (
@@ -496,10 +505,12 @@ fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema 
             ])
             .optional(),
         ),
+        ("notificationTitles", boolean().optional()),
         ("keepAwake", boolean().optional()),
     ];
-    if let Some(cli_paths) = cli_paths {
+    if let Some((cli_paths, worktree_folder)) = own {
         fields.push(("cliPaths", cli_paths));
+        fields.push(("worktreeFolder", worktree_folder));
     }
     strict(fields)
 }

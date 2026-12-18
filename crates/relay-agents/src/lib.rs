@@ -9,6 +9,7 @@ pub mod approval;
 pub mod assets;
 pub mod changes;
 pub mod codex_app;
+pub mod commit;
 pub mod delegate;
 #[cfg(feature = "http")]
 pub mod devices;
@@ -21,5 +22,7 @@ pub mod images;
 pub mod model;
 pub mod provider;
 pub mod providers;
+pub mod restore;
 pub mod search;
 pub mod store;
+pub mod worktrees;

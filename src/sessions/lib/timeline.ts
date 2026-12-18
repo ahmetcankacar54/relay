@@ -172,3 +172,34 @@ export function formatWorkSummary(
   }
   return t("sessions.roleThinking");
 }
+
+/**
+ * Where each finished turn whose edits the agent reported ends (its tool calls carry diffs; a
+ * failed call changed nothing): the index of the turn's last entry, mapped to the turn.
+ * "Copy reverse patch…" goes after that entry (R4g).
+ */
+export function reversibleTurnEnds(
+  entries: readonly TimelineEntry[],
+  items: readonly Item[],
+  thread: Pick<Thread, "state" | "turn">,
+): Map<number, number> {
+  const edited = new Set<number>();
+  for (const item of items) {
+    if (
+      item.type === "tool-call" &&
+      item.status !== "failed" &&
+      item.diffs.length > 0
+    ) {
+      edited.add(item.turn);
+    }
+  }
+  const running = isActiveThreadState(thread.state);
+  const lastIndex = new Map<number, number>();
+  entries.forEach((entry, index) => {
+    const turn = entry.kind === "work-group" ? entry.turn : entry.item.turn;
+    // A turn still running may report more edits.
+    if (!edited.has(turn) || (running && turn >= thread.turn)) return;
+    lastIndex.set(turn, index);
+  });
+  return new Map([...lastIndex].map(([turn, index]) => [index, turn]));
+}

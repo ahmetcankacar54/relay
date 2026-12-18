@@ -1,12 +1,20 @@
 import { FileDiff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
+import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 
-/** How many files the last answer lists, once there is one to count. */
+/** How many files the last answer lists, once there is one to count; none once the thread's
+ * working copy was deleted (that answer was of a folder that is gone), and none while the answer
+ * is from before a restore of it. */
 function useChangedFileCount(threadId: string): number | undefined {
   return useSessions((s) => {
-    const result = s.changes[threadId]?.result;
+    const thread =
+      s.threads.find((candidate) => candidate.id === threadId) ??
+      (s.openThread?.id === threadId ? s.openThread.thread : undefined);
+    if (worktreeDeleted(thread)) return undefined;
+    const entry = s.changes[threadId];
+    const result = entry?.stale ? undefined : entry?.result;
     if (!result || !result.repository || result.hidden) return undefined;
     return result.files.length;
   });
@@ -30,7 +38,8 @@ export function ChangesButton({ threadId }: { threadId: string }) {
       className={open ? "bg-accent" : undefined}
     >
       <FileDiff aria-hidden="true" />
-      <span>{t("sessions.changes.title")}</span>
+      {/* A narrow header keeps room for the title: the word stays for screen readers. */}
+      <span className="max-[719px]:sr-only">{t("sessions.changes.title")}</span>
       {count !== undefined && (
         <>
           <span

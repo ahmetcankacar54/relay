@@ -8,25 +8,34 @@ use crate::model::{
 use super::threads::{load_visible_thread, stored_access};
 use super::turns::{TurnLaunch, spawn_turn, start_turn_locked};
 use super::{
-    Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_QUEUED_PER_THREAD, MAX_RUNNING,
-    NewMessage, Sent, map_store_err, plain_model_and_effort,
+    Core, Engine, EngineError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_QUEUED_PER_THREAD, NewMessage,
+    Sent, map_store_err, plain_model_and_effort,
 };
 
-const RESUME_FULL_TEXT: &str =
+pub(super) const RESUME_FULL_TEXT: &str =
     "The next message asks for full access. Confirm full access again to run it.";
-const RESUME_CHANGED_TEXT: &str = "The waiting message changed; look at it again.";
+pub(super) const RESUME_CHANGED_TEXT: &str = "The waiting message changed; look at it again.";
 const QUEUE_FULL_TEXT: &str =
     "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.";
-const FULL_NOT_ON_DEVICE_TEXT: &str = "Full access is not allowed from this device.";
+pub(super) const FULL_NOT_ON_DEVICE_TEXT: &str = "Full access is not allowed from this device.";
 /// Why a message a phone queued waits and does not run: the session is not open to phones now.
 pub const HELD_HIDDEN_TEXT: &str = "A message sent from a phone waits here and does not run, because this session is not open to phones now. Remove it, or open the session to phones again.";
 /// Why a message a phone queued waits and does not run: it asks for full access, which that
-/// phone may not use now. Also said for a message whose full access a phone confirmed that is
-/// not paired any more or may not use full access now.
+/// phone may not use now.
 pub const HELD_FULL_TEXT: &str = "A message sent from a phone asks for full access, which that phone may not use now, so it waits here and does not run. Remove it, or let that phone use full access.";
+/// Why a message that asks for full access waits and does not run although it may: its full
+/// access was confirmed from a phone (the message itself written on this computer, or on another
+/// phone) that is not paired any more or may not use full access now. Notice code
+/// `held-full-confirmed`.
+pub const HELD_FULL_CONFIRMED_TEXT: &str = "A message whose full access was confirmed from a phone waits here and does not run, because that phone may not use full access now. Confirm full access on this computer, or remove the message.";
 /// Why a message a phone queued waits and does not run: Relay cannot check yet whether that phone
 /// is still paired (phone access has not started since Relay opened).
 pub const HELD_UNCHECKED_TEXT: &str = "A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired. Continue the session once phone access is on, or remove it.";
+/// Why a waiting message does not start although a phone asked to run it (`thread.resume`, a send
+/// or a continuation, waiting for a free slot): when it would start, that phone is not paired any
+/// more, may not see the session now, or may not use the full access the message asks for. Notice
+/// code `held-resumer`.
+pub const HELD_RESUMER_TEXT: &str = "A phone asked this session to go on, but that phone may not run its waiting message now, so the message waits here. Continue the session on this computer, or remove the message.";
 /// Why a message a phone queued failed without running: the phone is not paired any more.
 pub const SENDER_GONE_TEXT: &str =
     "The phone that sent a waiting message is not paired any more, so the message did not run.";
@@ -175,7 +184,7 @@ impl Engine {
             // A device that may not use full access never starts a waiting message that asks for
             // it, also one the desktop queued.
             if !core.running.contains_key(thread_id)
-                && !core.wait_queue.iter().any(|id| id == thread_id)
+                && !core.is_waiting(thread_id)
                 && let Some((next, None)) = peek_next_allowed_queued_message(&core, &thread)?
             {
                 if needs_full_confirmation(&core, &next) {
@@ -219,6 +228,16 @@ impl Engine {
                     queued,
                 });
             }
+            // A later message takes the place of a continuation the thread waited for (the send
+            // stands even when that cannot be saved: the start of its turn takes it away too).
+            let thread = if thread.continue_at.is_some() {
+                core.cancel_continuation(thread_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(thread)
+            } else {
+                thread
+            };
             // The owner chose full access for this very message just now: it starts without a
             // new confirmation, unless its queue halts before it runs.
             if stored_msg.options.access == AccessMode::Full {
@@ -231,7 +250,7 @@ impl Engine {
             // A message that starts (or fails to) at once was never seen waiting: nobody is told
             // that it left the queue.
             core.quiet_start = Some(stored_msg.id.clone());
-            let launch = after_enqueue(&mut core, &self.self_weak, thread, now);
+            let launch = after_enqueue(&mut core, &self.self_weak, thread, now, caller);
             core.quiet_start = None;
             let current = core
                 .store()
@@ -279,46 +298,13 @@ impl Engine {
             let mut core = self.lock_core();
             let mut thread = load_visible_thread(&core, caller, thread_id)?;
 
-            if core.running.contains_key(thread_id)
-                || core.wait_queue.iter().any(|id| id == thread_id)
-            {
+            if core.running.contains_key(thread_id) || core.is_waiting(thread_id) {
                 return Ok(());
             }
             if !core.providers.contains_key(&thread.agent) {
                 return Err(EngineError::NoProvider);
             }
-
-            let next = match peek_next_allowed_queued_message(&core, &thread)? {
-                // A message a phone queued that may not run now: the caller learns why.
-                Some((_, Some(held))) => return Err(EngineError::Invalid(held.to_owned())),
-                Some((next, None)) => Some(next),
-                None => None,
-            };
-            // Seeing a thread is not leave to start what it holds: a device that may not use full
-            // access never starts a message that asks for it, also one the desktop queued.
-            if let Caller::Device { id: device_id } = caller
-                && next
-                    .as_ref()
-                    .is_some_and(|next| next.options.access == AccessMode::Full)
-                && !core.policy.full_on_phone(device_id)
-            {
-                return Err(EngineError::Forbidden(FULL_NOT_ON_DEVICE_TEXT.to_owned()));
-            }
-            if let Some(confirmed) = full_for {
-                match next.as_ref() {
-                    Some(next)
-                        if next.id == confirmed && next.options.access == AccessMode::Full =>
-                    {
-                        confirm_full(&mut core, thread_id, confirmed, caller);
-                    }
-                    _ => return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned())),
-                }
-            } else if next
-                .as_ref()
-                .is_some_and(|next| needs_full_confirmation(&core, next))
-            {
-                return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
-            }
+            check_resume(&mut core, caller, &thread, full_for)?;
 
             let Some(next_msg) = take_next_allowed_queued_message(&mut core, &thread)? else {
                 return Ok(());
@@ -327,13 +313,20 @@ impl Engine {
             if needs_full_confirmation(&core, &next_msg) {
                 return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned()));
             }
+            // The thread goes on now: a continuation it waited for is taken away (the start of a
+            // turn would take it too).
+            if thread.continue_at.is_some()
+                && let Some(saved) = core.cancel_continuation(thread_id)?
+            {
+                thread = saved;
+            }
 
-            if core.running.len() >= MAX_RUNNING {
+            if !core.may_start_now(thread_id) {
                 thread.state = ThreadState::Queued;
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
                 core.emit_thread_upsert(saved);
-                core.wait_queue.push_back(thread_id.to_owned());
+                core.wait_for_slot(thread_id, Some(caller.clone()), None);
                 None
             } else {
                 let (_, launch) = start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
@@ -372,8 +365,16 @@ impl Engine {
                 .map_err(map_store_err)?
                 .is_empty()
         {
-            if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
-                core.wait_queue.remove(pos);
+            // A continuation whose run waited has nothing left to run: it says so.
+            if core
+                .unwait(thread_id)
+                .is_some_and(|waiting| waiting.continuation.is_some())
+            {
+                core.continuation_failed(
+                    thread_id,
+                    EngineError::Invalid(super::continuation::CONTINUE_GONE_TEXT.to_owned()),
+                );
+                return Ok(());
             }
             thread.state = ThreadState::Idle;
             thread.updated_at = core.store()?.now();
@@ -392,10 +393,11 @@ fn after_enqueue(
     engine_weak: &Weak<Engine>,
     mut thread: Thread,
     now: i64,
+    by: &Caller,
 ) -> Option<TurnLaunch> {
     let thread_id = thread.id.clone();
     let already_running = core.running.contains_key(&thread_id);
-    let already_waiting = core.wait_queue.iter().any(|id| *id == thread_id);
+    let already_waiting = core.is_waiting(&thread_id);
 
     if already_running || already_waiting {
         thread.updated_at = now;
@@ -403,23 +405,69 @@ fn after_enqueue(
             core.emit_thread_upsert(saved);
         }
         None
-    } else if core.running.len() >= MAX_RUNNING {
+    } else if !core.may_start_now(&thread_id) {
         thread.state = ThreadState::Queued;
         thread.updated_at = now;
         if let Ok(saved) = save_thread(core, &thread) {
             core.emit_thread_upsert(saved);
         }
         // It waits for a free slot even when its state could not be saved.
-        core.wait_queue.push_back(thread_id);
+        core.wait_for_slot(&thread_id, Some(by.clone()), None);
         None
     } else {
         match take_next_allowed_queued_message(core, &thread) {
-            Ok(Some(next_msg)) => start_turn_locked(core, engine_weak, thread, next_msg)
-                .ok()
-                .and_then(|(_, launch)| launch),
+            // A message that asks for full access starts only once confirmed (a confirmation
+            // kept with a continuation this send took away no longer counts).
+            Ok(Some(next_msg)) if !needs_full_confirmation(core, &next_msg) => {
+                start_turn_locked(core, engine_weak, thread, next_msg)
+                    .ok()
+                    .and_then(|(_, launch)| launch)
+            }
             _ => None,
         }
     }
+}
+
+/// What `thread.resume` checks before it takes the thread's next waiting message, on behalf of
+/// `caller`: the message is not held back, a device may use full access when it asks for it, and
+/// full access is confirmed for it (`full_for` confirms it now). The next waiting message, if
+/// any.
+pub(super) fn check_resume(
+    core: &mut Core,
+    caller: &Caller,
+    thread: &Thread,
+    full_for: Option<&str>,
+) -> Result<Option<Message>, EngineError> {
+    let next = match peek_next_allowed_queued_message(core, thread)? {
+        // A message a phone queued that may not run now: the caller learns why.
+        Some((_, Some(held))) => return Err(EngineError::Invalid(held.to_owned())),
+        Some((next, None)) => Some(next),
+        None => None,
+    };
+    // Seeing a thread is not leave to start what it holds: a device that may not use full
+    // access never starts a message that asks for it, also one the desktop queued.
+    if let Caller::Device { id: device_id } = caller
+        && next
+            .as_ref()
+            .is_some_and(|next| next.options.access == AccessMode::Full)
+        && !core.policy.full_on_phone(device_id)
+    {
+        return Err(EngineError::Forbidden(FULL_NOT_ON_DEVICE_TEXT.to_owned()));
+    }
+    if let Some(confirmed) = full_for {
+        match next.as_ref() {
+            Some(next) if next.id == confirmed && next.options.access == AccessMode::Full => {
+                confirm_full(core, &thread.id, confirmed, caller);
+            }
+            _ => return Err(EngineError::Invalid(RESUME_CHANGED_TEXT.to_owned())),
+        }
+    } else if next
+        .as_ref()
+        .is_some_and(|next| needs_full_confirmation(core, next))
+    {
+        return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
+    }
+    Ok(next)
 }
 
 fn save_thread(core: &Core, thread: &Thread) -> Result<Thread, EngineError> {
@@ -446,7 +494,7 @@ pub(super) fn needs_full_confirmation(core: &Core, message: &Message) -> bool {
 /// Whether a confirmation of full access made by `by` (a paired device's id; `None`: the
 /// desktop) still counts now: the desktop's always, a device's while that device keeps its right
 /// to act and may use full access.
-fn confirmation_counts(core: &Core, by: Option<&str>) -> bool {
+pub(super) fn confirmation_counts(core: &Core, by: Option<&str>) -> bool {
     let Some(device_id) = by else {
         return true;
     };
@@ -457,7 +505,7 @@ fn confirmation_counts(core: &Core, by: Option<&str>) -> bool {
 
 /// Whether `message` was confirmed for full access by a paired device whose confirmation no
 /// longer counts ([`confirmation_counts`]).
-fn confirmation_lost(core: &Core, message: &Message) -> bool {
+pub(super) fn confirmation_lost(core: &Core, message: &Message) -> bool {
     message.options.access == AccessMode::Full
         && core
             .full_confirmed
@@ -468,7 +516,7 @@ fn confirmation_lost(core: &Core, message: &Message) -> bool {
 
 /// `caller` confirmed full access for this waiting message: the confirmation remembers which
 /// paired device made it, if any.
-fn confirm_full(core: &mut Core, thread_id: &str, message_id: &str, caller: &Caller) {
+pub(super) fn confirm_full(core: &mut Core, thread_id: &str, message_id: &str, caller: &Caller) {
     let by = match caller {
         Caller::Desktop => None,
         Caller::Device { id } => Some(id.clone()),
@@ -582,7 +630,7 @@ fn reject_queued_message(
 }
 
 /// The thread holds back `message`, which a phone queued, for `why`: it says so once.
-fn hold_queued_message(
+pub(super) fn hold_queued_message(
     core: &mut Core,
     thread: &Thread,
     message: &Message,
@@ -594,7 +642,9 @@ fn hold_queued_message(
     core.held_said.insert(thread.id.clone(), message.id.clone());
     let code = match why {
         HELD_FULL_TEXT => "held-full",
+        HELD_FULL_CONFIRMED_TEXT => "held-full-confirmed",
         HELD_UNCHECKED_TEXT => "held-unchecked",
+        HELD_RESUMER_TEXT => "held-resumer",
         _ => "held-hidden",
     };
     notice(core, thread, code, why)
@@ -602,7 +652,7 @@ fn hold_queued_message(
 
 /// The waiting message that would start next, and why it may not when a phone queued it and may
 /// not start it now; without failing the ones that will never run.
-fn peek_next_allowed_queued_message(
+pub(super) fn peek_next_allowed_queued_message(
     core: &Core,
     thread: &Thread,
 ) -> Result<Option<(Message, Option<&'static str>)>, EngineError> {
@@ -620,7 +670,8 @@ fn peek_next_allowed_queued_message(
 /// The waiting message that starts next. One whose phone is not paired any more fails on the way;
 /// one a phone queued that may not start now stops the queue there (`None`), and the thread says
 /// why. So does one whose full access was confirmed by a paired device that is not paired any
-/// more or may not use full access now: that confirmation is gone, and it needs a new one.
+/// more or may not use full access now ([`HELD_FULL_CONFIRMED_TEXT`]): that confirmation is gone,
+/// and it needs a new one.
 pub(super) fn take_next_allowed_queued_message(
     core: &mut Core,
     thread: &Thread,
@@ -628,9 +679,11 @@ pub(super) fn take_next_allowed_queued_message(
     let queued = core.store()?.queued(&thread.id).map_err(map_store_err)?;
     for msg in queued {
         match verdict(core, thread, &msg)? {
+            // The message may run itself (written here, or on a phone that may use full access):
+            // only the confirmation, made on another phone, no longer counts.
             Verdict::Run if confirmation_lost(core, &msg) => {
                 full_started(core, &thread.id, &msg.id);
-                hold_queued_message(core, thread, &msg, HELD_FULL_TEXT)?;
+                hold_queued_message(core, thread, &msg, HELD_FULL_CONFIRMED_TEXT)?;
                 return Ok(None);
             }
             Verdict::Run => return Ok(Some(msg)),

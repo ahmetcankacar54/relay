@@ -129,13 +129,31 @@ export interface TauriClientOptions {
   homeDir?: string | (() => string | undefined);
   /** The owner's default access for new sessions, read on each use so a change is seen at once. */
   defaultAccess?: () => SessionAccess | undefined;
+  /** The app's platform (`diagnostics.platform`), read on each use. */
+  platform?: () => string | undefined;
+  /** The Codex CLI the owner chose in Settings, read on each use. */
+  codexPath?: () => string | undefined;
+}
+
+/** A getter on `client` for `key`, read on each use. */
+function live<K extends keyof SessionsClient>(
+  client: SessionsClient,
+  key: K,
+  get: () => SessionsClient[K],
+) {
+  Object.defineProperty(client, key, {
+    enumerable: true,
+    configurable: true,
+    get,
+  });
 }
 
 export function createTauriClient(
   api: Pick<
     RelayAPI,
     "sessionsCall" | "onSessions" | "pickFolder" | "sessionsOpenLink"
-  >,
+  > &
+    Partial<Pick<RelayAPI, "sessionsOpenFolder">>,
   go?: (page: SessionsPageLink) => void,
   options?: TauriClientOptions,
 ): SessionsClient {
@@ -191,12 +209,22 @@ export function createTauriClient(
     client.homeDir = homeDirOpt.trim();
   }
   const defaultAccess = options?.defaultAccess;
-  if (defaultAccess) {
-    Object.defineProperty(client, "defaultAccess", {
-      enumerable: true,
-      configurable: true,
-      get: defaultAccess,
-    });
+  if (defaultAccess) live(client, "defaultAccess", defaultAccess);
+  if (options?.platform) live(client, "platform", options.platform);
+  if (options?.codexPath) live(client, "codexPath", options.codexPath);
+  const openFolder = api.sessionsOpenFolder;
+  if (openFolder) {
+    client.openFolder = async (projectId, how, threadId) => {
+      try {
+        // The thread's id goes only when there is one: the channel takes `[projectId, how]` as
+        // it did before working copies.
+        if (threadId === undefined) await openFolder(projectId, how);
+        else await openFolder(projectId, how, threadId);
+      } catch (error) {
+        // The app's one plain sentence, without the bridge's prefix.
+        throw parseSessionsError(error);
+      }
+    };
   }
   return client;
 }

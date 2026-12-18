@@ -59,6 +59,174 @@ export interface Thread {
    * starts so, and the desktop sets and clears it with `thread.update`. Present only when set,
    * and only on the desktop: a phone never receives a thread that has it. */
   notForPhones?: boolean;
+  /** How many commands the thread's last turn left running in the background (a development
+   * server, a watcher), as the agent last said: Codex reports them. Absent when none is known; the
+   * engine reads it again every 5 s while it is above 0 (a reading that fails keeps it, and the
+   * next one waits longer, up to 30 s), and `thread.stopCommands` ends them. */
+  backgroundCommands?: number;
+  /** Unix ms at which the thread continues by itself (`thread.continueAt`): the renewal of the
+   * usage limit its last turn hit. A later message, Stop, the start of any turn, the thread's
+   * removal or `thread.continueCancel` takes it away. */
+  continueAt?: number;
+  /** The working copy Relay made for this thread (R4f): a git worktree outside the project's
+   * folder, on its own branch, where every turn runs. Absent for a thread that runs in its
+   * project's folder. */
+  worktree?: ThreadWorktree;
+  /** The last restore of its working copy, while it can be undone (until its next turn starts)
+   * (R4g). Absent when there is nothing to undo. Devices receive it too, and never act on it. */
+  restore?: ThreadRestore;
+}
+
+/** A thread's last restore of its working copy (R4g). */
+export interface ThreadRestore {
+  /** The copy was put back as it was before this turn. */
+  turn: number;
+  /** When, Unix ms. */
+  at: number;
+  /** The restore stopped part way (T7): the copy is not all the way back. Sent only when true. */
+  partial?: true;
+}
+
+/** How a path changes when the working copy is put back (R4g), from the copy as it is now. */
+export type RestoreChange =
+  /** The file comes back. */
+  | "back"
+  /** Its content or mode goes back. */
+  | "changed"
+  /** It is deleted: the target does not have it. */
+  | "gone";
+
+/** One path a restore changes (R4g). */
+export interface RestorePath {
+  path: string;
+  change: RestoreChange;
+  /** It also differs between the thread's last end point and now: it was changed outside the
+   * agent since its last turn. Sent only when true. */
+  outside?: true;
+}
+
+/** What putting the working copy back would change (`restore.preview`, R4g). */
+export interface RestorePreview {
+  /** As asked; absent for the undo of the last restore. */
+  turn?: number;
+  /** At most the first 500. */
+  paths: RestorePath[];
+  /** Paths beyond the first 500, not listed. */
+  more: number;
+  /** What is staged changes too. */
+  staged: boolean;
+  /** Turns after `turn` whose changes this also undoes (0 for the undo). */
+  laterTurns: number;
+  /** Opaque: `restore.apply` gives it back, and is refused when the copy changed since. */
+  fingerprint: string;
+}
+
+/** A thread's working copy (R4f). */
+export interface ThreadWorktree {
+  /** The working copy's folder, absolute, as Relay made it. */
+  path: string;
+  /** The branch Relay made for it: "relay/<name>". */
+  branch: string;
+  /** The full id of the commit it started from. */
+  base: string;
+  /** Relay deleted it (`worktree.remove`). Sent only when true. */
+  removed?: true;
+}
+
+/** Where a new working copy of a project would start (`worktree.base`). */
+export interface WorktreeBase {
+  /** The full id of the project folder's `HEAD` commit. */
+  commit: string;
+  /** That id as git abbreviates it. */
+  short: string;
+  /** The commit's first line, at most 200 characters, cut with "…". */
+  subject: string;
+  /** The branch checked out in the project's folder; absent when `HEAD` is detached. */
+  branch?: string;
+  /** The folder the copy would be made in: `<working copies folder>/<project name>`. */
+  folder: string;
+}
+
+/** What deleting a thread's working copy would lose (`worktree.inspect`). */
+export interface WorktreeInspection {
+  path: string;
+  branch: string;
+  base: string;
+  /** The folder is still there and still a working copy of the project's repository. */
+  exists: boolean;
+  /** How many uncommitted changes it has (tracked and untracked, not ignored); 0 when gone. */
+  changed: number;
+  /** The first 20 of those paths, relative to the copy. */
+  files: string[];
+  /** The status listing was cut, so `changed` counts only part of the changes. Sent only when
+   * true. */
+  changedMore?: true;
+  /** Ignored files and folders in the copy (a folder counted once). Deleting the copy deletes
+   * them too. */
+  ignored: number;
+  /** More ignored entries than `ignored` counts (the listing was cut). Sent only when true. */
+  ignoredMore?: true;
+  /** Commits the copy's `HEAD` holds that no branch, tag or remote-tracking ref holds: they are
+   * lost with the copy. At most 1,000. */
+  lostCommits: number;
+  /** False only when the branch still points at `base`: it goes with the copy then. */
+  keepsBranch: boolean;
+  /** Opaque: `worktree.remove` sends it back, and is refused when the copy changed since. */
+  fingerprint: string;
+}
+
+/** One path `git status` lists in the thread's folder, staged or not (`commit.preview`, R4h). */
+export interface CommitFile {
+  /** Relative to the folder, `/` separators. */
+  path: string;
+  /** A staged rename's old path. */
+  oldPath?: string;
+  /** What is staged for it; absent when nothing is. */
+  staged?: "added" | "modified" | "deleted" | "renamed";
+  /** What is not staged; absent when nothing is. */
+  unstaged?: "modified" | "deleted" | "untracked";
+  /** Lines added and removed by what is staged; absent for a binary file and when nothing is
+   * staged. */
+  added?: number;
+  removed?: number;
+  /** Its name or content looks like a secret: Relay never stages or commits it. */
+  secret?: true;
+  /** git runs a filter for it (such as Git LFS): Relay does not stage it. */
+  filtered?: true;
+  /** An untracked folder git lists as one entry (`dir/`): another git repository inside this
+   * one. Relay never stages it (C18). */
+  nested?: true;
+}
+
+/** What a commit from the thread's folder would hold (`commit.preview`, R4h). */
+export interface CommitPreview {
+  /** The checked-out branch without `refs/heads/`; absent when `HEAD` is detached. */
+  branch?: string;
+  /** The branch is the repository's default branch. */
+  defaultBranch?: true;
+  /** The commit `HEAD` names; absent when the branch has no commit yet. */
+  head?: { commit: string; short: string; subject: string };
+  /** Author and committer of the commit, from the owner's git settings. */
+  identity: { name: string; email: string };
+  /** Every listed path, in git's order. */
+  files: CommitFile[];
+  /** The unified diff of what is staged (`HEAD` to the index), at most 300 KB. */
+  diff: string;
+  /** The diff was cut at 300 KB. */
+  diffCut?: true;
+  /** The commit hooks git would run in this folder, which Relay does not run. */
+  hooks: string[];
+  /** Opaque; `commit.stage` and `commit.apply` must give it back. */
+  fingerprint: string;
+}
+
+/** The commit `commit.apply` made (R4h). */
+export interface CommitResult {
+  commit: string;
+  short: string;
+  subject: string;
+  /** Absent when `HEAD` is detached. */
+  branch?: string;
 }
 
 export type ItemStatus = "in-progress" | "completed" | "failed" | "cancelled";
@@ -458,6 +626,9 @@ export interface SessionsMethods {
       effort?: string;
       access: AccessMode;
       title?: string;
+      /** Desktop only: the thread runs in a new working copy made at `base` (a full commit id,
+       * as `worktree.base` gave it); `name` is a hint for its name. */
+      worktree?: { base: string; name?: string };
     };
     result: { thread: Thread };
   };
@@ -505,6 +676,31 @@ export interface SessionsMethods {
      * look at it again."). Without `messageId`, `full` confirms nothing, and a first waiting
      * message that asks for full access is refused. */
     params: { id: string; full?: boolean; messageId?: string };
+    result: Record<string, never>;
+  };
+  /** The thread continues by itself when the usage limit its last turn hit renews, as the caller.
+   * Refused (`invalid`) unless that turn stopped at a limit naming its renewal ("This session did
+   * not stop at a usage limit that says when it renews.") and something can run then ("Nothing in
+   * this session waits to continue."). `full` with `messageId` confirms full access again for the
+   * waiting message that would run, as `thread.resume` does; that confirmation lasts as long as
+   * the continuation. At its time it runs exactly what would have run when it was asked for, once:
+   * when that message is gone or no longer next, nothing runs and a `continue-failed` notice says
+   * why. A renewal already past continues at once. */
+  "thread.continueAt": {
+    params: { id: string; full?: boolean; messageId?: string };
+    result: { thread: Thread };
+  };
+  /** The thread no longer continues by itself. */
+  "thread.continueCancel": {
+    params: { id: string };
+    result: { thread: Thread };
+  };
+  /** Ends the commands the thread's last turn left running; refused while a turn runs or waits
+   * ("A turn is running in this session. Stop it to end its commands."), and `invalid` with one
+   * sentence when the agent could not end them without ending other sessions' work. No turn of the
+   * thread starts meanwhile: a message sent then waits. */
+  "thread.stopCommands": {
+    params: { id: string };
     result: Record<string, never>;
   };
   "thread.remove": {
@@ -590,5 +786,56 @@ export interface SessionsMethods {
   "limits.get": {
     params: { refresh?: boolean };
     result: { limits: Limits[] };
+  };
+  /** Where a working copy of the project would start, and the folder it would be made in;
+   * desktop only (R4f). */
+  "worktree.base": {
+    params: { projectId: string };
+    result: { base: WorktreeBase };
+  };
+  /** What deleting the thread's working copy would lose; desktop only. */
+  "worktree.inspect": {
+    params: { threadId: string };
+    result: { worktree: WorktreeInspection };
+  };
+  /** Deletes the thread's working copy as the inspect that gave `fingerprint` showed it (refused
+   * when it changed since); the thread stays, with `worktree.removed`. Desktop only. */
+  "worktree.remove": {
+    params: { threadId: string; fingerprint: string };
+    result: { thread: Thread };
+  };
+  /** What putting the thread's working copy back as it was before `turn` would change; without
+   * `turn`, what undoing the last restore would change. Desktop only (R4g). */
+  "restore.preview": {
+    params: { threadId: string; turn?: number };
+    result: { preview: RestorePreview };
+  };
+  /** Puts the working copy back as the preview that gave `fingerprint` showed it (refused when it
+   * changed since); without `turn`, undoes the last restore. Desktop only (R4g). */
+  "restore.apply": {
+    params: { threadId: string; turn?: number; fingerprint: string };
+    result: { thread: Thread };
+  };
+  /** What a commit from the thread's folder would hold. Desktop only (R4h). */
+  "commit.preview": {
+    params: { threadId: string };
+    result: { preview: CommitPreview };
+  };
+  /** Stages (`staged: true`) or unstages listed paths, when the folder is still as the preview
+   * that gave `fingerprint` showed it; answers the preview read again. Desktop only (R4h). */
+  "commit.stage": {
+    params: {
+      threadId: string;
+      paths: string[];
+      staged: boolean;
+      fingerprint: string;
+    };
+    result: { preview: CommitPreview };
+  };
+  /** Commits what is staged with the owner's message, when the folder is still as the preview
+   * that gave `fingerprint` showed it. Nothing is pushed. Desktop only (R4h). */
+  "commit.apply": {
+    params: { threadId: string; message: string; fingerprint: string };
+    result: { commit: CommitResult };
   };
 }

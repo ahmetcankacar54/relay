@@ -17,7 +17,7 @@ Komutlar:
   relay statusline [install|uninstall]  Claude Code durum satırında hesap ve limitler
   relay doctor                          Kurulumu denetle
   relay mcp                             Kod ajanları için MCP araçları: limitler, devretme
-  relay remote [pair|devices|revoke]    Eşleştirdiğin kendi cihazlarından ajan oturumları
+  relay remote [pair|devices|revoke]    Kendi eşli cihazlarından ajan oturumları
   relay reset-vault                     Anahtarlık’taki anahtar kaybolduysa kayıtlı girişlerin kasasını sıfırla
 
 Seçenekler:

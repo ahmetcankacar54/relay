@@ -6,7 +6,25 @@ import {
 
 // The browser preview (`npm run dev:ui`) with its sample data (src/preview.ts): screenshots of the
 // main pages and an axe scan of each. `npm run test:e2e`; `-- --update-snapshots` after a UI change.
-const PORT = 5173;
+//
+// The run starts its own Vite on a port of its own (`RELAY_E2E_PORT`, else 5183; never 5173, where
+// people and other checkouts run `npm run dev:ui`), so another checkout's server can never answer
+// and the run test the wrong code. A server already on that port fails the run, unless
+// `RELAY_E2E_REUSE_SERVER=1` says to use it.
+export const DEFAULT_E2E_PORT = 5183;
+
+export function e2ePort(raw = process.env.RELAY_E2E_PORT?.trim()): number {
+  if (!raw) return DEFAULT_E2E_PORT;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1024 || port > 65_535)
+    throw new Error("RELAY_E2E_PORT must be a port from 1024 to 65535.");
+  return port;
+}
+
+const PORT = e2ePort();
+/** The pages' style sheet (src/main.tsx imports it), as the dev server builds it. */
+export const WARM_URL = "/src/styles/theme.css";
+const reuseServer = process.env.RELAY_E2E_REUSE_SERVER === "1";
 
 type SingleWebServer = Extract<
   NonNullable<PlaywrightTestConfig["webServer"]>,
@@ -21,9 +39,16 @@ const hasExternalEngine = Boolean(
 const viteServer: SingleWebServer = {
   command: "npm run dev:ui",
   cwd: "..",
-  url: `http://127.0.0.1:${PORT}`,
-  reuseExistingServer: engineE2e ? false : !process.env.CI,
-  timeout: 120_000,
+  // vite.config.ts moves the server, its proxy's allowed origins and its CSP socket to this port.
+  env: { RELAY_UI_PORT: String(PORT) },
+  // Ready once the pages' style sheet is built: a fresh server builds it at its first request,
+  // and Tailwind registers every file it scanned with Vite (thousands) on the way, which on a
+  // loaded machine takes longer than a test's 30 s. The run warms it first instead of letting
+  // every worker's first page wait on it.
+  url: `http://127.0.0.1:${PORT}${WARM_URL}`,
+  // The engine's run always needs a server that proxies to the engine it started.
+  reuseExistingServer: engineE2e ? false : reuseServer,
+  timeout: 300_000,
 };
 
 const webServer: PlaywrightTestConfig["webServer"] =

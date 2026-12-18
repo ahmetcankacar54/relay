@@ -7,6 +7,9 @@ mod agents;
 mod answers;
 mod attachments;
 mod coalesce;
+mod commands;
+mod commit;
+mod continuation;
 mod events;
 mod external;
 mod limits;
@@ -14,9 +17,11 @@ mod messages;
 mod old_remote;
 mod phone;
 mod projects;
+mod restore;
 mod subscriptions;
 mod threads;
 mod turns;
+mod worktrees;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -42,11 +47,24 @@ pub use attachments::{
     ATTACHMENT_SWEEP_EVERY, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UNSENT_BYTES,
     MAX_UNSENT_BYTES_PER_DEVICE, MAX_UNSENT_PER_THREAD, UNSENT_MAX_AGE,
 };
+pub use commands::{
+    COMMANDS_BACKOFF_MAX, COMMANDS_EVERY, COMMANDS_NOT_ENDED_TEXT, COMMANDS_READS_AT_ONCE,
+    COMMANDS_TURN_RUNNING_TEXT,
+};
+pub use continuation::{
+    CONTINUE_BUSY_TEXT, CONTINUE_CHECK_EVERY, CONTINUE_FAILED_CODE, CONTINUE_FAILED_TEXT,
+    CONTINUE_GONE_TEXT, CONTINUE_NOT_NEXT_TEXT, CONTINUE_RETRY_GONE_TEXT, NOT_AT_LIMIT_TEXT,
+    NOTHING_TO_CONTINUE_TEXT,
+};
 pub use limits::{LIMITS_EVERY, LIMITS_STALE_AFTER_MS};
-pub use messages::{HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_UNCHECKED_TEXT, SENDER_GONE_TEXT};
+pub use messages::{
+    HELD_FULL_CONFIRMED_TEXT, HELD_FULL_TEXT, HELD_HIDDEN_TEXT, HELD_RESUMER_TEXT,
+    HELD_UNCHECKED_TEXT, SENDER_GONE_TEXT,
+};
 pub use old_remote::{OLD_FAILED_CODE, OldRemoteImport};
 pub use phone::{
     DATA_FOLDER_TEXT, FOLDER_MOVED_TEXT, INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT,
+    resolved as resolved_folder,
 };
 #[cfg(feature = "http")]
 pub(crate) use subscriptions::Devices;
@@ -56,6 +74,7 @@ pub(crate) use external::ImportRequest;
 
 use activity::ActivityHub;
 use coalesce::timer_loop;
+use commands::CommandsBook;
 use external::Listings;
 use limits::{LimitsBook, LimitsWake};
 use phone::PhoneThread;
@@ -114,6 +133,10 @@ pub enum EngineError {
     NoProvider,
     #[error("{0}")]
     Invalid(String),
+    /// What was asked cannot be done while something of the thread still runs; the sentence
+    /// says what.
+    #[error("{0}")]
+    Busy(String),
     #[error("Item is not waiting for an answer")]
     NotWaiting,
     #[error("Sessions engine is shut down")]
@@ -211,6 +234,19 @@ pub struct ThreadPatch {
     pub not_for_phones: Option<bool>,
 }
 
+/// A thread that waits for a free slot ([`MAX_RUNNING`]) or for `thread.stopCommands` to end its
+/// commands, and who asked for its run.
+pub(super) struct Waiting {
+    pub(super) thread_id: String,
+    /// Who asked for the run (`thread.resume`, a send, a continuation): their rights are asked
+    /// again when it would start. `None`: nobody in particular (the thread's queue going on after
+    /// a completed turn).
+    pub(super) by: Option<Caller>,
+    /// The time of the continuation this run is, when it is one ([`continuation`]): it starts
+    /// only the message that continuation runs, and only while it is still there.
+    pub(super) continuation: Option<i64>,
+}
+
 pub(crate) struct StateSnapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
@@ -257,6 +293,14 @@ pub(crate) struct AgentAvailability {
     pub capabilities: Capabilities,
 }
 
+/// A turn's worker while it runs ([`Core::workers`]).
+pub(super) struct Worker {
+    /// The provider it runs on.
+    pub(super) provider: Arc<dyn Provider>,
+    /// The thread whose turn it runs.
+    pub(super) thread_id: String,
+}
+
 struct Core {
     epoch: String,
     seq: u64,
@@ -273,6 +317,9 @@ struct Core {
     /// The folders no project may be, hold or lie inside: the host's data folder
     /// ([`Engine::set_data_folder`]), resolved.
     data_folders: Vec<PathBuf>,
+    /// The folder working copies are made in ([`Engine::set_worktree_folder`]); none until the
+    /// host names one.
+    worktree_folder: Option<PathBuf>,
     /// By thread, the waiting message the thread last said it holds back ([`messages`]), so it
     /// says so once.
     held_said: HashMap<String, String>,
@@ -297,14 +344,14 @@ struct Core {
     /// The id the last subscription got.
     next_subscription: u64,
     running: HashMap<String, ActiveTurn>,
-    /// The provider each turn's worker runs on, by the turn's token: from the moment the turn is
-    /// started until its worker has returned, however the turn ended (the engine may end a
-    /// stopped turn before its provider returns).
-    workers: HashMap<u64, Arc<dyn Provider>>,
+    /// Each turn's worker, by the turn's token: from the moment the turn is started until its
+    /// worker has returned, however the turn ended (the engine may end a stopped turn before its
+    /// provider returns, and the old worker may still write in the thread's folder meanwhile).
+    workers: HashMap<u64, Worker>,
     /// Providers [`Engine::set_provider`] replaced while workers still ran on them, with their
     /// agent: each is shut down once its last worker has returned.
     retiring: Vec<(Agent, Arc<dyn Provider>)>,
-    wait_queue: VecDeque<String>,
+    wait_queue: VecDeque<Waiting>,
     /// By thread, the waiting messages that ask for full access and may start without a new
     /// confirmation: the owner chose full access for them when sending, or confirmed it again,
     /// and their queue has not halted since (`messages::halt_full`). Kept in memory only: after
@@ -329,6 +376,16 @@ struct Core {
     external_wait: Duration,
     /// What is known of each limits entry, and what was last sent about it.
     limits: LimitsBook,
+    /// The threads whose commands left running are to be read, and when ([`commands`]).
+    commands: CommandsBook,
+    /// By thread, the time (Unix ms) it continues by itself ([`continuation`]), as the store
+    /// keeps it; checked against the store when it comes.
+    continuations: HashMap<String, i64>,
+    /// By thread, how many of its restore points are being made now ([`restore`]): it cannot be
+    /// restored meanwhile.
+    making_points: HashMap<String, usize>,
+    /// How long restore points are kept ([`Engine::set_restore_keep`]).
+    restore_keep: restore::Keep,
 }
 
 impl Core {
@@ -340,6 +397,12 @@ impl Core {
         phone_projects: HashSet<String>,
         timer: Arc<(Mutex<u64>, Condvar)>,
     ) -> Self {
+        let continuations = store
+            .continuations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.thread_id, c.at))
+            .collect();
         Self {
             epoch: new_id(),
             seq: 0,
@@ -351,6 +414,7 @@ impl Core {
             phone_projects,
             phone_threads: HashMap::new(),
             data_folders: Vec::new(),
+            worktree_folder: None,
             held_said: HashMap::new(),
             quiet_start: None,
             models_cache: HashMap::new(),
@@ -381,6 +445,10 @@ impl Core {
             next_sweep: Instant::now() + ATTACHMENT_SWEEP_EVERY,
             external_wait: crate::external::EXTERNAL_WAIT,
             limits: LimitsBook::new(timer),
+            commands: CommandsBook::default(),
+            continuations,
+            making_points: HashMap::new(),
+            restore_keep: restore::Keep::default(),
         }
     }
 
@@ -401,6 +469,56 @@ impl Core {
         self.device_rights
             .as_ref()
             .is_some_and(|rights| rights.known())
+    }
+
+    /// Whether something of thread `thread_id` may still write in its folder: a turn of it runs
+    /// or stops, a worker of one of its turns has not returned yet (even after its turn was
+    /// ended), or the commands its last turn left running are not known yet ([`commands`]).
+    pub(super) fn may_be_writing(&self, thread_id: &str) -> bool {
+        self.running.contains_key(thread_id)
+            || self
+                .workers
+                .values()
+                .any(|worker| worker.thread_id == thread_id)
+            || self.commands.unread(thread_id)
+    }
+
+    /// Whether thread `thread_id` waits for a free slot.
+    pub(super) fn is_waiting(&self, thread_id: &str) -> bool {
+        self.wait_queue.iter().any(|w| w.thread_id == thread_id)
+    }
+
+    /// Thread `thread_id` no longer waits for a free slot: its wait, when it had one.
+    pub(super) fn unwait(&mut self, thread_id: &str) -> Option<Waiting> {
+        let pos = self
+            .wait_queue
+            .iter()
+            .position(|w| w.thread_id == thread_id)?;
+        self.wait_queue.remove(pos)
+    }
+
+    /// Thread `thread_id` waits for a free slot, last, as `by` asked (see [`Waiting`]); a thread
+    /// that waits already keeps its place.
+    pub(super) fn wait_for_slot(
+        &mut self,
+        thread_id: &str,
+        by: Option<Caller>,
+        continuation: Option<i64>,
+    ) {
+        if self.is_waiting(thread_id) {
+            return;
+        }
+        self.wait_queue.push_back(Waiting {
+            thread_id: thread_id.to_owned(),
+            by,
+            continuation,
+        });
+    }
+
+    /// Whether a turn of thread `thread_id` may start now: a slot is free and no
+    /// `thread.stopCommands` ends its commands ([`commands`]).
+    pub(super) fn may_start_now(&self, thread_id: &str) -> bool {
+        self.running.len() < MAX_RUNNING && !self.commands.ending(thread_id)
     }
 
     fn store(&self) -> Result<&Store, EngineError> {
@@ -425,6 +543,9 @@ pub struct Engine {
     limits_wake: Mutex<LimitsWake>,
     /// The listing of sessions started elsewhere each agent runs, at most one at a time.
     listings: Arc<Listings>,
+    /// One working copy made or deleted at a time ([`worktrees`]). Taken before `core`, never
+    /// while holding it; git runs while it is held, `core` never is.
+    worktree_git: Mutex<()>,
 }
 
 impl Drop for Engine {
@@ -502,6 +623,7 @@ impl Engine {
             limits_reads: Mutex::new(()),
             limits_wake: Mutex::new(LimitsWake::default()),
             listings: Arc::new(Listings::default()),
+            worktree_git: Mutex::new(()),
         });
         // Every provider may say that its capabilities changed; the page learns it as
         // `agents-changed`.
@@ -525,6 +647,10 @@ impl Engine {
             .name("relay-engine-timer".to_owned())
             .spawn(move || timer_loop(timer_engine, timer_notify))?;
         engine.lock_core().timer_thread = Some(handle);
+        // A thread whose time to continue passed while Relay was closed continues at once.
+        engine.wake_timer();
+        // Restore points that got old while Relay was closed go, in the background.
+        engine.drop_old_points_at_start();
         Ok(engine)
     }
 
@@ -566,6 +692,8 @@ impl Engine {
     /// Sets what every path asks before a paired device acts ([`DeviceRights`]).
     pub fn set_device_rights(&self, rights: Arc<dyn DeviceRights>) {
         self.lock_core().device_rights = Some(rights);
+        // A continuation a phone asked for may wait for them.
+        self.wake_timer();
     }
 
     /// Whether `caller` may act now: the desktop always, a device while it keeps its right (none
@@ -686,6 +814,11 @@ impl Engine {
 
     fn lock_core(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The turn to make or delete a working copy; never taken while holding `core`.
+    fn lock_worktree_git(&self) -> MutexGuard<'_, ()> {
+        self.worktree_git.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn wake_timer(&self) {

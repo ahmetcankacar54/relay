@@ -43,6 +43,7 @@ fn notice(event: RemoteEventName, title: &str, message: &str) -> RemoteNotice {
         title: title.into(),
         message: message.into(),
         session_title: None,
+        click: None,
     }
 }
 
@@ -402,6 +403,7 @@ fn the_notifier_posts_only_the_events_that_are_on_and_only_with_a_url() {
             ..RemoteNotifyEvents::default()
         },
         session_title_projects: None,
+        phone_link: None,
     });
     settle(notifier.notify(leaky()));
     settle(notifier.notify(notice(RemoteEventName::Test, "x", "")));
@@ -506,6 +508,7 @@ fn a_session_event_posts_once_only_while_its_switch_is_on_and_a_url_is_saved() {
                 ..RemoteNotifyEvents::default()
             },
             session_title_projects: None,
+            phone_link: None,
         });
         post_all();
         let calls = calls.lock().unwrap();
@@ -527,6 +530,7 @@ fn a_session_event_posts_once_only_while_its_switch_is_on_and_a_url_is_saved() {
             ..RemoteNotifyEvents::default()
         },
         session_title_projects: None,
+        phone_link: None,
     });
     post_all();
     assert_eq!(calls.lock().unwrap().len(), 0);
@@ -573,7 +577,7 @@ fn a_session_post_carries_the_session_s_title_only_when_given_and_scrubbed() {
 /// failed while it was still allowed.
 #[test]
 fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
-    use relay_core::remote_notify::{TitleCheck, post_remote_notice_checked};
+    use relay_core::remote_notify::{SessionChecks, TitleCheck, post_remote_notice_checked};
     use std::sync::atomic::{AtomicBool, Ordering};
     let (event, text, _) = SESSION_EVENTS[0];
     let titled = RemoteNotice {
@@ -605,7 +609,10 @@ fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
             target("https://ntfy.sh/relay", kind),
             &titled,
             &deps,
-            Some(&check),
+            &SessionChecks {
+                title_allowed: Some(Arc::clone(&check)),
+                link_allowed: None,
+            },
         );
         assert_eq!(result, ok(200.0));
         let calls = calls.lock().unwrap();
@@ -632,16 +639,114 @@ fn a_session_post_asks_for_its_title_again_each_time_it_is_built() {
                 ..RemoteNotifyEvents::default()
             },
             session_title_projects: None,
+            phone_link: None,
         })
     });
     let kept: TitleCheck = Arc::new(|| false);
     notifier
-        .notify_checked(titled.clone(), Some(kept))
+        .notify_checked(
+            titled.clone(),
+            SessionChecks {
+                title_allowed: Some(kept),
+                link_allowed: None,
+            },
+        )
         .expect("posted")
         .join()
         .unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, text);
+}
+
+/// The link to the phone page is asked for each time a post is built, as the title is: a post
+/// queued, or a retry, after the owner turned "Link to the phone page" off (or once the phone
+/// server stopped answering the name it links to) goes without it; the post itself still goes.
+#[test]
+fn a_session_post_asks_for_its_link_again_each_time_it_is_built() {
+    use relay_core::remote_notify::{LinkCheck, SessionChecks, post_remote_notice_checked};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LINK: &str = "https://mac.tail-1234.ts.net/";
+    let (event, text, _) = SESSION_EVENTS[0];
+    let linked = RemoteNotice {
+        click: Some(LINK.into()),
+        ..notice(event, text, "")
+    };
+    let on = Arc::new(AtomicBool::new(true));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let check: LinkCheck = Arc::new({
+        let on = Arc::clone(&on);
+        let asked = Arc::clone(&asked);
+        move |link: &str| {
+            asked.lock().unwrap().push(link.to_owned());
+            on.load(Ordering::SeqCst)
+        }
+    });
+    let has_link = |call: &Call, kind: RemoteNotifyKind| match kind {
+        RemoteNotifyKind::Ntfy => call.headers.iter().any(|(k, v)| k == "Click" && v == LINK),
+        RemoteNotifyKind::Webhook => call.body.contains(LINK),
+    };
+    // The first try fails while the link is allowed; the owner turns it off before the retry.
+    for kind in [RemoteNotifyKind::Ntfy, RemoteNotifyKind::Webhook] {
+        on.store(true, Ordering::SeqCst);
+        asked.lock().unwrap().clear();
+        let (calls, fetch) = recorder(vec![Answer::Status(503), Answer::Status(200)]);
+        let deps = RemoteDeps {
+            sleep: Some(Arc::new({
+                let on = Arc::clone(&on);
+                move |_| on.store(false, Ordering::SeqCst)
+            })),
+            ..quiet(fetch)
+        };
+        let result = post_remote_notice_checked(
+            target("https://ntfy.sh/relay", kind),
+            &linked,
+            &deps,
+            &SessionChecks {
+                title_allowed: None,
+                link_allowed: Some(Arc::clone(&check)),
+            },
+        );
+        assert_eq!(result, ok(200.0));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(has_link(&calls[0], kind), "{kind:?}: {:?}", calls[0]);
+        assert!(!has_link(&calls[1], kind), "{kind:?}: {:?}", calls[1]);
+        // Asked with the link it would carry, before each try.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![LINK.to_owned(), LINK.to_owned()]
+        );
+    }
+    // Turned off before the queued post was built: no link from the start, the post still goes.
+    let (calls, fetch) = recorder(vec![Answer::Status(200)]);
+    let notifier = RemoteNotifier::new(quiet(fetch), || {
+        Some(RemoteNotifySettings {
+            url: Some("https://ntfy.sh/relay".into()),
+            kind: RemoteNotifyKind::Ntfy,
+            events: RemoteNotifyEvents {
+                session_approval: Some(true),
+                ..RemoteNotifyEvents::default()
+            },
+            session_title_projects: None,
+            phone_link: Some(false),
+        })
+    });
+    let off: LinkCheck = Arc::new(|_: &str| false);
+    notifier
+        .notify_checked(
+            linked.clone(),
+            SessionChecks {
+                title_allowed: None,
+                link_allowed: Some(off),
+            },
+        )
+        .expect("posted")
+        .join()
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].header("Click"), None);
     assert_eq!(calls[0].body, text);
 }
 
@@ -731,4 +836,77 @@ fn read_request(stream: &TcpStream) -> Option<Seen> {
         head,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+#[test]
+fn a_session_post_links_to_the_phone_page_by_ntfy_s_click_header_or_the_webhook_s_url() {
+    use relay_core::remote_notify::phone_page_link;
+    const LINK: &str = "https://mac.tail-1234.ts.net/";
+    // Only a plain DNS name becomes a link, to its root.
+    assert_eq!(
+        phone_page_link("mac.tail-1234.ts.net").as_deref(),
+        Some(LINK)
+    );
+    assert_eq!(
+        phone_page_link("Mac.Tail-1234.ts.net.").as_deref(),
+        Some(LINK)
+    );
+    for bad in [
+        "",
+        "mac",
+        "mac.ts.net/x",
+        "mac.ts.net?x",
+        "mac.ts.net:443",
+        "user@mac.ts.net",
+        "mac..ts.net",
+        "-mac.ts.net",
+        "mac .ts.net",
+        "mac.ts.net\r\nX-Evil: 1",
+        "mäc.ts.net",
+    ] {
+        assert_eq!(phone_page_link(bad), None, "{bad:?}");
+    }
+    assert_eq!(phone_page_link(&format!("{}.ts.net", "a".repeat(64))), None);
+
+    for (event, text, _) in SESSION_EVENTS {
+        let linked = RemoteNotice {
+            click: Some(LINK.into()),
+            ..notice(event, text, "")
+        };
+        assert_eq!(ntfy_request(&linked).header("Click"), Some(LINK));
+        let json = serde_json::to_value(webhook_payload(&linked, now(), "0.29.0")).unwrap();
+        assert_eq!(json["url"], LINK);
+        // Without one: no header, and the webhook's body has no `url` key at all.
+        let plain = notice(event, text, "");
+        assert_eq!(ntfy_request(&plain).header("Click"), None);
+        let json = serde_json::to_value(webhook_payload(&plain, now(), "0.29.0")).unwrap();
+        assert!(json.get("url").is_none(), "{json}");
+    }
+    // Never on another event, and never a link that is not a phone page's root.
+    let account = RemoteNotice {
+        click: Some(LINK.into()),
+        ..notice(RemoteEventName::LimitNear, "Alto is at 91%", "")
+    };
+    assert_eq!(ntfy_request(&account).header("Click"), None);
+    assert!(
+        serde_json::to_value(webhook_payload(&account, now(), "0.29.0"))
+            .unwrap()
+            .get("url")
+            .is_none()
+    );
+    let (event, text, _) = SESSION_EVENTS[0];
+    for other in [
+        "https://mac.tail-1234.ts.net/oturumlar/0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "https://mac.tail-1234.ts.net/#/oturumlar",
+        "http://mac.tail-1234.ts.net/",
+        "https://mac.tail-1234.ts.net",
+    ] {
+        let bent = RemoteNotice {
+            click: Some(other.into()),
+            ..notice(event, text, "")
+        };
+        assert_eq!(ntfy_request(&bent).header("Click"), None, "{other}");
+        let json = serde_json::to_value(webhook_payload(&bent, now(), "0.29.0")).unwrap();
+        assert!(json.get("url").is_none(), "{other}");
+    }
 }

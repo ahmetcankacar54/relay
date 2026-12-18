@@ -52,6 +52,15 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
     : undefined;
   const defaultAccessRef = useRef(defaultAccess);
   defaultAccessRef.current = defaultAccess;
+  // The platform (the palette's Finder and Terminal) and the chosen Codex CLI (the command that
+  // continues a session in a terminal), read the same way.
+  const platformRef = useRef(relay?.data?.diagnostics?.platform);
+  platformRef.current = relay?.data?.diagnostics?.platform;
+  const codexPath = relay
+    ? sessionSettings(relay.settings).cliPaths.codex
+    : undefined;
+  const codexPathRef = useRef(codexPath);
+  codexPathRef.current = codexPath;
   const threadRequest = useThreadAddress();
 
   const client = useMemo(() => {
@@ -67,6 +76,8 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
     return createTauriClient(api, go, {
       homeDir: () => homeDirRef.current,
       defaultAccess: () => defaultAccessRef.current,
+      platform: () => platformRef.current,
+      codexPath: () => codexPathRef.current,
     });
   }, [go]);
   return <SessionsPage client={client} threadRequest={threadRequest} />;

@@ -77,8 +77,14 @@ struct World {
     /// What the user signs in with on the app's sign-in screen, after this many polls.
     sign_in_after: Option<(u32, String)>,
     polls: u32,
+    /// The sign-in wait stays at its poll until the test lets it go: a test that cancels the
+    /// wait never races its ten minutes (each a 1 ms sleep here) on a busy machine.
+    hold_sign_in_wait: bool,
     log: Vec<&'static str>,
 }
+
+/// The sign-in wait's poll; a quit's wait polls every second.
+const SIGN_IN_POLL_MS: u64 = 2_000;
 
 type Shared = Arc<Mutex<World>>;
 type ReadFn = Arc<dyn Fn() -> Result<Option<String>, TerminalError> + Send + Sync>;
@@ -202,8 +208,11 @@ fn fakes(start: Start) -> (Shared, AntigravitySwitchPorts) {
             w.open = true;
             Ok(())
         }),
-        sleep: Arc::new(move |_ms| {
+        sleep: Arc::new(move |ms| {
             std::thread::sleep(Duration::from_millis(1));
+            while ms == SIGN_IN_POLL_MS && sleep.lock().unwrap().hold_sign_in_wait {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let mut w = sleep.lock().unwrap();
             w.polls += 1;
             if let Some((polls, item)) = w.sign_in_after.clone()
@@ -241,12 +250,24 @@ fn entry(email: &str, raw: String) -> SignInEntry {
     }
 }
 
-/// Waits, up to five seconds, until the switcher's background wait is over.
+/// Waits until the switcher's background wait is over; a minute (far past what a busy machine
+/// takes) fails the test instead of going on with the wait still running.
 fn idle(switcher: &AntigravitySwitcher) {
-    let until = Instant::now() + Duration::from_secs(5);
-    while switcher.state().busy.is_some() && Instant::now() < until {
+    let until = Instant::now() + Duration::from_secs(60);
+    while switcher.state().busy.is_some() {
+        assert!(Instant::now() < until, "the background wait never ended");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Holds the sign-in wait at its poll until [`release`].
+fn hold(world: &Shared) {
+    world.lock().unwrap().hold_sign_in_wait = true;
+}
+
+/// Lets a held sign-in wait poll again.
+fn release(world: &Shared) {
+    world.lock().unwrap().hold_sign_in_wait = false;
 }
 
 fn temp() -> tempfile::TempDir {
@@ -517,10 +538,12 @@ fn cancelling_a_sign_in_puts_the_earlier_one_back_and_opens_the_app_on_it() {
         ..Start::default()
     });
     let switcher = switcher(ports, vault_in(dir.path()));
+    hold(&world);
     switcher.begin_sign_in(G2).unwrap();
     assert_eq!(item(&world), None);
     assert_eq!(switcher.state().busy, Some(AntigravityBusy::SigningIn));
     switcher.cancel_sign_in();
+    release(&world);
     idle(&switcher);
     assert_eq!(switcher.state().result.unwrap().kind, Kind::Cancelled);
     assert_eq!(item(&world), Some(sign_in("one@example.test")));
@@ -530,15 +553,18 @@ fn cancelling_a_sign_in_puts_the_earlier_one_back_and_opens_the_app_on_it() {
 #[test]
 fn one_antigravity_step_at_a_time() {
     let dir = temp();
-    let (_world, ports) = fakes(Start {
+    let (world, ports) = fakes(Start {
         item: Some(sign_in("one@example.test")),
         ..Start::default()
     });
     let switcher = switcher(ports, vault_in(dir.path()));
+    hold(&world);
     switcher.begin_sign_in(G2).unwrap();
     assert_eq!(switcher.switch_to(G1).unwrap_err(), Reason::Busy);
     switcher.cancel_sign_in();
+    release(&world);
     idle(&switcher);
+    assert_eq!(switcher.state().result.unwrap().kind, Kind::Cancelled);
 }
 
 #[test]
@@ -732,9 +758,11 @@ fn a_cancel_puts_the_earlier_sign_in_back_even_when_the_app_will_not_close_and_a
     });
     let vault = vault_in(dir.path());
     let first = switcher(ports.clone(), vault.clone());
+    hold(&world);
     first.begin_sign_in(G2).unwrap();
     world.lock().unwrap().stuck = true;
     first.cancel_sign_in();
+    release(&world);
     idle(&first);
     assert_eq!(first.state().result.unwrap().kind, Kind::Cancelled);
     assert_eq!(item(&world), Some(sign_in("one@example.test")));

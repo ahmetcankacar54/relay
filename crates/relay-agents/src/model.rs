@@ -146,6 +146,67 @@ pub struct Thread {
     /// the desktop: a device never receives a thread that has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_for_phones: bool,
+    /// How many commands its last turn left running in the background (a development server, a
+    /// watcher), as the agent last said; 0, and not sent, when none is known. Read when a turn
+    /// ends and again while it is above 0; `thread.stopCommands` ends them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub background_commands: u32,
+    /// Unix ms at which the thread continues by itself (`thread.continueAt`): the renewal of the
+    /// usage limit its last turn hit. Kept across restarts; a later message, Stop, a start of
+    /// any turn or `thread.continueCancel` takes it away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_at: Option<i64>,
+    /// The working copy Relay made for this thread alone (`thread.create` with `worktree`): its
+    /// turns run there, never in the project's folder. Kept after the copy is deleted, marked so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ThreadWorktree>,
+    /// The last restore of its working copy (`restore.apply`), while it can be undone: until its
+    /// next turn starts. Absent when there is nothing to undo. Devices receive it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<ThreadRestore>,
+}
+
+/// A restore of a thread's working copy that can be undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRestore {
+    /// The turn the copy was put back to the start of.
+    pub turn: i64,
+    /// When, in Unix ms.
+    pub at: i64,
+    /// The restore stopped part way: the copy is not as it was before `turn`, and only the undo
+    /// puts it back. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// A thread's working copy: a git worktree Relay made for it on a branch of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadWorktree {
+    /// The copy's folder, absolute, as Relay made it.
+    pub path: String,
+    /// The branch Relay made for it: `relay/<name>`.
+    pub branch: String,
+    /// The full id of the commit it started from.
+    pub base: String,
+    /// Relay deleted it (`worktree.remove`). Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// A command a thread's turn left running in the background, as the agent lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCommand {
+    /// The command line, as the agent shows it.
+    pub command: String,
+    /// The folder it runs in; empty when the agent does not say.
+    pub cwd: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

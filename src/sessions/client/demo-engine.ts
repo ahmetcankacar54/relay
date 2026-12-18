@@ -121,6 +121,9 @@ export interface DemoState {
   readonly subscribers: Set<DemoSubscriber>;
   /** Whether an agent takes images, where the `images` script word changed it. */
   readonly images: Map<Agent, boolean>;
+  /** Claude accounts removed from Relay (the `limit gone` word): `accounts.get` no longer names
+   * them. */
+  readonly removedAccounts: Set<string>;
   /** The thread a subscriber has in view (`thread.focus`); forgotten when the last one ends. */
   focused: string | null;
 }

@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS } from "../shared/types";
-import { intentHash } from "./app/routes";
+import { intentHash, sessionsThreadHash } from "./app/routes";
 import { usageSample, type UsageSample } from "../shared/usage-statistics";
 import { foldSamples } from "../shared/usage-rollups";
 import { buildStatisticsView } from "../shared/usage-statistics-view";
@@ -18,6 +18,7 @@ import { enabledMeters, type MeterReading } from "../shared/meters";
 import { OVERFLOW_PRESETS, keyHint, overflowModel, type OverflowSettings, type OverflowStatus } from "../shared/overflow";
 import type { SessionsMethods } from "../shared/sessions";
 import { createDemoClient } from "./sessions/client/demo";
+import { demoSessionsSummary, demoSummaryMayChange } from "./sessions/client/demo-summary";
 import type {
   Account,
   AuthFlow,
@@ -36,6 +37,7 @@ import type {
   SessionCliInfoAnswer,
   SessionCliPathAnswer,
   SessionCliPaths,
+  SessionWorktreeFolderAnswer,
   Snapshot,
 } from "../shared/types";
 // Browser preview is deliberately explicit and never communicates with the machine.
@@ -502,6 +504,20 @@ const previewSetCliPath = (agent: SessionCliAgent, path: string | null): Session
   if (path === null) delete next[agent];
   else next[agent] = path;
   state.settings.sessions = { ...rest, ...(Object.keys(next).length ? { cliPaths: next } : {}) };
+  return { saved: true };
+};
+/**
+ * The working copies' folder (Settings → Sessions): `<home>/Relay Worktrees` until one is chosen.
+ * A chosen path is refused as the app refuses it: not absolute, inside the data folder (any path
+ * under `Library/Application Support/Relay`), or a file (a path ending in `.txt`).
+ */
+const PREVIEW_WORKTREE_FOLDER = "/Users/demo/Relay Worktrees";
+const previewSetWorktreeFolder = (path: string | null): SessionWorktreeFolderAnswer => {
+  if (path !== null && !path.startsWith("/")) return { saved: false, refused: "not-absolute" };
+  if (path?.includes("/Library/Application Support/Relay")) return { saved: false, refused: "data-folder" };
+  if (path?.endsWith(".txt")) return { saved: false, refused: "not-a-folder" };
+  const { worktreeFolder: _old, ...rest } = state.settings.sessions ?? {};
+  state.settings.sessions = { ...rest, ...(path !== null ? { worktreeFolder: path } : {}) };
   return { saved: true };
 };
 /**
@@ -1095,12 +1111,19 @@ const previewProxyStatus = (): ProxyStatus => ({
 // `?sessions=empty`: the Sessions page with nothing yet, where "Add project" adds a sample folder;
 // `?sessions=empty-thread`: that folder with one session and no message in it (as a session whose
 // first message was refused stays); `?sessions=no-limits`: an engine that does not answer
-// `limits.get`.
+// `limits.get`. `?commit=C2` (or C4, C5, C18): every commit call is refused with that sentence.
 const previewSessionsMode = new URLSearchParams(location.search).get("sessions");
+const previewCommitRefusal = new URLSearchParams(location.search).get("commit");
 const EMPTY_SESSIONS_FOLDER = "/Users/demo/Projects/sample";
 const previewSessions = createDemoClient({
   ...(previewSessionsMode === "empty" || previewSessionsMode === "empty-thread" ? { seed: false } : {}),
   ...(previewSessionsMode === "no-limits" ? { limits: "fail" as const } : {}),
+  ...(previewCommitRefusal === "C2" ||
+  previewCommitRefusal === "C4" ||
+  previewCommitRefusal === "C5" ||
+  previewCommitRefusal === "C18"
+    ? { commitRefusal: previewCommitRefusal }
+    : {}),
 });
 if (previewSessionsMode === "empty-thread") {
   void previewSessions
@@ -1426,12 +1449,19 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings.planning);
   },
   updateSettings: async (patch) => {
-    // As the app's store: the Sessions group is replaced whole, except its CLI paths.
+    // As the app's store: the Sessions group is replaced whole, except its CLI paths and the
+    // working copies' folder.
     const cliPaths = state.settings.sessions?.cliPaths;
+    const worktreeFolder = state.settings.sessions?.worktreeFolder;
     // A patch of phone access carries its port only; what opens something to phones is kept.
     const phone = state.settings.phone;
     Object.assign(state.settings, patch);
-    if (patch.sessions && cliPaths) state.settings.sessions = { ...patch.sessions, cliPaths };
+    if (patch.sessions && (cliPaths || worktreeFolder))
+      state.settings.sessions = {
+        ...patch.sessions,
+        ...(cliPaths ? { cliPaths } : {}),
+        ...(worktreeFolder ? { worktreeFolder } : {}),
+      };
     if (patch.phone) state.settings.phone = { ...phone, ...patch.phone };
     state.autoSwitch =
       state.settings.autoSwitchMode === "off"
@@ -1650,6 +1680,29 @@ export const previewApi: RelayAPI = {
     return path === null ? null : previewSetCliPath(agent, path.trim());
   },
   sessionsSetCliPath: async (agent, path) => previewSetCliPath(agent, path),
+  // The working copies' folder: the default until one is chosen; no folder dialog in a browser,
+  // so the path is typed instead, then checked as the app checks it.
+  sessionsWorktreeFolder: async () => {
+    const chosen = state.settings.sessions?.worktreeFolder;
+    return chosen ? { path: chosen, chosen: true } : { path: PREVIEW_WORKTREE_FOLDER, chosen: false };
+  },
+  sessionsPickWorktreeFolder: async () => {
+    const path = window.prompt("Folder for working copies (preview)");
+    return path === null ? null : previewSetWorktreeFolder(path.trim());
+  },
+  sessionsSetWorktreeFolder: async (path) => previewSetWorktreeFolder(path),
+  // No Finder or Terminal in a browser: the project is looked up and refused as the app does it,
+  // and nothing opens (a thread's working copy is not on disk either).
+  sessionsOpenFolder: async (projectId, how, _threadId) => {
+    const { projects } = await previewSessions.call("state.get", { archived: true });
+    if (!projects.some((project) => project.id === projectId)) {
+      throw new Error("This project is no longer in Relay.");
+    }
+    const platform = state.diagnostics.platform;
+    if (how === "terminal" && platform !== "darwin" && platform !== "preview") {
+      throw new Error("Terminal can open the folder only on macOS.");
+    }
+  },
   // Phone access with demo data: nothing listens and no Tailscale is read. A moment to read, so
   // "Checking…" can be seen.
   phoneStatus: async () => {
@@ -1695,4 +1748,17 @@ export const previewApi: RelayAPI = {
     return structuredClone(state.settings);
   },
   onSessions: (listener) => previewSessions.subscribe(listener),
+  // The panel's summary, read from the demo engine as the app reads its own.
+  sessionsSummary: async () => {
+    const { projects, threads } = await previewSessions.call("state.get", { archived: false });
+    return demoSessionsSummary(projects, threads);
+  },
+  // As `openPage`: the preview has one tab, so the address changes.
+  openSessionThread: async (threadId) => {
+    location.hash = sessionsThreadHash(threadId);
+  },
+  onSessionsSummaryChanged: (callback) =>
+    previewSessions.subscribe((batch) => {
+      if (demoSummaryMayChange(batch)) callback();
+    }),
 };

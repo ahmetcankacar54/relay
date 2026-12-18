@@ -25,6 +25,10 @@ uses "sen". English uses curly apostrophes (’).
 | --- | --- | --- | --- |
 | A conversation on the Sessions page | oturum | session | Page title: "Oturumlar" / "Sessions". |
 | A project folder | proje | project | |
+| A session's own copy of its project | çalışma kopyası | working copy | A git worktree that Relay makes for one session, on its own branch; never "worktree" on screen. |
+| A working copy's restore point | geri alma noktası | restore point | What Relay records of a working copy at the start and end of each turn; never "snapshot" or "checkpoint" on screen. |
+| A git commit Relay makes on this Mac from Changes | commit | commit | The verb is "commit’le" / "commit" ("commit’lendi" / "Committed"); never "kaydet" / "save". |
+| What git's index holds for the next commit | hazırlık alanı | staged changes | The actions are "hazırlık alanına al" / "stage" and "hazırlık alanından çıkar" / "unstage". |
 | A session with no title yet | Başlıksız oturum | Untitled session | |
 | The coding agent running a session | ajan | agent | |
 | The model an agent runs | model | model | |
@@ -54,7 +58,7 @@ uses "sen". English uses curly apostrophes (’).
 | Thing | Türkçe | English | Notes |
 | --- | --- | --- | --- |
 | Sessions from the owner's own phones | Telefon erişimi | Phone access | The Settings group and its switch. Never "uzak oturumlar" / "remote sessions": that was the CLI's old server. |
-| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI's older strings say "eşleştirilmiş cihaz". |
+| A phone or tablet that may reach Relay | eşli cihaz | paired device | Paired by the owner with a one-time code; the CLI says it the same way. |
 | Making a device paired | Cihaz eşle / Eşleştir | Pair a device / Pair | |
 | The code that pairs one device | Tek kullanımlık kod | One-time code | On the phone's own screen: "Eşleştirme kodu" / "Pairing code". Ends after five minutes. |
 | A project, session or Claude account a phone may see | Telefonlara açık | Open to phones | Everything starts closed; only the owner opens it. |

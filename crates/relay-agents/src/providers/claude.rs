@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use relay_core::sessions::{IndexedSession, read_transcript_last, scan_sessions};
-use relay_core::shared::types::TranscriptRole;
+use relay_core::sessions::{IndexedSession, assert_contained, scan_sessions};
 use serde_json::{Value, json};
 
 use crate::approval;
@@ -188,14 +187,21 @@ impl ClaudeProvider {
                 is_session_id(&session.id) && external::same_folder(&session.project_dir, folder)
             })
             .map(|session| {
-                let updated_at = std::fs::metadata(&session.file)
-                    .ok()
-                    .and_then(|meta| relay_core::fs_util::mtime_ms(&meta).ok())
+                let meta = std::fs::metadata(&session.file).ok();
+                let updated_at = meta
+                    .as_ref()
+                    .and_then(|meta| relay_core::fs_util::mtime_ms(meta).ok())
                     .map_or(0, |ms| ms as i64);
+                // When the file that keeps it was made, where the system says.
+                let created_at = meta
+                    .and_then(|meta| meta.created().ok())
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0));
                 let listed = ExternalSession {
                     native_id: session.id.clone(),
                     title: crate::codex_app::one_line(&session.title),
                     updated_at,
+                    created_at,
                     account_id: Some(account.id.clone()),
                     account_name: Some(account.name.clone()),
                     live: external::looks_live(updated_at, now),
@@ -308,19 +314,12 @@ impl Provider for ClaudeProvider {
                 session.id == native_id && external::same_folder(&session.project_dir, folder)
             })
             .ok_or_else(|| EXTERNAL_NOT_IN_FOLDER_TEXT.to_owned())?;
-        let messages = read_transcript_last(&session, limit, external::IMPORT_MESSAGE_CHARS)
-            .map_err(|err| {
+        let messages =
+            transcript_last(&session, limit, external::IMPORT_MESSAGE_CHARS).map_err(|err| {
                 format!("Claude Code's record of this session could not be read: {err}")
             });
         drop(opened);
-        Ok(messages?
-            .into_iter()
-            .map(|message| ExternalMessage {
-                from_owner: message.role == TranscriptRole::User,
-                text: message.text,
-                at: None,
-            })
-            .collect())
+        messages
     }
 
     fn models(&self, account_id: Option<&str>) -> Vec<Model> {
@@ -2127,9 +2126,13 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let old = input.get("old_string").and_then(Value::as_str);
             let new = input.get("new_string").and_then(Value::as_str);
+            // An edit changes text of a file that stays: an empty or missing side is empty text
+            // of that file, never the file made or deleted.
             let diffs = match (path, old, new) {
-                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
-                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                (Some(p), old, Some(new)) => {
+                    vec![build_file_diff(p, Some(old.unwrap_or_default()), Some(new))]
+                }
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), Some(""))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2164,7 +2167,7 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let content = input.get("content").and_then(Value::as_str);
             let diffs = match (path, content) {
-                (Some(p), Some(c)) => vec![build_file_diff(p, None, c)],
+                (Some(p), Some(c)) => vec![build_file_diff(p, None, Some(c))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2182,9 +2185,12 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["notebook_path", "file_path", "path"]);
             let old = input.get("old_source").and_then(Value::as_str);
             let new = input.get("new_source").and_then(Value::as_str);
+            // A cell's text changes in a notebook that stays, as for an edit.
             let diffs = match (path, old, new) {
-                (Some(p), old, Some(new)) => vec![build_file_diff(p, old, new)],
-                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), "")],
+                (Some(p), old, Some(new)) => {
+                    vec![build_file_diff(p, Some(old.unwrap_or_default()), Some(new))]
+                }
+                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), Some(""))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2258,9 +2264,14 @@ fn combine_multi_edit_diffs(path: &str, edits: &[Value]) -> Vec<FileDiff> {
         .filter_map(|edit| {
             let old = edit.get("old_string").and_then(Value::as_str);
             let new = edit.get("new_string").and_then(Value::as_str);
+            // Each edit changes text of a file that stays, as for one edit.
             match (old, new) {
-                (old, Some(new)) => Some(build_file_diff(path, old, new)),
-                (Some(old), None) => Some(build_file_diff(path, Some(old), "")),
+                (old, Some(new)) => Some(build_file_diff(
+                    path,
+                    Some(old.unwrap_or_default()),
+                    Some(new),
+                )),
+                (Some(old), None) => Some(build_file_diff(path, Some(old), Some(""))),
                 (None, None) => None,
             }
         })
@@ -2560,6 +2571,163 @@ fn extract_resets_at(value: &Value) -> Option<i64> {
         }
     }
     None
+}
+
+/// The largest transcript read back, as `relay_core::sessions` reads them.
+const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+/// A line of a transcript longer than this is skipped, as `relay_core::sessions` skips it.
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 3 * 2 * 1024 * 1024;
+
+/// The last `limit` messages of a Claude Code transcript, oldest first, each cut to `max_chars`
+/// characters, with the time its record names (`timestamp`). The messages are the ones
+/// `relay_core::sessions::read_transcript_last` reads: the user's and the assistant's text, not
+/// meta or side-chain records. The transcript must still lie inside its profile, with no link on
+/// the way to it, and be a regular file: the file read is the one that was checked
+/// ([`open_transcript`]), and at most [`MAX_TRANSCRIPT_BYTES`] of it are read, however it grows.
+fn transcript_last(
+    session: &IndexedSession,
+    limit: usize,
+    max_chars: usize,
+) -> Result<Vec<ExternalMessage>, relay_core::sessions::SessionError> {
+    let file = open_transcript(&session.root, &session.file)?;
+    transcript_messages(file, MAX_TRANSCRIPT_BYTES, limit, max_chars)
+}
+
+/// Opens transcript `file` of the profile at `root` for reading, never through a link at its last
+/// part (`O_NOFOLLOW`), and only when the opened file is a regular file that is the very file at
+/// `file`, checked to lie inside `root` with no link on the way after it was opened: its device
+/// and inode are those of the path's entry.
+fn open_transcript(
+    root: &Path,
+    file: &Path,
+) -> Result<std::fs::File, relay_core::sessions::SessionError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A link at the last part fails to open; a pipe never blocks the open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let opened = match options.open(file) {
+        Ok(opened) => opened,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(relay_core::sessions::SessionError::SymbolicLink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    checked_transcript(root, file, opened)
+}
+
+/// `opened`, when it is a regular file and the very file at `file` (same device and inode),
+/// which lies inside `root` with no link on the way, as checked now.
+fn checked_transcript(
+    root: &Path,
+    file: &Path,
+    opened: std::fs::File,
+) -> Result<std::fs::File, relay_core::sessions::SessionError> {
+    use relay_core::fs_util::FileId;
+    use relay_core::sessions::SessionError;
+
+    if !opened.metadata()?.is_file() {
+        return Err(SessionError::UnsupportedRecord);
+    }
+    assert_contained(root, file)?;
+    if FileId::of_file(&opened)? != FileId::of_path(file)? {
+        return Err(SessionError::OutsideProfile);
+    }
+    Ok(opened)
+}
+
+/// The messages [`transcript_last`] keeps, read from `file`: at most `cap` bytes of it are read,
+/// and a transcript longer than that is [`PreviewLimit`], however long it was when it was opened.
+///
+/// [`PreviewLimit`]: relay_core::sessions::SessionError::PreviewLimit
+fn transcript_messages(
+    file: impl Read,
+    cap: u64,
+    limit: usize,
+    max_chars: usize,
+) -> Result<Vec<ExternalMessage>, relay_core::sessions::SessionError> {
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(cap.saturating_add(1)));
+    let mut total: u64 = 0;
+    let mut messages = std::collections::VecDeque::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_TRANSCRIPT_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > cap {
+            return Err(relay_core::sessions::SessionError::PreviewLimit);
+        }
+        if line.len() > MAX_TRANSCRIPT_LINE_BYTES && !line.ends_with(b"\n") {
+            // Too long: the rest of the line is skipped.
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                let more = (&mut reader)
+                    .take(MAX_TRANSCRIPT_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut rest)?;
+                total = total.saturating_add(more as u64);
+                if total > cap {
+                    return Err(relay_core::sessions::SessionError::PreviewLimit);
+                }
+                if more == 0 || rest.ends_with(b"\n") {
+                    break;
+                }
+            }
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let from_owner = match row.get("type").and_then(Value::as_str) {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => continue,
+        };
+        let flagged = |key: &str| {
+            row.get(key)
+                .is_some_and(relay_core::desktop_files::js_truthy)
+        };
+        if flagged("isMeta") || flagged("isSidechain") {
+            continue;
+        }
+        let text = transcript_text(&row);
+        if text.is_empty() || limit == 0 {
+            continue;
+        }
+        messages.push_back(ExternalMessage {
+            from_owner,
+            text: text.chars().take(max_chars).collect(),
+            at: row.get("timestamp").and_then(parse_timestamp_ms),
+        });
+        if messages.len() > limit {
+            messages.pop_front();
+        }
+    }
+    Ok(messages.into())
+}
+
+/// The text of a transcript record's message: its content when that is text, else its text parts
+/// joined by new lines.
+fn transcript_text(row: &Value) -> String {
+    match row.get("message").and_then(|m| m.get("content")) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn parse_timestamp_ms(value: &Value) -> Option<i64> {
@@ -2878,5 +3046,87 @@ mod tests {
         assert_eq!(bash(unsandboxed.clone()), pretty(&unsandboxed));
         let odd = json!({ "cmd": "ls" });
         assert_eq!(bash(odd.clone()), pretty(&odd));
+    }
+
+    /// A record line of a transcript, as Claude Code writes the owner's message.
+    fn owner_line(text: &str) -> String {
+        format!(
+            "{}\n",
+            json!({ "type": "user", "message": { "role": "user", "content": text } })
+        )
+    }
+
+    /// At most the cap is read from the opened file, even when it grows past it after it was
+    /// opened and checked: the cap is on the handle, not on the size seen before.
+    #[test]
+    fn a_transcript_that_grows_past_the_cap_after_it_was_opened_is_refused() {
+        use relay_core::sessions::SessionError;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("session.jsonl");
+        std::fs::write(&file, owner_line("hello")).unwrap();
+        let cap = 4096;
+
+        let opened = open_transcript(root.path(), &file).unwrap();
+        let read = transcript_messages(opened, cap, 10, 100).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].text, "hello");
+
+        let opened = open_transcript(root.path(), &file).unwrap();
+        // It grows after the open: many more records than the cap holds.
+        let mut more = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        for _ in 0..200 {
+            std::io::Write::write_all(&mut more, owner_line(&"x".repeat(100)).as_bytes()).unwrap();
+        }
+        drop(more);
+        assert!(std::fs::metadata(&file).unwrap().len() > cap);
+        assert!(matches!(
+            transcript_messages(opened, cap, 10, 100),
+            Err(SessionError::PreviewLimit)
+        ));
+        // A line longer than the cap, skipped in parts, is counted too.
+        let long = format!("{}\n", "y".repeat(MAX_TRANSCRIPT_LINE_BYTES * 2));
+        assert!(matches!(
+            transcript_messages(long.as_bytes(), cap, 10, 100),
+            Err(SessionError::PreviewLimit)
+        ));
+    }
+
+    /// A transcript that is a link (even one inside the profile), or not a regular file, is never
+    /// opened; one replaced after it was opened is not the file whose place was checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_irregular_or_replaced_transcript_is_never_read() {
+        use relay_core::sessions::SessionError;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real.jsonl");
+        std::fs::write(&real, owner_line("hello")).unwrap();
+        let link = root.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(
+            open_transcript(root.path(), &link),
+            Err(SessionError::SymbolicLink)
+        ));
+
+        let folder = root.path().join("folder.jsonl");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            open_transcript(root.path(), &folder),
+            Err(SessionError::UnsupportedRecord)
+        ));
+
+        // The file at the path is replaced between the open and the check.
+        let opened = std::fs::File::open(&real).unwrap();
+        let other = root.path().join("other.jsonl");
+        std::fs::write(&other, owner_line("elsewhere")).unwrap();
+        std::fs::rename(&other, &real).unwrap();
+        assert!(matches!(
+            checked_transcript(root.path(), &real, opened),
+            Err(SessionError::OutsideProfile)
+        ));
+        let opened = std::fs::File::open(&real).unwrap();
+        assert!(checked_transcript(root.path(), &real, opened).is_ok());
     }
 }

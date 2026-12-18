@@ -2017,6 +2017,59 @@ test("Changes button in the thread header shows the number of changed files once
   }
 });
 
+test("once a thread's working copy is deleted, Changes says so instead of the copy's last diff, and the header counts no files", async () => {
+  const { ThreadView, ChangesPanel } = await loadViews();
+  const p = makeProject("p1", "relay");
+  const copy = {
+    path: "/Users/me/Relay Worktrees/relay/fix",
+    branch: "relay/fix",
+    base: "a".repeat(40),
+  };
+  const live: Thread = { ...makeThread("t1", p.id), worktree: copy };
+  const script = scriptedClient({
+    projects: [p],
+    threads: [live],
+    changes: () => richChanges(),
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const draw = () =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(
+          SessionsProvider,
+          { store },
+          createElement(ThreadView),
+          createElement(ChangesPanel, { threadId: "t1", onClose() {} }),
+        ),
+      ),
+    );
+  try {
+    await store.openThread("t1");
+    store.setChangesOpen("t1", true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const before = draw();
+    assert.match(before, /data-slot="changes-count"[^>]*>8<\/span>/);
+    assert.match(before, /data-slot="changes-file"/);
+    assert.doesNotMatch(before, /data-slot="changes-worktree-deleted"/);
+
+    script.pushThread({ ...live, worktree: { ...copy, removed: true } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const after = draw();
+    assert.match(
+      after,
+      /data-slot="changes-worktree-deleted"[^>]*>This session’s working copy was deleted\.</,
+    );
+    assert.doesNotMatch(after, /data-slot="changes-file"/);
+    assert.doesNotMatch(after, /data-slot="changes-failed"/);
+    assert.doesNotMatch(after, /data-slot="changes-count"/);
+  } finally {
+    store.dispose();
+  }
+});
+
 test("Changes panel lists files with status letters, counts, binary and untracked notes, and cuts long diffs", async () => {
   const html = await changesPanelHtml(() => richChanges());
 

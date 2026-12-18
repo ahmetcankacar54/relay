@@ -180,6 +180,64 @@ fn only_the_main_window_opens_anything_to_a_phone() {
     assert!(patch.parse(&json!({ "phone": { "port": 9000 } })).is_ok());
 }
 
+/// The panel's sessions summary and its Open are the panel's alone: the main window and the
+/// switch window are refused. The panel itself passes the caller rule (the core is not up here,
+/// so it hears that instead), and still gets no engine call of its own.
+#[test]
+fn only_the_panel_reads_the_sessions_summary_and_opens_a_session_from_it() {
+    const THREAD: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    for (channel, args) in [
+        ("relay:sessions-summary", vec![]),
+        ("relay:sessions-open-thread", vec![json!(THREAD)]),
+    ] {
+        assert!(registered_invoke().contains(channel), "{channel}");
+        for sender in [Sender::Main, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{channel} from {sender:?}"
+            );
+        }
+        assert_eq!(
+            dispatch(channel, &Call::new(Sender::Panel, args.clone())),
+            Err("Relay is still starting.".to_owned()),
+            "{channel} from the panel"
+        );
+    }
+    assert_eq!(
+        dispatch(
+            "relay:sessions-call",
+            &Call::new(Sender::Panel, vec![json!("thread.focus"), json!({})])
+        ),
+        Err("Invalid IPC source.".to_owned())
+    );
+}
+
+/// Opening a project's folder is the main window's alone (the Sessions page's command palette):
+/// the panel and the switch window are refused, whatever they ask for. The main window passes the
+/// caller rule (the core is not up here, so it hears that instead).
+#[test]
+fn only_the_main_window_opens_a_projects_folder() {
+    const PROJECT: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let channel = "relay:sessions-open-folder";
+    assert!(registered_invoke().contains(channel));
+    for how in ["finder", "terminal"] {
+        let args = vec![json!(PROJECT), json!(how)];
+        for sender in [Sender::Panel, Sender::Switch] {
+            assert_eq!(
+                dispatch(channel, &Call::new(sender, args.clone())),
+                Err("Invalid IPC source.".to_owned()),
+                "{how} from {sender:?}"
+            );
+        }
+        assert_eq!(
+            dispatch(channel, &Call::new(Sender::Main, args)),
+            Err("Relay is still starting.".to_owned()),
+            "{how} from the main window"
+        );
+    }
+}
+
 #[test]
 fn an_unknown_channel_is_refused_as_electron_refused_it() {
     let call = Call::new(Sender::Main, Vec::new());

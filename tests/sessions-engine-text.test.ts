@@ -88,9 +88,15 @@ test("every notice code the engine sends is worded by the page, in English and i
       "Önceki mesajlar özetlendi.",
     ],
     [
+      notice("held-resumer", messages.HELD_RESUMER_TEXT),
+      messages.HELD_RESUMER_TEXT,
+      "Bir telefon bu oturumun devam etmesini istedi, ama o telefon bekleyen mesajı şu an çalıştıramıyor; bu yüzden mesaj burada bekliyor. Oturuma bu bilgisayarda devam et ya da mesajı kaldır.",
+    ],
+    [
       notice("stop-left-running", codex.STOP_LEFT_RUNNING_TEXT),
-      codex.STOP_LEFT_RUNNING_TEXT,
-      "Codex bu oturumun başlattığı bir komutu hâlâ çalıştırıyor olabilir. Komut, diğer Codex oturumları turlarını bitirince sona erer.",
+      // The page writes the apostrophe as the glossary says.
+      codex.STOP_LEFT_RUNNING_TEXT.replace(/'/g, "’"),
+      "Codex bu oturumun başlattığı bir komutu hâlâ çalıştırıyor olabilir: Relay onu sonlandıramadı. Komut oturumun başlığında görünürse oradan durdur.",
     ],
     [
       notice("approval-not-delivered", claude.APPROVAL_NOT_DELIVERED_TEXT),
@@ -269,6 +275,8 @@ test("the engine's own constants are the sentences the page words", () => {
       "HELD_HIDDEN_TEXT",
       "HELD_FULL_TEXT",
       "HELD_UNCHECKED_TEXT",
+      "HELD_FULL_CONFIRMED_TEXT",
+      "HELD_RESUMER_TEXT",
     ],
     "engine/phone.rs": [
       "DATA_FOLDER_TEXT",
@@ -277,6 +285,18 @@ test("the engine's own constants are the sentences the page words", () => {
       "PHONE_DATA_FOLDER_TEXT",
     ],
     "engine/answers.rs": ["NO_LONGER_OPEN_TEXT"],
+    "engine/commands.rs": [
+      "COMMANDS_TURN_RUNNING_TEXT",
+      "COMMANDS_NOT_ENDED_TEXT",
+    ],
+    "engine/continuation.rs": [
+      "NOT_AT_LIMIT_TEXT",
+      "NOTHING_TO_CONTINUE_TEXT",
+      "CONTINUE_GONE_TEXT",
+      "CONTINUE_NOT_NEXT_TEXT",
+      "CONTINUE_RETRY_GONE_TEXT",
+      "CONTINUE_BUSY_TEXT",
+    ],
     "engine/external.rs": [
       "DESKTOP_ONLY_TEXT",
       "NO_IMPORT_TEXT",
@@ -291,6 +311,7 @@ test("the engine's own constants are the sentences the page words", () => {
     "providers/codex.rs": [
       "ANSWER_NOT_DELIVERED_TEXT",
       "PREVIOUS_TURN_BUSY_TEXT",
+      "COMMANDS_NOT_ENDED_TEXT",
     ],
     "providers/antigravity.rs": [
       "MODE_MISMATCH_TEXT",
@@ -306,4 +327,149 @@ test("the engine's own constants are the sentences the page words", () => {
       assert.notEqual(engineText(sentence, tr, "tr"), sentence, name);
     }
   }
+});
+
+test("the notices and refusals of commands left running and of continuing at a renewal are in the owner's language", () => {
+  const messages = engineConstants("engine/messages.rs");
+  const continuation = engineConstants("engine/continuation.rs");
+  const commands = engineConstants("engine/commands.rs");
+  assert.equal(continuation.CONTINUE_FAILED_CODE, "continue-failed");
+
+  const held = notice("held-full-confirmed", messages.HELD_FULL_CONFIRMED_TEXT);
+  assert.equal(noticeText(held, en), messages.HELD_FULL_CONFIRMED_TEXT);
+  assert.equal(
+    noticeText(held, tr),
+    "Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+  );
+
+  // The fixed start, then the reason as the engine's other refusals are worded.
+  const failed = (reason: string) =>
+    notice(
+      continuation.CONTINUE_FAILED_CODE,
+      `${continuation.CONTINUE_FAILED_TEXT} ${reason}`,
+    );
+  assert.equal(
+    noticeText(failed(messages.RESUME_FULL_TEXT), en),
+    `${continuation.CONTINUE_FAILED_TEXT} ${messages.RESUME_FULL_TEXT}`,
+  );
+  assert.equal(
+    noticeText(failed(messages.RESUME_FULL_TEXT), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Sıradaki mesaj tam erişim istiyor. Çalışması için tam erişimi yeniden onayla.",
+  );
+  assert.equal(
+    noticeText(failed(messages.HELD_FULL_CONFIRMED_TEXT), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+  );
+  // A reason the page does not know stays as the engine wrote it, after the page's start.
+  assert.equal(
+    noticeText(failed("Could not start Codex: os error 2"), tr, "codex", "tr"),
+    "Bu oturum, limiti yenilendiğinde devam etmedi. Could not start Codex: os error 2",
+  );
+  // A text that does not start as the engine's: shown as it came.
+  assert.equal(
+    noticeText(notice("continue-failed", "Something else."), tr),
+    "Something else.",
+  );
+
+  const refusals: Array<[string, string]> = [
+    [
+      commands.COMMANDS_TURN_RUNNING_TEXT,
+      "Bu oturumda bir tur çalışıyor. Komutlarını sonlandırmak için turu durdur.",
+    ],
+    [
+      continuation.NOT_AT_LIMIT_TEXT,
+      "Bu oturum, ne zaman yenileneceğini söyleyen bir limitte durmadı.",
+    ],
+    [
+      continuation.NOTHING_TO_CONTINUE_TEXT,
+      "Bu oturumda devam etmeyi bekleyen bir şey yok.",
+    ],
+    [
+      messages.HELD_FULL_CONFIRMED_TEXT,
+      "Tam erişimi bir telefondan onaylanan bir mesaj burada bekliyor ve çalışmıyor, çünkü o telefon şu an tam erişim kullanamıyor. Tam erişimi bu bilgisayarda onayla ya da mesajı kaldır.",
+    ],
+  ];
+  for (const [engine, turkish] of refusals) {
+    assert.ok(engine, "an engine constant");
+    assert.equal(engineText(engine, tr, "tr"), turkish, engine);
+    assert.equal(engineText(engine, en, "en"), engine, engine);
+  }
+});
+
+test("a continuation's new reasons, a refused end of the commands and the notice of a command a Stop left running are in the owner's language", () => {
+  const messages = engineConstants("engine/messages.rs");
+  const continuation = engineConstants("engine/continuation.rs");
+  const commands = engineConstants("engine/commands.rs");
+  const codex = engineConstants("providers/codex.rs");
+
+  // A phone asked to go on and may not run the waiting message: worded as the other held
+  // notices, by its code and as a sentence.
+  const resumer = notice("held-resumer", messages.HELD_RESUMER_TEXT);
+  const resumerTr =
+    "Bir telefon bu oturumun devam etmesini istedi, ama o telefon bekleyen mesajı şu an çalıştıramıyor; bu yüzden mesaj burada bekliyor. Oturuma bu bilgisayarda devam et ya da mesajı kaldır.";
+  assert.equal(noticeText(resumer, en), messages.HELD_RESUMER_TEXT);
+  assert.equal(noticeText(resumer, tr), resumerTr);
+  assert.equal(engineText(messages.HELD_RESUMER_TEXT, tr, "tr"), resumerTr);
+
+  // The fixed start, then each new reason in the page's words.
+  const start = "Bu oturum, limiti yenilendiğinde devam etmedi.";
+  const reasons: Array<[string, string]> = [
+    [
+      continuation.CONTINUE_GONE_TEXT,
+      "Çalıştıracağı mesaj artık sırada beklemiyor.",
+    ],
+    [
+      continuation.CONTINUE_NOT_NEXT_TEXT,
+      "Çalıştıracağı mesajın önünde artık başka bir mesaj bekliyor.",
+    ],
+    [
+      continuation.CONTINUE_RETRY_GONE_TEXT,
+      "Turu limite takılan mesaj artık en son çalışan mesaj değil.",
+    ],
+    [continuation.CONTINUE_BUSY_TEXT, "Oturum zaten çalışıyordu."],
+  ];
+  for (const [reason, turkish] of reasons) {
+    assert.ok(reason, "an engine constant");
+    const failed = notice(
+      continuation.CONTINUE_FAILED_CODE,
+      `${continuation.CONTINUE_FAILED_TEXT} ${reason}`,
+    );
+    assert.equal(noticeText(failed, tr, "codex", "tr"), `${start} ${turkish}`);
+    assert.equal(
+      noticeText(failed, en, "codex", "en"),
+      `${continuation.CONTINUE_FAILED_TEXT} ${reason}`,
+    );
+  }
+
+  // `thread.stopCommands` when the commands could not be ended.
+  const refusals: Array<[string, string]> = [
+    [
+      codex.COMMANDS_NOT_ENDED_TEXT,
+      "Relay bu oturumun Codex’te çalışır bıraktığı komutları sonlandıramadı.",
+    ],
+    [
+      commands.COMMANDS_NOT_ENDED_TEXT,
+      "Relay bu oturumun çalışır bıraktığı komutları sonlandıramadı.",
+    ],
+  ];
+  assert.notEqual(
+    codex.COMMANDS_NOT_ENDED_TEXT,
+    commands.COMMANDS_NOT_ENDED_TEXT,
+  );
+  for (const [refusal, turkish] of refusals) {
+    assert.ok(refusal, "an engine constant");
+    assert.equal(engineText(refusal, tr, "tr"), turkish);
+    assert.equal(engineText(refusal, en, "en"), refusal);
+  }
+
+  // A Stop that left a command running: the engine no longer says the shared server ends it
+  // later, and the page says what the engine says.
+  assert.equal(
+    codex.STOP_LEFT_RUNNING_TEXT,
+    "Codex may still be running a command this session started: Relay could not end it. Stop it from the session's header when it shows there.",
+  );
+  assert.equal(
+    noticeText(notice("stop-left-running", codex.STOP_LEFT_RUNNING_TEXT), en),
+    "Codex may still be running a command this session started: Relay could not end it. Stop it from the session’s header when it shows there.",
+  );
 });

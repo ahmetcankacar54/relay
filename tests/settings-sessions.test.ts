@@ -95,6 +95,7 @@ const STORED: RelaySettings = {
   sessions: {
     defaultAccess: "read",
     notify: { approval: true, answer: false, failure: true, finished: true },
+    notificationTitles: false,
     keepAwake: false,
     cliPaths: { codex: "/opt/codex/bin/codex" },
   },
@@ -132,6 +133,7 @@ test("General has a Sessions group after General, before Notifications and the m
     />Questions<[\s\S]*Notifies you when an agent asks you a question\./,
     />Failed turns<[\s\S]*Notifies you when a turn fails\./,
     />Finished turns<[\s\S]*Notifies you when a turn finishes\./,
+    />Show session titles in notifications<[\s\S]*A title can be the first words of your message, and a notification may show on the lock screen\. Off, it names the agent instead\./,
     />Keep this Mac awake while an agent works<[\s\S]*The display may still sleep\./,
   ])
     assert.match(group, re);
@@ -147,6 +149,8 @@ test("General has a Sessions group after General, before Notifications and the m
   assert.equal(checked("sessions-notify-answer"), "true");
   assert.equal(checked("sessions-notify-failure"), "true");
   assert.equal(checked("sessions-notify-finished"), "false");
+  // Titles in notifications are on by default: what a notification said before the setting.
+  assert.equal(checked("sessions-notification-titles"), "true");
   assert.equal(checked("sessions-keep-awake"), "true");
   // Where each CLI is has its home in Advanced only.
   assert.doesNotMatch(group, /Codex CLI|Antigravity CLI|Choose file/);
@@ -165,6 +169,7 @@ test("the Sessions group in Turkish uses the glossary's words and shows the stor
     />Onaylar</,
     />Bir ajan çalışırken bu Mac’i uyanık tut</,
     />Ekran yine de uyuyabilir\.</,
+    />Bildirimlerde oturum başlıklarını göster</,
   ])
     assert.match(html, re);
   assert.doesNotMatch(html, /kip/);
@@ -179,6 +184,10 @@ test("the Sessions group in Turkish uses the glossary's words and shows the stor
   assert.match(
     html,
     /id="sessions-keep-awake"[^>]*aria-checked="false"|aria-checked="false"[^>]*id="sessions-keep-awake"/,
+  );
+  assert.match(
+    html,
+    /id="sessions-notification-titles"[^>]*aria-checked="false"|aria-checked="false"[^>]*id="sessions-notification-titles"/,
   );
 });
 
@@ -223,6 +232,7 @@ test("each control of the Sessions group writes its setting and keeps the others
     const stored = {
       defaultAccess: "read" as const,
       notify: { approval: true, answer: false, failure: true, finished: true },
+      notificationTitles: false,
       keepAwake: false,
     };
     // Every switch sends the whole group (a patch of `sessions` replaces it), never a CLI path.
@@ -243,6 +253,7 @@ test("each control of the Sessions group writes its setting and keeps the others
         "sessions-notify-finished",
         { ...stored, notify: { ...stored.notify, finished: false } },
       ],
+      ["sessions-notification-titles", { ...stored, notificationTitles: true }],
       ["sessions-keep-awake", { ...stored, keepAwake: true }],
     ] as const) {
       updates.length = 0;
@@ -265,18 +276,27 @@ test("the default access select lists the four modes, never Full access, and a c
   const stored = {
     defaultAccess: "read" as const,
     notify: { approval: true, answer: false, failure: true, finished: true },
+    notificationTitles: true,
     keepAwake: false,
     cliPaths: { codex: "/opt/codex/bin/codex" },
   };
   assert.deepEqual(sessionsPatch(stored, { defaultAccess: "auto" }), {
     defaultAccess: "auto",
     notify: stored.notify,
+    notificationTitles: true,
     keepAwake: false,
   });
   assert.deepEqual(sessionsPatch(stored, { keepAwake: true }), {
     defaultAccess: "read",
     notify: stored.notify,
+    notificationTitles: true,
     keepAwake: true,
+  });
+  assert.deepEqual(sessionsPatch(stored, { notificationTitles: false }), {
+    defaultAccess: "read",
+    notify: stored.notify,
+    notificationTitles: false,
+    keepAwake: false,
   });
 });
 

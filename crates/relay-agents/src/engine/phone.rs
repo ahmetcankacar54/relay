@@ -52,7 +52,7 @@ pub(super) struct PhoneThread {
 }
 
 /// Whether a folder overlaps one of `data`: is one, holds one or lies inside one.
-fn overlaps(folder: &Path, data: &[PathBuf]) -> bool {
+pub(super) fn overlaps(folder: &Path, data: &[PathBuf]) -> bool {
     data.iter()
         .any(|data| folder.starts_with(data) || data.starts_with(folder))
 }
@@ -60,7 +60,7 @@ fn overlaps(folder: &Path, data: &[PathBuf]) -> bool {
 /// A folder as it resolves now, every link followed. One that does not exist (yet) resolves as its
 /// longest existing ancestor, every link followed, with the rest appended as given: a folder not
 /// made yet under a linked parent (`/var` is `/private/var`) is still seen where it would be.
-fn resolved(folder: &Path) -> PathBuf {
+pub fn resolved(folder: &Path) -> PathBuf {
     if let Ok(real) = std::fs::canonicalize(folder) {
         return real;
     }
@@ -319,6 +319,17 @@ impl Core {
 }
 
 impl Engine {
+    /// The folder of project `project_id` for the desktop to show or open, checked as the start
+    /// of a turn checks it: resolved now, every link followed, and only while it still leads where
+    /// it led when the project was added. A folder that moved, or is gone, is
+    /// [`EngineError::Invalid`] with [`FOLDER_MOVED_TEXT`]; a project the engine does not have is
+    /// [`EngineError::NotFound`]. The desktop's only: it says nothing of what a phone may see.
+    pub fn checked_project_folder(&self, project_id: &str) -> Result<PathBuf, EngineError> {
+        self.lock_core()
+            .checked_folder(project_id, false)?
+            .map_err(|why| EngineError::Invalid(why.to_owned()))
+    }
+
     /// Tells the engine that the host's answer to what phones may see changed: an account opened
     /// or closed to phones ([`Policy::account_on_phone`]), or the CLIs' limits shown to phones or
     /// not ([`Policy::cli_limits_on_phone`]). Every device's view follows at once: a thread or a
@@ -372,9 +383,10 @@ impl Engine {
 }
 
 impl Engine {
-    /// `changes.get`'s folder: that of the project of a thread `caller` may see, resolved again
-    /// now ([`Core::checked_folder`]). A folder that no longer leads where it led, or (for a
-    /// device) overlaps Relay's own data folder, is refused with the sentence that says why.
+    /// `changes.get`'s folder: the one a turn of a thread `caller` may see runs in, resolved
+    /// again now ([`Core::checked_thread_folder`]): its working copy's when it has one, else its
+    /// project's. A folder that no longer leads where it led, or (for a device) overlaps Relay's
+    /// own data folder, is refused with the sentence that says why.
     pub(crate) fn changes_folder_for(
         &self,
         caller: &Caller,
@@ -383,7 +395,7 @@ impl Engine {
         let core = self.lock_core();
         let thread = super::threads::load_visible_thread(&core, caller, thread_id)?;
         let for_device = matches!(caller, Caller::Device { .. });
-        core.checked_folder(&thread.project_id, for_device)?
+        core.checked_thread_folder(&thread, for_device)?
             .map_err(|why| EngineError::Invalid(why.to_owned()))
     }
 }

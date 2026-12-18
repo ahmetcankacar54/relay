@@ -889,6 +889,10 @@ impl Harness {
                 created_at: 0,
                 updated_at: 0,
                 not_for_phones: false,
+                background_commands: 0,
+                continue_at: None,
+                worktree: None,
+                restore: None,
             },
             folder: self.project.clone(),
             message_id: "msg-1".to_owned(),
@@ -2507,8 +2511,19 @@ fn end_to_end_through_engine_uses_account_profile_env_and_stores_items() {
 
 // ---- Sessions started elsewhere (B4a) ----
 
+/// When the `n`th message of a made-up transcript was written: a minute apart from
+/// 2026-12-01T10:00:00Z.
+fn written(n: usize) -> String {
+    format!("2026-12-01T10:{n:02}:00.000Z")
+}
+
+fn written_ms(n: usize) -> i64 {
+    relay_core::shared::types::js::date_parse(&written(n)) as i64
+}
+
 /// Writes a Claude Code transcript into an account's made-up profile: one record per message,
-/// owner and agent in turn, in `cwd`, last written `ago` seconds before now.
+/// owner and agent in turn, each a minute after the one before ([`written`]), in `cwd`, last
+/// written `ago` seconds before now.
 fn write_transcript(
     profile: &std::path::Path,
     id: &str,
@@ -2532,6 +2547,7 @@ fn write_transcript(
         };
         lines.push(json!({
             "type": kind, "cwd": cwd.to_string_lossy(), "sessionId": id,
+            "timestamp": written(n),
             "message": { "role": kind, "content": content },
         }));
     }
@@ -2668,16 +2684,17 @@ fn sessions_started_elsewhere_are_listed_per_account_for_the_folder_and_read_bac
     let said = provider
         .external_messages(&h.project, ID_A, Some("acct-work"), 3)
         .unwrap();
-    let said: Vec<(bool, &str)> = said
+    let said: Vec<(bool, &str, Option<i64>)> = said
         .iter()
-        .map(|m| (m.from_owner, m.text.as_str()))
+        .map(|m| (m.from_owner, m.text.as_str(), m.at))
         .collect();
+    // Each with the time its record names.
     assert_eq!(
         said,
         [
-            (false, "Done."),
-            (true, "Thanks"),
-            (false, "You are welcome.")
+            (false, "Done.", Some(written_ms(1))),
+            (true, "Thanks", Some(written_ms(2))),
+            (false, "You are welcome.", Some(written_ms(3)))
         ]
     );
     assert!(
@@ -2776,9 +2793,21 @@ fn an_imported_claude_session_keeps_its_account_and_continues_in_place() {
     assert_eq!(thread.account_id.as_deref(), Some("acct-work"));
     assert_eq!(thread.account_name.as_deref(), Some("Work"));
     assert_eq!(thread.native_id.as_deref(), Some(ID_A));
+    // The conversation's own times: created at its first message (earlier than the file, written
+    // just now), last active at the later of its last message and the file's last change (here
+    // the file, written after the messages' dates); each message at its own, the notice now.
+    let file_changed = listed["sessions"][0]["updatedAt"].as_i64().unwrap();
+    assert!(file_changed > written_ms(1));
+    assert_eq!(
+        (thread.created_at, thread.updated_at),
+        (written_ms(0), file_changed)
+    );
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 10))
         .unwrap();
+    let times: Vec<i64> = items.iter().map(|i| i.created_at).collect();
+    assert_eq!(times[..2], [written_ms(0), written_ms(1)]);
+    assert!(times[2] > written_ms(1), "{times:?}");
     assert!(matches!(
         items.last().map(|i| &i.kind),
         Some(ItemKind::Notice { code, text, .. })
@@ -2926,6 +2955,10 @@ fn live_claude_read_turn() {
             created_at: 0,
             updated_at: 0,
             not_for_phones: false,
+            background_commands: 0,
+            continue_at: None,
+            worktree: None,
+            restore: None,
         },
         folder: tmp.path().to_path_buf(),
         message_id: "live-msg-1".to_owned(),

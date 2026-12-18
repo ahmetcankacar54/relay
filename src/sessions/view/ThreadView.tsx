@@ -12,18 +12,30 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { isActiveThreadState } from "../lib/threads";
+import { canUndoFromHere } from "../lib/restore";
+import { reversePatch, turnEdits } from "../lib/reverse-patch";
+import { liveWorktree } from "../lib/worktree";
 import { useMediaQuery } from "../lib/use-media-query";
 import { useSessions, useSessionsStore, type PendingMessage } from "../store";
 import { FullAccessDialog } from "./AccessPicker";
 import type { ComposerAttach } from "./Composer";
+import { CommentTray } from "./CommentTray";
 import { ComposerDock } from "./ComposerDock";
 import { ComposerImageLines, ComposerImageRow } from "./ComposerImages";
+import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { NewSessionView } from "./NewSessionView";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
+import { RestoreDialog, type RestoreTarget } from "./RestoreDialog";
+import { RestoreNotice } from "./RestoreParts";
+import {
+  ReversePatchDialog,
+  type ReversePatchTarget,
+} from "./ReversePatchDialog";
 import { ThreadComposer } from "./ThreadComposer";
 import { OpenLinkDialog } from "./ThreadDialogs";
 import { ThreadHeader } from "./ThreadHeader";
 import { Timeline } from "./Timeline";
+import { useComposerComments } from "./useComposerComments";
 import { useComposerOptions } from "./useComposerOptions";
 import { useComposerImages } from "./useComposerImages";
 import { useRenameInPlace } from "./useRenameInPlace";
@@ -33,6 +45,7 @@ import { useThreadItems } from "./useThreadItems";
 import { useThreadResponses } from "./useThreadResponses";
 import { useThreadScroll } from "./useThreadScroll";
 import { useThreadStatus } from "./useThreadStatus";
+import { useNewSessionWorktree } from "./useNewSessionWorktree";
 import { useResumeConfirm, useWaitingFullAccess } from "./useWaitingFullAccess";
 
 const EMPTY_PENDING: PendingMessage[] = [];
@@ -142,6 +155,13 @@ export function ThreadView({
     accounts,
   });
 
+  // "Separate working copy" of the new session view (desktop only).
+  const newWorktree = useNewSessionWorktree({
+    store,
+    projectId: effectiveProjectId,
+    active: !openThreadId,
+  });
+
   const threadId = thread?.id;
   const {
     items,
@@ -210,6 +230,18 @@ export function ThreadView({
     ),
   };
 
+  // The comments on lines of the Changes that go with the next message; "Send them as they
+  // were" sends as Send does (the action is made below, so it is reached through a ref).
+  const sendOpenThreadRef = useRef<(() => void) | null>(null);
+  const sendFromTray = useCallback(() => sendOpenThreadRef.current?.(), []);
+  const composerComments = useComposerComments({
+    store,
+    threadId: openThreadId,
+    t,
+    language,
+    send: sendFromTray,
+  });
+
   const actions = useThreadActions({
     store,
     threadId,
@@ -225,12 +257,18 @@ export function ThreadView({
     sendBlockedReason: waitingFull.sendBlockedReason,
     describeError: waitingFull.describeError,
     images: composerImages.bridge,
+    comments: composerComments.bridge,
+    worktree: newWorktree,
   });
+  const handleSendOpenThread = actions.handleSendOpenThread;
+  useEffect(() => {
+    sendOpenThreadRef.current = () => void handleSendOpenThread();
+  }, [handleSendOpenThread]);
 
   const reportActionError = actions.reportActionError;
   const reportResumeError = useCallback(
-    (error: string, forThreadId: string) =>
-      reportActionError("resume", new Error(error), forThreadId),
+    (error: string, forThreadId: string, run: "resume" | "continue-at") =>
+      reportActionError(run, new Error(error), forThreadId),
     [reportActionError],
   );
   const resumeConfirm = useResumeConfirm({
@@ -238,6 +276,7 @@ export function ThreadView({
     threadId,
     waiting: waitingFull.waiting,
     resume: actions.handleResume,
+    continueAt: actions.handleContinueAt,
     reportError: reportResumeError,
   });
 
@@ -249,6 +288,14 @@ export function ThreadView({
   });
   const [removing, setRemoving] = useState<Thread>();
   useEffect(() => setRemoving(undefined), [threadId]);
+  const [deletingWorktree, setDeletingWorktree] = useState<Thread>();
+  useEffect(() => setDeletingWorktree(undefined), [threadId]);
+  // Undoing turns (R4g): the working copy put back as it was before a turn, or the last restore
+  // undone; and the reverse patch of a turn of a thread in its project's own folder.
+  const [restoring, setRestoring] = useState<RestoreTarget>();
+  useEffect(() => setRestoring(undefined), [threadId]);
+  const [reversing, setReversing] = useState<ReversePatchTarget>();
+  useEffect(() => setReversing(undefined), [threadId]);
 
   // A rename asked for from the list starts once its thread is the open one.
   const handledRenameRef = useRef<number | undefined>(undefined);
@@ -339,6 +386,9 @@ export function ThreadView({
             ? () => store.client.openPage?.("hesaplar")
             : undefined
         }
+        worktree={newWorktree}
+        makingWorktree={actions.makingWorktree}
+        homeDir={store.client.homeDir}
       />
     );
   }
@@ -367,6 +417,18 @@ export function ThreadView({
   }
 
   const activeThreadId = thread.id;
+  const desktop = store.client.desktop === true;
+  const projectPath = project?.path;
+  const onUndoFrom = canUndoFromHere(thread, desktop)
+    ? (turn: number) => setRestoring({ thread, turn })
+    : undefined;
+  const onReversePatch = liveWorktree(thread)
+    ? undefined
+    : (turn: number) =>
+        setReversing({
+          turn,
+          patch: reversePatch(turnEdits(items, turn), projectPath),
+        });
 
   return (
     <section
@@ -384,6 +446,16 @@ export function ThreadView({
         onToggleArchive={() => void actions.handleToggleArchive()}
         onMarkUnread={() => void actions.handleMarkUnread()}
         onRemove={() => setRemoving(thread)}
+        homeDir={store.client.homeDir}
+        onDeleteWorktree={
+          // The desktop's only, and only while the copy is there.
+          store.client.desktop === true && liveWorktree(thread)
+            ? () => setDeletingWorktree(thread)
+            : undefined
+        }
+        running={running}
+        stoppingCommands={actions.stoppingCommands}
+        onStopCommands={() => void actions.handleStopCommands()}
         onTogglePhones={
           // Only the desktop changes it, and only where phones could see the thread at all.
           store.client.desktop === true && project?.phone
@@ -391,6 +463,18 @@ export function ThreadView({
             : undefined
         }
       />
+
+      {thread.restore && (
+        <RestoreNotice
+          restore={thread.restore}
+          onUndo={
+            // The desktop's only, and only while the copy is there.
+            desktop && liveWorktree(thread)
+              ? () => setRestoring({ thread })
+              : undefined
+          }
+        />
+      )}
 
       <Timeline
         thread={thread}
@@ -406,12 +490,18 @@ export function ThreadView({
         onRetryPending={(clientMsgId) =>
           void store.retrySend(activeThreadId, clientMsgId)
         }
+        onUndoFrom={onUndoFrom}
+        onReversePatch={onReversePatch}
       />
 
       <ComposerDock
         threadState={thread.state}
         running={running}
         error={thread.error}
+        continueAt={thread.continueAt}
+        schedulingContinue={actions.schedulingContinue}
+        onContinueAt={resumeConfirm.onContinueAt}
+        onContinueCancel={() => void actions.handleContinueCancel()}
         actionError={actions.actionError}
         onDismissActionError={actions.dismissActionError}
         queued={queued}
@@ -473,11 +563,30 @@ export function ThreadView({
         composerOptions={composerOptions}
         onSend={() => void actions.handleSendOpenThread()}
         onStop={() => void actions.handleStop()}
+        commentTray={<CommentTray state={composerComments} />}
+        commentCount={composerComments.comments.length}
       />
 
       <RemoveThreadDialog
         thread={removing}
         onClose={() => setRemoving(undefined)}
+        homeDir={store.client.homeDir}
+      />
+
+      <DeleteWorktreeDialog
+        thread={deletingWorktree}
+        homeDir={store.client.homeDir}
+        onClose={() => setDeletingWorktree(undefined)}
+      />
+
+      <RestoreDialog
+        target={restoring}
+        onClose={() => setRestoring(undefined)}
+      />
+
+      <ReversePatchDialog
+        target={reversing}
+        onClose={() => setReversing(undefined)}
       />
 
       <FullAccessDialog

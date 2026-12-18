@@ -23,6 +23,7 @@ export type {
   ExtensionTarget,
 } from "./browser-extension";
 import type { Destination, PageId, PageIntent } from "../src/app/routes";
+import type { Agent as SessionAgent } from "./sessions";
 import type { LanguagePref, Locale } from "./i18n/locales";
 import type { FeatureRiskId, RiskAcknowledgements } from "./feature-risk";
 import type { MeterProvider, MeterReading } from "./meters";
@@ -862,6 +863,28 @@ export interface RelayAPI {
     path: string | null,
   ): Promise<SessionCliPathAnswer>;
   /**
+   * Main window only (the Sessions page's command palette): opens the folder of the engine's
+   * project `projectId` in Finder (the file manager elsewhere) or, on macOS only, Terminal. The
+   * app finds the folder itself; a refusal is one plain sentence. With a `threadId` whose thread
+   * has a working copy that was not deleted, it opens the copy's folder instead.
+   */
+  sessionsOpenFolder(
+    projectId: string,
+    how: SessionFolderApp,
+    threadId?: string,
+  ): Promise<void>;
+  /** Main window only: the folder new working copies are made in, and whether the owner chose it. */
+  sessionsWorktreeFolder(): Promise<SessionWorktreeFolder>;
+  /**
+   * Main window only: asks for the working copies' folder with the folder dialog and keeps it as
+   * `sessionsSetWorktreeFolder` does; `null` when nothing was chosen.
+   */
+  sessionsPickWorktreeFolder(): Promise<SessionWorktreeFolderAnswer | null>;
+  /** Main window only: keeps `path` as the working copies' folder once it is checked; `null` goes back to the default. */
+  sessionsSetWorktreeFolder(
+    path: string | null,
+  ): Promise<SessionWorktreeFolderAnswer>;
+  /**
    * Phone access as Settings shows it, with Tailscale read now (each command ends after 5 seconds):
    * on or off, listening or why not, the address a phone opens, the tailnet name or what is
    * missing, and whether `tailscale serve` forwards to Relay, with the command that would.
@@ -891,6 +914,12 @@ export interface RelayAPI {
   phoneSetCliLimits(on: boolean): Promise<RelaySettings>;
   /** Subscribes to live batches of operations pushed from the sessions engine. */
   onSessions(listener: (batch: unknown) => void): () => void;
+  /** Menu bar panel only: the sessions that need the owner, as the app reads them now. */
+  sessionsSummary(): Promise<SessionsSummary>;
+  /** Menu bar panel only: shows the main window with the session open, and hides the panel. */
+  openSessionThread(threadId: string): Promise<void>;
+  /** Menu bar panel only: the sessions summary may have changed; read it again. */
+  onSessionsSummaryChanged(callback: () => void): () => void;
 }
 
 /** Desktop continuation's state, as the main window and the panel show it. */
@@ -1034,6 +1063,8 @@ export interface SessionCliPaths {
 }
 /** The agents whose CLI Settings → Sessions may set (Claude Code's is `pickExecutable`). */
 export type SessionCliAgent = "codex" | "antigravity";
+/** What opens a project's folder: Finder (the file manager elsewhere), or Terminal on macOS. */
+export type SessionFolderApp = "finder" | "terminal";
 /** Why a CLI path was refused; the page words it. */
 export type SessionCliPathRefusal = "not-found" | "not-a-file" | "not-runnable";
 export interface SessionCliInfo {
@@ -1049,20 +1080,77 @@ export interface SessionCliInfo {
 export type SessionCliInfoAnswer = Record<SessionCliAgent, SessionCliInfo>;
 export type SessionCliPathAnswer =
   { saved: true } | { saved: false; refused: SessionCliPathRefusal };
+/** A session the menu bar panel lists: one that waits for the owner or failed. */
+export interface SessionsSummaryRow {
+  threadId: string;
+  agent: SessionAgent;
+  /** The project's name; empty when the engine has no such project. */
+  project: string;
+  /** As the thread has it; the panel words an empty one. */
+  title: string;
+  state: "waiting-approval" | "waiting-input" | "failed";
+  /** The thread's `updatedAt` (Unix ms). */
+  since: number;
+}
+/**
+ * The sessions as the menu bar panel shows them (crates/relay-app services/session_summary.rs),
+ * archived ones left out; `available: false` while no sessions engine runs.
+ */
+export type SessionsSummary =
+  | { available: false }
+  | {
+      available: true;
+      /** Waiting for an approval or an answer. */
+      waiting: number;
+      /** Failed. */
+      stuck: number;
+      /** Finished (idle or stopped midway) and not read. */
+      unread: number;
+      /** Working or queued. */
+      running: number;
+      /** The waiting and failed sessions, at most 5, in the Sessions list's order. */
+      rows: SessionsSummaryRow[];
+      /** How many more waiting and failed sessions there are than `rows` holds. */
+      more: number;
+    };
 export interface SessionSettings {
   /** Missing means "ask". */
   defaultAccess?: SessionAccess;
   notify?: SessionNotifySettings;
+  /**
+   * A session's notification on this Mac shows its thread's title, which can be the first words
+   * of a prompt; off, it names the agent instead. Missing means on.
+   */
+  notificationTitles?: boolean;
   /** Keep this Mac awake while an agent works (never the display); missing means on. */
   keepAwake?: boolean;
   /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
   cliPaths?: SessionCliPaths;
+  /**
+   * The folder the owner chose for working copies; missing means `<home>/Relay Worktrees`. Set
+   * only through `sessionsSetWorktreeFolder` and `sessionsPickWorktreeFolder`.
+   */
+  worktreeFolder?: string;
 }
 /**
- * What `updateSettings` may change of the Sessions settings: everything but the CLI paths, which
- * the patch refuses and keeps as stored.
+ * What `updateSettings` may change of the Sessions settings: everything but the CLI paths and the
+ * working copies' folder, which the patch neither sets nor drops.
  */
-export type SessionSettingsPatch = Omit<SessionSettings, "cliPaths">;
+export type SessionSettingsPatch = Omit<
+  SessionSettings,
+  "cliPaths" | "worktreeFolder"
+>;
+/** The folder new working copies are made in (absolute), and whether the owner chose it. */
+export interface SessionWorktreeFolder {
+  path: string;
+  chosen: boolean;
+}
+/** Why a working copies' folder was refused; the page words it. */
+export type SessionWorktreeFolderRefusal =
+  "not-absolute" | "data-folder" | "not-a-folder";
+export type SessionWorktreeFolderAnswer =
+  | { saved: true }
+  | { saved: false; refused: SessionWorktreeFolderRefusal };
 /** The `updateSettings` patch. */
 export type SettingsPatch = Partial<
   Omit<RelaySettings, "proxy" | "riskAcknowledged" | "sessions" | "phone">
@@ -1211,6 +1299,12 @@ export interface RemoteNotifySettings {
    * empty, a session's post says only the kind of event.
    */
   sessionTitleProjects?: string[];
+  /**
+   * A session's post carries a link to the phone page (`https://<tailnet name>/`, never a
+   * session's own address) while phone access answers this Mac's tailnet name; missing means off.
+   * The link shows that name to the ntfy server or the webhook's receiver.
+   */
+  phoneLink?: boolean;
 }
 /** A post's outcome; `error` is redacted and never names the URL. */
 export type RemoteNotifyResult =

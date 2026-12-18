@@ -99,6 +99,31 @@ pub struct RemoteNotice {
     /// session whose project does not include it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title: Option<String>,
+    /// Where a click on a session's post leads: the phone page's root ([`phone_page_link`]),
+    /// never a session's own address. `None` unless the owner turned the link on and the phone
+    /// server answers this Mac's tailnet name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click: Option<String>,
+}
+
+/// The longest DNS name, in characters.
+const DNS_NAME_MAX: usize = 253;
+
+/// The phone page's root on this Mac's tailnet name (`machine.tailnet.ts.net`):
+/// `https://<name>/`, and nothing of a session. `None` for anything that is not a plain DNS name
+/// (letters, digits, `-` and dots between labels of at most 63 characters), so a post never
+/// carries a link to anywhere else, nor a header that could be bent.
+pub fn phone_page_link(name: &str) -> Option<String> {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    (name.len() <= DNS_NAME_MAX && name.contains('.') && name.split('.').all(label))
+        .then(|| format!("https://{name}/"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +139,8 @@ pub struct WebhookSession {
 /// The longest session title a post carries, in characters, after it was cleaned.
 const SESSION_TITLE_MAX: usize = 200;
 
-/// The webhook body; a field an event lacks is null, so every post has the same shape.
+/// The webhook body; a field an event lacks is null, so every post has the same shape, but for
+/// `url`, there only while the owner turned the phone page's link on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebhookPayload {
@@ -128,6 +154,10 @@ pub struct WebhookPayload {
     pub session: Option<WebhookSession>,
     pub at: String,
     pub relay_version: String,
+    /// The phone page's root, only on a session's post while the owner turned the link on: the
+    /// one field a post leaves out rather than sending as null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 pub const REMOTE_NOTIFY_TIMEOUT_MS: u64 = 5_000;
@@ -179,7 +209,22 @@ pub fn webhook_payload(notice: &RemoteNotice, at: f64, relay_version: &str) -> W
             .map(|title| WebhookSession { title }),
         at: iso(at),
         relay_version: scrub_remote_text(relay_version, 40),
+        url: notice_click(notice),
     }
+}
+
+/// A post's link: a session's own, and only one [`phone_page_link`] would make.
+fn notice_click(notice: &RemoteNotice) -> Option<String> {
+    let session = matches!(
+        notice.event,
+        RemoteEventName::SessionApproval
+            | RemoteEventName::SessionQuestion
+            | RemoteEventName::SessionFailed
+            | RemoteEventName::SessionFinished
+    );
+    let click = notice.click.as_deref().filter(|_| session)?;
+    let name = click.strip_prefix("https://")?.strip_suffix('/')?;
+    phone_page_link(name).filter(|link| link == click)
 }
 
 /// A header value fetch accepts: printable ASCII as it is, anything else (a Turkish or Japanese
@@ -211,7 +256,8 @@ impl RemoteRequest {
 
 /// ntfy's publish request (https://docs.ntfy.sh/publish/): the text as the body, Title and Tags
 /// as headers. A session's event without a text of its own shows the session's title as its body
-/// when it carries one.
+/// when it carries one, and its link to the phone page, when it carries one, as the Click header
+/// (https://docs.ntfy.sh/publish/#click-action).
 pub fn ntfy_request(notice: &RemoteNotice) -> RemoteRequest {
     let title = scrub_remote_text(&notice.title, 200);
     let mut message = scrub_remote_text(&notice.message, 1_000);
@@ -230,6 +276,9 @@ pub fn ntfy_request(notice: &RemoteNotice) -> RemoteRequest {
     ];
     if notice.event == RemoteEventName::LimitNear {
         headers.push(("Priority".to_string(), "high".to_string()));
+    }
+    if let Some(click) = notice_click(notice) {
+        headers.push(("Click".to_string(), click));
     }
     RemoteRequest {
         body: if message.is_empty() { title } else { message },
@@ -380,6 +429,38 @@ fn failed(status: Option<f64>, error: Option<String>) -> RemoteNotifyResult {
 /// built (before each try): the session may have been kept from phones since the post was queued.
 pub type TitleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Whether a session's post may still carry its link to the phone page (the link given), asked
+/// each time the post is built (before each try): the owner may have turned "Link to the phone
+/// page" off since the post was queued, or the phone server may no longer answer that name.
+pub type LinkCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a session's post asks again each time it is built. Each check that is given and refuses
+/// takes its part out of the post for good, the retry included; one not given changes nothing.
+#[derive(Clone, Default)]
+pub struct SessionChecks {
+    pub title_allowed: Option<TitleCheck>,
+    pub link_allowed: Option<LinkCheck>,
+}
+
+impl SessionChecks {
+    /// Takes out of `notice` what may no longer go with it.
+    fn apply(&self, notice: &mut RemoteNotice) {
+        if notice.session_title.is_some()
+            && self
+                .title_allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed())
+        {
+            notice.session_title = None;
+        }
+        if let (Some(click), Some(allowed)) = (notice.click.as_deref(), &self.link_allowed)
+            && !allowed(click)
+        {
+            notice.click = None;
+        }
+    }
+}
+
 /// The request a try sends for `notice`.
 fn remote_request(
     kind: RemoteNotifyKind,
@@ -411,17 +492,17 @@ pub fn post_remote_notice(
     notice: &RemoteNotice,
     deps: &RemoteDeps,
 ) -> RemoteNotifyResult {
-    post_remote_notice_checked(target, notice, deps, None)
+    post_remote_notice_checked(target, notice, deps, &SessionChecks::default())
 }
 
-/// [`post_remote_notice`], with the session's title asked for again (`title_allowed`) each time
-/// the request is built, before each try: once it is refused the title stays out, the retry
-/// included.
+/// [`post_remote_notice`], with the session's title and its link to the phone page asked for
+/// again (`checks`) each time the request is built, before each try: once one is refused it stays
+/// out, the retry included.
 pub fn post_remote_notice_checked(
     target: RemoteTarget<'_>,
     notice: &RemoteNotice,
     deps: &RemoteDeps,
-    title_allowed: Option<&TitleCheck>,
+    checks: &SessionChecks,
 ) -> RemoteNotifyResult {
     let refused = |reason| RemoteNotifyResult::Failed {
         ok: false,
@@ -449,9 +530,7 @@ pub fn post_remote_notice_checked(
                 None => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
-        if notice.session_title.is_some() && title_allowed.is_some_and(|allowed| !allowed()) {
-            notice.session_title = None;
-        }
+        checks.apply(&mut notice);
         let request = remote_request(target.kind, &notice, deps);
         let req = FetchRequest {
             url: &url,
@@ -519,15 +598,15 @@ impl RemoteNotifier {
     /// Posts `notice` in the background when its event is on. The thread is returned so a caller
     /// may wait for it (the TS returns nothing); `None` when nothing was posted.
     pub fn notify(&self, notice: RemoteNotice) -> Option<JoinHandle<()>> {
-        self.notify_checked(notice, None)
+        self.notify_checked(notice, SessionChecks::default())
     }
 
-    /// [`RemoteNotifier::notify`] for a session's post: its title goes only while
-    /// `title_allowed` says so when the request is built ([`post_remote_notice_checked`]).
+    /// [`RemoteNotifier::notify`] for a session's post: its title and its link go only while
+    /// `checks` say so when the request is built ([`post_remote_notice_checked`]).
     pub fn notify_checked(
         &self,
         notice: RemoteNotice,
-        title_allowed: Option<TitleCheck>,
+        checks: SessionChecks,
     ) -> Option<JoinHandle<()>> {
         let settings = remote_notify_settings((self.settings)().as_ref());
         let url = settings.url.as_deref().filter(|u| !u.is_empty())?;
@@ -556,7 +635,7 @@ impl RemoteNotifier {
                     url: Some(&url),
                     kind,
                 };
-                post_remote_notice_checked(target, &notice, &deps, title_allowed.as_ref());
+                post_remote_notice_checked(target, &notice, &deps, &checks);
                 in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         match handle {

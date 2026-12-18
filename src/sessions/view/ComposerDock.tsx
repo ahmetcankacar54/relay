@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertCircle, Info, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, Clock, Info, ShieldAlert, X } from "lucide-react";
 import type {
   ApprovalChoice,
   Failure,
@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/popover";
 import { useI18n, type T } from "@/data/i18n";
 import { engineText } from "../lib/engine-text";
+import { continueText } from "../lib/limits";
 import { ApprovalCard } from "./ApprovalCard";
 import { accessModeLabel, failureBannerText } from "./labels";
 import { QuestionCard } from "./QuestionCard";
@@ -48,6 +49,15 @@ export interface ComposerDockProps {
   threadState: ThreadState;
   running: boolean;
   error?: Failure;
+  /** When the thread continues by itself (Unix ms), the renewal its last turn's limit names. */
+  continueAt?: number;
+  /** "Continue when it renews" or its Cancel was pressed and the engine has not answered yet. */
+  schedulingContinue?: boolean;
+  /** Has the thread continue when its limit renews (asks to confirm full access first when the
+   * message that would run then asks for it). */
+  onContinueAt?: () => void;
+  /** The thread no longer continues by itself. */
+  onContinueCancel?: () => void;
   actionError?: { id: number; message: string };
   onDismissActionError?: () => void;
   queued: readonly Message[];
@@ -78,6 +88,10 @@ export function ComposerDock({
   threadState,
   running,
   error,
+  continueAt,
+  schedulingContinue = false,
+  onContinueAt,
+  onContinueCancel,
   actionError,
   onDismissActionError,
   queued,
@@ -114,6 +128,17 @@ export function ComposerDock({
     queued.length - MAX_VISIBLE_QUEUED_CHIPS,
   );
   const showQueuePopover = queuePopoverOpen && overflowQueuedCount > 0;
+  const now = Date.now();
+  // A usage limit that names its renewal: the thread can continue by itself then.
+  const atLimit = Boolean(showFailure && error?.class === "usage-limit");
+  const renewalAhead =
+    error?.resetsAt !== undefined &&
+    Number.isFinite(error.resetsAt) &&
+    error.resetsAt > now;
+  const scheduled = continueAt !== undefined && !running;
+  // Scheduled while the failure is not shown (the engine takes it away when a turn starts, so
+  // only for the moment before its update arrives): said on its own.
+  const scheduledAlone = scheduled && !atLimit;
 
   if (
     !oldestApproval &&
@@ -121,10 +146,60 @@ export function ComposerDock({
     !showFailure &&
     !showInterrupted &&
     !showQueued &&
-    !actionError
+    !actionError &&
+    !scheduledAlone
   ) {
     return null;
   }
+
+  const continueLine =
+    scheduled && continueAt !== undefined ? (
+      <div
+        data-slot="continue-at"
+        data-at={continueAt}
+        className="flex flex-wrap items-center gap-2"
+      >
+        <Clock
+          aria-hidden="true"
+          className="size-4 shrink-0 text-muted-foreground"
+        />
+        <span className="min-w-0 break-words text-xs text-foreground">
+          {continueText(continueAt, now, language, t)}
+        </span>
+        {onContinueCancel && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-slot="continue-at-cancel"
+            disabled={schedulingContinue}
+            onClick={onContinueCancel}
+            className="ms-auto shrink-0"
+          >
+            {t("sessions.cancel")}
+          </Button>
+        )}
+      </div>
+    ) : undefined;
+  // Under a usage limit's failure: "Continue when it renews", or when it will once scheduled.
+  // The banner keeps its shape (`null`, never `undefined`) while either may come.
+  const continueDetail: ReactNode = !atLimit
+    ? undefined
+    : (continueLine ??
+      (renewalAhead && onContinueAt ? (
+        <div data-slot="continue-at-offer" className="flex justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-slot="continue-at-button"
+            disabled={schedulingContinue}
+            onClick={onContinueAt}
+          >
+            {t("sessions.continueWhenRenews")}
+          </Button>
+        </div>
+      ) : null));
 
   let failureAction: ReactNode = undefined;
   if (showFailure && error) {
@@ -204,15 +279,26 @@ export function ComposerDock({
 
         {showFailure && error && (
           <div data-slot="failure-banner" data-failure-class={error.class}>
-            <Banner tone="error" role="alert" action={failureAction}>
+            <Banner
+              tone="error"
+              role="alert"
+              action={failureAction}
+              detail={continueDetail}
+            >
               <AlertCircle
                 aria-hidden="true"
                 className="size-4 shrink-0 text-crit"
               />
               <span className="min-w-0 break-words text-xs text-crit">
-                {failureBannerText(error, language, t)}
+                {failureBannerText(error, language, t, now)}
               </span>
             </Banner>
+          </div>
+        )}
+
+        {scheduledAlone && (
+          <div className="rounded-lg border border-border bg-muted/70 px-3 py-2">
+            {continueLine}
           </div>
         )}
 

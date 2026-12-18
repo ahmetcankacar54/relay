@@ -406,20 +406,33 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
         "project.remove" => one(json!({ "id": project }), Expect::Forbidden),
         "project.phone" => one(json!({ "id": project, "on": true }), Expect::Forbidden),
         "thread.create" => {
+            // A working copy is the desktop's to make, in any project.
+            let copy = (
+                json!({ "projectId": project, "agent": "codex", "access": "edit",
+                        "worktree": { "base": "0".repeat(40), "name": "from-a-phone" } }),
+                Expect::Forbidden,
+            );
             if thread == w.closed_account {
-                one(
-                    json!({ "projectId": project, "agent": "claude",
-                            "accountId": CLOSED_ACCOUNT, "access": "edit" }),
-                    Expect::NotFound,
-                )
+                vec![
+                    (
+                        json!({ "projectId": project, "agent": "claude",
+                                "accountId": CLOSED_ACCOUNT, "access": "edit" }),
+                        Expect::NotFound,
+                    ),
+                    copy,
+                ]
             } else if thread == w.in_closed_project {
-                one(
-                    json!({ "projectId": project, "agent": "codex", "access": "edit" }),
-                    Expect::NotFound,
-                )
+                vec![
+                    (
+                        json!({ "projectId": project, "agent": "codex", "access": "edit" }),
+                        Expect::NotFound,
+                    ),
+                    copy,
+                ]
             } else {
-                // A thread marked "not for phones" is not a place to create one: nothing to walk.
-                Vec::new()
+                // A thread marked "not for phones" is not a place to create one: only the copy,
+                // refused before anything is looked at.
+                vec![copy]
             }
         }
         "thread.open" => vec![
@@ -449,6 +462,15 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
                 Expect::NotFound,
             ),
         ],
+        "thread.continueAt" => vec![
+            (json!({ "id": thread }), Expect::NotFound),
+            (
+                json!({ "id": thread, "full": true, "messageId": "m" }),
+                Expect::NotFound,
+            ),
+        ],
+        "thread.continueCancel" => one(json!({ "id": thread }), Expect::NotFound),
+        "thread.stopCommands" => one(json!({ "id": thread }), Expect::NotFound),
         "thread.remove" => one(json!({ "id": thread }), Expect::NotFound),
         "thread.update" => one(
             json!({ "id": thread, "title": "Renamed by a phone" }),
@@ -479,6 +501,47 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
         ),
         "limits.get" => one(json!({ "refresh": true }), Expect::Answers),
         "changes.get" => one(json!({ "threadId": thread }), Expect::NotFound),
+        // Working copies are the desktop's alone: a device is refused before anything is looked
+        // at, a thread it may see or not.
+        "worktree.base" => one(json!({ "projectId": project }), Expect::Forbidden),
+        "worktree.inspect" => one(json!({ "threadId": thread }), Expect::Forbidden),
+        "worktree.remove" => one(
+            json!({ "threadId": thread, "fingerprint": "f" }),
+            Expect::Forbidden,
+        ),
+        // So are their restores.
+        "restore.preview" => vec![
+            (json!({ "threadId": thread }), Expect::Forbidden),
+            (json!({ "threadId": thread, "turn": 1 }), Expect::Forbidden),
+        ],
+        "restore.apply" => vec![
+            (
+                json!({ "threadId": thread, "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+            (
+                json!({ "threadId": thread, "turn": 1, "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+        ],
+        // So are commits, staging and unstaging included.
+        "commit.preview" => one(json!({ "threadId": thread }), Expect::Forbidden),
+        "commit.stage" => vec![
+            (
+                json!({ "threadId": thread, "paths": ["a.txt"], "staged": true,
+                        "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+            (
+                json!({ "threadId": thread, "paths": ["a.txt"], "staged": false,
+                        "fingerprint": "f" }),
+                Expect::Forbidden,
+            ),
+        ],
+        "commit.apply" => one(
+            json!({ "threadId": thread, "message": "Fix it", "fingerprint": "f" }),
+            Expect::Forbidden,
+        ),
         other => panic!("the walk has no case for {other}: add one"),
     }
 }
@@ -1260,7 +1323,8 @@ fn running(env: &Envelope, thread: &str) -> bool {
 }
 
 /// A desktop full-access message waits for a slot after `PHONE` confirmed it, and `lose` takes
-/// that phone's full access away (or the phone itself) before a slot frees.
+/// that phone's full access away (or the phone itself) before a slot frees: the message, written
+/// on the desktop, waits with the sentence about a confirmation made from a phone.
 fn a_phone_confirmed_full_launch(lose: impl Fn(&World)) {
     let w = World::new();
     w.policy.full.store(true, Ordering::SeqCst);
@@ -1308,7 +1372,8 @@ fn a_phone_confirmed_full_launch(lose: impl Fn(&World)) {
     let seen = recv_until(&w.desk, |env| {
         matches!(&env.op, Op::ItemUpsert { item } if item.thread_id == thread
             && matches!(&item.kind, ItemKind::Notice { code, text, .. }
-                if code == "held-full" && text == relay_agents::engine::HELD_FULL_TEXT))
+                if code == "held-full-confirmed"
+                    && text == relay_agents::engine::HELD_FULL_CONFIRMED_TEXT))
     });
     assert!(
         !seen.iter().any(|env| running(env, &thread)),

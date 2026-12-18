@@ -2,7 +2,7 @@
 // and the resync (`state.get`, `agents.get`, the open thread again) when one was lost or the
 // epoch changed.
 
-import type { Cursor, Envelope } from "../../../shared/sessions";
+import type { Agent, Cursor, Envelope } from "../../../shared/sessions";
 import {
   SessionsError,
   type Batch,
@@ -65,6 +65,7 @@ export function createSyncController({
   images,
   clearThreadState,
   dropModels,
+  reloadAccounts,
 }: {
   client: SessionsClient;
   view: StateView;
@@ -78,6 +79,8 @@ export function createSyncController({
   clearThreadState: ClearThreadState;
   /** Forgets every agent's model lists (`agents-changed`). */
   dropModels: () => void;
+  /** Reads an agent's accounts again when the page holds them (an account was removed). */
+  reloadAccounts: (agent: Agent) => Promise<void>;
 }) {
   let unsubClient: (() => void) | undefined;
   let unsubConnection: (() => void) | undefined;
@@ -179,6 +182,7 @@ export function createSyncController({
     let next = view.state;
     let changed = false;
     let agentsChanged = false;
+    let accountGone = false;
 
     for (const env of batch) {
       if (!next.cursor) continue;
@@ -196,6 +200,16 @@ export function createSyncController({
         next = applyGlobalOp(next, env);
         changed = true;
         if (env.op === "agents-changed") agentsChanged = true;
+        // A Claude account's entry went: the account was removed from Relay (or closed to this
+        // phone), and `accounts.get` no longer names it.
+        if (
+          env.op === "limits-changed" &&
+          env.removed &&
+          env.limits.agent === "claude" &&
+          env.limits.accountId !== undefined
+        ) {
+          accountGone = true;
+        }
       }
 
       if (run.openInFlight) {
@@ -235,6 +249,7 @@ export function createSyncController({
       void reloadAgents();
       limits.reload().catch(() => {});
     }
+    if (accountGone) void reloadAccounts("claude");
   }
 
   /**
@@ -359,6 +374,7 @@ export function createSyncController({
       }
       if (view.state.openThread && !nextOpenThread) images.clear();
 
+      const beforeSync = view.state;
       setState(
         keepKnownThreads(
           {
@@ -384,6 +400,8 @@ export function createSyncController({
         ),
       );
       search.resynced(known);
+      // A restore missed in a gap still makes the Changes read before it stale.
+      changes.resynced(beforeSync);
 
       // The engine may hold a new subscription after a resync: it is told again what is in view.
       focus.resend();

@@ -78,7 +78,8 @@ function EventBox({
  * saves when it is left, and only when the main process would accept it. The sessions' four
  * events are off until turned on here, and say only the kind of event; the projects whose posts
  * also carry the session's title are listed while one of them is on, read through the page's
- * sessions client. A topic or webhook is no paired device: removing a device leaves it posting.
+ * sessions client. A link from each session's post to the phone page is off until turned on here.
+ * A topic or webhook is no paired device: removing a device leaves it posting.
  */
 export function RemoteNotifyRows() {
   const { api, settings, busy, desktop, action } = useRelay();
@@ -93,12 +94,15 @@ export function RemoteNotifyRows() {
     const {
       url: savedUrl,
       sessionTitleProjects: titles,
+      phoneLink,
       ...rest
     } = { ...current, ...patch };
-    // An empty list is not written: a group without it reads the same.
-    const group: RemoteNotifySettings = titles.length
-      ? { ...rest, sessionTitleProjects: titles }
-      : rest;
+    // An empty list, and the link off, are not written: a group without them reads the same.
+    const group: RemoteNotifySettings = {
+      ...rest,
+      ...(titles.length ? { sessionTitleProjects: titles } : {}),
+      ...(phoneLink ? { phoneLink } : {}),
+    };
     void action("settings", () =>
       api.updateSettings({
         remoteNotify: savedUrl?.trim()
@@ -275,6 +279,16 @@ export function RemoteNotifyRows() {
               {t("remoteNotifySettings.notADevice")}
             </span>
           </Note>
+          {/* Off by default: the link names this Mac's tailnet name to whoever receives the post. */}
+          <div className="grid gap-1" data-slot="remote-notify-phone-link">
+            <EventBox
+              id="remote-notify-phone-link"
+              checked={current.phoneLink}
+              label={t("remoteNotifySettings.phoneLink")}
+              onChange={(phoneLink) => save({ phoneLink })}
+            />
+            <Note>{t("remoteNotifySettings.phoneLinkNote")}</Note>
+          </div>
         </fieldset>
       </div>
       {showTitles && (

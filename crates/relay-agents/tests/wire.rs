@@ -10,8 +10,8 @@ use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
     Capabilities, Cursor, Enforcer, Envelope, Failure, FailureClass, FileDiff, Item, ItemKind,
     ItemStatus, LimitHit, LimitSource, LimitWindow, Limits, Message, MessageState, Model,
-    ModelVariant, NoticeLevel, Op, PlanEntry, PlanStatus, Project, Thread, ThreadState, ToolKind,
-    TurnOptions, TurnUsage,
+    ModelVariant, NoticeLevel, Op, PlanEntry, PlanStatus, Project, Thread, ThreadRestore,
+    ThreadState, ThreadWorktree, ToolKind, TurnOptions, TurnUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -172,6 +172,19 @@ fn samples() -> WireSamples {
         created_at: 1_750_000_001_000,
         updated_at: 1_750_000_009_000,
         not_for_phones: true,
+        background_commands: 2,
+        continue_at: Some(1_750_000_020_000),
+        worktree: Some(ThreadWorktree {
+            path: "/Users/me/Relay Worktrees/relay/refactor-store".to_string(),
+            branch: "relay/refactor-store".to_string(),
+            base: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            removed: true,
+        }),
+        restore: Some(ThreadRestore {
+            turn: 2,
+            at: 1_750_000_008_000,
+            partial: true,
+        }),
     };
     let thread_minimal = Thread {
         id: "55555555666666667777777788888888".to_string(),
@@ -193,6 +206,10 @@ fn samples() -> WireSamples {
         created_at: 1_750_000_002_000,
         updated_at: 1_750_000_002_000,
         not_for_phones: false,
+        background_commands: 0,
+        continue_at: None,
+        worktree: None,
+        restore: None,
     };
     let file_diff = FileDiff {
         path: "src/lib.rs".to_string(),
@@ -677,6 +694,10 @@ fn samples() -> WireSamples {
                 created_at: 1_750_000_030_000,
                 updated_at: 1_750_000_030_000,
                 not_for_phones: false,
+                background_commands: 0,
+                continue_at: None,
+                worktree: None,
+                restore: None,
             },
         },
         limits_get: limits_sample(),

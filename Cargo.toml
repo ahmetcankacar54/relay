@@ -18,3 +18,17 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Development and test builds keep only what a panic's backtrace needs (file and line) for the
+# workspace's own crates, and no debug information for dependencies: a checkout's target folder
+# grows about half as fast and links faster. For a debugger with variables, build with
+# `--profile debugging`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true

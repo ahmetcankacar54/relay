@@ -9,6 +9,7 @@ import type {
 export interface SessionChoices {
   defaultAccess: SessionAccess;
   notify: Required<SessionNotifySettings>;
+  notificationTitles: boolean;
   keepAwake: boolean;
   cliPaths: SessionCliPaths;
 }
@@ -16,12 +17,14 @@ export interface SessionChoices {
 /**
  * What a registry from before the Sessions settings reads as: a new session that can edit (as one
  * started before the setting existed), a notification when a session needs the owner or fails
- * (none when it just finishes), the Mac kept awake while an agent works, and the CLIs Relay finds.
+ * (none when it just finishes) with the thread's title in it, the Mac kept awake while an agent
+ * works, and the CLIs Relay finds.
  * A stored access word Relay does not offer is another matter: Relay reads it as "ask".
  */
 export const DEFAULT_SESSION_SETTINGS: SessionChoices = {
   defaultAccess: "edit",
   notify: { approval: true, answer: true, failure: true, finished: false },
+  notificationTitles: true,
   keepAwake: true,
   cliPaths: {},
 };
@@ -40,6 +43,7 @@ export function sessionSettings(
   return {
     defaultAccess: saved.defaultAccess ?? d.defaultAccess,
     notify: { ...d.notify, ...saved.notify },
+    notificationTitles: saved.notificationTitles ?? d.notificationTitles,
     keepAwake: saved.keepAwake ?? d.keepAwake,
     cliPaths,
   };

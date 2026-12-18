@@ -137,6 +137,7 @@ fn test_remote_notify(call: &Call) -> IpcResult {
         title: say("electronMain.remoteTestTitle"),
         message: say("electronMain.remoteTestBody"),
         session_title: None,
+        click: None,
     };
     reply(crate::services::notifications::remote_notifier().test(&target.url, target.kind, &notice))
 }

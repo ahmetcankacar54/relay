@@ -29,6 +29,9 @@ import type {
   SessionCliPathAnswer,
   SessionCliPathRefusal,
   SessionSettingsPatch,
+  SessionWorktreeFolder,
+  SessionWorktreeFolderAnswer,
+  SessionWorktreeFolderRefusal,
 } from "../../../shared/types";
 
 type T = ReturnType<typeof useI18n>["t"];
@@ -72,24 +75,29 @@ const NOTIFY = [
 
 /**
  * What a change of the Sessions group sends: a patch of `sessions` replaces the whole group but
- * the CLI paths, so it always carries all three, the ones not changed as stored.
+ * the CLI paths, so it always carries all four, the ones not changed as stored.
  */
 export function sessionsPatch(
   current: SessionChoices,
   change: Partial<
-    Pick<SessionChoices, "defaultAccess" | "notify" | "keepAwake">
+    Pick<
+      SessionChoices,
+      "defaultAccess" | "notify" | "notificationTitles" | "keepAwake"
+    >
   >,
 ): SessionSettingsPatch {
   return {
     defaultAccess: change.defaultAccess ?? current.defaultAccess,
     notify: change.notify ?? current.notify,
+    notificationTitles: change.notificationTitles ?? current.notificationTitles,
     keepAwake: change.keepAwake ?? current.keepAwake,
   };
 }
 
 /**
  * Settings → General → Sessions: the access a new session starts with, which session events
- * notify, and (macOS) keeping the Mac awake while an agent works.
+ * notify and whether a notification shows the thread's title, (macOS) keeping the Mac awake
+ * while an agent works, and the folder working copies are made in.
  */
 export function SessionsGroup() {
   const { api, settings, busy, desktop, action, data } = useRelay();
@@ -156,6 +164,20 @@ export function SessionsGroup() {
           />
         </SettingRow>
       ))}
+      {/* A title can be the first words of a prompt, and the system may show a notification on
+          the lock screen: off, the agent's name stands in its place. */}
+      <SettingRow
+        label={t("settings.sessions.notificationTitles")}
+        htmlFor="sessions-notification-titles"
+        description={t("settings.sessions.notificationTitlesDescription")}
+      >
+        <Switch
+          id="sessions-notification-titles"
+          checked={current.notificationTitles}
+          disabled={disabled}
+          onCheckedChange={(notificationTitles) => save({ notificationTitles })}
+        />
+      </SettingRow>
       {data?.diagnostics.platform === "darwin" && (
         <SettingRow
           label={t("settings.sessions.keepAwake")}
@@ -170,7 +192,141 @@ export function SessionsGroup() {
           />
         </SettingRow>
       )}
+      <WorktreeFolderRow api={api} action={action} busy={busy} t={t} />
     </SettingGroup>
+  );
+}
+
+/** The sentence for a working copies' folder Relay refused, by its code; never built from the path. */
+export function worktreeFolderRefusalText(
+  refusal: SessionWorktreeFolderRefusal,
+  t: T,
+): string {
+  switch (refusal) {
+    case "not-absolute":
+      return t("settings.sessions.worktreeNotAbsolute");
+    case "data-folder":
+      return t("settings.sessions.worktreeDataFolder");
+    case "not-a-folder":
+      return t("settings.sessions.worktreeNotAFolder");
+  }
+}
+
+/**
+ * "Folder for working copies", in the CLI rows' pattern: the folder in use is read when the row
+ * is shown and again after a change; "Choose…" and "Use the default" go through the two calls
+ * that check and keep a folder (the settings patch cannot carry one). A refusal is said under the
+ * row by its code.
+ */
+export function WorktreeFolderRow({
+  api,
+  action,
+  busy,
+  t,
+}: Pick<ReturnType<typeof useRelay>, "api" | "action" | "busy"> & { t: T }) {
+  const [folder, setFolder] = useState<SessionWorktreeFolder>();
+  const [refused, setRefused] = useState<SessionWorktreeFolderRefusal>();
+  const live = useRef(true);
+  const reads = useRef(0);
+  const labelId = "sessions-worktree-folder-label";
+
+  /** Only the last read lands. */
+  const read = useCallback(() => {
+    const n = ++reads.current;
+    // A bridge without the call (an older window) leaves the row without a folder.
+    void Promise.resolve()
+      .then(() => api.sessionsWorktreeFolder())
+      .then(
+        (answer) => {
+          if (live.current && n === reads.current) setFolder(answer);
+        },
+        () => {},
+      );
+  }, [api]);
+
+  useEffect(() => {
+    live.current = true;
+    read();
+    return () => {
+      live.current = false;
+    };
+  }, [read]);
+
+  const change = async (
+    call: () => Promise<SessionWorktreeFolderAnswer | null>,
+  ) => {
+    setRefused(undefined);
+    const box: { answer?: SessionWorktreeFolderAnswer | null } = {};
+    await action("sessions-worktree-folder", async () => {
+      box.answer = await call();
+    });
+    const answer = box.answer;
+    // Nothing chosen in the dialog, a call that failed (the app says why) or a page gone.
+    if (!live.current || !answer) return;
+    if (answer.saved) read();
+    else setRefused(answer.refused);
+  };
+
+  return (
+    <>
+      <SettingRow
+        label={
+          <span id={labelId}>{t("settings.sessions.worktreeFolder")}</span>
+        }
+        description={
+          <>
+            <span className="block">
+              {t("settings.sessions.worktreeFolderDescription")}
+            </span>
+            {folder && (
+              <code
+                data-slot="worktree-folder-path"
+                translate="no"
+                title={folder.path}
+                // `w-0 min-w-full`: as wide as the row gives it, never wider.
+                className="block w-0 min-w-full truncate font-mono text-xs"
+              >
+                {shortenMiddlePath(folder.path, PATH_MAX_CHARS)}
+              </code>
+            )}
+            {folder?.chosen && (
+              <Button
+                variant="link"
+                size="xs"
+                data-slot="worktree-folder-default"
+                disabled={!!busy}
+                className="h-auto px-0 text-foreground underline"
+                onClick={() =>
+                  void change(() => api.sessionsSetWorktreeFolder(null))
+                }
+              >
+                {t("settings.sessions.worktreeFolderDefault")}
+              </Button>
+            )}
+          </>
+        }
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          data-slot="worktree-folder-choose"
+          aria-describedby={labelId}
+          disabled={!!busy}
+          onClick={() => void change(() => api.sessionsPickWorktreeFolder())}
+        >
+          {t("settings.sessions.worktreeFolderChoose")}
+        </Button>
+      </SettingRow>
+      {refused && (
+        <p
+          role="alert"
+          data-slot="worktree-folder-refused"
+          className="pb-2 text-xs text-destructive"
+        >
+          {worktreeFolderRefusalText(refused, t)}
+        </p>
+      )}
+    </>
   );
 }
 

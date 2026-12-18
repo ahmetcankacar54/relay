@@ -831,6 +831,10 @@ impl Harness {
                 created_at: 1,
                 updated_at: 1,
                 not_for_phones: false,
+                background_commands: 0,
+                continue_at: None,
+                worktree: None,
+                restore: None,
             },
             folder: self.work.clone(),
             message_id: "msg-1".to_owned(),
@@ -2902,11 +2906,12 @@ fn sessions_started_elsewhere_are_listed_for_the_folder_only_and_read_back_in_or
 fn an_imported_antigravity_session_continues_in_place_on_the_next_message() {
     let h = Harness::new();
     let _reap = AgyReaper(&h);
+    let updated = rfc3339_ago(3_600);
     h.write_sessions(&[stored_session(
         "agy-import",
         &h.work.to_string_lossy(),
         "",
-        &rfc3339_ago(3_600),
+        &updated,
         3,
     )]);
     let store_dir = tempfile::tempdir().unwrap();
@@ -2928,9 +2933,16 @@ fn an_imported_antigravity_session_continues_in_place_on_the_next_message() {
     let thread: Thread = serde_json::from_value(thread).unwrap();
     // No title from the agent: the first words of the owner's first message.
     assert_eq!(thread.title, "ask 0");
+    // Antigravity says only when the conversation last changed, and nothing of its messages:
+    // that is the thread's time, and each message's; the notice is written now.
+    let changed = relay_core::shared::types::js::date_parse(&updated) as i64;
+    assert_eq!((thread.created_at, thread.updated_at), (changed, changed));
     let items = engine
         .with_store(|s| s.items(&thread.id, None, 50))
         .unwrap();
+    let times: Vec<i64> = items.iter().map(|i| i.created_at).collect();
+    assert_eq!(times[..3], [changed, changed, changed]);
+    assert!(times[3] > changed, "{times:?}");
     let kinds: Vec<&str> = items.iter().map(|i| i.kind.tag()).collect();
     assert_eq!(
         kinds,
@@ -3026,6 +3038,10 @@ fn live_antigravity_models_and_read_turn() {
             created_at: 1,
             updated_at: 1,
             not_for_phones: false,
+            background_commands: 0,
+            continue_at: None,
+            worktree: None,
+            restore: None,
         },
         folder: folder.path().canonicalize().unwrap(),
         message_id: "live-agy-msg-1".to_owned(),

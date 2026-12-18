@@ -28,6 +28,8 @@ export interface ProjectDefaults {
   model?: string;
   effort?: string;
   access?: RememberedAccessMode;
+  /** A new session of the project starts in a separate working copy (desktop only). */
+  worktree?: true;
 }
 
 export function accountDotColor(
@@ -340,6 +342,7 @@ function sanitizeProjectDefaults(raw: unknown): ProjectDefaults | undefined {
   if (isNonFullAccessMode(obj.access)) {
     out.access = obj.access;
   }
+  if (obj.worktree === true) out.worktree = true;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -384,6 +387,30 @@ export function saveProjectDefaults(
 
   try {
     const map = readDefaultsMap(target);
+    // The working copy switch is saved on its own (`saveProjectWorktree`) and kept here.
+    if (map[projectId]?.worktree === true) record.worktree = true;
+    map[projectId] = record as Record<string, unknown>;
+    target.setItem(PROJECT_DEFAULTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage may be unavailable or full; fail quietly.
+  }
+}
+
+/** Remembers whether a new session of the project starts in a separate working copy; the
+ * project's other remembered choices stay as they are. */
+export function saveProjectWorktree(
+  projectId: string,
+  on: boolean,
+  storage?: Storage,
+): void {
+  if (!projectId) return;
+  const target = browserStorage(storage);
+  if (!target) return;
+  try {
+    const map = readDefaultsMap(target);
+    const record = { ...(sanitizeProjectDefaults(map[projectId]) ?? {}) };
+    if (on) record.worktree = true;
+    else delete record.worktree;
     map[projectId] = record as Record<string, unknown>;
     target.setItem(PROJECT_DEFAULTS_STORAGE_KEY, JSON.stringify(map));
   } catch {

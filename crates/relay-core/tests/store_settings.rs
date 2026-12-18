@@ -353,6 +353,8 @@ mod session_settings {
             }
         );
         assert_eq!(choices.notify, DEFAULT_SESSION_NOTIFY);
+        // A notification shows the thread's title, as it did before the setting.
+        assert!(choices.notification_titles);
         assert!(choices.keep_awake);
         assert_eq!(choices.cli_paths, SessionCliPaths::default());
         assert_eq!(
@@ -385,6 +387,7 @@ mod session_settings {
         let sessions = json!({
             "defaultAccess": "auto",
             "notify": { "approval": false, "finished": true },
+            "notificationTitles": false,
             "keepAwake": false,
             "cliPaths": { "codex": "/opt/homebrew/bin/codex", "antigravity": "/Users/me/.local/bin/agy" },
         });
@@ -421,6 +424,7 @@ mod session_settings {
         assert!(!choices.notify.approval);
         assert!(choices.notify.answer);
         assert!(choices.notify.finished);
+        assert!(!choices.notification_titles);
         assert!(!choices.keep_awake);
         assert_eq!(
             choices.cli_paths.codex.as_deref(),
@@ -456,6 +460,8 @@ mod session_settings {
         }
         assert!(patch(json!({ "sessions": { "notify": { "always": true } } })).is_err());
         assert!(patch(json!({ "sessions": { "keepAwake": "yes" } })).is_err());
+        assert!(patch(json!({ "sessions": { "notificationTitles": "no" } })).is_err());
+        assert!(patch(json!({ "sessions": { "notificationTitles": false } })).is_ok());
         assert!(patch(json!({ "sessions": { "displayAwake": true } })).is_err());
     }
 
@@ -507,6 +513,63 @@ mod session_settings {
         assert_eq!(untouched, before);
         let mut without = default_settings();
         keep_cli_paths(&default_settings(), &mut without);
+        assert_eq!(without.sessions, None);
+    }
+
+    /// One door for the working copies folder too: the Sessions settings' own calls.
+    #[test]
+    fn a_patch_can_neither_set_nor_drop_the_working_copies_folder() {
+        use relay_core::shared::session_settings::{keep_worktree_folder, session_settings};
+        for folder in [json!("/Users/me/Copies"), json!(""), Value::Null] {
+            assert!(patch(json!({ "sessions": { "worktreeFolder": folder } })).is_err());
+            assert!(
+                serde_json::from_value::<relay_core::shared::types::SettingsPatch>(
+                    json!({ "sessions": { "worktreeFolder": folder } })
+                )
+                .is_err()
+            );
+        }
+        // The registry keeps it, as the checked calls write it; an empty one is refused there.
+        let stored = json!({ "keepAwake": false, "worktreeFolder": "/Users/me/Copies" });
+        assert_eq!(
+            parse_settings(&defaults_with("sessions", stored.clone()))["sessions"],
+            stored
+        );
+        let before: RelaySettings =
+            serde_json::from_value(defaults_with("sessions", stored)).unwrap();
+        assert_eq!(
+            session_settings(before.sessions.as_ref())
+                .worktree_folder
+                .as_deref(),
+            Some("/Users/me/Copies")
+        );
+        for group in [
+            json!({ "keepAwake": true }),
+            json!({ "defaultAccess": "edit" }),
+            json!({}),
+        ] {
+            let mut next = before.clone();
+            next.sessions = serde_json::from_value(
+                patch(json!({ "sessions": group })).unwrap()["sessions"].clone(),
+            )
+            .unwrap();
+            keep_worktree_folder(&before, &mut next);
+            assert_eq!(
+                next.sessions.unwrap().worktree_folder.as_deref(),
+                Some("/Users/me/Copies"),
+                "{group}"
+            );
+        }
+        // A patch that drops the group keeps it too, and one without it adds none.
+        let mut dropped = before.clone();
+        dropped.sessions = None;
+        keep_worktree_folder(&before, &mut dropped);
+        assert_eq!(
+            dropped.sessions.unwrap().worktree_folder.as_deref(),
+            Some("/Users/me/Copies")
+        );
+        let mut without = default_settings();
+        keep_worktree_folder(&default_settings(), &mut without);
         assert_eq!(without.sessions, None);
     }
 
@@ -1107,6 +1170,15 @@ mod remote_notify {
         ] {
             assert!(patch(group(old.clone(), json!({ "sessionTitleProjects": list }))).is_err());
         }
+        // The link to the phone page: missing in an older group, a switch when there.
+        assert_eq!(parsed["remoteNotify"].get("phoneLink"), None);
+        let linked = patch(group(old.clone(), json!({ "phoneLink": true }))).unwrap();
+        assert_eq!(linked["remoteNotify"]["phoneLink"], json!(true));
+        let settings: relay_core::shared::types::RemoteNotifySettings =
+            serde_json::from_value(linked["remoteNotify"].clone()).unwrap();
+        assert_eq!(settings.phone_link, Some(true));
+        assert!(patch(group(old.clone(), json!({ "phoneLink": "yes" }))).is_err());
+        assert!(patch(group(old, json!({ "phoneLinks": true }))).is_err());
     }
 }
 

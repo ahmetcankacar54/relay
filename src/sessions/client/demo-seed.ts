@@ -475,6 +475,8 @@ export function seedDemoData(
     turn: 1,
     createdAt: now - 7_200_000,
     updatedAt: now - 300_000,
+    // Its turn left a development server and a watcher running.
+    backgroundCommands: 2,
   });
   appendItem(
     "demo-thread-unread",
@@ -602,7 +604,9 @@ export function seedDemoData(
     false,
   );
 
-  // 7. Interrupted thread (with a queued follow-up ready to Continue).
+  // 7. Interrupted thread (with a queued follow-up ready to Continue): two finished turns that
+  // edited files, then a third that was stopped. It runs in a working copy (demo-worktree.ts),
+  // so its messages offer Undo from here (demo-restore.ts).
   addThread({
     id: "demo-thread-interrupted",
     projectId: pStorefront.id,
@@ -616,16 +620,144 @@ export function seedDemoData(
     unread: false,
     pinned: false,
     archived: false,
-    turn: 1,
+    turn: 3,
     createdAt: now - 4_800_000,
     updatedAt: now - 1_200_000,
   });
+  const cartTurn = (
+    turn: number,
+    text: string,
+    edits: Array<{ path: string; patch: string }>,
+    reply: string,
+  ) => {
+    appendItem(
+      "demo-thread-interrupted",
+      turn,
+      {
+        type: "user-message",
+        text,
+        attachments: [],
+        clientMsgId: `seed-msg-7-${turn}`,
+      },
+      "completed",
+      false,
+    );
+    for (const edit of edits) {
+      const lines = edit.patch.split("\n");
+      appendItem(
+        "demo-thread-interrupted",
+        turn,
+        {
+          type: "tool-call",
+          tool: "edit",
+          title: `edit ${edit.path}`,
+          input: edit.path,
+          truncated: false,
+          diffs: [
+            {
+              path: edit.path,
+              patch: edit.patch,
+              added: lines.filter((l) => /^\+(?!\+\+ )/.test(l)).length,
+              removed: lines.filter((l) => /^-(?!-- )/.test(l)).length,
+            },
+          ],
+        },
+        "completed",
+        false,
+      );
+    }
+    appendItem(
+      "demo-thread-interrupted",
+      turn,
+      { type: "assistant-message", text: reply, truncated: false },
+      "completed",
+      false,
+    );
+    appendItem(
+      "demo-thread-interrupted",
+      turn,
+      {
+        type: "turn-summary",
+        durationMs: 6400,
+        steps: edits.length,
+        files: edits.map((edit) => edit.path),
+      },
+      "completed",
+      false,
+    );
+  };
+  cartTurn(
+    1,
+    "Split the cart reducer into smaller actions.",
+    [
+      {
+        path: "src/cart/actions.ts",
+        patch: [
+          "--- /dev/null",
+          "+++ b/src/cart/actions.ts",
+          "@@ -0,0 +1,3 @@",
+          '+export const addItem = (id: string) => ({ type: "add", id }) as const;',
+          '+export const removeItem = (id: string) => ({ type: "remove", id }) as const;',
+          '+export const clearCart = () => ({ type: "clear" }) as const;',
+          "",
+        ].join("\n"),
+      },
+      {
+        path: "src/cart/reducer.ts",
+        patch: [
+          "--- a/src/cart/reducer.ts",
+          "+++ b/src/cart/reducer.ts",
+          "@@ -1,4 +1,7 @@",
+          '+import type { CartAction } from "./actions";',
+          " export function cartReducer(state: Cart, action: CartAction): Cart {",
+          '-  if (action.type === "add") return { ...state, items: [...state.items, action.id] };',
+          "-  return state;",
+          "+  switch (action.type) {",
+          '+    case "add":',
+          "+      return { ...state, items: [...state.items, action.id] };",
+          "+  }",
+          " }",
+          "",
+        ].join("\n"),
+      },
+    ],
+    "The reducer now switches on each action, and the actions have their own module.",
+  );
+  cartTurn(
+    2,
+    "Move the totals into a selector.",
+    [
+      {
+        path: "src/cart/selectors.ts",
+        patch: [
+          "--- /dev/null",
+          "+++ b/src/cart/selectors.ts",
+          "@@ -0,0 +1,2 @@",
+          "+export const cartTotal = (cart: Cart) =>",
+          "+  cart.items.reduce((sum, item) => sum + item.price, 0);",
+          "",
+        ].join("\n"),
+      },
+      {
+        path: "src/cart/totals.ts",
+        patch: [
+          "--- a/src/cart/totals.ts",
+          "+++ /dev/null",
+          "@@ -1,2 +0,0 @@",
+          "-export const total = (cart: Cart) =>",
+          "-  cart.items.reduce((sum, item) => sum + item.price, 0);",
+          "",
+        ].join("\n"),
+      },
+    ],
+    "The total is a selector now, and the old totals module is gone.",
+  );
   appendItem(
     "demo-thread-interrupted",
-    1,
+    3,
     {
       type: "user-message",
-      text: "Split the cart reducer into smaller actions.",
+      text: "Add tests for the new actions.",
       attachments: [],
       clientMsgId: "seed-msg-7",
     },
@@ -634,7 +766,7 @@ export function seedDemoData(
   );
   appendItem(
     "demo-thread-interrupted",
-    1,
+    3,
     {
       type: "notice",
       level: "info",

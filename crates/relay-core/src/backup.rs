@@ -485,11 +485,12 @@ fn vault_of(host: &BackupHost<'_>) -> PathBuf {
 
 /// Every setting but the gateway (it travels apart), the accepted risk notes (each computer asks
 /// once), the login item (the system's, set on each computer), phone access (this computer's
-/// paired phones and what the owner opened to them here), the Sessions CLI paths (files on this
-/// computer, kept only through the main window's checked call) and what the sessions post to the
-/// owner's ntfy topic or webhook (their four events and the projects whose posts carry the
-/// session's title: chosen on this computer, like phone access); the rest of the Sessions settings
-/// and of the remote notifications travels.
+/// paired phones and what the owner opened to them here), the Sessions CLI paths and working
+/// copies folder (on this computer, kept only through the main window's checked calls) and what
+/// the sessions post to the
+/// owner's ntfy topic or webhook (their four events, the projects whose posts carry the session's
+/// title and the link to this computer's phone page: chosen on this computer, like phone access);
+/// the rest of the Sessions settings and of the remote notifications travels.
 fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     let mut rest = match serde_json::to_value(settings) {
         Ok(Value::Object(map)) => map,
@@ -500,6 +501,7 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     }
     if let Some(Value::Object(remote)) = rest.get_mut("remoteNotify") {
         remote.shift_remove(SESSION_TITLE_PROJECTS);
+        remote.shift_remove(PHONE_LINK);
         if let Some(Value::Object(events)) = remote.get_mut("events") {
             for key in SESSION_EVENTS {
                 events.shift_remove(key);
@@ -508,7 +510,9 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     }
     let sessions_left = match rest.get_mut("sessions") {
         Some(Value::Object(sessions)) => {
-            sessions.shift_remove("cliPaths");
+            for key in OWN_SESSION_KEYS {
+                sessions.shift_remove(key);
+            }
             !sessions.is_empty()
         }
         _ => true,
@@ -519,29 +523,51 @@ fn portable_settings(settings: &RelaySettings) -> Map<String, Value> {
     rest
 }
 
-/// `value` (settings as JSON) with the Sessions CLI paths `current` keeps, whatever `value` had:
-/// set where `current` has them, gone where it has none.
-fn keep_own_cli_paths(value: &mut Map<String, Value>, current: &RelaySettings) {
-    let own = current
-        .sessions
-        .as_ref()
-        .and_then(|sessions| sessions.cli_paths.as_ref())
-        .and_then(|paths| serde_json::to_value(paths).ok());
+/// The Sessions settings that belong to this computer and travel in no backup: the CLI paths and
+/// the working copies folder.
+const OWN_SESSION_KEYS: [&str; 2] = ["cliPaths", "worktreeFolder"];
+
+/// `value` (settings as JSON) with the Sessions CLI paths and working copies folder `current`
+/// keeps, whatever `value` had: each set where `current` has it, gone where it has none.
+fn keep_own_session_paths(value: &mut Map<String, Value>, current: &RelaySettings) {
+    let sessions = current.sessions.as_ref();
+    let own: Vec<(&str, Option<Value>)> = vec![
+        (
+            "cliPaths",
+            sessions
+                .and_then(|sessions| sessions.cli_paths.as_ref())
+                .and_then(|paths| serde_json::to_value(paths).ok()),
+        ),
+        (
+            "worktreeFolder",
+            sessions
+                .and_then(|sessions| sessions.worktree_folder.clone())
+                .map(Value::String),
+        ),
+    ];
     match value.get_mut("sessions") {
-        Some(Value::Object(sessions)) => match own {
-            Some(paths) => {
-                sessions.insert("cliPaths".into(), paths);
+        Some(Value::Object(sessions)) => {
+            for (key, kept) in own {
+                match kept {
+                    Some(kept) => {
+                        sessions.insert(key.into(), kept);
+                    }
+                    None => {
+                        sessions.shift_remove(key);
+                    }
+                }
             }
-            None => {
-                sessions.shift_remove("cliPaths");
-            }
-        },
+        }
         // A file with something else than an object here is refused by the schema below.
         Some(_) => {}
         None => {
-            if let Some(paths) = own {
-                let mut sessions = Map::new();
-                sessions.insert("cliPaths".into(), paths);
+            let mut sessions = Map::new();
+            for (key, kept) in own {
+                if let Some(kept) = kept {
+                    sessions.insert(key.into(), kept);
+                }
+            }
+            if !sessions.is_empty() {
                 value.insert("sessions".into(), Value::Object(sessions));
             }
         }
@@ -557,11 +583,13 @@ const SESSION_EVENTS: [&str; 4] = [
 ];
 /// The projects whose sessions' posts carry the session's title, in `remoteNotify`.
 const SESSION_TITLE_PROJECTS: &str = "sessionTitleProjects";
+/// Whether the sessions' posts link to this computer's phone page, in `remoteNotify`.
+const PHONE_LINK: &str = "phoneLink";
 
 /// `value` (settings as JSON) with what `current` posts for the sessions, whatever `value` had:
-/// each of the four events and the projects whose posts carry the session's title set where
-/// `current` has them, gone where it has none. A backup never turns a session's post on, nor adds
-/// a session's title to one, nor turns either off here.
+/// each of the four events, the projects whose posts carry the session's title and the phone
+/// page's link set where `current` has them, gone where it has none. A backup never turns a
+/// session's post on, nor adds a session's title or the link to one, nor turns any off here.
 fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySettings) {
     let own = current
         .remote_notify
@@ -571,6 +599,7 @@ fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySetting
         .as_ref()
         .and_then(|own| own.get(SESSION_TITLE_PROJECTS))
         .cloned();
+    let own_link = own.as_ref().and_then(|own| own.get(PHONE_LINK)).cloned();
     let own_event = |name: &str| {
         own.as_ref()
             .and_then(|own| own.get("events"))
@@ -587,6 +616,14 @@ fn keep_own_session_posts(value: &mut Map<String, Value>, current: &RelaySetting
         }
         None => {
             remote.shift_remove(SESSION_TITLE_PROJECTS);
+        }
+    }
+    match own_link {
+        Some(on) => {
+            remote.insert(PHONE_LINK.into(), on);
+        }
+        None => {
+            remote.shift_remove(PHONE_LINK);
         }
     }
     if let Some(Value::Object(events)) = remote.get_mut("events") {
@@ -954,7 +991,7 @@ pub fn imported_settings(
             .and_then(|p| serde_json::to_value(p).ok()),
         &mut value,
     );
-    keep_own_cli_paths(&mut value, current);
+    keep_own_session_paths(&mut value, current);
     keep_own_session_posts(&mut value, current);
     let schema = settings_schema();
     let mut value = Value::Object(value);
