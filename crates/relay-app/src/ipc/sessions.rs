@@ -534,9 +534,12 @@ mod tests {
                 ("USER".to_owned(), Some("alice".to_owned())),
             ]
         );
-        // `get_envs` lists only what was set; the cleared start shows in the command as written.
+        // `get_envs` lists only what was set; on Unix the cleared start shows in the command as
+        // written (Windows writes a command without its environment).
         let written = format!("{command:?}");
-        assert!(written.starts_with("env -i "), "{written}");
+        if cfg!(unix) {
+            assert!(written.starts_with("env -i "), "{written}");
+        }
         assert!(!written.contains("from-relay"), "{written}");
     }
 
