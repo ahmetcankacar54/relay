@@ -18,8 +18,8 @@ use crate::restore;
 use crate::store::{NewThread, NewWorktree, real_folder};
 use crate::worktrees::{
     self, Base, COPIES_FOLDER_TEXT, COPY_BUSY_TEXT, COPY_CHANGED_TEXT, COPY_DELETED_TEXT,
-    COPY_MOVED_TEXT, DESKTOP_ONLY_TEXT, Inspected, Made, NO_COPY_TEXT, NOT_DELETED_TEXT,
-    NOT_MADE_TEXT, Plan, Refusal, WorkingCopy,
+    COPY_MOVED_TEXT, DESKTOP_ONLY_TEXT, Inspected, Made, NESTED_TEXT, NO_COPY_TEXT,
+    NOT_DELETED_TEXT, NOT_MADE_TEXT, Plan, Refusal, WorkingCopy,
 };
 
 use super::commands::Ending;
@@ -59,6 +59,14 @@ fn project_dir_name(project: &Project) -> String {
 /// A sentence as the engine's refusal.
 fn invalid(text: &str) -> EngineError {
     EngineError::Invalid(text.to_owned())
+}
+
+/// The engine's refusal when a copy could not be looked at before it is deleted.
+fn not_inspected(refusal: Refusal) -> EngineError {
+    invalid(match refusal {
+        Refusal::Nested => NESTED_TEXT,
+        _ => NOT_DELETED_TEXT,
+    })
 }
 
 /// Working copies are the desktop's to make, look at and delete.
@@ -342,7 +350,8 @@ impl Engine {
     }
 
     /// `worktree.inspect`: what thread `thread_id`'s working copy holds now. git runs outside the
-    /// engine's lock; one that cannot read the copy is refused with [`NOT_DELETED_TEXT`].
+    /// engine's lock; one that cannot read the copy is refused with [`NOT_DELETED_TEXT`], a copy
+    /// that holds another repository with [`NESTED_TEXT`].
     pub(crate) fn worktree_inspect_for(
         &self,
         caller: &Caller,
@@ -351,18 +360,18 @@ impl Engine {
     ) -> Result<(ThreadWorktree, Inspected), EngineError> {
         desktop_only(caller)?;
         let found = self.lock_core().copy_of(caller, thread_id)?;
-        let inspected =
-            worktrees::inspect(&found.copy(), env).map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        let inspected = worktrees::inspect(&found.copy(), env).map_err(not_inspected)?;
         Ok((found.worktree, inspected))
     }
 
     /// `worktree.remove`: deletes thread `thread_id`'s working copy as the owner last saw it
-    /// (`fingerprint`, from `worktree.inspect`), and marks it deleted. Refused while its turn
-    /// runs or stops, or its worker has not returned yet, or while commands its turns left running
-    /// are known, or are not known yet ([`COPY_BUSY_TEXT`]); when the copy changed since
+    /// (`fingerprint`, from `worktree.inspect`), and marks it deleted. Refused while the thread, or
+    /// one of a project inside the copy ([`Core::copy_writers`]), may write there
+    /// ([`Core::may_write`]; [`COPY_BUSY_TEXT`]); when it holds another repository
+    /// ([`NESTED_TEXT`]); when the copy changed since
     /// ([`COPY_CHANGED_TEXT`], nothing is deleted); and when git fails ([`NOT_DELETED_TEXT`], the
     /// thread is not marked, unless git removed the copy part way and no longer knows it: it is
-    /// marked then, since it is gone as git sees it). While git works no turn of the thread
+    /// marked then, since it is gone as git sees it). While git works no turn of those threads
     /// starts. The thread stays, with its history; the restore points of the copy go with it
     /// ([`crate::restore`]).
     pub(crate) fn worktree_remove_for(
@@ -374,20 +383,21 @@ impl Engine {
     ) -> Result<Thread, EngineError> {
         desktop_only(caller)?;
         let _one_at_a_time = self.lock_worktree_git();
-        let (found, hold) = {
+        let (found, holds) = {
             let mut core = self.lock_core();
             let found = core.copy_of(caller, thread_id)?;
-            if core.may_be_writing(thread_id)
-                || core.commands.ending(thread_id)
-                || found.thread.background_commands > 0
-            {
+            let writers = core.copy_writers(&found.thread)?;
+            if writers.iter().any(|writer| core.may_write(writer)) {
                 return Err(EngineError::Busy(COPY_BUSY_TEXT.to_owned()));
             }
-            let hold = Ending::hold(self, &mut core, thread_id);
-            (found, hold)
+            let holds: Vec<Ending<'_>> = writers
+                .iter()
+                .map(|writer| Ending::hold(self, &mut core, &writer.id))
+                .collect();
+            (found, holds)
         };
         let copy = found.copy();
-        let fresh = worktrees::inspect(&copy, env).map_err(|_| invalid(NOT_DELETED_TEXT))?;
+        let fresh = worktrees::inspect(&copy, env).map_err(not_inspected)?;
         if fresh.fingerprint != fingerprint {
             return Err(invalid(COPY_CHANGED_TEXT));
         }
@@ -415,8 +425,8 @@ impl Engine {
             core.emit_thread_upsert(saved.clone());
             saved
         };
-        // Turns of the thread may start again (and fail: its copy was deleted).
-        drop(hold);
+        // Turns of those threads may start again (and fail: the copy was deleted).
+        drop(holds);
         if half_removed {
             return Err(invalid(NOT_DELETED_TEXT));
         }

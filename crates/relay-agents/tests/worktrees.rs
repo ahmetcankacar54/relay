@@ -29,7 +29,7 @@ use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
 use relay_agents::worktrees::{
     COPIES_FOLDER_TEXT, COPY_BUSY_TEXT, COPY_CHANGED_TEXT, COPY_DELETED_TEXT, COPY_MOVED_TEXT,
-    DESKTOP_ONLY_TEXT, FILTERS_TEXT, NO_COMMIT_TEXT, NO_COPY_TEXT, NOT_A_COMMIT_TEXT,
+    DESKTOP_ONLY_TEXT, FILTERS_TEXT, NESTED_TEXT, NO_COMMIT_TEXT, NO_COPY_TEXT, NOT_A_COMMIT_TEXT,
     NOT_A_REPOSITORY_TEXT, NOT_DELETED_TEXT, NOT_MADE_TEXT, PARTIAL_CLONE_TEXT, SUBMODULES_TEXT,
 };
 use relay_core::process_lock::LockBy;
@@ -1193,6 +1193,40 @@ fn an_inspection_says_what_deleting_the_copy_loses_and_its_fingerprint_holds_it(
     let kept = s.inspect(&lost.id).unwrap();
     assert_eq!(kept["lostCommits"], 0);
     assert_ne!(fingerprint(&kept), fingerprint(&detached));
+}
+
+#[test]
+fn a_copy_that_holds_another_repository_is_not_deleted() {
+    let s = Setup::new();
+    let (_, _, thread) = s.with_copy("app");
+    let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
+    let fingerprint = s.inspect(&thread.id).unwrap()["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inner = copy.join("vendor/lib");
+    std::fs::create_dir_all(&inner).unwrap();
+    s.git(&inner, &["init", "-q"]);
+    std::fs::write(inner.join("lib.txt"), "lib\n").unwrap();
+    s.git(&inner, &["add", "-A"]);
+    s.git(&inner, &["commit", "-q", "-m", "Not pushed"]);
+    refused(s.inspect(&thread.id), ApiCode::Invalid, NESTED_TEXT);
+    refused(
+        s.remove(&thread.id, &fingerprint),
+        ApiCode::Invalid,
+        NESTED_TEXT,
+    );
+    // Added to the copy's index, git's status says nothing of it.
+    s.git(&copy, &["add", "vendor/lib"]);
+    std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
+    refused(s.inspect(&thread.id), ApiCode::Invalid, NESTED_TEXT);
+    s.git(&copy, &["reset", "-q", "--hard"]);
+    assert_eq!(s.head(&inner).len(), 40);
+    assert!(!s.thread(&thread.id).worktree.unwrap().removed);
+    // Moved away, the copy can be deleted.
+    std::fs::rename(&inner, s.dir.path().join("lib")).unwrap();
+    std::fs::remove_dir(copy.join("vendor")).unwrap();
+    s.remove(&thread.id, &fingerprint).unwrap();
 }
 
 #[test]

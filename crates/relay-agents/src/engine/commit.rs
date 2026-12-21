@@ -3,15 +3,16 @@
 //! ([`Core::checked_thread_folder`]). All of it is the desktop's: a device is refused before
 //! anything else is checked.
 //!
-//! Nothing is staged or committed while anything may write in the folder ([`Core::commit_busy`]):
-//! for a thread with a live working copy, the thread itself; for a thread in its project's own
-//! folder, every thread without one of the project and of every project whose folder lies inside
-//! that folder (a package of a monorepo added as a project of its own). While a stage or a commit
-//! runs, no turn of those threads starts ([`Ending`], taken for each of them under the same lock
-//! that found them idle). The engine's lock is never held while git runs. Nothing is kept in the
-//! store and no event goes out: the page reads Changes again itself.
+//! Nothing is staged or committed while anything may write in the folder ([`Core::may_write`]):
+//! for a thread with a live working copy, the thread itself and every thread without one of a
+//! project whose folder lies inside the copy ([`Core::copy_writers`], which deleting and restoring
+//! a copy ask too); for a thread in its project's own folder, every thread without one of the
+//! project and of every project whose folder lies inside that folder (a package of a monorepo added
+//! as a project of its own) or holds it. While a stage or a commit runs, no turn of those threads
+//! starts ([`Ending`], taken for each of them under the same lock that found them idle). The
+//! engine's lock is never held while git runs. Nothing is kept in the store and no event goes out:
+//! the page reads Changes again itself.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::commit::{
@@ -66,48 +67,64 @@ fn has_live_copy(thread: &Thread) -> bool {
 }
 
 impl Core {
-    /// The threads that may write in `thread`'s folder: `thread` itself when it has a live
-    /// working copy; otherwise every thread without one of its project and of every project whose
-    /// folder lies inside its project's folder (resolved now, or where it resolved when added).
-    fn commit_writers(&self, thread: &Thread) -> Result<Vec<Thread>, EngineError> {
-        if has_live_copy(thread) {
-            return Ok(vec![thread.clone()]);
-        }
+    /// The threads without a live working copy of every project whose folder, resolved now or
+    /// where it resolved when added, is one `counts` takes.
+    fn threads_in(&self, counts: impl Fn(&Path) -> bool) -> Result<Vec<Thread>, EngineError> {
         let store = self.store()?;
-        let projects = store.projects().map_err(map_store_err)?;
-        let folder = projects
-            .iter()
-            .find(|project| project.id == thread.project_id)
-            .map(|project| resolved(Path::new(&project.path)));
-        let mut inside: HashSet<String> = HashSet::from([thread.project_id.clone()]);
-        if let Some(folder) = &folder {
-            for project in &projects {
-                let recorded = store
-                    .project_real_path(&project.id)
-                    .map_err(map_store_err)?
-                    .map(PathBuf::from);
-                let now = resolved(Path::new(&project.path));
-                if std::iter::once(now)
-                    .chain(recorded)
-                    .any(|at| at.starts_with(folder))
-                {
-                    inside.insert(project.id.clone());
-                }
+        let mut projects = Vec::new();
+        for project in store.projects().map_err(map_store_err)? {
+            let recorded = store
+                .project_real_path(&project.id)
+                .map_err(map_store_err)?;
+            if counts(&resolved(Path::new(&project.path)))
+                || recorded.is_some_and(|recorded| counts(Path::new(&recorded)))
+            {
+                projects.push(project.id);
             }
         }
         Ok(store
             .threads(true)
             .map_err(map_store_err)?
             .into_iter()
-            .filter(|other| inside.contains(&other.project_id) && !has_live_copy(other))
+            .filter(|other| projects.contains(&other.project_id) && !has_live_copy(other))
             .collect())
+    }
+
+    /// The threads that may write in the live working copy of `thread`: `thread` itself, and
+    /// every thread without a live copy of a project whose folder lies inside the copy.
+    pub(super) fn copy_writers(&self, thread: &Thread) -> Result<Vec<Thread>, EngineError> {
+        let mut writers = vec![thread.clone()];
+        let real = self
+            .store()?
+            .worktree_real_path(&thread.id)
+            .map_err(map_store_err)?;
+        if let Some(real) = real {
+            writers.extend(self.threads_in(|at| at.starts_with(&real))?);
+        }
+        Ok(writers)
+    }
+
+    /// The threads that may write in `thread`'s folder: [`Core::copy_writers`] when it has a live
+    /// working copy; otherwise every thread without one of its project and of every project whose
+    /// folder lies inside its project's folder or holds it.
+    fn commit_writers(&self, thread: &Thread) -> Result<Vec<Thread>, EngineError> {
+        if has_live_copy(thread) {
+            return self.copy_writers(thread);
+        }
+        let project = self
+            .store()?
+            .project(&thread.project_id)
+            .map_err(map_store_err)?
+            .ok_or(EngineError::NotFound)?;
+        let folder = resolved(Path::new(&project.path));
+        self.threads_in(|at| at.starts_with(&folder) || folder.starts_with(at))
     }
 
     /// Whether anything of `thread` may write in its folder now: a turn of it runs or stops, or
     /// its worker has not returned ([`Core::may_be_writing`]); `thread.stopCommands` ends its
     /// commands, or something else holds its turns back; it has background commands; or a
     /// restore point of it is being made.
-    fn commit_busy(&self, thread: &Thread) -> bool {
+    pub(super) fn may_write(&self, thread: &Thread) -> bool {
         self.may_be_writing(&thread.id)
             || self.commands.ending(&thread.id)
             || thread.background_commands > 0
@@ -120,7 +137,7 @@ impl Core {
     fn commit_asked(&self, caller: &Caller, thread_id: &str) -> Result<Asked, EngineError> {
         let thread = load_visible_thread(self, caller, thread_id)?;
         let writers = self.commit_writers(&thread)?;
-        if writers.iter().any(|writer| self.commit_busy(writer)) {
+        if writers.iter().any(|writer| self.may_write(writer)) {
             return Err(EngineError::Busy(COMMIT_BUSY_TEXT.to_owned()));
         }
         let folder = self

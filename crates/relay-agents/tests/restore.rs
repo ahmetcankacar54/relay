@@ -7,8 +7,12 @@
 //! the copy itself is as the test made it) steers:
 //! - `<copy>.slow-point`: `add -A` marks `<copy>.adding` and waits two seconds first;
 //! - `<copy>.fail-point`: `commit-tree` fails;
+//! - `<copy>.slow-write`: `checkout-index` marks `<copy>.writing` and waits a second first;
 //! - `<copy>.swap`: after `checkout-index`, the copy's folder `sub` is moved away and a link to
 //!   the folder the file names takes its place.
+//!
+//! This process's `HOME` is the tests' own too: its `.gitconfig` names an ignore file that lists
+//! `.env`.
 
 #![cfg(unix)]
 
@@ -31,9 +35,10 @@ use relay_agents::providers::fake::FakeProvider;
 use relay_agents::restore::{
     COMMITS_MADE_TEXT, CONFLICTS_TEXT, NO_POINT_TEXT, NO_WAY_BACK_TEXT, NOTHING_TO_UNDO_TEXT,
     PART_WAY_TEXT, POINT_DROPPED_TEXT, POINT_TOO_LARGE_TEXT, PointKind, PointState,
-    RESTORE_BUSY_TEXT, RESTORE_CHANGED_TEXT, RESTORE_DESKTOP_ONLY_TEXT, TYPE_CHANGED_TEXT,
+    RESTORE_BUSY_TEXT, RESTORE_CHANGED_TEXT, RESTORE_DESKTOP_ONLY_TEXT, RESTORE_WAITING_TEXT,
+    TYPE_CHANGED_TEXT,
 };
-use relay_agents::store::{RestorePoint, Store};
+use relay_agents::store::{Continuation, ContinueTarget, RestorePoint, Store};
 use relay_agents::worktrees::{COPY_BUSY_TEXT, COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
@@ -66,7 +71,9 @@ fn fake_git() -> &'static Path {
                  case \" $* \" in\n\
                  *\" add -A \"*) if [ -e \"$w.slow-point\" ]; then : > \"$w.adding\"; sleep 2; fi;;\n\
                  *\" commit-tree \"*) if [ -e \"$w.fail-point\" ]; then exit 1; fi;;\n\
-                 *\" checkout-index \"*) if [ -e \"$w.swap\" ]; then '{real}' \"$@\"; s=$?; \
+                 *\" checkout-index \"*) \
+                 if [ -e \"$w.slow-write\" ]; then : > \"$w.writing\"; sleep 1; fi\n\
+                 if [ -e \"$w.swap\" ]; then '{real}' \"$@\"; s=$?; \
                  mv \"$w/sub\" \"$w.sub-moved\"; ln -s \"$(cat \"$w.swap\")\" \"$w/sub\"; exit $s; fi;;\n\
                  esac\n\
                  exec '{real}' \"$@\"\n"
@@ -74,9 +81,21 @@ fn fake_git() -> &'static Path {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = bin.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("ignore"), ".env\n").unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\texcludesFile = ~/ignore\n",
+        )
+        .unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         // SAFETY: set once, before this test binary starts an engine or any child process.
-        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        }
         bin
     })
 }
@@ -1333,19 +1352,137 @@ fn a_restore_waits_while_a_message_of_the_session_waits() {
     refused(
         s.preview(&c.thread, Some(1)),
         ApiCode::Busy,
-        RESTORE_BUSY_TEXT,
+        RESTORE_WAITING_TEXT,
     );
     refused(
         s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap()),
         ApiCode::Busy,
-        RESTORE_BUSY_TEXT,
+        RESTORE_WAITING_TEXT,
     );
     s.call(
         "queue.remove",
         json!({ "threadId": c.thread, "messageId": queued[0].id }),
     )
     .unwrap();
+
+    // A message that goes out by itself later waits too.
+    let later = Continuation {
+        thread_id: c.thread.clone(),
+        at: i64::MAX,
+        by: None,
+        target: ContinueTarget::Retry(queued[0].id.clone()),
+        full: false,
+    };
+    let continues = |later: Option<&Continuation>| {
+        s.engine
+            .with_store(|store| store.set_continuation(&c.thread, later))
+            .unwrap();
+    };
+    continues(Some(&later));
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Busy,
+        RESTORE_WAITING_TEXT,
+    );
+    continues(None);
     s.restore(&c.thread, Some(1)).unwrap();
+    // The undo does not wait for it.
+    continues(Some(&later));
+    s.restore(&c.thread, None).unwrap();
+    assert_eq!(c.read("a.txt"), "two\n");
+}
+
+#[test]
+fn a_second_restore_keeps_the_way_back_to_before_the_first() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    s.turn(&c.thread, || c.write("a.txt", "three\n"));
+    c.write("mine.txt", "written by hand\n");
+    let before = (Setup::files(&c), s.status(&c));
+    s.restore(&c.thread, Some(2)).unwrap();
+    assert_eq!(c.read("a.txt"), "two\n");
+    let thread = s.restore(&c.thread, Some(1)).unwrap();
+    assert_eq!(thread.restore.unwrap().turn, 1);
+    assert_eq!(c.read("a.txt"), "one\n");
+
+    let thread = s.restore(&c.thread, None).unwrap();
+    assert_eq!((Setup::files(&c), s.status(&c)), before);
+    assert_eq!(thread.restore, None);
+}
+
+#[test]
+fn a_restore_is_on_record_as_part_way_before_it_changes_the_copy() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || c.write("a.txt", "two\n"));
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    std::fs::write(c.marker("slow-write"), "").unwrap();
+    std::thread::scope(|scope| {
+        let applying =
+            scope.spawn(|| s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap()));
+        s.wait_until("git writing the files", || c.marker("writing").exists());
+        // Relay ending here would find this when it starts again, with the recovery point.
+        assert_eq!(c.read("a.txt"), "two\n");
+        let restore = s.thread(&c.thread).restore.unwrap();
+        assert_eq!((restore.turn, restore.partial), (1, true));
+        assert!(
+            s.refs(&c.folder, &c.thread)
+                .contains(&"recovery".to_owned())
+        );
+        let done = applying.join().unwrap().unwrap().restore.unwrap();
+        assert_eq!((done.turn, done.partial), (1, false));
+    });
+}
+
+#[test]
+fn what_the_owner_s_git_ignores_is_in_no_point_and_no_restore_touches_it() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || {
+        c.write("a.txt", "two\n");
+        // Made during the turn: a restore that counted it would delete it.
+        c.write(".env", "TOKEN=made-up\n");
+    });
+    let points = s.points(&c.thread);
+    let end = point(&points, 1, PointKind::End).unwrap().commit.clone();
+    let held = s.git(&c.folder, &["ls-tree", "-r", "--name-only", &end.unwrap()]);
+    assert!(!held.lines().any(|path| path == ".env"), "{held}");
+    let preview = s.preview(&c.thread, Some(1)).unwrap();
+    assert_eq!(
+        Setup::listed(&preview),
+        [("a.txt".to_owned(), "changed".to_owned(), false)]
+    );
+    s.restore(&c.thread, Some(1)).unwrap();
+    assert_eq!(c.read(".env"), "TOKEN=made-up\n");
+    // Counted as ignored where the copy is looked at before it is deleted.
+    let found = s
+        .call("worktree.inspect", json!({ "threadId": c.thread }))
+        .unwrap();
+    assert_eq!(found["worktree"]["ignored"], 1);
+    assert_eq!(found["worktree"]["changed"], 0);
+}
+
+#[test]
+fn a_repository_made_in_the_copy_during_a_turn_stops_its_restore() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    s.turn(&c.thread, || {
+        c.write("a.txt", "two\n");
+        c.write("vendor/lib/lib.txt", "lib\n");
+        let inner = c.path("vendor/lib");
+        s.git(&inner, &["init", "-q"]);
+        s.git(&inner, &["add", "-A"]);
+        s.git(&inner, &["commit", "-q", "-m", "Cloned"]);
+    });
+    refused(
+        s.preview(&c.thread, Some(1)),
+        ApiCode::Invalid,
+        TYPE_CHANGED_TEXT,
+    );
+    assert_eq!(c.read("a.txt"), "two\n");
+    assert_eq!(c.read("vendor/lib/lib.txt"), "lib\n");
+    assert_eq!(s.refs(&c.folder, &c.thread), ["1/end", "1/start"]);
 }
 
 #[test]

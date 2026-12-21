@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::delegate::find_executable;
-use crate::env::Env;
+use crate::env::{Env, env_get};
 use crate::providers::provider_env;
 
 /// How much of a folder's changes one answer carries.
@@ -244,6 +244,9 @@ enum Gate {
 const GIT_KEEP: &[&str] = &[
     "PATH",
     "HOME",
+    // Where git's default ignore file is when it is not in `HOME`; no configuration is read from it
+    // (`GIT_CONFIG_GLOBAL`).
+    "XDG_CONFIG_HOME",
     "USER",
     "LOGNAME",
     "LANG",
@@ -260,7 +263,8 @@ const GIT_KEEP: &[&str] = &[
 /// The environment git runs with: the providers' child rule (the usual folders before the
 /// inherited `PATH`), of that only [`GIT_KEEP`] and the `LC_*` settings, and no system or global
 /// configuration, so no filter, alias, credential or other helper of the owner's runs either.
-/// `HOME` is left as it is.
+/// `HOME` is left as it is; on Windows, where it is usually not set, it is what the owner's git
+/// makes of it ([`windows_home`]).
 pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
     let mut out: Env = provider_env(env, exe)
         .into_iter()
@@ -269,6 +273,12 @@ pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
             GIT_KEEP.contains(&key.as_str()) || key.starts_with("LC_")
         })
         .collect();
+    if cfg!(windows)
+        && env_get(&out, "HOME").is_none()
+        && let Some(home) = windows_home(env, |home| Path::new(home).is_dir())
+    {
+        out.insert("HOME".to_owned(), home);
+    }
     for (key, value) in [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -280,10 +290,24 @@ pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
         // No transport at all, on any git version: a list that names no protocol. It overrides
         // every `protocol.allow` and `protocol.<name>.allow`, a repository's own included.
         ("GIT_ALLOW_PROTOCOL", ""),
+        // An object is read as it is stored, as a commit records it: a replacement under
+        // `refs/replace/` would show other content than what is committed.
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
     ] {
         out.insert(key.to_owned(), value.to_owned());
     }
     out
+}
+
+/// The `HOME` Git for Windows gives itself when none is set: `HOMEDRIVE` and `HOMEPATH` together
+/// when that is a folder (`is_dir`), else `USERPROFILE`.
+fn windows_home(env: &Env, is_dir: impl Fn(&str) -> bool) -> Option<String> {
+    let set = |name: &str| env_get(env, name).filter(|value| !value.is_empty());
+    set("HOMEDRIVE")
+        .zip(set("HOMEPATH"))
+        .map(|(drive, path)| format!("{drive}{path}"))
+        .filter(|home| is_dir(home))
+        .or_else(|| set("USERPROFILE").map(str::to_owned))
 }
 
 /// A setting in the repository's own configuration that makes git run something, or reach for
@@ -867,6 +891,23 @@ mod tests {
         assert_eq!(built["GIT_OPTIONAL_LOCKS"], "0");
         assert_eq!(built["GIT_TERMINAL_PROMPT"], "0");
         assert_eq!(built["GIT_ALLOW_PROTOCOL"], "");
+        assert_eq!(built["GIT_NO_REPLACE_OBJECTS"], "1");
+    }
+
+    #[test]
+    fn windows_home_is_the_home_drive_s_folder_or_else_the_profile() {
+        let mut env = Env::from([
+            ("HOMEDRIVE".to_owned(), "H:".to_owned()),
+            ("HOMEPATH".to_owned(), r"\home\me".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\me".to_owned()),
+        ]);
+        let home = |env: &Env, there: bool| windows_home(env, |_| there);
+        assert_eq!(home(&env, true).as_deref(), Some(r"H:\home\me"));
+        assert_eq!(home(&env, false).as_deref(), Some(r"C:\Users\me"));
+        env.remove("HOMEPATH");
+        assert_eq!(home(&env, true).as_deref(), Some(r"C:\Users\me"));
+        env.remove("USERPROFILE");
+        assert_eq!(home(&env, true), None);
     }
 
     #[cfg(unix)]
