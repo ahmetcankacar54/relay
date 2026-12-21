@@ -977,6 +977,8 @@ fn cap_diffs(diffs: &mut [FileDiff]) -> bool {
         let whole_lines = head.rfind('\n').map_or(0, |end| end + 1);
         diff.patch.truncate(whole_lines);
         room -= diff.patch.len();
+        // What is left of the patch is not the whole change.
+        diff.exact = false;
         cut = true;
     }
     cut

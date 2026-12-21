@@ -32,6 +32,7 @@ const MAX_METHOD_LEN: usize = 64;
 const MAX_LINK_LEN: usize = 2048;
 /// A project id is the engine's (32 hexadecimal characters); anything longer names no project.
 const MAX_PROJECT_ID_LEN: usize = 64;
+const FOLDER_NOT_OPENED: &str = "Relay could not open the project folder.";
 const TERMINAL_NOT_OPENED: &str = "Relay could not open Terminal.";
 const TERMINAL_MAC_ONLY: &str = "Terminal can open the folder only on macOS.";
 /// What Terminal's shells get from Relay's environment, when it is set.
@@ -208,7 +209,10 @@ fn sessions_open_folder(call: &Call) -> IpcResult {
     let folder =
         crate::services::sessions::session_folder(&target.project_id, target.thread_id.as_deref())?;
     match folder_action(folder, target.app, |key| std::env::var_os(key)) {
-        FolderAction::Reveal(folder) => STATE.shell().show_item_in_folder(&folder),
+        FolderAction::Reveal(folder) => STATE
+            .shell()
+            .show_item_in_folder(&folder)
+            .map_err(|_| FOLDER_NOT_OPENED.to_owned())?,
         FolderAction::Terminal(mut command) => {
             let opened = command.status().is_ok_and(|status| status.success());
             if !opened {

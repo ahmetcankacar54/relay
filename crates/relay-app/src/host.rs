@@ -210,8 +210,11 @@ impl Shell for TauriShell {
             .map_err(|e| e.to_string())
     }
 
-    fn show_item_in_folder(&self, path: &Path) {
-        let _ = self.app.opener().reveal_item_in_dir(path);
+    fn show_item_in_folder(&self, path: &Path) -> Result<(), String> {
+        self.app
+            .opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| e.to_string())
     }
 
     /// The platform's own notices, whose click opens `action` (crate::notify); the plugin's,

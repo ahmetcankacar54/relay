@@ -216,6 +216,7 @@ fn samples() -> WireSamples {
         patch: "@@ -1,1 +1,2 @@\n pub mod model;\n+pub mod store;\n".to_string(),
         added: 1,
         removed: 0,
+        exact: false,
     };
     let plan_entry = PlanEntry {
         text: "Write wire fixture".to_string(),
@@ -305,6 +306,7 @@ fn samples() -> WireSamples {
                 patch: "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,2 @@\n [package]\n-version = \"0.1.0\"\n\\ Ends with a line break\n+version = \"0.2.0\"\n\\ Ends with a line break\n".to_string(),
                 added: 1,
                 removed: 1,
+                exact: false,
             }],
             options: vec![ApprovalOption {
                 id: "opt-session".to_string(),

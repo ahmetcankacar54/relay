@@ -28,7 +28,7 @@ fn show_diagnostics(_call: &Call) -> IpcResult {
     for name in ["draft-events.json", "usage-issues.json"] {
         let file = folder.join(name);
         if std::fs::metadata(&file).is_ok_and(|stat| stat.is_file()) {
-            STATE.shell().show_item_in_folder(&file);
+            let _ = STATE.shell().show_item_in_folder(&file);
             return done();
         }
     }

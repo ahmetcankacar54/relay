@@ -48,7 +48,8 @@ fn process_alive(pid: &str) -> bool {
 /// `turn/interrupt` does not end them, `thread/backgroundTerminals/clean` does, and so does a
 /// SIGTERM to the server (a SIGKILL would leave them behind). Each one's PID is appended to
 /// `bg.pids` in the log's folder. A `clean-mode` file there makes the clean `refuse` (and the
-/// list), `hang`, or `refuse-clean` alone, or the list alone (`refuse-list`);
+/// list), `hang`, or `refuse-clean` alone, or the list alone (`refuse-list`), or answers the list
+/// as a Codex that does not know it (`no-list`);
 /// a `release` file there completes the turns that `hold` keeps open.
 const STANDIN_SERVER: &str = r#"#!/usr/bin/env python3
 import json
@@ -231,6 +232,9 @@ while True:
         continue
 
     if method == "thread/backgroundTerminals/list":
+        if clean_mode() == "no-list":
+            send({"id": req_id, "error": {"code": -32600, "message": "Invalid request: unknown variant `thread/backgroundTerminals/list`, expected one of `initialize`, `thread/start`"}})
+            continue
         if clean_mode() in ("refuse", "refuse-list"):
             send({"id": req_id, "error": {"code": -32600, "message": "thread/backgroundTerminals/list requires experimentalApi capability"}})
             continue
@@ -428,9 +432,20 @@ while True:
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
         elif scenario == "file-diff":
-            patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n-old line\n+new line 1\n+new line 2\n"
+            patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n-old line\n+new line 1\n+new line 2\n"
             send({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {"type": "fileChange", "id": "fc-1", "status": "inProgress", "changes": [{"path": "src/lib.rs", "kind": {"type": "update", "move_path": None}, "diff": patch}]}}})
             send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "fileChange", "id": "fc-1", "status": "completed", "changes": [{"path": "src/lib.rs", "kind": {"type": "update", "move_path": None}, "diff": patch}]}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
+
+        elif scenario == "file-kinds":
+            hunk = "@@ -10,1 +10,1 @@\n-old\n+new\n"
+            changes = [
+                {"path": "made.txt", "kind": {"type": "add"}, "diff": "one\n+two"},
+                {"path": "gone.txt", "kind": {"type": "delete"}, "diff": "last\n"},
+                {"path": "kept.txt", "kind": {"type": "update", "move_path": None}, "diff": hunk},
+                {"path": "moved.txt", "kind": {"type": "update", "move_path": "to.txt"}, "diff": hunk},
+            ]
+            send({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {"type": "fileChange", "id": "fc-kinds", "status": "completed", "changes": changes}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}}})
 
         elif scenario == "question":
@@ -1378,9 +1393,10 @@ fn file_change_with_diff_question_plan_permissions_and_tools_variety() {
             ItemStatus::Completed
         ) if k == "fc-1" && diffs == &vec![FileDiff {
             path: "src/lib.rs".to_owned(),
-            patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n-old line\n+new line 1\n+new line 2\n".to_owned(),
+            patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n-old line\n+new line 1\n+new line 2\n".to_owned(),
             added: 2,
             removed: 1,
+            exact: true,
         }]
     )));
 
@@ -1673,12 +1689,14 @@ fn a_file_change_approval_carries_the_changes_as_diffs_and_nothing_unknown_is_as
                 patch: "@@ -1,2 +1,2 @@\n fn main() {\n-    old();\n+    new();\n".to_owned(),
                 added: 1,
                 removed: 1,
+                exact: false,
             },
             FileDiff {
                 path: "notes/new.txt".to_owned(),
                 patch: "--- /dev/null\n+++ b/notes/new.txt\n@@ -0,0 +1,2 @@\n+first\n+second\n\\ No newline at end of file\n".to_owned(),
                 added: 2,
                 removed: 0,
+                exact: false,
             },
         ]
     );
@@ -2018,6 +2036,7 @@ fn failed_turn_with_usage_limit_and_signed_out_and_stop_cancels_approval() {
                     .to_owned(),
             added: 1,
             removed: 0,
+            exact: false,
         }]
     );
     let sent = h.sent();
@@ -4056,4 +4075,159 @@ fn a_thread_shows_the_commands_its_turn_left_and_stop_commands_ends_them() {
         |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.state == ThreadState::Idle && t.turn == 3),
     );
     engine.shutdown();
+}
+
+/// Codex sends a new or deleted file as its whole text: the timeline gets a real diff of it. Only
+/// a diff that gives the file back when reversed is exact, so a move's is not.
+#[test]
+fn file_changes_become_diffs_that_say_whether_they_are_exact() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.request("file-kinds", None, AccessMode::Edit),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let diffs = sink
+        .recorded()
+        .into_iter()
+        .find_map(|e| match e {
+            Recorded::Updated(k, ItemKind::ToolCall { diffs, .. }, _) if k == "fc-kinds" => {
+                Some(diffs)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let hunk = "@@ -10,1 +10,1 @@\n-old\n+new\n";
+    let seen: Vec<(&str, u32, u32, bool)> = diffs
+        .iter()
+        .map(|d| (d.patch.as_str(), d.added, d.removed, d.exact))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                "--- /dev/null\n+++ b/made.txt\n@@ -0,0 +1,2 @@\n+one\n++two\n\\ No newline at end of file\n",
+                2,
+                0,
+                true
+            ),
+            (
+                "--- a/gone.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-last\n",
+                0,
+                1,
+                true
+            ),
+            (hunk, 1, 1, true),
+            (hunk, 1, 1, false),
+        ]
+    );
+    provider.shutdown();
+}
+
+/// Runs a `hold` turn of another thread on `provider`'s server until it is released; its end
+/// comes on the returned channel, with its native id.
+fn hold_another_turn(
+    h: &Harness,
+    provider: &Arc<CodexProvider>,
+) -> std::sync::mpsc::Receiver<(TurnEnd, String)> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let held_tx = Mutex::new(held_tx);
+    let mut sink = RecordingSink::new();
+    sink.on_event = Some(Box::new(move |rec| {
+        if matches!(rec, Recorded::Append(_, AppendField::Text, c) if c == "holding") {
+            let _ = held_tx.lock().unwrap().send(());
+        }
+    }));
+    let request = h.request("hold", None, AccessMode::Read);
+    let provider = Arc::clone(provider);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let end = provider.run_turn(&request, &sink, &Stop::new());
+        let _ = done_tx.send((end, native_of(&sink)));
+    });
+    held_rx
+        .recv_timeout(WAIT)
+        .expect("the other turn never ran");
+    done_rx
+}
+
+/// A removed thread whose clean is refused while another turn runs is not forgotten: its command
+/// ends when that turn ends, or with the server once nothing else is on it.
+#[test]
+fn a_removed_threads_commands_end_once_the_other_turn_does() {
+    for still_refused in [false, true] {
+        let h = Harness::new();
+        let _reap = Reaper(&h);
+        let provider = Arc::new(h.provider());
+        let sink = RecordingSink::new();
+        assert_eq!(
+            provider.run_turn(
+                &h.request("leave-cmd", None, AccessMode::Read),
+                &sink,
+                &Stop::new()
+            ),
+            TurnEnd::Completed
+        );
+        let bg = h.bg_pids()[0].clone();
+        let other = hold_another_turn(&h, &provider);
+
+        h.set_clean_mode("refuse-clean");
+        provider.forget_thread(&native_of(&sink));
+        assert!(process_alive(&bg));
+        let server = h.pids()[0].clone();
+        assert!(process_alive(&server), "the other turn still runs on it");
+
+        if !still_refused {
+            h.set_clean_mode("");
+        }
+        h.release_held();
+        let (end, other_native) = other.recv_timeout(WAIT).unwrap();
+        assert_eq!(end, TurnEnd::Completed);
+        if still_refused {
+            // The engine reads what the other turn left: none, so the server may close.
+            assert!(process_alive(&bg));
+            assert_eq!(
+                provider.background_commands(&other_native),
+                Some(Vec::new())
+            );
+            wait_for("the server to end", Duration::from_secs(5), || {
+                !process_alive(&server)
+            });
+        }
+        wait_for("the command to end", Duration::from_secs(5), || {
+            !process_alive(&bg)
+        });
+        assert_eq!(process_alive(&server), !still_refused);
+        provider.shutdown();
+    }
+}
+
+/// A Codex without the list method lists nothing, and is asked only once; an answer that does not
+/// come, or another refusal, still says nothing.
+#[test]
+fn a_codex_that_does_not_know_the_list_method_lists_none() {
+    let h = Harness::new();
+    let _reap = Reaper(&h);
+    let provider = h.provider();
+    let sink = RecordingSink::new();
+    provider.run_turn(
+        &h.request("leave-cmd", None, AccessMode::Read),
+        &sink,
+        &Stop::new(),
+    );
+    let native = native_of(&sink);
+    h.set_clean_mode("refuse-list");
+    assert_eq!(provider.background_commands(&native), None);
+    h.set_clean_mode("no-list");
+    assert_eq!(provider.background_commands(&native), Some(Vec::new()));
+    let asked = h.lists().len();
+    assert_eq!(provider.background_commands(&native), Some(Vec::new()));
+    assert_eq!(h.lists().len(), asked);
+    provider.shutdown();
 }

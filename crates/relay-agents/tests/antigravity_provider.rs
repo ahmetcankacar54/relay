@@ -1351,12 +1351,14 @@ fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_ask
                 patch: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,3 @@\n-fn a() {}\n\\ Ends with a line break\n+fn a() {\n+    b();\n+}\n\\ Ends with a line break\n".to_owned(),
                 added: 3,
                 removed: 1,
+                exact: false,
             },
             FileDiff {
                 path: "notes.txt".to_owned(),
                 patch: "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+hello\r\n+world\n\\ No newline at end of file\n".to_owned(),
                 added: 2,
                 removed: 0,
+                exact: false,
             },
         ]
     );

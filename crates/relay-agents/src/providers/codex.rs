@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,7 +28,7 @@ use crate::provider::{
     ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider, ProviderEvent,
     Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
-use crate::providers::diff::{TextKind, exact_file_diff};
+use crate::providers::diff::{TextKind, exact_file_diff, whole_file_diff};
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError, stop_cuts_writes};
 use crate::providers::{HeldBytes, push_kept};
 
@@ -165,6 +165,11 @@ struct SessionInner {
     /// By thread, how many commands it left running on this server as last listed completely
     /// (0 once a clean of them was done). A thread not here was never listed.
     commands_read: Mutex<HashMap<String, usize>>,
+    /// Removed threads whose commands are not known to be ended yet
+    /// ([`CodexProvider::end_removed`]).
+    to_end: Mutex<HashSet<String>>,
+    /// The server does not know [`LIST_METHOD`], so it can never list a thread's commands.
+    cannot_list: AtomicBool,
 }
 
 /// The turn registered for each thread of one server: at most one, from before its `turn/start`
@@ -237,6 +242,10 @@ impl SessionInner {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn to_end(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.to_end.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Thread `id` has `count` commands left running on this server, as listed or cleaned now.
     fn commands_were(&self, id: &str, count: usize) {
         self.commands_read
@@ -247,7 +256,7 @@ impl SessionInner {
 
     /// Whether work of another thread than `thread_id` may still go on on this server: a turn
     /// beyond the caller's `own`, or a thread it holds that left commands running as last listed
-    /// (one never listed may have some).
+    /// (one never listed may have some). A removed thread whose commands are to end is no work.
     fn others_busy(&self, thread_id: &str, own: usize) -> bool {
         if self.running().count > own {
             return true;
@@ -257,10 +266,11 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let to_end = self.to_end().clone();
         let read = self.commands_read.lock().unwrap_or_else(|e| e.into_inner());
         loaded
             .iter()
-            .filter(|id| id.as_str() != thread_id)
+            .filter(|id| id.as_str() != thread_id && !to_end.contains(*id))
             .any(|id| read.get(id).is_none_or(|count| *count > 0))
     }
 }
@@ -404,6 +414,8 @@ impl ServerSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(thread_id);
+            // A removed session brought back to Relay keeps what it runs from now on.
+            self.inner.to_end().remove(thread_id);
         }
         registered
     }
@@ -850,6 +862,8 @@ impl CodexProvider {
             turns: Arc::default(),
             running: Mutex::new(RunningTurns::default()),
             commands_read: Mutex::new(HashMap::new()),
+            to_end: Mutex::default(),
+            cannot_list: AtomicBool::new(false),
         });
 
         let dispatch_inner = Arc::clone(&inner);
@@ -1166,6 +1180,34 @@ impl CodexProvider {
         ended
     }
 
+    /// Ends the commands of the removed threads that still wait for it on the running server. Where
+    /// a clean fails, the server is closed when no other work goes on on it, else the thread waits
+    /// for the next call: when a turn ends, and when the engine reads a thread's commands.
+    fn end_removed(&self) {
+        let server = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.server.clone()
+        };
+        let Some(server) = server else {
+            return;
+        };
+        let waiting = server.inner.to_end().clone();
+        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
+        for native_id in waiting {
+            match self.clean_terminals(&server, &native_id, deadline) {
+                Cleaned::Done => {
+                    server.inner.to_end().remove(&native_id);
+                }
+                Cleaned::ServerGone => return self.reset_server(&server),
+                Cleaned::Failed => {
+                    if self.close_if_alone(&server, &native_id, 0) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn shutting_down(&self) -> bool {
         self.shared
             .state
@@ -1442,6 +1484,8 @@ impl Provider for CodexProvider {
         if stop.is_set() {
             return TurnEnd::Interrupted;
         }
+        // Dropped last, once the turn no longer counts as running on its server.
+        let _removed = EndRemoved(self);
         // Every write this turn makes to the app server stops waiting at Stop.
         let _writes = stop_cuts_writes(stop);
 
@@ -1664,26 +1708,32 @@ impl Provider for CodexProvider {
         ending.end
     }
 
-    /// Ends the commands a removed thread left running, so nothing it started outlives it: on the
-    /// running server and on every server taken out of use whose turns still run.
+    /// Ends the commands a removed thread left running, so nothing it started outlives it. When
+    /// they cannot be ended now because other work goes on on the server, they are tried again
+    /// when a turn ends there and whenever a thread's commands are read
+    /// ([`CodexProvider::end_removed`]).
     fn forget_thread(&self, native_id: &str) {
-        // Nobody is left to tell when they could not be ended.
-        let _ = self.end_commands(native_id);
+        for server in self.servers_holding(native_id) {
+            server.inner.to_end().insert(native_id.to_owned());
+        }
+        self.end_removed();
     }
 
     /// The commands thread `native_id` left running on the server that holds it. Asking is not
     /// counted as use of a server: the idle limit still closes it, which ends its commands, as
-    /// before. `None` when the server could not list them completely (it refuses the method, or
-    /// does not answer every page within [`LIST_TIMEOUT`]); without a server that holds the
-    /// thread, nothing of it runs.
+    /// before. `None` when the server could not list them completely (it refuses the request, or
+    /// does not answer every page within [`LIST_TIMEOUT`]); none from a server that does not know
+    /// the method; without a server that holds the thread, nothing of it runs. Removed threads
+    /// whose commands could not be ended are tried again here.
     fn background_commands(&self, native_id: &str) -> Option<Vec<BackgroundCommand>> {
         let servers = self.servers_holding(native_id);
         let deadline = Instant::now() + LIST_TIMEOUT;
-        let mut out = Vec::new();
-        for server in servers {
-            out.extend(list_terminals(&server, native_id, deadline)?);
-        }
-        Some(out)
+        let listed = servers
+            .iter()
+            .map(|server| list_terminals(server, native_id, deadline))
+            .collect::<Option<Vec<_>>>();
+        self.end_removed();
+        listed.map(|lists| lists.into_iter().flatten().collect())
     }
 
     /// Codex keeps the commands a turn started running on its server between turns.
@@ -1880,14 +1930,35 @@ struct TurnEnding {
     clean_by: Option<Instant>,
 }
 
+/// Ends the commands of removed threads ([`CodexProvider::end_removed`]) when dropped.
+struct EndRemoved<'a>(&'a CodexProvider);
+
+impl Drop for EndRemoved<'_> {
+    fn drop(&mut self) {
+        self.0.end_removed();
+    }
+}
+
+/// Whether `err` says that the server has no method `method`: JSON-RPC's own code, or Codex's
+/// answer to a request it cannot read (code -32600, "Invalid request: unknown variant `<method>`,
+/// expected one of ...").
+fn unknown_method(err: &RpcError, method: &str) -> bool {
+    matches!(err, RpcError::Server { code, message, .. }
+        if *code == -32601 || message.contains(&format!("unknown variant `{method}`")))
+}
+
 /// The commands thread `thread_id` left running on `server`, all pages of them, asked until
 /// `deadline`; kept on the server as last listed. `None` when the server refuses the request,
-/// closes or does not answer in time, on any page: only a complete listing counts.
+/// closes or does not answer in time, on any page: only a complete listing counts. A server that
+/// does not know the method is not asked again: it lists none.
 fn list_terminals(
     server: &Arc<ServerSession>,
     thread_id: &str,
     deadline: Instant,
 ) -> Option<Vec<BackgroundCommand>> {
+    if server.inner.cannot_list.load(Ordering::Relaxed) {
+        return Some(Vec::new());
+    }
     let mut out = Vec::new();
     let mut cursor = Value::Null;
     let mut complete = false;
@@ -1901,8 +1972,13 @@ fn list_terminals(
             return None;
         }
         let answer = request_in_background(&server.inner, LIST_METHOD, params, left);
-        let Ok(Ok(result)) = answer.recv_timeout(left) else {
-            return None;
+        let result = match answer.recv_timeout(left) {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) if unknown_method(&err, LIST_METHOD) => {
+                server.inner.cannot_list.store(true, Ordering::Relaxed);
+                return Some(Vec::new());
+            }
+            _ => return None,
         };
         out.extend(
             result["data"]
@@ -2693,16 +2769,31 @@ impl TurnState {
                 let mut paths = Vec::new();
                 for change in item["changes"].as_array().into_iter().flatten() {
                     let path = change["path"].as_str().unwrap_or_default().to_owned();
-                    let patch = change["diff"].as_str().unwrap_or_default().to_owned();
-                    let (added, removed) = count_diff_lines(&patch);
+                    let text = change["diff"].as_str().unwrap_or_default();
                     if !path.is_empty() {
                         paths.push(path.clone());
                     }
-                    diffs.push(FileDiff {
-                        path,
-                        patch,
-                        added,
-                        removed,
+                    let kind = &change["kind"];
+                    diffs.push(match kind["type"].as_str() {
+                        // A new or deleted file comes as its whole text.
+                        Some("add") => whole_file_diff(&path, None, Some(text)),
+                        Some("delete") => whole_file_diff(&path, Some(text), None),
+                        known => {
+                            let (added, removed) = count_diff_lines(text);
+                            // A moved file is not given back by its patch, and a patch that is
+                            // not a whole one of this file cannot be reversed.
+                            let moved = kind["move_path"].as_str().is_some_and(|p| !p.is_empty());
+                            let exact = known == Some("update")
+                                && !moved
+                                && patch_of_file(text, &path, &Value::Null);
+                            FileDiff {
+                                path,
+                                patch: text.to_owned(),
+                                added,
+                                removed,
+                                exact,
+                            }
+                        }
                     });
                 }
                 // An approval waiting for this item is withdrawn when the item ends or its
@@ -3363,6 +3454,7 @@ fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
                     patch: text.to_owned(),
                     added,
                     removed,
+                    exact: false,
                 }
             }
             _ => return None,

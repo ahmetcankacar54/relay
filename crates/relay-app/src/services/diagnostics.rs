@@ -111,6 +111,7 @@ pub fn export_diagnostics(app: &AppHandle) -> Result<bool, String> {
         at_ms: Some(at),
     });
     crate::services::backup::write_private(&file_path, &zip).map_err(|e| e.to_string())?;
-    STATE.shell().show_item_in_folder(&file_path);
+    // The file is saved either way.
+    let _ = STATE.shell().show_item_in_folder(&file_path);
     Ok(true)
 }

@@ -307,6 +307,31 @@ elif scenario == "all-tools":
     })
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "All done", "session_id": "sess-tools"})
 
+elif scenario == "file-writes":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-writes"})
+    calls = [
+        ("w_new", "Write", {"file_path": "made.txt", "content": "one\ntwo"}),
+        ("w_old", "Write", {"file_path": "there.txt", "content": "after\n"}),
+        ("e_new", "Edit", {"file_path": "made-by-edit.txt", "old_string": "", "new_string": "x\n"}),
+        ("e_empty", "Edit", {"file_path": "empty.txt", "old_string": "", "new_string": "x\n"}),
+        ("e_mid", "Edit", {"file_path": "there.txt", "old_string": "mid\n", "new_string": "MID\n"}),
+        ("m_new", "MultiEdit", {"file_path": "made-by-multi.txt", "edits": [{"old_string": "", "new_string": "x\n"}]}),
+        ("m_two", "MultiEdit", {"file_path": "made-by-two.txt", "edits": [{"old_string": "", "new_string": "x\n"}, {"old_string": "x", "new_string": "y"}]}),
+    ]
+    message = {"type": "assistant", "message": {"id": "msg_w1", "role": "assistant", "content": [
+        {"type": "tool_use", "id": tid, "name": name, "input": tool_input} for tid, name, tool_input in calls
+    ]}}
+    emit(message)
+    # The calls ran, and the same message comes again: the files are there by now.
+    time.sleep(0.5)
+    for made in ("made.txt", "made-by-edit.txt", "made-by-multi.txt", "made-by-two.txt"):
+        open(made, "w").close()
+    emit(message)
+    emit({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": "ok", "is_error": False} for tid, _, _ in calls
+    ]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "Done", "session_id": "sess-writes"})
+
 elif scenario == "todo-plan":
     emit({"type": "system", "subtype": "init", "session_id": "sess-plan"})
     emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_p1", "role": "assistant", "content": []}}})
@@ -1544,6 +1569,7 @@ fn a_file_tool_is_asked_with_exact_diffs_and_an_input_too_long_to_show_is_refuse
             patch: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-a\n\\ Ends with a line break\n+b\n".to_owned(),
             added: 1,
             removed: 1,
+            exact: false,
         }]
     );
 
@@ -2986,5 +3012,53 @@ fn live_claude_read_turn() {
             Recorded::Updated { kind: ItemKind::AssistantMessage { text, .. }, .. } if !text.trim().is_empty()
         )),
         "expected an assistant message: {events:#?}"
+    );
+}
+
+/// Only a call that makes a file has an exact diff: what a `Write` replaces and where an edit's
+/// text sits are not known. A file that was there is never shown as new.
+#[test]
+fn only_a_file_a_call_makes_has_an_exact_diff() {
+    let h = Harness::new();
+    std::fs::write(h.project.join("there.txt"), "before\nmid\n").unwrap();
+    std::fs::write(h.project.join("empty.txt"), "").unwrap();
+    let provider = h.provider();
+    let sink = CollectingSink::new();
+    assert_eq!(
+        provider.run_turn(
+            &h.turn_request("file-writes", AccessMode::Edit, None),
+            &sink,
+            &Stop::new()
+        ),
+        TurnEnd::Completed
+    );
+    let seen: Vec<(String, String, bool)> = sink
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Recorded::Updated {
+                kind: ItemKind::ToolCall { diffs, .. },
+                status: ItemStatus::Completed,
+                ..
+            } => {
+                let diff = diffs.into_iter().next().unwrap();
+                let old = diff.patch.lines().next().unwrap().to_owned();
+                Some((diff.path, old, diff.exact))
+            }
+            _ => None,
+        })
+        .collect();
+    let row = |path: &str, old: &str, exact: bool| (path.to_owned(), old.to_owned(), exact);
+    assert_eq!(
+        seen,
+        [
+            row("made.txt", "--- /dev/null", true),
+            row("there.txt", "--- a/there.txt", false),
+            row("made-by-edit.txt", "--- /dev/null", true),
+            row("empty.txt", "--- a/empty.txt", false),
+            row("there.txt", "--- a/there.txt", false),
+            row("made-by-multi.txt", "--- /dev/null", true),
+            row("made-by-two.txt", "--- a/made-by-two.txt", false),
+        ]
     );
 }
