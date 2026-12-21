@@ -13,13 +13,14 @@ import {
   useThreadComments,
 } from "../lib/comment-store";
 import {
+  anchoredComments,
   messageWithComments,
   sendLength,
   type DiffComment,
 } from "../lib/comments";
 import { MAX_DRAFT_CHARS } from "../lib/drafts";
 import { wholeNumber } from "../lib/images";
-import type { SessionsStore } from "../store";
+import { useSessions, type SessionsStore } from "../store";
 
 /** What Send makes of the owner's text with the comments that wait. */
 export type ComposedMessage =
@@ -57,7 +58,14 @@ export function useComposerComments({
   /** Sends the composer's message (as Send does). */
   send: () => void;
 }) {
-  const comments = useThreadComments(threadId);
+  const stored = useThreadComments(threadId);
+  const changes = useSessions((s) =>
+    threadId ? s.changes[threadId]?.result : undefined,
+  );
+  const comments = useMemo(
+    () => anchoredComments(stored, changes),
+    [stored, changes],
+  );
   const [asking, setAsking] = useState(false);
   const asTheyWereRef = useRef(false);
   const detached = comments.filter((comment) => comment.detached).length;
@@ -87,7 +95,10 @@ export function useComposerComments({
         } catch {
           // Sent with the anchors as they are.
         }
-        const comments = threadComments(threadId);
+        const comments = anchoredComments(
+          threadComments(threadId),
+          store.getSnapshot().changes[threadId]?.result,
+        );
         if (comments.length === 0)
           return { kind: "send", text: body, sent: [] };
         if (!asTheyWere && comments.some((comment) => comment.detached)) {

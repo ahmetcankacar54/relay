@@ -225,15 +225,25 @@ export function reverseFilePatch(
   return out.length > 0 ? `${out.join("\n")}\n` : "";
 }
 
-/** The edits a turn reported: its tool calls' diffs, in the order they came; failed calls changed
- * nothing, so they report nothing to reverse. */
+/** The edits a turn reported: its tool calls' diffs, in the order they came. A failed call changed
+ * nothing, and a cancelled one (declined, or stopped before it ran) may not have run, so neither
+ * reports anything to reverse. */
 export function turnEdits(items: readonly Item[], turn: number): FileDiff[] {
   return items.flatMap((item) =>
-    item.turn === turn && item.type === "tool-call" && item.status !== "failed"
+    item.turn === turn && item.type === "tool-call" && reversibleStatus(item)
       ? item.diffs
       : [],
   );
 }
+
+/** Whether a tool call's diffs are edits it made: not a failed or a cancelled call. */
+export function reversibleStatus(item: Pick<Item, "status">): boolean {
+  return item.status !== "failed" && item.status !== "cancelled";
+}
+
+/** A patch with at least one hunk: one without any (whole-file text, a mode change, an empty
+ * patch) has no lines this can reverse. */
+const HAS_HUNK = /^@@ -\d{1,9}(?:,\d{1,9})? \+\d{1,9}(?:,\d{1,9})? @@/m;
 
 /**
  * Every edit reversed, the last first, as one unified patch. Empty patches are skipped; empty
@@ -248,4 +258,38 @@ export function reversePatch(
     .map((edit) => reverseFilePatch(edit, projectPath))
     .filter(Boolean)
     .join("");
+}
+
+type ReportedEdit = Pick<FileDiff, "path" | "patch" | "exact">;
+
+/**
+ * Which of a turn's edits can go into its reverse patch (R58 contract §3.5): only diffs the
+ * engine marked `exact` with at least one hunk. When any edit of a file cannot go in, none of
+ * that file's do: reversing the others alone would not give the file back as it was. `leftOut`
+ * names each such file once, in the order the edits came, as the patch would name it.
+ */
+export function reversibleEdits<E extends ReportedEdit>(
+  edits: readonly E[],
+  projectPath?: string,
+): { kept: E[]; leftOut: string[] } {
+  const leftOut = new Set<string>();
+  for (const edit of edits) {
+    if (edit.exact !== true || !HAS_HUNK.test(edit.patch))
+      leftOut.add(patchPath(edit.path, projectPath));
+  }
+  return {
+    kept: edits.filter(
+      (edit) => !leftOut.has(patchPath(edit.path, projectPath)),
+    ),
+    leftOut: [...leftOut],
+  };
+}
+
+/** The reverse patch of a turn's edits, and the edited files left out of it. */
+export function reverseTurn(
+  edits: readonly ReportedEdit[],
+  projectPath?: string,
+): { patch: string; leftOut: string[] } {
+  const { kept, leftOut } = reversibleEdits(edits, projectPath);
+  return { patch: reversePatch(kept, projectPath), leftOut };
 }

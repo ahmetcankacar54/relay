@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { AlertCircle, AlertTriangle, Info } from "lucide-react";
 import type { Limits, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
@@ -6,6 +7,7 @@ import { meterTone } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import {
   COMPOSER_LIMIT_FROM,
+  accountNotListed,
   accountRemoved,
   activeHit,
   entryForThread,
@@ -170,6 +172,16 @@ export function ThreadLimitLine({
   const store = useSessionsStore();
   const entry = useSessions((s) => entryForThread(s.limits, thread));
   const removed = useSessions((s) => accountRemoved(s.accounts.claude, thread));
+  // An account the list held lacks may be newer than the list: it is read again before the line
+  // says the account was removed.
+  const unknown = useSessions((s) =>
+    accountRemoved(s.accounts.claude, thread)
+      ? undefined
+      : accountNotListed(s.accounts.claude, thread),
+  );
+  useEffect(() => {
+    if (unknown !== undefined) void store.checkAccount("claude", unknown);
+  }, [store, unknown]);
   return (
     <ComposerLimitLine
       entry={entry}

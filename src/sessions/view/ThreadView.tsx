@@ -13,7 +13,7 @@ import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { isActiveThreadState } from "../lib/threads";
 import { canUndoFromHere } from "../lib/restore";
-import { reversePatch, turnEdits } from "../lib/reverse-patch";
+import { reverseTurn, turnEdits } from "../lib/reverse-patch";
 import { liveWorktree } from "../lib/worktree";
 import { useMediaQuery } from "../lib/use-media-query";
 import { useSessions, useSessionsStore, type PendingMessage } from "../store";
@@ -422,12 +422,14 @@ export function ThreadView({
   const onUndoFrom = canUndoFromHere(thread, desktop)
     ? (turn: number) => setRestoring({ thread, turn })
     : undefined;
-  const onReversePatch = liveWorktree(thread)
+  // Only for a thread that never had a working copy: its edits were made in the project's own
+  // folder, which the patch's paths name (a deleted copy's edits were not).
+  const onReversePatch = thread.worktree
     ? undefined
     : (turn: number) =>
         setReversing({
           turn,
-          patch: reversePatch(turnEdits(items, turn), projectPath),
+          ...reverseTurn(turnEdits(items, turn), projectPath),
         });
 
   return (

@@ -129,6 +129,7 @@ export function seedDemoData(
             "--- a/src/sessions/store/index.ts\n+++ b/src/sessions/store/index.ts\n@@ -1 +1 @@\n-old\n+new\n",
           added: 1,
           removed: 1,
+          exact: true,
         },
       ],
     },
@@ -604,9 +605,9 @@ export function seedDemoData(
     false,
   );
 
-  // 7. Interrupted thread (with a queued follow-up ready to Continue): two finished turns that
-  // edited files, then a third that was stopped. It runs in a working copy (demo-worktree.ts),
-  // so its messages offer Undo from here (demo-restore.ts).
+  // 7. Interrupted thread: two finished turns that edited files, then a third that was stopped. It
+  // runs in a working copy (demo-worktree.ts), so its messages offer Undo from here
+  // (demo-restore.ts); no message of it waits, which would refuse that (T10).
   addThread({
     id: "demo-thread-interrupted",
     projectId: pStorefront.id,
@@ -659,6 +660,7 @@ export function seedDemoData(
               patch: edit.patch,
               added: lines.filter((l) => /^\+(?!\+\+ )/.test(l)).length,
               removed: lines.filter((l) => /^-(?!-- )/.test(l)).length,
+              exact: true,
             },
           ],
         },
@@ -776,17 +778,6 @@ export function seedDemoData(
     "completed",
     false,
   );
-  const interruptedQueuedMsg: Message = {
-    id: "seed-msg-7-queued",
-    threadId: "demo-thread-interrupted",
-    text: "say Finished splitting the cart reducer.",
-    attachments: [],
-    options: { model: "fake-pro", access: "edit" },
-    state: "queued",
-    createdAt: now - 1_100_000,
-  };
-  messagesById.set(interruptedQueuedMsg.id, interruptedQueuedMsg);
-  queuedByThread.get("demo-thread-interrupted")!.push(interruptedQueuedMsg);
 
   // 7b. Stopped thread whose next waiting message asks for full access: Continue asks to
   // confirm full access again, and a new message is held until it runs or is removed.

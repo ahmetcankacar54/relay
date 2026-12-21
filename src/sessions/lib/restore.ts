@@ -6,7 +6,8 @@ import type { Thread } from "../../../shared/sessions";
 import { isActiveThreadState } from "./threads";
 import { WORKTREE_SENTENCES, liveWorktree } from "./worktree";
 
-/** The engine's sentences about restoring a working copy (R4g contract §4). */
+/** The engine's sentences about restoring a working copy (R4g contract §4, and T10 of the
+ * R58 contract §2). */
 export const RESTORE_SENTENCES = {
   T1: "There is no restore point for this turn.",
   T1a: "This turn's restore point was not made: its changes were too large.",
@@ -21,6 +22,7 @@ export const RESTORE_SENTENCES = {
   T7a: "Relay could not keep a way back, so it changed nothing.",
   T8: "There is nothing to undo.",
   T9: "Working copies are restored only on the desktop.",
+  T10: "The working copy cannot be restored while a message of this session waits to run. Remove the message, or cancel its continuation, first.",
 } as const;
 
 export type RestoreSentenceId = keyof typeof RESTORE_SENTENCES;

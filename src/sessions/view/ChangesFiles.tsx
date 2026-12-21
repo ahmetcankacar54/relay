@@ -189,6 +189,19 @@ export function useBlocks(openFirst = OPEN_BLOCKS) {
   return { isOpen, setOpen, isFull, showAll, triggerRef, reveal };
 }
 
+/**
+ * A key for each path, the same wherever it stands in the list, so what is known about its block
+ * stays with it when a file comes or goes. One path can be listed twice: the second is told apart.
+ */
+export function pathKeys(paths: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return paths.map((path) => {
+    const count = seen.get(path) ?? 0;
+    seen.set(path, count + 1);
+    return `${count}:${path}`;
+  });
+}
+
 /** One file's diff, folded to its header line, which opens and closes it. */
 export function FileBlock({
   path,
@@ -299,6 +312,10 @@ export function RepositoryChanges({
 }) {
   const { t } = useI18n();
   const entries = useMemo(() => pairChanges(changes), [changes]);
+  const keys = useMemo(
+    () => pathKeys(entries.map((entry) => entry.path)),
+    [entries],
+  );
   const blocks = useBlocks();
   const rootRef = useRef<HTMLDivElement | null>(null);
   // Each file's rows, the path its comments are kept under and its fingerprint, once per answer.
@@ -339,7 +356,7 @@ export function RepositoryChanges({
     const at = files.findIndex((file) => file?.fileKey === comment.path);
     const entry = entries[at];
     if (at < 0 || !entry?.parsed) return;
-    const key = `${at}:${entry.path}`;
+    const key = keys[at]!;
     setOpen(key, true);
     const picks = pickRows(entry.parsed.lines);
     const endRow = picks.findIndex(
@@ -362,6 +379,23 @@ export function RepositoryChanges({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal?.key]);
 
+  // The block with an open box stays open wherever its file moves in the list; the owner can still
+  // fold it.
+  const editor = comments?.editor;
+  const editorPath =
+    editor?.mode === "edit"
+      ? attached.find((comment) => comment.id === editor.id)?.path
+      : editor?.lines.path;
+  const editorKey =
+    editorPath === undefined
+      ? undefined
+      : keys[files.findIndex((file) => file?.fileKey === editorPath)];
+  useEffect(() => {
+    if (editorKey !== undefined) setOpen(editorKey, true);
+    // Only a box that opened, or came to another block.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorKey]);
+
   if (entries.length === 0) {
     return (
       <div className="flex flex-col gap-2">
@@ -375,7 +409,7 @@ export function RepositoryChanges({
 
   let blockIndex = 0;
   const keyed = entries.map((entry, index) => {
-    const key = `${index}:${entry.path}`;
+    const key = keys[index]!;
     const hasBlock = Boolean(entry.parsed);
     const target =
       hasBlock || entry.file?.status === "untracked" ? key : undefined;
@@ -447,7 +481,6 @@ export function RepositoryChanges({
               />
             );
             const fileComments = byFile.get(file.fileKey) ?? NO_COMMENTS;
-            const editor = comments?.editor;
             const ownsEditor =
               editor?.mode === "new"
                 ? editor.lines.path === file.fileKey
@@ -552,7 +585,7 @@ export function SessionEdits({
         </EmptyState>
       ) : (
         files.map((file, index) => {
-          const key = `${index}:${file.path.full}`;
+          const key = file.path.full;
           return (
             <FileBlock
               key={key}

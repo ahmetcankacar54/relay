@@ -519,12 +519,16 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     (_, t) => t("sessions.palette.projectGone"),
   ],
   [
-    /^The project folder is gone or is not a folder\.$/,
-    (_, t) => t("sessions.palette.folderGone"),
+    /^Relay could not check the project folder\.$/,
+    (_, t) => t("sessions.palette.folderNotChecked"),
   ],
   [
     /^Relay could not open the project folder\.$/,
     (_, t) => t("sessions.palette.folderNotOpened"),
+  ],
+  [
+    /^Sessions are not available in this Relay process\.$/,
+    (_, t) => t("sessions.engine.notAvailable"),
   ],
   [
     /^Relay could not open Terminal\.$/,
@@ -534,7 +538,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Terminal can open the folder only on macOS\.$/,
     (_, t) => t("sessions.palette.terminalMacOnly"),
   ],
-  // A session's working copy (R4f contract §5: S1–S16; RGB contract §3: S17).
+  // A session's working copy (R4f contract §5: S1–S16; RGB contract §3: S17; R58 contract §2: S18).
   ...(
     [
       ["S1", "sessions.engine.worktreeNotRepository"],
@@ -554,12 +558,14 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
       ["S15", "sessions.engine.worktreeDesktopOnly"],
       ["S16", "sessions.engine.worktreeNone"],
       ["S17", "sessions.engine.worktreePartialClone"],
+      ["S18", "sessions.engine.worktreeNested"],
     ] as const satisfies ReadonlyArray<[WorktreeSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(WORKTREE_SENTENCES[id]),
     (_, t) => t(key),
   ]),
-  // Undoing turns in a working copy (R4g contract §4: T1–T9). T6 is S12's text, so it reads as S12.
+  // Undoing turns in a working copy (R4g contract §4: T1–T9; R58 contract §2: T10). T6 is S12's
+  // text, so it reads as S12.
   ...(
     [
       ["T1", "sessions.engine.restoreNoPoint"],
@@ -574,6 +580,7 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
       ["T7a", "sessions.engine.restoreNoWayBack"],
       ["T8", "sessions.engine.restoreNothing"],
       ["T9", "sessions.engine.restoreDesktopOnly"],
+      ["T10", "sessions.engine.restoreWaiting"],
     ] as const satisfies ReadonlyArray<[RestoreSentenceId, MessageId]>
   ).map(([id, key]): [RegExp, Wording] => [
     exactly(RESTORE_SENTENCES[id]),

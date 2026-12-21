@@ -83,6 +83,9 @@ export interface ModelsCacheEntry {
 export interface AccountsCacheEntry {
   status: "loading" | "ready" | "error";
   accounts: AccountInfo[];
+  /** Account ids a thread or a limits entry named that a read begun after that still lacks: they
+   * were removed. An id the list lacks and this does not name may only be newer than the list. */
+  missing?: string[];
   error?: string;
 }
 
@@ -235,6 +238,9 @@ export interface SessionsStore {
   removeQueued(threadId: string, messageId: string): Promise<void>;
   loadModels(agent: Agent, accountId?: string): Promise<Model[]>;
   loadAccounts(agent: Agent): Promise<AccountInfo[]>;
+  /** Reads an agent's accounts again for an id the held list lacks; the id goes to the entry's
+   * `missing` when the new answer lacks it too. */
+  checkAccount(agent: Agent, id: string): Promise<void>;
   /** What a commit from the thread's folder would hold (`commit.preview`); desktop only. */
   previewCommit(threadId: string): Promise<CommitPreview>;
   /** Stages or unstages `paths` when the folder is as the preview that gave `fingerprint` showed
@@ -546,6 +552,7 @@ export function createSessionsStore(
     removeQueued,
     loadModels,
     loadAccounts,
+    checkAccount: (agent, id) => reloadAccounts(agent, [id]),
     previewCommit,
     stageCommit,
     applyCommit,

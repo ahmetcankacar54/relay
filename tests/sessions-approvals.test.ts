@@ -1612,7 +1612,7 @@ test("A9 review fixes: honest agent sign-in copy, account picker footer note, de
     assert.ok(state.threads.some((t) => t.error?.class === "signed-out"));
     assert.ok(state.threads.some((t) => t.error?.class === "transport"));
     const interrupted = await seeded.call("thread.open", {
-      id: "demo-thread-interrupted",
+      id: "demo-thread-full-waiting",
     });
     assert.equal(interrupted.thread.state, "interrupted");
     assert.ok(interrupted.queued.length > 0);

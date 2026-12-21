@@ -1549,10 +1549,15 @@ for (const viewport of SIZES) {
     await sendMessage(page, shapes.map((shape) => `ask ${shape}`).join("\n"));
 
     for (const shape of shapes) {
-      const card = page
+      const asking = page
         .locator('[data-slot="approval-card"][data-status="in-progress"]')
         .last();
-      await expect(card, shape).toBeVisible();
+      await expect(asking, shape).toBeVisible();
+      // This card, by its item: the next one may ask as soon as it is answered.
+      const id = await asking.getAttribute("data-item-id");
+      const card = page.locator(
+        `[data-slot="approval-card"][data-status="in-progress"][data-item-id="${id}"]`,
+      );
       await card.scrollIntoViewIfNeeded();
       const scroller = card.locator('[data-slot="approval-scroller"]');
       await expectNothingCut(card, `${shape} card`);
@@ -4376,6 +4381,34 @@ for (const viewport of SIZES) {
     await expect(dialog).toHaveCount(0);
   });
 }
+
+test("sessions comments: at 960 px Escape cancels a comment box, then drops a pick, and the Changes sheet stays until the next Escape", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 960, height: 800 });
+  await open(page, "#/oturumlar", "Sessions");
+  await openThread(page, /Clean build caches/);
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  const pick = panel.locator('[data-slot="line-pick"]').first();
+  const bar = panel.locator('[data-slot="comment-pick-bar"]');
+  await pick.click();
+  await panel.getByRole("button", { name: "Comment", exact: true }).click();
+  const box = panel.locator('[data-slot="comment-editor"] textarea');
+  await expect(box).toBeFocused();
+  await box.press("Escape");
+  await expect(box).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  await pick.click();
+  await expect(bar).toBeVisible();
+  await pick.press("Escape");
+  await expect(bar).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  await pick.press("Escape");
+  await expect(panel).toHaveCount(0);
+});
 
 // Stage 4h: a local commit from the Changes panel.
 

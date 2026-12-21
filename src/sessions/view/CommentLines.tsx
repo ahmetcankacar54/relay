@@ -5,7 +5,7 @@
 
 import {
   memo,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -41,6 +41,7 @@ import {
   type PickedRange,
 } from "../lib/comments";
 import type { DiffLine } from "../lib/diff";
+import { isImeKey } from "../lib/keys";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import type { DiffRow } from "./DiffBlock";
 
@@ -111,6 +112,17 @@ export function saveEditedComment(
   return result === "not-kept" ? t("sessions.comments.notKept") : undefined;
 }
 
+/** What the open box holds, kept outside the box: it starts from it when it is drawn again
+ * elsewhere (its file left the diff, or its comment was sent). */
+export interface BoxDraft {
+  current: string;
+  /**
+   * Why the next box drawn takes the focus: the owner opened it (`opened`), or it held the focus
+   * when it was last taken away (`held`). Any other box drawn again leaves the focus alone.
+   */
+  focus?: "opened" | "held";
+}
+
 /** The panel's picking state, set from any file's lines. */
 export interface PickerActions {
   setSelection: (next: PickSelection | undefined) => void;
@@ -121,7 +133,7 @@ export interface PickerActions {
    * the file's lines (thousands, once all are shown); the box starts from it when it moves under
    * another pick.
    */
-  draft: { current: string };
+  draft: BoxDraft;
 }
 
 const ROW_TONE: Record<DiffRow["kind"], string> = {
@@ -184,7 +196,7 @@ export function CommentBox({
 }: {
   /** The lines in words ("new lines 3–5"). */
   where: string;
-  draft: { current: string };
+  draft: BoxDraft;
   onSave: (text: string) => string | undefined;
   onCancel: () => void;
   t: T;
@@ -194,14 +206,29 @@ export function CommentBox({
   const canSave = text.trim().length > 0;
   const save = () => setError(onSave(text));
   const boxRef = useRef<HTMLTextAreaElement | null>(null);
-  // The box takes the focus once, when it opens.
-  useEffect(() => {
-    boxRef.current?.focus?.();
-  }, []);
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const why = draft.focus;
+    draft.focus = undefined;
+    // A box that held the focus takes it back only while nothing else has it.
+    const free =
+      !document.activeElement || document.activeElement === document.body;
+    if (why === "opened" || (why === "held" && free)) box?.focus?.();
+    return () => {
+      // Never over `opened`: this box may go because the owner opened another one.
+      if (box && document.activeElement === box) draft.focus ??= "held";
+    };
+  }, [draft]);
   return (
     <div
       data-slot="comment-editor"
       className="flex flex-col gap-2 border-y border-border bg-muted/40 px-2.5 py-2 font-sans"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || isImeKey(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel();
+      }}
     >
       <Textarea
         ref={boxRef}
@@ -214,18 +241,12 @@ export function CommentBox({
           draft.current = event.target.value;
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            onCancel();
-          } else if (
-            event.key === "Enter" &&
-            (event.metaKey || event.ctrlKey) &&
-            canSave
-          ) {
-            event.preventDefault();
-            save();
-          }
+          if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey))
+            return;
+          // Never the page's Send, also with nothing to save.
+          event.preventDefault();
+          event.stopPropagation();
+          if (canSave && !isImeKey(event)) save();
         }}
         className="min-h-16 resize-y bg-background text-sm"
       />
@@ -610,6 +631,7 @@ export const CommentLines = memo(function CommentLines({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, row: number) {
+    if (isImeKey(event)) return;
     const at = pickable.indexOf(row);
     let next: number | undefined;
     if (event.key === "ArrowDown") next = pickable[at + 1];
@@ -720,6 +742,7 @@ export const CommentLines = memo(function CommentLines({
             onEdit={() => {
               actions.setSelection(undefined);
               actions.draft.current = comment.text;
+              actions.draft.focus = "opened";
               actions.setEditor({
                 mode: "edit",
                 id: comment.id,
@@ -762,6 +785,7 @@ export const CommentLines = memo(function CommentLines({
           error={attachError?.pick === pickKey ? attachError.text : undefined}
           onComment={() => {
             actions.draft.current = "";
+            actions.draft.focus = "opened";
             // The box keeps a copy of the lines picked now.
             actions.setEditor({
               mode: "new",

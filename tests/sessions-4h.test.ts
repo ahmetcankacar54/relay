@@ -589,6 +589,26 @@ test("the demo acts on every entry of a path listed twice: staging its secret ha
       }),
       rejectsWith(COMMIT_SENTENCES.C11, "invalid"),
     );
+    // Refused in the engine's order: another repository, then a secret, then a filtered file.
+    const kinds = {
+      nested: first.files.find((file) => file.nested)!.path,
+      secret: "config/.env",
+      filtered: first.files.find((file) => file.filtered)!.path,
+    };
+    for (const [paths, sentence] of [
+      [[kinds.filtered, kinds.secret, kinds.nested], COMMIT_SENTENCES.C18],
+      [[kinds.filtered, kinds.secret], COMMIT_SENTENCES.C11],
+      [[kinds.filtered], COMMIT_SENTENCES.C12],
+    ] as const)
+      await assert.rejects(
+        demo.call("commit.stage", {
+          threadId,
+          paths: [...paths],
+          staged: true,
+          fingerprint: first.fingerprint,
+        }),
+        rejectsWith(sentence, "invalid"),
+      );
     // Committed with the deletion staged: the file on disk stays, untracked.
     const { commit } = await demo.call("commit.apply", {
       threadId,
@@ -1679,6 +1699,33 @@ test("Escape cancels the dialog, but not while a call is in flight", async () =>
     await act(async () => release?.());
     await page.settle();
     await act(async () => page.env.pressKey("Escape"));
+    await page.settle();
+    assert.equal(page.slot("commit-dialog"), undefined);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("Escape that cancels an input method's composition keeps the commit dialog", async () => {
+  const page = await mountPage({ intercept: scripted({}) });
+  const escape = (init: Record<string, unknown>) =>
+    act(async () => {
+      document.dispatchEvent(
+        Object.assign(new Event("keydown", { cancelable: true }), {
+          key: "Escape",
+          ...init,
+        }),
+      );
+    });
+  try {
+    await page.openDialog(DEMO_COMMIT_THREAD);
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      // `isComposing` is read-only on a real event; the fake document's has none.
+      await escape(init);
+      await page.settle();
+      assert.ok(page.slot("commit-dialog"), JSON.stringify(init));
+    }
+    await escape({ keyCode: 27 });
     await page.settle();
     assert.equal(page.slot("commit-dialog"), undefined);
   } finally {

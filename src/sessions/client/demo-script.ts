@@ -195,6 +195,7 @@ export function createDemoScript(
               patch: `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`,
               added: 1,
               removed: 1,
+              exact: true,
             },
           ],
         }));

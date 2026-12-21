@@ -82,8 +82,24 @@ export function ThreadList({
   const [removingProject, setRemovingProject] = useState<Project>();
   const allThreads = useSessions((s) => s.threads);
   // The project's sessions with a working copy that was not deleted: they stay in their folders.
+  // The list may not hold the archived ones, so they are asked for when the dialog opens.
+  const [withArchived, setWithArchived] = useState<Thread[]>([]);
+  useEffect(() => {
+    if (!removingProject) return;
+    let current = true;
+    setWithArchived([]);
+    store.client.call("state.get", { archived: true }).then(
+      (state) => {
+        if (current) setWithArchived(state.threads);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [removingProject, store]);
   const removingHasWorktrees = removingProject
-    ? allThreads.some(
+    ? [...allThreads, ...withArchived].some(
         (thread) =>
           thread.projectId === removingProject.id && liveWorktree(thread),
       )

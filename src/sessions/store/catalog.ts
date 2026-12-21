@@ -134,12 +134,15 @@ export function createCatalogController({
   }
 
   /**
-   * An account was removed from Relay (its limits entry went, `limits-changed` with `removed`):
-   * the agent's accounts are read again when the page holds them, so `accounts.get` no longer
-   * naming it reaches the page. The list held stays until the answer replaces it (a failed read
-   * keeps it); a read already on its way is waited for first.
+   * An account was removed from Relay (its limits entry went, `limits-changed` with `removed`), or
+   * something names one the held list lacks: the agent's accounts are read again when the page
+   * holds them. Each of `ids` the answer lacks is kept as `missing`. The list held stays until the
+   * answer replaces it (a failed read keeps it); a read already on its way is waited for first.
    */
-  function reloadAccounts(agent: Agent): Promise<void> {
+  function reloadAccounts(
+    agent: Agent,
+    ids: readonly string[] = [],
+  ): Promise<void> {
     if (!view.state.accounts[agent]) return Promise.resolve();
     const before = accountPromises.get(agent) ?? Promise.resolve();
     const req = before
@@ -147,11 +150,15 @@ export function createCatalogController({
       .then(() => client.call("accounts.get", { agent }))
       .then((res) => {
         if (accountPromises.get(agent) === req) accountPromises.delete(agent);
+        const known = view.state.accounts[agent]?.missing ?? [];
+        const missing = [...new Set([...known, ...ids])].filter(
+          (id) => !res.accounts.some((account) => account.id === id),
+        );
         setState({
           ...view.state,
           accounts: {
             ...view.state.accounts,
-            [agent]: { status: "ready", accounts: res.accounts },
+            [agent]: { status: "ready", accounts: res.accounts, missing },
           },
         });
         return res.accounts;

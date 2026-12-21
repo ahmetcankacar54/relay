@@ -58,17 +58,37 @@ export function entryForThread(
   );
 }
 
+interface HeldAccounts {
+  status: string;
+  accounts: readonly { id: string }[];
+  missing?: readonly string[];
+}
+
 /**
- * Whether a Claude thread's account is no longer one of Relay's: the accounts were read and do not
- * name it. Not while they are unread, being read, or could not be read.
+ * A Claude thread's account when the accounts read do not name it: it was removed, or it is newer
+ * than the list. Undefined while they are unread, being read, or could not be read.
+ */
+export function accountNotListed(
+  accounts: HeldAccounts | undefined,
+  thread: Pick<Thread, "agent" | "accountId">,
+): string | undefined {
+  if (thread.agent !== "claude" || accounts?.status !== "ready")
+    return undefined;
+  return accounts.accounts.some((account) => account.id === thread.accountId)
+    ? undefined
+    : thread.accountId;
+}
+
+/**
+ * Whether a Claude thread's account is no longer one of Relay's: the accounts do not name it, and
+ * neither did a read begun after the thread or a limits entry named it (`missing`).
  */
 export function accountRemoved(
-  accounts: { status: string; accounts: readonly { id: string }[] } | undefined,
+  accounts: HeldAccounts | undefined,
   thread: Pick<Thread, "agent" | "accountId">,
 ): boolean {
-  if (thread.agent !== "claude" || thread.accountId === undefined) return false;
-  if (accounts?.status !== "ready") return false;
-  return !accounts.accounts.some((account) => account.id === thread.accountId);
+  const id = accountNotListed(accounts, thread);
+  return id !== undefined && accounts?.missing?.includes(id) === true;
 }
 
 /**

@@ -82,12 +82,17 @@ export function Timeline({
   );
   /** Where each finished turn with reported edits ends: its last entry's index. */
   const reversible = onReversePatch !== undefined;
+  const moreAfter =
+    openThread?.id === activeThreadId && openThread.moreAfter === true;
   const turnEnds = useMemo(
     () =>
       reversible
-        ? reversibleTurnEnds(entries, items, thread)
+        ? reversibleTurnEnds(entries, items, thread, {
+            moreAfter,
+            projectPath,
+          })
         : new Map<number, number>(),
-    [entries, items, thread, reversible],
+    [entries, items, thread, reversible, moreAfter, projectPath],
   );
   const mark = useJumpToItem({
     scrollerRef: scroll.scrollerRef,

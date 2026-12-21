@@ -13,7 +13,7 @@ import {
   type CommitBox,
   type NoLines,
 } from "../lib/commit";
-import { FileBlock, PathLabel, useBlocks } from "./ChangesFiles";
+import { FileBlock, PathLabel, pathKeys, useBlocks } from "./ChangesFiles";
 import { DiffCounts, parsedRows } from "./DiffBlock";
 
 const STAGED_WORD: Record<NonNullable<CommitFile["staged"]>, MessageId> = {
@@ -342,6 +342,7 @@ function NamedFile({
  */
 export function StagedDiff({ preview, t }: { preview: CommitPreview; t: T }) {
   const entries = useMemo(() => stagedEntries(preview), [preview]);
+  const keys = pathKeys(entries.map((entry) => entry.path));
   const blocks = useBlocks(0);
   const staged = preview.files.some((file) => file.staged !== undefined);
   return (
@@ -358,7 +359,7 @@ export function StagedDiff({ preview, t }: { preview: CommitPreview; t: T }) {
         </p>
       ) : (
         entries.map((entry, index) => {
-          const key = `${index}:${entry.path}`;
+          const key = keys[index]!;
           if (entry.kind === "named") {
             return (
               <NamedFile

@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { canOfferCommit } from "../lib/commit";
 import { continueCommand } from "../lib/continue-command";
 import { engineText } from "../lib/engine-text";
+import { hasCommandKey, isImeKey } from "../lib/keys";
 import {
   filterPalette,
   nextWaitingThreadId,
@@ -46,15 +47,18 @@ export function isDialogOpen(): boolean {
 }
 
 /** ⌘K, or Ctrl+K off macOS: the key that opens and closes the palette. */
-export function isPaletteKey(event: {
-  key: string;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-}): boolean {
+export function isPaletteKey(
+  event: {
+    key: string;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+  },
+  platform: string | undefined,
+): boolean {
   return (
-    (event.metaKey || event.ctrlKey) &&
+    hasCommandKey(event, platform) &&
     !event.altKey &&
     !event.shiftKey &&
     event.key.toLowerCase() === "k"
@@ -130,6 +134,8 @@ export function CommandPalette({
   const listboxId = useId();
   /** Where the focus was when the palette opened. */
   const openedFromRef = useRef<HTMLElement | null>(null);
+  /** The thread that was open when the palette opened: its commands are that thread's. */
+  const openedOnRef = useRef<string | undefined>(undefined);
   /** The command that closed the palette moved the focus itself. */
   const movedRef = useRef(false);
   const focus = useReturnFocus();
@@ -149,7 +155,7 @@ export function CommandPalette({
   useEffect(() => {
     if (typeof window === "undefined") return;
     function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (!isPaletteKey(event)) return;
+      if (!isPaletteKey(event, store.client.platform)) return;
       if (open) {
         event.preventDefault();
         setOpen(false);
@@ -160,6 +166,7 @@ export function CommandPalette({
       const from = document.activeElement;
       openedFromRef.current =
         from instanceof HTMLElement && from !== document.body ? from : null;
+      openedOnRef.current = store.getSnapshot().openThreadId;
       movedRef.current = false;
       setQuery("");
       setActive(0);
@@ -168,7 +175,13 @@ export function CommandPalette({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open]);
+  }, [open, store]);
+
+  // Its commands do not name their thread: another thread opening behind the palette (a
+  // notification's click) closes it, so no command acts on a thread the owner did not mean.
+  useEffect(() => {
+    if (open && openThreadId !== openedOnRef.current) setOpen(false);
+  }, [open, openThreadId]);
 
   useEffect(() => {
     if (notice?.kind !== "copied") return;
@@ -272,9 +285,11 @@ export function CommandPalette({
         });
       }
     }
-    const command = thread
-      ? continueCommand(thread, project, client.codexPath)
-      : undefined;
+    // The command is written for zsh and bash: Windows' shells would not read it.
+    const command =
+      thread && platform !== "win32"
+        ? continueCommand(thread, project, client.codexPath)
+        : undefined;
     if (command && canCopy()) {
       label("continue", t("sessions.palette.copyContinue"), {
         run: () => {
@@ -327,6 +342,7 @@ export function CommandPalette({
   }, [
     open,
     mac,
+    platform,
     terminal,
     t,
     order,
@@ -363,6 +379,7 @@ export function CommandPalette({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (isImeKey(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (flat.length === 0) return;
@@ -370,7 +387,7 @@ export function CommandPalette({
       setActive((activeIndex + step + flat.length) % flat.length);
       return;
     }
-    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter") {
       event.preventDefault();
       runItem(flat[activeIndex]);
     }
@@ -390,6 +407,9 @@ export function CommandPalette({
         <DialogContent
           data-slot="command-palette"
           showCloseButton={false}
+          onEscapeKeyDown={(event) => {
+            if (isImeKey(event)) event.preventDefault();
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             inputRef.current?.focus();

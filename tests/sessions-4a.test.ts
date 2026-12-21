@@ -558,7 +558,18 @@ test("a thread whose account was removed from Relay says so in the composer's li
     accountName: "Work",
   });
   const work: AccountInfo[] = [{ id: "acc-gone", name: "Work" }];
-  assert.equal(accountRemoved({ status: "ready", accounts: [] }, thread), true);
+  assert.equal(
+    accountRemoved(
+      { status: "ready", accounts: [], missing: ["acc-gone"] },
+      thread,
+    ),
+    true,
+  );
+  // A list that lacks it may be older than the account: a read after it was named says so.
+  assert.equal(
+    accountRemoved({ status: "ready", accounts: [] }, thread),
+    false,
+  );
   assert.equal(
     accountRemoved({ status: "ready", accounts: work }, thread),
     false,
@@ -636,6 +647,78 @@ test("an account's limits entry going away reads the accounts again, so its thre
       "This account was removed from Relay.",
     );
   } finally {
+    await view.unmount();
+  }
+});
+
+test("an account opened after the accounts were read is read again, and its thread shows its limits line, not that it was removed", async () => {
+  const entry = (accountId: string, usedPercent: number): Limits => ({
+    agent: "claude",
+    source: "account",
+    accountId,
+    name: accountId,
+    signedIn: true,
+    windows: [{ id: "five-hour", label: "5-hour", usedPercent }],
+    stale: false,
+  });
+  const thread = makeThread({ agent: "claude", accountId: "acc-a" });
+  const script = makeClient({
+    thread,
+    accounts: [{ id: "acc-a", name: "A" }],
+    limits: [entry("acc-a", 20)],
+  });
+  const view = await mountThread(script.client);
+  const seen: string[] = [];
+  const watch = view.store.subscribe(() => {
+    const { accounts, threads } = view.store.getSnapshot();
+    if (accountRemoved(accounts.claude, threads[0]!)) seen.push("removed");
+  });
+  try {
+    await view.settle();
+    const reads = script.calls.accountsGet;
+    assert.ok(reads >= 1);
+
+    // The owner opens account C: its thread and its limits arrive, and the list held lacks it.
+    script.setAccounts([
+      { id: "acc-a", name: "A" },
+      { id: "acc-c", name: "C" },
+    ]);
+    await act(async () => {
+      script.pushThread({ ...thread, accountId: "acc-c", accountName: "C" });
+      script.push({ op: "limits-changed", limits: entry("acc-c", 86) });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await view.settle();
+    assert.ok(script.calls.accountsGet > reads, "read again");
+    const line = view.slot("composer-limit-line");
+    assert.match(textOf(line), /86% used/);
+    assert.deepEqual(seen, [], "never called removed");
+
+    // Closed again: the entry goes, the fresh read lacks it, and the line says so. More of its
+    // thread's operations read nothing more.
+    script.setAccounts([{ id: "acc-a", name: "A" }]);
+    await act(async () => {
+      script.push({
+        op: "limits-changed",
+        limits: { ...entry("acc-c", 86), windows: [] },
+        removed: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await view.settle();
+    assert.equal(
+      textOf(view.slot("composer-limit-line")),
+      "This account was removed from Relay.",
+    );
+    const after = script.calls.accountsGet;
+    await act(async () => {
+      script.pushThread({ ...thread, accountId: "acc-c", updatedAt: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await view.settle();
+    assert.equal(script.calls.accountsGet, after);
+  } finally {
+    watch();
     await view.unmount();
   }
 });

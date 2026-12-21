@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/sheet";
 import { useI18n } from "@/data/i18n";
 import type { SessionsClient } from "../client/types";
+import { hasCommandKey, isImeKey } from "../lib/keys";
 import {
   clearLastThreadId,
   loadLastThreadId,
@@ -33,6 +34,19 @@ function inSearch(target: EventTarget | null): boolean {
     slot === "thread-search" ||
     slot === "thread-row" ||
     slot === "search-message-row"
+  );
+}
+
+/** The comment box in Changes, or a line number while lines are picked: Escape there cancels the
+ * box or drops the pick (CommentLines). */
+function inComment(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  if (element?.closest?.('[data-slot="comment-editor"]')) return true;
+  return Boolean(
+    element
+      ?.closest?.('[data-slot="line-pick"]')
+      ?.closest('[data-slot="comment-lines"]')
+      ?.querySelector('[data-picked="true"]'),
   );
 }
 
@@ -193,7 +207,11 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
         return;
       }
 
-      if (key === "f" && !event.shiftKey) {
+      if (
+        key === "f" &&
+        !event.shiftKey &&
+        hasCommandKey(event, store.client.platform)
+      ) {
         event.preventDefault();
         keyActionsRef.current.focusSearch();
         return;
@@ -353,6 +371,11 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
               side="right"
               showCloseButton={false}
               className="w-[380px] max-w-[90vw] gap-0 p-0 shadow-none"
+              onEscapeKeyDown={(event) => {
+                // Esc in a comment box or on picked lines is theirs; the panel stays.
+                if (isImeKey(event) || inComment(event.target))
+                  event.preventDefault();
+              }}
             >
               <SheetTitle className="sr-only">
                 {t("sessions.changes.title")}

@@ -13,7 +13,12 @@ import {
   useCommentReveal,
   useThreadComments,
 } from "../lib/comment-store";
-import { commentFiles, rangeText, type CommentFile } from "../lib/comments";
+import {
+  anchoredComments,
+  commentFiles,
+  rangeText,
+  type CommentFile,
+} from "../lib/comments";
 import { canOfferCommit } from "../lib/commit";
 import { worktreeDeleted } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
@@ -26,6 +31,7 @@ import {
   CommentBox,
   saveEditedComment,
   saveNewComment,
+  type BoxDraft,
   type CommentEditor,
   type PickSelection,
   type PickerActions,
@@ -54,7 +60,11 @@ function afterFrame(run: () => void): void {
  * being reattached, and the requests from the composer's tray to show one.
  */
 function usePanelComments(threadId: string, result: Changes | undefined) {
-  const comments = useThreadComments(threadId);
+  const stored = useThreadComments(threadId);
+  const comments = useMemo(
+    () => anchoredComments(stored, result),
+    [stored, result],
+  );
   const detached = useMemo(
     () => comments.filter((c) => c.detached),
     [comments],
@@ -66,10 +76,10 @@ function usePanelComments(threadId: string, result: Changes | undefined) {
   const [selection, setSelection] = useState<PickSelection>();
   const [editor, setEditor] = useState<CommentEditor>();
   const [reattachChosen, setReattach] = useState<string>();
-  const draft = useRef("");
+  const draft = useRef<BoxDraft>({ current: "" }).current;
   const actions = useMemo<PickerActions>(
     () => ({ setSelection, setEditor, setReattach, draft }),
-    [],
+    [draft],
   );
 
   // A pick with no box open goes when its file's diff changes under it: its rows would name
@@ -181,7 +191,7 @@ function AwayBox({
   detachedIds: readonly string[];
   reattaching: boolean;
   result: Changes | undefined;
-  draft: { current: string };
+  draft: BoxDraft;
   onDone: () => void;
   t: T;
 }) {

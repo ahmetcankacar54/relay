@@ -698,10 +698,10 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
       for (const entry of entries) moved.add(entry);
     }
     if (params.staged) {
-      if ([...moved].some((entry) => entry.secret))
-        throw refuse("invalid", "C11");
       if ([...moved].some((entry) => entry.nested))
         throw refuse("invalid", "C18");
+      if ([...moved].some((entry) => entry.secret))
+        throw refuse("invalid", "C11");
       if ([...moved].some((entry) => entry.filtered))
         throw refuse("invalid", "C12");
     }

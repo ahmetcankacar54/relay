@@ -100,7 +100,7 @@ test("a thread's copy is live until Relay deleted it", () => {
 
 // ---------------------------------------------------------------- the engine's sentences
 
-test("the engine's sentences S1–S17 about working copies read in the page's words, in English and in Turkish", () => {
+test("the engine's sentences S1–S18 about working copies read in the page's words, in English and in Turkish", () => {
   const keys: Record<keyof typeof WORKTREE_SENTENCES, keyof typeof EN> = {
     S1: "sessions.engine.worktreeNotRepository",
     S2: "sessions.engine.worktreeNoCommit",
@@ -119,6 +119,7 @@ test("the engine's sentences S1–S17 about working copies read in the page's wo
     S15: "sessions.engine.worktreeDesktopOnly",
     S16: "sessions.engine.worktreeNone",
     S17: "sessions.engine.worktreePartialClone",
+    S18: "sessions.engine.worktreeNested",
   };
   // The contract's exact text.
   assert.equal(
@@ -1158,6 +1159,58 @@ test("removing a project with a live copy says the copies stay in their folders"
     const remove = page.menuItems().find((label) => /^Remove/.test(label));
     assert.ok(remove, JSON.stringify(page.menuItems()));
     await page.choose(remove);
+    assert.equal(
+      textOf(page.slot("remove-project-worktrees")),
+      "The working copies of its sessions stay in their folders.",
+    );
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("removing a project whose only live copy belongs to an archived session says it too", async () => {
+  let archived = false;
+  const page = await mountPage({
+    intercept: (method, params, pass) =>
+      method === "state.get"
+        ? pass().then((answer) => {
+            // The engine leaves archived sessions out unless they are asked for.
+            const state = answer as SessionsMethods["state.get"]["result"];
+            const all =
+              (params as SessionsMethods["state.get"]["params"]).archived ===
+              true;
+            if (all) archived = true;
+            return {
+              ...state,
+              threads: state.threads.flatMap((thread) =>
+                !thread.worktree
+                  ? [thread]
+                  : all
+                    ? [{ ...thread, archived: true }]
+                    : [],
+              ),
+            };
+          })
+        : undefined,
+  });
+  try {
+    const trigger = collect(page.env.body).find(
+      (n) =>
+        n.tagName === "button" &&
+        attr(n, "aria-label")?.includes("storefront") === true &&
+        attr(n, "aria-haspopup") === "menu",
+    );
+    assert.ok(trigger, "the project's menu");
+    await act(async () => {
+      page.env.dispatch(trigger, "pointerdown", {
+        button: 0,
+        ctrlKey: false,
+        pointerType: "mouse",
+      });
+    });
+    await page.settle();
+    assert.equal(archived, false, "asked only when the dialog opens");
+    await page.choose(page.menuItems().find((l) => /^Remove/.test(l))!);
     assert.equal(
       textOf(page.slot("remove-project-worktrees")),
       "The working copies of its sessions stay in their folders.",

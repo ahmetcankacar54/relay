@@ -65,8 +65,9 @@ export function createDemoRestore(s: DemoState, records: DemoRecords) {
    * by itself: the thread's turn is part of it). */
   const versions = new Map<string, number>();
 
-  /** As the engine: a device first, then the thread, its copy, and whether it is busy. */
-  function threadOf(threadId: string): Thread {
+  /** As the engine: a device first, then the thread, its copy, whether it is busy, and, for a
+   * restore to a turn (never the undo), whether a message of it waits to run. */
+  function threadOf(threadId: string, turn: number | undefined): Thread {
     if (!s.desktop) throw refuse("forbidden", RESTORE_SENTENCES.T9);
     const thread = s.threads.get(threadId);
     if (!thread) throw new SessionsError("not-found", "Not found.");
@@ -74,12 +75,16 @@ export function createDemoRestore(s: DemoState, records: DemoRecords) {
     if (thread.worktree.removed) {
       throw refuse("invalid", WORKTREE_SENTENCES.S10);
     }
-    if (
-      s.running.has(thread.id) ||
-      s.waitQueue.includes(thread.id) ||
-      (thread.backgroundCommands ?? 0) > 0
-    ) {
+    if (s.running.has(thread.id) || (thread.backgroundCommands ?? 0) > 0) {
       throw refuse("busy", RESTORE_SENTENCES.T2);
+    }
+    if (
+      turn !== undefined &&
+      (s.waitQueue.includes(thread.id) ||
+        (s.queuedByThread.get(thread.id)?.length ?? 0) > 0 ||
+        thread.continueAt !== undefined)
+    ) {
+      throw refuse("busy", RESTORE_SENTENCES.T10);
     }
     return thread;
   }
@@ -141,10 +146,12 @@ export function createDemoRestore(s: DemoState, records: DemoRecords) {
   async function preview(
     params: SessionsMethods["restore.preview"]["params"],
   ): Promise<SessionsMethods["restore.preview"]["result"]> {
-    const thread = threadOf(params.threadId);
+    const thread = threadOf(params.threadId, params.turn);
     await new Promise((resolve) => setTimeout(resolve, s.stepMs * 3));
     // Read again after the wait: a turn may have started meanwhile.
-    return { preview: previewOf(threadOf(thread.id), params.turn) };
+    return {
+      preview: previewOf(threadOf(thread.id, params.turn), params.turn),
+    };
   }
 
   /** `restore.apply`: refused as the preview is, or with T6 when the copy changed since the
@@ -152,7 +159,7 @@ export function createDemoRestore(s: DemoState, records: DemoRecords) {
   async function apply(
     params: SessionsMethods["restore.apply"]["params"],
   ): Promise<SessionsMethods["restore.apply"]["result"]> {
-    const thread = threadOf(params.threadId);
+    const thread = threadOf(params.threadId, params.turn);
     const shown = previewOf(thread, params.turn);
     if (params.fingerprint !== shown.fingerprint) {
       throw refuse("invalid", RESTORE_SENTENCES.T6);

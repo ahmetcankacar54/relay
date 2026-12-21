@@ -283,6 +283,18 @@ export function reanchorAll(
   return changed ? next : comments;
 }
 
+/**
+ * The stored comments as the changes read last say: the page shows and sends these, so a comment
+ * whose new lines storage could not keep (full or unavailable) is never on lines that hold other
+ * text. The same array when storage is up to date, or nothing was read.
+ */
+export function anchoredComments(
+  stored: readonly DiffComment[],
+  changes: Changes | undefined,
+): readonly DiffComment[] {
+  return changes ? reanchorAll(stored, changes) : stored;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Words
 

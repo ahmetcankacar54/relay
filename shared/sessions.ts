@@ -247,6 +247,10 @@ export interface FileDiff {
   patch: string;
   added: number;
   removed: number;
+  /** True only when `patch` is a unified diff of the whole change at the file's real line numbers,
+   * with correct `---`/`+++` sides, so that reversing it restores the file exactly. Sent only when
+   * true; when in doubt the engine leaves it out. The reverse patch uses only exact diffs. */
+  exact?: boolean;
 }
 
 export type PlanStatus = "pending" | "in-progress" | "completed";

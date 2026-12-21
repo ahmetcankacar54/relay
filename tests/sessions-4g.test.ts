@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { act, createElement } from "react";
 import type {
+  FileDiff,
+  Item,
   RestorePreview,
   SessionsMethods,
   Thread,
@@ -15,6 +17,9 @@ import "../shared/i18n/catalogs/all";
 import { en as EN } from "../shared/i18n/catalogs/en";
 import { I18nContext } from "../src/data/i18n";
 import { createDemoClient } from "../src/sessions/client/demo";
+import type { DemoState } from "../src/sessions/client/demo-engine";
+import type { DemoRecords } from "../src/sessions/client/demo-records";
+import { createDemoRestore } from "../src/sessions/client/demo-restore";
 import { DEMO_WORKTREE_THREAD } from "../src/sessions/client/demo-worktree";
 import {
   SessionsError,
@@ -30,8 +35,13 @@ import {
   patchPath,
   reverseFilePatch,
   reversePatch,
+  reverseTurn,
   turnEdits,
 } from "../src/sessions/lib/reverse-patch";
+import {
+  groupTimelineItems,
+  reversibleTurnEnds,
+} from "../src/sessions/lib/timeline";
 import { WORKTREE_SENTENCES } from "../src/sessions/lib/worktree";
 import { textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
@@ -266,9 +276,99 @@ test("a turn's edits are its tool calls' diffs; a failed call reports none", () 
   );
 });
 
+test("a turn's reverse patch takes only exact diffs with a hunk, and leaves a file out whole when one of its edits cannot go in", () => {
+  const patch = (path: string) =>
+    `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`;
+  const edit = (path: string, exact?: boolean, text = patch(path)) => ({
+    path,
+    patch: text,
+    ...(exact ? { exact } : {}),
+  });
+  const { patch: reversed, leftOut } = reverseTurn(
+    [
+      edit("a.ts", true),
+      // Later, the same file through its absolute path, inexact.
+      edit("/work/a.ts"),
+      edit("b.ts", true),
+      edit("c.ts", true, "whole text\nof the file\n"),
+      edit("d.ts", true, ""),
+    ],
+    "/work",
+  );
+  assert.deepEqual(leftOut, ["a.ts", "c.ts", "d.ts"]);
+  assert.equal(reversed, "--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-new\n+old\n");
+});
+
+test("the reverse patch is offered only for a turn whose items are all loaded, and never for cancelled edits", () => {
+  const diffs = [
+    {
+      path: "a",
+      patch: "@@ -1 +1 @@\n-a\n+b\n",
+      added: 1,
+      removed: 1,
+      exact: true,
+    },
+  ];
+  const base = { threadId: "t", createdAt: 0, updatedAt: 0 };
+  const user = (turn: number, seq: number): Item => ({
+    ...base,
+    id: `u${turn}`,
+    seq,
+    turn,
+    status: "completed",
+    type: "user-message",
+    text: "Go",
+    attachments: [],
+    clientMsgId: `m${turn}`,
+  });
+  const edit = (
+    turn: number,
+    seq: number,
+    status: Item["status"] = "completed",
+  ): Item => ({
+    ...base,
+    id: `e${turn}`,
+    seq,
+    turn,
+    status,
+    type: "tool-call",
+    tool: "edit",
+    title: "edit",
+    truncated: false,
+    diffs,
+  });
+  const thread = { state: "idle", turn: 3 } as Thread;
+  const turns = (items: Item[], page?: { moreAfter?: boolean }) =>
+    [
+      ...reversibleTurnEnds(
+        groupTimelineItems(items, thread),
+        items,
+        thread,
+        page,
+      ).values(),
+    ].sort();
+  const all = [
+    user(1, 1),
+    edit(1, 2),
+    user(2, 3),
+    edit(2, 4),
+    user(3, 5),
+    edit(3, 6),
+  ];
+  assert.deepEqual(turns(all), [1, 2, 3]);
+  // The page starts inside turn 1, or ends inside turn 3.
+  assert.deepEqual(turns(all.slice(1)), [2, 3]);
+  assert.deepEqual(turns(all, { moreAfter: true }), [1, 2]);
+  assert.deepEqual(turns([user(1, 1), edit(1, 2, "cancelled")]), []);
+  assert.deepEqual(
+    turnEdits([edit(1, 1, "cancelled"), edit(1, 2)], 1).length,
+    1,
+  );
+});
+
 // ---------------------------------------------------------------- the engine's sentences
 
-test("the engine's sentences T1–T9 read in the page's words, in English and in Turkish; T6 is S12", () => {
+test("the engine's sentences T1–T10 read in the page's words, in English and in Turkish; T6 is S12", () => {
   const keys: Record<keyof typeof RESTORE_SENTENCES, keyof typeof EN> = {
     T1: "sessions.engine.restoreNoPoint",
     T1a: "sessions.engine.restoreTooLarge",
@@ -282,6 +382,7 @@ test("the engine's sentences T1–T9 read in the page's words, in English and in
     T7a: "sessions.engine.restoreNoWayBack",
     T8: "sessions.engine.restoreNothing",
     T9: "sessions.engine.restoreDesktopOnly",
+    T10: "sessions.engine.restoreWaiting",
   };
   // The contract's exact text.
   assert.equal(RESTORE_SENTENCES.T6, WORKTREE_SENTENCES.S12);
@@ -442,7 +543,12 @@ test("the demo engine previews, restores and undoes the seeded copy as the contr
     assert.equal(partway.restore?.turn, 3);
     assert.equal(partway.restore?.partial, true);
     assert.ok((await demo.call("restore.preview", { threadId })).preview);
-    await demo.call("thread.resume", { id: threadId });
+
+    await demo.call("thread.send", {
+      id: threadId,
+      text: "say Hello.",
+      clientMsgId: "after-restore",
+    });
     const state = await demo.call("state.get", {});
     const resumed = state.threads.find((t) => t.id === threadId)!;
     assert.ok(resumed.turn > 3, "a turn started");
@@ -467,6 +573,65 @@ test("the demo engine previews, restores and undoes the seeded copy as the contr
   } finally {
     phone.shutdown();
   }
+});
+
+test("the demo engine refuses a restore to a turn with T10 while a message waits or a continuation is scheduled, never the undo", async () => {
+  const thread = {
+    id: "t",
+    turn: 1,
+    worktree: { path: "/tmp/copy" },
+  } as Thread;
+  const threads = new Map([[thread.id, thread]]);
+  const state = {
+    desktop: true,
+    stepMs: 0,
+    threads,
+    running: new Map(),
+    waitQueue: [] as string[],
+    queuedByThread: new Map<string, unknown[]>(),
+    itemsByThread: new Map([
+      [thread.id, [{ type: "user-message", turn: 1 } as Item]],
+    ]),
+  };
+  const restore = createDemoRestore(
+    state as unknown as DemoState,
+    { emit() {} } as unknown as DemoRecords,
+  );
+  const toTurn = () => restore.preview({ threadId: "t", turn: 1 });
+  const undo = () => restore.preview({ threadId: "t" });
+  const { preview } = await toTurn();
+  await restore.apply({
+    threadId: "t",
+    turn: 1,
+    fingerprint: preview.fingerprint,
+  });
+  const restored = threads.get("t")!;
+
+  const waits: Array<[() => void, () => void]> = [
+    [
+      () => state.queuedByThread.set("t", [{}]),
+      () => state.queuedByThread.clear(),
+    ],
+    [() => state.waitQueue.push("t"), () => state.waitQueue.pop()],
+    [
+      () => threads.set("t", { ...restored, continueAt: 1 }),
+      () => threads.set("t", restored),
+    ],
+  ];
+  for (const [wait, over] of waits) {
+    wait();
+    await assert.rejects(toTurn(), rejectsWith(RESTORE_SENTENCES.T10, "busy"));
+    await assert.rejects(
+      restore.apply({ threadId: "t", turn: 1, fingerprint: "f" }),
+      rejectsWith(RESTORE_SENTENCES.T10, "busy"),
+    );
+    assert.ok((await undo()).preview);
+    over();
+  }
+  // A running turn refuses both with T2.
+  state.running.set("t", {});
+  await assert.rejects(toTurn(), rejectsWith(RESTORE_SENTENCES.T2, "busy"));
+  await assert.rejects(undo(), rejectsWith(RESTORE_SENTENCES.T2, "busy"));
 });
 
 // ---------------------------------------------------------------- the page
@@ -926,37 +1091,106 @@ test("the reverse patch: a finished turn with edits offers it in a thread withou
   }
 });
 
-test("the reverse patch dialog says so when the turn's edits have nothing to reverse, and offers no Copy", async () => {
-  const page = await mountPage({
-    intercept(method, _params, pass) {
-      if (method !== "thread.open") return undefined;
+/** The idle demo thread's edit step, changed as it is opened; `thread` changes the thread. */
+function openedWith(change: {
+  diffs?: (diffs: FileDiff[]) => FileDiff[];
+  thread?: (thread: Thread) => Thread;
+  answer?: Partial<SessionsMethods["thread.open"]["result"]>;
+}): Intercept {
+  const thread = change.thread ?? ((same: Thread) => same);
+  return (method, params, pass) => {
+    if (method === "state.get")
       return pass().then((answer) => {
-        const opened = answer as SessionsMethods["thread.open"]["result"];
+        const state = answer as SessionsMethods["state.get"]["result"];
         return {
-          ...opened,
-          items: opened.items.map((item) =>
-            item.type === "tool-call" && item.diffs.length > 0
-              ? {
-                  ...item,
-                  diffs: item.diffs.map((diff) => ({ ...diff, patch: "" })),
-                }
-              : item,
+          ...state,
+          threads: state.threads.map((t) =>
+            t.id === "demo-thread-idle" ? thread(t) : t,
           ),
         };
       });
-    },
+    if (
+      method !== "thread.open" ||
+      (params as { id: string }).id !== "demo-thread-idle"
+    )
+      return undefined;
+    return pass().then((answer) => {
+      const opened = answer as SessionsMethods["thread.open"]["result"];
+      return {
+        ...opened,
+        thread: thread(opened.thread),
+        items: opened.items.map((item) =>
+          item.type === "tool-call" && item.diffs.length > 0
+            ? { ...item, diffs: change.diffs?.(item.diffs) ?? item.diffs }
+            : item,
+        ),
+        ...change.answer,
+      };
+    });
+  };
+}
+
+test("the reverse patch's dialog names each edited file it leaves out", async () => {
+  const page = await mountPage({
+    intercept: openedWith({
+      diffs: (diffs) => [
+        ...diffs,
+        { ...diffs[0]!, path: "src/a.ts", exact: false },
+        { ...diffs[0]!, path: "src/b.ts", patch: "whole text\n" },
+      ],
+    }),
   });
   try {
     await page.openThread("demo-thread-idle");
     await page.click(page.slot("reverse-patch-action"));
     assert.equal(
-      textOf(page.slot("reverse-patch-nothing")),
-      "This turn’s edits have no lines to reverse.",
+      textOf(page.slot("reverse-patch-left-out")),
+      "Not in this patch, because Relay cannot reverse these edits exactly: src/a.ts, src/b.ts.",
     );
-    assert.equal(page.slot("reverse-patch-text"), undefined);
-    assert.equal(page.slot("reverse-patch-copy"), undefined);
+    assert.match(
+      textOf(page.slot("reverse-patch-dialog")),
+      /The edits of turn 1 that Relay can reverse exactly/,
+    );
+    assert.doesNotMatch(
+      textOf(page.slot("reverse-patch-text")),
+      /src\/a\.ts|src\/b\.ts|whole text/,
+    );
   } finally {
     await page.unmount();
+  }
+});
+
+test("no reverse patch for a turn with no exact edit, one the page cut, or a thread that ever had a working copy", async () => {
+  const cases: Array<[string, Parameters<typeof openedWith>[0]]> = [
+    [
+      "no exact edit",
+      { diffs: (diffs) => diffs.map((d) => ({ ...d, exact: undefined })) },
+    ],
+    ["later items not loaded", { answer: { moreAfter: true } }],
+    [
+      "its copy was deleted",
+      {
+        thread: (thread) => ({
+          ...thread,
+          worktree: {
+            path: "/tmp/copy",
+            branch: "relay/copy",
+            base: "abc",
+            removed: true,
+          } as Thread["worktree"],
+        }),
+      },
+    ],
+  ];
+  for (const [name, change] of cases) {
+    const page = await mountPage({ intercept: openedWith(change) });
+    try {
+      await page.openThread("demo-thread-idle");
+      assert.ok(page.slot("assistant-message"), name);
+      assert.equal(page.all("reverse-patch-action").length, 0, name);
+    } finally {
+      await page.unmount();
+    }
   }
 });
 

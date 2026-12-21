@@ -1403,6 +1403,135 @@ test("page: a comment storage refuses keeps its box open with its text and says 
   }
 });
 
+test("page: when storage cannot keep the moved lines, the panel, the tray and Send still go by the diff shown", async () => {
+  const storage = refusingStorage();
+  storage.refuse = false;
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client, storage);
+  try {
+    await commentOnLines(view, "Use a constant here.");
+    storage.refuse = true;
+    await changeDiff(view, script, SHIFTED_BODY);
+    assert.equal(threadComments("t1")[0].start, 2, "storage kept the old one");
+    assert.match(textOf(view.slot("diff-comment")), /new lines 3–4/);
+    assert.ok(view.slot("comment-moved"));
+    assert.match(textOf(view.slot("comment-tray")), /3–4/);
+
+    await view.send("Please fix");
+    assert.match(script.sent[0].text, /`src\/a\.ts`, new lines 3–4/);
+
+    // The lines go: the comment is listed as detached, and Send asks first.
+    await changeDiff(view, script, ["@@ -1 +1 @@", "-x", "+y"]);
+    assert.equal(view.slot("diff-comment"), undefined);
+    assert.ok(view.slot("detached-comment"));
+    await view.send("Again");
+    assert.equal(script.sent.length, 1);
+    assert.ok(view.slot("comment-ask"));
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: ⌘Enter in a comment box saves its text, and with none does nothing: it never sends the message; an input method's keys are its own", async () => {
+  const script = makeClient(gitFile("src/a.ts", A_BODY));
+  const view = await mountPage(script.client);
+  /** A key in the box; whether it was kept from the page. */
+  const key = async (init: Record<string, unknown>) => {
+    let prevented = false;
+    let stopped = false;
+    await act(async () => {
+      view.env.dispatch(view.byLabel("Comment on new line 2")!, "keydown", {
+        ...init,
+        preventDefault: () => (prevented = true),
+        stopPropagation: () => (stopped = true),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    return prevented && stopped;
+  };
+  try {
+    await view.click(view.byLabel("New line 2"));
+    await view.click(view.slot("comment-start"));
+    for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+      assert.ok(
+        await key({ key: "Enter", ...mod }),
+        "the page's Send does not take it",
+      );
+    }
+    assert.ok(view.slot("comment-editor"), "nothing to save: it stays");
+
+    await view.type(view.byLabel("Comment on new line 2"), "こんにちは");
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      await key({ key: "Escape", ...init });
+      await key({ key: "Enter", metaKey: true, ...init });
+    }
+    assert.ok(
+      view.slot("comment-editor"),
+      "the composition's keys are its own",
+    );
+    assert.equal(threadComments("t1").length, 0);
+
+    await key({ key: "Enter", metaKey: true });
+    assert.equal(view.slot("comment-editor"), undefined);
+    assert.equal(threadComments("t1")[0].text, "こんにちは");
+
+    // Edit while another box is open: the box it opens takes the focus.
+    await view.click(view.byLabel("New line 1"));
+    await view.click(view.slot("comment-start"));
+    assert.ok(view.byLabel("Comment on new line 1"));
+    await view.click(view.slot("comment-edit"));
+    assert.ok(
+      view.env.activeElement() === view.byLabel("Comment on new line 2"),
+    );
+    assert.equal(script.sent.length, 0);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("page: a file that comes before it in the list keeps the box open in its block with its text, and the focus where it was", async () => {
+  const file = (name: string) =>
+    gitFile(`src/${name}.ts`, ["@@ -1 +1 @@", "-x", "+y"]);
+  // The fifth block: the last one open by itself.
+  const rest = ["b", "c", "d", "e"].map(file).join("");
+  const script = makeClient(rest + gitFile("src/f.ts", A_BODY));
+  const view = await mountPage(script.client);
+  try {
+    await view.click(view.byLabel("New line 3"));
+    await view.click(view.slot("comment-start"));
+    const box = view.byLabel("Comment on new line 3");
+    assert.ok(view.env.activeElement() === box, "opened: it takes the focus");
+    await view.type(box, "Half written");
+    const composer = find(
+      view.env.rootEl,
+      (n) => attr(n, "id") === "sessions-composer",
+    )!;
+    await act(async () => (composer.focus as () => void)());
+
+    script.setDiff(file("a") + rest + gitFile("src/f.ts", A_BODY));
+    await act(async () => {
+      await view.store.loadChanges("t1");
+    });
+    await view.settle();
+    assert.equal(
+      fieldValue(view.byLabel("Comment on new line 3")),
+      "Half written",
+    );
+    assert.ok(view.env.activeElement() === composer, "the focus stays");
+
+    // Its file leaves the diff: the box moves to the top of the panel, without the focus.
+    script.setDiff(rest);
+    await act(async () => {
+      await view.store.loadChanges("t1");
+    });
+    await view.settle();
+    assert.ok(view.slot("comment-away"));
+    assert.ok(view.env.activeElement() === composer, "the focus stays");
+  } finally {
+    await view.unmount();
+  }
+});
+
 test("page: a comment edited while its send is on its way stays, with its new text, for the next message", async () => {
   const script = makeClient(gitFile("src/a.ts", A_BODY));
   const view = await mountPage(script.client);

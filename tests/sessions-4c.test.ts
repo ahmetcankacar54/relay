@@ -28,6 +28,9 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import { createTauriClient } from "../src/sessions/client/tauri";
+import { engineText } from "../src/sessions/lib/engine-text";
+import { tFor } from "../shared/i18n/translate";
+import "../shared/i18n/catalogs/all";
 import { textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
 import { attr, collect, importWithDocument, mountRadixDom } from "./radix-dom";
@@ -501,15 +504,17 @@ async function mountPage(options: PageOptions = {}) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     });
-  await act(async () => {
-    root.render(
-      createElement(
-        I18nContext.Provider,
-        { value: i18nValue("en") },
-        createElement(SessionsPage, { client }),
-      ),
-    );
-  });
+  const render = (threadRequest?: { id: string; key: number }) =>
+    act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsPage, { client, threadRequest }),
+        ),
+      );
+    });
+  await render();
   await settle();
 
   const all = (slot: string) =>
@@ -556,6 +561,11 @@ async function mountPage(options: PageOptions = {}) {
     labels,
     activeLabel,
     press,
+    /** Opens a thread as a notification's click does. */
+    async requestThread(id: string) {
+      await render({ id, key: 1 });
+      await settle();
+    },
     async openThread(id: string) {
       const row = all("thread-row").find(
         (n) => attr(n, "data-thread-id") === id,
@@ -573,11 +583,20 @@ async function mountPage(options: PageOptions = {}) {
       });
       await settle();
     },
-    async key(key: string) {
+    async key(key: string, init: Record<string, unknown> = {}) {
       await act(async () => {
-        env.dispatch(input(), "keydown", { key });
+        env.dispatch(input(), "keydown", { key, ...init });
       });
       await settle();
+    },
+    /** Escape as the dialog hears it (on the document). */
+    escape(init: Record<string, unknown> = {}) {
+      document.dispatchEvent(
+        Object.assign(new Event("keydown", { cancelable: true }), {
+          key: "Escape",
+          ...init,
+        }),
+      );
     },
     async run(label: string) {
       const item = items().find((n) => textOf(n).trim() === label);
@@ -818,7 +837,7 @@ test("off macOS the folder opens in the file manager and Terminal is left out; a
   const page = await mountPage({
     platform: "linux",
     openFolder: async () => {
-      throw new Error("The project folder is gone or is not a folder.");
+      throw new Error("Relay could not check the project folder.");
     },
   });
   try {
@@ -835,12 +854,132 @@ test("off macOS the folder opens in the file manager and Terminal is left out; a
     await page.run("Show the project’s folder in the file manager");
     assert.deepEqual(page.folders, [["p2", "finder"]]);
     const notice = page.slot("command-palette-notice");
-    assert.match(
-      textOf(notice),
-      /The project folder is gone or is not a folder\./,
-    );
+    assert.match(textOf(notice), /Relay could not check the project folder\./);
   } finally {
     await page.unmount();
+  }
+});
+
+test("the app's sentences about a project's folder read in the page's words", () => {
+  const tr = tFor("tr");
+  const sentences = [
+    ["This project is no longer in Relay.", "projectGone"],
+    ["Relay could not check the project folder.", "folderNotChecked"],
+    ["Relay could not open the project folder.", "folderNotOpened"],
+  ] as const;
+  for (const [sentence, key] of sentences) {
+    assert.equal(engineText(sentence, tr, "tr"), tr(`sessions.palette.${key}`));
+    assert.notEqual(tr(`sessions.palette.${key}`), sentence);
+  }
+  assert.equal(
+    engineText("Sessions are not available in this Relay process.", tr, "tr"),
+    tr("sessions.engine.notAvailable"),
+  );
+});
+
+test("keys of an input method do nothing in the palette: the confirming Enter in either order, the arrows, and Escape", async () => {
+  const page = await mountPage();
+  try {
+    await page.press("k", { meta: true });
+    await page.type("review");
+    const first = page.activeLabel();
+    // The arrows move in the candidate window (229); Enter confirms: before `compositionend`
+    // (`isComposing`), or after it as WebKit sends it (229 alone).
+    await page.key("ArrowDown", { keyCode: 229 });
+    assert.equal(page.activeLabel(), first);
+    await page.key("Enter", { isComposing: true });
+    await page.key("Enter", { keyCode: 229 });
+    assert.ok(page.palette(), "nothing ran");
+    await act(async () => page.escape({ keyCode: 229 }));
+    await page.settle();
+    assert.ok(page.palette(), "Escape cancelled the composition only");
+    await page.key("Enter", { keyCode: 13 });
+    assert.equal(page.palette(), undefined);
+    assert.match(page.header(), /Review the release/);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("on macOS only ⌘ opens the palette and the search; Ctrl+K and Ctrl+F stay the text field's. Elsewhere Ctrl does", async () => {
+  const mac = await mountPage({ platform: "darwin" });
+  try {
+    for (const key of ["k", "f"]) {
+      const event = await mac.press(key, { ctrl: true });
+      assert.equal(event.defaultPrevented, false, `Ctrl+${key}`);
+      const both = await mac.press(key, { ctrl: true, meta: true });
+      assert.equal(both.defaultPrevented, false, `Ctrl+⌘${key}`);
+    }
+    assert.ok(!mac.palette());
+    assert.equal((await mac.press("f", { meta: true })).defaultPrevented, true);
+    await mac.press("k", { meta: true });
+    assert.ok(mac.palette());
+  } finally {
+    await mac.unmount();
+  }
+  const linux = await mountPage({ platform: "linux" });
+  try {
+    assert.equal(
+      (await linux.press("f", { ctrl: true })).defaultPrevented,
+      true,
+    );
+    await linux.press("k", { ctrl: true });
+    assert.ok(linux.palette());
+  } finally {
+    await linux.unmount();
+  }
+});
+
+test("the palette closes when another thread opens behind it, so no command acts on that thread", async () => {
+  const page = await mountPage();
+  try {
+    await page.openThread("t1");
+    await page.press("k", { meta: true });
+    assert.ok(
+      page.labels().includes("Archive this session"),
+      `${page.labels()}`,
+    );
+    await page.requestThread("t4");
+    assert.match(page.header(), /Tidy the header/);
+    assert.ok(!page.palette(), "it closed");
+    assert.equal(page.updates.length, 0);
+    await page.press("k", { meta: true });
+    assert.ok(page.palette(), "it opens again on the new thread");
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("the continue command is not offered on Windows, whose shells do not read it", async () => {
+  const navigatorObject = globalThis.navigator as unknown as Record<
+    string,
+    unknown
+  >;
+  const before = Object.getOwnPropertyDescriptor(navigatorObject, "clipboard");
+  Object.defineProperty(navigatorObject, "clipboard", {
+    configurable: true,
+    value: { writeText: async () => {} },
+  });
+  try {
+    for (const platform of ["win32", "linux"]) {
+      const page = await mountPage({ platform });
+      try {
+        await page.openThread("t1");
+        await page.press("k", { ctrl: true });
+        assert.equal(
+          page
+            .items()
+            .some((item) => attr(item, "data-command") === "continue"),
+          platform === "linux",
+          platform,
+        );
+      } finally {
+        await page.unmount();
+      }
+    }
+  } finally {
+    if (before) Object.defineProperty(navigatorObject, "clipboard", before);
+    else Reflect.deleteProperty(navigatorObject, "clipboard");
   }
 });
 

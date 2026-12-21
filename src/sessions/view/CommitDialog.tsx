@@ -27,6 +27,7 @@ import {
   isLongCommitMessage,
 } from "../lib/commit";
 import { engineText } from "../lib/engine-text";
+import { isImeKey } from "../lib/keys";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import { liveWorktree } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
@@ -53,7 +54,7 @@ function isCommitKey(event: KeyboardEvent): boolean {
     (event.metaKey || event.ctrlKey) &&
     !event.altKey &&
     !event.shiftKey &&
-    !event.nativeEvent.isComposing
+    !isImeKey(event)
   );
 }
 
@@ -98,7 +99,7 @@ export function CommitDialog({
           (event.target as HTMLElement | null)?.focus?.();
         }}
         onEscapeKeyDown={(event) => {
-          if (busy) event.preventDefault();
+          if (busy || isImeKey(event)) event.preventDefault();
         }}
         onCloseAutoFocus={(event) => {
           if (committedRef.current) {
