@@ -291,8 +291,8 @@ impl Engine {
 
     /// Runs each continuation whose time (Unix ms `now`) has come, each in one step under the
     /// engine's lock ([`Engine::dispatch_continuation_locked`]); one that cannot run leaves a
-    /// notice saying why. One a paired device asked for waits while the paired devices are not
-    /// known yet. The turns to launch.
+    /// notice saying why. One a paired device asked for, or behind a message a phone sent, waits
+    /// while the paired devices are not known yet. The turns to launch.
     pub(super) fn run_due_continuations_locked(
         &self,
         core: &mut Core,
@@ -321,7 +321,9 @@ impl Engine {
                 core.continuations.insert(thread_id, continuation.at);
                 continue;
             }
-            if continuation.by.is_some() && !core.device_rights_known() {
+            if !core.device_rights_known()
+                && (continuation.by.is_some() || phone_message_next(core, &thread_id))
+            {
                 continue;
             }
             match self.dispatch_continuation_locked(core, &continuation) {
@@ -472,7 +474,26 @@ impl Engine {
         }
         match take_next_allowed_queued_message(core, &thread)? {
             Some(taken) if taken.id == next.id => {
+                let thread_id = thread.id.clone();
                 let (_, launch) = start_turn_locked(core, &self.self_weak, thread, taken)?;
+                // A start refused before the turn began (its folder is gone) left the
+                // continuation in the store: it is over, for the reason the turn failed.
+                if launch.is_none()
+                    && core
+                        .store()?
+                        .continuation(&thread_id)
+                        .map_err(map_store_err)?
+                        .is_some()
+                {
+                    let why = core
+                        .store()?
+                        .thread(&thread_id)
+                        .map_err(map_store_err)?
+                        .and_then(|thread| thread.error)
+                        .map(|failure| failure.text)
+                        .unwrap_or_default();
+                    return Err(EngineError::Invalid(why));
+                }
                 Ok(launch)
             }
             _ => {
@@ -507,6 +528,14 @@ impl Engine {
         let thread = load_visible_thread(core, &caller, &thread.id)?;
         self.launch_continuation(core, thread, at, &caller, message_id, continuation.full)
     }
+}
+
+/// Whether the message thread `thread_id` runs next came from a phone that cannot be checked yet:
+/// asked while the paired devices are not known.
+fn phone_message_next(core: &Core, thread_id: &str) -> bool {
+    core.store()
+        .and_then(|store| store.queued(thread_id).map_err(map_store_err))
+        .is_ok_and(|queued| queued.first().is_some_and(|next| next.device.is_some()))
 }
 
 /// Whether message `message_id` still waits.

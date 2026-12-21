@@ -2170,6 +2170,7 @@ fn sized_diff(path: &str, bytes: usize) -> FileDiff {
         patch,
         added: 1,
         removed: 0,
+        exact: false,
     }
 }
 
@@ -2239,6 +2240,7 @@ impl Provider for DiffApprovalProvider {
                 patch: "--- /dev/null\n+++ b/x\n@@ -0,0 +1,1 @@\n+a\tb\u{0007}\r\n".to_owned(),
                 added: 1,
                 removed: 0,
+                exact: false,
             }],
             true,
         );
@@ -4736,6 +4738,7 @@ impl Provider for LongToolProvider {
             patch: patch.repeat(2_000),
             added: 2_000,
             removed: 0,
+            exact: false,
         };
         let kind = ItemKind::ToolCall {
             tool: ToolKind::Edit,
@@ -5038,6 +5041,7 @@ fn bulky_call(n: usize, output: &str) -> ItemKind {
             patch: "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n".to_owned(),
             added: 1,
             removed: 1,
+            exact: false,
         }],
     }
 }
@@ -5544,5 +5548,84 @@ fn no_turn_starts_while_stop_commands_ends_the_threads_commands() {
     assert_eq!(err.message, "The agent could not end them.");
     let saved = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
     assert_eq!(saved.background_commands, 1);
+    engine.shutdown();
+}
+
+/// The commands a thread left on a provider that was replaced while another turn runs on it are
+/// still counted, and `thread.stopCommands` ends them there too.
+#[test]
+fn a_replaced_provider_that_still_runs_is_asked_for_the_commands_it_holds() {
+    let tmp = tempdir().unwrap();
+    let old = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &old);
+    engine.set_commands_every(Duration::from_millis(50));
+    let desk = engine.subscribe(Caller::Desktop);
+    let busy = engine.create_thread(new_thread(&project, "A")).unwrap().id;
+    engine.send(&busy, msg("m-1", "wait")).unwrap();
+    let thread = engine.create_thread(new_thread(&project, "B")).unwrap().id;
+    engine.send(&thread, msg("m-2", "say hi")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+
+    let new = Arc::new(CommandsAgent::new(vec![Some(0)]));
+    engine.set_provider(Agent::Claude, Some(Arc::clone(&new) as Arc<dyn Provider>));
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while new.listed().len() < 3 {
+        assert!(Instant::now() < deadline, "the new provider was not asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let count = || {
+        engine
+            .with_store(|s| s.thread(&thread))
+            .unwrap()
+            .unwrap()
+            .background_commands
+    };
+    assert_eq!(count(), 1);
+
+    // Stop succeeds only when every provider ended them.
+    let stop = || {
+        engine.call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            serde_json::json!({ "id": thread }),
+        )
+    };
+    *old.stop_answer.lock().unwrap() = Err("The agent could not end them.".to_owned());
+    assert_eq!(stop().unwrap_err().message, "The agent could not end them.");
+    assert_eq!(count(), 1);
+    *old.stop_answer.lock().unwrap() = Ok(());
+    *old.last.lock().unwrap() = Some(0);
+    stop().unwrap();
+    assert_eq!(count(), 0);
+    engine.shutdown();
+}
+
+/// An agent taken away took its commands with it: the count goes to none, and Stop does not fail.
+#[test]
+fn a_removed_provider_leaves_no_commands_behind() {
+    let tmp = tempdir().unwrap();
+    let agent = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &agent);
+    engine.set_commands_every(Duration::from_millis(100));
+    let desk = engine.subscribe(Caller::Desktop);
+    let thread = engine.create_thread(new_thread(&project, "T")).unwrap().id;
+    engine.send(&thread, msg("m-1", "say hi")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+
+    engine.set_provider(Agent::Claude, None);
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(0)
+    });
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            serde_json::json!({ "id": thread }),
+        )
+        .unwrap();
     engine.shutdown();
 }

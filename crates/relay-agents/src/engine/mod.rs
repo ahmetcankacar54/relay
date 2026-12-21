@@ -835,12 +835,10 @@ fn wake(timer: &(Mutex<u64>, Condvar)) {
     cv.notify_all();
 }
 
-/// A removed thread's provider and native id, for [`forget_threads`].
+/// A provider that may hold a thread, and the thread's native id.
 type Forget = (Arc<dyn Provider>, String);
 
-/// What a removed thread's providers must forget, when it has a native id: the agent's provider,
-/// and every provider [`Engine::set_provider`] replaced for that agent whose last turns still run
-/// (it may hold the thread's session until it is shut down).
+/// What a removed thread's providers must forget ([`holders_of`]).
 fn forget_of(core: &Core, thread_id: &str) -> Vec<Forget> {
     // Read again: the native id may have been set during the turn that just ended.
     let Some(thread) = core
@@ -850,7 +848,14 @@ fn forget_of(core: &Core, thread_id: &str) -> Vec<Forget> {
     else {
         return Vec::new();
     };
-    let Some(native_id) = thread.native_id.filter(|id| !id.is_empty()) else {
+    holders_of(core, &thread)
+}
+
+/// Who may hold `thread`'s session, when it has a native id: the agent's provider, and every
+/// provider [`Engine::set_provider`] replaced for that agent whose last turns still run (it may
+/// hold the session until it is shut down).
+fn holders_of(core: &Core, thread: &Thread) -> Vec<Forget> {
+    let Some(native_id) = thread.native_id.as_ref().filter(|id| !id.is_empty()) else {
         return Vec::new();
     };
     let mut providers: Vec<Arc<dyn Provider>> = Vec::new();

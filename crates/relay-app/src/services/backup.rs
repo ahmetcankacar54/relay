@@ -154,7 +154,8 @@ pub fn export_backup(
         .map_err(failure)?;
         let file = seal_backup(&payload, passphrase, DEFAULT_SCRYPT).map_err(|e| refusal(&e))?;
         write_private(&file_path, &file).map_err(|e| e.to_string())?;
-        STATE.shell().show_item_in_folder(&file_path);
+        // The file is saved either way.
+        let _ = STATE.shell().show_item_in_folder(&file_path);
         let sign_ins = summarize_backup(&payload, &[])
             .accounts
             .iter()

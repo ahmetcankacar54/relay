@@ -136,6 +136,18 @@ fn open(
     provider: &Arc<Limited>,
     phones: &Arc<Phones>,
 ) -> Arc<Engine> {
+    let engine = open_without_rights(dir, clock, provider, phones);
+    engine.set_device_rights(Arc::clone(phones) as Arc<dyn DeviceRights>);
+    engine
+}
+
+/// As the app opens the engine, before it says which devices are paired.
+fn open_without_rights(
+    dir: &TempDir,
+    clock: fn() -> i64,
+    provider: &Arc<Limited>,
+    phones: &Arc<Phones>,
+) -> Arc<Engine> {
     // An engine dropped just before may still be letting its store go (a turn's worker ending).
     let deadline = Instant::now() + WAIT;
     let store = loop {
@@ -150,15 +162,13 @@ fn open(
     };
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
     providers.insert(Agent::Codex, Arc::clone(provider) as Arc<dyn Provider>);
-    let engine = Engine::with_policy_and_accounts(
+    Engine::with_policy_and_accounts(
         store,
         providers,
         Arc::new(Open(Arc::clone(phones))),
         Arc::new(relay_agents::engine::NoAccounts),
     )
-    .unwrap();
-    engine.set_device_rights(Arc::clone(phones) as Arc<dyn DeviceRights>);
-    engine
+    .unwrap()
 }
 
 impl World {
@@ -1002,5 +1012,76 @@ fn a_resume_waiting_for_a_slot_does_not_start_once_its_phone_is_gone() {
         t.turn == 2 && t.state == ThreadState::Idle
     });
     assert!(w.provider.runs().contains(&"say queued".to_owned()));
+    w.engine.shutdown();
+}
+
+/// A continuation due when Relay starts, whose message a phone sent, waits until the paired
+/// devices are known; it is not taken away for that.
+#[test]
+fn a_due_continuation_of_a_phones_message_waits_for_the_paired_devices() {
+    let w = World::new(clock::<14>);
+    let renews = clock::<14>() + 3_600_000;
+    w.send(&Caller::Desktop, "m-1", &format!("slow-limit {renews}"));
+    let phone = Caller::Device {
+        id: "phone-1".to_owned(),
+    };
+    assert_eq!(w.send(&phone, "m-2", "say after")["queued"], true);
+    w.failed_at_limit(renews);
+    w.continue_at(&Caller::Desktop).unwrap();
+    w.engine.shutdown();
+    drop(w.desk);
+    let World {
+        tmp,
+        provider,
+        phones,
+        thread,
+        ..
+    } = w;
+
+    OFFSETS[14].fetch_add(2 * 3_600_000, Ordering::SeqCst);
+    let engine = open_without_rights(&tmp, clock::<14>, &provider, &phones);
+    let read = || engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(read().continue_at, Some(renews));
+    engine.set_device_rights(Arc::clone(&phones) as Arc<dyn DeviceRights>);
+    let deadline = Instant::now() + WAIT;
+    while !completed_once_more(&read()) {
+        assert!(Instant::now() < deadline, "it did not continue");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read().continue_at, None);
+    assert_eq!(provider.runs().last().unwrap(), "say after");
+    engine.shutdown();
+}
+
+/// A continuation whose turn cannot start (its folder is gone) is over, and the thread says why.
+#[test]
+fn a_continuation_whose_folder_is_gone_is_taken_away() {
+    let w = World::new(clock::<15>);
+    let renews = clock::<15>() + 800;
+    w.send(&Caller::Desktop, "m-1", &format!("limit {renews}"));
+    w.failed_at_limit(renews);
+    w.continue_at(&Caller::Desktop).unwrap();
+    std::fs::remove_dir_all(w.tmp.path().join("work")).unwrap();
+
+    until(&w.desk, "the notice", |env| {
+        matches!(&env.op, Op::ItemUpsert { item } if matches!(&item.kind,
+            ItemKind::Notice { code, .. } if code == CONTINUE_FAILED_CODE))
+    });
+    let thread = w.thread();
+    assert_eq!(thread.state, ThreadState::Failed);
+    assert_eq!(thread.continue_at, None);
+    let why = thread.error.unwrap().text;
+    assert_eq!(
+        w.notices(CONTINUE_FAILED_CODE),
+        vec![format!("{CONTINUE_FAILED_TEXT} {why}")]
+    );
+    assert!(
+        w.engine
+            .with_store(|s| s.continuations())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(w.provider.runs().len(), 1);
     w.engine.shutdown();
 }

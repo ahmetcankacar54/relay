@@ -34,7 +34,7 @@ use crate::provider::{
     ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{
-    REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file,
+    REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file, whole_file_diff,
 };
 use crate::providers::{HeldBytes, READER_WAIT, claude_env, join_until, push_kept};
 
@@ -448,7 +448,7 @@ impl Provider for ClaudeProvider {
             }));
         }
 
-        let mut state = TurnState::new(account.name.clone());
+        let mut state = TurnState::new(account.name.clone(), request.folder.clone());
         let mut seen_approvals: HashSet<String> = HashSet::new();
         let mut pending_approvals: Vec<PendingApproval> = Vec::new();
         let mut undelivered = Undelivered::default();
@@ -1295,6 +1295,9 @@ struct ToolBlockState {
     input_text: Option<String>,
     output: Option<String>,
     diffs: Vec<FileDiff>,
+    /// Whether no file was at the path the call names when its input was first seen, before it
+    /// ran; unknown until then.
+    makes_file: Option<bool>,
     status: ItemStatus,
 }
 
@@ -1311,8 +1314,14 @@ impl ToolBlockState {
         }
     }
 
-    fn apply_input(&mut self, value: &Value) {
-        let mapped = map_tool_input(&self.name, value);
+    /// Takes the call's whole input; a relative path in it is taken from `folder`.
+    fn apply_input(&mut self, value: &Value, folder: &Path) {
+        if self.makes_file.is_none() && matches!(self.name.as_str(), "Write" | "Edit" | "MultiEdit")
+        {
+            self.makes_file =
+                pick_str(value, &["file_path", "path"]).map(|path| !may_replace_file(folder, path));
+        }
+        let mapped = map_tool_input(&self.name, value, self.makes_file == Some(true));
         self.input_cut = false;
         self.tool = mapped.tool;
         self.title = mapped.title;
@@ -1344,6 +1353,8 @@ enum BlockState {
 
 struct TurnState {
     account_name: String,
+    /// The folder the turn runs in.
+    folder: PathBuf,
     reported_native_id: Option<String>,
     current_message_id: Option<String>,
     next_synth_msg: u64,
@@ -1357,9 +1368,10 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn new(account_name: String) -> Self {
+    fn new(account_name: String, folder: PathBuf) -> Self {
         Self {
             account_name,
+            folder,
             reported_native_id: None,
             current_message_id: None,
             next_synth_msg: 0,
@@ -1567,10 +1579,11 @@ impl TurnState {
                                 input_text: None,
                                 output: None,
                                 diffs: Vec::new(),
+                                makes_file: None,
                                 status: ItemStatus::InProgress,
                             };
                             if !is_empty_object(initial_input) {
-                                tool_state.apply_input(initial_input);
+                                tool_state.apply_input(initial_input, &self.folder);
                             }
                             let kind = tool_state.to_item_kind();
                             if !tool_use_id.is_empty() {
@@ -1696,7 +1709,7 @@ impl TurnState {
                         } else if !input_json.is_empty()
                             && let Ok(parsed) = serde_json::from_str::<Value>(&input_json)
                         {
-                            tool_state.apply_input(&parsed);
+                            tool_state.apply_input(&parsed, &self.folder);
                         }
                         sink.event(ProviderEvent::Updated {
                             key: tool_state.key.clone(),
@@ -1890,7 +1903,7 @@ impl TurnState {
                             self.tool_use_keys.insert(tool_use_id, slot.clone());
                         }
                         let before = existing.to_item_kind();
-                        existing.apply_input(input_val);
+                        existing.apply_input(input_val, &self.folder);
                         let after = existing.to_item_kind();
                         if before != after {
                             sink.event(ProviderEvent::Updated {
@@ -1915,9 +1928,10 @@ impl TurnState {
                             input_text: None,
                             output: None,
                             diffs: Vec::new(),
+                            makes_file: None,
                             status: ItemStatus::InProgress,
                         };
-                        tool_state.apply_input(input_val);
+                        tool_state.apply_input(input_val, &self.folder);
                         let kind = tool_state.to_item_kind();
                         if !tool_use_id.is_empty() {
                             self.tool_use_keys.insert(tool_use_id, slot.clone());
@@ -2098,7 +2112,9 @@ struct MappedTool {
     diffs: Vec<FileDiff>,
 }
 
-fn map_tool_input(name: &str, input: &Value) -> MappedTool {
+/// A tool call as the timeline shows it. `makes_file`: no file was at the path it names before it
+/// ran.
+fn map_tool_input(name: &str, input: &Value, makes_file: bool) -> MappedTool {
     let tool = map_tool_kind(name);
     let fallback_title = || {
         if name.is_empty() {
@@ -2126,15 +2142,10 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let old = input.get("old_string").and_then(Value::as_str);
             let new = input.get("new_string").and_then(Value::as_str);
-            // An edit changes text of a file that stays: an empty or missing side is empty text
-            // of that file, never the file made or deleted.
-            let diffs = match (path, old, new) {
-                (Some(p), old, Some(new)) => {
-                    vec![build_file_diff(p, Some(old.unwrap_or_default()), Some(new))]
-                }
-                (Some(p), Some(old), None) => vec![build_file_diff(p, Some(old), Some(""))],
-                _ => Vec::new(),
-            };
+            let diffs = path
+                .and_then(|p| edit_diff(p, old, new, makes_file))
+                .into_iter()
+                .collect::<Vec<_>>();
             MappedTool {
                 tool,
                 title: path.map(str::to_owned).unwrap_or_else(fallback_title),
@@ -2149,7 +2160,7 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
         "MultiEdit" => {
             let path = pick_str(input, &["file_path", "path"]);
             let diffs = match (path, input.get("edits").and_then(Value::as_array)) {
-                (Some(p), Some(edits)) => combine_multi_edit_diffs(p, edits),
+                (Some(p), Some(edits)) => combine_multi_edit_diffs(p, edits, makes_file),
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2167,7 +2178,9 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
             let path = pick_str(input, &["file_path", "path"]);
             let content = input.get("content").and_then(Value::as_str);
             let diffs = match (path, content) {
-                (Some(p), Some(c)) => vec![build_file_diff(p, None, Some(c))],
+                (Some(p), Some(c)) if makes_file => vec![whole_file_diff(p, None, Some(c))],
+                // What the file held is not known: its new lines are shown, never as a new file.
+                (Some(p), Some(c)) => vec![build_file_diff(p, Some(""), Some(c))],
                 _ => Vec::new(),
             };
             MappedTool {
@@ -2258,22 +2271,35 @@ fn map_tool_input(name: &str, input: &Value) -> MappedTool {
     }
 }
 
-fn combine_multi_edit_diffs(path: &str, edits: &[Value]) -> Vec<FileDiff> {
+/// The diff of one edit. It changes text of a file that stays: an empty or missing side is empty
+/// text of that file, never the file made or deleted; but an edit of nothing (an empty
+/// `old_string`) where no file is makes the file.
+fn edit_diff(
+    path: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    makes_file: bool,
+) -> Option<FileDiff> {
+    match (old, new) {
+        (Some(""), Some(new)) if makes_file => Some(whole_file_diff(path, None, Some(new))),
+        (None, None) => None,
+        (old, new) => Some(build_file_diff(
+            path,
+            Some(old.unwrap_or_default()),
+            Some(new.unwrap_or_default()),
+        )),
+    }
+}
+
+fn combine_multi_edit_diffs(path: &str, edits: &[Value], makes_file: bool) -> Vec<FileDiff> {
+    // Only the first edit can make the file, and only alone is it the whole change.
+    let makes_file = makes_file && edits.len() == 1;
     let mut parts: Vec<FileDiff> = edits
         .iter()
         .filter_map(|edit| {
             let old = edit.get("old_string").and_then(Value::as_str);
             let new = edit.get("new_string").and_then(Value::as_str);
-            // Each edit changes text of a file that stays, as for one edit.
-            match (old, new) {
-                (old, Some(new)) => Some(build_file_diff(
-                    path,
-                    Some(old.unwrap_or_default()),
-                    Some(new),
-                )),
-                (Some(old), None) => Some(build_file_diff(path, Some(old), Some(""))),
-                (None, None) => None,
-            }
+            edit_diff(path, old, new, makes_file)
         })
         .collect();
     if parts.is_empty() {
@@ -2314,6 +2340,7 @@ fn combine_multi_edit_diffs(path: &str, edits: &[Value]) -> Vec<FileDiff> {
         patch: combined_patch,
         added,
         removed,
+        exact: false,
     }]
 }
 

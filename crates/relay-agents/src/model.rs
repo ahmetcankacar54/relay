@@ -260,6 +260,11 @@ pub struct FileDiff {
     pub patch: String,
     pub added: u32,
     pub removed: u32,
+    /// `patch` is a unified diff of the whole change at the file's real line numbers, with
+    /// `/dev/null` only for a file really made or deleted: reversing it gives the file back. Sent
+    /// only when true; when in doubt it is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
