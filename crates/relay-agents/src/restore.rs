@@ -6,8 +6,8 @@
 //! copy's working tree (tracked and untracked files, ignored ones not); `I`, the tree of its
 //! index (what is staged); `H`, its `HEAD`; then `C_I = commit-tree I -p H` and
 //! `C = commit-tree W -p H -p C_I`. It is kept under `refs/relay/<thread>/<turn>/<start|end>` in
-//! the repository's shared refs; the copy as it was just before the last restore is kept under
-//! `refs/relay/<thread>/recovery`.
+//! the repository's shared refs; the copy as it was just before the last restore, or before the
+//! first of several in a row, is kept under `refs/relay/<thread>/recovery`.
 //!
 //! The copy's real index is never written while a point is made: `I` and then `W` are written
 //! through one copy of it, a file of Relay's own in the system's temporary folder, named to git
@@ -27,7 +27,9 @@
 //!
 //! Every git call runs through the working copies' runner ([`Git`]): its guards (no hooks,
 //! filters, file-system monitor, global or system configuration), its environment, its process
-//! group and one deadline for the whole operation. Nothing here holds the engine's lock.
+//! group and one deadline for the whole operation. Of the owner's configuration only what it
+//! ignores counts ([`Git::ignore_as_owner`]): a file the owner's git ignores is in no point, and a
+//! restore never touches it. Nothing here holds the engine's lock.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -71,6 +73,8 @@ pub const NO_WAY_BACK_TEXT: &str = "Relay could not keep a way back, so it chang
 pub const NOTHING_TO_UNDO_TEXT: &str = "There is nothing to undo.";
 /// T9.
 pub const RESTORE_DESKTOP_ONLY_TEXT: &str = "Working copies are restored only on the desktop.";
+/// T10: only for a restore to a turn; the undo does not wait for a message.
+pub const RESTORE_WAITING_TEXT: &str = "The working copy cannot be restored while a message of this session waits to run. Remove the message, or cancel its continuation, first.";
 
 /// How long making one point may take, from its first git call to its last.
 pub const POINT_TIME: Duration = Duration::from_secs(30);
@@ -191,7 +195,9 @@ pub fn make_point(
     if !ref_safe(thread) {
         return Err(PointState::Failed);
     }
-    let git = Git::open(copy, env, Instant::now() + POINT_TIME).map_err(|_| PointState::Failed)?;
+    let mut git =
+        Git::open(copy, env, Instant::now() + POINT_TIME).map_err(|_| PointState::Failed)?;
+    git.ignore_as_owner().map_err(|_| PointState::Failed)?;
     let trees = point_trees(&git, true, &[])?;
     let message = format!(
         "Relay restore point: session {thread}, {} of turn {turn}",
@@ -294,6 +300,8 @@ pub struct Ask<'a> {
     /// The point Relay last left the copy as (the last end point, or the target of the last
     /// restore): a path that differs between it and now was changed outside the agent.
     pub left: Option<&'a str>,
+    /// An earlier restore can still be undone: the recovery point it kept stays as it is.
+    pub keeps_recovery: bool,
 }
 
 /// What happens to one path.
@@ -404,15 +412,23 @@ pub fn preview(ask: &Ask<'_>, env: &Env) -> Result<Preview, Refusal> {
 /// (`fingerprint`, from [`preview`]); [`Refusal::Changed`] otherwise, before anything is
 /// touched. The copy's folder must still resolve to the folder the plan checked, with the same
 /// record, and it is opened then ([`Root`]); [`Refusal::NoWayBack`] and nothing touched
-/// otherwise. Unless this is the undo, the copy as it is now is kept as the recovery point next
-/// ([`Refusal::NoWayBack`] and nothing touched when it cannot be). Then the files that come back
-/// or change are written from the target, the files it does not have are deleted from the folder
-/// opened (never through a link, never outside it), the folders that emptied are removed, and the
-/// index is set to the target's. The copy is then read again, the paths that came back included
-/// even when ignored now: it must equal the target, else [`Refusal::PartWay`] (the recovery
-/// point stays). An undo that succeeded deletes the recovery point. Takes at most
-/// [`RESTORE_TIME`].
-pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal> {
+/// otherwise. Unless this is the undo, or an earlier restore's recovery point is still there to go
+/// back to ([`Ask::keeps_recovery`]), the copy as it is now is kept as the recovery point next
+/// ([`Refusal::NoWayBack`] and nothing touched when it cannot be). `before_change` is called then,
+/// right before the copy is first changed, to put the restore on record; when it says no, nothing
+/// is touched ([`Refusal::NoWayBack`]), and any refusal after it is [`Refusal::PartWay`]. Then the
+/// files that come back or change are written from the target, the files it does not have are
+/// deleted from the folder opened (never through a link, never outside it), the folders that
+/// emptied are removed, and the index is set to the target's. The copy is then read again, the
+/// paths that came back included even when ignored now: it must equal the target, else
+/// [`Refusal::PartWay`] (the recovery point stays). An undo that succeeded deletes the recovery
+/// point. Takes at most [`RESTORE_TIME`].
+pub fn apply(
+    ask: &Ask<'_>,
+    fingerprint: &str,
+    before_change: impl FnOnce() -> bool,
+    env: &Env,
+) -> Result<(), Refusal> {
     let git = open(ask, env)?;
     let plan = plan(&git, ask)?;
     if plan.fingerprint != fingerprint {
@@ -424,7 +440,8 @@ pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal>
         }
         _ => return Err(Refusal::NoWayBack),
     };
-    if matches!(ask.target, Target::Start { .. }) {
+    let keeps = ask.keeps_recovery && git.tip(&recovery_ref(ask.thread)).is_some();
+    if matches!(ask.target, Target::Start { .. }) && !keeps {
         let message = format!(
             "Relay recovery point: session {}, before a restore",
             ask.thread
@@ -434,6 +451,9 @@ pub fn apply(ask: &Ask<'_>, fingerprint: &str, env: &Env) -> Result<(), Refusal>
         if !kept {
             return Err(Refusal::NoWayBack);
         }
+    }
+    if !before_change() {
+        return Err(Refusal::NoWayBack);
     }
     // From here on the copy changes: whatever fails leaves it part way.
     write_back(&git, &plan).ok_or(Refusal::PartWay)?;
@@ -765,11 +785,12 @@ fn open(ask: &Ask<'_>, env: &Env) -> Result<Git, Refusal> {
     if !ref_safe(ask.thread) {
         return Err(Refusal::NoWayBack);
     }
-    let git =
+    let mut git =
         Git::open(ask.copy, env, Instant::now() + RESTORE_TIME).map_err(|_| Refusal::NoWayBack)?;
     if !is_record(git.git_dir(), ask.record) {
         return Err(Refusal::NoWayBack);
     }
+    git.ignore_as_owner().map_err(|_| Refusal::NoWayBack)?;
     Ok(git)
 }
 
@@ -858,8 +879,9 @@ fn point_of(git: &Git, commit: &str) -> Option<Trees> {
 }
 
 /// The paths that differ from the tree `now` to the tree `target`, with what a restore does to
-/// each. A path whose type changes (git's "T": between a file, a link and a submodule) is
-/// [`Refusal::Types`]; a list git could not give in full is [`Refusal::NoWayBack`].
+/// each. A path whose type changes (git's "T": between a file, a link and a submodule), or that is
+/// another repository on either side (a gitlink, mode 160000: a point holds its commit, not its
+/// files), is [`Refusal::Types`]; a list git could not give in full is [`Refusal::NoWayBack`].
 fn differences(git: &Git, now: &str, target: &str) -> Result<Vec<(String, Change)>, Refusal> {
     let out = match git.run(
         &[
@@ -867,7 +889,7 @@ fn differences(git: &Git, now: &str, target: &str) -> Result<Vec<(String, Change
             "-r",
             "-z",
             "--no-renames",
-            "--name-status",
+            "--raw",
             now,
             target,
         ],
@@ -878,9 +900,17 @@ fn differences(git: &Git, now: &str, target: &str) -> Result<Vec<(String, Change
     };
     let mut fields = out.split(|b| *b == 0);
     let mut changes = Vec::new();
-    while let Some(status) = fields.next() {
-        if status.is_empty() {
+    // Each change: `:<old mode> <new mode> <old id> <new id> <status>` and its path.
+    while let Some(header) = fields.next() {
+        if header.is_empty() {
             continue;
+        }
+        let words: Vec<&[u8]> = header.split(|b| *b == b' ').collect();
+        let [old, new, _, _, status] = words[..] else {
+            return Err(Refusal::NoWayBack);
+        };
+        if old == b":160000" || new == b"160000" {
+            return Err(Refusal::Types);
         }
         let path = fields
             .next()

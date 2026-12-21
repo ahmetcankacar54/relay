@@ -345,7 +345,7 @@ pub struct Folder<'a> {
 /// What [`preview`] answers.
 pub fn preview(folder: &Folder<'_>, env: &Env) -> Result<CommitPreview, Refusal> {
     let (git, settings) = open(folder, env, Instant::now() + COMMIT_TIME)?;
-    Ok(look(&git, &settings, env)?.preview)
+    Ok(look(&git, &settings)?.preview)
 }
 
 /// Stages (`staged`) or unstages the listed `paths` (each a listed `path` or `oldPath`) when the
@@ -366,30 +366,35 @@ pub fn stage(
         other => other,
     };
     let (git, settings) = open(folder, env, Instant::now() + COMMIT_TIME).map_err(failed)?;
-    let looked = look(&git, &settings, env).map_err(failed)?;
+    let looked = look(&git, &settings).map_err(failed)?;
     if looked.preview.fingerprint != fingerprint {
         return Err(Refusal::Changed);
     }
-    let mut chosen: Vec<&[u8]> = Vec::new();
+    // What git is told: to stage, each path; to unstage, `HEAD`'s entry for each.
+    let mut chosen: Vec<Vec<u8>> = Vec::new();
     let mut entries: Vec<&CommitFile> = Vec::new();
     for asked in paths {
         // Every listed entry of the path counts: git lists one path twice when its deletion is
         // staged and its file is back as untracked, and staging the path stages that file.
         let mut matched = false;
         for (file, entry) in looked.preview.files.iter().zip(&looked.entries) {
-            let raw = if file.path == *asked {
-                Some(entry.path.as_slice())
+            let line = if file.path == *asked {
+                if staged {
+                    Some(entry.path.clone())
+                } else {
+                    entry.unstaged_path()
+                }
             } else if file.old_path.as_deref() == Some(asked.as_str()) {
                 // A staged rename's old path is gone from the staging area already: staging it
-                // has nothing to do (and git would refuse it), unstaging puts it back.
-                (!staged).then_some(entry.old.as_deref()).flatten()
+                // has nothing to do, unstaging puts it back.
+                (!staged).then(|| entry.unstaged_old()).flatten()
             } else {
                 continue;
             };
             matched = true;
             entries.push(file);
-            if let Some(raw) = raw.filter(|raw| !chosen.contains(raw)) {
-                chosen.push(raw);
+            if let Some(line) = line.filter(|line| !chosen.contains(line)) {
+                chosen.push(line);
             }
         }
         if !matched {
@@ -407,33 +412,38 @@ pub fn stage(
             return Err(Refusal::Filtered);
         }
     }
-    // No path at all would be the whole folder to git: nothing is done instead.
     if chosen.is_empty() {
         return Ok(looked.preview);
     }
     let mut input = Vec::new();
-    for raw in &chosen {
-        input.extend_from_slice(raw);
+    for line in &chosen {
+        input.extend_from_slice(line);
         input.push(0);
     }
-    let args: &[&str] = match (staged, looked.preview.head.is_some()) {
-        (true, _) => &["add", "-A"],
-        (false, true) => &["reset", "-q"],
-        // `-f`: without it git refuses a file whose staged content differs from its working-tree
-        // file; with `--cached` it still only touches the staging area.
-        (false, false) => &["rm", "--cached", "-q", "-r", "-f", "--ignore-unmatch"],
+    // `update-index` takes each path as the one index entry it names, never as the folder of
+    // others (`git add`, `reset` and `rm` do): a listed file that is a folder now, another
+    // repository included, has its deletion staged and nothing of what the folder holds. It
+    // converts line endings as `git add` does. `--replace`: a file where the index has a folder,
+    // or the other way round, takes the place of those entries, as with `git add`.
+    let args: &[&str] = if staged {
+        &[
+            "update-index",
+            "--add",
+            "--remove",
+            "--replace",
+            "-z",
+            "--stdin",
+        ]
+    } else {
+        &["update-index", "-z", "--index-info"]
     };
-    let args: Vec<OsString> = args
-        .iter()
-        .chain(&["--pathspec-from-file=-", "--pathspec-file-nul"])
-        .map(OsString::from)
-        .collect();
-    match git.run_with(&args, 64 * 1024, &[literal()], Some(&input)) {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    match git.run_with(&args, 64 * 1024, &[], Some(&input)) {
         Ran::Ended(0, _) => {}
         Ran::Late => return Err(Refusal::TooLong),
         _ => return Err(locked_or(&git, Refusal::NotStaged)),
     }
-    Ok(look(&git, &settings, env).map_err(failed)?.preview)
+    Ok(look(&git, &settings).map_err(failed)?.preview)
 }
 
 /// Commits what is staged, with `message` cleaned up ([`clean_message`]), when the folder is
@@ -468,7 +478,7 @@ fn apply_until(
     deadline: Instant,
 ) -> Result<Committed, Refusal> {
     let (git, settings) = open(folder, env, deadline)?;
-    let looked = look(&git, &settings, env)?;
+    let looked = look(&git, &settings)?;
     let message = clean_message(message);
     if message.is_empty() {
         return Err(Refusal::NoMessage);
@@ -754,9 +764,9 @@ fn open(folder: &Folder<'_>, env: &Env, deadline: Instant) -> Result<(Git, Setti
     {
         return Err(Refusal::Moved);
     }
-    let settings = owner_settings(&git, env)?;
+    let settings = owner_settings(&git)?;
     let mut passed = settings.passed_on();
-    let default = default_attributes(env);
+    let default = default_attributes(git.env());
     if settings.get("core.attributesfile").is_none() {
         if let Some(default) = &default {
             passed.push(("core.attributesfile", Some(default.as_str())));
@@ -781,23 +791,9 @@ fn default_attributes(env: &Env) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
-/// The owner's settings, read with the owner's own configuration (system, global and the
-/// repository's, includes followed): the runner's environment without what turns the system and
-/// global configuration off, with `XDG_CONFIG_HOME` when `env` has it.
-fn owner_settings(git: &Git, env: &Env) -> Result<Settings, Refusal> {
-    let mut own = git.env().clone();
-    own.retain(|key, _| {
-        !key.eq_ignore_ascii_case("GIT_CONFIG_GLOBAL")
-            && !key.eq_ignore_ascii_case("GIT_CONFIG_NOSYSTEM")
-    });
-    if let Some(xdg) = env_get(env, "XDG_CONFIG_HOME") {
-        own.insert("XDG_CONFIG_HOME".to_owned(), xdg.to_owned());
-    }
-    let args: Vec<OsString> = ["config", "-z", "--get-regexp", OWNER_SETTINGS]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    match git.run_plain(&args, MAX_SMALL, &own) {
+/// The owner's settings, read with the owner's own configuration ([`Git::owner_config`]).
+fn owner_settings(git: &Git) -> Result<Settings, Refusal> {
+    match git.owner_config(&["-z", "--get-regexp", OWNER_SETTINGS], MAX_SMALL) {
         Ran::Ended(0, out) => Ok(Settings::parse(&out)),
         // None of them is set.
         Ran::Ended(1, _) => Ok(Settings::default()),
@@ -855,6 +851,33 @@ struct Entry {
     old: Option<Vec<u8>>,
     /// The object id of its staged content, when it has a file's content staged.
     blob: Option<String>,
+    /// The mode and object id `HEAD` has for it (for a staged rename, for its old path), all
+    /// zeros when `HEAD` does not have it; `None` for an untracked file.
+    head: Option<(String, String)>,
+}
+
+impl Entry {
+    /// The line of `update-index --index-info` that puts its path back as `HEAD` has it: removed
+    /// from the staging area when `HEAD` does not have it. `None` for an untracked file.
+    fn unstaged_path(&self) -> Option<Vec<u8>> {
+        let (mode, id) = self.head.as_ref()?;
+        // What `HEAD` has is a rename's old path: its new one is not in `HEAD`.
+        let mode = if self.old.is_some() { "0" } else { mode };
+        Some(index_line(mode, id, &self.path))
+    }
+
+    /// The same for a staged rename's old path.
+    fn unstaged_old(&self) -> Option<Vec<u8>> {
+        let (mode, id) = self.head.as_ref()?;
+        Some(index_line(mode, id, self.old.as_deref()?))
+    }
+}
+
+/// `<mode> <id>\t<path>`; a mode of zeros removes the path.
+fn index_line(mode: &str, id: &str, path: &[u8]) -> Vec<u8> {
+    let mut line = format!("{mode} {id}\t").into_bytes();
+    line.extend_from_slice(path);
+    line
 }
 
 /// The listing read: its files, with what git named for each, and whether any is unmerged.
@@ -891,6 +914,7 @@ fn parse_status(bytes: &[u8]) -> Listing {
         };
         let mut parts = field.splitn(words + 1, |b| *b == b' ');
         let head: Vec<&[u8]> = parts.by_ref().take(words).collect();
+        // With a path, every word before it is there.
         let Some(path) = parts.next() else {
             continue;
         };
@@ -899,8 +923,8 @@ fn parse_status(bytes: &[u8]) -> Listing {
             listing.more = true;
             continue;
         }
-        let (staged, unstaged, blob) = if kind == b'?' {
-            (None, Some(Unstaged::Untracked), None)
+        let (staged, unstaged, blob, in_head) = if kind == b'?' {
+            (None, Some(Unstaged::Untracked), None, None)
         } else {
             let xy = head.get(1).copied().unwrap_or_default();
             let (x, y) = (
@@ -920,13 +944,17 @@ fn parse_status(bytes: &[u8]) -> Listing {
                 b'A' | b'R' | b'C' => Some(Unstaged::Untracked),
                 _ => None,
             };
-            let mode = head.get(4).copied().unwrap_or_default();
-            let blob = head
-                .get(7)
-                .map(|id| String::from_utf8_lossy(id).into_owned())
-                .filter(|id| !id.is_empty() && id.bytes().any(|b| b != b'0'))
-                .filter(|_| mode != b"160000" && mode != b"000000");
-            (staged, unstaged, blob)
+            let word = |at: usize| String::from_utf8_lossy(head[at]).into_owned();
+            // Only what is staged: an entry with nothing staged carries `HEAD`'s own content.
+            let blob = matches!(
+                staged,
+                Some(Staged::Added | Staged::Modified | Staged::Renamed)
+            )
+            .then(|| word(7))
+            .filter(|_| head[4] != b"160000");
+            // For a copy, what git names of `HEAD` is the file it was copied from.
+            let mode = if x == b'C' { "0".to_owned() } else { word(3) };
+            (staged, unstaged, blob, Some((mode, word(6))))
         };
         let renamed = staged == Some(Staged::Renamed);
         let old = old.filter(|_| renamed);
@@ -947,6 +975,7 @@ fn parse_status(bytes: &[u8]) -> Listing {
             path: path.to_vec(),
             old: old.map(<[u8]>::to_vec),
             blob,
+            head: in_head,
         });
     }
     listing
@@ -967,7 +996,7 @@ struct Looked {
 /// ([`Refusal::Conflicts`]), a listing too long ([`Refusal::TooMany`]), no identity
 /// ([`Refusal::NoIdentity`]), signing ([`Refusal::Signs`]), a staged gitlink
 /// ([`Refusal::Nested`]).
-fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
+fn look(git: &Git, settings: &Settings) -> Result<Looked, Refusal> {
     let status = status(git)?;
     let listing = parse_status(&status);
     if listing.unmerged {
@@ -1056,7 +1085,7 @@ fn look(git: &Git, settings: &Settings, env: &Env) -> Result<Looked, Refusal> {
         file.filtered = filtered.contains(&index);
         file.secret = secrets.contains(&index);
     }
-    let hooks = hooks(git, settings, env)?;
+    let hooks = hooks(git, settings)?;
     let fingerprint = fingerprint(
         git.folder(),
         settings,
@@ -1167,19 +1196,42 @@ const STAGED_DIFF: &[&str] = &[
 /// Lines added and removed, by path; `None` for a binary file.
 type Counts = HashMap<String, (Option<u32>, Option<u32>)>;
 
-/// The most bytes of paths one call names on its command line.
-const MAX_ARGS: usize = 128 * 1024;
+/// The most of paths one call names on its command line, each counted by [`arg_size`]: Windows
+/// takes 32,767 UTF-16 code units for the whole command.
+const MAX_ARGS: usize = if cfg!(windows) { 24_000 } else { 128 * 1024 };
 
-/// `paths` in groups whose bytes fit on one command line ([`MAX_ARGS`]).
-fn path_groups<'a>(paths: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> {
+/// What a path takes on the command line: its bytes and their end.
+fn arg_size(path: &[u8]) -> usize {
+    if cfg!(windows) {
+        windows_arg_size(path)
+    } else {
+        path.len() + 1
+    }
+}
+
+/// The most UTF-16 code units a path takes on a Windows command line: a space, two quotes, and an
+/// escape for each quote and backslash in it.
+fn windows_arg_size(path: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(path);
+    let escaped = text.matches(['"', '\\']).count();
+    text.encode_utf16().count() + escaped + 3
+}
+
+/// `paths` in groups of at most `most` in all, each path counted by `size_of`; one larger than that
+/// is a group of its own.
+fn path_groups<'a>(
+    paths: &[&'a [u8]],
+    most: usize,
+    size_of: fn(&[u8]) -> usize,
+) -> Vec<Vec<&'a [u8]>> {
     let mut groups: Vec<Vec<&[u8]>> = Vec::new();
     let mut size = 0;
     for path in paths {
-        if groups.is_empty() || size + path.len() > MAX_ARGS {
+        if groups.is_empty() || size + size_of(path) > most {
             groups.push(Vec::new());
             size = 0;
         }
-        size += path.len() + 1;
+        size += size_of(path);
         groups.last_mut().expect("a group").push(path);
     }
     groups
@@ -1221,11 +1273,12 @@ fn staged_diff(git: &Git) -> Result<(String, bool), Refusal> {
 const MAX_TEXT_PATCH: usize = 16 * 1024 * 1024;
 
 /// The diff of what is staged for `paths` only, read as text (`--text`) whatever their attributes
-/// say, at most [`MAX_TEXT_PATCH`] in all, and whether it was cut.
+/// say, at most [`MAX_TEXT_PATCH`] in all, and whether it was cut. Files git could not give it for
+/// are left out: they are listed without lines.
 fn text_patch(git: &Git, paths: &[&[u8]]) -> Result<(Vec<u8>, bool), Refusal> {
     let args: Vec<&str> = STAGED_DIFF.iter().chain(&["--text"]).copied().collect();
     let mut patch: Vec<u8> = Vec::new();
-    for group in path_groups(paths) {
+    for group in path_groups(paths, MAX_ARGS, arg_size) {
         let left = MAX_TEXT_PATCH.saturating_sub(patch.len());
         if left == 0 {
             return Ok((patch, true));
@@ -1236,7 +1289,8 @@ fn text_patch(git: &Git, paths: &[&[u8]]) -> Result<(Vec<u8>, bool), Refusal> {
                 patch.extend(out);
                 return Ok((patch, true));
             }
-            other => return Err(ran_refusal(other)),
+            Ran::Late => return Err(Refusal::TooLong),
+            _ => {}
         }
     }
     Ok((patch, false))
@@ -1275,6 +1329,8 @@ fn count_patch(patch: &[u8], cut: bool) -> HashMap<String, (u32, u32)> {
                 counts.insert(path, (added, removed));
             }
         } else if let Some(name) = line.strip_prefix(b"+++ ") {
+            // git ends a name that has a space in it with a TAB.
+            let name = name.strip_suffix(b"\t").unwrap_or(name);
             current = git_unquote(name)
                 .and_then(|name| name.strip_prefix("b/").map(str::to_owned))
                 .map(|path| (path, 0, 0));
@@ -1613,9 +1669,9 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
 /// The commit hooks git would run in the folder ([`HOOKS`], in order): a regular file of that
 /// name in the owner's `core.hooksPath` (a relative one taken from the folder, `~/` from `HOME`)
 /// or, when it is not set, in `git rev-parse --git-path hooks`; on Unix, an executable one.
-fn hooks(git: &Git, settings: &Settings, env: &Env) -> Result<Vec<String>, Refusal> {
+fn hooks(git: &Git, settings: &Settings) -> Result<Vec<String>, Refusal> {
     let dir = match settings.text("core.hookspath") {
-        Some(path) => match (path.strip_prefix("~/"), env_get(env, "HOME")) {
+        Some(path) => match (path.strip_prefix("~/"), env_get(git.env(), "HOME")) {
             (Some(rest), Some(home)) => Path::new(home).join(rest),
             _ => git.folder().join(path),
         },
@@ -2006,6 +2062,24 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_grouped_to_fit_on_one_command_line() {
+        let paths: [&[u8]; 4] = [b"aaaa", b"bbbb", b"cc", b"dddddddddddd"];
+        assert_eq!(
+            path_groups(&paths, 10, |path| path.len() + 1),
+            [vec![paths[0], paths[1]], vec![paths[2]], vec![paths[3]]]
+        );
+        // What Windows counts: UTF-16 code units, with a space, two quotes and escapes.
+        assert_eq!(windows_arg_size(b"a b.txt"), 10);
+        assert_eq!(windows_arg_size("çay😀".as_bytes()), 8);
+        assert_eq!(windows_arg_size(br#"q"\"#), 8);
+        let long = vec![b'x'; 200];
+        let many: Vec<&[u8]> = vec![&long; 2_000];
+        let groups = path_groups(&many, 24_000, windows_arg_size);
+        assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 2_000);
+        assert!(groups.iter().all(|group| group.len() * 203 <= 24_000));
+    }
+
+    #[test]
     fn a_patch_s_lines_are_counted_by_file_and_quoted_names_read() {
         let patch = b"diff --git a/a.txt b/a.txt\n\
 index 1..2 100644\n\
@@ -2022,6 +2096,12 @@ diff --git \"a/t\\tb\" \"b/t\\tb\"\n\
 @@ -0,0 +1 @@\n\
 +new\n\
 \\ No newline at end of file\n";
+        // git ends a name with a space in it with a TAB, quoted or not.
+        let spaced = b"--- a/my file\t\n+++ b/my file\t\n@@ -0,0 +1 @@\n+x\n\
+diff --git x y\n+++ \"b/\\303\\251 e\"\t\n@@ -0,0 +1 @@\n+x\n";
+        let counts = count_patch(spaced, false);
+        assert_eq!((counts["my file"], counts["é e"]), ((1, 0), (1, 0)));
+
         let counts = count_patch(patch, false);
         assert_eq!(counts["a.txt"], (1, 1));
         assert_eq!(counts["t\tbé"], (1, 0));

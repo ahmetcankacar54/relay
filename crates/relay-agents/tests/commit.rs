@@ -13,6 +13,7 @@
 //! - `<w>.switch-head`: first points `HEAD` at the branch that file names, as `git switch` would.
 //!
 //! An `update-ref` whose work tree has `<w>.fail-update` beside it updates the ref and then fails.
+//! A `diff --text` whose work tree has `<w>.fail-text` beside it fails.
 //! Every call whose work tree has `<w>.args` beside it adds its command line to that file.
 
 #![cfg(unix)]
@@ -38,8 +39,9 @@ use relay_agents::env::Env;
 use relay_agents::model::{Agent, Caller, Capabilities, Model, Thread, ThreadState};
 use relay_agents::provider::{Provider, Sink, Stop, TurnEnd, TurnRequest};
 use relay_agents::providers::fake::FakeProvider;
+use relay_agents::restore::RESTORE_BUSY_TEXT;
 use relay_agents::store::Store;
-use relay_agents::worktrees::{COPY_DELETED_TEXT, NOT_A_REPOSITORY_TEXT};
+use relay_agents::worktrees::{COPY_BUSY_TEXT, COPY_DELETED_TEXT, NOT_A_REPOSITORY_TEXT};
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -89,6 +91,7 @@ fn prepare() {
                  update-ref HEAD \"$(cat \"$w.move-head\")\"; fi\n\
                  if [ -e \"$w.switch-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
                  symbolic-ref HEAD \"refs/heads/$(cat \"$w.switch-head\")\"; fi;;\n\
+                 *\" --text \"*) if [ -e \"$w.fail-text\" ]; then exit 1; fi;;\n\
                  *\" update-ref \"*) if [ -e \"$w.fail-update\" ]; then '{real}' \"$@\"; exit 1; fi;;\n\
                  esac\n\
                  exec '{real}' \"$@\"\n"
@@ -549,6 +552,26 @@ fn files_the_owner_ignores_in_their_own_excludes_file_are_not_listed() {
 }
 
 #[test]
+fn files_the_owner_ignores_in_git_s_default_file_are_not_listed_or_staged() {
+    // git's default ignore file, in an `XDG_CONFIG_HOME` that is not `~/.config`.
+    let owner = Owner::known();
+    let xdg = owner.dir.path().join("xdg");
+    write(&xdg, "git/ignore", "*.scratch\n");
+    // The configuration beside it is not the runner's to read.
+    write(&xdg, "git/config", "[core]\n\tbare = true\n");
+    let folder = owner.repo("xdg-ignore");
+    write(&folder, "notes.scratch", "mine\n");
+    write(&folder, "kept.txt", "listed\n");
+    let preview = owner.preview(&folder).unwrap();
+    assert!(!listed(&preview, "notes.scratch"));
+    assert!(listed(&preview, "kept.txt"));
+    assert_eq!(
+        owner.stage(&folder, &["notes.scratch"], true, &preview.fingerprint),
+        Err(Refusal::Changed)
+    );
+}
+
+#[test]
 fn a_preview_refuses_conflicts_a_missing_identity_signing_and_too_many_files() {
     let owner = Owner::known();
     let folder = owner.repo("refusals");
@@ -643,6 +666,79 @@ fn staging_and_unstaging_move_exactly_the_paths_asked_read_literally() {
         .unwrap();
     assert_eq!(same, preview);
     assert_eq!(parts(&same, "starX.txt"), (None, Some(U::Untracked)));
+}
+
+/// A repository at `folder` with one commit of `inside.txt`.
+fn nested_repo(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    git(folder, &["init", "-q"]);
+    write(folder, "inside.txt", "inside\n");
+    git(folder, &["add", "-A"]);
+    git(folder, &["commit", "-q", "-m", "Inside"]);
+}
+
+#[test]
+fn staging_a_file_that_is_a_folder_now_stages_only_its_deletion() {
+    let owner = Owner::known();
+    for (name, asked) in [
+        ("folder-alone", &["c.txt"][..]),
+        ("folder-in-a-list", &["a.txt", "c.txt", "d.txt"]),
+    ] {
+        let folder = owner.repo(name);
+        write(&folder, ".gitattributes", "*.bin filter=lfs\n");
+        git(&folder, &["add", "-A"]);
+        git(&folder, &["commit", "-q", "-m", "Attributes"]);
+        write(&folder, "a.txt", "changed\n");
+        // `c.txt` is a folder now, and `d.txt` another repository.
+        std::fs::remove_file(folder.join("c.txt")).unwrap();
+        write(&folder, "c.txt/.env", "TOKEN=made-up\n");
+        write(&folder, "c.txt/large.bin", "picture\n");
+        nested_repo(&folder.join("c.txt/inner"));
+        std::fs::remove_file(folder.join("d.txt")).unwrap();
+        nested_repo(&folder.join("d.txt"));
+
+        owner.stage_now(&folder, asked, true);
+        let staged = git(&folder, &["diff", "--cached", "--name-status"]);
+        let wanted: Vec<String> = asked
+            .iter()
+            .map(|path| format!("{}\t{path}", if *path == "a.txt" { "M" } else { "D" }))
+            .collect();
+        assert_eq!(staged.lines().collect::<Vec<_>>(), wanted);
+        assert!(!git(&folder, &["ls-files", "-s"]).contains("160000"));
+        // And back: the entries `HEAD` has, whatever is on disk.
+        owner.stage_now(&folder, asked, false);
+        assert_eq!(git(&folder, &["diff", "--cached", "--name-status"]), "");
+    }
+}
+
+#[test]
+fn staging_and_unstaging_leave_what_a_folder_of_the_same_name_holds() {
+    let owner = Owner::known();
+    let folder = owner.repo("folder-swap");
+    write(&folder, "d/one.txt", "one\n");
+    write(&folder, "d/two.txt", "two\n");
+    git(&folder, &["add", "-A"]);
+    git(&folder, &["commit", "-q", "-m", "A folder"]);
+    // A file takes the folder's place: staging it takes the folder's files out, as git does.
+    std::fs::remove_dir_all(folder.join("d")).unwrap();
+    write(&folder, "d", "a file\n");
+    let preview = owner.stage_now(&folder, &["d"], true);
+    assert_eq!(parts(&preview, "d"), (Some(Staged::Added), None));
+    assert_eq!(parts(&preview, "d/one.txt"), (Some(Staged::Deleted), None));
+    // Only the file is unstaged; what else is staged stays.
+    let preview = owner.stage_now(&folder, &["d"], false);
+    assert_eq!(parts(&preview, "d"), (None, Some(Unstaged::Untracked)));
+    assert_eq!(parts(&preview, "d/one.txt"), (Some(Staged::Deleted), None));
+
+    // Before the first commit.
+    let folder = owner.empty_repo("folder-swap-fresh");
+    write(&folder, "d/one.txt", "one\n");
+    git(&folder, &["add", "-A"]);
+    std::fs::remove_dir_all(folder.join("d")).unwrap();
+    write(&folder, "d", "a file\n");
+    let preview = owner.stage_now(&folder, &["d"], false);
+    assert_eq!(parts(&preview, "d").0, None);
+    assert_eq!(parts(&preview, "d/one.txt").0, Some(Staged::Added));
 }
 
 #[test]
@@ -755,6 +851,60 @@ fn a_secret_file_whose_only_change_is_its_deletion_can_be_staged_and_committed()
     assert_eq!(
         owner.stage(&folder, &["deploy.pem"], true, &preview.fingerprint),
         Err(Refusal::Secret)
+    );
+}
+
+#[test]
+fn a_key_that_is_taken_out_can_be_staged_and_one_that_is_put_in_cannot() {
+    let owner = Owner::known();
+    let folder = owner.repo("keys");
+    write(&folder, "gone.txt", KEY_LINE);
+    write(&folder, "edited.txt", &format!("before\n{KEY_LINE}"));
+    git(&folder, &["add", "-A"]);
+    git(&folder, &["commit", "-q", "-m", "Keys by mistake"]);
+    std::fs::remove_file(folder.join("gone.txt")).unwrap();
+    write(&folder, "edited.txt", "before\n");
+    let preview = owner.stage_now(&folder, &["gone.txt", "edited.txt"], true);
+    assert!(preview.files.iter().all(|file| !file.secret));
+    owner
+        .apply(&folder, "Take the keys out", &preview.fingerprint)
+        .unwrap();
+
+    // Staged, whatever the working-tree file holds: not committed, nor staged anew.
+    write(&folder, "a.txt", KEY_LINE);
+    git(&folder, &["add", "a.txt"]);
+    write(&folder, "a.txt", "clean again\n");
+    let preview = owner.preview(&folder).unwrap();
+    assert!(file(&preview, "a.txt").secret);
+    assert_eq!(
+        owner.apply(&folder, "With a key", &preview.fingerprint),
+        Err(Refusal::StagedSecret)
+    );
+    assert_eq!(
+        owner.stage(&folder, &["a.txt"], true, &preview.fingerprint),
+        Err(Refusal::Secret)
+    );
+}
+
+#[test]
+fn a_replacement_of_a_staged_object_hides_nothing() {
+    let owner = Owner::known();
+    let folder = owner.repo("replaced");
+    write(&folder, "a.txt", KEY_LINE);
+    git(&folder, &["add", "a.txt"]);
+    let key = git(&folder, &["rev-parse", ":a.txt"]);
+    write(&folder, "a.txt", "harmless\n");
+    let harmless = git(&folder, &["hash-object", "-w", "a.txt"]);
+    git(&folder, &["replace", &key, &harmless]);
+    let preview = owner.preview(&folder).unwrap();
+    assert!(
+        preview.diff.contains("+-----BEGIN OPENSSH"),
+        "{}",
+        preview.diff
+    );
+    assert_eq!(
+        owner.apply(&folder, "Replaced", &preview.fingerprint),
+        Err(Refusal::StagedSecret)
     );
 }
 
@@ -1420,6 +1570,34 @@ fn content_git_calls_binary_by_an_attribute_is_shown() {
     assert!(!preview.diff.contains("made-up binary"), "{}", preview.diff);
 }
 
+#[test]
+fn text_git_calls_binary_is_counted_whatever_its_name_and_listed_when_git_fails() {
+    let owner = Owner::known();
+    let folder = owner.repo("binary-names");
+    write(&folder, ".git/info/attributes", "* binary\n");
+    let names = ["my file.dat", "çay.dat", "çay bardağı.dat"];
+    for name in names {
+        write(&folder, name, "one\ntwo\n");
+    }
+    let preview = owner.stage_now(&folder, &names, true);
+    for name in names {
+        let file = file(&preview, name);
+        assert_eq!((file.added, file.removed), (Some(2), Some(0)), "{name}");
+    }
+
+    // git cannot give their text: they are listed without lines, and can still be unstaged.
+    std::fs::write(format!("{}.fail-text", folder.display()), "").unwrap();
+    let preview = owner.preview(&folder).unwrap();
+    for name in names {
+        let file = file(&preview, name);
+        assert_eq!(file.staged, Some(Staged::Added));
+        assert_eq!((file.added, file.removed), (None, None), "{name}");
+    }
+    owner
+        .stage(&folder, &names, false, &preview.fingerprint)
+        .unwrap();
+}
+
 // The engine.
 
 /// The fake agent; while held, a turn waits to be let go (or stopped) before it runs.
@@ -1847,6 +2025,74 @@ fn a_session_of_a_project_inside_the_folder_holds_a_commit_there() {
     s.codex.hold(false);
     s.idle(&inner);
     assert!(s.preview(&thread).is_ok());
+}
+
+#[test]
+fn a_session_of_a_project_that_holds_the_repository_holds_a_commit_there() {
+    let s = Setup::new();
+    let folder = s.owner.repo("parent/repo");
+    let project = s.project(&folder);
+    let thread = s.thread(&project);
+    let parent_project = s.project(folder.parent().unwrap());
+    let parent = s.thread(&parent_project);
+    write(&folder, "a.txt", "changed\n");
+    let fingerprint = s.preview(&thread).unwrap()["fingerprint"].clone();
+
+    s.codex.hold(true);
+    s.send(&parent, "m-1");
+    s.wait_until("the parent's turn", || s.codex.runs() == 1);
+    refused(
+        s.stage(&thread, &["a.txt"], &fingerprint),
+        ApiCode::Busy,
+        COMMIT_BUSY_TEXT,
+    );
+    s.codex.hold(false);
+    s.idle(&parent);
+    s.wait_until("a free folder", || s.preview(&thread).is_ok());
+}
+
+#[test]
+fn a_session_of_a_project_inside_a_working_copy_holds_the_copy() {
+    let s = Setup::new();
+    let folder = s.owner.repo("copied-package");
+    write(&folder, "packages/a/index.txt", "package\n");
+    git(&folder, &["add", "-A"]);
+    git(&folder, &["commit", "-q", "-m", "Package"]);
+    let project = s.project(&folder);
+    let (copy, real) = s.copy_thread(&project, &folder);
+    let inner_project = s.project(&real.join("packages/a"));
+    let inner = s.thread(&inner_project);
+    // A turn of the copy's own, to have a point to restore.
+    s.send(&copy, "m-1");
+    let restore = json!({ "threadId": copy, "turn": 1 });
+    s.wait_until("the point of the copy's turn", || {
+        s.call("restore.preview", restore.clone()).is_ok()
+    });
+    let found = s
+        .call("worktree.inspect", json!({ "threadId": copy }))
+        .unwrap();
+    let remove = json!({ "threadId": copy, "fingerprint": found["worktree"]["fingerprint"] });
+
+    s.codex.hold(true);
+    s.send(&inner, "m-2");
+    s.wait_until("the package's turn", || s.codex.runs() == 2);
+    refused(s.preview(&copy), ApiCode::Busy, COMMIT_BUSY_TEXT);
+    refused(
+        s.call("restore.preview", restore.clone()),
+        ApiCode::Busy,
+        RESTORE_BUSY_TEXT,
+    );
+    refused(
+        s.call("worktree.remove", remove.clone()),
+        ApiCode::Busy,
+        COPY_BUSY_TEXT,
+    );
+    s.codex.hold(false);
+    s.idle(&inner);
+    s.wait_until("a free copy", || s.preview(&copy).is_ok());
+    s.call("restore.preview", restore).unwrap();
+    s.call("worktree.remove", remove).unwrap();
+    assert!(!real.exists());
 }
 
 #[test]

@@ -11,11 +11,11 @@
 //! ([`Core::making_points`]) and cannot be restored. A restore takes the lock that makes or
 //! deletes working copies, and holds the thread's turns back ([`Ending`]) while git works.
 //!
-//! Nothing is restored while anything of the thread may still write in its copy
-//! ([`Core::may_be_writing`]): a worker of one of its turns that has not returned, or commands its
-//! last turn left running that are not known yet. Points that got old are let go of when a turn
-//! ends, and once more in the background when the engine starts
-//! ([`Engine::drop_old_points_at_start`]).
+//! Nothing is restored while anything of the thread, or of a project inside its copy
+//! ([`Core::copy_writers`]), may still write there ([`Core::may_write`]): a worker of one of its
+//! turns that has not returned, or commands its last turn left running that are not known yet.
+//! Points that got old are let go of when a turn ends, and once more in the background when the
+//! engine starts ([`Engine::drop_old_points_at_start`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,7 +24,8 @@ use crate::env::Env;
 use crate::model::{Caller, Thread, ThreadRestore};
 use crate::restore::{
     self, Ask, NO_POINT_TEXT, NOTHING_TO_UNDO_TEXT, POINT_DROPPED_TEXT, POINT_TOO_LARGE_TEXT,
-    PointKind, PointState, Preview, RESTORE_BUSY_TEXT, RESTORE_DESKTOP_ONLY_TEXT, Refusal, Target,
+    PointKind, PointState, Preview, RESTORE_BUSY_TEXT, RESTORE_DESKTOP_ONLY_TEXT,
+    RESTORE_WAITING_TEXT, Refusal, Target,
 };
 use crate::store::RestorePoint;
 use crate::worktrees::{COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
@@ -73,6 +74,10 @@ struct Asked {
     /// The point Relay last left the copy as: the target of the restore that can be undone, or
     /// the end point of the thread's last turn.
     left: Option<String>,
+    /// An earlier restore can still be undone.
+    undoable: bool,
+    /// The threads that may write in the copy, whose turns are held back while it is restored.
+    writers: Vec<String>,
 }
 
 impl Asked {
@@ -89,6 +94,7 @@ impl Asked {
                 None => Target::Recovery,
             },
             left: self.left.as_deref(),
+            keeps_recovery: self.undoable,
         }
     }
 }
@@ -103,27 +109,32 @@ pub(crate) struct RestorePreview {
 }
 
 impl Core {
-    /// Whether thread `thread`'s working copy cannot be restored now ([`RESTORE_BUSY_TEXT`]): a
-    /// turn of it runs or stops, or its worker has not returned yet ([`Core::may_be_writing`]);
-    /// `thread.stopCommands` ends its commands; commands its turns left running are known, or are
-    /// not known yet; or one of its restore points is being made. A restore to a turn (`to_turn`)
-    /// also waits while a message of the thread is queued or waits for a free slot: that turn
-    /// would start as soon as the restore ends, and take its undo away.
-    fn restore_busy(&self, thread: &Thread, to_turn: bool) -> Result<bool, EngineError> {
-        if self.may_be_writing(&thread.id)
-            || self.commands.ending(&thread.id)
-            || thread.background_commands > 0
-            || self.making_points.contains_key(&thread.id)
-        {
-            return Ok(true);
+    /// Refuses a restore of thread `thread`'s working copy now: [`RESTORE_BUSY_TEXT`] while any of
+    /// `writers` may write in it ([`Core::may_write`]); and for a restore to a turn (`to_turn`)
+    /// [`RESTORE_WAITING_TEXT`] while a message of the thread is queued or waits for a free slot,
+    /// or the thread continues by itself later: that turn would take the restore's undo away.
+    fn restore_free(
+        &self,
+        thread: &Thread,
+        writers: &[Thread],
+        to_turn: bool,
+    ) -> Result<(), EngineError> {
+        if writers.iter().any(|writer| self.may_write(writer)) {
+            return Err(EngineError::Busy(RESTORE_BUSY_TEXT.to_owned()));
         }
-        Ok(to_turn
+        if to_turn
             && (self.is_waiting(&thread.id)
+                || thread.continue_at.is_some()
+                || self.continuations.contains_key(&thread.id)
                 || !self
                     .store()?
                     .queued(&thread.id)
                     .map_err(map_store_err)?
-                    .is_empty()))
+                    .is_empty())
+        {
+            return Err(EngineError::Busy(RESTORE_WAITING_TEXT.to_owned()));
+        }
+        Ok(())
     }
 
     /// The commit of thread `thread_id`'s point of `turn`, when it was made.
@@ -142,8 +153,8 @@ impl Core {
     }
 
     /// What a preview or a restore of thread `thread_id` that `caller` may see works on, checked
-    /// now: its copy ([`NO_COPY_TEXT`], [`COPY_DELETED_TEXT`]); nothing of it runs
-    /// ([`RESTORE_BUSY_TEXT`]); its folder is used as a turn would use it (the sentences of
+    /// now: its copy ([`NO_COPY_TEXT`], [`COPY_DELETED_TEXT`]); nothing of it runs or waits
+    /// ([`Core::restore_free`]); its folder is used as a turn would use it (the sentences of
     /// [`Core::checked_thread_folder`]); and the point to put back: the start point of `turn`
     /// ([`NO_POINT_TEXT`], [`POINT_TOO_LARGE_TEXT`], [`POINT_DROPPED_TEXT`]), or for the undo
     /// the restore that can be undone ([`NOTHING_TO_UNDO_TEXT`]).
@@ -160,9 +171,8 @@ impl Core {
         if worktree.removed {
             return Err(invalid(COPY_DELETED_TEXT));
         }
-        if self.restore_busy(&thread, turn.is_some())? {
-            return Err(EngineError::Busy(RESTORE_BUSY_TEXT.to_owned()));
-        }
+        let writers = self.copy_writers(&thread)?;
+        self.restore_free(&thread, &writers, turn.is_some())?;
         let copy = self
             .checked_thread_folder(&thread, false)?
             .map_err(invalid)?;
@@ -206,6 +216,7 @@ impl Core {
             Some(done) => self.made_point(thread_id, done.turn, PointKind::Start)?,
             None => self.made_point(thread_id, thread.turn, PointKind::End)?,
         };
+        let undoable = thread.restore.is_some();
         Ok((
             thread,
             Asked {
@@ -213,6 +224,8 @@ impl Core {
                 record,
                 target,
                 left,
+                undoable,
+                writers: writers.into_iter().map(|writer| writer.id).collect(),
             },
         ))
     }
@@ -451,7 +464,8 @@ impl Engine {
     /// are held back; git then runs outside the engine's lock. A restore that is done, or done
     /// part way (marked [`ThreadRestore::partial`]), can be undone (`thread.restore`); an undo
     /// that is done clears it, and one done part way keeps it, marked as part way, so it can be
-    /// tried again.
+    /// tried again. It is kept as part way before the copy is first changed, so that Relay ending
+    /// in the middle never leaves a changed copy without its undo.
     pub(crate) fn restore_apply_for(
         &self,
         caller: &Caller,
@@ -462,39 +476,55 @@ impl Engine {
     ) -> Result<Thread, EngineError> {
         desktop_only(caller)?;
         let _one_at_a_time = self.lock_worktree_git();
-        let (thread, asked, hold) = {
+        let (thread, asked, holds) = {
             let mut core = self.lock_core();
             let (thread, asked) = core.restore_asked(caller, thread_id, turn)?;
-            // From here until git is done, no turn of the thread starts; nothing it checked can
-            // change while the lock is held.
-            let hold = Ending::hold(self, &mut core, thread_id);
-            (thread, asked, hold)
+            // From here until git is done, no turn of those threads starts; nothing it checked
+            // can change while the lock is held.
+            let holds: Vec<Ending<'_>> = asked
+                .writers
+                .iter()
+                .map(|writer| Ending::hold(self, &mut core, writer))
+                .collect();
+            (thread, asked, holds)
         };
-        let outcome = restore::apply(&asked.ask(thread_id), fingerprint, env);
-        let undone = thread.restore.map(|restore| restore.turn);
-        let saved = match (&outcome, turn) {
+        // The restore that can be undone from now on, `partial` or done; `None` when it was undone.
+        let keep = |core: &Core, partial: Option<bool>| {
+            let store = core.store()?;
+            let undone = thread.restore.map(|restore| restore.turn);
+            let restore = turn
+                .or(undone)
+                .zip(partial)
+                .map(|(turn, partial)| ThreadRestore {
+                    turn,
+                    at: store.now(),
+                    partial,
+                });
+            store
+                .set_thread_restore(thread_id, restore)
+                .map_err(map_store_err)
+        };
+        let outcome = restore::apply(
+            &asked.ask(thread_id),
+            fingerprint,
+            || keep(&self.lock_core(), Some(true)).is_ok(),
+            env,
+        );
+        let ended = match (&outcome, turn) {
             (Ok(()), None) => Some(None),
-            (Ok(()), Some(turn)) => Some(Some((turn, false))),
-            (Err(Refusal::PartWay), Some(turn)) => Some(Some((turn, true))),
-            (Err(Refusal::PartWay), None) => undone.map(|turn| Some((turn, true))),
+            (Ok(()), Some(_)) => Some(Some(false)),
+            (Err(Refusal::PartWay), _) => Some(Some(true)),
+            // Refused before anything was changed or kept.
             _ => None,
         };
-        let saved = saved.map(|turn| {
+        let saved = ended.map(|partial| {
             let mut core = self.lock_core();
-            let store = core.store()?;
-            let restore = turn.map(|(turn, partial)| ThreadRestore {
-                turn,
-                at: store.now(),
-                partial,
-            });
-            let thread = store
-                .set_thread_restore(thread_id, restore)
-                .map_err(map_store_err)?;
+            let thread = keep(&core, partial)?;
             core.emit_thread_upsert(thread.clone());
             Ok::<Thread, EngineError>(thread)
         });
-        // Turns of the thread may start again.
-        drop(hold);
+        // Turns of those threads may start again.
+        drop(holds);
         outcome.map_err(refused)?;
         saved.unwrap_or(Err(EngineError::NotFound))
     }

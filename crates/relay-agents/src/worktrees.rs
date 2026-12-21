@@ -70,6 +70,8 @@ pub const DESKTOP_ONLY_TEXT: &str = "Working copies are made and deleted only on
 pub const NO_COPY_TEXT: &str = "This session has no working copy.";
 /// S17.
 pub const PARTIAL_CLONE_TEXT: &str = "Relay does not make working copies of a partial clone.";
+/// S18.
+pub const NESTED_TEXT: &str = "This working copy holds another repository, so Relay does not delete it. Move or delete that repository first.";
 
 /// How long making a working copy may take, from the first git call to the last.
 pub const CREATE_TIME: Duration = Duration::from_secs(120);
@@ -94,9 +96,9 @@ pub const RECORD_MARK: &str = "relay-copy";
 /// The most of a commit object read for its subject, of `info/attributes`, and of the names a
 /// configuration lists.
 const MAX_OBJECT: usize = 256 * 1024;
-/// The most of the modes of a base commit's tree read to find a gitlink: seven bytes an entry,
-/// room for millions of files. A listing cut there refuses the copy.
-const MAX_MODES: usize = 32 * 1024 * 1024;
+/// The most of the listing of a base commit's tree read to find a gitlink: about 55 bytes and the
+/// path an entry, room for millions of files. A listing cut there refuses the copy.
+const MAX_TREE_LIST: usize = 256 * 1024 * 1024;
 /// The most ignored files and folders an inspection counts.
 pub const MAX_IGNORED: usize = 1_000;
 /// The most commits on no branch, tag or remote-tracking ref an inspection counts.
@@ -128,6 +130,8 @@ pub enum Refusal {
     /// S14, after git removed the copy part way and no longer lists it: the copy is gone as git
     /// sees it, though files of it may be left.
     HalfRemoved,
+    /// S18: the copy holds another repository, whose commits deleting the copy would lose.
+    Nested,
 }
 
 impl Refusal {
@@ -145,6 +149,7 @@ impl Refusal {
             Refusal::NotACommit => NOT_A_COMMIT_TEXT,
             Refusal::PartialClone => PARTIAL_CLONE_TEXT,
             Refusal::HalfRemoved => NOT_DELETED_TEXT,
+            Refusal::Nested => NESTED_TEXT,
         }
     }
 }
@@ -416,9 +421,11 @@ pub fn undo(project: &Path, folder: &Path, branch: &str, base: &str, env: &Env) 
 }
 
 /// What the copy holds now ([`Inspected`]). Takes at most
-/// [`GIT_TIME`](crate::changes::GIT_TIME); `Err` when git could not read it.
+/// [`GIT_TIME`](crate::changes::GIT_TIME); `Err` when git could not read it, or when another
+/// repository is inside it ([`Refusal::Nested`]). What the owner's git ignores is ignored here too.
 pub fn inspect(copy: &WorkingCopy<'_>, env: &Env) -> Result<Inspected, Refusal> {
-    let git = Git::open(copy.project, env, Instant::now() + GIT_TIME)?;
+    let mut git = Git::open(copy.project, env, Instant::now() + GIT_TIME)?;
+    git.ignore_as_owner()?;
     git.look(copy)
 }
 
@@ -646,7 +653,10 @@ struct Inside {
     lost: usize,
 }
 
-/// What `inside` (git on a copy, [`Git::inside`]) reads for an inspection.
+/// What `inside` (git on a copy, [`Git::inside`]) reads for an inspection; [`Refusal::Nested`] when
+/// another repository is in the copy. git lists one as an untracked folder, without what it holds;
+/// or, once it was added, as a gitlink of the index, which the status leaves out (a copy starts
+/// from a commit without any: [`Git::gates`]).
 fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
     let (status, status_cut) = match inside.run(
         &[
@@ -662,6 +672,25 @@ fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
         Ran::Cut(out) => (out, true),
         other => return Err(other.refusal()),
     };
+    let added = match inside.run(&["ls-files", "-s", "-z"], MAX_TREE_LIST) {
+        Ran::Ended(0, out) => out,
+        other => return Err(other.refusal()),
+    };
+    // Each entry: `<mode> <id> <stage>\t<path>`.
+    let mut gitlinks = added
+        .split(|b| *b == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .filter_map(|entry| entry.splitn(2, |b| *b == b'\t').nth(1));
+    if status_paths(&status)
+        .iter()
+        .any(|path| path.ends_with(b"/"))
+        || gitlinks.any(|path| {
+            let dot_git = inside.folder().join(native_path(path)).join(".git");
+            std::fs::symlink_metadata(dot_git).is_ok()
+        })
+    {
+        return Err(Refusal::Nested);
+    }
     let (ignored, ignored_cut) = match inside.run(
         &[
             "ls-files",
@@ -881,7 +910,7 @@ impl Git {
     /// The gates of a copy of `commit`: not a partial clone (`extensions.partialClone` or any
     /// `remote.<name>.promisor` set: [`Refusal::PartialClone`]); no submodules, neither a
     /// `.gitmodules` nor any gitlink (mode 160000) in the commit's tree ([`Refusal::Submodules`];
-    /// a listing of its modes cut at [`MAX_MODES`] is [`Refusal::Failed`]); and no filter asked
+    /// a listing cut at [`MAX_TREE_LIST`] is [`Refusal::Failed`]); and no filter asked
     /// for by any `.gitattributes` of the commit, at any depth (macros included), or by the
     /// repository's `info/attributes` ([`Refusal::Filters`]). The attributes files are found by
     /// `git grep` on the commit with a pathspec, without listing the whole tree.
@@ -907,11 +936,13 @@ impl Git {
             Ran::Ended(0, _) | Ran::Cut(_) => return Err(Refusal::Submodules),
             other => return Err(other.refusal()),
         }
-        match self.run(
-            &["ls-tree", "-r", "-z", "--format=%(objectmode)", commit],
-            MAX_MODES,
-        ) {
-            Ran::Ended(0, out) if out.split(|b| *b == 0).any(|mode| mode == b"160000") => {
+        // Each entry: `<mode> <type> <id>\t<path>` (`--format` needs git 2.36).
+        match self.run(&["ls-tree", "-r", "-z", commit], MAX_TREE_LIST) {
+            Ran::Ended(0, out)
+                if out
+                    .split(|b| *b == 0)
+                    .any(|entry| entry.starts_with(b"160000 ")) =>
+            {
                 return Err(Refusal::Submodules);
             }
             Ran::Ended(0, _) => {}
@@ -1094,7 +1125,9 @@ impl Git {
     /// checked out, as `git worktree list` says; a list git could not give counts as yes, so the
     /// branch is kept.
     fn checked_out_elsewhere(&self, reference: &str, except: &Path) -> bool {
-        let out = match self.run(&["worktree", "list", "--porcelain", "-z"], MAX_LIST) {
+        // One line a field: `-z` needs git 2.36. A path with a line break in it is not read as
+        // ours, so the branch is kept.
+        let out = match self.run(&["worktree", "list", "--porcelain"], MAX_LIST) {
             Ran::Ended(0, out) => out,
             _ => return true,
         };
@@ -1102,7 +1135,7 @@ impl Git {
             listed == except || std::fs::canonicalize(listed).ok().as_deref() == Some(except)
         };
         let mut current: Option<PathBuf> = None;
-        for field in out.split(|b| *b == 0) {
+        for field in out.split(|b| *b == b'\n') {
             let field = String::from_utf8_lossy(field);
             if let Some(path) = field.strip_prefix("worktree ") {
                 current = Some(PathBuf::from(path));
@@ -1121,6 +1154,37 @@ impl Git {
         Git {
             deadline,
             ..self.clone()
+        }
+    }
+
+    /// `git config` with `args`, read with the owner's own configuration (system, global and the
+    /// repository's, includes followed): the runner's environment without what turns the system and
+    /// global configuration off.
+    pub(crate) fn owner_config(&self, args: &[&str], cap: usize) -> Ran {
+        let mut own = self.env.clone();
+        own.remove("GIT_CONFIG_GLOBAL");
+        own.remove("GIT_CONFIG_NOSYSTEM");
+        let args: Vec<OsString> = std::iter::once(&"config")
+            .chain(args)
+            .map(OsString::from)
+            .collect();
+        self.run_plain(&args, cap, &own)
+    }
+
+    /// From now on this runner ignores what the owner's git ignores: their `core.excludesFile`,
+    /// passed on to every later call. Without one git reads its default file itself, in the
+    /// `XDG_CONFIG_HOME` or `HOME` of [`git_env`].
+    pub(crate) fn ignore_as_owner(&mut self) -> Result<(), Refusal> {
+        const KEY: &str = "core.excludesFile";
+        match self.owner_config(&["-z", "--get", KEY], 64 * 1024) {
+            Ran::Ended(0, out) => {
+                let value = String::from_utf8_lossy(&out);
+                self.add_settings(&[(KEY, Some(value.trim_end_matches('\0')))]);
+                Ok(())
+            }
+            // Not set.
+            Ran::Ended(1, _) => Ok(()),
+            other => Err(other.refusal()),
         }
     }
 
