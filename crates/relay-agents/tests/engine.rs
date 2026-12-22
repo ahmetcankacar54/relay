@@ -1,3 +1,5 @@
+#[path = "support/reopen.rs"]
+mod reopen;
 #[path = "support/rights.rs"]
 mod rights;
 use std::collections::HashMap;
@@ -1405,7 +1407,8 @@ fn recovery_after_dropping_engine_mid_turn() {
     };
 
     // A new engine on the same store recovers the mid-turn thread and runs nothing by itself.
-    let engine2 = new_engine(tmp.path());
+    let engine2 =
+        rights::allowing(Engine::new(reopen::store(tmp.path()), fake_providers()).unwrap());
     let recovered = engine2
         .with_store(|s| s.thread(&thread_id))
         .unwrap()
