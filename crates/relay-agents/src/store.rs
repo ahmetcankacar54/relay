@@ -843,7 +843,7 @@ impl Store {
         })
     }
 
-    /// Brings session `old_id` of the old `relay remote` server in as [`Store::import_thread`]
+    /// Brings session `old_id` of the old `relay remote` server in as [`Store::import_thread_at`]
     /// does, and records `old_id` in the same transaction, so it is never brought in twice:
     /// `None` when it was recorded before (nothing is written). Its native id may be missing (the
     /// old session never finished a turn); with one, a thread that already carries that
@@ -853,15 +853,14 @@ impl Store {
         &self,
         old_id: &str,
         new_thread: NewThread,
-        items: Vec<ItemKind>,
+        times: (i64, i64),
+        items: Vec<(ItemKind, i64)>,
     ) -> Result<Option<Imported>, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             if old_remote_thread_tx(tx, old_id)?.is_some() {
                 return Ok(None);
             }
-            let now = (self.clock)();
-            let items = items.into_iter().map(|kind| (kind, now)).collect();
-            let imported = import_tx(tx, (now, now), new_thread, items)?;
+            let imported = import_tx(tx, times, new_thread, items)?;
             let thread_id = match &imported {
                 Imported::Created { thread, .. } => thread.id.as_str(),
                 Imported::Exists(id) => id.as_str(),
@@ -869,7 +868,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO old_remote_sessions (old_id, thread_id, imported_at)
                  VALUES (?1, ?2, ?3)",
-                params![old_id, thread_id, now],
+                params![old_id, thread_id, (self.clock)()],
             )?;
             Ok(Some(imported))
         })

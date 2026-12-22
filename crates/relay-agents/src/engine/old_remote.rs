@@ -15,7 +15,7 @@ use crate::delegate::{is_effort, is_model, is_session_id};
 use crate::model::{AccessMode, Agent, ItemKind, MAX_TEXT, NoticeLevel, Op, capped};
 use crate::store::{Imported, NewThread};
 
-use super::external::{account_key, import_access, import_title, imported_text};
+use super::external::{account_key, import_access, import_times, import_title, imported_text};
 use super::{Engine, EngineError, map_store_err};
 
 /// The most messages the old server kept for one session; only the newest are brought in.
@@ -68,6 +68,9 @@ struct OldSession {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// Unix ms of its last change; 0 when the file does not say.
+    #[serde(default)]
+    updated_at: i64,
     messages: Vec<OldMessage>,
 }
 
@@ -75,6 +78,9 @@ struct OldSession {
 struct OldMessage {
     role: String,
     text: String,
+    /// Unix ms it was written; 0 when the file does not say.
+    #[serde(default)]
+    at: i64,
 }
 
 /// A session that can be brought in: an id, an absolute folder.
@@ -85,9 +91,9 @@ fn readable(value: Value) -> Option<OldSession> {
 }
 
 /// The items of an old session: its newest messages in order (the owner's, the agent's, and a
-/// failed turn's words as a notice), each capped as an item is, an empty one left out; then the
-/// notice of an imported thread.
-fn old_items(agent: Agent, messages: Vec<OldMessage>) -> Vec<ItemKind> {
+/// failed turn's words as a notice), each capped as an item is and with its own time where it has
+/// one, an empty one left out; then the notice of an imported thread.
+fn old_items(agent: Agent, messages: Vec<OldMessage>) -> Vec<(ItemKind, Option<i64>)> {
     let skip = messages.len().saturating_sub(OLD_MESSAGES);
     let mut items = Vec::new();
     for message in messages.into_iter().skip(skip) {
@@ -95,7 +101,8 @@ fn old_items(agent: Agent, messages: Vec<OldMessage>) -> Vec<ItemKind> {
             continue;
         }
         let (text, truncated) = capped(&message.text, MAX_TEXT);
-        items.push(match message.role.as_str() {
+        let at = (message.at > 0).then_some(message.at);
+        let item = match message.role.as_str() {
             "user" => ItemKind::UserMessage {
                 text,
                 attachments: Vec::new(),
@@ -108,13 +115,15 @@ fn old_items(agent: Agent, messages: Vec<OldMessage>) -> Vec<ItemKind> {
                 text,
             },
             _ => continue,
-        });
+        };
+        items.push((item, at));
     }
-    items.push(ItemKind::Notice {
+    let notice = ItemKind::Notice {
         level: NoticeLevel::Info,
         code: "imported".to_owned(),
         text: imported_text(agent),
-    });
+    };
+    items.push((notice, None));
     items
 }
 
@@ -188,6 +197,9 @@ impl Engine {
         let account_name = account_id.is_some().then(|| old.account.clone()).flatten();
         let items = old_items(old.agent, old.messages);
         let title = import_title(&old.title, &items);
+        // With the times it had there, so it takes its place among the threads by its real age.
+        let now = core.store()?.now();
+        let (times, items) = import_times(0, old.updated_at, items, now);
         let named = |name: Option<String>, fits: fn(&str) -> bool| name.filter(|n| fits(n));
         let imported = core
             .store()?
@@ -204,6 +216,7 @@ impl Engine {
                     effort: named(old.effort, is_effort),
                     access,
                 },
+                times,
                 items,
             )
             .map_err(map_store_err)?;
@@ -229,10 +242,11 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn message(role: &str, text: &str) -> OldMessage {
+    fn message(role: &str, text: &str, at: i64) -> OldMessage {
         OldMessage {
             role: role.to_owned(),
             text: text.to_owned(),
+            at,
         }
     }
 
@@ -241,14 +255,16 @@ mod tests {
         let items = old_items(
             Agent::Codex,
             vec![
-                message("user", "Fix the tests"),
-                message("agent", "Done."),
-                message("error", "The turn failed."),
-                message("agent", "  "),
-                message("tool", "unknown role"),
+                message("user", "Fix the tests", 5),
+                message("agent", "Done.", 6),
+                message("error", "The turn failed.", 0),
+                message("agent", "  ", 7),
+                message("tool", "unknown role", 8),
             ],
         );
-        assert_eq!(items.len(), 4);
+        let (items, times): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        // Its own time where the old server wrote one; the notice is Relay's, written now.
+        assert_eq!(times, vec![Some(5), Some(6), None, None]);
         assert!(matches!(&items[0], ItemKind::UserMessage { text, .. } if text == "Fix the tests"));
         assert!(
             matches!(&items[1], ItemKind::AssistantMessage { text, truncated: false } if text == "Done.")
@@ -269,11 +285,11 @@ mod tests {
 
         // Only the newest messages the old server could have kept.
         let many = (0..OLD_MESSAGES + 3)
-            .map(|n| message("user", &format!("m{n}")))
+            .map(|n| message("user", &format!("m{n}"), 1))
             .collect();
         let items = old_items(Agent::Claude, many);
         assert_eq!(items.len(), OLD_MESSAGES + 1);
-        assert!(matches!(&items[0], ItemKind::UserMessage { text, .. } if text == "m3"));
+        assert!(matches!(&items[0].0, ItemKind::UserMessage { text, .. } if text == "m3"));
     }
 
     #[test]

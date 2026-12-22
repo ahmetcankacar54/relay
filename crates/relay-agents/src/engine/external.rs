@@ -149,8 +149,9 @@ fn history(
     items
 }
 
-/// The times of a thread brought in from elsewhere, from the agent's record, and of each of its
-/// items: created when the conversation started (the record's start, or its first message
+/// The times of a thread brought in from elsewhere, from the record's own (`created_at` and
+/// `updated_at`, Unix ms, 0 when it does not say), and of each of its items, the notice of the
+/// import last: created when the conversation started (the record's start, or its first message
 /// read, whichever is earlier), last active at the later of its last message read and the
 /// record's last change. A message's time may be only when its turn started (Codex dates both
 /// the owner's and the agent's words of a turn by the turn's start), so it never makes the
@@ -161,8 +162,9 @@ fn history(
 /// Antigravity gives no times on this path (neither the record's start nor its messages'): such a
 /// thread is created and last active at the record's last change, and every message takes that
 /// time.
-fn import_times(
-    found: &ExternalSession,
+pub(super) fn import_times(
+    created_at: i64,
+    updated_at: i64,
     history: Vec<(ItemKind, Option<i64>)>,
     now: i64,
 ) -> ((i64, i64), Vec<(ItemKind, i64)>) {
@@ -170,13 +172,13 @@ fn import_times(
     let first = history.iter().take(messages).find_map(|(_, at)| *at);
     let last = history.iter().take(messages).rev().find_map(|(_, at)| *at);
     let listed = |at: i64| (at > 0).then_some(at);
-    let created = [listed(found.created_at), first]
+    let created = [listed(created_at), first]
         .into_iter()
         .flatten()
         .min()
-        .or(listed(found.updated_at))
+        .or(listed(updated_at))
         .unwrap_or(now);
-    let updated = [last, listed(found.updated_at)]
+    let updated = [last, listed(updated_at)]
         .into_iter()
         .flatten()
         .max()
@@ -200,14 +202,14 @@ fn import_times(
 
 /// The title of an imported thread: the agent's, cut as a thread's own title is, else the first
 /// words of the owner's first message.
-pub(super) fn import_title(title: &str, items: &[ItemKind]) -> String {
+pub(super) fn import_title(title: &str, items: &[(ItemKind, Option<i64>)]) -> String {
     let title = fallback_title(title);
     if !title.is_empty() {
         return title;
     }
     items
         .iter()
-        .find_map(|item| match item {
+        .find_map(|(item, _)| match item {
             ItemKind::UserMessage { text, .. } => Some(fallback_title(text)),
             _ => None,
         })
@@ -496,15 +498,15 @@ impl Engine {
         let messages =
             provider.external_messages(&folder, &native_id, account_id.as_deref(), IMPORT_MESSAGES);
         let history = history(agent, messages);
-        let kinds: Vec<ItemKind> = history.iter().map(|(kind, _)| kind.clone()).collect();
-        let title = import_title(&found.title, &kinds);
+        let title = import_title(&found.title, &history);
 
         let mut core = self.lock_core();
         if core.removing_projects.contains(&project_id) {
             return Err(EngineError::NotFound);
         }
         // The thread and its messages keep the conversation's own times.
-        let (times, items) = import_times(&found, history, core.store()?.now());
+        let now = core.store()?.now();
+        let (times, items) = import_times(found.created_at, found.updated_at, history, now);
         let imported = core
             .store()?
             .import_thread_at(
@@ -610,7 +612,8 @@ mod tests {
     fn an_imported_thread_takes_the_times_of_its_conversation() {
         let now = 9_000;
         let times = |found: &ExternalSession, messages: Vec<ExternalMessage>| {
-            let (thread, items) = import_times(found, history(Agent::Codex, Ok(messages)), now);
+            let history = history(Agent::Codex, Ok(messages));
+            let (thread, items) = import_times(found.created_at, found.updated_at, history, now);
             (
                 thread,
                 items.into_iter().map(|(_, at)| at).collect::<Vec<_>>(),
@@ -662,11 +665,8 @@ mod tests {
             ((now, now), vec![now, now])
         );
         // Nothing read: only the notice, now; the thread keeps the record's times.
-        let (thread, items) = import_times(
-            &session(700, 3_000),
-            history(Agent::Claude, Err("gone".to_owned())),
-            now,
-        );
+        let unread = history(Agent::Claude, Err("gone".to_owned()));
+        let (thread, items) = import_times(700, 3_000, unread, now);
         assert_eq!(thread, (700, 3_000));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].1, now);
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn the_title_is_the_agents_cut_as_a_threads_or_the_first_words_of_the_owner() {
-        let items = vec![
+        let items = [
             ItemKind::AssistantMessage {
                 text: "Hello".to_owned(),
                 truncated: false,
@@ -684,7 +684,8 @@ mod tests {
                 attachments: Vec::new(),
                 client_msg_id: None,
             },
-        ];
+        ]
+        .map(|kind| (kind, None));
         assert_eq!(import_title("Named", &items), "Named");
         assert_eq!(import_title("  ", &items), "Fix the login form");
         let long = "word ".repeat(40);
