@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay не находит папку проекта. Выберите её снова.",
   "errors.relayCannotOpenAnyOfThe": "Relay не может открыть ни один из старых файлов сохранённых входов, поэтому не перенёс их. Relay попробует снова при следующем запуске.",
   "errors.relayCannotOpenItsOldSaved": "Relay не может открыть старые сохранённые входы: macOS не дала доступ к их ключу. Relay не перенёс их и попробует снова при следующем запуске.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay не может открыть старые сохранённые входы: системное хранилище ключей не дало доступ к их ключу. Relay не перенёс их и попробует снова при следующем запуске.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay не может открыть старые сохранённые входы: Windows не дала доступ к их ключу. Relay не перенёс их и попробует снова при следующем запуске.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay не может открыть резервную копию восстановления, указанную в journal.json, поэтому не перенёс сохранённые входы в новый формат.",
   "errors.relayCannotReadTheClaudeApp": "Relay не может прочитать данные приложения Claude. Файлы не изменены.",
   "errors.relayCannotReadTheClaudeCode": "Relay не может прочитать версию Claude Code. Проверьте файл Claude Code CLI.",

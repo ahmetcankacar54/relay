@@ -295,6 +295,22 @@ fn refusing(message: String, legacy: Option<LegacyUnseal>) -> PreparedVault {
     }
 }
 
+/// Relay could not have the old seal's key, in the words of the system that keeps it (`os` as
+/// `std::env::consts::OS`). shared/error-text.ts matches these sentences: change both together.
+pub fn old_key_refused(os: &str) -> &'static str {
+    match os {
+        "macos" => {
+            "Relay could not open its old saved sign-ins this time (macOS did not allow access to their key). Nothing was moved; Relay tries again at its next start."
+        }
+        "windows" => {
+            "Relay could not open its old saved sign-ins this time (Windows did not give access to their key). Nothing was moved; Relay tries again at its next start."
+        }
+        _ => {
+            "Relay could not open its old saved sign-ins this time (the system keyring did not give access to their key). Nothing was moved; Relay tries again at its next start."
+        }
+    }
+}
+
 /// Readies the app's vault at startup: loads the vault key, creating it only while no format-2
 /// file needs an existing one; migrates old files; marks the format. It never fails: `error`
 /// says what went wrong, and the sealer then refuses with that message, except that old files
@@ -367,10 +383,7 @@ pub fn prepare_vault(options: PrepareVault<'_>) -> PreparedVault {
         Sealer::with_legacy(&key, legacy_unseal.clone()).expect("a loaded vault key is 32 bytes");
     let (migration, error) = if matches!(state, VaultState::Legacy { .. }) {
         if legacy_available.is_some_and(|available| !available()) {
-            (
-                None,
-                Some("Relay could not open its old saved sign-ins this time (macOS did not allow access to their key). Nothing was moved; Relay tries again at its next start.".to_owned()),
-            )
+            (None, Some(old_key_refused(std::env::consts::OS).to_owned()))
         } else {
             match migrate_vault(vault, &sealer, &*legacy_unseal) {
                 Ok(migration) => {

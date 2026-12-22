@@ -1032,6 +1032,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay no encuentra la carpeta del proyecto. Vuelve a elegirla.",
   "errors.relayCannotOpenAnyOfThe": "Relay no puede abrir ninguno de los archivos de sesión guardados antiguos, así que no los movió. Relay lo vuelve a intentar en su próximo inicio.",
   "errors.relayCannotOpenItsOldSaved": "Relay no puede abrir sus sesiones guardadas antiguas: macOS no permitió el acceso a su clave. Relay no las movió y lo vuelve a intentar en su próximo inicio.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay no puede abrir sus sesiones guardadas antiguas: el depósito de claves del sistema no dio acceso a su clave. Relay no las movió y lo vuelve a intentar en su próximo inicio.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay no puede abrir sus sesiones guardadas antiguas: Windows no dio acceso a su clave. Relay no las movió y lo vuelve a intentar en su próximo inicio.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay no puede abrir la copia de seguridad de recuperación indicada en journal.json, así que no pasó las sesiones guardadas al formato nuevo.",
   "errors.relayCannotReadTheClaudeApp": "Relay no puede leer los datos de la app de Claude. No ha cambiado ningún archivo.",
   "errors.relayCannotReadTheClaudeCode": "Relay no puede leer la versión de Claude Code. Revisa el archivo de la CLI de Claude Code.",

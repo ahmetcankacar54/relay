@@ -253,6 +253,8 @@ const BACKEND_ERRORS: ReadonlyArray<readonly [backend: string, id: MessageId]> =
   ["journal.json’daki kurtarma yedeği açılamadı, bu yüzden kayıtlı girişler yeni biçime taşınmadı.", "errors.relayCannotOpenTheRecoveryBackup"],
   ["Relay could not open its old saved sign-ins this time (macOS did not allow access to their key). Nothing was moved; Relay tries again at its next start.", "errors.relayCannotOpenItsOldSaved"],
   ["Relay eski kayıtlı girişleri bu sefer açamadı (macOS anahtarlarına erişim izni vermedi). Hiçbir şey taşınmadı; Relay bir sonraki açılışta yeniden dener.", "errors.relayCannotOpenItsOldSaved"],
+  ["Relay could not open its old saved sign-ins this time (Windows did not give access to their key). Nothing was moved; Relay tries again at its next start.", "errors.relayCannotOpenItsOldSavedWindows"],
+  ["Relay could not open its old saved sign-ins this time (the system keyring did not give access to their key). Nothing was moved; Relay tries again at its next start.", "errors.relayCannotOpenItsOldSavedLinux"],
   // Core errors thrown in English since the i18n migration (crates/relay-core, relay-app), then their former Turkish text.
   ["The data folder cannot be a symbolic link.", "errors.theDataFolderCannotBeA"],
   ["Veri klasörü sembolik bağlantı olamaz.", "errors.theDataFolderCannotBeA"],

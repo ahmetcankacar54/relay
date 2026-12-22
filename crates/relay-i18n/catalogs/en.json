@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay cannot find the project folder. Select it again.",
   "errors.relayCannotOpenAnyOfThe": "Relay cannot open any of the old saved sign-in files, so it did not move them. Relay tries again at its next start.",
   "errors.relayCannotOpenItsOldSaved": "Relay cannot open its old saved sign-ins: macOS did not allow access to their key. Relay did not move them and tries again at its next start.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay cannot open its old saved sign-ins: the system keyring did not give access to their key. Relay did not move them and tries again at its next start.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay cannot open its old saved sign-ins: Windows did not give access to their key. Relay did not move them and tries again at its next start.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay cannot open the recovery backup named in journal.json, so it did not move the saved sign-ins to the new format.",
   "errors.relayCannotReadTheClaudeApp": "Relay cannot read the Claude app data. It did not change any files.",
   "errors.relayCannotReadTheClaudeCode": "Relay cannot read the Claude Code version. Check the Claude Code CLI file.",

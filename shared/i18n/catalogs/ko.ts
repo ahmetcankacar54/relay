@@ -1030,6 +1030,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay가 프로젝트 폴더를 찾을 수 없어요. 다시 선택하세요.",
   "errors.relayCannotOpenAnyOfThe": "Relay가 이전에 저장된 로그인 파일을 하나도 열 수 없어서 옮기지 않았어요. 다음에 시작할 때 다시 시도해요.",
   "errors.relayCannotOpenItsOldSaved": "Relay가 이전에 저장된 로그인을 열 수 없어요. macOS가 해당 키에 대한 접근을 허용하지 않았어요. Relay는 로그인을 옮기지 않았고 다음에 시작할 때 다시 시도해요.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay가 이전에 저장된 로그인을 열 수 없어요. 시스템 키링에서 해당 키를 받지 못했어요. Relay는 로그인을 옮기지 않았고 다음에 시작할 때 다시 시도해요.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay가 이전에 저장된 로그인을 열 수 없어요. Windows에서 해당 키를 받지 못했어요. Relay는 로그인을 옮기지 않았고 다음에 시작할 때 다시 시도해요.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay가 journal.json에 지정된 복구 백업을 열 수 없어서 저장된 로그인을 새 형식으로 옮기지 않았어요.",
   "errors.relayCannotReadTheClaudeApp": "Relay가 Claude 앱 데이터를 읽을 수 없어요. 파일은 변경하지 않았어요.",
   "errors.relayCannotReadTheClaudeCode": "Relay가 Claude Code 버전을 읽을 수 없어요. Claude Code CLI 파일을 확인하세요.",

@@ -1031,6 +1031,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay はプロジェクトフォルダを見つけられません。もう一度選択してください。",
   "errors.relayCannotOpenAnyOfThe": "Relay は古い保存済みサインインファイルをどれも開けないため、移動しませんでした。次回の起動時に再試行します。",
   "errors.relayCannotOpenItsOldSaved": "Relay は古い保存済みサインインを開けません: macOS がそのキーへのアクセスを許可しませんでした。Relay はそれらを移動せず、次回の起動時に再試行します。",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay は古い保存済みサインインを開けません: システムのキーリングからそのキーを取得できませんでした。Relay はそれらを移動せず、次回の起動時に再試行します。",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay は古い保存済みサインインを開けません: Windows からそのキーを取得できませんでした。Relay はそれらを移動せず、次回の起動時に再試行します。",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay は journal.json に記載された復旧用バックアップを開けないため、保存済みサインインを新しい形式に移行しませんでした。",
   "errors.relayCannotReadTheClaudeApp": "Relay は Claude アプリのデータを読み取れません。ファイルは変更していません。",
   "errors.relayCannotReadTheClaudeCode": "Relay は Claude Code のバージョンを読み取れません。Claude Code CLI のファイルを確認してください。",

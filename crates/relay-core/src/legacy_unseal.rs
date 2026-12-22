@@ -10,7 +10,8 @@
 //! Like OSCrypt, an empty blob opens as "" and one without a known prefix is old clear text.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -40,6 +41,11 @@ const SECRET_SCHEMA: &str = "chrome_libsecret_os_crypt_password_v2";
 /// Where distributions and source installs put secret-tool, tried in this order; never PATH.
 const SECRET_TOOLS: [&str; 2] = ["/usr/bin/secret-tool", "/usr/local/bin/secret-tool"];
 const BUSCTL: &str = "/usr/bin/busctl";
+/// What Chromium's item for Relay is found by in the Secret Service.
+const SAFE_STORAGE_ITEM: [(&str, &str); 2] = [
+    ("xdg:schema", SECRET_SCHEMA),
+    ("application", LINUX_APP_NAME),
+];
 
 /// Electron's own messages: no key for the old seal, or a blob it does not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -189,7 +195,7 @@ impl LegacyKeySource {
     /// Linux: the `v11` secret from the desktop's keyring, chosen as Chromium does.
     pub fn linux_from_keyring(env: &dyn Fn(&str) -> Option<String>) -> Self {
         Self::Linux {
-            v11_secret: linux_v11_secret(env, &|file, args, timeout| {
+            v11_secret: linux_v11_secret(env, &ask_secret_service, &|file, args, timeout| {
                 run_tool(file, args, None, timeout, MAX_BUFFER)
             }),
         }
@@ -326,26 +332,138 @@ pub fn linux_kwallet(env: &dyn Fn(&str) -> Option<String>) -> Option<(String, St
     Some((format!("org.kde.{daemon}"), format!("/modules/{daemon}")))
 }
 
-/// Reads the `v11` secret through secret-tool (Secret Service) or busctl (KWallet); `None` when
-/// no keyring answers or none holds it.
-pub fn linux_v11_secret(env: &dyn Fn(&str) -> Option<String>, run: Run<'_>) -> Option<String> {
+/// What the Secret Service answered when Relay asked it itself, over D-Bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyringAnswer {
+    Secret(String),
+    /// The keyring is locked, and the user declined to unlock it or did not answer in time.
+    NotUnlocked,
+    /// No service, no such item, an error, or no answer in time.
+    Nothing,
+}
+
+/// Asks the Secret Service for the item with these attributes.
+pub type AskKeyring<'a> = &'a dyn Fn(&[(&str, &str)]) -> KeyringAnswer;
+
+/// Reads the `v11` secret from the Secret Service, through `ask` or else secret-tool, or from
+/// KWallet through busctl; `None` when no keyring answers or none holds it.
+pub fn linux_v11_secret(
+    env: &dyn Fn(&str) -> Option<String>,
+    ask: AskKeyring<'_>,
+    run: Run<'_>,
+) -> Option<String> {
     match linux_kwallet(env) {
         Some((service, object)) => kwallet_secret(run, &service, &object),
-        None => secret_service_secret(run),
+        None => secret_service_secret(ask, run),
     }
 }
 
-fn secret_service_secret(run: Run<'_>) -> Option<String> {
+/// Runs `read` on its own thread and waits a bounded time for it, because D-Bus calls and unlock
+/// prompts have no time limit of their own: `quick` for the answer, and `prompt` more from the
+/// moment `read` says that it is about to ask the user. That call returns false once nobody
+/// waits any more; the user must not be asked then.
+pub fn keyring_answer_within(
+    quick: Duration,
+    prompt: Duration,
+    read: impl FnOnce(&dyn Fn() -> bool) -> KeyringAnswer + Send + 'static,
+) -> KeyringAnswer {
+    enum Step {
+        AskingUser,
+        Answered(KeyringAnswer),
+    }
+    let (send, steps) = mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("legacy-keyring".to_owned())
+        .spawn(move || {
+            let answer = read(&|| send.send(Step::AskingUser).is_ok());
+            let _ = send.send(Step::Answered(answer));
+        });
+    if started.is_err() {
+        return KeyringAnswer::Nothing;
+    }
+    let deadline = match steps.recv_timeout(quick) {
+        Ok(Step::Answered(answer)) => return answer,
+        Ok(Step::AskingUser) => Instant::now() + prompt,
+        Err(_) => return KeyringAnswer::Nothing,
+    };
+    loop {
+        match steps.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Step::Answered(answer)) => return answer,
+            Ok(Step::AskingUser) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return KeyringAnswer::NotUnlocked,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return KeyringAnswer::Nothing,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ask_secret_service(attributes: &[(&str, &str)]) -> KeyringAnswer {
+    let attributes: Vec<(String, String)> = attributes
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    keyring_answer_within(QUICK_TIMEOUT, PROMPT_TIMEOUT, move |asking_user| {
+        read_secret_service(&attributes, asking_user).unwrap_or(KeyringAnswer::Nothing)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ask_secret_service(_: &[(&str, &str)]) -> KeyringAnswer {
+    KeyringAnswer::Nothing
+}
+
+/// The first item with these attributes, as Chromium takes it; a locked one is unlocked first.
+#[cfg(target_os = "linux")]
+fn read_secret_service(
+    attributes: &[(String, String)],
+    asking_user: &dyn Fn() -> bool,
+) -> Result<KeyringAnswer, secret_service::Error> {
+    use secret_service::EncryptionType;
+    use secret_service::blocking::{Item, SecretService};
+    let secret = |item: &Item<'_>| {
+        let bytes = item.get_secret()?;
+        Ok::<_, secret_service::Error>(
+            String::from_utf8(bytes)
+                .ok()
+                .filter(|secret| !secret.is_empty())
+                .map_or(KeyringAnswer::Nothing, KeyringAnswer::Secret),
+        )
+    };
+    let service = SecretService::connect(EncryptionType::Dh)?;
+    let found = service.search_items(
+        attributes
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect(),
+    )?;
+    if let Some(item) = found.unlocked.first() {
+        return secret(item);
+    }
+    let Some(item) = found.locked.first() else {
+        return Ok(KeyringAnswer::Nothing);
+    };
+    if !asking_user() {
+        return Ok(KeyringAnswer::Nothing);
+    }
+    match item.unlock() {
+        Err(secret_service::Error::Prompt) => return Ok(KeyringAnswer::NotUnlocked),
+        unlocked => unlocked?,
+    }
+    secret(item)
+}
+
+fn secret_service_secret(ask: AskKeyring<'_>, run: Run<'_>) -> Option<String> {
+    match ask(&SAFE_STORAGE_ITEM) {
+        KeyringAnswer::Secret(secret) => return Some(secret),
+        // secret-tool would only ask the user the same question again.
+        KeyringAnswer::NotUnlocked => return None,
+        KeyringAnswer::Nothing => {}
+    }
+    let [(schema, schema_name), (application, name)] = SAFE_STORAGE_ITEM;
     for tool in SECRET_TOOLS {
         match run(
             Path::new(tool),
-            &[
-                "lookup",
-                "xdg:schema",
-                SECRET_SCHEMA,
-                "application",
-                LINUX_APP_NAME,
-            ],
+            &["lookup", schema, schema_name, application, name],
             PROMPT_TIMEOUT,
         ) {
             // Not installed there: the next place.

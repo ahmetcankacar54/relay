@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay kan de projectmap niet vinden. Kies hem opnieuw.",
   "errors.relayCannotOpenAnyOfThe": "Relay kan geen van de oude opgeslagen aanmeldingsbestanden openen en heeft ze dus niet verplaatst. Relay probeert het opnieuw bij de volgende start.",
   "errors.relayCannotOpenItsOldSaved": "Relay kan de oude opgeslagen aanmeldingen niet openen: macOS gaf geen toegang tot de sleutel ervan. Relay heeft ze niet verplaatst en probeert het opnieuw bij de volgende start.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay kan de oude opgeslagen aanmeldingen niet openen: de sleutelbos van het systeem gaf geen toegang tot de sleutel ervan. Relay heeft ze niet verplaatst en probeert het opnieuw bij de volgende start.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay kan de oude opgeslagen aanmeldingen niet openen: Windows gaf geen toegang tot de sleutel ervan. Relay heeft ze niet verplaatst en probeert het opnieuw bij de volgende start.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay kan de herstelback-up uit journal.json niet openen en heeft de opgeslagen aanmeldingen dus niet naar het nieuwe formaat verplaatst.",
   "errors.relayCannotReadTheClaudeApp": "Relay kan de gegevens van de Claude-app niet lezen. Er zijn geen bestanden gewijzigd.",
   "errors.relayCannotReadTheClaudeCode": "Relay kan de versie van Claude Code niet lezen. Controleer het bestand van de Claude Code CLI.",

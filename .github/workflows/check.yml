@@ -284,6 +284,11 @@ jobs:
             xvfb-run --auto-servernum npx --yes "$RELAY_GOLDEN_ELECTRON" scripts/parity/safe-storage-golden.cjs "$dir" Relay
             cat "$dir/golden.json"
             secret-tool search --all xdg:schema chrome_libsecret_os_crypt_password_v2 2>&1 | grep -v "^secret = " || true
+            # The fallback finds the item by the same attributes.
+            test -n "$(secret-tool lookup xdg:schema chrome_libsecret_os_crypt_password_v2 application Relay)"
+            # Stock desktops have no secret-tool: Relay must read the keyring itself.
+            sudo mv /usr/bin/secret-tool /usr/bin/secret-tool.away
+            test ! -e /usr/local/bin/secret-tool
             RELAY_SAFE_STORAGE_GOLDEN_DIR="$dir" cargo test -p relay-core --test legacy_unseal -- --ignored system_golden_from_env --exact
           '
       - name: Linux v10 (--password-store=basic, "peanuts")

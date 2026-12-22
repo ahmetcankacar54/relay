@@ -11,7 +11,7 @@ use helpers::{FakeSecurity, Options, legacy_seal, legacy_unseal};
 use relay_core::desktop_files::write_bytes;
 use relay_core::vault_crypto::{LegacyUnseal, Sealer};
 use relay_core::vault_migration::{
-    PrepareVault, PreparedVault, VaultState, prepare_vault, vault_state,
+    PrepareVault, PreparedVault, VaultState, old_key_refused, prepare_vault, vault_state,
 };
 
 const ACCOUNT: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -165,13 +165,29 @@ fn prepare_vault_leaves_an_old_vault_alone_while_safe_storage_cannot_be_used() {
         legacy_available: Some(&|| false),
         tool: Some(security.tool()),
     });
-    assert!(r.error.unwrap().contains("Nothing was moved"));
+    assert_eq!(
+        r.error.as_deref(),
+        Some(old_key_refused(std::env::consts::OS))
+    );
     assert!(r.migration.is_none());
     assert!(is_legacy(vault));
     assert_eq!(
         get(vault, &format!("accounts/{ACCOUNT}.bin")),
         legacy_seal("account")
     );
+}
+
+#[test]
+fn an_old_key_that_cannot_be_had_is_blamed_on_the_system_that_keeps_it() {
+    for (os, keeper) in [
+        ("macos", "(macOS did not"),
+        ("windows", "(Windows did not"),
+        ("linux", "(the system keyring did not"),
+    ] {
+        let sentence = old_key_refused(os);
+        assert!(sentence.contains(keeper), "{sentence}");
+        assert!(sentence.contains("Nothing was moved"), "{sentence}");
+    }
 }
 
 #[cfg(unix)]
