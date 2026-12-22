@@ -197,7 +197,7 @@ export function createDemoClient(
         const key = `${p.agent}:${p.accountId ?? ""}`;
         let models = modelsCache.get(key);
         if (!models) {
-          models = modelsFor();
+          models = modelsFor(p.agent, p.accountId);
           modelsCache.set(key, models);
         }
         return { models: clone(models) } as SessionsMethods[M]["result"];

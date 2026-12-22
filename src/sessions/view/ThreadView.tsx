@@ -364,7 +364,6 @@ export function ThreadView({
         projects={projects}
         agents={agents}
         models={models}
-        accounts={accounts}
         isNarrow={isNarrow}
         creating={actions.creating}
         actionError={actions.actionError}

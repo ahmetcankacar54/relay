@@ -589,6 +589,7 @@ export function ModelPicker({
     selectedModelId === undefined
       ? t("sessions.default")
       : (resolved.matched?.name ?? selectedModelId);
+  const missingNote = resolved.isMissingModel && t("sessions.modelNotInList");
 
   const trigger = (
     <button
@@ -597,22 +598,22 @@ export function ModelPicker({
       data-slot="model-chip"
       data-agent={selectedAgent}
       data-model-missing={resolved.isMissingModel ? "true" : undefined}
-      aria-label={`${t("sessions.model")}: ${agentLabel(selectedAgent, t)} · ${chipLabel}`}
-      className={cn(
-        pickerChipClass,
-        resolved.isMissingModel && "border-warn/40",
-      )}
+      aria-label={`${t("sessions.model")}: ${agentLabel(selectedAgent, t)} · ${chipLabel}${missingNote ? ` ${missingNote}` : ""}`}
+      className={cn(pickerChipClass, missingNote && "border-warn/40")}
     >
       <ProviderLogo provider={selectedAgent} size="sm" />
       <span className="truncate">{chipLabel}</span>
-      {resolved.isMissingModel && (
-        <Badge
-          variant="warn"
-          data-slot="model-missing-badge"
-          className="h-4 px-1 text-2xs"
-        >
-          {t("sessions.modelNotInList")}
-        </Badge>
+      {missingNote && (
+        <>
+          {/* Two words on screen are two words to whoever says the button's name. */}{" "}
+          <Badge
+            variant="warn"
+            data-slot="model-missing-badge"
+            className="h-4 px-1 text-2xs"
+          >
+            {missingNote}
+          </Badge>
+        </>
       )}
       <ChevronDown
         aria-hidden="true"

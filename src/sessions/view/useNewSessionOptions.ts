@@ -9,16 +9,18 @@ import {
 import type {
   AccessMode,
   AccessOffer,
+  AccountInfo,
   Agent,
   AgentInfo,
 } from "../../../shared/sessions";
 import {
   defaultAccessMode,
-  findModelById,
   loadProjectDefaults,
-  modelEfforts,
+  offeredEfforts,
   resolveModelState,
+  saveProjectAccount,
   saveProjectDefaults,
+  startingAccount,
 } from "../lib/pickers";
 import {
   modelsCacheKey,
@@ -54,8 +56,9 @@ export function useNewSessionOptions({
   accounts,
 }: UseNewSessionOptionsParams) {
   const [newOptions, setNewOptions] = useState<NewSessionOptions>({});
-  const [selectedAccountByAgent, setSelectedAccountByAgent] = useState<
-    Partial<Record<Agent, string>>
+  /** The account picked on this page for each agent, and the project it was picked in. */
+  const [pickedAccounts, setPickedAccounts] = useState<
+    Partial<Record<Agent, { id: string; projectId: string }>>
   >({});
   const restoredProjectKeyRef = useRef<string>("");
 
@@ -149,18 +152,42 @@ export function useNewSessionOptions({
   const newSessionSupportsAccounts = Boolean(
     !openThreadId && chosenAgentInfo?.capabilities.accounts,
   );
-  const newSelectedAccountId = chosenAgentInfo
-    ? selectedAccountByAgent[chosenAgentInfo.agent]
-    : undefined;
+
+  const readLimits = () => store.getSnapshot().limits;
+  const limits = useSyncExternalStore(store.subscribe, readLimits, readLimits);
+  const rememberedAccounts = useMemo(
+    () => loadProjectDefaults(effectiveProjectId)?.accounts,
+    [effectiveProjectId],
+  );
+  /**
+   * The account a new session of `agent` would run as: the one picked here for the project; else
+   * the one the project used last, while its sign-in holds; else the pick made in another project
+   * a moment ago; else the only one there is.
+   */
+  const newAccountFor = (agent: Agent): AccountInfo | undefined => {
+    if (!agents.find((a) => a.agent === agent)?.capabilities.accounts)
+      return undefined;
+    const list = accounts[agent]?.accounts ?? [];
+    const picked = pickedAccounts[agent];
+    const remembered = rememberedAccounts?.[agent];
+    if (picked && (picked.projectId === effectiveProjectId || !remembered))
+      return list.find((account) => account.id === picked.id);
+    const signedOut = (accountId: string) =>
+      limits.some(
+        (entry) =>
+          entry.agent === agent &&
+          entry.accountId === accountId &&
+          entry.signedIn === false,
+      );
+    return startingAccount(list, signedOut, remembered);
+  };
   const newAccountsEntry = chosenAgentInfo
     ? accounts[chosenAgentInfo.agent]
     : undefined;
-  const newSelectedAccount = newAccountsEntry?.accounts.find(
-    (a) => a.id === newSelectedAccountId,
-  );
-  const newModelsAccountId = newSessionSupportsAccounts
-    ? newSelectedAccount?.id
+  const newSelectedAccount = chosenAgentInfo
+    ? newAccountFor(chosenAgentInfo.agent)
     : undefined;
+  const newModelsAccountId = newSelectedAccount?.id;
   const newModelsEntry = chosenAgentInfo
     ? models[modelsCacheKey(chosenAgentInfo.agent, newModelsAccountId)]
     : undefined;
@@ -181,18 +208,28 @@ export function useNewSessionOptions({
     ],
   );
 
-  // Load accounts & models for the chosen new-session agent.
+  // The accounts of every agent that runs as one: the model picker names each agent's account.
   useEffect(() => {
-    if (!newSessionAgent) return;
-    if (newSessionSupportsAccounts) {
-      void store.loadAccounts(newSessionAgent).catch(() => {});
+    if (openThreadId) return;
+    for (const info of availableAgents) {
+      if (info.capabilities.accounts)
+        void store.loadAccounts(info.agent).catch(() => {});
     }
+  }, [store, openThreadId, availableAgents]);
+
+  // The models of the chosen agent, once it is known which account's list to read.
+  const accountsKnown =
+    !newSessionSupportsAccounts ||
+    newAccountsEntry?.status === "ready" ||
+    newAccountsEntry?.status === "error";
+  useEffect(() => {
+    if (!newSessionAgent || !accountsKnown) return;
     void store.loadModels(newSessionAgent, newModelsAccountId).catch(() => {});
     // Again when the agents are read again after `agents-changed`, which dropped the lists.
   }, [
     store,
     newSessionAgent,
-    newSessionSupportsAccounts,
+    accountsKnown,
     newModelsAccountId,
     chosenAgentInfo,
   ]);
@@ -205,15 +242,14 @@ export function useNewSessionOptions({
     );
   }, [openThreadId, newModelState.shouldDropEffort]);
 
+  const newAccountForRef = useRef(newAccountFor);
+  newAccountForRef.current = newAccountFor;
   const requestNewSessionModels = useCallback(
     (agent: Agent) => {
-      const info = agents.find((a) => a.agent === agent);
-      const acctId = info?.capabilities.accounts
-        ? selectedAccountByAgent[agent]
-        : undefined;
-      void store.loadModels(agent, acctId).catch(() => {});
+      const accountId = newAccountForRef.current(agent)?.id;
+      void store.loadModels(agent, accountId).catch(() => {});
     },
-    [store, agents, selectedAccountByAgent],
+    [store],
   );
 
   const persistNewSessionDefaults = useCallback(
@@ -225,10 +261,13 @@ export function useNewSessionOptions({
         effort?: string;
         access?: AccessMode;
         previousAccess?: AccessMode;
+        accountId?: string;
       },
     ) => {
       if (!projectId) return;
       saveProjectDefaults(projectId, next);
+      if (next.agent && next.accountId)
+        saveProjectAccount(projectId, next.agent, next.accountId);
     },
     [],
   );
@@ -244,16 +283,10 @@ export function useNewSessionOptions({
         ? prevNonFull
         : startAccess(nextOffers)
       : effectiveNewAccess;
-    const nextAccountId = agentInfo?.capabilities.accounts
-      ? selectedAccountByAgent[agent]
-      : undefined;
-    const entry = models[modelsCacheKey(agent, nextAccountId)];
+    const entry = models[modelsCacheKey(agent, newAccountFor(agent)?.id)];
     let nextEffort = switchingAgent ? undefined : newOptions.effort;
     if (!switchingAgent && entry?.status === "ready") {
-      const nextModel = modelId
-        ? findModelById(entry.models, modelId)?.model
-        : entry.models.find((m) => m.isDefault);
-      const nextEfforts = nextModel ? modelEfforts(nextModel) : [];
+      const nextEfforts = offeredEfforts(entry.models, modelId);
       if (nextEffort && !nextEfforts.includes(nextEffort)) {
         nextEffort = undefined;
       }
@@ -323,22 +356,22 @@ export function useNewSessionOptions({
   };
 
   const handleSelectNewAccount = (agent: Agent, accountId: string) => {
-    setSelectedAccountByAgent((prev) => ({
+    setPickedAccounts((prev) => ({
       ...prev,
-      [agent]: accountId,
+      [agent]: { id: accountId, projectId: effectiveProjectId },
     }));
+    saveProjectAccount(effectiveProjectId, agent, accountId);
   };
 
   return {
     newOptions,
     setNewOptions,
-    selectedAccountByAgent,
+    newAccountFor,
     chosenAgentInfo,
     newAccessOffers,
     fallbackNewNonFullAccess,
     effectiveNewAccess,
     newReturnAccess,
-    newSelectedAccountId,
     newAccountsEntry,
     newSelectedAccount,
     newModelsEntry,

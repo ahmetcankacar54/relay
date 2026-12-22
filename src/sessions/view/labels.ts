@@ -106,6 +106,8 @@ export function effortLabel(effort: string, t: T): string {
       return t("sessions.effortXHigh");
     case "max":
       return t("sessions.effortMax");
+    case "ultra":
+      return t("sessions.effortUltra");
     default:
       return effort;
   }

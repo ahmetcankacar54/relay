@@ -17,7 +17,8 @@ use relay_agents::engine::{
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Capabilities, Cursor,
     Enforcer, Envelope, FailureClass, FileDiff, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
-    MessageState, Model, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions, TurnUsage,
+    MessageState, Model, ModelVariant, NoticeLevel, Op, ThreadState, ToolKind, TurnOptions,
+    TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnRequest,
@@ -2522,6 +2523,172 @@ fn model_cache_skips_empty_answers_and_refreshes_after_ttl() {
     assert_eq!(r5["models"][0]["id"], "m-v2");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
+    engine.shutdown();
+}
+
+/// Lists an account's own model, nothing while that account is `busy`, and without an account what
+/// every account takes.
+struct BusyAccountProvider {
+    busy: Arc<AtomicBool>,
+}
+
+impl Provider for BusyAccountProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        let id = match account_id {
+            Some(_) if self.busy.load(Ordering::SeqCst) => return Vec::new(),
+            Some(_) => "own",
+            None => "short",
+        };
+        vec![Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            note: None,
+            efforts: vec!["high".to_owned()],
+            default_effort: None,
+            is_default: false,
+            variants: vec![],
+        }]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, _sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn an_account_that_cannot_be_read_now_is_offered_what_every_account_takes_until_it_can() {
+    let tmp = tempdir().unwrap();
+    let busy = Arc::new(AtomicBool::new(true));
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(BusyAccountProvider {
+            busy: Arc::clone(&busy),
+        }),
+    );
+    let store = Store::open(&tmp.path().join("store"), LockBy::Cli).unwrap();
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
+    let listed = || {
+        let params = serde_json::json!({ "agent": "claude", "accountId": "acct-1" });
+        let answer = engine.call(&Caller::Desktop, "models.get", params).unwrap();
+        answer["models"][0]["id"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(listed(), "short");
+    // Never kept for the account: its own list is read as soon as it can be, and that one is.
+    busy.store(false, Ordering::SeqCst);
+    assert_eq!(listed(), "own");
+    busy.store(true, Ordering::SeqCst);
+    assert_eq!(listed(), "own");
+    engine.shutdown();
+}
+
+/// Lists models none of which is the default, and says at the start of each turn which one it
+/// chose by itself.
+struct OwnModelProvider {
+    chosen: Arc<Mutex<&'static str>>,
+}
+
+impl Provider for OwnModelProvider {
+    fn capabilities(&self) -> Capabilities {
+        FakeProvider::new(Duration::ZERO).capabilities()
+    }
+
+    fn models(&self, _account_id: Option<&str>) -> Vec<Model> {
+        let model = |id: &str, variants: Vec<ModelVariant>| Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            note: None,
+            efforts: variants.iter().map(|v| v.effort.clone()).collect(),
+            default_effort: None,
+            is_default: false,
+            variants,
+        };
+        let level = |effort: &str| ModelVariant {
+            effort: effort.to_owned(),
+            id: format!("deep-{effort}"),
+        };
+        vec![
+            model("quick", vec![]),
+            model("deep", vec![level("low"), level("high")]),
+        ]
+    }
+
+    fn run_turn(&self, _request: &TurnRequest, sink: &dyn Sink, _stop: &Stop) -> TurnEnd {
+        sink.event(ProviderEvent::DefaultModel(
+            (*self.chosen.lock().unwrap()).to_owned(),
+        ));
+        TurnEnd::Completed
+    }
+}
+
+#[test]
+fn the_model_an_agent_chose_by_itself_is_marked_in_its_list_for_its_account_and_kept() {
+    let tmp = tempdir().unwrap();
+    let chosen = Arc::new(Mutex::new("quick"));
+    let engine_on = |dir: &Path| {
+        let provider = OwnModelProvider {
+            chosen: Arc::clone(&chosen),
+        };
+        let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+        providers.insert(Agent::Claude, Arc::new(provider));
+        let store = Store::open(dir, LockBy::Cli).unwrap();
+        rights::allowing(Engine::new(store, providers).unwrap())
+    };
+    let marked = |engine: &Engine, account: Option<&str>| -> Vec<(String, Option<String>)> {
+        let mut params = serde_json::json!({ "agent": "claude" });
+        if let Some(account) = account {
+            params["accountId"] = account.into();
+        }
+        let answer = engine.call(&Caller::Desktop, "models.get", params).unwrap();
+        let models: Vec<Model> = serde_json::from_value(answer["models"].clone()).unwrap();
+        models
+            .into_iter()
+            .filter(|m| m.is_default)
+            .map(|m| (m.id, m.default_effort))
+            .collect()
+    };
+
+    let engine = engine_on(&tmp.path().join("store"));
+    let project = engine.add_project(tmp.path()).unwrap();
+    let thread = engine
+        .create_thread(new_thread(&project.id, "Own"))
+        .unwrap();
+    // Read, and so held, before the agent says anything.
+    assert_eq!(marked(&engine, None), vec![]);
+
+    let sub = engine.subscribe(Caller::Desktop);
+    let run =
+        |id: &str| -> usize {
+            engine.send(&thread.id, msg(id, "go")).unwrap();
+            recv_until(&sub, WAIT_TIMEOUT, |env| {
+            matches!(&env.op, Op::ThreadUpsert { thread: t } if t.state == ThreadState::Idle)
+        })
+        .iter()
+        .filter(|env| env.op == Op::AgentsChanged)
+        .count()
+        };
+    // The pages are told once, and the list held is let go of.
+    assert_eq!(run("m-1"), 1);
+    assert_eq!(marked(&engine, None), vec![("quick".to_owned(), None)]);
+    assert_eq!(run("m-2"), 0);
+    // Another choice; by a level, where the level is part of the model's name.
+    *chosen.lock().unwrap() = "deep-high";
+    assert_eq!(run("m-3"), 1);
+    let deep = vec![("deep".to_owned(), Some("high".to_owned()))];
+    assert_eq!(marked(&engine, None), deep);
+    // It was the choice of a session without an account, and says nothing of one with an account.
+    assert_eq!(marked(&engine, Some("acct-1")), vec![]);
+    // What is no model's name is not kept.
+    *chosen.lock().unwrap() = "--flag";
+    assert_eq!(run("m-4"), 0);
+    engine.shutdown();
+
+    let engine = engine_on(&tmp.path().join("store"));
+    assert_eq!(marked(&engine, None), deep);
     engine.shutdown();
 }
 

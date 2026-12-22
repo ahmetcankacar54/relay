@@ -2366,6 +2366,7 @@ export default {
   "sessions.effortMax": "Максимум",
   "sessions.effortMedium": "Середній",
   "sessions.effortMinimal": "Мінімальний",
+  "sessions.effortUltra": "Ультра",
   "sessions.effortXHigh": "Надвисокий",
   "sessions.elsewhere.adding": "Сеанс додається…",
   "sessions.elsewhere.ago": "{time} тому",

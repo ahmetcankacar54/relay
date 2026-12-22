@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::delegate::is_model;
 use crate::model::{
     AppendField, ApprovalChoice, ApprovalOption, Failure, FailureClass, FileDiff, Item, ItemKind,
     ItemStatus, MAX_DIFFS, MAX_OUTPUT, MAX_TEXT, NoticeLevel, Op, ThreadState, TurnUsage, capped,
@@ -7,7 +8,7 @@ use crate::model::{
 use crate::provider::{ApprovalAnswer, ProviderEvent, Reply};
 
 use super::coalesce::CoalesceState;
-use super::subscriptions::json_weight;
+use super::subscriptions::{Audience, json_weight};
 use super::turns::{ActiveTurn, TurnLaunch, active_thread_state, spawn_turn};
 use super::{APPROVAL_EMPTY_TEXT, APPROVAL_NOT_SHOWN_TEXT, Core, Engine, LIVE_ITEMS_TEXT};
 use crate::approval::Unshowable;
@@ -219,6 +220,9 @@ impl Engine {
                 ProviderEvent::Usage(usage) => {
                     Self::handle_usage(&mut core, thread_id, usage);
                 }
+                ProviderEvent::DefaultModel(model) => {
+                    Self::handle_default_model(&mut core, thread_id, &model);
+                }
             }
         }
         for launch in launches {
@@ -259,6 +263,25 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The model the agent chose by itself for a new session is kept (it outlives a restart), and
+    /// a change drops the agent's model list, here and on every page, so the next one marks it. A
+    /// store that cannot keep it does not end the turn: only the mark is missing.
+    fn handle_default_model(core: &mut Core, thread_id: &str, model: &str) {
+        let Some(active) = core.running.get(thread_id).filter(|_| is_model(model)) else {
+            return;
+        };
+        let (agent, account_id) = (active.thread.agent, active.thread.account_id.clone());
+        let store = core.store.as_ref().unwrap();
+        if !matches!(
+            store.keep_default_model(agent, account_id.as_deref(), model),
+            Ok(true)
+        ) {
+            return;
+        }
+        core.models_cache.remove(&(agent, account_id));
+        core.emit_op(Op::AgentsChanged, Audience::all());
     }
 
     fn handle_native_record(

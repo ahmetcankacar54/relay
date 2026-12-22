@@ -2365,6 +2365,7 @@ export default {
   "sessions.effortMax": "Maximaal",
   "sessions.effortMedium": "Gemiddeld",
   "sessions.effortMinimal": "Minimaal",
+  "sessions.effortUltra": "Ultra",
   "sessions.effortXHigh": "Extra hoog",
   "sessions.elsewhere.adding": "Sessie wordt toegevoegd…",
   "sessions.elsewhere.ago": "{time} geleden",

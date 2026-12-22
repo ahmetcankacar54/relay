@@ -2363,6 +2363,7 @@ export default {
   "sessions.effortMax": "최대",
   "sessions.effortMedium": "보통",
   "sessions.effortMinimal": "최소",
+  "sessions.effortUltra": "울트라",
   "sessions.effortXHigh": "매우 높음",
   "sessions.elsewhere.adding": "세션 추가 중…",
   "sessions.elsewhere.ago": "{time} 전",

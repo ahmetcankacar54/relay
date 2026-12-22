@@ -2361,6 +2361,7 @@ export const en = {
   "sessions.effortMax": "Max",
   "sessions.effortMedium": "Medium",
   "sessions.effortMinimal": "Minimal",
+  "sessions.effortUltra": "Ultra",
   "sessions.effortXHigh": "Extra high",
   "sessions.elsewhere.adding": "Adding this session…",
   "sessions.elsewhere.ago": "{time} ago",

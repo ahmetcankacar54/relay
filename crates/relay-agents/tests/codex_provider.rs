@@ -1029,7 +1029,7 @@ impl Sink for RecordingSink {
                 }
                 Recorded::Approval(key, tool, detail, count)
             }
-            ProviderEvent::NativeRecord(_) => return,
+            ProviderEvent::NativeRecord(_) | ProviderEvent::DefaultModel(_) => return,
             ProviderEvent::ApprovalWithdrawn { key } | ProviderEvent::QuestionWithdrawn { key } => {
                 Recorded::Withdrawn(key)
             }

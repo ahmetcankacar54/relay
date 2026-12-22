@@ -2366,6 +2366,7 @@ export default {
   "sessions.effortMax": "最高",
   "sessions.effortMedium": "中",
   "sessions.effortMinimal": "最低",
+  "sessions.effortUltra": "超高",
   "sessions.effortXHigh": "極高",
   "sessions.elsewhere.adding": "正在新增工作階段…",
   "sessions.elsewhere.ago": "{time}前",

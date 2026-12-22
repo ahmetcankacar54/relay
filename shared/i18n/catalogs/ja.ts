@@ -2364,6 +2364,7 @@ export default {
   "sessions.effortMax": "最大",
   "sessions.effortMedium": "中",
   "sessions.effortMinimal": "最小",
+  "sessions.effortUltra": "ウルトラ",
   "sessions.effortXHigh": "最高",
   "sessions.elsewhere.adding": "セッションを追加しています…",
   "sessions.elsewhere.ago": "{time}前",

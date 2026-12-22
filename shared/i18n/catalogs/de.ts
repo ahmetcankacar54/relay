@@ -2367,6 +2367,7 @@ export default {
   "sessions.effortMax": "Maximal",
   "sessions.effortMedium": "Mittel",
   "sessions.effortMinimal": "Minimal",
+  "sessions.effortUltra": "Ultra",
   "sessions.effortXHigh": "Sehr hoch",
   "sessions.elsewhere.adding": "Sitzung wird hinzugefügt…",
   "sessions.elsewhere.ago": "vor {time}",

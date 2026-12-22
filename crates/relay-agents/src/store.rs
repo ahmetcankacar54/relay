@@ -1151,6 +1151,24 @@ fn import_tx(
     })
 }
 
+/// Where `meta` keeps [`Store::default_model`].
+fn default_model_key(agent: Agent, account_id: Option<&str>) -> String {
+    format!(
+        "default_model/{}/{}",
+        agent.as_str(),
+        account_id.unwrap_or_default()
+    )
+}
+
+/// See [`Store::default_model`].
+fn default_model_tx(tx: &Transaction<'_>, key: &str) -> Result<Option<String>, StoreError> {
+    tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(StoreError::Sql)
+}
+
 /// See [`Store::old_remote_thread`].
 fn old_remote_thread_tx(tx: &Transaction<'_>, old_id: &str) -> Result<Option<String>, StoreError> {
     tx.query_row(
@@ -1498,6 +1516,39 @@ impl Store {
                 return Err(StoreError::NotFound("thread"));
             }
             Ok(())
+        })
+    }
+
+    /// The model `agent` last chose by itself for a new session, for `account_id` where the agent
+    /// runs as one.
+    pub fn default_model(
+        &self,
+        agent: Agent,
+        account_id: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            default_model_tx(tx, &default_model_key(agent, account_id))
+        })
+    }
+
+    /// Keeps `model` as what [`Store::default_model`] answers; whether that changed anything.
+    pub fn keep_default_model(
+        &self,
+        agent: Agent,
+        account_id: Option<&str>,
+        model: &str,
+    ) -> Result<bool, StoreError> {
+        let key = default_model_key(agent, account_id);
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if default_model_tx(tx, &key)?.as_deref() == Some(model) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, model],
+            )?;
+            Ok(true)
         })
     }
 

@@ -899,10 +899,13 @@ impl Provider for AntigravityProvider {
                     });
                 };
                 let id = id.to_owned();
+                // The model a new session starts on is the agent's own choice: none was named yet.
+                let own_model;
                 {
                     let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.session_id = Some(id.clone());
                     update_modes_and_models(&mut st, &result, true);
+                    own_model = st.current_model.clone();
                     // The mode a new session starts in stands for `ask` only when the agent's own
                     // list says it is its asking mode ([`asking_mode`]); else the one it marks as
                     // default is taken below, or none.
@@ -914,6 +917,9 @@ impl Provider for AntigravityProvider {
                     }
                 }
                 sink.event(ProviderEvent::NativeId(id.clone()));
+                if let Some(model) = own_model {
+                    sink.event(ProviderEvent::DefaultModel(model));
+                }
                 id
             }
         };

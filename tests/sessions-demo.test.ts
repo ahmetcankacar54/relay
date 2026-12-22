@@ -118,7 +118,7 @@ test("exact op sequence of a simple say turn and monotone cursor order", async (
     const { thread } = await client.call("thread.create", {
       projectId: project.id,
       agent: "claude",
-      model: "fake-pro",
+      model: "opus",
       effort: "medium",
       access: "edit",
     });

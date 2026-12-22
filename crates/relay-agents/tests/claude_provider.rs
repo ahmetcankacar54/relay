@@ -18,8 +18,8 @@ use relay_agents::engine::{
 use relay_agents::env::Env;
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, Caller, Enforcer, Envelope,
-    FailureClass, FileDiff, Item, ItemKind, ItemStatus, NoticeLevel, Op, PlanEntry, PlanStatus,
-    Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
+    FailureClass, FileDiff, Item, ItemKind, ItemStatus, Model, NoticeLevel, Op, PlanEntry,
+    PlanStatus, Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
     ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
@@ -606,7 +606,7 @@ else:
         i = args.index("--resume")
         if i + 1 < len(args):
             sid = args[i + 1]
-    emit({"type": "system", "subtype": "init", "session_id": sid})
+    emit({"type": "system", "subtype": "init", "session_id": sid, "model": "claude-opus-5-5"})
     emit({
         "type": "assistant",
         "message": {"id": "msg_ok", "role": "assistant", "content": [{"type": "text", "text": f"echo:{prompt}"}]},
@@ -715,6 +715,7 @@ enum Recorded {
     ApprovalWithdrawn(String),
     ApprovalNotDelivered(String),
     Usage(TurnUsage),
+    DefaultModel(String),
 }
 
 type ApprovalHandler = Box<dyn Fn(&str, &str, Reply<ApprovalAnswer>) + Send + Sync>;
@@ -800,6 +801,11 @@ impl Sink for CollectingSink {
             | ProviderEvent::QuestionWithdrawn { .. }
             | ProviderEvent::NativeRecord(_) => {}
             ProviderEvent::Usage(u) => self.events.lock().unwrap().push(Recorded::Usage(u)),
+            ProviderEvent::DefaultModel(model) => self
+                .events
+                .lock()
+                .unwrap()
+                .push(Recorded::DefaultModel(model)),
         }
     }
 }
@@ -1007,8 +1013,21 @@ fn capabilities_models_and_installed_discovery_match_spec() {
     assert!(caps.import);
     assert!(caps.accounts);
 
-    // No account id -> empty list.
-    assert!(provider.models(None).is_empty());
+    // No account chosen yet -> the short names every account takes, their versions not known.
+    let open: Vec<_> = provider.models(None);
+    let pairs: Vec<(&str, &str, usize)> = open
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.len()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("opus", "Opus", 5),
+            ("sonnet", "Sonnet", 5),
+            ("haiku", "Haiku", 0),
+            ("fable", "Fable", 5),
+        ]
+    );
     // Unknown account -> empty list.
     assert!(provider.models(Some("missing")).is_empty());
 
@@ -1084,6 +1103,139 @@ fn capabilities_models_and_installed_discovery_match_spec() {
     );
     let path_parts: Vec<PathBuf> = std::env::split_paths(built_env.get("PATH").unwrap()).collect();
     assert_eq!(path_parts[0], custom_dir);
+}
+
+#[test]
+fn the_default_is_the_model_the_profile_names_or_the_one_claude_code_last_chose() {
+    let h = Harness::new();
+    let profile = h.accounts.profile("acct-work");
+    let cfg = json!({
+        "additionalModelOptionsCache": [
+            { "value": "claude-fable-5-2[1m]", "label": "Fable", "description": "Fable 5.2" },
+        ],
+        "additionalModelCostsCache": {
+            "claude-opus-4-8": {}, "claude-opus-5-5": {}, "claude-haiku-5-5": {},
+            "claude-sonnet-5-5": {},
+        },
+    });
+    std::fs::write(profile.join(".claude.json"), cfg.to_string()).unwrap();
+    let provider = h.provider();
+    let marked = |models: &[Model]| -> Vec<(String, String, usize)> {
+        models
+            .iter()
+            .filter(|m| m.is_default)
+            .map(|m| (m.id.clone(), m.name.clone(), m.efforts.len()))
+            .collect()
+    };
+    let one = |id: &str, name: &str, efforts: usize| vec![(id.into(), name.into(), efforts)];
+
+    // What the profile's `settings.json` says, and how many models the list then has.
+    for (settings, expected, listed) in [
+        (json!({ "model": "opus" }), one("opus", "Opus 5.5", 5), 4),
+        (
+            json!({ "model": "claude-sonnet-5-5" }),
+            one("sonnet", "Sonnet 5.5", 5),
+            4,
+        ),
+        (
+            json!({ "model": "opus[1m]" }),
+            one("opus", "Opus 5.5", 5),
+            4,
+        ),
+        (
+            json!({ "model": "claude-fable-5-2" }),
+            one("claude-fable-5-2[1m]", "Fable", 5),
+            4,
+        ),
+        // The setting for a variable goes before the setting for the model.
+        (
+            json!({ "model": "sonnet", "env": { "ANTHROPIC_MODEL": "opus" } }),
+            one("opus", "Opus 5.5", 5),
+            4,
+        ),
+        // Not what a short name stands for: it joins the list under its own name.
+        (
+            json!({ "model": "claude-opus-4-8" }),
+            one("claude-opus-4-8", "Opus 4.8", 5),
+            5,
+        ),
+        (
+            json!({ "model": "claude-haiku-4-5-20251001" }),
+            one("claude-haiku-4-5-20251001", "Haiku 4.5", 0),
+            5,
+        ),
+        (
+            json!({ "model": "opusplan" }),
+            one("opusplan", "opusplan", 5),
+            5,
+        ),
+        // Left to the account, or nothing Relay would pass on.
+        (json!({ "model": "default" }), vec![], 4),
+        (json!({ "model": "--fast" }), vec![], 4),
+        (json!({ "model": 5 }), vec![], 4),
+        (json!({}), vec![], 4),
+    ] {
+        std::fs::write(profile.join("settings.json"), settings.to_string()).unwrap();
+        let models = provider.models(Some("acct-work"));
+        assert_eq!(marked(&models), expected, "{settings}");
+        assert_eq!(models.len(), listed, "{settings}");
+    }
+    std::fs::remove_file(profile.join("settings.json")).unwrap();
+
+    // What Claude Code said it chose, as the engine keeps it, marks the same way.
+    let mut models = provider.models(Some("acct-work"));
+    provider.mark_default(&mut models, "claude-opus-5-5[1m]");
+    assert_eq!(marked(&models), one("opus", "Opus 5.5", 5));
+    // The short names alone say no version, so a full name is not taken for one of them.
+    let mut bare = provider.models(Some("acct-empty"));
+    provider.mark_default(&mut bare, "claude-opus-5-5");
+    assert_eq!(marked(&bare), one("claude-opus-5-5", "Opus 5.5", 5));
+}
+
+#[test]
+fn a_new_session_that_names_no_model_says_which_one_claude_code_chose() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let chosen = |req: &TurnRequest| -> Vec<String> {
+        let sink = CollectingSink::new();
+        assert_eq!(
+            provider.run_turn(req, &sink, &Stop::new()),
+            TurnEnd::Completed
+        );
+        sink.take()
+            .into_iter()
+            .filter_map(|e| match e {
+                Recorded::DefaultModel(model) => Some(model),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // An effort goes without a model: Claude Code takes it for the one it chooses.
+    let mut req = h.turn_request("hello", AccessMode::Read, None);
+    req.options.effort = Some("high".to_owned());
+    assert_eq!(chosen(&req), vec!["claude-opus-5-5".to_owned()]);
+    let args: Vec<String> = serde_json::from_value(h.logs()[0]["args"].clone()).unwrap();
+    let at = args.iter().position(|a| a == "--effort").unwrap();
+    assert_eq!(args[at + 1], "high");
+    assert!(!args.iter().any(|a| a == "--model"), "{args:?}");
+
+    // Not Claude Code's own choice: the turn's model, or a resumed session's.
+    let mut named = h.turn_request("hello", AccessMode::Read, None);
+    named.options.model = Some("sonnet".to_owned());
+    assert!(chosen(&named).is_empty());
+    let resumed = h.turn_request("hello", AccessMode::Read, Some("sess-first"));
+    assert!(chosen(&resumed).is_empty());
+
+    // Nor a project's, which speaks for that project alone.
+    let project_settings = h.project.join(".claude");
+    std::fs::create_dir_all(&project_settings).unwrap();
+    std::fs::write(
+        project_settings.join("settings.local.json"),
+        json!({ "model": "haiku" }).to_string(),
+    )
+    .unwrap();
+    assert!(chosen(&h.turn_request("hello", AccessMode::Read, None)).is_empty());
 }
 
 #[test]

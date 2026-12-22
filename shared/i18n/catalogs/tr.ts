@@ -2359,6 +2359,7 @@ export default {
   "sessions.effortMax": "En yüksek",
   "sessions.effortMedium": "Orta",
   "sessions.effortMinimal": "En düşük",
+  "sessions.effortUltra": "Ultra",
   "sessions.effortXHigh": "Çok yüksek",
   "sessions.elsewhere.adding": "Oturum ekleniyor…",
   "sessions.elsewhere.ago": "{time} önce",

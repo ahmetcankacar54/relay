@@ -318,6 +318,7 @@ export function useSendActions({
       effort: newModelState.effectiveEffort,
       access: effectiveNewAccess,
       previousAccess: newReturnAccess ?? fallbackNewNonFullAccess,
+      accountId: newSelectedAccount?.id,
     });
 
     const newKey = newSessionDraftKey(effectiveProjectId);

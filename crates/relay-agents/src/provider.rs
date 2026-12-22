@@ -331,6 +331,10 @@ pub enum ProviderEvent {
         key: String,
     },
     Usage(TurnUsage),
+    /// The model the agent chose by itself for a new session, by the agent's own name for it: what
+    /// a turn runs on when it names no model. The engine keeps the last one for the agent (and its
+    /// account), and marks it in the model list ([`Provider::mark_default`]).
+    DefaultModel(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -401,6 +405,23 @@ pub trait Provider: Send + Sync {
     /// Called by the engine before the provider runs anything.
     fn on_limits_changed(&self, _notify: LimitsChanged) {}
     fn models(&self, account_id: Option<&str>) -> Vec<Model>;
+    /// Marks the default in `models` (this provider's own list, which marks none): the one `ran`
+    /// stands for, which the agent last chose by itself ([`ProviderEvent::DefaultModel`]). A name
+    /// the list does not hold marks nothing. A pure function of its arguments: the engine calls it
+    /// under its lock.
+    fn mark_default(&self, models: &mut Vec<Model>, ran: &str) {
+        for model in models {
+            let level = model.variants.iter().find(|v| v.id == ran);
+            if level.is_none() && model.id != ran {
+                continue;
+            }
+            if let Some(level) = level {
+                model.default_effort = Some(level.effort.clone());
+            }
+            model.is_default = true;
+            return;
+        }
+    }
     /// Conversations this agent keeps for `folder` (compared as canonical paths), newest first,
     /// at most `limit`. Called outside the engine's lock. The error is a plain sentence.
     fn external_sessions(
