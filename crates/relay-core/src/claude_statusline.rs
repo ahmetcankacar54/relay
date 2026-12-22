@@ -124,7 +124,7 @@ fn read_settings(claude_dir: &Path) -> Result<Json, ClaudeStatuslineError> {
     if js_trim(text).is_empty() {
         return Ok(Map::new());
     }
-    match serde_json::from_str::<Value>(text) {
+    match crate::lenient_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(ClaudeSettingsUnreadable { file }.into()),
     }

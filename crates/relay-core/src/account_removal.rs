@@ -148,7 +148,9 @@ fn forget_in_pool(root: &Path, account_id: &str) -> io::Result<()> {
     let file = root.join("proxy-pool.json");
     let Some(mut extras) = fs::read(&file)
         .ok()
-        .and_then(|data| serde_json::from_str::<Value>(&String::from_utf8_lossy(&data)).ok())
+        .and_then(|data| {
+            crate::lenient_json::from_str::<Value>(&String::from_utf8_lossy(&data)).ok()
+        })
         .and_then(|value| parse_extras(&value))
     else {
         return Ok(());

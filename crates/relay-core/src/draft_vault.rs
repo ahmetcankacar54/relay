@@ -469,7 +469,7 @@ impl DraftVault {
                 return Ok(empty());
             }
         };
-        let raw = match serde_json::from_str::<Value>(&text) {
+        let raw = match crate::lenient_json::from_str::<Value>(&text) {
             Ok(raw) => raw,
             Err(_) => {
                 self.read_failed(told, DraftReadStage::Parse, "invalid-json");

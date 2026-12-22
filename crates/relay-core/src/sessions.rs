@@ -103,7 +103,7 @@ fn rows(file: &Path, mut each: impl FnMut(&Value)) -> io::Result<()> {
             return;
         }
         if let Ok(value @ (Value::Object(_) | Value::Array(_))) =
-            serde_json::from_str::<Value>(&text)
+            crate::lenient_json::from_str::<Value>(&text)
         {
             each(&value);
         }
@@ -543,7 +543,7 @@ pub fn copy_transcript(
         if trim(line).is_empty() {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+        let Ok(record) = crate::lenient_json::from_str::<Value>(line) else {
             return Err(SessionError::DamagedRecord);
         };
         let Value::Object(mut record) = record else {

@@ -212,6 +212,30 @@ fn incomplete_transcripts_refuse_transfer_without_creating_a_target() {
     assert_eq!(scan(&f.store, &f.b, &[]).len(), 0);
 }
 
+#[test]
+fn a_message_cut_inside_an_emoji_does_not_stop_the_transfer_of_its_conversation() {
+    let f = fixture();
+    let row = json!({
+        "type": "user",
+        "uuid": uuid(),
+        "sessionId": f.source.id,
+        "message": { "role": "user", "content": "Output cut here XX" },
+    });
+    append(
+        &f.file,
+        &format!("{}\n", row.to_string().replace("XX", "\\ud83d")),
+    );
+    let copy_id = copy_transcript(&f.source, &f.store.profile(&f.b.id).unwrap()).unwrap();
+    let copied = scan(&f.store, &f.b, &[]);
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].id, copy_id);
+    assert!(
+        fs::read_to_string(&copied[0].file)
+            .unwrap()
+            .contains("Output cut here \u{fffd}")
+    );
+}
+
 // Symlink creation requires Windows developer privileges.
 #[cfg(unix)]
 #[test]

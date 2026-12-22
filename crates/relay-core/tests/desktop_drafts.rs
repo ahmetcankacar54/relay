@@ -7,6 +7,9 @@
 //!   Rust counterpart. Their result checks (limits, "no result") are ported onto
 //!   `checked_result`.
 
+#[path = "common/leveldb.rs"]
+mod leveldb;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1792,6 +1795,45 @@ fn the_in_process_reader_reads_claudes_drafts_and_sidebar_from_a_copy_of_its_loc
         )]))
     );
     // Claude's leveldb is as it was: only the copy was opened.
+    assert_eq!(snapshot(&fx.root.join(LOCAL_STORAGE)), before);
+    assert!(names(&fx.tmp).is_empty());
+}
+
+#[test]
+fn a_damaged_table_in_claudes_local_storage_fails_the_step_and_leaves_no_copy_behind() {
+    let fx = storage_fixture();
+    fs::remove_dir_all(&fx.leveldb).unwrap();
+    let entries: Vec<_> = helper_drafts()
+        .iter()
+        .map(|(k, v)| (storage_key(k), storage_value(v)))
+        .collect();
+    leveldb::database_with_tables(&fx.leveldb, &entries);
+    leveldb::change_tables(&fx.leveldb, leveldb::zero_the_end);
+    let before = snapshot(&fx.root.join(LOCAL_STORAGE));
+    let store = |_: &str, _: &[CapturedDraft], _: &DraftSlots| -> Result<(), String> {
+        panic!("nothing was read, so nothing is stored")
+    };
+    let outcome = capture_drafts(CaptureInput {
+        root: &fx.root,
+        from: A,
+        to: B,
+        conversations: &[],
+        titles: &HashMap::new(),
+        run: &read_drafts,
+        store: &store,
+        sidebar: None,
+        last_json: &fx.vault.join("drafts").join("last.json"),
+        now_ms: now_ms(),
+        blocked: None,
+        running: None,
+        tmp: Some(&fx.tmp),
+    });
+    assert_eq!(
+        outcome,
+        CaptureOutcome::Failed {
+            error: "Claude's Local Storage could not be read: it is damaged.".into()
+        }
+    );
     assert_eq!(snapshot(&fx.root.join(LOCAL_STORAGE)), before);
     assert!(names(&fx.tmp).is_empty());
 }

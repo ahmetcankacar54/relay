@@ -9,6 +9,7 @@ use std::io;
 use std::path::Path;
 
 use relay_core::draft_storage::copy_local_storage;
+use relay_core::panic_containment::contain_as_error;
 use serde_json::{Map, Value};
 
 /// Written once the entries were handed over (or there were none to hand over).
@@ -48,7 +49,11 @@ fn read_entries(data_dir: &Path) -> Result<Option<Map<String, Value>>, String> {
         if !copy_local_storage(data_dir, &storage).map_err(|e| e.to_string())? {
             return Ok(None);
         }
-        read_file_origin(&storage.join("leveldb")).map(Some)
+        // The library panics on a damaged table: these are only preferences, Relay starts.
+        contain_as_error(
+            || read_file_origin(&storage.join("leveldb")).map(Some),
+            || "Local Storage could not be read: it is damaged.".into(),
+        )
     })();
     let _ = fs::remove_dir_all(&scratch);
     result
@@ -170,6 +175,53 @@ mod tests {
             r#"{"version":1}"#
         );
         assert_eq!(legacy_ui_storage(data.path()), None);
+    }
+
+    /// Electron's storage with real table files, each changed by `damage`.
+    fn damaged_electron_data(damage: fn(&mut Vec<u8>)) -> tempfile::TempDir {
+        let data = tempfile::tempdir().unwrap();
+        let leveldb = data.path().join("Local Storage/leveldb");
+        fs::create_dir_all(&leveldb).unwrap();
+        let options = rusty_leveldb::Options {
+            write_buffer_size: 4096,
+            ..Default::default()
+        };
+        let mut db = rusty_leveldb::DB::open(&leveldb, options).unwrap();
+        for i in 0..400 {
+            db.put(format!("_file://\0\x01key{i:05}").as_bytes(), &[1; 64])
+                .unwrap();
+        }
+        db.flush().unwrap();
+        db.close().unwrap();
+        let mut tables = 0;
+        for entry in fs::read_dir(&leveldb).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "ldb") {
+                let mut bytes = fs::read(&path).unwrap();
+                damage(&mut bytes);
+                fs::write(&path, bytes).unwrap();
+                tables += 1;
+            }
+        }
+        assert!(tables > 0);
+        data
+    }
+
+    #[test]
+    fn a_damaged_table_hands_nothing_over_and_is_tried_again_at_the_next_start() {
+        for damage in [
+            |bytes: &mut Vec<u8>| {
+                let end = bytes.len();
+                bytes[end - 8..].fill(0);
+            },
+            |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() / 2),
+        ] {
+            let data = damaged_electron_data(damage);
+            for _ in 0..2 {
+                assert_eq!(legacy_ui_storage(data.path()), None);
+                assert!(!data.path().join(MIGRATED_FILE).exists());
+            }
+        }
     }
 
     #[test]

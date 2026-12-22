@@ -344,7 +344,7 @@ fn consume(scan: &mut Scan, bytes: &[u8], max_line_length: usize) {
         scan.invalid = true;
         return;
     }
-    let Ok(Value::Object(value)) = serde_json::from_str::<Value>(&text) else {
+    let Ok(Value::Object(value)) = crate::lenient_json::from_str::<Value>(&text) else {
         scan.invalid = true;
         return;
     };

@@ -35,7 +35,7 @@ pub struct CapturedDraft {
 
 /// A JSON object with a string `owner`.
 fn parse_draft(raw: &str) -> Option<Map<String, Value>> {
-    match serde_json::from_str::<Value>(raw) {
+    match crate::lenient_json::from_str::<Value>(raw) {
         Ok(Value::Object(map)) if map.get("owner").is_some_and(Value::is_string) => Some(map),
         _ => None,
     }

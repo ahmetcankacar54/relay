@@ -123,7 +123,7 @@ fn read_json_object(file: &Path) -> io::Result<Option<(Json, f64)>> {
         return Ok(None);
     };
     let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
-    match serde_json::from_str::<Value>(&text).map_err(io::Error::other)? {
+    match crate::lenient_json::from_str::<Value>(&text).map_err(io::Error::other)? {
         Value::Object(map) => Ok(Some((map, mtime_ms(&stat)?))),
         _ => Err(other("not-an-object")),
     }

@@ -331,7 +331,7 @@ impl Provider for ClaudeProvider {
         };
         let config: Option<Value> = std::fs::read_to_string(opened.profile.join(".claude.json"))
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
+            .and_then(|text| relay_core::lenient_json::from_str(&text).ok());
         // Release the opened account and its profile lock immediately.
         drop(opened);
         match config {
@@ -2711,7 +2711,7 @@ fn transcript_messages(
             }
             continue;
         }
-        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(row) = relay_core::lenient_json::from_slice::<Value>(&line) else {
             continue;
         };
         let from_owner = match row.get("type").and_then(Value::as_str) {

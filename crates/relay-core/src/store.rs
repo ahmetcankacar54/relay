@@ -1083,7 +1083,7 @@ impl Store {
             return Err(StoreError::InvalidFile);
         }
         let stamp = seen(&self.file)?;
-        let raw: Value = serde_json::from_slice(&fs::read(&self.file)?)?;
+        let raw: Value = crate::lenient_json::from_slice(&fs::read(&self.file)?)?;
         let schema = raw
             .get("schema")
             .and_then(safe_integer)

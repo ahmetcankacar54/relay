@@ -332,7 +332,7 @@ fn create_new_with_mode(file: &Path, mode: u32) -> io::Result<fs::File> {
 
 impl JsonConfig {
     fn parse(text: &str) -> Result<JsonObject, TerminalError> {
-        match serde_json::from_str::<Value>(text) {
+        match crate::lenient_json::from_str::<Value>(text) {
             Ok(Value::Object(obj)) => Ok(obj),
             _ => Err(TerminalError(TerminalReason::Unreadable)),
         }
@@ -772,7 +772,7 @@ impl TerminalVault {
                 continue;
             };
             let text = (self.unseal)(&data).map_err(TerminalVaultError::Seal)?;
-            let value: Value = serde_json::from_str(&text)?;
+            let value: Value = crate::lenient_json::from_str(&text)?;
             let invalid = || TerminalVaultError::InvalidSaved;
             let obj = value.as_object().ok_or_else(invalid)?;
             let text_of = |key: &str| obj.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -924,7 +924,7 @@ fn read_terminal(
     let raw = keychain.read()?;
     let item = match &raw {
         None => Map::new(),
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
+        Some(raw) => match crate::lenient_json::from_str::<Value>(raw) {
             Ok(Value::Object(obj)) => obj,
             _ => return Err(TerminalError(TerminalReason::Unreadable)),
         },

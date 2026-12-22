@@ -79,6 +79,28 @@ fn corrupt_state_fails_closed_instead_of_erasing_profiles() {
     assert_eq!(fs::read_to_string(&store.file).unwrap(), "{broken");
 }
 
+// 0.28 cut a suggested name at 60 UTF-16 units, and `JSON.stringify` writes half an emoji so.
+#[test]
+fn a_registry_with_an_account_name_cut_inside_an_emoji_opens_and_can_be_changed() {
+    let (root, store) = fixture();
+    let account = store
+        .create(&create("Team XX", AccountKind::Work, Some("Group XX")))
+        .unwrap();
+    let text = fs::read_to_string(&store.file).unwrap();
+    assert_eq!(text.matches("XX").count(), 2);
+    fs::write(&store.file, text.replace("XX", "\\ud83d")).unwrap();
+
+    let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let read = reopened.account(&account.id).unwrap();
+    assert_eq!(read.name, "Team \u{fffd}");
+    assert_eq!(read.group.as_str(), "work:Group \u{fffd}");
+    reopened
+        .create(&create("Personal", AccountKind::Personal, None))
+        .unwrap();
+    let again = Store::open(root.path(), StoreOptions::default()).unwrap();
+    assert_eq!(again.state().accounts.len(), 2);
+}
+
 /// From `tests/desktop.test.ts`: the registry's limits.
 #[test]
 fn _50_profiles_and_64_character_company_groups_persist_without_overflow_or_merging_unrelated_accounts()
