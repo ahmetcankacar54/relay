@@ -6,6 +6,7 @@
 
 import type { Envelope, SearchMessage, Thread } from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
+import { searchMatches } from "../lib/search-fold";
 import type { StoreClock } from "./changes";
 
 /** How long after the last key the engine is asked. */
@@ -107,7 +108,7 @@ function touchesResults(
     case "thread-upsert":
       return (
         namesThread(search, env.thread.id) ||
-        env.thread.title.toLowerCase().includes(words.toLowerCase())
+        searchMatches(env.thread.title, words)
       );
     case "item-upsert":
       return (

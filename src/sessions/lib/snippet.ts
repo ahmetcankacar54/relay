@@ -1,3 +1,5 @@
+import { foldForSearch } from "./search-fold";
+
 /** A piece of a search snippet, and whether it is where the words were found. */
 export interface SnippetPart {
   text: string;
@@ -5,14 +7,14 @@ export interface SnippetPart {
 }
 
 /**
- * Splits a snippet where the searched words are, compared as the engine does (after lower-casing,
- * a plain substring). Counted in characters, so a match never cuts an emoji in half. The parts are
- * drawn as text nodes: a snippet is text an agent or a file wrote.
+ * Splits a snippet where the searched words are, compared as the engine does (a plain
+ * substring, both folded by `foldForSearch`). Counted in characters, so a match never cuts an emoji
+ * in half. The parts are drawn as text nodes: a snippet is text an agent or a file wrote.
  */
 export function snippetParts(snippet: string, words: string): SnippetPart[] {
   const chars = [...snippet];
-  const lower = chars.map((char) => char.toLowerCase());
-  const needle = [...words.trim()].map((char) => char.toLowerCase());
+  const lower = chars.map(foldForSearch);
+  const needle = [...words.trim()].map(foldForSearch);
   if (needle.length === 0 || chars.length === 0) {
     return snippet ? [{ text: snippet, match: false }] : [];
   }
