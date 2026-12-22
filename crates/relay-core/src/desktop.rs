@@ -3059,6 +3059,7 @@ impl DesktopManager {
         }
         for (relative, value) in files {
             if !(relative == "config.json"
+                || relative == DESKTOP_PREFERENCES
                 || COOKIE_FILES.contains(&relative.as_str())
                 || RESTORE_SESSION.is_match(relative)
                 || RESTORE_SPACES.is_match(relative))

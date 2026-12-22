@@ -9,8 +9,9 @@
 #[path = "common/desktop.rs"]
 mod helpers;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1513,6 +1514,217 @@ fn a_switch_carries_the_left_accounts_new_conversation_mode_into_claudes_prefere
         )],
         json!("auto")
     );
+}
+
+/// Every file under `dir` with its bytes, by its path there.
+fn files_in(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, found);
+            } else {
+                let name = path.strip_prefix(base).unwrap().to_path_buf();
+                found.insert(name, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(dir, dir, &mut found);
+    found
+}
+
+/// Makes `dir` hold exactly `files`.
+fn put_files(dir: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) {
+    fs::remove_dir_all(dir).unwrap();
+    for (name, data) in files {
+        fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        fs::write(dir.join(name), data).unwrap();
+    }
+}
+
+const PREFERENCES: &str = "claude_desktop_config.json";
+
+/// Claude is on A, and a switch to B writes one file of every kind: a session card, the projects,
+/// Claude's preferences (A's mode for new conversations), `config.json` and the cookies.
+fn switch_of_every_kind_of_file() -> (Fixture, Account, Account) {
+    let f = Fixture::new();
+    let a = f.account("A", None);
+    let b = f.account("B", None);
+    f.manager.switch_to(&a.id, Default::default()).unwrap();
+    session(&f.root, &a, None, json!({ "permissionMode": "auto" }));
+    let mode = format!(
+        "cc-landing-draft-permission-mode.{}",
+        desktop(&a).account_uuid
+    );
+    for (file, value) in [
+        (
+            format!("{}/spaces.json", scope_dir("local-agent-mode-sessions", &a)),
+            json!({ "spaces": [{ "id": "copy", "name": "Fixture", "updatedAt": 100 }] }),
+        ),
+        (
+            PREFERENCES.into(),
+            json!({ "preferences": { "epitaxyPrefs": { mode: "auto" } } }),
+        ),
+    ] {
+        write_bytes(&f.root, &file, Some(&json_bytes(&value))).unwrap();
+    }
+    (f, a, b)
+}
+
+/// How often a whole switch of `switch_of_every_kind_of_file` asks whether it may go on.
+fn checks_of_a_whole_switch() -> u32 {
+    let (f, _, b) = switch_of_every_kind_of_file();
+    let checks = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&checks);
+    let before = files_in(&f.root);
+    f.manager
+        .switch_to(
+            &b.id,
+            DesktopSwitchOptions {
+                can_proceed: Some(Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after = files_in(&f.root);
+    let written: Vec<_> = after
+        .iter()
+        .filter(|(name, data)| before.get(*name) != Some(data))
+        .collect();
+    assert_eq!(written.len(), 5, "one file of every kind: {written:?}");
+    checks.load(Ordering::SeqCst)
+}
+
+fn assert_switches_with_the_mode(f: &Fixture, b: &Account, at: &str) {
+    f.manager
+        .switch_to(&b.id, Default::default())
+        .unwrap_or_else(|e| panic!("{at}: the next switch: {e:?}"));
+    let mode = format!(
+        "cc-landing-draft-permission-mode.{}",
+        desktop(b).account_uuid
+    );
+    assert_eq!(
+        obj(&f.root, PREFERENCES).unwrap()["preferences"]["epitaxyPrefs"][mode],
+        json!("auto"),
+        "{at}"
+    );
+}
+
+#[test]
+fn a_switch_called_off_between_any_two_files_puts_every_file_back_also_claudes_preferences() {
+    let mut called_off_with_new_preferences = 0;
+    for allowed in 0..checks_of_a_whole_switch() {
+        let at = format!("called off at check {}", allowed + 1);
+        let (f, a, b) = switch_of_every_kind_of_file();
+        let before = files_in(&f.root);
+        let (starts, quits) = (f.starts(), f.quits());
+        let checks = AtomicU32::new(0);
+        let preferences = Arc::new(Mutex::new(Vec::new()));
+        let (seen, file) = (Arc::clone(&preferences), f.root.join(PREFERENCES));
+        let error = f
+            .manager
+            .switch_to(
+                &b.id,
+                DesktopSwitchOptions {
+                    can_proceed: Some(Arc::new(move || {
+                        *seen.lock().unwrap() = fs::read(&file).unwrap();
+                        checks.fetch_add(1, Ordering::SeqCst) < allowed
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err(&at);
+        assert!(error.message().contains("cancelled"), "{at}: {error:?}");
+        if *preferences.lock().unwrap() != before[Path::new(PREFERENCES)] {
+            called_off_with_new_preferences += 1;
+        }
+        assert!(files_in(&f.root) == before, "{at}: a file is not back");
+        assert!(!f.vault().join("journal.json").exists(), "{at}");
+        assert!(f.host.st().running, "{at}: Claude is not started again");
+        assert_eq!(f.starts() - starts, f.quits() - quits, "{at}");
+        let state = f.manager.snapshot().unwrap();
+        assert!(!state.recovery_required, "{at}");
+        assert_eq!(
+            state.active_profile_id.as_deref(),
+            Some(a.id.as_str()),
+            "{at}"
+        );
+        assert_switches_with_the_mode(&f, &b, &at);
+    }
+    assert!(called_off_with_new_preferences > 0);
+}
+
+#[test]
+fn a_switch_that_died_between_any_two_files_is_repaired_by_recovery_also_claudes_preferences() {
+    let mut died = 0;
+    for allowed in 0..checks_of_a_whole_switch() {
+        let at = format!("died at check {}", allowed + 1);
+        let (f, a, b) = switch_of_every_kind_of_file();
+        let before = files_in(&f.root);
+        // What the disk held when the switch asked the last time: what a crash there leaves.
+        let checks = AtomicU32::new(0);
+        let left = Arc::new(Mutex::new(None));
+        let (sink, root, vault) = (Arc::clone(&left), f.root.clone(), f.vault());
+        f.manager
+            .switch_to(
+                &b.id,
+                DesktopSwitchOptions {
+                    can_proceed: Some(Arc::new(move || {
+                        if checks.fetch_add(1, Ordering::SeqCst) < allowed {
+                            return true;
+                        }
+                        *sink.lock().unwrap() = Some((files_in(&root), files_in(&vault)));
+                        false
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err(&at);
+        let (mut claude, vault) = left.lock().unwrap().take().unwrap();
+        if !vault.contains_key(Path::new("journal.json")) {
+            continue;
+        }
+        died += 1;
+        let name = Path::new(PREFERENCES);
+        if claude[name] != before[name] {
+            let half = claude[name].len() / 2;
+            claude.get_mut(name).unwrap().truncate(half);
+        }
+        put_files(&f.root, &claude);
+        put_files(&f.vault(), &vault);
+        f.set_running(false);
+        let starts = f.starts();
+
+        // Relay starts again on what is there.
+        let f = Fixture {
+            manager: f.manager_with(Arc::clone(&f.host) as Arc<dyn DesktopHost>, None),
+            ..f
+        };
+        assert!(f.manager.snapshot().unwrap().recovery_required, "{at}");
+        err_contains(
+            f.manager.switch_to(&b.id, Default::default()),
+            "Restore the interrupted",
+        );
+        f.manager
+            .recover()
+            .unwrap_or_else(|e| panic!("{at}: recovery: {e:?}"));
+        assert!(files_in(&f.root) == before, "{at}: a file is not back");
+        assert!(!f.vault().join("journal.json").exists(), "{at}");
+        assert_eq!(f.starts(), starts + 1, "{at}: Claude is started again");
+        let state = f.manager.snapshot().unwrap();
+        assert!(!state.recovery_required, "{at}");
+        assert_eq!(
+            state.active_profile_id.as_deref(),
+            Some(a.id.as_str()),
+            "{at}"
+        );
+        assert_switches_with_the_mode(&f, &b, &at);
+    }
+    assert!(died > 5, "after the journal, and after every file");
 }
 
 #[test]
