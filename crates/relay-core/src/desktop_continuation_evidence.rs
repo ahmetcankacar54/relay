@@ -746,7 +746,7 @@ fn transcript_tail(data: &[u8]) -> Vec<Row> {
         .skip(usize::from(start > 0))
         .filter(|line| !line.is_empty())
         // A line Claude is still appending fails here; the next observation reads it.
-        .filter_map(|line| match serde_json::from_str::<Value>(line) {
+        .filter_map(|line| match crate::lenient_json::from_str::<Value>(line) {
             Ok(Value::Object(row)) => Some(row),
             _ => None,
         })
@@ -782,7 +782,7 @@ pub fn parse_desktop_transcript(data: &[u8]) -> Result<Vec<Row>, DesktopHostErro
         if line.len() > 2_097_152 && js_length(line) > 2_097_152 {
             return Err(incomplete());
         }
-        match serde_json::from_str::<Value>(line) {
+        match crate::lenient_json::from_str::<Value>(line) {
             Ok(Value::Object(row)) => rows.push(row),
             _ => return Err(incomplete()),
         }
@@ -2266,7 +2266,7 @@ impl Inner {
                 true,
                 &mut inputs,
             );
-            let config: Value = serde_json::from_slice(
+            let config: Value = crate::lenient_json::from_slice(
                 &fs::read(self.options.claude_root.join("config.json")).map_err(io_error)?,
             )
             .map_err(|e| DesktopHostError::other(e.to_string()))?;

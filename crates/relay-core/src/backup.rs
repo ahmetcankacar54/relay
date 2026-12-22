@@ -460,7 +460,7 @@ pub fn open_backup(file: &[u8], passphrase: &str) -> Result<OpenedBackup, Backup
             },
         )
         .map_err(|_| refused(BackupErrorReason::WrongPassphrase))?;
-    let raw: Value = serde_json::from_str(&String::from_utf8_lossy(&plain))
+    let raw: Value = crate::lenient_json::from_str(&String::from_utf8_lossy(&plain))
         .map_err(|_| refused(BackupErrorReason::Damaged))?;
     let payload = parse_as::<BackupPayload>(&PAYLOAD_SCHEMA, &raw)
         .map_err(|_| refused(BackupErrorReason::Damaged))?;

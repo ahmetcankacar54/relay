@@ -176,7 +176,7 @@ fn read_claude_settings(home: &Path) -> Result<Map<String, Value>, String> {
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    match serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())? {
+    match relay_core::lenient_json::from_str::<Value>(&text).map_err(|e| e.to_string())? {
         Value::Object(map) => Ok(map),
         _ => Err("settings.json is not an object".into()),
     }

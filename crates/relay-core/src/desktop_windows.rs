@@ -382,7 +382,7 @@ impl DesktopWindows {
                     let Ok(text) = std::fs::read_to_string(scope.join(&org).join(&name)) else {
                         continue;
                     };
-                    let Ok(record) = serde_json::from_str::<Value>(&text) else {
+                    let Ok(record) = crate::lenient_json::from_str::<Value>(&text) else {
                         continue;
                     };
                     let Some(session) = record

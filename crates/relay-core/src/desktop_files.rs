@@ -132,7 +132,7 @@ pub fn read_object(root: &Path, relative: &str) -> Result<Option<JsonObject>, De
         return Ok(None);
     };
     // Buffer#toString: invalid UTF-8 becomes U+FFFD, a byte-order mark stays (and fails).
-    match serde_json::from_str::<Value>(&String::from_utf8_lossy(&data))? {
+    match crate::lenient_json::from_str::<Value>(&String::from_utf8_lossy(&data))? {
         Value::Object(obj) => Ok(Some(obj)),
         _ => Err(DesktopFileError::UnsupportedFormat),
     }

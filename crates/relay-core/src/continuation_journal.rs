@@ -95,7 +95,7 @@ pub fn read_private_json(file: &Path, max_bytes: u64) -> Result<Value, PrivateJs
     }
     let text = std::str::from_utf8(&data).map_err(|_| PrivateJsonError::Encoding)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Ok(serde_json::from_str(text)?)
+    Ok(crate::lenient_json::from_str(text)?)
 }
 
 /// Replaces `file` with compact JSON of at most `max_bytes` through a private temporary file,

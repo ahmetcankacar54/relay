@@ -64,6 +64,7 @@ pub mod host;
 pub mod install_location;
 pub mod language_file;
 pub mod legacy_unseal;
+pub mod lenient_json;
 pub mod limit_notice;
 pub mod linux_safe_storage;
 pub mod login_item;

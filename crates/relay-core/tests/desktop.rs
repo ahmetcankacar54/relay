@@ -509,6 +509,75 @@ fn planned(plan: &relay_core::desktop_files::Writes, path: &str) -> Value {
     serde_json::from_slice(plan.get(path).unwrap().as_ref().unwrap()).unwrap()
 }
 
+/// Replaces `XX` in a file by half an emoji, as `JSON.stringify` writes text cut inside one.
+fn cut_in_an_emoji(root: &Path, relative: &str) {
+    let whole = text(root, relative);
+    assert!(whole.contains("XX"));
+    fs::write(root.join(relative), whole.replace("XX", "\\ud83d")).unwrap();
+}
+
+#[test]
+fn a_newer_card_of_the_target_whose_title_is_cut_inside_an_emoji_is_not_overwritten() {
+    let f = Fixture::new();
+    let a = f.account("A", None);
+    let b = f.account("B", None);
+    let alias = uuid();
+    session(
+        &f.root,
+        &a,
+        Some(&alias),
+        json!({ "title": "old, at A", "lastActivityAt": 10 }),
+    );
+    let (_, card) = session(
+        &f.root,
+        &b,
+        Some(&alias),
+        json!({ "title": "NEW, at B XX", "lastActivityAt": 100 }),
+    );
+    let same = plan(&f.root, &b, &[&a]);
+    assert!(
+        !same.contains_key(&card),
+        "nothing to write for a whole title"
+    );
+    cut_in_an_emoji(&f.root, &card);
+    let cut = plan(&f.root, &b, &[&a]);
+    assert!(!cut.contains_key(&card), "{:?}", planned(&cut, &card));
+    // And the newer card goes along to the other account.
+    let back = plan(&f.root, &a, &[&b]);
+    let target = format!(
+        "{}/local_{alias}.json",
+        scope_dir("claude-code-sessions", &a)
+    );
+    assert_eq!(
+        planned(&back, &target)["title"],
+        json!("NEW, at B \u{fffd}")
+    );
+}
+
+#[test]
+fn a_project_whose_name_is_cut_inside_an_emoji_does_not_stop_a_switch() {
+    let f = Fixture::new();
+    let a = f.account("A", None);
+    let b = f.account("B", None);
+    let projects =
+        |of: &Account| format!("{}/spaces.json", scope_dir("local-agent-mode-sessions", of));
+    write_bytes(
+        &f.root,
+        &projects(&b),
+        Some(&json_bytes(
+            &json!({ "spaces": [{ "id": "one", "name": "Work XX", "updatedAt": 100 }] }),
+        )),
+    )
+    .unwrap();
+    cut_in_an_emoji(&f.root, &projects(&b));
+    f.manager.switch_to(&a.id, Default::default()).unwrap();
+    assert_eq!(
+        obj(&f.root, &projects(&a)).unwrap()["spaces"][0]["name"],
+        json!("Work \u{fffd}")
+    );
+    f.manager.switch_to(&b.id, Default::default()).unwrap();
+}
+
 #[test]
 fn project_merge_preserves_target_organization_bindings_and_rejects_symlink_paths() {
     let f = Fixture::new();

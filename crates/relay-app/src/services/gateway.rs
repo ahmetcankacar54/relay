@@ -203,7 +203,7 @@ fn proxy_extras() -> ProxyExtras {
     // Missing or unreadable: an empty pool setup, every account in, no client bound.
     let extras: ProxyExtras = fs::read_to_string(proxy_extras_file())
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| relay_core::lenient_json::from_str::<Value>(&text).ok())
         .and_then(|value| parse_proxy_extras(&value).ok())
         .and_then(|extras| convert(&extras))
         .unwrap_or_default();

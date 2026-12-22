@@ -88,7 +88,7 @@ pub fn read_profile_identity(profile: &Path) -> Option<ProfileIdentity> {
         if buffer.len() as u64 > MAX_METADATA {
             return None;
         }
-        let value: Value = serde_json::from_slice(&buffer).ok()?;
+        let value: Value = crate::lenient_json::from_slice(&buffer).ok()?;
         let identity = value.get("oauthAccount").and_then(Value::as_object);
         let field = |key: &str| identity.and_then(|i| i.get(key));
         let account_uuid = valid_uuid(field("accountUuid"))?;

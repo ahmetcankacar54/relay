@@ -63,7 +63,7 @@ fn parsed(raw: &JsMap<String>, key: &str) -> Result<Option<Json>, UnsupportedSid
     let Some(text) = raw.get(key) else {
         return Ok(None);
     };
-    match serde_json::from_str::<Value>(text) {
+    match crate::lenient_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(Some(map)),
         Ok(_) => Err(unsupported(format!("{key} is not an object"))),
         Err(_) => Err(unsupported(format!("{key} is not JSON"))),

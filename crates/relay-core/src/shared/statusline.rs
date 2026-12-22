@@ -161,7 +161,7 @@ pub fn parse_statusline_snapshot(text: Option<&str>) -> Option<StatuslineSnapsho
 /// Who Claude Code is signed in to, from its `.claude.json` (`oauthAccount`); `None` when signed
 /// out.
 pub fn claude_sign_in(text: Option<&str>) -> Option<TerminalIdentity> {
-    let value: Value = serde_json::from_str(text.filter(|t| !t.is_empty())?).ok()?;
+    let value: Value = crate::lenient_json::from_str(text.filter(|t| !t.is_empty())?).ok()?;
     let account = value.as_object()?.get("oauthAccount")?.as_object()?;
     let account_uuid = account.get("accountUuid")?.as_str()?;
     let org_id = account.get("organizationUuid")?.as_str()?;

@@ -109,7 +109,7 @@ fn client_id_ok(text: &str) -> bool {
 /// The CLI's `claudeAiOauth` from its credential JSON text.
 pub fn parse_credential(raw: &str) -> Result<UsageCredential, UsageError> {
     let missing = || UsageError::new(UsageIssue::CredentialsMissing);
-    let root: Value = serde_json::from_str(raw).map_err(|_| missing())?;
+    let root: Value = crate::lenient_json::from_str(raw).map_err(|_| missing())?;
     let value = root.get("claudeAiOauth").ok_or_else(missing)?;
     let Some(access_token) = value.get("accessToken").and_then(Value::as_str) else {
         return Err(missing());

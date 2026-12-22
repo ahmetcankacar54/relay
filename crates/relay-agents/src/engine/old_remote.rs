@@ -125,7 +125,7 @@ impl Engine {
     /// recorded, so a later run goes on where this one stopped.
     pub fn import_old_remote_sessions(&self, text: &str) -> Result<OldRemoteImport, EngineError> {
         let mut done = OldRemoteImport::default();
-        let Ok(sessions) = serde_json::from_str::<Vec<Value>>(text) else {
+        let Ok(sessions) = relay_core::lenient_json::from_str::<Vec<Value>>(text) else {
             done.skipped = 1;
             return Ok(done);
         };

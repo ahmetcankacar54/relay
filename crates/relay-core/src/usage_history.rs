@@ -330,7 +330,7 @@ impl UsageHistory {
             }
             complete += 1;
             // Not JSON, or not a sample: skipped.
-            if let Some(sample) = serde_json::from_str::<Value>(line)
+            if let Some(sample) = crate::lenient_json::from_str::<Value>(line)
                 .ok()
                 .and_then(|value| sample_from(&value))
             {
@@ -421,7 +421,7 @@ impl UsageHistory {
         let Some(text) = self.read_private_file(file, max_bytes)? else {
             return Ok(None);
         };
-        serde_json::from_str(&text)
+        crate::lenient_json::from_str(&text)
             .map(Some)
             .map_err(UsageFileError::failed)
     }
