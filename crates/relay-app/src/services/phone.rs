@@ -1470,14 +1470,19 @@ mod tests {
         cookie.split(';').next().unwrap().to_owned()
     }
 
+    /// The request for the device's event stream.
+    fn events_request(host: &str, cookie: &str) -> String {
+        format!(
+            "GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\nx-relay-sessions: 1\r\nCookie: {cookie}\r\n\r\n"
+        )
+    }
+
     /// Asks for the device's event stream; the status line, and the reader at its body.
     fn ask_stream(port: u16, host: &str, cookie: &str) -> (String, BufReader<TcpStream>) {
         let mut stream = connect(port);
-        write!(
-            stream,
-            "GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\nx-relay-sessions: 1\r\nCookie: {cookie}\r\n\r\n"
-        )
-        .unwrap();
+        stream
+            .write_all(events_request(host, cookie).as_bytes())
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let (status, _) = head(&mut reader);
         (status, reader)
@@ -1489,12 +1494,37 @@ mod tests {
         reader
     }
 
-    /// Whether the stream ends (its connection closes or its chunked body ends) within `wait`.
+    /// Whether a server on `port` still opens the paired device's stream, as [`open_stream`] saw
+    /// it do. A connection alone tells nothing: on macOS a child process that another test starts
+    /// while a listener is being made can inherit its socket, and the port then stays open, with
+    /// nobody answering, until that child ends.
+    fn still_serves(port: u16, cookie: &str) -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut status = String::new();
+        stream
+            .write_all(events_request(&format!("127.0.0.1:{port}"), cookie).as_bytes())
+            .is_ok()
+            && BufReader::new(stream).read_line(&mut status).is_ok()
+            && status.starts_with("HTTP/1.1 200")
+    }
+
+    /// Whether the stream ends (its connection closes or its chunked body ends) within `wait`. One
+    /// that only stays silent has not ended.
     fn ends_within(reader: &mut BufReader<TcpStream>, wait: Duration) -> bool {
         let started = Instant::now();
         let mut buf = [0u8; 1024];
         while started.elapsed() < wait {
             match reader.read(&mut buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
                 Ok(0) | Err(_) => return true,
                 Ok(n) if buf[..n].windows(5).any(|w| w == b"0\r\n\r\n") => return true,
                 Ok(_) => {}
@@ -1538,8 +1568,7 @@ mod tests {
         server.stop();
         assert!(ends_within(&mut first, Duration::from_secs(5)));
         assert!(ends_within(&mut second, Duration::from_secs(5)));
-        // Nothing listens any more.
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        assert!(!still_serves(port, &cookie));
         engine.shutdown();
     }
 

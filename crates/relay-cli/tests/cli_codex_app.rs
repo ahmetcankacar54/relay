@@ -3,12 +3,15 @@
 //! record what they were sent.
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::answer_question;
 use relay_cli::codex_app::{sessions, transcript, turn};
 use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
@@ -226,7 +229,6 @@ fn answer(dir: &Path, answers: &[String], asked: &Mutex<Vec<(String, String)>>, 
             let Some(id) = name.strip_suffix(".request.json") else {
                 continue;
             };
-            let decision = dir.join(format!("{id}.decision"));
             if seen.contains(id) {
                 continue;
             }
@@ -244,7 +246,7 @@ fn answer(dir: &Path, answers: &[String], asked: &Mutex<Vec<(String, String)>>, 
             let Some(answer) = answers.next() else {
                 continue;
             };
-            std::fs::write(decision, answer).unwrap();
+            answer_question(&entry.path(), answer);
         }
     }
 }
