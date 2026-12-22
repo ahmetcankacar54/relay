@@ -43,6 +43,16 @@ pub fn contain<R>(f: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> 
     std::panic::catch_unwind(f)
 }
 
+/// `f` contained, for a library that asserts on the bytes of a file it reads (`rusty-leveldb`): a
+/// panic inside it is the error `panicked` gives. What `f` holds is dropped on the way out, so it
+/// must hold everything it uses.
+pub fn contain_as_error<T, E>(
+    f: impl FnOnce() -> Result<T, E>,
+    panicked: impl FnOnce() -> E,
+) -> Result<T, E> {
+    contain(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked()))
+}
+
 /// Whether this thread is inside a contained scope now.
 pub fn is_contained() -> bool {
     DEPTH.try_with(|depth| depth.get() > 0).unwrap_or(false)

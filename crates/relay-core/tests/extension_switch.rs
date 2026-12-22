@@ -2,6 +2,8 @@
 
 #[path = "common/browser.rs"]
 mod browser;
+#[path = "common/leveldb.rs"]
+mod leveldb;
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,7 +14,9 @@ use browser::{World, extension_world, login_at, login_for, sign_in, sign_in_for}
 use relay_core::cookie_store::{CookieSnapshot, CookieStoreReason, CookieValue};
 use relay_core::cookie_vault::CookieVault;
 use relay_core::draft_vault::{Clock, Seal, Unseal};
-use relay_core::extension_storage::StorageReason;
+use relay_core::extension_storage::{
+    ExtensionStorage, LevelExtensionStorage, StorageError, StorageReason,
+};
 use relay_core::extension_switch::{
     CheckRequest, ExtensionPorts, ExtensionRequest, ExtensionSwitcher,
 };
@@ -314,6 +318,45 @@ fn the_browser_is_opened_again_even_when_the_swap_failed() {
     assert_eq!(outcome.result, ExtensionResult::Failed);
     assert_eq!(outcome.reason, Some(ExtensionReason::WriteFailed));
     assert_eq!(s.world.events(), ["quit:brave", "launch:brave"]);
+}
+
+/// The real storage, whose tables are damaged between the step's read and its write.
+struct DamagedAtTheWrite;
+
+impl ExtensionStorage for DamagedAtTheWrite {
+    fn available(&self) -> bool {
+        true
+    }
+    fn read(&self, dir: &Path) -> Result<Vec<(String, String)>, StorageError> {
+        LevelExtensionStorage.read(dir)
+    }
+    fn write(&self, dir: &Path, sign_in: &SignIn) -> Result<(), StorageError> {
+        leveldb::change_tables(dir, leveldb::zero_the_end);
+        LevelExtensionStorage.write(dir, sign_in)
+    }
+}
+
+#[test]
+fn a_write_into_a_damaged_table_puts_the_folder_back_and_opens_the_browser_again() {
+    let s = setup_with(|ports| ports.storage = Arc::new(DamagedAtTheWrite));
+    let signed_in = sign_in_for(&s.a, 1);
+    let entries: Vec<_> = signed_in
+        .iter()
+        .map(|(k, v)| (k.clone().into_bytes(), v.clone().into_bytes()))
+        .collect();
+    leveldb::database_with_tables(&s.dir, &entries);
+    s.running(true);
+    s.pair(&s.b, 5);
+    let outcome = s.switcher.run(&s.request());
+    assert_eq!(outcome.result, ExtensionResult::Failed);
+    assert_eq!(outcome.reason, Some(ExtensionReason::WriteFailed));
+    assert!(outcome.saved);
+    assert_eq!(s.world.events(), ["quit:brave", "launch:brave"]);
+    let kept = LevelExtensionStorage.read(&s.dir).unwrap();
+    for (key, value) in &signed_in {
+        assert!(kept.contains(&(key.clone(), value.clone())), "{key}");
+    }
+    assert!(!s.scratch.exists(), "the backup is removed");
 }
 
 #[test]

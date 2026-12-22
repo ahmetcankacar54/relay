@@ -16,6 +16,7 @@ use crate::draft_storage::{copy_local_storage, remove_any, sweep_draft_leftovers
 use crate::draft_vault::DraftSlots;
 use crate::drafts::{CapturedDraft, DRAFT_KEY_PREFIX, select_drafts};
 use crate::fs_util::{iso_timestamp, mtime_ms, system_time_ms};
+use crate::panic_containment::contain_as_error;
 use crate::shared::types::js::JsMap;
 use crate::sidebar_keys::{MAX_SIDEBAR_CHARS, SIDEBAR_KEYS};
 
@@ -208,6 +209,14 @@ impl LevelDbPage {
     /// nothing in Claude's directory is ever opened.
     pub fn open(storage: &Path) -> Result<LevelDbPage, String> {
         assert_local_storage(storage)?;
+        // The library panics on a damaged table: the drafts stay behind, Relay goes on.
+        contain_as_error(
+            || LevelDbPage::read_entries(storage),
+            || "Claude's Local Storage could not be read: it is damaged.".into(),
+        )
+    }
+
+    fn read_entries(storage: &Path) -> Result<LevelDbPage, String> {
         let options = rusty_leveldb::Options {
             create_if_missing: false,
             ..Default::default()

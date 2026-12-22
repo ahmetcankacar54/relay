@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::draft_storage::remove_any;
 use crate::fs_util::{create_private_dir_all, mtime_ms, system_time_ms};
+use crate::panic_containment::contain_as_error;
 use crate::shared::extension_auth::{SignIn, is_sign_in_entry, same_sign_in};
 
 /// Why the extension's storage could not be used.
@@ -118,14 +119,21 @@ fn open_database(dir: &Path) -> Result<rusty_leveldb::DB, StorageError> {
     })
 }
 
+/// Opens the database, uses it and closes it. The library panics on a damaged table: that is a
+/// failure too, and the unwinding closes the database and gives its `LOCK` back.
 fn with_database<T>(
     dir: &Path,
     use_db: impl FnOnce(&mut rusty_leveldb::DB) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    let mut db = open_database(dir)?;
-    let result = use_db(&mut db);
-    let _ = db.close();
-    result
+    contain_as_error(
+        || {
+            let mut db = open_database(dir)?;
+            let result = use_db(&mut db);
+            let _ = db.close();
+            result
+        },
+        failed,
+    )
 }
 
 fn failed() -> StorageError {

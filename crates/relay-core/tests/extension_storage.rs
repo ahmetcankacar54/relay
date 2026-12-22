@@ -3,12 +3,15 @@
 
 #[path = "common/browser.rs"]
 mod browser;
+#[path = "common/leveldb.rs"]
+mod leveldb;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use browser::sign_in_for;
+use leveldb::{change_tables, cut_in_half, database_with_tables, zero_the_end};
 use relay_core::extension_storage::{
     ExtensionStorage, LevelExtensionStorage, StorageReason, backup_folder, clear_scratch,
     restore_folder,
@@ -292,4 +295,37 @@ fn writing_a_sign_in_removes_the_record_of_a_failed_one_and_the_previous_org_hin
             .into_iter()
             .collect();
     assert_eq!(dump(&dir), expected);
+}
+
+fn as_bytes(entries: &[(String, String)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    entries
+        .iter()
+        .map(|(k, v)| (k.clone().into_bytes(), v.clone().into_bytes()))
+        .collect()
+}
+
+#[test]
+fn a_damaged_table_fails_every_read_and_write_and_leaves_the_database_unlocked() {
+    for damage in [zero_the_end as fn(Vec<u8>) -> Vec<u8>, cut_in_half] {
+        let t = temp();
+        let dir = t.path().join("ext");
+        let signed_in = sign_in_for(&uuid(), 1);
+        database_with_tables(&dir, &as_bytes(&pairs(&signed_in, &[])));
+        let backup = backup_folder(&dir, &t.path().join("scratch")).unwrap();
+        change_tables(&dir, damage);
+        // Twice each: a lock left behind by the first would make the second `Locked`.
+        for _ in 0..2 {
+            let error = LevelExtensionStorage.read(&dir).unwrap_err();
+            assert_eq!(error.reason, StorageReason::Failed);
+            let error = LevelExtensionStorage
+                .write(&dir, &sign_in_for(&uuid(), 2))
+                .unwrap_err();
+            assert_eq!(error.reason, StorageReason::Failed);
+        }
+        restore_folder(&dir, &backup).unwrap();
+        let entries = LevelExtensionStorage.read(&dir).unwrap();
+        for (key, value) in &signed_in {
+            assert!(entries.contains(&(key.clone(), value.clone())), "{key}");
+        }
+    }
 }
