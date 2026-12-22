@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::now_ms;
-use crate::continuation_journal::read_private_json;
+use crate::continuation_journal::{PrivateJsonError, read_private_json};
 use crate::fs_util::{
     FileId, create_new_private, create_private_dir_all, dirname, iso_timestamp, mtime_ms,
     parse_iso_ms, safe_integer, sync_directory,
@@ -75,7 +75,22 @@ pub enum RacePoint {
     Looked,
 }
 
+/// A call on the lock file; tests use it to say which one to refuse.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockCall {
+    /// The create that takes the lock.
+    Create,
+    /// A look at the file (`lstat`).
+    Look,
+    /// The read that names its holder.
+    Read,
+    /// The delete, of a stale lock or by the holder that gives it back.
+    Remove,
+}
+
 type StartedAt = dyn Fn(i64) -> Option<i64> + Send + Sync;
+type Refuse = dyn Fn(LockCall) -> Option<io::Error> + Send + Sync;
 
 /// Seams for tests; the defaults read the system.
 #[derive(Default)]
@@ -86,6 +101,10 @@ pub struct LockDeps {
     pub now: Option<Box<dyn Fn() -> i64 + Send + Sync>>,
     #[doc(hidden)]
     pub race: Option<Box<dyn Fn(RacePoint) + Send + Sync>>,
+    /// Refuses a call on the lock file with this error instead of making it, as Windows does
+    /// while the file is being deleted.
+    #[doc(hidden)]
+    pub refuse: Option<Box<Refuse>>,
 }
 
 /// When `pid` started, epoch ms at 1 s resolution (as `ps -o lstart=` gives it), or None when no
@@ -234,6 +253,57 @@ fn is_not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
+/// How long Windows may go on refusing the lock file before the refusal is taken for the
+/// permission problem its error names.
+const REFUSED_FOR: Duration = Duration::from_secs(1);
+
+/// Whether Windows may have refused a call on the lock file only for a moment. While a file is
+/// being deleted, opening it or creating it anew answers `ERROR_ACCESS_DENIED` (5), neither that
+/// it exists nor that it is gone; and a file that another program has open without sharing its
+/// deletion cannot be deleted, `ERROR_SHARING_VIOLATION` (32). A permission problem that lasts
+/// has the same codes, so only time tells the two apart. Elsewhere an error is what it says.
+fn refused_for_now(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Why one try did not get through.
+#[derive(Debug, thiserror::Error)]
+enum Miss {
+    /// The lock has a live holder.
+    #[error(transparent)]
+    Busy(#[from] LockBusyError),
+    /// Windows refuses a call on the file, maybe only for a moment ([`refused_for_now`]).
+    #[error(transparent)]
+    Refused(io::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Runs `attempt` every 10 ms until it gets through: past a busy lock for up to `wait`, and past
+/// refusals as long, or until they went on for `REFUSED_FOR` when that is later.
+fn retry<T>(wait: Duration, attempt: impl Fn() -> Result<T, Miss>) -> Result<T, ProcessLockError> {
+    let until = Instant::now() + wait;
+    let mut refused_since: Option<Instant> = None;
+    loop {
+        let (end, error) = match attempt() {
+            Ok(done) => return Ok(done),
+            Err(Miss::Io(e)) => return Err(e.into()),
+            Err(Miss::Busy(busy)) => {
+                refused_since = None;
+                (until, busy.into())
+            }
+            Err(Miss::Refused(e)) => {
+                let since = *refused_since.get_or_insert_with(Instant::now);
+                (until.max(since + REFUSED_FOR), e.into())
+            }
+        };
+        if Instant::now() >= end {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[derive(Default)]
 struct Held {
     depth: u32,
@@ -285,7 +355,7 @@ impl ProcessLock {
 
     /// The live holder, or None when the lock is free or stale. Changes nothing.
     pub fn holder(&self) -> Option<LockInfo> {
-        let info = self.read()?;
+        let info = self.read().unwrap_or_else(|_| self.unknown())?;
         if info.by == LockBy::Unknown || holder_alive(info.pid, &info.started_at, &self.deps) {
             Some(info)
         } else {
@@ -299,8 +369,45 @@ impl ProcessLock {
         }
     }
 
-    /// Takes the lock at once, or fails with `LockBusyError` naming its holder.
+    /// Makes a call on the lock file; the test seam may refuse it.
+    fn call<T>(&self, at: LockCall, run: impl FnOnce() -> io::Result<T>) -> Result<T, Miss> {
+        if let Some(e) = self.deps.refuse.as_ref().and_then(|refuse| refuse(at)) {
+            return Err(Miss::Refused(e));
+        }
+        run().map_err(|e| {
+            if refused_for_now(&e) {
+                Miss::Refused(e)
+            } else {
+                Miss::Io(e)
+            }
+        })
+    }
+
+    /// The file as it is now (`lstat`), None when it is gone.
+    fn look(&self) -> Result<Option<fs::Metadata>, Miss> {
+        match self.call(LockCall::Look, || fs::symlink_metadata(&self.file)) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(Miss::Io(e)) if is_not_found(&e) => Ok(None),
+            Err(miss) => Err(miss),
+        }
+    }
+
+    /// Deletes the file; already gone is fine.
+    fn remove(&self) -> Result<(), Miss> {
+        match self.call(LockCall::Remove, || fs::remove_file(&self.file)) {
+            Err(Miss::Io(e)) if is_not_found(&e) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Takes the lock at once, or fails with `LockBusyError` naming its holder. Only a file
+    /// Windows refuses for a moment is tried again, for up to `REFUSED_FOR`.
     pub fn try_acquire(&self, kind: &str) -> Result<(), ProcessLockError> {
+        self.acquire(kind, Duration::ZERO)
+    }
+
+    /// One try at taking the lock.
+    fn attempt(&self, kind: &str) -> Result<(), Miss> {
         let mut held = self.state();
         if held.depth > 0 {
             held.depth += 1;
@@ -311,7 +418,7 @@ impl ProcessLock {
         let mut last: Option<LockInfo> = None;
         for _attempt in 0..2 {
             let token = uuid::Uuid::new_v4().to_string();
-            match create_new_private(&self.file) {
+            match self.call(LockCall::Create, || create_new_private(&self.file)) {
                 Ok(mut fd) => {
                     let info = LockInfo {
                         pid: i64::from(std::process::id()),
@@ -330,19 +437,17 @@ impl ProcessLock {
                     held.depth = 1;
                     return Ok(());
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
+                Err(Miss::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(miss) => return Err(miss),
             }
             self.race(RacePoint::CreateFailed);
-            let before = match fs::symlink_metadata(&self.file) {
-                Ok(meta) => meta,
-                // Released between the create and this look: try to create it again.
-                Err(e) if is_not_found(&e) => continue,
-                Err(e) => return Err(e.into()),
+            // Released between the create and this look: try to create it again.
+            let Some(before) = self.look()? else {
+                continue;
             };
             let before_id = FileId::of_path(&self.file);
             self.race(RacePoint::Looked);
-            last = self.read();
+            last = self.read()?;
             // Released between the create and this read: try to create it again.
             if last.is_none() && !self.file.exists() {
                 continue;
@@ -350,7 +455,7 @@ impl ProcessLock {
             if last.is_none() {
                 // Another process may be writing it this instant: look once more.
                 std::thread::sleep(Duration::from_millis(20));
-                last = self.read();
+                last = self.read()?;
                 if last.is_none() && !self.file.exists() {
                     continue;
                 }
@@ -374,10 +479,8 @@ impl ProcessLock {
                     }
                 }
             }
-            let current = match fs::symlink_metadata(&self.file) {
-                Ok(meta) => meta,
-                Err(e) if is_not_found(&e) => continue,
-                Err(e) => return Err(e.into()),
+            let Some(current) = self.look()? else {
+                continue;
             };
             let same = match (&before_id, FileId::of_path(&self.file)) {
                 (Ok(a), Ok(b)) => *a == b,
@@ -389,10 +492,7 @@ impl ProcessLock {
                     .unwrap_or_else(|| unknown_holder(Some(&current)));
                 return Err(LockBusyError { holder }.into());
             }
-            match fs::remove_file(&self.file) {
-                Err(e) if !is_not_found(&e) => return Err(e.into()),
-                _ => {}
-            }
+            self.remove()?;
             sync_directory(dir)?;
         }
         // Gone again: the caller's retry will take it.
@@ -401,17 +501,10 @@ impl ProcessLock {
         Err(LockBusyError { holder }.into())
     }
 
-    /// Takes the lock, retrying every 10 ms for up to `wait`; only for very short holds.
+    /// Takes the lock, retrying every 10 ms for up to `wait`; only for very short holds. On
+    /// Windows a refusal near the end of `wait` still gets its `REFUSED_FOR`.
     pub fn acquire(&self, kind: &str, wait: Duration) -> Result<(), ProcessLockError> {
-        let until = Instant::now() + wait;
-        loop {
-            match self.try_acquire(kind) {
-                Err(ProcessLockError::Busy(_)) if Instant::now() < until => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
+        retry(wait, || self.attempt(kind))
     }
 
     /// Gives one level back; the file goes with the last one, and only while it is ours.
@@ -425,28 +518,52 @@ impl ProcessLock {
             return;
         }
         let token = held.token.take();
-        if self
-            .read()
-            .is_some_and(|info| Some(&info.token) == token.as_ref())
-        {
-            // Already gone is fine.
-            let _ = fs::remove_file(&self.file);
-        }
+        // Tried again while Windows refuses it, up to `REFUSED_FOR`: a file left behind names
+        // this live process, and keeps everyone out until it ends.
+        let _ = retry(Duration::ZERO, || match self.read()? {
+            Some(info) if Some(&info.token) == token.as_ref() => self.remove(),
+            _ => Ok(()),
+        });
     }
 
     /// The holder named in the file: None when there is no file, an `Unknown` holder when it
-    /// cannot be read or is not a lock.
-    fn read(&self) -> Option<LockInfo> {
-        match read_private_json(&self.file, 4096) {
-            Ok(raw) => valid_info(&raw).or_else(|| {
-                // Gone since it was read: nobody holds it.
-                let meta = fs::symlink_metadata(&self.file).ok()?;
-                Some(unknown_holder(Some(&meta)))
-            }),
-            Err(e) if e.is_not_found() => None,
-            Err(_) => fs::symlink_metadata(&self.file)
-                .ok()
-                .map(|meta| unknown_holder(Some(&meta))),
+    /// cannot be read or is not a lock. A refused read says nothing about the holder.
+    fn read(&self) -> Result<Option<LockInfo>, Miss> {
+        let named = self.call(LockCall::Read, || {
+            match read_private_json(&self.file, 4096) {
+                Ok(raw) => Ok(valid_info(&raw)),
+                Err(PrivateJsonError::Io(e)) => Err(e),
+                Err(_) => Ok(None),
+            }
+        });
+        match named {
+            Ok(Some(info)) => Ok(Some(info)),
+            Err(Miss::Io(e)) if is_not_found(&e) => Ok(None),
+            Err(Miss::Refused(e)) => Err(Miss::Refused(e)),
+            _ => Ok(self.unknown()),
+        }
+    }
+
+    /// The holder of a file that names none; None when the file is gone: nobody holds it.
+    fn unknown(&self) -> Option<LockInfo> {
+        let meta = fs::symlink_metadata(&self.file).ok()?;
+        Some(unknown_holder(Some(&meta)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // On unix 5 and 32 are EIO and EPIPE, which no wait gets past.
+    #[test]
+    fn a_refusal_passes_only_on_windows_and_only_with_its_two_codes() {
+        let passes = |code| refused_for_now(&io::Error::from_raw_os_error(code));
+        assert_eq!(passes(5), cfg!(windows));
+        assert_eq!(passes(32), cfg!(windows));
+        // Not found; EACCES and EEXIST; ERROR_FILE_EXISTS.
+        for code in [2, 13, 17, 80] {
+            assert!(!passes(code), "{code}");
         }
     }
 }
