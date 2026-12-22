@@ -2,8 +2,11 @@
 // "Try again" after a failure, adding a project; and the error banner every thread action uses.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { Thread } from "../../../shared/sessions";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
 import { resolveTurnOptions } from "../lib/pickers";
+import { worktreeDeleted, worktreeName } from "../lib/worktree";
+import type { ComposedMessage } from "./useComposerComments";
 import type {
   ActionError,
   ThreadActionKind,
@@ -28,6 +31,8 @@ export function useSendActions({
   sendBlockedReason,
   describeError = asIs,
   images,
+  comments,
+  worktree,
 }: Omit<UseThreadActionsParams, "stopActionRef">) {
   const {
     draft,
@@ -59,8 +64,12 @@ export function useSendActions({
   const errorSeqRef = useRef(0);
   const [actionError, setActionError] = useState<ActionError>();
   const sendingRef = useRef(false);
+  /** Send is putting the message together (reading the changes for its comments). */
+  const composingRef = useRef(false);
   const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
+  /** `thread.create` is making the new session's working copy (it can take seconds). */
+  const [makingWorktree, setMakingWorktree] = useState(false);
   const [retryingFailure, setRetryingFailure] = useState(false);
 
   const reportActionError = useCallback(
@@ -104,6 +113,8 @@ export function useSendActions({
       if (!threadId || !thread || !draftOptions || sendingRef.current) {
         return false;
       }
+      // Its working copy was deleted: the composer says so, and nothing is sent (⌘Enter too).
+      if (worktreeDeleted(thread)) return false;
 
       const blocked = sendBlockedReason?.();
       if (blocked) {
@@ -228,14 +239,33 @@ export function useSendActions({
       return;
     }
     const attachments = images?.readyIds() ?? [];
+    if (composingRef.current || sendingRef.current) return;
+    // The comments on lines go after the owner's text, as one block (alone when there is none).
+    let composed: ComposedMessage;
+    composingRef.current = true;
+    try {
+      composed = comments
+        ? await comments.compose(rawDraft.trim())
+        : { kind: "send", text: rawDraft.trim(), sent: [] };
+    } finally {
+      composingRef.current = false;
+    }
+    if (composed.kind === "asked") return;
+    if (composed.kind === "too-long") {
+      setComposerError(composed.error);
+      return;
+    }
     const text =
-      rawDraft.trim() ||
+      composed.text ||
       (attachments.length > 0 && images ? images.imageOnlyText : "");
     if (!text) return;
     if (await sendOpenThreadMessage({ text, rawDraft, attachments })) {
       images?.sent(attachments);
+      // Accepted by the engine: the comments it carried go (unless edited since). A failed send
+      // keeps them.
+      if (composed.sent.length > 0) comments?.sent(composed.sent);
     }
-  }, [draft, images, setComposerError, sendOpenThreadMessage]);
+  }, [draft, images, comments, setComposerError, sendOpenThreadMessage]);
 
   const handleSendNewSession = useCallback(async () => {
     const rawDraft = draft;
@@ -257,6 +287,10 @@ export function useSendActions({
     if (chosenAgentInfo.capabilities.accounts && !newSelectedAccount) {
       return;
     }
+    // In a separate working copy: made at exactly the commit shown, named after the first words.
+    const copyBase = worktree?.on ? worktree.base : undefined;
+    if (worktree?.on && !copyBase) return;
+    const copyName = copyBase ? worktreeName(rawDraft) : "";
 
     creatingRef.current = true;
 
@@ -284,24 +318,38 @@ export function useSendActions({
     const newKey = newSessionDraftKey(effectiveProjectId);
     setComposerError(undefined);
     setCreating(true);
+    if (copyBase) setMakingWorktree(true);
     try {
-      const created = await store.createThread({
-        projectId: effectiveProjectId,
-        agent: chosenAgentInfo.agent,
-        access: turnOptions.access,
-        ...(turnOptions.model !== undefined
-          ? { model: turnOptions.model }
-          : {}),
-        ...(turnOptions.effort !== undefined
-          ? { effort: turnOptions.effort }
-          : {}),
-        ...(newSelectedAccount
-          ? {
-              accountId: newSelectedAccount.id,
-              accountName: newSelectedAccount.name,
-            }
-          : {}),
-      });
+      let created: Thread;
+      try {
+        created = await store.createThread({
+          projectId: effectiveProjectId,
+          agent: chosenAgentInfo.agent,
+          access: turnOptions.access,
+          ...(turnOptions.model !== undefined
+            ? { model: turnOptions.model }
+            : {}),
+          ...(turnOptions.effort !== undefined
+            ? { effort: turnOptions.effort }
+            : {}),
+          ...(newSelectedAccount
+            ? {
+                accountId: newSelectedAccount.id,
+                accountName: newSelectedAccount.name,
+              }
+            : {}),
+          ...(copyBase
+            ? {
+                worktree: {
+                  base: copyBase.commit,
+                  ...(copyName ? { name: copyName } : {}),
+                },
+              }
+            : {}),
+        });
+      } finally {
+        setMakingWorktree(false);
+      }
       clearActionErrorFor("create");
       if (effectiveNewAccess === "full" && rememberedAccess) {
         initialThreadAccessOverrideRef.current.set(
@@ -372,6 +420,7 @@ export function useSendActions({
     reportActionError,
     store,
     images,
+    worktree,
   ]);
 
   useEffect(() => {
@@ -408,6 +457,7 @@ export function useSendActions({
     reportActionError,
     clearActionErrorFor,
     creating,
+    makingWorktree,
     retryingFailure,
     handleTryAgainFailure,
     handleSendOpenThread,

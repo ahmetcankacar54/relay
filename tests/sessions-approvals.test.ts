@@ -945,7 +945,8 @@ test("question card renders choices and free-text field in timeline and bar, sen
 
 test("every failure class shows its banner and exact action, and clears when the next turn starts", async () => {
   const p = makeProject("p1", "relay");
-  const resetsAt = Date.parse("2026-12-08T15:45:00Z");
+  // A renewal still ahead, within the day: the time alone (one that has passed is not said).
+  const resetsAt = Date.now() + 2 * 3_600_000;
   const expectedClock = formatClock(resetsAt, "en");
   const openedPages: string[] = [];
 
@@ -977,6 +978,9 @@ test("every failure class shows its banner and exact action, and clears when the
       expectText: new RegExp(
         `Usage limit reached\\. · Renews at ${expectedClock.replace(":", "\\:")}`,
       ),
+      // A limit that says when it renews: the thread can continue by itself then.
+      expectActionSlot: "continue-at-button",
+      expectActionLabel: "Continue when it renews",
     },
     {
       name: "usage-limit without resetsAt",
@@ -1608,7 +1612,7 @@ test("A9 review fixes: honest agent sign-in copy, account picker footer note, de
     assert.ok(state.threads.some((t) => t.error?.class === "signed-out"));
     assert.ok(state.threads.some((t) => t.error?.class === "transport"));
     const interrupted = await seeded.call("thread.open", {
-      id: "demo-thread-interrupted",
+      id: "demo-thread-full-waiting",
     });
     assert.equal(interrupted.thread.state, "interrupted");
     assert.ok(interrupted.queued.length > 0);

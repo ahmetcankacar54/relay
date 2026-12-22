@@ -47,6 +47,7 @@ fn only_https_or_http_to_this_computer_without_a_user_name_or_password_is_a_targ
                 session_finished: None,
             },
             session_title_projects: None,
+            phone_link: None,
         }
     );
 }
@@ -73,6 +74,14 @@ fn the_sessions_events_are_off_in_an_old_registry_and_without_a_url_and_titles_f
     let choices = remote_session_choices(Some(&old));
     assert_eq!(choices.events, off);
     assert!(choices.title_projects.is_empty());
+    // The link to the phone page is off until turned on.
+    assert!(!choices.phone_link);
+    assert!(!remote_session_choices(None).phone_link);
+    let linked = RemoteNotifySettings {
+        phone_link: Some(true),
+        ..old.clone()
+    };
+    assert!(remote_session_choices(Some(&linked)).phone_link);
     // It is written back as it was read: no session key appears by itself.
     assert_eq!(
         serde_json::to_value(&old).unwrap(),

@@ -2,7 +2,8 @@
 //! nothing here stages, commits or writes to the repository.
 //!
 //! Every doubt ends in "not shown", never in "read anyway": only a folder whose own `.git` is a
-//! real directory is read, git runs with an environment and a configuration of its own, and a
+//! real directory, or a working copy git made of a repository whose own record leads back to it
+//! ([`repository`]), is read; git runs with an environment and a configuration of its own, and a
 //! repository whose own configuration names anything git would run (a filter, a diff command,
 //! hooks, an include) is not read at all.
 
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::delegate::find_executable;
-use crate::env::Env;
+use crate::env::{Env, env_get};
 use crate::providers::provider_env;
 
 /// How much of a folder's changes one answer carries.
@@ -35,12 +36,16 @@ pub const MAX_LIST: usize = 512 * 1024;
 /// How much of the names in the repository's own configuration the check reads.
 const MAX_CONFIG: usize = 64 * 1024;
 
-/// Settings every reading git call gets: no file-system monitor and no hooks.
+/// Settings every reading git call gets: no file-system monitor, no hooks and no transport (with
+/// [`git_env`]'s `GIT_ALLOW_PROTOCOL`, which a repository's own `protocol.<name>.allow` cannot
+/// open again).
 const GUARDS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "protocol.allow=never",
 ];
 /// The diff's shape: plain text, nothing outside git run for it, submodules not entered.
 const SHAPE: &[&str] = &[
@@ -117,12 +122,13 @@ enum Run {
     Late,
 }
 
-/// git on the repository that is this very folder, with its own `.git` named outright, so that
-/// nothing above it, no other work tree and no submodule is looked at.
+/// git on the repository of this very folder, with its git folder named outright
+/// ([`repository`]), so that nothing above it, no other work tree and no submodule is looked at.
 struct Git {
     exe: PathBuf,
     env: Env,
     folder: PathBuf,
+    git_dir: PathBuf,
     deadline: Instant,
 }
 
@@ -139,7 +145,7 @@ impl Git {
         };
         let deadline = Instant::now() + left;
         let mut git_dir = OsString::from("--git-dir=");
-        git_dir.push(self.folder.join(".git"));
+        git_dir.push(&self.git_dir);
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.folder);
         let mut command = Command::new(&self.exe);
@@ -214,7 +220,7 @@ impl Git {
 }
 
 /// Ends `child` and everything in its process group at once, and reaps it.
-fn end_group(child: &mut std::process::Child) {
+pub(crate) fn end_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let group = child.id() as libc::pid_t;
@@ -238,6 +244,9 @@ enum Gate {
 const GIT_KEEP: &[&str] = &[
     "PATH",
     "HOME",
+    // Where git's default ignore file is when it is not in `HOME`; no configuration is read from it
+    // (`GIT_CONFIG_GLOBAL`).
+    "XDG_CONFIG_HOME",
     "USER",
     "LOGNAME",
     "LANG",
@@ -254,8 +263,9 @@ const GIT_KEEP: &[&str] = &[
 /// The environment git runs with: the providers' child rule (the usual folders before the
 /// inherited `PATH`), of that only [`GIT_KEEP`] and the `LC_*` settings, and no system or global
 /// configuration, so no filter, alias, credential or other helper of the owner's runs either.
-/// `HOME` is left as it is.
-fn git_env(env: &Env, exe: &Path) -> Env {
+/// `HOME` is left as it is; on Windows, where it is usually not set, it is what the owner's git
+/// makes of it ([`windows_home`]).
+pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
     let mut out: Env = provider_env(env, exe)
         .into_iter()
         .filter(|(key, _)| {
@@ -263,15 +273,41 @@ fn git_env(env: &Env, exe: &Path) -> Env {
             GIT_KEEP.contains(&key.as_str()) || key.starts_with("LC_")
         })
         .collect();
+    if cfg!(windows)
+        && env_get(&out, "HOME").is_none()
+        && let Some(home) = windows_home(env, |home| Path::new(home).is_dir())
+    {
+        out.insert("HOME".to_owned(), home);
+    }
     for (key, value) in [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        // A partial clone never fetches an object it lacks (git 2.44, and the 2.39.4 and later
+        // maintenance releases): that would run a transport, and the credential helper it asks.
+        ("GIT_NO_LAZY_FETCH", "1"),
+        // No transport at all, on any git version: a list that names no protocol. It overrides
+        // every `protocol.allow` and `protocol.<name>.allow`, a repository's own included.
+        ("GIT_ALLOW_PROTOCOL", ""),
+        // An object is read as it is stored, as a commit records it: a replacement under
+        // `refs/replace/` would show other content than what is committed.
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
     ] {
         out.insert(key.to_owned(), value.to_owned());
     }
     out
+}
+
+/// The `HOME` Git for Windows gives itself when none is set: `HOMEDRIVE` and `HOMEPATH` together
+/// when that is a folder (`is_dir`), else `USERPROFILE`.
+fn windows_home(env: &Env, is_dir: impl Fn(&str) -> bool) -> Option<String> {
+    let set = |name: &str| env_get(env, name).filter(|value| !value.is_empty());
+    set("HOMEDRIVE")
+        .zip(set("HOMEPATH"))
+        .map(|(drive, path)| format!("{drive}{path}"))
+        .filter(|home| is_dir(home))
+        .or_else(|| set("USERPROFILE").map(str::to_owned))
 }
 
 /// A setting in the repository's own configuration that makes git run something, or reach for
@@ -290,16 +326,131 @@ fn runs_something(name: &str) -> bool {
         )
 }
 
-/// Only a folder whose `.git` is a real directory of its own is read; a symbolic link or a
-/// `.git` file that points elsewhere (a linked work tree, a submodule) is not. The check of the
-/// repository's own configuration comes before anything else and must succeed to count.
-fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
-    match std::fs::symlink_metadata(folder.join(".git")) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Gate::NotRepository,
-        Err(_) => return Gate::Hidden,
-        Ok(meta) if !meta.file_type().is_dir() => return Gate::Hidden,
-        Ok(_) => {}
+/// The most a `.git` file that points to a working copy's record may hold.
+const MAX_POINTER: u64 = 4 * 1024;
+/// The most one of the files of a working copy's record (`gitdir`, `commondir`) may hold.
+const MAX_RECORD: u64 = 4 * 1024;
+
+/// The repository of a folder, as git is pointed at it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Repository {
+    /// The folder has no `.git` of its own.
+    None,
+    /// It has one that is not read: a link, a submodule's pointer, a pointer elsewhere, or a
+    /// record that does not lead back.
+    Hidden,
+    /// Its git folder (what `--git-dir` names) and the repository's common folder: both its own
+    /// `.git` for a repository, `<common>/worktrees/<id>` and `<common>` for a working copy git
+    /// made of one.
+    At { git_dir: PathBuf, common: PathBuf },
+}
+
+/// The repository of `folder` (as given): its own `.git` when that is a real directory;
+/// otherwise, when `.git` is a file, only a working copy whose pointer and whose repository's
+/// record lead to each other:
+///
+/// 1. `.git` is a regular file (not a link) of at most 4 KB whose first line is
+///    `gitdir: <path>` (relative to the folder when relative), and that path resolves to
+///    `<common>/worktrees/<id>`, a real directory, with `<common>` a real directory too;
+/// 2. in that record, the `gitdir` file resolves to this folder's `.git`, and the `commondir`
+///    file, which must be there, to `<common>` (both relative to the record when relative, as
+///    git 2.48 and later may write them). git writes both for every working copy it makes;
+///    without `commondir` it would take the record itself as the common folder.
+///
+/// Anything else is [`Repository::Hidden`]: a submodule's pointer, one that leads elsewhere, or a
+/// record that does not lead back. A folder with no `.git` is [`Repository::None`].
+pub(crate) fn repository(folder: &Path) -> Repository {
+    let dot_git = folder.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Repository::None,
+        Err(_) => return Repository::Hidden,
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_dir() {
+        return Repository::At {
+            git_dir: dot_git.clone(),
+            common: dot_git,
+        };
     }
+    if !meta.file_type().is_file() || meta.len() > MAX_POINTER {
+        return Repository::Hidden;
+    }
+    linked(folder, &dot_git).unwrap_or(Repository::Hidden)
+}
+
+/// Both checks of [`repository`] for a `.git` file; `None` when either fails.
+fn linked(folder: &Path, dot_git: &Path) -> Option<Repository> {
+    let pointer = small_file(dot_git, MAX_POINTER)?;
+    let target = first_line(&pointer)?.strip_prefix("gitdir: ")?;
+    if target.is_empty() {
+        return None;
+    }
+    let record = std::fs::canonicalize(folder.join(target)).ok()?;
+    if !record.is_dir() {
+        return None;
+    }
+    let worktrees = record.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    let common = worktrees.parent()?.to_path_buf();
+    if !common.is_dir() {
+        return None;
+    }
+    // The repository's own record of where this copy is leads back to this very `.git`.
+    let recorded = small_file(&record.join("gitdir"), MAX_RECORD)?;
+    let recorded = first_line(&recorded)?;
+    let back = std::fs::canonicalize(record.join(recorded)).ok()?;
+    if back != std::fs::canonicalize(dot_git).ok()? {
+        return None;
+    }
+    // Without a `commondir` file git takes the record itself as the common folder, not the
+    // folder two levels up: such a record is not read.
+    let named = small_file(&record.join("commondir"), MAX_RECORD)?;
+    let named = first_line(&named)?;
+    if std::fs::canonicalize(record.join(named)).ok()? != common {
+        return None;
+    }
+    Some(Repository::At {
+        git_dir: record,
+        common,
+    })
+}
+
+/// The first line of `text`, without its line ending; `None` when it is empty.
+fn first_line(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.trim_end_matches('\r');
+    (!line.is_empty()).then_some(line)
+}
+
+/// The text of a regular file (not a link) of at most `max` bytes; `None` otherwise.
+fn small_file(path: &Path, max: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Only a folder whose repository is its own `.git`, or a working copy whose record leads back to
+/// it ([`repository`]), is read; a link, a submodule's pointer or one that points elsewhere is
+/// not. The check of the repository's own configuration comes before anything else and must
+/// succeed to count.
+fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
+    let git_dir = match repository(folder) {
+        Repository::None => return Gate::NotRepository,
+        Repository::Hidden => return Gate::Hidden,
+        Repository::At { git_dir, .. } => git_dir,
+    };
     // A computer without git has no repositories to show.
     let Some(exe) = find_executable(env, "git") else {
         return Gate::NotRepository;
@@ -308,6 +459,7 @@ fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
         env: git_env(env, &exe),
         exe,
         folder: folder.to_path_buf(),
+        git_dir,
         deadline,
     };
     // Every name git would read here (the system and global configuration are off), and none
@@ -534,7 +686,7 @@ fn parse_status(bytes: &[u8]) -> (Vec<ChangedFile>, bool) {
 
 /// Lines added and removed per path from `git diff --numstat -z`: `added\tremoved\tpath`, or
 /// `added\tremoved\t` followed by the old and the new path for a rename; `-` for a binary file.
-fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
+pub(crate) fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
     let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u32>().ok();
     let mut counts = HashMap::new();
     let mut fields = fields(bytes).into_iter();
@@ -555,6 +707,86 @@ fn parse_numstat(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
         counts.insert(text(path), (number(added), number(removed)));
     }
     counts
+}
+
+/// A partial clone without a checkout, for the tests of the guards: every file of its `HEAD` is a
+/// staged deletion whose content it does not have, and its local remote runs a command that
+/// leaves a mark when git reaches it.
+#[cfg(all(test, unix))]
+pub(crate) mod partial_clone {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use crate::env::Env;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let env: Env = std::env::vars().collect();
+        let exe = crate::delegate::find_executable(&env, "git").expect("git is installed");
+        let done = Command::new(exe)
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// The clone at `<root>/<name>` and the mark its remote would leave; with `allowed`, the
+    /// clone's own configuration allows that protocol outright.
+    pub(crate) fn make(root: &Path, name: &str, allowed: Option<&str>) -> (PathBuf, PathBuf) {
+        let origin = root.join(format!("{name}-origin"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("a.txt"), "one\n").unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "One"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let folder = root.join(name);
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--filter=blob:none",
+                &format!("file://{}", origin.display()),
+                &folder.display().to_string(),
+            ],
+        );
+        let mark = root.join(format!("{name}.mark"));
+        git(
+            &folder,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("touch '{}'; git-upload-pack", mark.display()),
+            ],
+        );
+        if let Some(protocol) = allowed {
+            git(
+                &folder,
+                &["config", &format!("protocol.{protocol}.allow"), "always"],
+            );
+        }
+        (std::fs::canonicalize(folder).unwrap(), mark)
+    }
 }
 
 #[cfg(test)]
@@ -658,5 +890,54 @@ mod tests {
         assert_eq!(built["GIT_CONFIG_GLOBAL"], "/dev/null");
         assert_eq!(built["GIT_OPTIONAL_LOCKS"], "0");
         assert_eq!(built["GIT_TERMINAL_PROMPT"], "0");
+        assert_eq!(built["GIT_ALLOW_PROTOCOL"], "");
+        assert_eq!(built["GIT_NO_REPLACE_OBJECTS"], "1");
+    }
+
+    #[test]
+    fn windows_home_is_the_home_drive_s_folder_or_else_the_profile() {
+        let mut env = Env::from([
+            ("HOMEDRIVE".to_owned(), "H:".to_owned()),
+            ("HOMEPATH".to_owned(), r"\home\me".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\me".to_owned()),
+        ]);
+        let home = |env: &Env, there: bool| windows_home(env, |_| there);
+        assert_eq!(home(&env, true).as_deref(), Some(r"H:\home\me"));
+        assert_eq!(home(&env, false).as_deref(), Some(r"C:\Users\me"));
+        env.remove("HOMEPATH");
+        assert_eq!(home(&env, true).as_deref(), Some(r"C:\Users\me"));
+        env.remove("USERPROFILE");
+        assert_eq!(home(&env, true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_object_never_starts_a_transport_even_where_git_would_fetch_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let env: Env = std::env::vars().collect();
+        // Without the guards and with lazy fetching left on, git reaches the remote: the clone
+        // really lacks what the diff reads.
+        let (folder, mark) = partial_clone::make(&root, "control", None);
+        let Gate::Open(mut git) = open(&folder, &env, Instant::now() + GIT_TIME) else {
+            panic!("the clone is read");
+        };
+        git.env.remove("GIT_NO_LAZY_FETCH");
+        git.env.remove("GIT_ALLOW_PROTOCOL");
+        let _ = git.run(&[], &["diff", "HEAD", "--numstat"], MAX_LIST);
+        assert!(mark.exists());
+        // With them, on a git that would still fetch lazily, it does not: also where the
+        // repository allows the protocol itself.
+        for (name, allowed) in [("plain", None), ("allowed", Some("file"))] {
+            let (folder, mark) = partial_clone::make(&root, name, allowed);
+            let Gate::Open(mut git) = open(&folder, &env, Instant::now() + GIT_TIME) else {
+                panic!("the clone is read");
+            };
+            git.env.remove("GIT_NO_LAZY_FETCH");
+            let _ = git.run(GUARDS, &["diff", "HEAD", "--numstat"], MAX_LIST);
+            assert!(!mark.exists(), "{name}");
+            let _ = read(&folder, &env);
+            assert!(!mark.exists(), "{name}");
+        }
     }
 }

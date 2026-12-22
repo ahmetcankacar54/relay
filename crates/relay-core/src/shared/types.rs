@@ -1158,14 +1158,21 @@ pub struct SessionSettings {
     pub default_access: Option<SessionAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<SessionNotifySettings>,
+    /// A session's notification on this Mac shows its thread's title; missing means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_paths: Option<SessionCliPaths>,
+    /// The folder the owner chose for sessions' working copies; missing means
+    /// `<home>/Relay Worktrees`. Like the CLI paths, only the Sessions settings' own calls set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<String>,
 }
 
-/// What `updateSettings` may change of [`SessionSettings`]: everything but the CLI paths, which
-/// only the Sessions settings' own calls set (after checking the file).
+/// What `updateSettings` may change of [`SessionSettings`]: everything but the CLI paths and the
+/// working copies folder, which only the Sessions settings' own calls set (after checking them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSettingsPatch {
@@ -1173,6 +1180,8 @@ pub struct SessionSettingsPatch {
     pub default_access: Option<SessionAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<SessionNotifySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
 }
@@ -1294,6 +1303,10 @@ pub struct RemoteNotifySettings {
     /// empty, a session's post says only the kind of event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title_projects: Option<Vec<String>>,
+    /// A session's post carries a link to the phone page (`https://<tailnet name>/`) while the
+    /// phone server answers this Mac's tailnet name; missing means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_link: Option<bool>,
 }
 
 /// The argument of `testRemoteNotify`.

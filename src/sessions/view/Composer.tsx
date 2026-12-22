@@ -158,6 +158,8 @@ export interface ComposerProps {
   attach?: ComposerAttach;
   /** One slim line above the chips row (the thread's limit running low, or its sign-in ended). */
   limitLine?: ReactNode;
+  /** Comments on lines that go with the message: Send works without text. */
+  comments?: number;
 }
 
 /** How long a tap on a paperclip that opens nothing shows why. */
@@ -181,6 +183,7 @@ export function Composer({
   error,
   attach,
   limitLine,
+  comments = 0,
 }: ComposerProps) {
   const { t, language } = useI18n();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
@@ -219,7 +222,7 @@ export function Composer({
 
   const waitReason = attach?.waitReason;
   const canSend =
-    (Boolean(value.trim()) || (attach?.count ?? 0) > 0) &&
+    (Boolean(value.trim()) || (attach?.count ?? 0) > 0 || comments > 0) &&
     !disabled &&
     !waitReason;
   const showDropTarget = Boolean(attach?.dragging && attach.enabled);

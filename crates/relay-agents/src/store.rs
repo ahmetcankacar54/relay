@@ -18,13 +18,14 @@ use rusqlite::{
 
 use crate::model::{
     AccessMode, Agent, Attachment, Failure, Item, ItemKind, ItemStatus, Message, MessageState,
-    Project, Thread, ThreadState, TurnOptions, new_id,
+    Project, Thread, ThreadRestore, ThreadState, ThreadWorktree, TurnOptions, new_id,
 };
+use crate::restore::{PointKind, PointState};
 use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -37,6 +38,11 @@ const MIGRATIONS: &[Migration] = &[
     (5, migrate_v5),
     (6, migrate_v6),
     (7, migrate_v7),
+    (8, migrate_v8),
+    (9, migrate_v9),
+    (10, migrate_v10),
+    (11, migrate_v11),
+    (12, migrate_v12),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +111,35 @@ pub struct OrphanSweep {
     pub files: usize,
 }
 
+/// The working copy a new thread runs in ([`Store::create_thread_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorktree {
+    /// Its folder, as Relay made it.
+    pub path: String,
+    /// `relay/<name>`.
+    pub branch: String,
+    /// The full id of the commit it started from.
+    pub base: String,
+    /// Where its folder resolved once made, every link followed.
+    pub real_path: String,
+    /// The folder of git's record of it (`<common>/worktrees/<id>`), resolved once made.
+    pub record: String,
+}
+
+/// A restore point of a thread's working copy, as the store keeps it beside its ref
+/// ([`crate::restore`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorePoint {
+    pub thread_id: String,
+    pub turn: i64,
+    pub kind: PointKind,
+    /// The commit `C`, when it was made.
+    pub commit: Option<String>,
+    pub state: PointState,
+    /// When it was made or given up on, Unix ms.
+    pub at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewThread {
     pub project_id: String,
@@ -128,6 +163,28 @@ pub enum Imported {
     },
     /// A thread already carries that conversation: its id. Nothing was written.
     Exists(String),
+}
+
+/// What a thread that continues by itself runs at its time ([`Store::set_continuation`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContinueTarget {
+    /// The waiting message with this id runs, as `thread.resume` runs it.
+    Waiting(String),
+    /// The message with this id, whose turn hit the limit, is sent again with the thread's own
+    /// settings.
+    Retry(String),
+}
+
+/// A thread's continuation as the store keeps it: when, who asked (`by`, a paired device; none:
+/// the desktop), exactly what runs then, and whether full access was confirmed for it when it
+/// was asked for (that confirmation lasts as long as the continuation, never beyond).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Continuation {
+    pub thread_id: String,
+    pub at: i64,
+    pub by: Option<String>,
+    pub target: ContinueTarget,
+    pub full: bool,
 }
 
 /// What [`Store::start_turn`] saved.
@@ -526,7 +583,209 @@ impl Store {
 
     pub fn create_thread(&self, new_thread: NewThread) -> Result<Thread, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            insert_thread_tx(tx, (self.clock)(), new_thread, false)
+            let now = (self.clock)();
+            insert_thread_tx(tx, (now, now), new_thread, false)
+        })
+    }
+
+    /// [`Store::create_thread`] for a thread that runs in the working copy `worktree` Relay just
+    /// made for it, kept with the thread in the same step.
+    pub fn create_thread_in(
+        &self,
+        new_thread: NewThread,
+        worktree: &NewWorktree,
+    ) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let mut thread = insert_thread_tx(tx, (now, now), new_thread, false)?;
+            tx.execute(
+                "UPDATE threads SET worktree_path = ?2, worktree_branch = ?3, worktree_base = ?4,
+                        worktree_removed = 0, worktree_real_path = ?5, worktree_record = ?6
+                 WHERE id = ?1",
+                params![
+                    thread.id,
+                    worktree.path,
+                    worktree.branch,
+                    worktree.base,
+                    worktree.real_path,
+                    worktree.record
+                ],
+            )?;
+            thread.worktree = Some(ThreadWorktree {
+                path: worktree.path.clone(),
+                branch: worktree.branch.clone(),
+                base: worktree.base.clone(),
+                removed: false,
+            });
+            Ok(thread)
+        })
+    }
+
+    /// Where thread `id`'s working copy resolved when it was made (every link followed); `None`
+    /// for a thread without one. Never sent: a turn's check compares against it.
+    pub fn worktree_real_path(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT worktree_real_path FROM threads WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// The folder of git's record of thread `id`'s working copy, as kept when it was made (or found
+    /// again when the store was moved to version 12); `None` for a thread without one, or for a
+    /// copy made before whose record could not be found. Never sent.
+    pub fn worktree_record(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT worktree_record FROM threads WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Marks thread `id`'s working copy as deleted ([`ThreadWorktree::removed`]), and lets go of
+    /// its restore points and of a restore that could be undone ([`Thread::restore`]): they were
+    /// of the copy. Nothing else of the thread changes. [`Store::save_thread`] never changes its
+    /// working copy.
+    pub fn set_worktree_removed(&self, id: &str) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET worktree_removed = 1, restore_turn = NULL, restore_at = NULL,
+                        restore_partial = NULL
+                 WHERE id = ?1 AND worktree_path IS NOT NULL",
+                [id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            tx.execute("DELETE FROM restore_points WHERE thread_id = ?1", [id])?;
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Keeps `point` for its thread and turn, in place of one kept before for the same turn and
+    /// kind.
+    pub fn save_restore_point(&self, point: &RestorePoint) -> Result<(), StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, &point.thread_id)?;
+            tx.execute(
+                "INSERT INTO restore_points (thread_id, turn, kind, commit_id, state, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(thread_id, turn, kind) DO UPDATE SET
+                     commit_id = excluded.commit_id, state = excluded.state, at = excluded.at",
+                params![
+                    point.thread_id,
+                    point.turn,
+                    point.kind.as_str(),
+                    point.commit,
+                    point.state.as_str(),
+                    point.at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Thread `thread_id`'s point of `turn`, when one is kept.
+    pub fn restore_point(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        kind: PointKind,
+    ) -> Result<Option<RestorePoint>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT thread_id, turn, kind, commit_id, state, at FROM restore_points
+                 WHERE thread_id = ?1 AND turn = ?2 AND kind = ?3",
+            )?;
+            let mut rows = stmt.query(params![thread_id, turn, kind.as_str()])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row_to_restore_point(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Every point kept of thread `thread_id`, by turn, each turn's start first.
+    pub fn restore_points(&self, thread_id: &str) -> Result<Vec<RestorePoint>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT thread_id, turn, kind, commit_id, state, at FROM restore_points
+                 WHERE thread_id = ?1
+                 ORDER BY turn, CASE kind WHEN 'start' THEN 0 ELSE 1 END",
+            )?;
+            let mut rows = stmt.query([thread_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_restore_point(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lets go of thread `thread_id`'s points of every turn up to `upto` (their refs were deleted)
+    /// and remembers that turns up to it had theirs let go of when they got old
+    /// ([`Store::restore_dropped`]); how many were let go of.
+    pub fn drop_restore_points(&self, thread_id: &str, upto: i64) -> Result<usize, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            ensure_thread_exists(tx, thread_id)?;
+            let dropped = tx.execute(
+                "DELETE FROM restore_points WHERE thread_id = ?1 AND turn <= ?2",
+                params![thread_id, upto],
+            )?;
+            tx.execute(
+                "UPDATE threads SET restore_dropped = MAX(COALESCE(restore_dropped, 0), ?2)
+                 WHERE id = ?1",
+                params![thread_id, upto],
+            )?;
+            Ok(dropped)
+        })
+    }
+
+    /// The newest turn of thread `thread_id` whose points were let go of when they got old; 0
+    /// when none were.
+    pub fn restore_dropped(&self, thread_id: &str) -> Result<i64, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            tx.query_row(
+                "SELECT COALESCE(restore_dropped, 0) FROM threads WHERE id = ?1",
+                [thread_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Keeps the restore of thread `id`'s working copy that can be undone ([`Thread::restore`]);
+    /// `None` clears it. Nothing else of the thread changes; [`Store::save_thread`] never changes
+    /// it, and the start of the thread's next turn clears it ([`Store::start_turn`]).
+    pub fn set_thread_restore(
+        &self,
+        id: &str,
+        restore: Option<ThreadRestore>,
+    ) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET restore_turn = ?2, restore_at = ?3, restore_partial = ?4
+                 WHERE id = ?1",
+                params![
+                    id,
+                    restore.map(|r| r.turn),
+                    restore.map(|r| r.at),
+                    restore.map(|r| r.partial)
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
         })
     }
 
@@ -558,8 +817,29 @@ impl Store {
                 "an imported thread needs its native id".to_owned(),
             ));
         }
+        let now = (self.clock)();
+        let items = items.into_iter().map(|kind| (kind, now)).collect();
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            import_tx(tx, (self.clock)(), new_thread, items)
+            import_tx(tx, (now, now), new_thread, items)
+        })
+    }
+
+    /// [`Store::import_thread`] with the conversation's own times: the thread was created at
+    /// `times.0` and last active at `times.1`, and each item was written at the time beside it
+    /// (all Unix ms).
+    pub fn import_thread_at(
+        &self,
+        new_thread: NewThread,
+        times: (i64, i64),
+        items: Vec<(ItemKind, i64)>,
+    ) -> Result<Imported, StoreError> {
+        if new_thread.native_id.as_deref().is_none_or(str::is_empty) {
+            return Err(StoreError::Corrupt(
+                "an imported thread needs its native id".to_owned(),
+            ));
+        }
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            import_tx(tx, times, new_thread, items)
         })
     }
 
@@ -580,7 +860,8 @@ impl Store {
                 return Ok(None);
             }
             let now = (self.clock)();
-            let imported = import_tx(tx, now, new_thread, items)?;
+            let items = items.into_iter().map(|kind| (kind, now)).collect();
+            let imported = import_tx(tx, (now, now), new_thread, items)?;
             let thread_id = match &imported {
                 Imported::Created { thread, .. } => thread.id.as_str(),
                 Imported::Exists(id) => id.as_str(),
@@ -611,7 +892,10 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, agent, account_id, account_name, native_id,
                         title, model, effort, access, state, unread, pinned, archived,
-                        error_json, turn, created_at, updated_at, not_for_phones
+                        error_json, turn, created_at, updated_at, not_for_phones,
+                        background_commands, continue_at, worktree_path, worktree_branch,
+                        worktree_base, worktree_removed, restore_turn, restore_at,
+                        restore_partial
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -630,6 +914,184 @@ impl Store {
             save_thread_tx(tx, thread)
         })
     }
+
+    /// Keeps how many commands thread `id`'s last turn left running ([`Thread::background_commands`]),
+    /// and nothing else of it. [`Store::save_thread`] never changes it.
+    pub fn set_background_commands(&self, id: &str, count: u32) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads SET background_commands = ?2 WHERE id = ?1",
+                params![id, i64::from(count)],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Thread `id` continues by itself as `continuation` says (its `thread_id` is not looked at);
+    /// with `None`, it does not ([`Thread::continue_at`]). Nothing else of it changes.
+    /// [`Store::save_thread`] never changes it.
+    pub fn set_continuation(
+        &self,
+        id: &str,
+        continuation: Option<&Continuation>,
+    ) -> Result<Thread, StoreError> {
+        let (at, by, message, retry, full) = match continuation {
+            Some(c) => {
+                let (message, retry) = match &c.target {
+                    ContinueTarget::Waiting(message) => (message.as_str(), false),
+                    ContinueTarget::Retry(message) => (message.as_str(), true),
+                };
+                (
+                    Some(c.at),
+                    c.by.as_deref(),
+                    Some(message),
+                    Some(retry),
+                    Some(c.full),
+                )
+            }
+            None => (None, None, None, None, None),
+        };
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let changed = tx.execute(
+                "UPDATE threads
+                 SET continue_at = ?2, continue_by = ?3, continue_message = ?4,
+                     continue_retry = ?5, continue_full = ?6
+                 WHERE id = ?1",
+                params![id, at, by, message, retry, full],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("thread"));
+            }
+            load_thread(tx, id)?.ok_or(StoreError::NotFound("thread"))
+        })
+    }
+
+    /// Every thread that continues by itself, the earliest first.
+    pub fn continuations(&self) -> Result<Vec<Continuation>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, continue_at, continue_by, continue_message, continue_retry,
+                        continue_full
+                 FROM threads
+                 WHERE continue_at IS NOT NULL AND continue_message IS NOT NULL
+                 ORDER BY continue_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_continuation)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Thread `id`'s continuation, when it has one.
+    pub fn continuation(&self, id: &str) -> Result<Option<Continuation>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| continuation_tx(tx, id))
+    }
+
+    /// The continuation of thread `thread_id` that sends message `failed` again takes its run, in
+    /// one transaction: only while it is still the one due at `at` that sends `failed` again,
+    /// `message` is queued and the continuation runs it from then on (its time and who asked
+    /// kept), so a restart after this runs that message once, and never sends `failed` again.
+    /// `None` when the continuation is no longer that one (nothing is written).
+    pub fn take_retry_continuation(
+        &self,
+        thread_id: &str,
+        at: i64,
+        failed: &str,
+        message: Message,
+    ) -> Result<Option<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let due = continuation_tx(tx, thread_id)?.is_some_and(|c| {
+                c.at == at && c.target == ContinueTarget::Retry(failed.to_owned())
+            });
+            if !due {
+                return Ok(None);
+            }
+            let (queued, _) = enqueue_tx(tx, message)?;
+            self.step_faults.check()?;
+            tx.execute(
+                "UPDATE threads SET continue_message = ?2, continue_retry = 0 WHERE id = ?1",
+                params![thread_id, queued.id],
+            )?;
+            self.step_faults.check()?;
+            Ok(Some(queued))
+        })
+    }
+}
+
+/// See [`Store::enqueue`]: a message whose id is known already is not queued again; that one
+/// comes back, with `false`.
+fn enqueue_tx(tx: &Transaction<'_>, message: Message) -> Result<(Message, bool), StoreError> {
+    if let Some(existing) = load_message(tx, &message.id)? {
+        return Ok((existing, false));
+    }
+    ensure_thread_exists(tx, &message.thread_id)?;
+    let queue_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(queue_pos), 0) + 1 FROM messages WHERE thread_id = ?1",
+        [&message.thread_id],
+        |row| row.get(0),
+    )?;
+    let attachments_json = serde_json::to_string(&message.attachments)?;
+    let options_json = serde_json::to_string(&message.options)?;
+    tx.execute(
+        "INSERT INTO messages (
+            id, thread_id, queue_pos, text, attachments_json, options_json,
+            state, item_id, device, created_at, started_at, ended_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            message.id,
+            message.thread_id,
+            queue_pos,
+            message.text,
+            attachments_json,
+            options_json,
+            message.state.as_str(),
+            message.item_id,
+            message.device,
+            message.created_at,
+            message.started_at,
+            message.ended_at,
+        ],
+    )?;
+    // The message carries its attachments from now on, in the same transaction.
+    for attachment_id in &message.attachments {
+        tx.execute(
+            "INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+             VALUES (?1, ?2)",
+            params![message.id, attachment_id],
+        )?;
+    }
+    Ok((message, true))
+}
+
+/// See [`Store::continuation`].
+fn continuation_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<Continuation>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT id, continue_at, continue_by, continue_message, continue_retry, continue_full
+             FROM threads
+             WHERE id = ?1 AND continue_at IS NOT NULL AND continue_message IS NOT NULL",
+            [id],
+            row_to_continuation,
+        )
+        .optional()?)
+}
+
+/// A thread's continuation from its row (`continue_at` and `continue_message` set).
+fn row_to_continuation(row: &Row<'_>) -> rusqlite::Result<Continuation> {
+    let message: String = row.get(3)?;
+    Ok(Continuation {
+        thread_id: row.get(0)?,
+        at: row.get(1)?,
+        by: row.get(2)?,
+        target: if row.get::<_, Option<bool>>(4)?.unwrap_or(false) {
+            ContinueTarget::Retry(message)
+        } else {
+            ContinueTarget::Waiting(message)
+        },
+        full: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+    })
 }
 
 /// See [`Store::thread_for_native`].
@@ -655,9 +1117,9 @@ fn thread_for_native_tx(
 /// written and that thread's id comes back.
 fn import_tx(
     tx: &Transaction<'_>,
-    now: i64,
+    times: (i64, i64),
     new_thread: NewThread,
-    items: Vec<ItemKind>,
+    items: Vec<(ItemKind, i64)>,
 ) -> Result<Imported, StoreError> {
     if let Some(native_id) = new_thread.native_id.as_deref().filter(|id| !id.is_empty())
         && let Some(existing) = thread_for_native_tx(
@@ -671,12 +1133,12 @@ fn import_tx(
     }
     // A conversation brought in from elsewhere is not shared with phones because its project is:
     // the owner opens it to them.
-    let thread = insert_thread_tx(tx, now, new_thread, true)?;
+    let thread = insert_thread_tx(tx, times, new_thread, true)?;
     let mut saved = Vec::with_capacity(items.len());
-    for kind in items {
+    for (kind, at) in items {
         saved.push(append_item_tx(
             tx,
-            now,
+            at,
             &thread.id,
             0,
             kind,
@@ -700,10 +1162,10 @@ fn old_remote_thread_tx(tx: &Transaction<'_>, old_id: &str) -> Result<Option<Str
     .map_err(StoreError::Sql)
 }
 
-/// Inserts a new idle thread at turn 0.
+/// Inserts a new idle thread at turn 0, created at `created_at` and last active at `updated_at`.
 fn insert_thread_tx(
     tx: &Transaction<'_>,
-    now: i64,
+    (created_at, updated_at): (i64, i64),
     new_thread: NewThread,
     not_for_phones: bool,
 ) -> Result<Thread, StoreError> {
@@ -725,9 +1187,13 @@ fn insert_thread_tx(
         archived: false,
         error: None,
         turn: 0,
-        created_at: now,
-        updated_at: now,
+        created_at,
+        updated_at,
         not_for_phones,
+        background_commands: 0,
+        continue_at: None,
+        worktree: None,
+        restore: None,
     };
     tx.execute(
         "INSERT INTO threads (
@@ -776,6 +1242,17 @@ impl Store {
         user_message: ItemKind,
     ) -> Result<StartedTurn, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
+            // A turn that starts ends what waited for the thread: a continuation it had, the
+            // count of the commands the last turn left (read again when this one ends), and the
+            // undo of the last restore of its working copy.
+            tx.execute(
+                "UPDATE threads
+                 SET continue_at = NULL, continue_by = NULL, continue_message = NULL,
+                     continue_retry = NULL, continue_full = NULL, background_commands = 0,
+                     restore_turn = NULL, restore_at = NULL, restore_partial = NULL
+                 WHERE id = ?1",
+                [&thread.id],
+            )?;
             let thread = save_thread_tx(tx, thread)?;
             self.step_faults.check()?;
             let item = append_item_tx(
@@ -917,48 +1394,7 @@ impl Store {
     }
 
     pub fn enqueue(&self, message: Message) -> Result<(Message, bool), StoreError> {
-        self.with_tx(TransactionBehavior::Immediate, |tx| {
-            if let Some(existing) = load_message(tx, &message.id)? {
-                return Ok((existing, false));
-            }
-            ensure_thread_exists(tx, &message.thread_id)?;
-            let queue_pos: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(queue_pos), 0) + 1 FROM messages WHERE thread_id = ?1",
-                [&message.thread_id],
-                |row| row.get(0),
-            )?;
-            let attachments_json = serde_json::to_string(&message.attachments)?;
-            let options_json = serde_json::to_string(&message.options)?;
-            tx.execute(
-                "INSERT INTO messages (
-                    id, thread_id, queue_pos, text, attachments_json, options_json,
-                    state, item_id, device, created_at, started_at, ended_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    message.id,
-                    message.thread_id,
-                    queue_pos,
-                    message.text,
-                    attachments_json,
-                    options_json,
-                    message.state.as_str(),
-                    message.item_id,
-                    message.device,
-                    message.created_at,
-                    message.started_at,
-                    message.ended_at,
-                ],
-            )?;
-            // The message carries its attachments from now on, in the same transaction.
-            for attachment_id in &message.attachments {
-                tx.execute(
-                    "INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
-                     VALUES (?1, ?2)",
-                    params![message.id, attachment_id],
-                )?;
-            }
-            Ok((message, true))
-        })
+        self.with_tx(TransactionBehavior::Immediate, |tx| enqueue_tx(tx, message))
     }
 
     pub fn queued(&self, thread_id: &str) -> Result<Vec<Message>, StoreError> {
@@ -981,6 +1417,26 @@ impl Store {
 
     pub fn message(&self, id: &str) -> Result<Option<Message>, StoreError> {
         self.with_tx(TransactionBehavior::Deferred, |tx| load_message(tx, id))
+    }
+
+    /// The message of thread `thread_id` that started last: the one of its latest turn.
+    pub fn last_started(&self, thread_id: &str) -> Result<Option<Message>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM messages
+                     WHERE thread_id = ?1 AND started_at IS NOT NULL
+                     ORDER BY started_at DESC, queue_pos DESC
+                     LIMIT 1",
+                    [thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => load_message(tx, &id),
+                None => Ok(None),
+            }
+        })
     }
 
     pub fn mark_started(&self, id: &str, item_id: &str) -> Result<Message, StoreError> {
@@ -1396,6 +1852,11 @@ impl Store {
                  SET status = 'cancelled', updated_at = ?1
                  WHERE status = 'in-progress'",
                 [now],
+            )?;
+            // What ran in the background ended with the agents' processes.
+            tx.execute(
+                "UPDATE threads SET background_commands = 0 WHERE background_commands != 0",
+                [],
             )?;
             Ok(changed_threads)
         })
@@ -1840,6 +2301,160 @@ fn migrate_v7(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 8: a thread keeps how many commands its last turn left running in the background
+/// (`background_commands`, 0 for every earlier thread), and when it continues by itself after a
+/// usage limit renews (`continue_at`, Unix ms) with the paired device that asked for it
+/// (`continue_by`, none for the desktop); no earlier thread continues by itself.
+fn migrate_v8(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("background_commands", "INTEGER NOT NULL DEFAULT 0"),
+        ("continue_at", "INTEGER"),
+        ("continue_by", "TEXT"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Version 9: a thread's continuation keeps exactly what it runs at its time
+/// (`continue_message`, with `continue_retry` set when that is the failed message sent again)
+/// and whether full access was confirmed for it when it was asked for (`continue_full`). One
+/// kept before does not say what it runs: it is taken away, and runs nothing.
+fn migrate_v9(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("continue_message", "TEXT"),
+        ("continue_retry", "INTEGER"),
+        ("continue_full", "INTEGER"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    tx.execute(
+        "UPDATE threads SET continue_at = NULL, continue_by = NULL
+         WHERE continue_at IS NOT NULL AND continue_message IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Version 10: a thread may run in a working copy Relay made for it: its folder as made
+/// (`worktree_path`), its branch and base commit, whether Relay deleted it (`worktree_removed`),
+/// and where its folder resolved once made (`worktree_real_path`, never sent). No earlier thread
+/// has one; every row is kept.
+fn migrate_v10(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("worktree_path", "TEXT"),
+        ("worktree_branch", "TEXT"),
+        ("worktree_base", "TEXT"),
+        ("worktree_removed", "INTEGER NOT NULL DEFAULT 0"),
+        ("worktree_real_path", "TEXT"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Version 11: restore points of a thread's working copy (`restore_points`: thread, turn, start
+/// or end, the commit when made, what became of it, and when), deleted with their thread; and on
+/// the thread, the restore that can be undone (`restore_turn`, `restore_at`, and
+/// `restore_partial` when it stopped part way) and the newest turn
+/// whose points were let go of when they got old (`restore_dropped`). No earlier thread has any;
+/// every row is kept.
+fn migrate_v11(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    // A column already there (a store moved back to an earlier version number) is kept as it is.
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, kind) in [
+        ("restore_turn", "INTEGER"),
+        ("restore_at", "INTEGER"),
+        ("restore_partial", "INTEGER"),
+        ("restore_dropped", "INTEGER"),
+    ] {
+        if !known.contains(name) {
+            tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS restore_points (
+             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+             turn      INTEGER NOT NULL,
+             kind      TEXT NOT NULL,
+             commit_id TEXT,
+             state     TEXT NOT NULL,
+             at        INTEGER NOT NULL,
+             PRIMARY KEY (thread_id, turn, kind)
+         );",
+    )?;
+    Ok(())
+}
+
+/// Version 12: the folder of git's record of a thread's working copy (`worktree_record`, never
+/// sent), by which the copy is known from another working copy at its place. For a copy made
+/// before, it is filled where it can be found again: the copy was not deleted, its folder still
+/// resolves where it resolved when made, and its pointer and git's record lead to each other;
+/// Relay's mark is then left in that record, as for a copy made now
+/// ([`crate::worktrees::RECORD_MARK`]). Any other copy keeps none, and is no longer taken for the
+/// session's copy. Every row is kept.
+fn migrate_v12(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    let known: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('threads')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if !known.contains("worktree_record") {
+        tx.execute_batch("ALTER TABLE threads ADD COLUMN worktree_record TEXT;")?;
+    }
+    let copies: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, worktree_path, worktree_real_path FROM threads
+             WHERE worktree_path IS NOT NULL AND worktree_real_path IS NOT NULL
+               AND worktree_removed = 0 AND worktree_record IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, path, real) in copies {
+        if real_folder(Path::new(&path)).as_deref() != Some(real.as_str()) {
+            continue;
+        }
+        if let Some(record) = crate::worktrees::record_of(Path::new(&real))
+            && crate::worktrees::mark_record(&record)
+        {
+            tx.execute(
+                "UPDATE threads SET worktree_record = ?2 WHERE id = ?1",
+                params![id, record.to_string_lossy()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
 /// folder.
 pub fn real_folder(path: &Path) -> Option<String> {
@@ -2170,7 +2785,9 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
     let mut stmt = tx.prepare(
         "SELECT id, project_id, agent, account_id, account_name, native_id,
                 title, model, effort, access, state, unread, pinned, archived,
-                error_json, turn, created_at, updated_at, not_for_phones
+                error_json, turn, created_at, updated_at, not_for_phones,
+                background_commands, continue_at, worktree_path, worktree_branch,
+                worktree_base, worktree_removed, restore_turn, restore_at, restore_partial
          FROM threads
          WHERE id = ?1",
     )?;
@@ -2196,6 +2813,27 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?;
+    // A thread has a working copy when its folder is kept; the other three come with it.
+    let worktree = match row.get::<_, Option<String>>(21)? {
+        Some(path) => Some(ThreadWorktree {
+            path,
+            branch: row.get::<_, Option<String>>(22)?.unwrap_or_default(),
+            base: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            removed: row.get(24)?,
+        }),
+        None => None,
+    };
+    let restore = match (
+        row.get::<_, Option<i64>>(25)?,
+        row.get::<_, Option<i64>>(26)?,
+    ) {
+        (Some(turn), Some(at)) => Some(ThreadRestore {
+            turn,
+            at,
+            partial: row.get::<_, Option<bool>>(27)?.unwrap_or(false),
+        }),
+        _ => None,
+    };
 
     Ok(Thread {
         id: row.get(0)?,
@@ -2217,6 +2855,25 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
         not_for_phones: row.get(18)?,
+        background_commands: u32::try_from(row.get::<_, i64>(19)?.max(0)).unwrap_or(u32::MAX),
+        continue_at: row.get(20)?,
+        worktree,
+        restore,
+    })
+}
+
+fn row_to_restore_point(row: &Row<'_>) -> Result<RestorePoint, StoreError> {
+    let kind: String = row.get(2)?;
+    let state: String = row.get(4)?;
+    Ok(RestorePoint {
+        thread_id: row.get(0)?,
+        turn: row.get(1)?,
+        kind: PointKind::parse(&kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("unknown restore point kind: {kind}")))?,
+        commit: row.get(3)?,
+        state: PointState::parse(&state)
+            .ok_or_else(|| StoreError::Corrupt(format!("unknown restore point state: {state}")))?,
+        at: row.get(5)?,
     })
 }
 

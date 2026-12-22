@@ -16,8 +16,10 @@ import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { engineText } from "../lib/engine-text";
 import { clearLastThreadId } from "../lib/last-thread";
 import { groupThreads } from "../lib/threads";
+import { liveWorktree } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
+import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { EmptyState } from "./EmptyState";
 import { ProjectSections } from "./ProjectSections";
 import { RemoveProjectDialog } from "./RemoveProjectDialog";
@@ -78,6 +80,30 @@ export function ThreadList({
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [removingProject, setRemovingProject] = useState<Project>();
+  const allThreads = useSessions((s) => s.threads);
+  // The project's sessions with a working copy that was not deleted: they stay in their folders.
+  // The list may not hold the archived ones, so they are asked for when the dialog opens.
+  const [withArchived, setWithArchived] = useState<Thread[]>([]);
+  useEffect(() => {
+    if (!removingProject) return;
+    let current = true;
+    setWithArchived([]);
+    store.client.call("state.get", { archived: true }).then(
+      (state) => {
+        if (current) setWithArchived(state.threads);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [removingProject, store]);
+  const removingHasWorktrees = removingProject
+    ? [...allThreads, ...withArchived].some(
+        (thread) =>
+          thread.projectId === removingProject.id && liveWorktree(thread),
+      )
+    : false;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   /** Every row, thread and message alike, by its key (a thread's id, or a message row's key). */
@@ -450,6 +476,7 @@ export function ThreadList({
         removingProject={removingProject}
         busy={busy}
         t={t}
+        hasWorktrees={removingHasWorktrees}
         onClose={() => setRemovingProject(undefined)}
         confirmRemoveProject={confirmRemoveProject}
       />
@@ -457,6 +484,7 @@ export function ThreadList({
       <ThreadRowMenu
         target={rows.target}
         canRename={Boolean(onRenameThread)}
+        canDeleteWorktree={store.client.desktop === true}
         onAction={rows.run}
         onClose={rows.closeMenu}
       />
@@ -464,6 +492,14 @@ export function ThreadList({
       <RemoveThreadDialog
         thread={rows.removing}
         onClose={rows.closeRemove}
+        returnFocus={rows.afterRemove}
+        homeDir={store.client.homeDir}
+      />
+
+      <DeleteWorktreeDialog
+        thread={rows.deletingWorktree}
+        homeDir={store.client.homeDir}
+        onClose={rows.closeDeleteWorktree}
         returnFocus={rows.afterRemove}
       />
 

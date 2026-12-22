@@ -1069,6 +1069,12 @@ pub fn policy() -> Arc<AppPolicy> {
     }))
 }
 
+/// The tailnet name this app's phone server answers now, if it does: what `remote/phone-address`
+/// says, read from the server itself.
+pub fn answered_name() -> Option<String> {
+    access().answered_name()
+}
+
 /// The loopback address this app's phone server listens on now, if it does.
 pub fn listening_address() -> Option<SocketAddr> {
     access()

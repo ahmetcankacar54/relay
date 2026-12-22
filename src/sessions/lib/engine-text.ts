@@ -8,8 +8,11 @@
 // here, or the page shows the new one as it is until it does.
 
 import type { Agent, Item } from "../../../shared/sessions";
-import type { T } from "@/data/i18n";
+import type { MessageId, T } from "@/data/i18n";
+import { COMMIT_SENTENCES, type CommitSentenceId } from "./commit";
 import { megabytes, wholeNumber, type ImageRefusal } from "./images";
+import { RESTORE_SENTENCES, type RestoreSentenceId } from "./restore";
+import { WORKTREE_SENTENCES, type WorktreeSentenceId } from "./worktree";
 
 /** An image refusal in the page's words. */
 export function imageRefusalText(
@@ -85,6 +88,10 @@ const APPROVAL_NO_ALLOW =
 const APPROVAL_FILE_CHANGE =
   "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking.";
 
+/** The start of a `continue-failed` notice's text; the engine's reason follows it
+ * (engine/continuation.rs `CONTINUE_FAILED_TEXT`). */
+const CONTINUE_FAILED = "This session did not continue when its limit renewed.";
+
 /**
  * A notice in the page's words, by its code. `agent` is the thread's: the engine names it in an
  * import's notice. An unknown code shows the engine's text.
@@ -93,9 +100,25 @@ export function noticeText(
   item: Extract<Item, { type: "notice" }>,
   t: T,
   agent?: Agent,
+  language = "en",
 ): string {
   const named = agent ?? noticeAgent(item.text);
   switch (item.code) {
+    // A message whose full access a phone confirmed, while that phone may not use it now.
+    case "held-full-confirmed":
+      return t("sessions.noticeHeldFullConfirmed");
+    // A waiting message a phone asked to run, which that phone may not run when it would start.
+    case "held-resumer":
+      return t("sessions.noticeHeldResumer");
+    // A continuation that could not run when the limit renewed: the page's start, then the
+    // engine's reason as the page words its other refusals.
+    case "continue-failed": {
+      const text = item.text.trim();
+      if (!text.startsWith(CONTINUE_FAILED)) return item.text;
+      const reason = text.slice(CONTINUE_FAILED.length).trim();
+      const start = t("sessions.noticeContinueFailed");
+      return reason ? `${start} ${engineText(reason, t, language)}` : start;
+    }
     case "stopped":
       return t("sessions.noticeStopped");
     case "not-allowed":
@@ -246,6 +269,53 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
   [
     /^A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired\. Continue the session once phone access is on, or remove it\.$/,
     (_, t) => t("sessions.noticeHeldUnchecked"),
+  ],
+  [
+    /^A message whose full access was confirmed from a phone waits here and does not run, because that phone may not use full access now\. Confirm full access on this computer, or remove the message\.$/,
+    (_, t) => t("sessions.noticeHeldFullConfirmed"),
+  ],
+  [
+    /^A phone asked this session to go on, but that phone may not run its waiting message now, so the message waits here\. Continue the session on this computer, or remove the message\.$/,
+    (_, t) => t("sessions.noticeHeldResumer"),
+  ],
+  // Commands a turn left running, and continuing when a limit renews (engine/commands.rs,
+  // providers/codex.rs, engine/continuation.rs).
+  [
+    /^A turn is running in this session\. Stop it to end its commands\.$/,
+    (_, t) => t("sessions.engine.commandsTurnRunning"),
+  ],
+  [
+    /^Relay could not end the commands this session left running in Codex\.$/,
+    (_, t) => t("sessions.engine.commandsNotEndedCodex"),
+  ],
+  [
+    /^Relay could not end the commands this session left running\.$/,
+    (_, t) => t("sessions.engine.commandsNotEnded"),
+  ],
+  [
+    /^This session did not stop at a usage limit that says when it renews\.$/,
+    (_, t) => t("sessions.engine.notAtLimit"),
+  ],
+  [
+    /^Nothing in this session waits to continue\.$/,
+    (_, t) => t("sessions.engine.nothingToContinue"),
+  ],
+  // Why a continuation ran nothing, after the `continue-failed` notice's start.
+  [
+    /^The message it was to run no longer waits\.$/,
+    (_, t) => t("sessions.engine.continueGone"),
+  ],
+  [
+    /^Another message now waits before the one it was to run\.$/,
+    (_, t) => t("sessions.engine.continueNotNext"),
+  ],
+  [
+    /^The message whose turn hit the limit is no longer the last one that ran\.$/,
+    (_, t) => t("sessions.engine.continueRetryGone"),
+  ],
+  [
+    /^The session was already running\.$/,
+    (_, t) => t("sessions.engine.continueBusy"),
   ],
   [
     /^The next message asks for full access\. Confirm full access again to run it\.$/,
@@ -442,7 +512,112 @@ const SENTENCES: ReadonlyArray<[RegExp, Wording]> = [
     /^Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended\.$/,
     (_, t) => t("sessions.engine.permissionNotPassedClaude"),
   ],
+  // The command palette's project folder, refused by the app (crates/relay-app ipc/sessions.rs,
+  // services/sessions.rs `project_folder`).
+  [
+    /^This project is no longer in Relay\.$/,
+    (_, t) => t("sessions.palette.projectGone"),
+  ],
+  [
+    /^Relay could not check the project folder\.$/,
+    (_, t) => t("sessions.palette.folderNotChecked"),
+  ],
+  [
+    /^Relay could not open the project folder\.$/,
+    (_, t) => t("sessions.palette.folderNotOpened"),
+  ],
+  [
+    /^Sessions are not available in this Relay process\.$/,
+    (_, t) => t("sessions.engine.notAvailable"),
+  ],
+  [
+    /^Relay could not open Terminal\.$/,
+    (_, t) => t("sessions.palette.terminalNotOpened"),
+  ],
+  [
+    /^Terminal can open the folder only on macOS\.$/,
+    (_, t) => t("sessions.palette.terminalMacOnly"),
+  ],
+  // A session's working copy (R4f contract §5: S1–S16; RGB contract §3: S17; R58 contract §2: S18).
+  ...(
+    [
+      ["S1", "sessions.engine.worktreeNotRepository"],
+      ["S2", "sessions.engine.worktreeNoCommit"],
+      ["S3", "sessions.engine.worktreeSubmodules"],
+      ["S4", "sessions.engine.worktreeFilters"],
+      ["S5", "sessions.engine.worktreeFolderInside"],
+      ["S6", "sessions.engine.worktreeNoGit"],
+      ["S7", "sessions.engine.worktreeNotMade"],
+      ["S8", "sessions.engine.worktreeTooLong"],
+      ["S9", "sessions.engine.worktreeUnknownCommit"],
+      ["S10", "sessions.engine.worktreeDeleted"],
+      ["S11", "sessions.engine.worktreeMoved"],
+      ["S12", "sessions.engine.worktreeChanged"],
+      ["S13", "sessions.engine.worktreeBusy"],
+      ["S14", "sessions.engine.worktreeNotDeleted"],
+      ["S15", "sessions.engine.worktreeDesktopOnly"],
+      ["S16", "sessions.engine.worktreeNone"],
+      ["S17", "sessions.engine.worktreePartialClone"],
+      ["S18", "sessions.engine.worktreeNested"],
+    ] as const satisfies ReadonlyArray<[WorktreeSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(WORKTREE_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
+  // Undoing turns in a working copy (R4g contract §4: T1–T9; R58 contract §2: T10). T6 is S12's
+  // text, so it reads as S12.
+  ...(
+    [
+      ["T1", "sessions.engine.restoreNoPoint"],
+      ["T1a", "sessions.engine.restoreTooLarge"],
+      ["T1b", "sessions.engine.restoreNotKept"],
+      ["T2", "sessions.engine.restoreBusy"],
+      ["T3", "sessions.engine.restoreCommits"],
+      ["T4", "sessions.engine.restoreConflicts"],
+      ["T5", "sessions.engine.restoreTypeChanged"],
+      ["T6", "sessions.engine.worktreeChanged"],
+      ["T7", "sessions.engine.restorePartWay"],
+      ["T7a", "sessions.engine.restoreNoWayBack"],
+      ["T8", "sessions.engine.restoreNothing"],
+      ["T9", "sessions.engine.restoreDesktopOnly"],
+      ["T10", "sessions.engine.restoreWaiting"],
+    ] as const satisfies ReadonlyArray<[RestoreSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(RESTORE_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
+  // A local commit from Changes (R4h contract §8 and its amendments: C1–C18).
+  ...(
+    [
+      ["C1", "sessions.engine.commitDesktopOnly"],
+      ["C2", "sessions.engine.commitBusy"],
+      ["C3", "sessions.engine.commitConflicts"],
+      ["C4", "sessions.engine.commitNoIdentity"],
+      ["C5", "sessions.engine.commitSigns"],
+      ["C6", "sessions.engine.commitChanged"],
+      ["C7", "sessions.engine.commitNothingStaged"],
+      ["C8", "sessions.engine.commitNoMessage"],
+      ["C9", "sessions.engine.commitMessageTooLong"],
+      ["C10", "sessions.engine.commitSecretStaged"],
+      ["C11", "sessions.engine.commitNoSecrets"],
+      ["C12", "sessions.engine.commitFiltered"],
+      ["C13", "sessions.engine.commitTooMany"],
+      ["C14", "sessions.engine.commitNotMade"],
+      ["C15", "sessions.engine.commitNotStaged"],
+      ["C16", "sessions.engine.commitTooLong"],
+      ["C17", "sessions.engine.commitLocked"],
+      ["C18", "sessions.engine.commitNested"],
+    ] as const satisfies ReadonlyArray<[CommitSentenceId, MessageId]>
+  ).map(([id, key]): [RegExp, Wording] => [
+    exactly(COMMIT_SENTENCES[id]),
+    (_, t) => t(key),
+  ]),
 ];
+
+/** A pattern that matches exactly `sentence`. */
+function exactly(sentence: string): RegExp {
+  return new RegExp(`^${sentence.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+}
 
 /**
  * An engine sentence (a refused call's message or a failed turn's text) in the page's words when

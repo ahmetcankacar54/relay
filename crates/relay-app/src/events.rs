@@ -67,3 +67,37 @@ pub fn switch_scene(view: impl Serialize) {
 pub fn sessions(batch: impl Serialize) {
     emit(MAIN, "relay:sessions", vec![to_value(batch)]);
 }
+
+/// The sessions summary may have changed (a session started or stopped waiting, failed, was
+/// read, added or removed): told to the menu bar panel only while it is open, and the panel reads
+/// the summary on each one. A hidden panel is told nothing: it reads the summary when it is shown.
+/// No payload.
+pub fn sessions_summary_changed() {
+    tell_open_panel(
+        || crate::windows::panel::TrayPanel::current().is_some_and(|panel| panel.is_open()),
+        || emit(PANEL, "relay:sessions-summary-changed", Vec::new()),
+    );
+}
+
+/// Runs `send` only when `open` says the panel is open now.
+fn tell_open_panel(open: impl FnOnce() -> bool, send: impl FnOnce()) {
+    if open() {
+        send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::tell_open_panel;
+
+    #[test]
+    fn the_summary_change_is_told_only_to_an_open_panel() {
+        let sent = Cell::new(0);
+        tell_open_panel(|| false, || sent.set(sent.get() + 1));
+        assert_eq!(sent.get(), 0, "a hidden panel is told nothing");
+        tell_open_panel(|| true, || sent.set(sent.get() + 1));
+        assert_eq!(sent.get(), 1, "an open panel is told");
+    }
+}

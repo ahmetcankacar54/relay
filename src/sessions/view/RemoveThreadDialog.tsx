@@ -12,24 +12,29 @@ import {
 import { useI18n } from "@/data/i18n";
 import { engineText } from "../lib/engine-text";
 import { isActiveThreadState } from "../lib/threads";
+import { liveWorktree } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import { agentLabel } from "./labels";
+import { worktreeFolderText } from "./WorktreeParts";
 
 /**
  * Asks before a thread is removed, naming it: Relay forgets it, the agent keeps its own record of
  * the session (it can be continued again from the project's menu). A thread with a running turn
- * says that turn is stopped first.
+ * says that turn is stopped first; one with a working copy says the copy and its branch stay.
  */
 export function RemoveThreadDialog({
   thread,
   onClose,
   returnFocus,
+  homeDir,
 }: {
   /** The thread to remove; the dialog is closed without one. */
   thread: Thread | undefined;
   onClose: () => void;
   /** Where focus goes when the dialog closes; by default back to what opened it. */
   returnFocus?: () => void;
+  /** The home folder, written as `~` in a working copy's folder. */
+  homeDir?: string;
 }) {
   const { t, language } = useI18n();
   const store = useSessionsStore();
@@ -42,6 +47,7 @@ export function RemoveThreadDialog({
       : undefined,
   );
   const shown = live ?? thread;
+  const copy = liveWorktree(shown);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -93,6 +99,17 @@ export function RemoveThreadDialog({
         {shown && isActiveThreadState(shown.state) && (
           <p data-slot="remove-running" className="text-sm text-foreground">
             {t("sessions.removeRunning")}
+          </p>
+        )}
+        {copy && (
+          <p
+            data-slot="remove-worktree-stays"
+            className="text-sm break-words text-foreground [overflow-wrap:anywhere]"
+          >
+            {t("sessions.worktree.removeThreadStays", {
+              path: worktreeFolderText(copy.path, homeDir),
+              branch: copy.branch,
+            })}
           </p>
         )}
         {error && (

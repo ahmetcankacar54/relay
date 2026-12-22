@@ -24,13 +24,22 @@ pub fn fold_name(name: &str) -> String {
         .to_lowercase()
 }
 
-/// The account `query` names: its exact name, else the one name it begins, else the one id it
-/// begins. No match, or several, is a usage error that lists the names.
+/// The account `query` names: the account whose whole id it is (the Sessions page's copied
+/// command names an account so, which no name can shadow), else its exact name, else the one
+/// name it begins, else the one id it begins. No match, or several, is a usage error that lists
+/// the names.
 pub fn resolve_account<'a>(
     accounts: &'a [Account],
     query: &str,
     t: T,
 ) -> Result<&'a Account, CliError> {
+    let whole = js_trim(query);
+    if let Some(by_id) = accounts
+        .iter()
+        .find(|a| !whole.is_empty() && a.id.eq_ignore_ascii_case(whole))
+    {
+        return Ok(by_id);
+    }
     let q = fold_name(query);
     let exact: Vec<&Account> = accounts
         .iter()

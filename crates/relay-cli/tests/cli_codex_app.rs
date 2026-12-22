@@ -86,6 +86,16 @@ struct Machine {
     exe: PathBuf,
 }
 
+/// A turn's own time limit here: far past what a stand-in turn takes on a loaded machine, so no
+/// turn of the suite ends by it.
+const TURN_LIMIT: Duration = Duration::from_secs(120);
+/// A stopped turn ends within this: half of [`TURN_LIMIT`], so a turn that missed the stop (and
+/// ran into its limit) can never pass for one that saw it, while a slow machine still does.
+const STOPPED_WITHIN: Duration = Duration::from_secs(60);
+/// What a listing or a reading of Codex's threads may take in all (`BROWSE` in
+/// relay-agents' codex_app.rs): a call that missed its server's death waits it out.
+const BROWSE: Duration = Duration::from_secs(20);
+
 /// What a turn on the machine showed, besides its outcome.
 struct Seen {
     outcome: Option<Outcome>,
@@ -146,7 +156,7 @@ impl Machine {
             out: self.work.clone(),
             resume: None,
             read_only: false,
-            timeout: Duration::from_secs(30),
+            timeout: TURN_LIMIT,
             images: Vec::new(),
             effort: None,
             access: None,
@@ -452,7 +462,7 @@ fn a_stop_ends_the_turn_and_an_unanswered_question_with_it() {
         outcome.error.as_deref(),
         Some("Stopped before it finished.")
     );
-    assert!(seen.took < Duration::from_secs(5), "{:?}", seen.took);
+    assert!(seen.took < STOPPED_WITHIN, "{:?}", seen.took);
 
     // Waiting for the owner's answer: the stop is seen there too.
     let machine = Machine::new();
@@ -463,7 +473,7 @@ fn a_stop_ends_the_turn_and_an_unanswered_question_with_it() {
         outcome.error.as_deref(),
         Some("Stopped before it finished.")
     );
-    assert!(seen.took < Duration::from_secs(5), "{:?}", seen.took);
+    assert!(seen.took < STOPPED_WITHIN, "{:?}", seen.took);
 }
 
 #[test]
@@ -800,9 +810,10 @@ fn an_unknown_thread_or_a_dead_server_gives_nothing() {
     assert!(!shelf.runs());
 
     // A server that dies is seen as gone at once: neither call waits out the 20 s a listing or
-    // a reading may take in all (`BROWSE` in codex_app.rs), which a call that missed the death
-    // would. Each is held to half of that, so a slow machine is not mistaken for that fault.
-    let not_waited_out = Duration::from_secs(10);
+    // a reading may take in all ([`BROWSE`]), which a call that missed the death would, its
+    // deadline counted from before the server started. Held to just under that, so only a call
+    // that waited it out fails, never one slowed by a loaded machine.
+    let not_waited_out = BROWSE - Duration::from_millis(500);
     let shelf = Shelf::new();
     let started = Instant::now();
     assert_eq!(sessions(&shelf.exe, shelf.env("dies")), Vec::new());

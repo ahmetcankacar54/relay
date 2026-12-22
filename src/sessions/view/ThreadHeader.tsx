@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { MoreHorizontal } from "lucide-react";
+import { MoreHorizontal, Square, SquareTerminal } from "lucide-react";
 import type { Project, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,6 +14,7 @@ import { useI18n } from "@/data/i18n";
 import { engineText } from "../lib/engine-text";
 import { ChangesButton } from "./ChangesButton";
 import { agentLabel } from "./labels";
+import { WorktreeChip } from "./WorktreeParts";
 import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
 
 export interface ThreadHeaderProps {
@@ -26,11 +27,72 @@ export interface ThreadHeaderProps {
   onToggleArchive: () => void;
   onMarkUnread: () => void;
   onRemove: () => void;
+  /** A turn runs or waits: the commands it may leave running are its own Stop's. */
+  running?: boolean;
+  /** Stop for the commands left running was pressed and the engine has not answered yet. */
+  stoppingCommands?: boolean;
+  /** Ends the commands the last turn left running (`thread.stopCommands`). */
+  onStopCommands?: () => void;
   /**
    * Shows the thread on paired phones again, or keeps it from them. Given only on the desktop and
    * while the thread's project is open to phones: without it the menu offers neither.
    */
   onTogglePhones?: () => void;
+  /** The home folder, written as `~` in the working copy's folder. */
+  homeDir?: string;
+  /** Asks to delete the thread's working copy. Given only on the desktop and while the copy is
+   * there: without it the menu does not offer it. */
+  onDeleteWorktree?: () => void;
+}
+
+/**
+ * "2 commands still running" with Stop, while the thread's last turn left commands running in the
+ * background and no turn runs. A narrow window shows the count and Stop's mark alone (the words
+ * stay for screen readers and in the tooltip).
+ */
+export function BackgroundCommands({
+  count,
+  stopping = false,
+  onStop,
+}: {
+  count: number;
+  stopping?: boolean;
+  onStop?: () => void;
+}) {
+  const { t } = useI18n();
+  const text = t("sessions.backgroundCommands", { count });
+  return (
+    <div
+      role="status"
+      data-slot="background-commands"
+      data-count={count}
+      title={text}
+      className="flex h-7 min-w-0 shrink-0 items-center gap-1.5 rounded-sm border border-border bg-muted/50 pl-2 text-xs text-muted-foreground"
+    >
+      <SquareTerminal aria-hidden="true" className="size-3.5 shrink-0" />
+      <span className="truncate max-[719px]:sr-only">{text}</span>
+      <span aria-hidden="true" className="tabular-nums min-[720px]:hidden">
+        {count}
+      </span>
+      {onStop && <span aria-hidden="true" className="h-4 w-px bg-border" />}
+      {onStop && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          data-slot="background-commands-stop"
+          aria-label={t("sessions.stopCommands")}
+          title={t("sessions.stopCommands")}
+          disabled={stopping}
+          onClick={onStop}
+          className="h-[26px] gap-1 rounded-s-none px-2"
+        >
+          <Square aria-hidden="true" className="size-2.5 fill-current" />
+          <span className="max-[719px]:sr-only">{t("sessions.stop")}</span>
+        </Button>
+      )}
+    </div>
+  );
 }
 
 export function ThreadHeader({
@@ -42,7 +104,12 @@ export function ThreadHeader({
   onToggleArchive,
   onMarkUnread,
   onRemove,
+  running = false,
+  stoppingCommands = false,
+  onStopCommands,
   onTogglePhones,
+  homeDir,
+  onDeleteWorktree,
 }: ThreadHeaderProps) {
   const { t, language } = useI18n();
   const actionsRef = useRef<HTMLButtonElement | null>(null);
@@ -135,6 +202,16 @@ export function ThreadHeader({
         data-tauri-drag-region="false"
         className="flex shrink-0 items-center gap-1"
       >
+        {!running && (thread.backgroundCommands ?? 0) > 0 && (
+          <BackgroundCommands
+            count={thread.backgroundCommands ?? 0}
+            stopping={stoppingCommands}
+            onStop={onStopCommands}
+          />
+        )}
+        {thread.worktree && (
+          <WorktreeChip worktree={thread.worktree} homeDir={homeDir} />
+        )}
         <ChangesButton threadId={thread.id} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -197,6 +274,15 @@ export function ThreadHeader({
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
+            {onDeleteWorktree && (
+              <DropdownMenuItem
+                variant="destructive"
+                data-slot="thread-delete-worktree"
+                onSelect={onDeleteWorktree}
+              >
+                {t("sessions.worktree.delete")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem variant="destructive" onSelect={onRemove}>
               {t("sessions.remove")}
             </DropdownMenuItem>

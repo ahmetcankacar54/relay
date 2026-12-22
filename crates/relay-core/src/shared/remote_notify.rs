@@ -34,6 +34,7 @@ pub fn remote_notify_settings(saved: Option<&RemoteNotifySettings>) -> RemoteNot
             kind: DEFAULT_REMOTE_NOTIFY_KIND,
             events: DEFAULT_REMOTE_NOTIFY_EVENTS,
             session_title_projects: None,
+            phone_link: None,
         },
     }
 }
@@ -55,6 +56,8 @@ pub struct RemoteSessionChoices {
     pub events: SessionNotifyChoices,
     /// The projects whose sessions' posts carry the session's title.
     pub title_projects: Vec<String>,
+    /// Each post links to the phone page, when the phone server answers this Mac's tailnet name.
+    pub phone_link: bool,
 }
 
 impl RemoteSessionChoices {
@@ -76,6 +79,7 @@ pub fn remote_session_choices(saved: Option<&RemoteNotifySettings>) -> RemoteSes
     RemoteSessionChoices {
         events,
         title_projects: settings.session_title_projects.unwrap_or_default(),
+        phone_link: settings.phone_link.unwrap_or(false),
     }
 }
 

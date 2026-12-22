@@ -3,6 +3,7 @@
 
 import type { Cursor } from "../../../shared/sessions";
 import { SessionsError, type SessionsClient } from "../client/types";
+import { deleteThreadComments } from "../lib/comment-store";
 import { deleteDraft, threadDraftKey } from "../lib/drafts";
 import { clearLastThreadId, loadLastThreadId } from "../lib/last-thread";
 import { withoutThreadChanges, type ChangesController } from "./changes";
@@ -26,8 +27,8 @@ export type ClearThreadState = (
 ) => SessionsState;
 
 /**
- * What the store does when a thread is removed: its draft, changes, pending messages and the
- * answers it knows were not passed on go, and it leaves the search results.
+ * What the store does when a thread is removed: its draft, comments on lines, changes, pending
+ * messages and the answers it knows were not passed on go, and it leaves the search results.
  */
 export function createThreadClearer({
   changes,
@@ -44,6 +45,7 @@ export function createThreadClearer({
     cursor?: Cursor,
   ): SessionsState {
     deleteDraft(threadDraftKey(id));
+    deleteThreadComments(id);
     if (loadLastThreadId() === id) clearLastThreadId();
     changes.forget(id);
     current = withoutThreadChanges(current, id);

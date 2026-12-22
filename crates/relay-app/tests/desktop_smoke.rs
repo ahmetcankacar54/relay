@@ -41,7 +41,9 @@ impl Shell for FakeShell {
     fn open_path(&self, _path: &Path) -> Result<(), String> {
         Ok(())
     }
-    fn show_item_in_folder(&self, _path: &Path) {}
+    fn show_item_in_folder(&self, _path: &Path) -> Result<(), String> {
+        Err("no file manager in the smoke test".to_owned())
+    }
     fn notify(&self, notice: &Notice) {
         self.notices.lock().unwrap().push(notice.title.clone());
     }
@@ -634,6 +636,15 @@ fn desktop_integration() {
     assert!(
         assistant_saw_text,
         "expected assistant-message containing 'hello from the fake' in {opened}"
+    );
+
+    // The file manager could not show the folder (the fake shell never can): the page learns it.
+    assert_eq!(
+        rejects(
+            "sessions-open-folder",
+            vec![opened["thread"]["projectId"].clone(), json!("finder")],
+        ),
+        "Relay could not open the project folder."
     );
 
     assert_eq!(

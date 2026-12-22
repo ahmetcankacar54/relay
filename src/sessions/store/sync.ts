@@ -2,7 +2,7 @@
 // and the resync (`state.get`, `agents.get`, the open thread again) when one was lost or the
 // epoch changed.
 
-import type { Cursor, Envelope } from "../../../shared/sessions";
+import type { Agent, Cursor, Envelope } from "../../../shared/sessions";
 import {
   SessionsError,
   type Batch,
@@ -65,6 +65,7 @@ export function createSyncController({
   images,
   clearThreadState,
   dropModels,
+  reloadAccounts,
 }: {
   client: SessionsClient;
   view: StateView;
@@ -78,6 +79,9 @@ export function createSyncController({
   clearThreadState: ClearThreadState;
   /** Forgets every agent's model lists (`agents-changed`). */
   dropModels: () => void;
+  /** Reads an agent's accounts again when the page holds them (an account was removed, or one of
+   * `ids` is not in the list held). */
+  reloadAccounts: (agent: Agent, ids: readonly string[]) => Promise<void>;
 }) {
   let unsubClient: (() => void) | undefined;
   let unsubConnection: (() => void) | undefined;
@@ -155,6 +159,33 @@ export function createSyncController({
     }
   }
 
+  /**
+   * The Claude account `env` names when the accounts must be read again for it: its limits entry
+   * went (the account was removed from Relay, or closed to this phone), or a thread or a limits
+   * entry names one the held list lacks (it was added, or opened to this phone, since). A thread
+   * of an account already known to be removed asks for nothing.
+   */
+  function accountToRead(
+    env: Envelope,
+    state: SessionsState,
+  ): string | undefined {
+    const named =
+      env.op === "limits-changed"
+        ? env.limits
+        : env.op === "thread-upsert"
+          ? env.thread
+          : undefined;
+    const id = named?.agent === "claude" ? named.accountId : undefined;
+    if (id === undefined) return undefined;
+    if (env.op === "limits-changed" && env.removed) return id;
+    const held = state.accounts.claude;
+    if (held?.status !== "ready") return undefined;
+    if (held.accounts.some((account) => account.id === id)) return undefined;
+    return env.op === "thread-upsert" && held.missing?.includes(id)
+      ? undefined
+      : id;
+  }
+
   function handleBatch(batch: Batch): void {
     applyBatch(batch);
     changes.flush();
@@ -179,6 +210,7 @@ export function createSyncController({
     let next = view.state;
     let changed = false;
     let agentsChanged = false;
+    const accountIds = new Set<string>();
 
     for (const env of batch) {
       if (!next.cursor) continue;
@@ -196,6 +228,8 @@ export function createSyncController({
         next = applyGlobalOp(next, env);
         changed = true;
         if (env.op === "agents-changed") agentsChanged = true;
+        const accountId = accountToRead(env, next);
+        if (accountId !== undefined) accountIds.add(accountId);
       }
 
       if (run.openInFlight) {
@@ -235,6 +269,7 @@ export function createSyncController({
       void reloadAgents();
       limits.reload().catch(() => {});
     }
+    if (accountIds.size > 0) void reloadAccounts("claude", [...accountIds]);
   }
 
   /**
@@ -359,6 +394,7 @@ export function createSyncController({
       }
       if (view.state.openThread && !nextOpenThread) images.clear();
 
+      const beforeSync = view.state;
       setState(
         keepKnownThreads(
           {
@@ -384,6 +420,8 @@ export function createSyncController({
         ),
       );
       search.resynced(known);
+      // A restore missed in a gap still makes the Changes read before it stale.
+      changes.resynced(beforeSync);
 
       // The engine may hold a new subscription after a resync: it is told again what is in view.
       focus.resend();

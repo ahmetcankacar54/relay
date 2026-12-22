@@ -1,6 +1,7 @@
-import type { Item, Thread } from "../../../shared/sessions";
+import type { FileDiff, Item, Thread } from "../../../shared/sessions";
 import type { T } from "@/data/i18n";
 import { partitionProjectFiles } from "./paths";
+import { reversibleEdits, reversibleStatus } from "./reverse-patch";
 import { isActiveThreadState } from "./threads";
 
 export type WorkItem = Extract<
@@ -171,4 +172,49 @@ export function formatWorkSummary(
     return t("sessions.rolePlan");
   }
   return t("sessions.roleThinking");
+}
+
+/**
+ * Where each finished turn whose edits the agent reported ends (its tool calls carry diffs; a
+ * failed or cancelled call changed nothing): the index of the turn's last entry, mapped to the
+ * turn. "Copy reverse patch…" goes after that entry (R4g), when at least one of the turn's
+ * edits can go into the patch. Only a turn whose items are all loaded counts (R58): its user
+ * message is loaded, and it is not the last loaded turn while later items are not (`moreAfter`),
+ * so its reverse patch never misses an edit the page did not load.
+ */
+export function reversibleTurnEnds(
+  entries: readonly TimelineEntry[],
+  items: readonly Item[],
+  thread: Pick<Thread, "state" | "turn">,
+  page: { moreAfter?: boolean; projectPath?: string } = {},
+): Map<number, number> {
+  const edits = new Map<number, FileDiff[]>();
+  const started = new Set<number>();
+  let lastTurn = -Infinity;
+  for (const item of items) {
+    lastTurn = Math.max(lastTurn, item.turn);
+    if (item.type === "user-message") started.add(item.turn);
+    if (
+      item.type === "tool-call" &&
+      reversibleStatus(item) &&
+      item.diffs.length > 0
+    ) {
+      edits.set(item.turn, [...(edits.get(item.turn) ?? []), ...item.diffs]);
+    }
+  }
+  const edited = new Set<number>();
+  for (const [turn, diffs] of edits) {
+    if (reversibleEdits(diffs, page.projectPath).kept.length > 0)
+      edited.add(turn);
+  }
+  const running = isActiveThreadState(thread.state);
+  const lastIndex = new Map<number, number>();
+  entries.forEach((entry, index) => {
+    const turn = entry.kind === "work-group" ? entry.turn : entry.item.turn;
+    // A turn still running may report more edits; one cut by the page may have more.
+    if (!edited.has(turn) || (running && turn >= thread.turn)) return;
+    if (!started.has(turn) || (page.moreAfter && turn >= lastTurn)) return;
+    lastIndex.set(turn, index);
+  });
+  return new Map([...lastIndex].map(([turn, index]) => [index, turn]));
 }

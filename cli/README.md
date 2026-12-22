@@ -252,7 +252,7 @@ Relay's data folder as `remote/sessions.json.imported`.
 | `relay reset-vault [--yes]` | Start the vault over when its Keychain key is lost. |
 
 Accounts can be named by any case. `İ`, `I` and `ı` count as the same letter. A unique prefix of
-the name or of the account id also works.
+the name or of the account id also works. A whole account id always names that account.
 
 These options work with every command:
 - `--yes` (`-y`)

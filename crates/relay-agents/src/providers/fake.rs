@@ -215,6 +215,7 @@ impl Provider for FakeProvider {
                     patch: format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"),
                     added: 1,
                     removed: 1,
+                    exact: false,
                 };
                 sink.event(ProviderEvent::Updated {
                     key,

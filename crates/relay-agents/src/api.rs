@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use base64::Engine as _;
 
+use crate::commit::{COMMIT_DESKTOP_ONLY_TEXT, CommitPreview, Committed};
 use crate::engine::{
     Engine, EngineError, ImportRequest, ItemsPage, NewMessage, NewThread, ThreadPatch,
 };
@@ -18,8 +19,10 @@ use crate::model::{
     AccessMode, AccountInfo, Agent, ApprovalChoice, Attachment, Caller, Capabilities, Cursor, Item,
     Limits, Message, Model, Project, Thread, TurnOptions,
 };
+use crate::restore::{Change, MAX_PATHS_SHOWN, RESTORE_DESKTOP_ONLY_TEXT};
 use crate::search::{MAX_QUERY_CHARS, SEARCH_LIMIT};
 use crate::store::{MessageHit, StoreError};
+use crate::worktrees::DESKTOP_ONLY_TEXT;
 
 /// Default number of items returned by `thread.open`.
 pub const DEFAULT_OPEN_LIMIT: usize = 200;
@@ -182,6 +185,18 @@ struct ThreadResumeParams {
     message_id: Option<String>,
 }
 
+/// `thread.continueAt`: as `thread.resume`, the owner may confirm full access again for the
+/// waiting message `message_id` that would run then.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadContinueAtParams {
+    id: String,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectPhoneParams {
@@ -205,6 +220,203 @@ struct ThreadCreateParams {
     access: AccessMode,
     #[serde(default)]
     title: Option<String>,
+    /// The thread runs in a working copy of its own, made now. The desktop's only.
+    #[serde(default)]
+    worktree: Option<NewWorktreeParam>,
+}
+
+/// `thread.create`'s `worktree`: the commit the copy starts from (a full id, as
+/// `worktree.base` gave it) and a hint for its name.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewWorktreeParam {
+    base: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectIdParams {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadIdParams {
+    thread_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorktreeRemoveParams {
+    thread_id: String,
+    fingerprint: String,
+}
+
+/// The commit a working copy would start from, as `worktree.base` answers it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorktreeBase {
+    /// The full id of the project folder's `HEAD` commit.
+    pub commit: String,
+    /// That id as git abbreviates it.
+    pub short: String,
+    /// The commit's first line, at most 200 characters.
+    pub subject: String,
+    /// The branch checked out in the project's folder; absent when `HEAD` is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The folder the copy would be made in: `<working copies folder>/<project name>`.
+    pub folder: String,
+}
+
+/// The answer to `worktree.base`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorktreeBaseAnswer {
+    pub base: WorktreeBase,
+}
+
+/// A thread's working copy as `worktree.inspect` finds it now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorktreeState {
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    /// Its folder is still there and still a working copy of the project's repository.
+    pub exists: bool,
+    /// Its uncommitted changes, untracked files included; 0 when it does not exist.
+    pub changed: usize,
+    /// The status listing was cut, so `changed` counts only part of the changes. Sent only when
+    /// true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed_more: bool,
+    /// The first 20 of their paths, relative to the copy.
+    pub files: Vec<String>,
+    /// Its ignored files and folders (a folder counted once), at most 1,000: deleting the copy
+    /// deletes them too.
+    pub ignored: usize,
+    /// It has more ignored entries than `ignored` counts. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignored_more: bool,
+    /// Commits its `HEAD` holds that no branch, tag or remote-tracking ref holds, at most 1,000:
+    /// they are lost with the copy.
+    pub lost_commits: usize,
+    /// Deleting the copy keeps its branch: false only while the branch still points at `base`.
+    pub keeps_branch: bool,
+    /// What `worktree.remove` must be given: it deletes nothing when the copy changed since.
+    pub fingerprint: String,
+}
+
+/// The answer to `worktree.inspect`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorktreeInspectAnswer {
+    pub worktree: WorktreeState,
+}
+
+/// `restore.preview`: without `turn`, the undo of the last restore.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePreviewParams {
+    thread_id: String,
+    #[serde(default)]
+    turn: Option<i64>,
+}
+
+/// `restore.apply`: `turn` as in the preview, and the preview's fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreApplyParams {
+    thread_id: String,
+    #[serde(default)]
+    turn: Option<i64>,
+    fingerprint: String,
+}
+
+/// What a restore does to one path, from the copy as it is now to the point it puts back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreChange {
+    /// The file comes back.
+    Back,
+    /// Its content or mode goes back.
+    Changed,
+    /// The file is deleted: the point does not have it.
+    Gone,
+}
+
+/// One path a restore changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePath {
+    pub path: String,
+    pub change: RestoreChange,
+    /// It was also changed outside the agent since its last turn. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+}
+
+/// What a restore would do now, as `restore.preview` answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePreview {
+    /// The turn as asked; absent for the undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// The first 500 paths it changes.
+    pub paths: Vec<RestorePath>,
+    /// The paths beyond those, not listed.
+    pub more: usize,
+    /// What is staged changes too.
+    pub staged: bool,
+    /// The turns after `turn` whose changes it also undoes; 0 for the undo.
+    pub later_turns: i64,
+    /// What `restore.apply` must be given: it changes nothing when the copy changed since.
+    pub fingerprint: String,
+}
+
+/// The answer to `restore.preview`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestorePreviewAnswer {
+    pub preview: RestorePreview,
+}
+
+/// `commit.stage`: the listed paths to stage (`staged`) or unstage, and the preview's
+/// fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitStageParams {
+    thread_id: String,
+    paths: Vec<String>,
+    staged: bool,
+    fingerprint: String,
+}
+
+/// `commit.apply`: the owner's message and the preview's fingerprint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitApplyParams {
+    thread_id: String,
+    message: String,
+    fingerprint: String,
+}
+
+/// The answer to `commit.preview` and `commit.stage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitPreviewAnswer {
+    pub preview: CommitPreview,
+}
+
+/// The answer to `commit.apply`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitApplyAnswer {
+    pub commit: Committed,
 }
 
 #[derive(Serialize)]
@@ -494,6 +706,9 @@ pub const METHODS: &[&str] = &[
     "thread.send",
     "thread.stop",
     "thread.resume",
+    "thread.continueAt",
+    "thread.continueCancel",
+    "thread.stopCommands",
     "thread.remove",
     "thread.update",
     "approval.answer",
@@ -506,6 +721,14 @@ pub const METHODS: &[&str] = &[
     "thread.import",
     "limits.get",
     "changes.get",
+    "worktree.base",
+    "worktree.inspect",
+    "worktree.remove",
+    "restore.preview",
+    "restore.apply",
+    "commit.preview",
+    "commit.stage",
+    "commit.apply",
 ];
 
 impl Engine {
@@ -614,22 +837,33 @@ impl Engine {
             }
             "thread.create" => {
                 let p: ThreadCreateParams = parse_params(method, params)?;
-                let thread = self
-                    .create_thread_for(
-                        caller,
-                        NewThread {
-                            project_id: p.project_id,
-                            agent: p.agent,
-                            account_id: p.account_id,
-                            account_name: p.account_name,
-                            native_id: None,
-                            title: p.title.unwrap_or_default(),
-                            model: p.model,
-                            effort: p.effort,
-                            access: p.access,
-                        },
-                    )
-                    .map_err(map_engine_err)?;
+                let new = NewThread {
+                    project_id: p.project_id,
+                    agent: p.agent,
+                    account_id: p.account_id,
+                    account_name: p.account_name,
+                    native_id: None,
+                    title: p.title.unwrap_or_default(),
+                    model: p.model,
+                    effort: p.effort,
+                    access: p.access,
+                };
+                let thread = match p.worktree {
+                    None => self.create_thread_for(caller, new),
+                    Some(worktree) => {
+                        require_desktop(caller, DESKTOP_ONLY_TEXT)?;
+                        // git makes the copy outside the engine's lock.
+                        let env: Env = std::env::vars().collect();
+                        self.create_thread_in_copy(
+                            caller,
+                            new,
+                            &worktree.base,
+                            worktree.name.as_deref(),
+                            &env,
+                        )
+                    }
+                }
+                .map_err(map_engine_err)?;
                 to_json(ThreadAnswer { thread })
             }
             "thread.open" => {
@@ -721,6 +955,27 @@ impl Engine {
                 let p: ThreadResumeParams = parse_params(method, params)?;
                 let full_for = p.message_id.as_deref().filter(|_| p.full);
                 self.resume_for(caller, &p.id, full_for)
+                    .map_err(map_engine_err)?;
+                Ok(json!({}))
+            }
+            "thread.continueAt" => {
+                let p: ThreadContinueAtParams = parse_params(method, params)?;
+                let full_for = p.message_id.as_deref().filter(|_| p.full);
+                let thread = self
+                    .continue_at_for(caller, &p.id, full_for)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "thread.continueCancel" => {
+                let p: IdParams = parse_params(method, params)?;
+                let thread = self
+                    .continue_cancel_for(caller, &p.id)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "thread.stopCommands" => {
+                let p: IdParams = parse_params(method, params)?;
+                self.stop_commands_for(caller, &p.id)
                     .map_err(map_engine_err)?;
                 Ok(json!({}))
             }
@@ -855,6 +1110,138 @@ impl Engine {
                     .map_err(map_engine_err)?;
                 to_json(changes)
             }
+            "worktree.base" => {
+                // A device is refused before anything else is checked.
+                require_desktop(caller, DESKTOP_ONLY_TEXT)?;
+                let p: ProjectIdParams = parse_params(method, params)?;
+                // git runs outside the engine's lock.
+                let env: Env = std::env::vars().collect();
+                let (base, folder) = self
+                    .worktree_base_for(caller, &p.project_id, &env)
+                    .map_err(map_engine_err)?;
+                to_json(WorktreeBaseAnswer {
+                    base: WorktreeBase {
+                        commit: base.commit,
+                        short: base.short,
+                        subject: base.subject,
+                        branch: base.branch,
+                        folder: folder.to_string_lossy().into_owned(),
+                    },
+                })
+            }
+            "worktree.inspect" => {
+                require_desktop(caller, DESKTOP_ONLY_TEXT)?;
+                let p: ThreadIdParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let (worktree, found) = self
+                    .worktree_inspect_for(caller, &p.thread_id, &env)
+                    .map_err(map_engine_err)?;
+                to_json(WorktreeInspectAnswer {
+                    worktree: WorktreeState {
+                        path: worktree.path,
+                        branch: worktree.branch,
+                        base: worktree.base,
+                        exists: found.exists,
+                        changed: found.changed,
+                        changed_more: found.changed_more,
+                        files: found.files,
+                        ignored: found.ignored,
+                        ignored_more: found.ignored_more,
+                        lost_commits: found.lost_commits,
+                        keeps_branch: found.keeps_branch,
+                        fingerprint: found.fingerprint,
+                    },
+                })
+            }
+            "worktree.remove" => {
+                require_desktop(caller, DESKTOP_ONLY_TEXT)?;
+                let p: WorktreeRemoveParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let thread = self
+                    .worktree_remove_for(caller, &p.thread_id, &p.fingerprint, &env)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "restore.preview" => {
+                // A device is refused before anything else is checked.
+                require_desktop(caller, RESTORE_DESKTOP_ONLY_TEXT)?;
+                let p: RestorePreviewParams = parse_params(method, params)?;
+                // git runs outside the engine's lock.
+                let env: Env = std::env::vars().collect();
+                let found = self
+                    .restore_preview_for(caller, &p.thread_id, p.turn, &env)
+                    .map_err(map_engine_err)?;
+                let all = found.preview.paths;
+                let more = all.len().saturating_sub(MAX_PATHS_SHOWN);
+                let paths = all
+                    .into_iter()
+                    .take(MAX_PATHS_SHOWN)
+                    .map(|path| RestorePath {
+                        path: path.path,
+                        change: match path.change {
+                            Change::Back => RestoreChange::Back,
+                            Change::Changed => RestoreChange::Changed,
+                            Change::Gone => RestoreChange::Gone,
+                        },
+                        outside: path.outside,
+                    })
+                    .collect();
+                to_json(RestorePreviewAnswer {
+                    preview: RestorePreview {
+                        turn: found.turn,
+                        paths,
+                        more,
+                        staged: found.preview.staged,
+                        later_turns: found.later_turns,
+                        fingerprint: found.preview.fingerprint,
+                    },
+                })
+            }
+            "restore.apply" => {
+                require_desktop(caller, RESTORE_DESKTOP_ONLY_TEXT)?;
+                let p: RestoreApplyParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let thread = self
+                    .restore_apply_for(caller, &p.thread_id, p.turn, &p.fingerprint, &env)
+                    .map_err(map_engine_err)?;
+                to_json(ThreadAnswer { thread })
+            }
+            "commit.preview" => {
+                // A device is refused before anything else is checked.
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: ThreadIdParams = parse_params(method, params)?;
+                // git runs outside the engine's lock.
+                let env: Env = std::env::vars().collect();
+                let preview = self
+                    .commit_preview_for(caller, &p.thread_id, &env)
+                    .map_err(map_engine_err)?;
+                to_json(CommitPreviewAnswer { preview })
+            }
+            "commit.stage" => {
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: CommitStageParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let preview = self
+                    .commit_stage_for(
+                        caller,
+                        &p.thread_id,
+                        &p.paths,
+                        p.staged,
+                        &p.fingerprint,
+                        &env,
+                    )
+                    .map_err(map_engine_err)?;
+                to_json(CommitPreviewAnswer { preview })
+            }
+            "commit.apply" => {
+                require_desktop(caller, COMMIT_DESKTOP_ONLY_TEXT)?;
+                let p: CommitApplyParams = parse_params(method, params)?;
+                let env: Env = std::env::vars().collect();
+                let commit = self
+                    .commit_apply_for(caller, &p.thread_id, &p.message, &p.fingerprint, &env)
+                    .map_err(map_engine_err)?;
+                to_json(CommitApplyAnswer { commit })
+            }
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }
     }
@@ -894,6 +1281,7 @@ fn map_engine_err(err: EngineError) -> ApiError {
         EngineError::Forbidden(msg) => ApiError::forbidden(msg),
         EngineError::NoProvider => ApiError::invalid("No provider is registered for this agent."),
         EngineError::Invalid(msg) => ApiError::invalid(msg),
+        EngineError::Busy(msg) => ApiError::busy(msg),
         EngineError::NotWaiting => ApiError::invalid("That item is not waiting for an answer."),
         EngineError::ShutDown => ApiError::busy("The sessions engine is shut down."),
         EngineError::Store(StoreError::Busy(_)) => ApiError::busy("The sessions store is busy."),

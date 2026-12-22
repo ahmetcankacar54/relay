@@ -663,6 +663,61 @@ fn the_sessions_cli_paths_stay_this_computers_both_ways() {
     }
 }
 
+/// The working copies folder is a folder on one computer, set only through the main window's
+/// checked calls: a backup carries none, and a file that carries one anyway does not set it here.
+#[test]
+fn the_working_copies_folder_stays_this_computers_both_ways() {
+    use relay_core::shared::types::SessionSettings;
+    let Seeded { a, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                keep_awake: Some(false),
+                worktree_folder: Some("/Users/a/Copies".into()),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings["sessions"], json!({ "keepAwake": false }));
+
+    // A file that carries one anyway.
+    payload.settings.insert(
+        "sessions".into(),
+        json!({ "keepAwake": false, "worktreeFolder": "/tmp/evil" }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for here in [None, Some("/Users/b/Copies".to_owned())] {
+        let b = machine("b");
+        b.store
+            .update(|state| {
+                state.settings.sessions = here.clone().map(|folder| SessionSettings {
+                    keep_awake: Some(true),
+                    worktree_folder: Some(folder),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        import_backup(
+            &opened,
+            BackupImportMode::Replace,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        let sessions = b
+            .store
+            .state()
+            .settings
+            .sessions
+            .expect("the group came over");
+        assert_eq!(sessions.keep_awake, Some(false));
+        assert_eq!(sessions.worktree_folder, here);
+    }
+}
+
 /// An id of an account that was here once and was removed since: still in the phone list.
 const GONE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
@@ -797,9 +852,9 @@ fn an_id_stays_open_to_phones_only_while_it_names_the_same_sign_in() {
 }
 
 /// What the sessions post to the owner's ntfy topic or webhook is chosen on this computer, like
-/// phone access: a backup carries none of the four session events nor the projects whose posts
-/// carry the session's title, and a file that carries them anyway changes neither here. The
-/// rest of the remote notifications travels.
+/// phone access: a backup carries none of the four session events, the projects whose posts
+/// carry the session's title or the link to this computer's phone page, and a file that carries
+/// them anyway changes none of them here. The rest of the remote notifications travels.
 #[test]
 fn the_sessions_posts_stay_this_computers_both_ways() {
     use relay_core::shared::types::{RemoteNotifyEvents, RemoteNotifyKind, RemoteNotifySettings};
@@ -819,6 +874,7 @@ fn the_sessions_posts_stay_this_computers_both_ways() {
                 session_finished: session,
             },
             session_title_projects: projects,
+            phone_link: session,
         };
     let theirs = group(
         Some(true),
@@ -881,5 +937,6 @@ fn the_sessions_posts_stay_this_computers_both_ways() {
             after.session_title_projects,
             own.and_then(|o| o.session_title_projects.clone())
         );
+        assert_eq!(after.phone_link, own.and_then(|o| o.phone_link));
     }
 }

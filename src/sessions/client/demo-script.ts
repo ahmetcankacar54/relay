@@ -1,10 +1,10 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
 // `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `pause`,
-// `fail`, `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images`,
-// `undelivered`, `pause` and `limit gone` are the demo's own: one to measure a long session, one
-// to change an agent's capabilities as a real agent's can change by itself, one for an allow the
-// agent never gets, one to wait a while so something can be opened first, and one for an entry
-// the engine says is gone).
+// `commands`, `fail`, `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images`,
+// `undelivered`, `pause`, `commands` and `limit gone` are the demo's own: one to measure a long
+// session, one to change an agent's capabilities as a real agent's can change by itself, one for
+// an allow the agent never gets, one to wait a while so something can be opened first, one for
+// commands a turn leaves running, and one for an entry the engine says is gone).
 
 import type {
   Agent,
@@ -195,6 +195,7 @@ export function createDemoScript(
               patch: `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`,
               added: 1,
               removed: 1,
+              exact: true,
             },
           ],
         }));
@@ -339,6 +340,18 @@ export function createDemoScript(
           threads.set(active.threadId, renamed);
           emit({ op: "thread-upsert", thread: renamed });
         }
+      } else if (/^commands \d+$/.test(line)) {
+        // `commands <n>`: the turn leaves n commands running in the background, as Codex says
+        // when its turn ends (0: none, so the thread leaves the field out).
+        const count = Number.parseInt(line.slice(9), 10);
+        const current = threads.get(active.threadId);
+        if (current) {
+          const next: Thread = { ...current, updatedAt: Date.now() };
+          if (count > 0) next.backgroundCommands = count;
+          else delete next.backgroundCommands;
+          threads.set(active.threadId, next);
+          emit({ op: "thread-upsert", thread: next });
+        }
       } else if (/^pause \d+$/.test(line)) {
         // `pause <ms>`: waits that long (at most ten seconds), or until the turn is stopped.
         const ms = Math.min(Number.parseInt(line.slice(6), 10), 10_000);
@@ -361,6 +374,10 @@ export function createDemoScript(
           : -1;
         if (index >= 0) {
           const [gone] = limitsList.splice(index, 1);
+          // A Claude account's entry goes when the account is removed from Relay.
+          if (gone.agent === "claude" && gone.accountId !== undefined) {
+            s.removedAccounts.add(gone.accountId);
+          }
           emit({
             op: "limits-changed",
             limits: {

@@ -110,8 +110,14 @@ impl Gate {
 }
 
 /// Waits up to 5 s for `cond`.
-pub fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
+    wait_until_within(what, Duration::from_secs(5), cond);
+}
+
+/// Waits up to `limit` for `cond`: for what a started program does, which a loaded machine (or
+/// its first start's check by macOS) can hold up for seconds.
+pub fn wait_until_within(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(1));

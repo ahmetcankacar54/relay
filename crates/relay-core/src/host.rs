@@ -93,8 +93,8 @@ pub trait Shell: Send + Sync {
     fn open_external(&self, url: &str) -> Result<(), String>;
     /// Opens a file or folder with its default app.
     fn open_path(&self, path: &Path) -> Result<(), String>;
-    /// Reveals a file in Finder / Explorer / the file manager.
-    fn show_item_in_folder(&self, path: &Path);
+    /// Reveals a file or folder in Finder / Explorer / the file manager.
+    fn show_item_in_folder(&self, path: &Path) -> Result<(), String>;
     fn notify(&self, notice: &Notice);
     /// Redraws the menu-bar item (title, icon, menu) from the current state.
     fn refresh_tray(&self);

@@ -155,3 +155,55 @@ fn pair_devices_and_revoke_work_on_the_files_the_app_shares() {
     assert_eq!(code, 1);
     assert_eq!(err.trim(), "relay: No paired device has that id.");
 }
+
+/// Runs `relay` as [`relay`] does, in Turkish.
+fn relay_tr(home: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(args)
+        .env("RELAY_HOME", home)
+        .env("HOME", home.parent().unwrap())
+        .env("RELAY_LANG", "tr")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_turkish_commands_call_a_paired_device_eşli_cihaz_as_the_app_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("Relay");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let (code, out, _) = relay_tr(&home, &["remote", "devices"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "Eşli cihaz yok.");
+    let (code, _, err) = relay_tr(&home, &["remote", "revoke", "nope"]);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "relay: Bu kimliğe sahip eşli cihaz yok.");
+    // Pairing says "eşle", as Settings → Phone access does.
+    let (code, pair, _) = relay_tr(&home, &["remote", "pair"]);
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = pair.lines().collect();
+    assert!(
+        lines[0].starts_with("5 dakika içinde şu bağlantıyı açarak bir cihaz eşle: "),
+        "{pair}"
+    );
+    assert!(lines[1].contains("Bir telefon eşlemek için"), "{pair}");
+    let (_, help, _) = relay_tr(&home, &["--help"]);
+    assert!(
+        help.contains(
+            "relay remote [pair|devices|revoke]    Kendi eşli cihazlarından ajan oturumları"
+        ),
+        "{help}"
+    );
+    // The older words are gone from everything these commands say.
+    for text in [help.as_str(), pair.as_str()] {
+        assert!(!text.contains("eşleştirilmiş"), "{text}");
+        assert!(!text.contains("Eşleştirdiğin"), "{text}");
+        assert!(!text.contains("eşleştir"), "{text}");
+    }
+}

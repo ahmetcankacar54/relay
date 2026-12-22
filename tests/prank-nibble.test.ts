@@ -1566,7 +1566,13 @@ test("in the panel, the suggested row offers the nibble when it opens the confir
   const vertex = panelRelay().accounts[1];
   const relay = panelRelay({
     suggestion: vertex,
-    api: { setPanelHeight() {}, closePanel() {} } as unknown as Relay["api"],
+    api: {
+      setPanelHeight() {},
+      closePanel() {},
+      sessionsSummary: async () => ({ available: false }),
+      onPanelVisibility: () => () => {},
+      onSessionsSummaryChanged: () => () => {},
+    } as unknown as Relay["api"],
   });
   // A recording stage: a real one would refuse a second offer while the first nibble plays, hiding a wrong offer.
   const offered: (string | undefined)[] = [];

@@ -313,6 +313,9 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
       delete updatedThread.effort;
     }
     delete updatedThread.error;
+    // The start of any turn takes a continuation away, and the undo of the last restore (R4g).
+    delete updatedThread.continueAt;
+    delete updatedThread.restore;
 
     threads.set(thread.id, updatedThread);
     emit({ op: "thread-upsert", thread: updatedThread });

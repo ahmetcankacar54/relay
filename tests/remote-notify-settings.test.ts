@@ -337,3 +337,52 @@ test("a project's switch writes the list, dropping projects the engine no longer
     "b",
   ]);
 });
+
+test("the link to the phone page is off by default, says what it shows, and writes itself only when on", async () => {
+  assert.equal(remoteNotifySettings(DEFAULT_SETTINGS).phoneLink, false);
+  assert.equal(
+    remoteNotifySettings({ remoteNotify: group() }).phoneLink,
+    false,
+  );
+  const g = await mountRows(group());
+  try {
+    const box = g.byId("remote-notify-phone-link");
+    assert.ok(box);
+    assert.equal(box.checked, false);
+    const part = g.slot("remote-notify-phone-link")[0];
+    assert.match(textOf(part), /Link to the phone page/);
+    assert.match(
+      textOf(part),
+      /The link shows this Mac’s Tailscale name to the ntfy server or the webhook’s receiver\./,
+    );
+    // Next to the sessions' events, under the same URL rule.
+    assert.ok(collect(g.slot("remote-notify-sessions")[0]).includes(box));
+    await g.tick(box, true);
+    assert.deepEqual(g.saved(), {
+      url: URL_SAVED,
+      kind: "ntfy",
+      events: {
+        ...ACCOUNT_EVENTS,
+        sessionApproval: false,
+        sessionAnswer: false,
+        sessionFailure: false,
+        sessionFinished: false,
+      },
+      phoneLink: true,
+    });
+  } finally {
+    await g.done();
+  }
+  // Turned off, the key goes: a group without it reads the same.
+  const on = await mountRows(group({ phoneLink: true }));
+  try {
+    const box = on.byId("remote-notify-phone-link");
+    assert.equal(box?.checked, true);
+    await on.tick(box, false);
+    const after = on.saved();
+    assert.ok(after);
+    assert.equal("phoneLink" in after, false);
+  } finally {
+    await on.done();
+  }
+});

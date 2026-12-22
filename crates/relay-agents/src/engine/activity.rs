@@ -72,7 +72,7 @@ impl Core {
             .partition(|(_, provider)| {
                 self.workers
                     .values()
-                    .any(|running| same_provider(running, provider))
+                    .any(|worker| same_provider(&worker.provider, provider))
             });
         self.retiring = busy;
         idle.into_iter().map(|(_, provider)| provider).collect()

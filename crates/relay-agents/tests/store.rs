@@ -7,7 +7,9 @@ use relay_agents::model::{
     AccessMode, Agent, Failure, FailureClass, Item, ItemKind, ItemStatus, MAX_OUTPUT, MAX_TEXT,
     Message, MessageState, NoticeLevel, Thread, ThreadState, TurnOptions, capped,
 };
-use relay_agents::store::{Imported, NewThread, Store, StoreError, TurnEnding};
+use relay_agents::store::{
+    Continuation, ContinueTarget, Imported, NewThread, Store, StoreError, TurnEnding,
+};
 use relay_core::process_lock::LockBy;
 use tempfile::tempdir;
 
@@ -162,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -175,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 8,
-                supported: 7
+                found: 13,
+                supported: 12
             }
         ),
         "unexpected error: {err:?}"
@@ -365,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "7");
+        assert_eq!(found, "12");
     }
 }
 
@@ -415,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "7");
+    assert_eq!(version, "12");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1439,4 +1441,544 @@ fn a_store_of_version_6_folds_its_search_text_again_by_the_one_rule() {
             .messages
             .is_empty()
     );
+}
+
+/// A continuation a phone asked for that runs the waiting message `m-1` with full access
+/// confirmed.
+fn continuation(thread_id: &str) -> Continuation {
+    Continuation {
+        thread_id: thread_id.to_string(),
+        at: 1_750_000_600_000,
+        by: Some("phone-1".to_string()),
+        target: ContinueTarget::Waiting("m-1".to_string()),
+        full: true,
+    }
+}
+
+#[test]
+fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let thread_id = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Old thread"))
+            .unwrap()
+            .id
+    };
+    // As version 7 kept a thread: without the three columns, nor the three of version 9.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN background_commands;
+         ALTER TABLE threads DROP COLUMN continue_at;
+         ALTER TABLE threads DROP COLUMN continue_by;
+         ALTER TABLE threads DROP COLUMN continue_message;
+         ALTER TABLE threads DROP COLUMN continue_retry;
+         ALTER TABLE threads DROP COLUMN continue_full;
+         UPDATE meta SET value = '7' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    {
+        let store = open_test_store(&dir);
+        let thread = store.thread(&thread_id).unwrap().unwrap();
+        assert_eq!(thread.background_commands, 0);
+        assert_eq!(thread.continue_at, None);
+        assert!(store.continuations().unwrap().is_empty());
+
+        // Each is kept by its own setter; saving the thread changes neither.
+        let counted = store.set_background_commands(&thread_id, 2).unwrap();
+        assert_eq!(counted.background_commands, 2);
+        let waiting = store
+            .set_continuation(&thread_id, Some(&continuation(&thread_id)))
+            .unwrap();
+        assert_eq!(waiting.continue_at, Some(1_750_000_600_000));
+        let mut renamed = waiting.clone();
+        renamed.title = "Renamed".to_string();
+        renamed.background_commands = 0;
+        renamed.continue_at = None;
+        let saved = store.save_thread(&renamed).unwrap();
+        assert_eq!(saved.title, "Renamed");
+        assert_eq!(saved.background_commands, 2);
+        assert_eq!(saved.continue_at, Some(1_750_000_600_000));
+        assert!(matches!(
+            store.set_continuation("missing", None),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    // The continuation survives a restart, with who asked for it and what it runs; the commands
+    // ended with the agents' processes.
+    let store = open_test_store(&dir);
+    store.recover().unwrap();
+    assert_eq!(
+        store.continuations().unwrap(),
+        vec![continuation(&thread_id)]
+    );
+    assert_eq!(
+        store.continuation(&thread_id).unwrap(),
+        Some(continuation(&thread_id))
+    );
+    let thread = store.thread(&thread_id).unwrap().unwrap();
+    assert_eq!(thread.background_commands, 0);
+    assert_eq!(thread.continue_at, Some(1_750_000_600_000));
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    let version: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "12");
+    drop(db);
+
+    // A turn that starts takes both away, in the same step.
+    store
+        .enqueue(sample_message("m-1", &thread_id, "go on", 1))
+        .unwrap();
+    store.set_background_commands(&thread_id, 1).unwrap();
+    let mut running = thread.clone();
+    running.state = ThreadState::Running;
+    running.turn = 1;
+    let started = store
+        .start_turn(
+            &running,
+            "m-1",
+            ItemKind::UserMessage {
+                text: "go on".to_string(),
+                attachments: vec![],
+                client_msg_id: Some("m-1".to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(started.thread.continue_at, None);
+    assert_eq!(started.thread.background_commands, 0);
+    assert!(store.continuations().unwrap().is_empty());
+    assert_eq!(
+        store.last_started(&thread_id).unwrap().map(|m| m.id),
+        Some("m-1".to_string())
+    );
+}
+
+#[test]
+fn an_imported_thread_and_its_items_keep_the_times_given() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(&tmp.path().join("store"));
+    let project = store.add_project(tmp.path().join("p")).unwrap();
+    let mut new = new_thread(&project.id, Agent::Codex, "Elsewhere");
+    new.account_id = None;
+    new.account_name = None;
+    new.native_id = Some("codex-1".to_string());
+    let imported = store
+        .import_thread_at(
+            new,
+            (1_000, 3_000),
+            vec![
+                (
+                    ItemKind::UserMessage {
+                        text: "first".to_string(),
+                        attachments: vec![],
+                        client_msg_id: None,
+                    },
+                    1_000,
+                ),
+                (
+                    ItemKind::AssistantMessage {
+                        text: "second".to_string(),
+                        truncated: false,
+                    },
+                    3_000,
+                ),
+            ],
+        )
+        .unwrap();
+    let Imported::Created { thread, items } = imported else {
+        panic!("not created");
+    };
+    assert_eq!((thread.created_at, thread.updated_at), (1_000, 3_000));
+    let stored = store.thread(&thread.id).unwrap().unwrap();
+    assert_eq!((stored.created_at, stored.updated_at), (1_000, 3_000));
+    let times: Vec<(i64, i64)> = items.iter().map(|i| (i.created_at, i.updated_at)).collect();
+    assert_eq!(times, vec![(1_000, 1_000), (3_000, 3_000)]);
+    let read: Vec<i64> = store
+        .items(&thread.id, None, 10)
+        .unwrap()
+        .iter()
+        .map(|i| i.created_at)
+        .collect();
+    assert_eq!(read, vec![1_000, 3_000]);
+}
+
+#[test]
+fn a_continuation_that_sends_a_message_again_queues_it_and_runs_it_in_one_step() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(&dir);
+    let project = store.add_project(tmp.path().join("p")).unwrap();
+    let thread_id = store
+        .create_thread(new_thread(&project.id, Agent::Codex, "Limited"))
+        .unwrap()
+        .id;
+    let retry = Continuation {
+        thread_id: thread_id.clone(),
+        at: 1_750_000_600_000,
+        by: None,
+        target: ContinueTarget::Retry("m-failed".to_string()),
+        full: false,
+    };
+    store.set_continuation(&thread_id, Some(&retry)).unwrap();
+
+    // Another time, or another target, is not this continuation: nothing is written.
+    let again = sample_message("m-again", &thread_id, "go on", 0);
+    assert_eq!(
+        store
+            .take_retry_continuation(&thread_id, 1, "m-failed", again.clone())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .take_retry_continuation(&thread_id, retry.at, "m-other", again.clone())
+            .unwrap(),
+        None
+    );
+    assert!(store.queued(&thread_id).unwrap().is_empty());
+
+    // A failure inside the step leaves both as they were.
+    store.fail_steps_after(0, 1);
+    assert!(
+        store
+            .take_retry_continuation(&thread_id, retry.at, "m-failed", again.clone())
+            .is_err()
+    );
+    assert!(store.queued(&thread_id).unwrap().is_empty());
+    assert_eq!(store.continuation(&thread_id).unwrap(), Some(retry.clone()));
+
+    // The message is queued, and the continuation runs it from then on: a restart runs it once.
+    let queued = store
+        .take_retry_continuation(&thread_id, retry.at, "m-failed", again)
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.id, "m-again");
+    drop(store);
+    let store = open_test_store(&dir);
+    assert_eq!(
+        store
+            .queued(&thread_id)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["m-again"]
+    );
+    assert_eq!(
+        store.continuation(&thread_id).unwrap(),
+        Some(Continuation {
+            target: ContinueTarget::Waiting("m-again".to_string()),
+            ..retry
+        })
+    );
+}
+
+#[test]
+fn a_continuation_kept_by_version_8_says_nothing_of_what_it_runs_and_is_taken_away() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let thread_id = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Old thread"))
+            .unwrap()
+            .id
+    };
+    // As version 8 kept a continuation: a time and who asked, nothing of what it runs.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN continue_message;
+         ALTER TABLE threads DROP COLUMN continue_retry;
+         ALTER TABLE threads DROP COLUMN continue_full;
+         UPDATE meta SET value = '8' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE threads SET continue_at = 1750000600000, continue_by = 'phone-1' WHERE id = ?1",
+        [&thread_id],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    assert!(store.continuations().unwrap().is_empty());
+    assert_eq!(store.thread(&thread_id).unwrap().unwrap().continue_at, None);
+}
+
+#[test]
+fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let (project_id, ids) = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        let ids: Vec<String> = ["One", "Two"]
+            .iter()
+            .map(|title| {
+                store
+                    .create_thread(new_thread(&project.id, Agent::Codex, title))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        (project.id, ids)
+    };
+    // As version 9 kept its threads: no working copy columns.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE threads DROP COLUMN worktree_path;
+         ALTER TABLE threads DROP COLUMN worktree_branch;
+         ALTER TABLE threads DROP COLUMN worktree_base;
+         ALTER TABLE threads DROP COLUMN worktree_removed;
+         ALTER TABLE threads DROP COLUMN worktree_real_path;
+         UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    let threads = store.threads(true).unwrap();
+    let mut kept: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    kept.sort();
+    let mut expected: Vec<&str> = ids.iter().map(String::as_str).collect();
+    expected.sort();
+    assert_eq!(kept, expected);
+    assert!(threads.iter().all(|t| t.worktree.is_none()));
+    assert_eq!(store.worktree_real_path(&ids[0]).unwrap(), None);
+    let version: String = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "12");
+
+    // A thread with a working copy keeps it, and where it resolved; only the mark changes it.
+    let copy = relay_agents::store::NewWorktree {
+        path: "/copies/p/work".to_owned(),
+        branch: "relay/work".to_owned(),
+        base: "a".repeat(40),
+        real_path: "/private/copies/p/work".to_owned(),
+        record: "/private/p/.git/worktrees/work".to_owned(),
+    };
+    let made = store
+        .create_thread_in(new_thread(&project_id, Agent::Codex, "Copy"), &copy)
+        .unwrap();
+    let worktree = made.worktree.clone().unwrap();
+    assert_eq!(
+        (
+            worktree.path.as_str(),
+            worktree.branch.as_str(),
+            worktree.removed
+        ),
+        ("/copies/p/work", "relay/work", false)
+    );
+    assert_eq!(store.thread(&made.id).unwrap().unwrap(), made);
+    assert_eq!(
+        store.worktree_real_path(&made.id).unwrap().as_deref(),
+        Some("/private/copies/p/work")
+    );
+    let mut renamed = made.clone();
+    renamed.title = "Renamed".to_owned();
+    renamed.worktree = None;
+    assert_eq!(store.save_thread(&renamed).unwrap().worktree, made.worktree);
+    let marked = store.set_worktree_removed(&made.id).unwrap();
+    assert!(marked.worktree.unwrap().removed);
+    assert!(matches!(
+        store.set_worktree_removed(&ids[0]),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn a_store_of_version_10_keeps_every_thread_and_none_has_restore_points() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    set_clock(1_750_000_000_000);
+    let copy = relay_agents::store::NewWorktree {
+        path: "/copies/p/work".to_owned(),
+        branch: "relay/work".to_owned(),
+        base: "a".repeat(40),
+        real_path: "/private/copies/p/work".to_owned(),
+        record: "/private/p/.git/worktrees/work".to_owned(),
+    };
+    let (project_id, plain, with_copy) = {
+        let store = open_test_store(&dir);
+        let project = store.add_project(tmp.path().join("p")).unwrap();
+        let plain = store
+            .create_thread(new_thread(&project.id, Agent::Codex, "Plain"))
+            .unwrap();
+        let with_copy = store
+            .create_thread_in(new_thread(&project.id, Agent::Codex, "Copy"), &copy)
+            .unwrap();
+        (project.id, plain, with_copy)
+    };
+    // As version 10 kept its threads: no restore columns, no restore points.
+    let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE restore_points;
+         ALTER TABLE threads DROP COLUMN restore_turn;
+         ALTER TABLE threads DROP COLUMN restore_at;
+         ALTER TABLE threads DROP COLUMN restore_dropped;
+         UPDATE meta SET value = '10' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open_test_store(&dir);
+    let mut kept = store.threads(true).unwrap();
+    kept.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(kept, vec![with_copy.clone(), plain.clone()]);
+    assert!(kept.iter().all(|t| t.restore.is_none()));
+    assert_eq!(
+        store.worktree_real_path(&with_copy.id).unwrap().as_deref(),
+        Some("/private/copies/p/work")
+    );
+    assert!(store.restore_points(&with_copy.id).unwrap().is_empty());
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 0);
+    let version: String = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "12");
+
+    // Points are kept by thread, turn and kind; a second one of the same turn and kind replaces
+    // the first.
+    use relay_agents::restore::{PointKind, PointState};
+    use relay_agents::store::RestorePoint;
+    let point = |turn: i64, kind: PointKind, state: PointState| RestorePoint {
+        thread_id: with_copy.id.clone(),
+        turn,
+        kind,
+        commit: (state == PointState::Made).then(|| format!("{turn:040}")),
+        state,
+        at: 1_750_000_000_000 + turn,
+    };
+    store
+        .save_restore_point(&point(1, PointKind::End, PointState::Failed))
+        .unwrap();
+    store
+        .save_restore_point(&point(1, PointKind::Start, PointState::Made))
+        .unwrap();
+    store
+        .save_restore_point(&point(2, PointKind::Start, PointState::TooLarge))
+        .unwrap();
+    store
+        .save_restore_point(&point(1, PointKind::End, PointState::Made))
+        .unwrap();
+    assert_eq!(
+        store.restore_points(&with_copy.id).unwrap(),
+        vec![
+            point(1, PointKind::Start, PointState::Made),
+            point(1, PointKind::End, PointState::Made),
+            point(2, PointKind::Start, PointState::TooLarge),
+        ]
+    );
+    assert_eq!(
+        store
+            .restore_point(&with_copy.id, 2, PointKind::Start)
+            .unwrap(),
+        Some(point(2, PointKind::Start, PointState::TooLarge))
+    );
+    assert_eq!(
+        store
+            .restore_point(&with_copy.id, 2, PointKind::End)
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.save_restore_point(&RestorePoint {
+            thread_id: "nope".to_owned(),
+            ..point(1, PointKind::Start, PointState::Made)
+        }),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Old ones are let go of, and remembered as let go of.
+    assert_eq!(store.drop_restore_points(&with_copy.id, 1).unwrap(), 2);
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 1);
+    assert_eq!(store.drop_restore_points(&with_copy.id, 0).unwrap(), 0);
+    assert_eq!(store.restore_dropped(&with_copy.id).unwrap(), 1);
+
+    // The restore that can be undone is kept apart from the rest of the thread.
+    let partial = relay_agents::model::ThreadRestore {
+        turn: 2,
+        at: 1_750_000_000_400,
+        partial: true,
+    };
+    assert_eq!(
+        store
+            .set_thread_restore(&with_copy.id, Some(partial))
+            .unwrap()
+            .restore,
+        Some(partial)
+    );
+    let restore = relay_agents::model::ThreadRestore {
+        turn: 2,
+        at: 1_750_000_000_500,
+        partial: false,
+    };
+    let restored = store
+        .set_thread_restore(&with_copy.id, Some(restore))
+        .unwrap();
+    assert_eq!(restored.restore, Some(restore));
+    let mut renamed = restored.clone();
+    renamed.title = "Renamed".to_owned();
+    renamed.restore = None;
+    assert_eq!(store.save_thread(&renamed).unwrap().restore, Some(restore));
+    assert_eq!(
+        store
+            .set_thread_restore(&with_copy.id, None)
+            .unwrap()
+            .restore,
+        None
+    );
+    store
+        .set_thread_restore(&with_copy.id, Some(restore))
+        .unwrap();
+
+    // Deleting the copy lets go of its points and of the restore.
+    let marked = store.set_worktree_removed(&with_copy.id).unwrap();
+    assert!(marked.worktree.unwrap().removed);
+    assert_eq!(marked.restore, None);
+    assert!(store.restore_points(&with_copy.id).unwrap().is_empty());
+
+    // Removing a thread removes its points.
+    let other = store
+        .create_thread_in(new_thread(&project_id, Agent::Codex, "Other"), &copy)
+        .unwrap();
+    store
+        .save_restore_point(&RestorePoint {
+            thread_id: other.id.clone(),
+            ..point(1, PointKind::Start, PointState::Made)
+        })
+        .unwrap();
+    store.remove_thread(&other.id).unwrap();
+    let left: i64 = rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM restore_points", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

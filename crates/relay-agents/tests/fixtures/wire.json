@@ -120,7 +120,20 @@
     "turn": 3,
     "createdAt": 1750000001000,
     "updatedAt": 1750000009000,
-    "notForPhones": true
+    "notForPhones": true,
+    "backgroundCommands": 2,
+    "continueAt": 1750000020000,
+    "worktree": {
+      "path": "/Users/me/Relay Worktrees/relay/refactor-store",
+      "branch": "relay/refactor-store",
+      "base": "0123456789abcdef0123456789abcdef01234567",
+      "removed": true
+    },
+    "restore": {
+      "turn": 2,
+      "at": 1750000008000,
+      "partial": true
+    }
   },
   "threadMinimal": {
     "id": "55555555666666667777777788888888",
@@ -665,7 +678,20 @@
         "turn": 3,
         "createdAt": 1750000001000,
         "updatedAt": 1750000009000,
-        "notForPhones": true
+        "notForPhones": true,
+        "backgroundCommands": 2,
+        "continueAt": 1750000020000,
+        "worktree": {
+          "path": "/Users/me/Relay Worktrees/relay/refactor-store",
+          "branch": "relay/refactor-store",
+          "base": "0123456789abcdef0123456789abcdef01234567",
+          "removed": true
+        },
+        "restore": {
+          "turn": 2,
+          "at": 1750000008000,
+          "partial": true
+        }
       }
     },
     {
@@ -825,7 +851,20 @@
         "turn": 3,
         "createdAt": 1750000001000,
         "updatedAt": 1750000009000,
-        "notForPhones": true
+        "notForPhones": true,
+        "backgroundCommands": 2,
+        "continueAt": 1750000020000,
+        "worktree": {
+          "path": "/Users/me/Relay Worktrees/relay/refactor-store",
+          "branch": "relay/refactor-store",
+          "base": "0123456789abcdef0123456789abcdef01234567",
+          "removed": true
+        },
+        "restore": {
+          "turn": 2,
+          "at": 1750000008000,
+          "partial": true
+        }
       }
     },
     {
@@ -1193,7 +1232,20 @@
       "turn": 3,
       "createdAt": 1750000001000,
       "updatedAt": 1750000009000,
-      "notForPhones": true
+      "notForPhones": true,
+      "backgroundCommands": 2,
+      "continueAt": 1750000020000,
+      "worktree": {
+        "path": "/Users/me/Relay Worktrees/relay/refactor-store",
+        "branch": "relay/refactor-store",
+        "base": "0123456789abcdef0123456789abcdef01234567",
+        "removed": true
+      },
+      "restore": {
+        "turn": 2,
+        "at": 1750000008000,
+        "partial": true
+      }
     },
     "items": [
       {

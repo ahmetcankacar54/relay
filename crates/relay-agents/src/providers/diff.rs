@@ -17,10 +17,12 @@ enum DiffOp {
     Insert(usize),
 }
 
-/// Builds a unified diff [`FileDiff`] from optional `old_text` and `new_text`.
-pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: &str) -> FileDiff {
+/// Builds a unified diff [`FileDiff`] from `old_text` and `new_text`. `None` on a side stands for
+/// no file there (`/dev/null`: the file is made, or deleted); `Some("")` is a file that is there
+/// and empty, so filling an empty file, or emptying one, keeps the file on both sides.
+pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> FileDiff {
     let old_lines: Vec<&str> = old_text.unwrap_or_default().lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.unwrap_or_default().lines().collect();
 
     if old_lines == new_lines {
         return FileDiff {
@@ -28,12 +30,17 @@ pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: &str) -> Fi
             patch: String::new(),
             added: 0,
             removed: 0,
+            exact: false,
         };
     }
 
     if old_lines.is_empty() {
+        let old_header = match old_text {
+            Some(_) => format!("a/{path}"),
+            None => "/dev/null".to_owned(),
+        };
         let mut patch = format!(
-            "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            "--- {old_header}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
             new_lines.len()
         );
         for line in &new_lines {
@@ -46,12 +53,17 @@ pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: &str) -> Fi
             patch,
             added: u32::try_from(new_lines.len()).unwrap_or(u32::MAX),
             removed: 0,
+            exact: false,
         };
     }
 
     if new_lines.is_empty() {
+        let new_header = match new_text {
+            Some(_) => format!("b/{path}"),
+            None => "/dev/null".to_owned(),
+        };
         let mut patch = format!(
-            "--- a/{path}\n+++ /dev/null\n@@ -1,{} +0,0 @@\n",
+            "--- a/{path}\n+++ {new_header}\n@@ -1,{} +0,0 @@\n",
             old_lines.len()
         );
         for line in &old_lines {
@@ -64,6 +76,7 @@ pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: &str) -> Fi
             patch,
             added: 0,
             removed: u32::try_from(old_lines.len()).unwrap_or(u32::MAX),
+            exact: false,
         };
     }
 
@@ -84,7 +97,25 @@ pub fn build_file_diff(path: &str, old_text: Option<&str>, new_text: &str) -> Fi
         patch,
         added,
         removed,
+        exact: false,
     }
+}
+
+/// The diff of a file that is made (`old_text` is `None`) or deleted (`new_text` is `None`), from
+/// its whole text: [`build_file_diff`], with a last line that has no line break marked as git
+/// marks it. `exact`, unless reversing it could not give the file back: an empty file has no lines
+/// to show, `\r\n` line breaks are not kept, and a path with a control character breaks the header.
+pub fn whole_file_diff(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> FileDiff {
+    let text = old_text.or(new_text).unwrap_or_default();
+    let mut diff = build_file_diff(path, old_text, new_text);
+    if !diff.patch.is_empty() && !text.ends_with('\n') {
+        diff.patch.push_str(NO_NEWLINE_MARK);
+    }
+    diff.exact = (old_text.is_none() || new_text.is_none())
+        && !diff.patch.is_empty()
+        && !text.contains("\r\n")
+        && !path.contains(char::is_control);
+    diff
 }
 
 fn diff_lines<T: PartialEq>(old: &[T], new: &[T]) -> Vec<DiffOp> {
@@ -400,6 +431,7 @@ pub fn exact_file_diff(
         patch,
         added,
         removed,
+        exact: false,
     }
 }
 
@@ -600,28 +632,77 @@ mod tests {
 
     #[test]
     fn build_file_diff_handles_add_delete_modify_and_unchanged() {
-        let added = build_file_diff("new.rs", None, "fn main() {}\nprintln!();\n");
+        let added = build_file_diff("new.rs", None, Some("fn main() {}\nprintln!();\n"));
         assert_eq!(added.path, "new.rs");
         assert_eq!(added.added, 2);
         assert_eq!(added.removed, 0);
         assert!(added.patch.contains("--- /dev/null\n+++ b/new.rs\n"));
         assert!(added.patch.contains("+fn main() {}\n"));
 
-        let deleted = build_file_diff("old.rs", Some("a\nb\n"), "");
+        let deleted = build_file_diff("old.rs", Some("a\nb\n"), None);
         assert_eq!(deleted.added, 0);
         assert_eq!(deleted.removed, 2);
         assert!(deleted.patch.contains("--- a/old.rs\n+++ /dev/null\n"));
         assert!(deleted.patch.contains("-a\n-b\n"));
 
-        let modified = build_file_diff("lib.rs", Some("a\nb\nc\n"), "a\nB1\nB2\nc\n");
+        let modified = build_file_diff("lib.rs", Some("a\nb\nc\n"), Some("a\nB1\nB2\nc\n"));
         assert_eq!(modified.added, 2);
         assert_eq!(modified.removed, 1);
         assert!(modified.patch.contains("--- a/lib.rs\n+++ b/lib.rs\n"));
         assert!(modified.patch.contains(" a\n-b\n+B1\n+B2\n c\n"));
 
-        let same = build_file_diff("same.rs", Some("x\ny\n"), "x\ny\n");
+        let same = build_file_diff("same.rs", Some("x\ny\n"), Some("x\ny\n"));
         assert_eq!(same.added, 0);
         assert_eq!(same.removed, 0);
         assert!(same.patch.is_empty());
+    }
+
+    #[test]
+    fn an_empty_file_that_is_there_is_not_a_file_that_is_not() {
+        // Filling an empty file keeps it on the old side: reversed, it is emptied, not deleted.
+        let filled = build_file_diff("notes.txt", Some(""), Some("one\ntwo\n"));
+        assert_eq!(
+            filled.patch,
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+        );
+        assert_eq!((filled.added, filled.removed), (2, 0));
+        // Emptying one keeps it on the new side.
+        let emptied = build_file_diff("notes.txt", Some("one\n"), Some(""));
+        assert_eq!(
+            emptied.patch,
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +0,0 @@\n-one\n"
+        );
+        // A file that was not there, and one that is gone, are `/dev/null`.
+        assert!(
+            build_file_diff("notes.txt", None, Some("one\n"))
+                .patch
+                .starts_with("--- /dev/null\n+++ b/notes.txt\n")
+        );
+        assert!(
+            build_file_diff("notes.txt", Some("one\n"), None)
+                .patch
+                .starts_with("--- a/notes.txt\n+++ /dev/null\n")
+        );
+    }
+
+    #[test]
+    fn a_made_or_deleted_file_is_exact_only_when_its_text_is_kept_whole() {
+        let made = whole_file_diff("a.txt", None, Some("one\ntwo"));
+        assert_eq!(
+            made.patch,
+            "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"
+        );
+        assert!(made.exact);
+        let deleted = whole_file_diff("a.txt", Some("one\n"), None);
+        assert_eq!(
+            deleted.patch,
+            "--- a/a.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-one\n"
+        );
+        assert!(deleted.exact);
+        assert!(!whole_file_diff("a.txt", None, Some("")).exact);
+        assert!(!whole_file_diff("a.txt", None, Some("one\r\n")).exact);
+        assert!(!whole_file_diff("a\nb", None, Some("one\n")).exact);
+        // A file that stays was not made.
+        assert!(!whole_file_diff("a.txt", Some(""), Some("one\n")).exact);
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,15 +19,16 @@ use crate::delegate::{is_effort, is_model, is_session_id};
 use crate::env::Env;
 use crate::external;
 use crate::model::{
-    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities,
-    Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, LimitSource, LimitWindow,
-    Limits, MAX_OUTPUT, MAX_TEXT, Model, NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage,
+    AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, BackgroundCommand,
+    Capabilities, Enforcer, Failure, FailureClass, FileDiff, ItemKind, ItemStatus, LimitSource,
+    LimitWindow, Limits, MAX_OUTPUT, MAX_TEXT, Model, NoticeLevel, PlanEntry, PlanStatus, ToolKind,
+    TurnUsage,
 };
 use crate::provider::{
     ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider, ProviderEvent,
     Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
-use crate::providers::diff::{TextKind, exact_file_diff};
+use crate::providers::diff::{TextKind, exact_file_diff, whole_file_diff};
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError, stop_cuts_writes};
 use crate::providers::{HeldBytes, push_kept};
 
@@ -57,6 +58,14 @@ const FORGET_CLEAN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Ends the commands (Codex calls them background terminals) a thread started. Needs the
 /// experimental API.
 const CLEAN_METHOD: &str = "thread/backgroundTerminals/clean";
+/// Lists the commands a thread left running (`{ data: [{ itemId, processId, command, cwd, osPid,
+/// cpuPercent, rssKb }], nextCursor }`, probed live with codex-cli 0.167.0). Needs the
+/// experimental API.
+const LIST_METHOD: &str = "thread/backgroundTerminals/list";
+/// Longest wait for the list of a thread's commands, all its pages together.
+const LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The most pages of that list read, should the server never say there are no more.
+const LIST_PAGES: usize = 10;
 /// How long the app-server may sit idle with no running turns before being ended.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Polling interval inside the turn loop for non-blocking prompt answers and stop checks.
@@ -86,7 +95,15 @@ const TRANSPORT_ENDED_TEXT: &str = "Codex stopped unexpectedly before the turn f
 const SIGN_IN_REFUSED_MSG: &str = "Relay does not handle sign-in or credentials.";
 const NO_ALLOW_DECISION_TEXT: &str =
     "Codex asked for an approval that offered no way to allow it, so Relay declined it.";
-const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started. It ends when the other Codex sessions finish their turns.";
+/// The notice of a stopped turn whose commands could not be ended: the clean failed, and the
+/// server, which other sessions still use, was left running. The engine reads the thread's
+/// commands when the turn ends, so the header shows the command with its Stop once that read
+/// lists it. Its wording is the page's (`sessions.noticeStopLeftRunning`).
+const STOP_LEFT_RUNNING_TEXT: &str = "Codex may still be running a command this session started: Relay could not end it. Stop it from the session's header when it shows there.";
+/// Why `thread.stopCommands` did not end a thread's commands: the clean failed, and the server,
+/// which other sessions still use, was left running.
+pub const COMMANDS_NOT_ENDED_TEXT: &str =
+    "Relay could not end the commands this session left running in Codex.";
 const ANSWER_NOT_DELIVERED_TEXT: &str =
     "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.";
 const FILE_CHANGE_NOT_SHOWN_TEXT: &str = "Codex asked to change files in a way Relay cannot show in full, so Relay refused it without asking.";
@@ -138,9 +155,6 @@ enum Cleaned {
 #[derive(Default)]
 struct RunningTurns {
     count: usize,
-    /// Set when a clean could not be done while other turns ran: the server is closed (which
-    /// ends its commands) when the last of them ends.
-    close_when_done: bool,
 }
 
 struct SessionInner {
@@ -148,6 +162,14 @@ struct SessionInner {
     loaded_threads: Mutex<HashSet<String>>,
     turns: Arc<TurnRegistry>,
     running: Mutex<RunningTurns>,
+    /// By thread, how many commands it left running on this server as last listed completely
+    /// (0 once a clean of them was done). A thread not here was never listed.
+    commands_read: Mutex<HashMap<String, usize>>,
+    /// Removed threads whose commands are not known to be ended yet
+    /// ([`CodexProvider::end_removed`]).
+    to_end: Mutex<HashSet<String>>,
+    /// The server does not know [`LIST_METHOD`], so it can never list a thread's commands.
+    cannot_list: AtomicBool,
 }
 
 /// The turn registered for each thread of one server: at most one, from before its `turn/start`
@@ -218,6 +240,38 @@ impl SessionInner {
 
     fn running(&self) -> std::sync::MutexGuard<'_, RunningTurns> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn to_end(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.to_end.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Thread `id` has `count` commands left running on this server, as listed or cleaned now.
+    fn commands_were(&self, id: &str, count: usize) {
+        self.commands_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), count);
+    }
+
+    /// Whether work of another thread than `thread_id` may still go on on this server: a turn
+    /// beyond the caller's `own`, or a thread it holds that left commands running as last listed
+    /// (one never listed may have some). A removed thread whose commands are to end is no work.
+    fn others_busy(&self, thread_id: &str, own: usize) -> bool {
+        if self.running().count > own {
+            return true;
+        }
+        let loaded = self
+            .loaded_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let to_end = self.to_end().clone();
+        let read = self.commands_read.lock().unwrap_or_else(|e| e.into_inner());
+        loaded
+            .iter()
+            .filter(|id| id.as_str() != thread_id && !to_end.contains(*id))
+            .any(|id| read.get(id).is_none_or(|count| *count > 0))
     }
 }
 
@@ -352,7 +406,18 @@ impl ServerSession {
         wait: Duration,
         stopped: impl Fn() -> bool,
     ) -> Result<(TurnInbox, TurnRegistration), Unregistered> {
-        self.inner.turns.register(thread_id, wait, stopped)
+        let registered = self.inner.turns.register(thread_id, wait, stopped);
+        if registered.is_ok() {
+            // The turn may leave commands running: what was last listed of them says nothing now.
+            self.inner
+                .commands_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(thread_id);
+            // A removed session brought back to Relay keeps what it runs from now on.
+            self.inner.to_end().remove(thread_id);
+        }
+        registered
     }
 }
 
@@ -364,10 +429,6 @@ impl Drop for ServerSession {
 
 struct ProviderState {
     server: Option<Arc<ServerSession>>,
-    /// Servers taken out of use after a failed clean while other turns still ran on them
-    /// ([`CodexProvider::close_or_defer`]): each is closed when its last turn ends, and until
-    /// then forget and shutdown still find it.
-    detached: Vec<Arc<ServerSession>>,
     active_ops: usize,
     idle_since: Option<Instant>,
     shutting_down: bool,
@@ -594,9 +655,6 @@ impl ProviderShared {
     fn clear_server_if_same(&self, target: &Arc<SessionInner>) {
         let removed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .detached
-                .retain(|server| !Arc::ptr_eq(&server.inner, target));
             let matches = state
                 .server
                 .as_ref()
@@ -652,14 +710,8 @@ impl Drop for ActiveOpGuard {
             }
         }
         if let Some(server) = self.turn_on.take() {
-            let close = {
-                let mut running = server.inner.running();
-                running.count = running.count.saturating_sub(1);
-                running.count == 0 && running.close_when_done
-            };
-            if close {
-                server.close();
-            }
+            let mut running = server.inner.running();
+            running.count = running.count.saturating_sub(1);
         }
     }
 }
@@ -694,7 +746,6 @@ impl CodexProvider {
             shared: Arc::new(ProviderShared {
                 state: Mutex::new(ProviderState {
                     server: None,
-                    detached: Vec::new(),
                     active_ops: 0,
                     idle_since: None,
                     shutting_down: false,
@@ -810,6 +861,9 @@ impl CodexProvider {
             loaded_threads: Mutex::new(HashSet::new()),
             turns: Arc::default(),
             running: Mutex::new(RunningTurns::default()),
+            commands_read: Mutex::new(HashMap::new()),
+            to_end: Mutex::default(),
+            cannot_list: AtomicBool::new(false),
         });
 
         let dispatch_inner = Arc::clone(&inner);
@@ -861,7 +915,10 @@ impl CodexProvider {
                 return Cleaned::Failed;
             };
             match answer.recv_timeout(left.min(LOOP_POLL)) {
-                Ok(Ok(_)) => return Cleaned::Done,
+                Ok(Ok(_)) => {
+                    server.inner.commands_were(thread_id, 0);
+                    return Cleaned::Done;
+                }
                 Ok(Err(RpcError::Closed(_) | RpcError::Io(_))) if server.inner.rpc.is_closed() => {
                     return Cleaned::ServerGone;
                 }
@@ -871,19 +928,19 @@ impl CodexProvider {
         }
     }
 
-    /// After a clean failed: closes `server` now (which ends its commands) when no other turn
-    /// runs on it, else takes it out of use and has it closed when its last running turn ends.
-    /// `own` is how many of the turns counted on it are the caller's. Never ends another turn.
-    /// Whether it was closed now.
-    fn close_or_defer(&self, server: &Arc<ServerSession>, own: usize) -> bool {
-        let close_now = {
+    /// After a clean of thread `thread_id`'s commands failed: closes `server` now (which ends its
+    /// commands) only when no other work goes on on it: no turn beyond the caller's `own`, and no
+    /// other thread it holds with commands left running as last listed (or never listed). Else
+    /// the server, shared with other threads, is left as it is: never closed, never taken out of
+    /// use. Whether it was closed.
+    fn close_if_alone(&self, server: &Arc<ServerSession>, thread_id: &str, own: usize) -> bool {
+        {
+            // Under the state lock: a turn that starts on the server is counted before it runs.
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut running = server.inner.running();
-            let close_now = running.count <= own;
-            if !close_now {
-                running.close_when_done = true;
+            if server.inner.others_busy(thread_id, own) {
+                return false;
             }
-            // Out of use either way: a later turn starts a new server and resumes its thread.
+            // A later turn starts a new server and resumes its thread.
             if state
                 .server
                 .as_ref()
@@ -892,22 +949,9 @@ impl CodexProvider {
                 state.server = None;
                 state.idle_since = None;
             }
-            // Kept where forget and shutdown look until its last turn ends and closes it.
-            if !close_now
-                && !server.inner.rpc.is_closed()
-                && !state
-                    .detached
-                    .iter()
-                    .any(|known| Arc::ptr_eq(&known.inner, &server.inner))
-            {
-                state.detached.push(Arc::clone(server));
-            }
-            close_now
-        };
-        if close_now {
-            server.close();
         }
-        close_now
+        server.close();
+        true
     }
 
     /// Ends the commands a turn that was stopped left running in its thread, with the fallback
@@ -923,7 +967,7 @@ impl CodexProvider {
             Cleaned::Done => {}
             Cleaned::ServerGone => self.reset_server(server),
             Cleaned::Failed => {
-                if !self.close_or_defer(server, 1) {
+                if !self.close_if_alone(server, thread_id, 1) {
                     let key = "notice:stop-left-running".to_owned();
                     let notice = ItemKind::Notice {
                         level: NoticeLevel::Warning,
@@ -1077,6 +1121,89 @@ impl CodexProvider {
                     };
                 }
                 Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// The server that holds thread `native_id`, when one runs and is still open.
+    fn servers_holding(&self, native_id: &str) -> Vec<Arc<ServerSession>> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down {
+            return Vec::new();
+        }
+        state
+            .server
+            .iter()
+            .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
+            .map(Arc::clone)
+            .collect()
+    }
+
+    /// Ends the commands thread `native_id` left running on the server that holds it. Where the
+    /// clean cannot be done, the server is closed (which ends its commands) only when no other
+    /// work goes on on it ([`Self::close_if_alone`]); otherwise the commands are not ended
+    /// (`Err`).
+    fn end_commands(&self, native_id: &str) -> Result<(), ()> {
+        let held: Vec<(Arc<ServerSession>, ActiveOpGuard)> = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return Ok(());
+            }
+            // Without a server, or on one that never held the thread, nothing of it runs.
+            let servers: Vec<Arc<ServerSession>> = state
+                .server
+                .iter()
+                .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
+                .map(Arc::clone)
+                .collect();
+            servers
+                .into_iter()
+                .map(|server| {
+                    let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
+                    (server, guard)
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
+        let mut ended = Ok(());
+        for (server, _op_guard) in held {
+            match self.clean_terminals(&server, native_id, deadline) {
+                Cleaned::Done => {}
+                Cleaned::ServerGone => self.reset_server(&server),
+                Cleaned::Failed => {
+                    if !self.close_if_alone(&server, native_id, 0) {
+                        ended = Err(());
+                    }
+                }
+            }
+        }
+        ended
+    }
+
+    /// Ends the commands of the removed threads that still wait for it on the running server. Where
+    /// a clean fails, the server is closed when no other work goes on on it, else the thread waits
+    /// for the next call: when a turn ends, and when the engine reads a thread's commands.
+    fn end_removed(&self) {
+        let server = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.server.clone()
+        };
+        let Some(server) = server else {
+            return;
+        };
+        let waiting = server.inner.to_end().clone();
+        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
+        for native_id in waiting {
+            match self.clean_terminals(&server, &native_id, deadline) {
+                Cleaned::Done => {
+                    server.inner.to_end().remove(&native_id);
+                }
+                Cleaned::ServerGone => return self.reset_server(&server),
+                Cleaned::Failed => {
+                    if self.close_if_alone(&server, &native_id, 0) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1268,7 +1395,15 @@ impl Provider for CodexProvider {
         let found = self.browse(LIST_FAILED_TEXT, |call| {
             codex_app::find_thread(call, native_id, folder)
         })?;
-        Ok(external::of_folder(found.into_iter().collect(), folder, now_ms()).pop())
+        let Some((listed, created_at)) = found else {
+            return Ok(None);
+        };
+        Ok(external::of_folder(vec![listed], folder, now_ms())
+            .pop()
+            .map(|session| ExternalSession {
+                created_at,
+                ..session
+            }))
     }
 
     fn external_messages(
@@ -1349,6 +1484,8 @@ impl Provider for CodexProvider {
         if stop.is_set() {
             return TurnEnd::Interrupted;
         }
+        // Dropped last, once the turn no longer counts as running on its server.
+        let _removed = EndRemoved(self);
         // Every write this turn makes to the app server stops waiting at Stop.
         let _writes = stop_cuts_writes(stop);
 
@@ -1571,41 +1708,45 @@ impl Provider for CodexProvider {
         ending.end
     }
 
-    /// Ends the commands a removed thread left running, so nothing it started outlives it: on the
-    /// running server and on every server taken out of use whose turns still run.
+    /// Ends the commands a removed thread left running, so nothing it started outlives it. When
+    /// they cannot be ended now because other work goes on on the server, they are tried again
+    /// when a turn ends there and whenever a thread's commands are read
+    /// ([`CodexProvider::end_removed`]).
     fn forget_thread(&self, native_id: &str) {
-        let held: Vec<(Arc<ServerSession>, ActiveOpGuard)> = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutting_down {
-                return;
-            }
-            state.detached.retain(|s| !s.inner.rpc.is_closed());
-            // Without a server, or on one that never held the thread, nothing of it runs.
-            let servers: Vec<Arc<ServerSession>> = state
-                .server
-                .iter()
-                .chain(state.detached.iter())
-                .filter(|s| !s.inner.rpc.is_closed() && s.inner.is_thread_loaded(native_id))
-                .map(Arc::clone)
-                .collect();
-            servers
-                .into_iter()
-                .map(|server| {
-                    let guard = ActiveOpGuard::new(&self.shared, &mut state, &server, false);
-                    (server, guard)
-                })
-                .collect()
-        };
-        let deadline = Instant::now() + self.interrupt_timeout.min(FORGET_CLEAN_TIMEOUT);
-        for (server, _op_guard) in held {
-            match self.clean_terminals(&server, native_id, deadline) {
-                Cleaned::Done => {}
-                Cleaned::ServerGone => self.reset_server(&server),
-                Cleaned::Failed => {
-                    self.close_or_defer(&server, 0);
-                }
-            }
+        for server in self.servers_holding(native_id) {
+            server.inner.to_end().insert(native_id.to_owned());
         }
+        self.end_removed();
+    }
+
+    /// The commands thread `native_id` left running on the server that holds it. Asking is not
+    /// counted as use of a server: the idle limit still closes it, which ends its commands, as
+    /// before. `None` when the server could not list them completely (it refuses the request, or
+    /// does not answer every page within [`LIST_TIMEOUT`]); none from a server that does not know
+    /// the method; without a server that holds the thread, nothing of it runs. Removed threads
+    /// whose commands could not be ended are tried again here.
+    fn background_commands(&self, native_id: &str) -> Option<Vec<BackgroundCommand>> {
+        let servers = self.servers_holding(native_id);
+        let deadline = Instant::now() + LIST_TIMEOUT;
+        let listed = servers
+            .iter()
+            .map(|server| list_terminals(server, native_id, deadline))
+            .collect::<Option<Vec<_>>>();
+        self.end_removed();
+        listed.map(|lists| lists.into_iter().flatten().collect())
+    }
+
+    /// Codex keeps the commands a turn started running on its server between turns.
+    fn reports_background_commands(&self) -> bool {
+        true
+    }
+
+    /// Ends the commands thread `native_id` left running, as the removal of the thread does. When
+    /// the clean fails and other sessions still work on the server, the commands are left and
+    /// [`COMMANDS_NOT_ENDED_TEXT`] says so.
+    fn stop_commands(&self, native_id: &str) -> Result<(), String> {
+        self.end_commands(native_id)
+            .map_err(|()| COMMANDS_NOT_ENDED_TEXT.to_owned())
     }
 
     fn shutdown(&self) {
@@ -1614,11 +1755,8 @@ impl Provider for CodexProvider {
             state.shutting_down = true;
             state.idle_since = None;
             self.shared.cv.notify_all();
-            let mut servers: Vec<Arc<ServerSession>> = state.detached.drain(..).collect();
-            servers.extend(state.server.take());
-            servers
+            state.server.take().into_iter().collect()
         };
-        // A server taken out of use ends now too, with the turns that still ran on it.
         for server in servers {
             server.close();
         }
@@ -1790,6 +1928,83 @@ fn respond_cancelled(rpc: &RpcClient, id: Value, method: &str) {
 struct TurnEnding {
     end: TurnEnd,
     clean_by: Option<Instant>,
+}
+
+/// Ends the commands of removed threads ([`CodexProvider::end_removed`]) when dropped.
+struct EndRemoved<'a>(&'a CodexProvider);
+
+impl Drop for EndRemoved<'_> {
+    fn drop(&mut self) {
+        self.0.end_removed();
+    }
+}
+
+/// Whether `err` says that the server has no method `method`: JSON-RPC's own code, or Codex's
+/// answer to a request it cannot read (code -32600, "Invalid request: unknown variant `<method>`,
+/// expected one of ...").
+fn unknown_method(err: &RpcError, method: &str) -> bool {
+    matches!(err, RpcError::Server { code, message, .. }
+        if *code == -32601 || message.contains(&format!("unknown variant `{method}`")))
+}
+
+/// The commands thread `thread_id` left running on `server`, all pages of them, asked until
+/// `deadline`; kept on the server as last listed. `None` when the server refuses the request,
+/// closes or does not answer in time, on any page: only a complete listing counts. A server that
+/// does not know the method is not asked again: it lists none.
+fn list_terminals(
+    server: &Arc<ServerSession>,
+    thread_id: &str,
+    deadline: Instant,
+) -> Option<Vec<BackgroundCommand>> {
+    if server.inner.cannot_list.load(Ordering::Relaxed) {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cursor = Value::Null;
+    let mut complete = false;
+    for _ in 0..LIST_PAGES {
+        let mut params = json!({ "threadId": thread_id });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let answer = request_in_background(&server.inner, LIST_METHOD, params, left);
+        let result = match answer.recv_timeout(left) {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) if unknown_method(&err, LIST_METHOD) => {
+                server.inner.cannot_list.store(true, Ordering::Relaxed);
+                return Some(Vec::new());
+            }
+            _ => return None,
+        };
+        out.extend(
+            result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|terminal| BackgroundCommand {
+                    command: terminal["command"]
+                        .as_str()
+                        .map(one_line)
+                        .unwrap_or_default(),
+                    cwd: terminal["cwd"].as_str().unwrap_or_default().to_owned(),
+                }),
+        );
+        cursor = result["nextCursor"].clone();
+        if cursor.is_null() {
+            complete = true;
+            break;
+        }
+    }
+    // A server that never says there are no more pages gave an incomplete list.
+    if !complete {
+        return None;
+    }
+    server.inner.commands_were(thread_id, out.len());
+    Some(out)
 }
 
 /// Sends `method` from a thread of its own, so a write to a server that stopped reading never
@@ -2554,16 +2769,31 @@ impl TurnState {
                 let mut paths = Vec::new();
                 for change in item["changes"].as_array().into_iter().flatten() {
                     let path = change["path"].as_str().unwrap_or_default().to_owned();
-                    let patch = change["diff"].as_str().unwrap_or_default().to_owned();
-                    let (added, removed) = count_diff_lines(&patch);
+                    let text = change["diff"].as_str().unwrap_or_default();
                     if !path.is_empty() {
                         paths.push(path.clone());
                     }
-                    diffs.push(FileDiff {
-                        path,
-                        patch,
-                        added,
-                        removed,
+                    let kind = &change["kind"];
+                    diffs.push(match kind["type"].as_str() {
+                        // A new or deleted file comes as its whole text.
+                        Some("add") => whole_file_diff(&path, None, Some(text)),
+                        Some("delete") => whole_file_diff(&path, Some(text), None),
+                        known => {
+                            let (added, removed) = count_diff_lines(text);
+                            // A moved file is not given back by its patch, and a patch that is
+                            // not a whole one of this file cannot be reversed.
+                            let moved = kind["move_path"].as_str().is_some_and(|p| !p.is_empty());
+                            let exact = known == Some("update")
+                                && !moved
+                                && patch_of_file(text, &path, &Value::Null);
+                            FileDiff {
+                                path,
+                                patch: text.to_owned(),
+                                added,
+                                removed,
+                                exact,
+                            }
+                        }
                     });
                 }
                 // An approval waiting for this item is withdrawn when the item ends or its
@@ -3224,6 +3454,7 @@ fn approval_changes(changes: &Value) -> Option<(Vec<String>, Vec<FileDiff>)> {
                     patch: text.to_owned(),
                     added,
                     removed,
+                    exact: false,
                 }
             }
             _ => return None,

@@ -1715,6 +1715,23 @@ function changesScript(initialState: Thread["state"]) {
         },
       ]);
     },
+    /** t1, idle, with its last restore as given (absent: none). */
+    restore(restore?: Thread["restore"]) {
+      seq += 1;
+      script.push([
+        {
+          epoch: "e1",
+          seq,
+          prev: seq - 1,
+          op: "thread-upsert",
+          thread: makeThread("t1", "p1", {
+            state: "idle",
+            turn: 1,
+            ...(restore ? { restore } : {}),
+          }),
+        },
+      ]);
+    },
     edit(id: string) {
       seq += 1;
       script.push([
@@ -1864,6 +1881,138 @@ test("changes: while a turn runs, completed edit steps refetch at most once ever
     assert.equal(run.changeCalls(), 5);
     assert.equal(time.pending(), 0);
     await flush();
+  } finally {
+    store.dispose();
+  }
+});
+
+test("changes: a restore appearing, changing or going reads open Changes again, marks closed ones stale, and drops an answer from before it", async () => {
+  const run = changesScript("idle");
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  await store.start();
+  try {
+    await store.openThread("t1");
+    store.setChangesOpen("t1", true);
+    await flush();
+    assert.equal(run.changeCalls(), 1);
+    assert.equal(
+      store.getSnapshot().changes.t1?.result?.files[0].path,
+      "answer-1.ts",
+    );
+
+    // A restore appears: read again at once, and the answer from before is not current meanwhile.
+    run.restore({ turn: 1, at: 5_000 });
+    assert.equal(run.changeCalls(), 2, "a restore reads again");
+    const waiting = store.getSnapshot().changes.t1;
+    assert.equal(waiting?.status, "loading");
+    assert.equal(waiting?.stale, true);
+    await flush();
+    const after = store.getSnapshot().changes.t1;
+    assert.equal(after?.status, "ready");
+    assert.equal(after?.stale, undefined);
+    assert.equal(after?.result?.files[0].path, "answer-2.ts");
+
+    // The same restore sent again changes nothing; a part-way one is a change.
+    run.restore({ turn: 1, at: 5_000 });
+    assert.equal(run.changeCalls(), 2);
+    run.restore({ turn: 1, at: 5_000, partial: true });
+    assert.equal(run.changeCalls(), 3);
+    await flush();
+
+    // Closed: the restore going marks the answer stale and asks nothing; opening reads again.
+    store.setChangesOpen("t1", false);
+    run.restore(undefined);
+    await flush();
+    assert.equal(run.changeCalls(), 3);
+    assert.equal(store.getSnapshot().changes.t1?.stale, true);
+    assert.equal(store.getSnapshot().changes.t1?.status, "ready");
+    store.setChangesOpen("t1", true);
+    assert.equal(run.changeCalls(), 4);
+    assert.equal(store.getSnapshot().changes.t1?.stale, true);
+    await flush();
+    assert.equal(store.getSnapshot().changes.t1?.stale, undefined);
+
+    // An answer on its way when a restore comes is from before it: dropped, and read again.
+    const answers: Array<
+      (value: SessionsMethods["changes.get"]["result"]) => void
+    > = [];
+    run.script.on(
+      "changes.get",
+      () =>
+        new Promise<SessionsMethods["changes.get"]["result"]>((resolve) => {
+          answers.push(resolve);
+        }),
+    );
+    void store.loadChanges("t1").catch(() => {});
+    assert.equal(run.changeCalls(), 5);
+    run.restore({ turn: 1, at: 9_000 });
+    assert.equal(run.changeCalls(), 6);
+    answers[0]!(sampleChanges("before-restore.ts"));
+    await flush();
+    assert.equal(store.getSnapshot().changes.t1?.stale, true);
+    assert.equal(
+      store.getSnapshot().changes.t1?.result?.files[0].path,
+      "answer-4.ts",
+      "the answer from before the restore is not taken",
+    );
+    answers[1]!(sampleChanges("after-restore.ts"));
+    await flush();
+    assert.equal(store.getSnapshot().changes.t1?.stale, undefined);
+    assert.equal(
+      store.getSnapshot().changes.t1?.result?.files[0].path,
+      "after-restore.ts",
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("changes: restore.apply that succeeds or stops part way reads open Changes again; another refusal does not", async () => {
+  const run = changesScript("idle");
+  const store = createSessionsStore(run.script.client, {
+    clock: fakeClock().clock,
+  });
+  await store.start();
+  const partWay =
+    "Relay could not put everything back. Undo the restore to go back.";
+  let answer: "ok" | "partial" | "changed" = "ok";
+  run.script.on("restore.apply", () => {
+    if (answer === "partial") throw new SessionsError("internal", partWay);
+    if (answer === "changed") {
+      throw new SessionsError(
+        "invalid",
+        "The working copy changed since you looked. Check it again.",
+      );
+    }
+    return { thread: makeThread("t1", "p1", { turn: 1 }) };
+  });
+  try {
+    await store.openThread("t1");
+    store.setChangesOpen("t1", true);
+    await flush();
+    assert.equal(run.changeCalls(), 1);
+
+    await store.applyRestore("t1", "f-1", 1);
+    assert.equal(run.changeCalls(), 2, "a restore reads again");
+    await flush();
+
+    answer = "partial";
+    await assert.rejects(store.applyRestore("t1", "f-2"), /could not put/);
+    assert.equal(run.changeCalls(), 3, "a part-way restore reads again");
+    await flush();
+
+    answer = "changed";
+    await assert.rejects(store.applyRestore("t1", "f-3", 1), /changed since/);
+    assert.equal(run.changeCalls(), 3, "nothing was touched: nothing read");
+
+    // With the panel closed, a restore marks the answer stale instead.
+    answer = "ok";
+    store.setChangesOpen("t1", false);
+    await store.applyRestore("t1", "f-4", 1);
+    assert.equal(run.changeCalls(), 3);
+    assert.equal(store.getSnapshot().changes.t1?.stale, true);
   } finally {
     store.dispose();
   }

@@ -76,9 +76,7 @@ impl Engine {
             let stop_grace = core.stop_grace;
             for tid in &thread_ids {
                 core.removing.insert(tid.clone());
-                if let Some(pos) = core.wait_queue.iter().position(|id| id == tid) {
-                    core.wait_queue.remove(pos);
-                }
+                core.unwait(tid);
                 if let Some(active) = core.running.get_mut(tid) {
                     active.stop.set();
                     active.pending_approvals.clear();

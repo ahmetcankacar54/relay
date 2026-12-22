@@ -16,11 +16,12 @@ use crate::store::{EndedTurn, StartedTurn, Store, StoreError, TurnEnding};
 
 use super::events::LiveItem;
 use super::messages::{
-    full_started, halt_full, left_queue, needs_full_confirmation, take_next_allowed_queued_message,
+    HELD_RESUMER_TEXT, confirmation_lost, full_started, halt_full, hold_queued_message, left_queue,
+    needs_full_confirmation, peek_next_allowed_queued_message, take_next_allowed_queued_message,
 };
 use super::threads::load_visible_thread;
 use super::{
-    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT,
+    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT, Worker,
     map_store_err, same_provider,
 };
 
@@ -57,6 +58,9 @@ pub(super) struct TurnLaunch {
     token: u64,
     request: TurnRequest,
     stop: Stop,
+    /// The thread had a restore that could be undone until this turn started: its recovery
+    /// point goes before the turn's start point is made.
+    ends_undo: bool,
 }
 
 impl Engine {
@@ -70,6 +74,10 @@ impl Engine {
         {
             let mut core = self.lock_core();
             let mut thread = load_visible_thread(&core, caller, thread_id)?;
+            // Stop also takes away a continuation the thread waited for.
+            if let Some(saved) = core.cancel_continuation(thread_id)? {
+                thread = saved;
+            }
 
             let stop_grace = core.stop_grace;
             if let Some(active) = core.running.get_mut(thread_id) {
@@ -81,8 +89,7 @@ impl Engine {
                     active.stop_deadline = Some(Instant::now() + stop_grace);
                 }
                 wake = true;
-            } else if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
-                core.wait_queue.remove(pos);
+            } else if core.unwait(thread_id).is_some() {
                 halt_full(&mut core, thread_id);
                 thread.state = ThreadState::Idle;
                 thread.updated_at = core.store()?.now();
@@ -233,7 +240,7 @@ impl Engine {
             let current = core.workers.get(&token).is_none_or(|worker| {
                 core.providers
                     .get(&active.thread.agent)
-                    .is_some_and(|now| same_provider(now, worker))
+                    .is_some_and(|now| same_provider(now, &worker.provider))
             });
             core.limits_turn_failed(&active.thread, failure, current);
         }
@@ -243,6 +250,23 @@ impl Engine {
         let mut launches = Vec::new();
         if core.shutting_down {
             return launches;
+        }
+
+        // What the turn left running in the background is read now, outside the lock. Until that
+        // read comes back, an agent that keeps commands between turns may still be writing in
+        // the thread's folder.
+        if !core.removing.contains(thread_id) {
+            let keeps_commands = core
+                .workers
+                .get(&token)
+                .map(|worker| &worker.provider)
+                .or_else(|| core.providers.get(&active.thread.agent))
+                .is_some_and(|provider| provider.reports_background_commands());
+            if keeps_commands {
+                core.commands.mark_unread(thread_id);
+            }
+            core.read_commands_soon(thread_id);
+            self.wake_timer();
         }
 
         // Rule 7: after a completed turn, this thread's next queued message runs automatically.
@@ -268,23 +292,61 @@ impl Engine {
                 if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
                     core.emit_thread_upsert(saved);
                 }
-                if !core.wait_queue.iter().any(|id| id == thread_id) {
-                    core.wait_queue.push_back(thread_id.to_owned());
-                }
+                core.wait_for_slot(thread_id, None, None);
             }
         }
 
-        // Start waiting threads oldest-first while slots remain free.
+        launches.extend(self.launch_waiting_locked(core));
+        launches
+    }
+
+    /// Starts waiting threads oldest-first while slots remain free. A thread whose commands
+    /// `thread.stopCommands` ends now keeps its place. Who asked for a thread's run is asked
+    /// again: a paired device that may no longer run its next message ([`resumer_lost`]) starts
+    /// nothing, and the message waits as a held one does. A continuation's run starts only the
+    /// message it runs, as it would have at its time.
+    pub(super) fn launch_waiting_locked(&self, core: &mut Core) -> Vec<TurnLaunch> {
+        let mut launches = Vec::new();
+        if core.shutting_down || core.store.is_none() {
+            return launches;
+        }
+        let mut kept = Vec::new();
         while core.running.len() < MAX_RUNNING {
-            let Some(next_tid) = core.wait_queue.pop_front() else {
+            let Some(waiting) = core.wait_queue.pop_front() else {
                 break;
             };
+            let next_tid = waiting.thread_id.clone();
             if core.removing.contains(&next_tid) || core.running.contains_key(&next_tid) {
+                continue;
+            }
+            if core.commands.ending(&next_tid) {
+                kept.push(waiting);
                 continue;
             }
             let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(&next_tid) else {
                 continue;
             };
+            if let Some(at) = waiting.continuation {
+                match self.launch_waiting_continuation(core, thread, at, waiting.by) {
+                    Ok(launch) => launches.extend(launch),
+                    Err(err) => core.continuation_failed(&next_tid, err),
+                }
+                continue;
+            }
+            if let Some(by) = &waiting.by
+                && let Ok(Some(next)) = resumer_lost(core, by, &thread)
+            {
+                let _ = hold_queued_message(core, &thread, &next, HELD_RESUMER_TEXT);
+                halt_full(core, &next_tid);
+                if thread.state == ThreadState::Queued {
+                    thread.state = ThreadState::Idle;
+                    thread.updated_at = core.store.as_ref().unwrap().now();
+                    if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
+                        core.emit_thread_upsert(saved);
+                    }
+                }
+                continue;
+            }
             match take_next_allowed_queued_message(core, &thread) {
                 Ok(Some(next_msg)) if !needs_full_confirmation(core, &next_msg) => {
                     if let Ok((_, Some(launch))) =
@@ -309,9 +371,37 @@ impl Engine {
                 Err(_) => {}
             }
         }
-
+        // The threads that keep their place go back to the front, in their order.
+        for waiting in kept.into_iter().rev() {
+            core.wait_queue.push_front(waiting);
+        }
         launches
     }
+}
+
+/// The waiting message of `thread` that `by` (who asked for its run) may no longer start, when
+/// that is so: `by` is a paired device that is not paired any more, may not see the thread now,
+/// or may not use the full access the message asks for. The desktop may always.
+fn resumer_lost(core: &Core, by: &Caller, thread: &Thread) -> Result<Option<Message>, EngineError> {
+    let Caller::Device { id } = by else {
+        return Ok(None);
+    };
+    let Some((next, held)) = peek_next_allowed_queued_message(core, thread)? else {
+        return Ok(None);
+    };
+    // What taking the message holds back or fails by itself (a phone's own message, one held for
+    // its sender, a full access confirmation that no longer counts), it says so with its own
+    // notice.
+    if held.is_some()
+        || next.device.as_deref() == Some(id.as_str())
+        || confirmation_lost(core, &next)
+    {
+        return Ok(None);
+    }
+    let lost = !core.device_allowed(by)
+        || !core.device_may_see(thread)?
+        || (next.options.access == AccessMode::Full && !core.policy.full_on_phone(id));
+    Ok(lost.then_some(next))
 }
 
 struct TurnSink {
@@ -379,6 +469,7 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
         token,
         request,
         stop,
+        ends_undo,
     } = launch;
     let thread_name = format!("relay-turn-{token}");
     let fallback_engine = engine.clone();
@@ -405,10 +496,34 @@ pub(super) fn spawn_turn(launch: TurnLaunch) {
             thread_id: thread_id.clone(),
             token,
         };
-        let end = provider.run_turn(&request, &sink, &stop);
+        // A thread with a live working copy gets a restore point before its agent runs and one
+        // after: in the copy's folder as checked when the turn started, outside the engine's lock.
+        // The end point is made once the agent's run returned; a command it left running in the
+        // background may still write in the copy after that.
+        let copy = request
+            .thread
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| !worktree.removed)
+            .then(|| (request.folder.clone(), request.thread.turn));
+        if let Some((folder, turn)) = &copy
+            && let Some(engine) = engine.upgrade()
+        {
+            engine.restore_point_at_start(&thread_id, token, *turn, folder, ends_undo);
+        }
+        // Stop pressed while the start point was made: the agent never runs.
+        let ran = copy.is_none() || !stop.is_set();
+        let end = if ran {
+            provider.run_turn(&request, &sink, &stop)
+        } else {
+            TurnEnd::Interrupted
+        };
         drop(request);
         guard.armed = None;
         if let Some(engine) = engine.upgrade() {
+            if ran && let Some((folder, turn)) = &copy {
+                engine.restore_point_at_end(&thread_id, token, *turn, folder);
+            }
             engine.finish_turn(&thread_id, token, end);
         }
     });
@@ -614,14 +729,17 @@ pub(super) fn start_turn_locked(
         .get(&thread.agent)
         .cloned()
         .ok_or(EngineError::NoProvider)?;
-    // The message starts now: a confirmation of full access it had is used up.
+    // The message starts now: a confirmation of full access it had is used up, and so is a
+    // continuation the thread waited for (the store takes it away with the start).
     full_started(core, &thread.id, &message.id);
+    core.continuations.remove(&thread.id);
 
     // The project's folder is resolved again: one that no longer leads where it led when the
     // project was added runs nothing, nor one that overlaps Relay's own data folder for a message
-    // a phone sent. The provider runs in the folder as resolved and checked here, never in the
-    // stored path, which a link changed meanwhile could lead elsewhere.
-    let folder = match core.checked_folder(&thread.project_id, message.device.is_some())? {
+    // a phone sent. A thread with a working copy runs in the copy, checked the same way, never in
+    // the project's folder. The provider runs in the folder as resolved and checked here, never
+    // in the stored path, which a link changed meanwhile could lead elsewhere.
+    let folder = match core.checked_thread_folder(&thread, message.device.is_some())? {
         Ok(folder) => folder,
         Err(why) => {
             let failure = Failure {
@@ -656,6 +774,8 @@ pub(super) fn start_turn_locked(
 
     let now = core.store()?.now();
     let before = thread.clone();
+    // The store takes the undo of the last restore away with the start.
+    let ends_undo = thread.restore.is_some();
     let is_first_turn = thread.turn == 0;
     thread.turn += 1;
     let mut fallback_titled = false;
@@ -743,7 +863,13 @@ pub(super) fn start_turn_locked(
     core.next_token += 1;
     let stop = Stop::new();
     // From here on the turn is launched: its worker counts as running until it has returned.
-    core.workers.insert(token, Arc::clone(&provider));
+    core.workers.insert(
+        token,
+        Worker {
+            provider: Arc::clone(&provider),
+            thread_id: saved_thread.id.clone(),
+        },
+    );
 
     core.running.insert(
         saved_thread.id.clone(),
@@ -786,6 +912,7 @@ pub(super) fn start_turn_locked(
         token,
         request,
         stop,
+        ends_undo,
     };
 
     Ok((started_msg, Some(launch)))

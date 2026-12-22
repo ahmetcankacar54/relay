@@ -44,10 +44,16 @@ import type {
   SearchMessage,
   SessionsMethods,
   Thread,
+  RestorePath,
+  RestorePreview,
+  ThreadRestore,
   ThreadState,
+  ThreadWorktree,
   ToolKind,
   TurnOptions,
   TurnUsage,
+  WorktreeBase,
+  WorktreeInspection,
 } from "../shared/sessions";
 
 const agentSchema = z.enum(["claude", "codex", "antigravity"]);
@@ -95,6 +101,22 @@ const projectSchema = z.strictObject({
   createdAt: z.number().int(),
 });
 
+// A thread's working copy (R4f contract §1): `removed` is sent only when true.
+const threadWorktreeSchema = z.strictObject({
+  path: z.string(),
+  branch: z.string(),
+  base: z.string(),
+  removed: z.literal(true).optional(),
+});
+
+// The last restore of a thread's working copy (R4g contract §2), while it can be undone.
+const threadRestoreSchema = z.strictObject({
+  turn: z.number().int().positive(),
+  at: z.number().int(),
+  // Only when the restore stopped part way (T7); sent only when true.
+  partial: z.literal(true).optional(),
+});
+
 const threadSchema = z.strictObject({
   id: z.string(),
   projectId: z.string(),
@@ -115,6 +137,10 @@ const threadSchema = z.strictObject({
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
   notForPhones: z.boolean().optional(),
+  backgroundCommands: z.number().int().positive().optional(),
+  continueAt: z.number().int().optional(),
+  worktree: threadWorktreeSchema.optional(),
+  restore: threadRestoreSchema.optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -1278,4 +1304,455 @@ test("POST /api/v2/pair takes a code and a name and answers the device alone", (
   assert.throws(() =>
     pairResultSchema.parse({ device: { id: "a", name: "b" }, cookie: "x" }),
   );
+});
+
+// These follow R4a-1: a thread's commands left running, and continuing once a usage limit renews.
+const threadContinueAtParamsSchema = z.strictObject({
+  id: z.string(),
+  full: z.boolean().optional(),
+  messageId: z.string().optional(),
+});
+const threadIdParamsSchema = z.strictObject({ id: z.string() });
+const threadAnswerSchema = z.strictObject({ thread: threadSchema });
+const emptyResultSchema = z.strictObject({});
+
+const r4aParityChecks: [
+  MutuallyAssignable<
+    z.infer<typeof threadContinueAtParamsSchema>,
+    SessionsMethods["thread.continueAt"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["thread.continueAt"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadIdParamsSchema>,
+    SessionsMethods["thread.continueCancel"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["thread.continueCancel"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadIdParamsSchema>,
+    SessionsMethods["thread.stopCommands"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof emptyResultSchema>,
+    SessionsMethods["thread.stopCommands"]["result"]
+  >,
+] = [true, true, true, true, true, true];
+
+test("a thread carries its commands left running and when it continues, only when there are any", () => {
+  assert.ok(r4aParityChecks.every(Boolean));
+  const raw = JSON.parse(
+    readFileSync(
+      new URL(
+        "../crates/relay-agents/tests/fixtures/wire.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  const full = threadSchema.parse(raw.threadFull);
+  assert.equal(full.backgroundCommands, 2);
+  assert.equal(full.continueAt, 1_750_000_020_000);
+  // Left out when 0 and when nothing is scheduled, never sent as 0 or null.
+  const minimal = threadSchema.parse(raw.threadMinimal);
+  assert.equal("backgroundCommands" in minimal, false);
+  assert.equal("continueAt" in minimal, false);
+  assert.throws(() =>
+    threadSchema.parse({ ...minimal, backgroundCommands: 0 }),
+  );
+  assert.throws(() => threadSchema.parse({ ...minimal, continueAt: null }));
+
+  threadContinueAtParamsSchema.parse({ id: "th-1" });
+  threadContinueAtParamsSchema.parse({
+    id: "th-1",
+    full: true,
+    messageId: "m-9",
+  });
+  assert.throws(() =>
+    threadContinueAtParamsSchema.parse({ id: "th-1", at: 1 }),
+  );
+  threadIdParamsSchema.parse({ id: "th-1" });
+  assert.throws(() => threadIdParamsSchema.parse({ id: "th-1", full: true }));
+  threadAnswerSchema.parse({ thread: full });
+  emptyResultSchema.parse({});
+});
+
+// These follow the R4f contract: a session's working copy. The fixture has no samples of them
+// until the engine's side lands; once `wire.json` carries a thread with a working copy, it is
+// parsed by `threadSchema` above.
+const worktreeBaseSchema = z.strictObject({
+  commit: z.string(),
+  short: z.string(),
+  subject: z.string(),
+  branch: z.string().optional(),
+  folder: z.string(),
+});
+const worktreeInspectionSchema = z.strictObject({
+  path: z.string(),
+  branch: z.string(),
+  base: z.string(),
+  exists: z.boolean(),
+  changed: z.number().int().nonnegative(),
+  files: z.array(z.string()).max(20),
+  // RGB contract §1: what else goes with the copy.
+  changedMore: z.literal(true).optional(),
+  ignored: z.number().int().nonnegative(),
+  ignoredMore: z.literal(true).optional(),
+  lostCommits: z.number().int().nonnegative().max(1000),
+  keepsBranch: z.boolean(),
+  fingerprint: z.string(),
+});
+const worktreeBaseParamsSchema = z.strictObject({ projectId: z.string() });
+const worktreeBaseResultSchema = z.strictObject({ base: worktreeBaseSchema });
+const worktreeInspectParamsSchema = z.strictObject({ threadId: z.string() });
+const worktreeInspectResultSchema = z.strictObject({
+  worktree: worktreeInspectionSchema,
+});
+const worktreeRemoveParamsSchema = z.strictObject({
+  threadId: z.string(),
+  fingerprint: z.string(),
+});
+const threadCreateParamsSchema = z.strictObject({
+  projectId: z.string(),
+  agent: agentSchema,
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  access: accessModeSchema,
+  title: z.string().optional(),
+  worktree: z
+    .strictObject({ base: z.string(), name: z.string().optional() })
+    .optional(),
+});
+
+const r4fParityChecks: [
+  MutuallyAssignable<z.infer<typeof threadWorktreeSchema>, ThreadWorktree>,
+  MutuallyAssignable<z.infer<typeof worktreeBaseSchema>, WorktreeBase>,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectionSchema>,
+    WorktreeInspection
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeBaseParamsSchema>,
+    SessionsMethods["worktree.base"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeBaseResultSchema>,
+    SessionsMethods["worktree.base"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectParamsSchema>,
+    SessionsMethods["worktree.inspect"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeInspectResultSchema>,
+    SessionsMethods["worktree.inspect"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof worktreeRemoveParamsSchema>,
+    SessionsMethods["worktree.remove"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["worktree.remove"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadCreateParamsSchema>,
+    SessionsMethods["thread.create"]["params"]
+  >,
+] = [true, true, true, true, true, true, true, true, true, true];
+
+test("a thread's working copy and the three worktree methods match the R4f contract", () => {
+  assert.ok(r4fParityChecks.every(Boolean));
+  const thread = {
+    id: "th-1",
+    projectId: "p-1",
+    agent: "codex",
+    title: "Split the reducer",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: 1_765_200_000_000,
+    updatedAt: 1_765_200_000_000,
+    worktree: {
+      path: "/Users/demo/Relay Worktrees/relay/split-the-reducer",
+      branch: "relay/split-the-reducer",
+      base: "4f9c2e1a7b3d5e8f0a1c2b3d4e5f6a7b8c9d0e1f",
+    },
+  };
+  threadSchema.parse(thread);
+  const removed = threadSchema.parse({
+    ...thread,
+    worktree: { ...thread.worktree, removed: true },
+  });
+  // `removed` is sent only when true.
+  assert.throws(() =>
+    threadSchema.parse({
+      ...thread,
+      worktree: { ...thread.worktree, removed: false },
+    }),
+  );
+  assert.throws(() =>
+    threadSchema.parse({ ...thread, worktree: { path: "/x", branch: "b" } }),
+  );
+
+  worktreeBaseParamsSchema.parse({ projectId: "p-1" });
+  const base = {
+    commit: thread.worktree.base,
+    short: "4f9c2e1",
+    subject: "Show the limits of every account in one row",
+    branch: "main",
+    folder: "/Users/demo/Relay Worktrees/relay",
+  };
+  worktreeBaseResultSchema.parse({ base });
+  // A detached HEAD: no branch.
+  const { branch: _branch, ...detached } = base;
+  worktreeBaseResultSchema.parse({ base: detached });
+  assert.throws(() => worktreeBaseSchema.parse({ ...base, folder: undefined }));
+
+  worktreeInspectParamsSchema.parse({ threadId: "th-1" });
+  worktreeInspectResultSchema.parse({
+    worktree: {
+      path: thread.worktree.path,
+      branch: thread.worktree.branch,
+      base: thread.worktree.base,
+      exists: true,
+      changed: 3,
+      files: ["src/a.ts", "src/b.ts", "notes.md"],
+      ignored: 4,
+      lostCommits: 0,
+      keepsBranch: true,
+      fingerprint: "f-1",
+    },
+  });
+  // A cut listing, ignored entries past the count, and commits on no branch.
+  worktreeInspectResultSchema.parse({
+    worktree: {
+      path: thread.worktree.path,
+      branch: thread.worktree.branch,
+      base: thread.worktree.base,
+      exists: true,
+      changed: 5000,
+      files: ["src/a.ts"],
+      changedMore: true,
+      ignored: 1000,
+      ignoredMore: true,
+      lostCommits: 2,
+      keepsBranch: true,
+      fingerprint: "f-2",
+    },
+  });
+  const clean = {
+    path: "/x",
+    branch: "relay/x",
+    base: "abc",
+    exists: true,
+    changed: 0,
+    files: [],
+    ignored: 0,
+    lostCommits: 0,
+    keepsBranch: false,
+    fingerprint: "f",
+  };
+  worktreeInspectionSchema.parse(clean);
+  // The flags are sent only when true, and the counts are always there.
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({ ...clean, changedMore: false }),
+  );
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({ ...clean, ignoredMore: false }),
+  );
+  const { ignored: _ignored, ...noIgnored } = clean;
+  assert.throws(() => worktreeInspectionSchema.parse(noIgnored));
+  const { lostCommits: _lost, ...noLost } = clean;
+  assert.throws(() => worktreeInspectionSchema.parse(noLost));
+  assert.throws(() =>
+    worktreeInspectionSchema.parse({
+      path: "/x",
+      branch: "relay/x",
+      base: "abc",
+      exists: false,
+      changed: 0,
+      files: Array.from({ length: 21 }, (_, i) => `f${i}`),
+      ignored: 0,
+      lostCommits: 0,
+      keepsBranch: false,
+      fingerprint: "f",
+    }),
+  );
+
+  worktreeRemoveParamsSchema.parse({ threadId: "th-1", fingerprint: "f-1" });
+  assert.throws(() => worktreeRemoveParamsSchema.parse({ threadId: "th-1" }));
+  threadAnswerSchema.parse({ thread: removed });
+
+  threadCreateParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    access: "edit",
+    worktree: { base: base.commit, name: "split-the-reducer" },
+  });
+  threadCreateParamsSchema.parse({
+    projectId: "p-1",
+    agent: "codex",
+    access: "edit",
+    worktree: { base: base.commit },
+  });
+  assert.throws(() =>
+    threadCreateParamsSchema.parse({
+      projectId: "p-1",
+      agent: "codex",
+      access: "edit",
+      worktree: { name: "x" },
+    }),
+  );
+});
+
+// These follow the R4g contract: undoing turns in a working copy. Like R4f's, the fixture has no
+// samples of them until the engine's side lands.
+const restorePathSchema = z.strictObject({
+  path: z.string(),
+  change: z.enum(["back", "changed", "gone"]),
+  outside: z.literal(true).optional(),
+});
+const restorePreviewSchema = z.strictObject({
+  turn: z.number().int().positive().optional(),
+  paths: z.array(restorePathSchema).max(500),
+  more: z.number().int().nonnegative(),
+  staged: z.boolean(),
+  laterTurns: z.number().int().nonnegative(),
+  fingerprint: z.string(),
+});
+const restorePreviewParamsSchema = z.strictObject({
+  threadId: z.string(),
+  turn: z.number().int().positive().optional(),
+});
+const restorePreviewResultSchema = z.strictObject({
+  preview: restorePreviewSchema,
+});
+const restoreApplyParamsSchema = z.strictObject({
+  threadId: z.string(),
+  turn: z.number().int().positive().optional(),
+  fingerprint: z.string(),
+});
+
+const r4gParityChecks: [
+  MutuallyAssignable<z.infer<typeof threadRestoreSchema>, ThreadRestore>,
+  MutuallyAssignable<z.infer<typeof restorePathSchema>, RestorePath>,
+  MutuallyAssignable<z.infer<typeof restorePreviewSchema>, RestorePreview>,
+  MutuallyAssignable<
+    z.infer<typeof restorePreviewParamsSchema>,
+    SessionsMethods["restore.preview"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof restorePreviewResultSchema>,
+    SessionsMethods["restore.preview"]["result"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof restoreApplyParamsSchema>,
+    SessionsMethods["restore.apply"]["params"]
+  >,
+  MutuallyAssignable<
+    z.infer<typeof threadAnswerSchema>,
+    SessionsMethods["restore.apply"]["result"]
+  >,
+] = [true, true, true, true, true, true, true];
+
+test("a thread's last restore and the two restore methods match the R4g contract", () => {
+  assert.ok(r4gParityChecks.every(Boolean));
+  const thread = {
+    id: "th-1",
+    projectId: "p-1",
+    agent: "codex",
+    title: "Split the reducer",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 3,
+    createdAt: 1_765_200_000_000,
+    updatedAt: 1_765_200_000_000,
+    worktree: {
+      path: "/Users/demo/Relay Worktrees/relay/split-the-reducer",
+      branch: "relay/split-the-reducer",
+      base: "4f9c2e1a7b3d5e8f0a1c2b3d4e5f6a7b8c9d0e1f",
+    },
+  };
+  // Absent when there is nothing to undo; `{ turn, at }` while there is.
+  threadSchema.parse(thread);
+  const restored = threadSchema.parse({
+    ...thread,
+    restore: { turn: 2, at: 1_765_200_060_000 },
+  });
+  // A restore that stopped part way (T7) says so; `partial` is sent only when true.
+  threadSchema.parse({
+    ...thread,
+    restore: { turn: 2, at: 1_765_200_060_000, partial: true },
+  });
+  assert.throws(() =>
+    threadSchema.parse({
+      ...thread,
+      restore: { turn: 2, at: 1, partial: false },
+    }),
+  );
+  assert.throws(() => threadSchema.parse({ ...thread, restore: { turn: 2 } }));
+  assert.throws(() =>
+    threadSchema.parse({ ...thread, restore: { turn: 2, at: 1, by: "x" } }),
+  );
+
+  restorePreviewParamsSchema.parse({ threadId: "th-1", turn: 2 });
+  // The undo: no turn.
+  restorePreviewParamsSchema.parse({ threadId: "th-1" });
+  const preview = {
+    turn: 2,
+    paths: [
+      { path: "src/cart/selectors.ts", change: "gone" },
+      { path: "src/cart/totals.ts", change: "back" },
+      { path: "README.md", change: "changed", outside: true },
+    ],
+    more: 0,
+    staged: true,
+    laterTurns: 1,
+    fingerprint: "f-1",
+  };
+  restorePreviewResultSchema.parse({ preview });
+  const { turn: _turn, ...undo } = preview;
+  restorePreviewResultSchema.parse({
+    preview: { ...undo, laterTurns: 0, staged: false },
+  });
+  // `outside` is sent only when true; the change is one of three.
+  assert.throws(() =>
+    restorePathSchema.parse({ path: "a", change: "changed", outside: false }),
+  );
+  assert.throws(() =>
+    restorePathSchema.parse({ path: "a", change: "renamed" }),
+  );
+  assert.throws(() =>
+    restorePreviewSchema.parse({
+      ...preview,
+      paths: Array.from({ length: 501 }, (_, i) => ({
+        path: `f${i}`,
+        change: "changed",
+      })),
+    }),
+  );
+
+  restoreApplyParamsSchema.parse({
+    threadId: "th-1",
+    turn: 2,
+    fingerprint: "f-1",
+  });
+  restoreApplyParamsSchema.parse({ threadId: "th-1", fingerprint: "f-2" });
+  assert.throws(() =>
+    restoreApplyParamsSchema.parse({ threadId: "th-1", turn: 2 }),
+  );
+  threadAnswerSchema.parse({ thread: restored });
 });

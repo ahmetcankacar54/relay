@@ -922,14 +922,76 @@ for (const viewport of [
     await page.keyboard.press("Escape");
     await expect(surface).toHaveCount(0);
 
-    // The thread's composer no longer has a line for an entry that is gone.
+    // The entry went with its account, which `accounts.get` no longer names: the thread's composer
+    // says the account was removed from Relay instead of figures it can no longer have.
     if (narrow) await page.keyboard.press("Escape");
-    await expect(line).toHaveCount(0);
+    await expect(line).toHaveAttribute("data-tone", "removed");
+    await expect(line).toHaveText("This account was removed from Relay.");
+    expect(inside(await line.boundingBox(), window)).toBe(true);
     const send = page.locator('[data-slot="composer-send"]');
     expect(inside(await send.boundingBox(), window)).toBe(true);
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
     expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions: the commands a turn left running show in the thread header with Stop, and go when they end, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Review checkout layout/);
+    const header = page.locator('[data-slot="thread-header"]');
+    const commands = header.locator('[data-slot="background-commands"]');
+    await expect(commands).toBeVisible();
+    await expect(commands).toHaveAttribute("title", "2 commands still running");
+    const stop = commands.getByRole("button", {
+      name: "Stop the commands still running",
+    });
+    expect(inside(await commands.boundingBox(), window)).toBe(true);
+    expect(inside(await stop.boundingBox(), window)).toBe(true);
+    // The title keeps a place beside it.
+    const title = header.getByRole("heading", {
+      name: "Review checkout layout",
+    });
+    expect((await title.boundingBox())?.width ?? 0).toBeGreaterThan(24);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await stop.click();
+    await expect(commands).toHaveCount(0);
+  });
+
+  test(`sessions: a usage limit offers to continue when it renews, then says when with Cancel, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Generate product copy/);
+    const banner = page.locator('[data-slot="failure-banner"]');
+    await expect(banner).toContainText(/Usage limit reached\. · Renews at/);
+    const offer = banner.getByRole("button", {
+      name: "Continue when it renews",
+    });
+    await expect(offer).toBeVisible();
+    expect(inside(await offer.boundingBox(), window)).toBe(true);
+    await offer.click();
+
+    const scheduled = banner.locator('[data-slot="continue-at"]');
+    await expect(scheduled).toContainText(/^Continues at \d{2}:\d{2}/);
+    const cancel = scheduled.getByRole("button", { name: "Cancel" });
+    expect(inside(await cancel.boundingBox(), window)).toBe(true);
+    await expectNothingCut(banner, "a scheduled continuation");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await cancel.click();
+    await expect(scheduled).toHaveCount(0);
+    await expect(offer).toBeVisible();
   });
 }
 
@@ -1487,10 +1549,15 @@ for (const viewport of SIZES) {
     await sendMessage(page, shapes.map((shape) => `ask ${shape}`).join("\n"));
 
     for (const shape of shapes) {
-      const card = page
+      const asking = page
         .locator('[data-slot="approval-card"][data-status="in-progress"]')
         .last();
-      await expect(card, shape).toBeVisible();
+      await expect(asking, shape).toBeVisible();
+      // This card, by its item: the next one may ask as soon as it is answered.
+      const id = await asking.getAttribute("data-item-id");
+      const card = page.locator(
+        `[data-slot="approval-card"][data-status="in-progress"][data-item-id="${id}"]`,
+      );
       await card.scrollIntoViewIfNeeded();
       const scroller = card.locator('[data-slot="approval-scroller"]');
       await expectNothingCut(card, `${shape} card`);
@@ -1650,6 +1717,151 @@ for (const viewport of SIZES) {
     await panel.locator('[data-slot="changes-close"]').click();
     await expect(panel).toHaveCount(0);
     await expect.poll(() => hasFocus(button)).toBe(true);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions comments: a comment on lines of the demo diff shows under them and in the tray, goes with the next message, nothing is cut and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    const button = page.locator('[data-slot="changes-button"]');
+    await button.click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    const file = panel
+      .locator('[data-slot="changes-file"]')
+      .filter({ hasText: "format-time.ts" });
+    // One line number is a Tab stop; the others are reached with the arrow keys.
+    await expect(
+      file.locator('[data-slot="line-pick"][tabindex="0"]'),
+    ).toHaveCount(1);
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await file
+      .getByRole("button", { name: "New line 2", exact: true })
+      .click({ modifiers: ["Shift"] });
+    await expect(panel.locator('[data-slot="comment-pick-bar"]')).toContainText(
+      "new lines 1–2",
+    );
+    await panel.locator('[data-slot="comment-start"]').click();
+    const box = panel.getByRole("textbox", {
+      name: "Comment on new lines 1–2",
+    });
+    await expect(box).toBeFocused();
+    await box.fill("Keep the old name: other files still import formatTime.");
+    await panel.locator('[data-slot="comment-save"]').click();
+    await expect(file.locator('[data-slot="diff-comment"]')).toContainText(
+      "Keep the old name",
+    );
+    expect(inside(await settledBox(panel), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(panel, "changes panel with a comment");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await panel.locator('[data-slot="changes-close"]').click();
+    await expect(panel).toHaveCount(0);
+    const tray = page.locator('[data-slot="comment-tray"]');
+    await expect(tray).toContainText("1 comment goes with your next message");
+    await expect(tray.locator('[data-slot="tray-show"]')).toContainText(
+      "src/lib/format-time.ts",
+    );
+    expect(inside(await settledBox(tray), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(tray, "comment tray");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Its entry opens Changes at the comment.
+    await tray.locator('[data-slot="tray-show"]').click();
+    await expect.poll(() => hasFocus(file.locator('[data-slot="diff-comment"]'))).toBe(true);
+    await panel.locator('[data-slot="changes-close"]').click();
+
+    await sendMessage(page, "Please look at my comment.");
+    await expect(tray).toHaveCount(0);
+    const sent = page.locator('[data-slot="user-message"]').last();
+    await expect(sent).toContainText("Please look at my comment.");
+    await expect(sent).toContainText(
+      "1. `src/lib/format-time.ts`, new lines 1–2",
+    );
+    await expect(sent).toContainText(
+      "> Keep the old name: other files still import formatTime.",
+    );
+    await expect(sent).toContainText(
+      "export function formatClockTime(ms: number): string {",
+    );
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+
+  test(`sessions comments: when the agent changes the commented lines the comment is detached, listed in Changes and the tray, Send asks first, and Reattach takes new lines at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Add sessions client and store/);
+    // The demo's turn waits a moment, then edits the file the comment is about.
+    await sendMessage(page, "pause 3000\nedit src/lib/format-time.ts");
+    await page.locator('[data-slot="changes-button"]').click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    const file = panel
+      .locator('[data-slot="changes-file"]')
+      .filter({ hasText: "format-time.ts" });
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await panel.locator('[data-slot="comment-start"]').click();
+    await panel
+      .getByRole("textbox", { name: "Comment on new line 1" })
+      .fill("Keep the old name.");
+    await panel.locator('[data-slot="comment-save"]').click();
+
+    const detached = panel.locator('[data-slot="comments-detached"]');
+    await expect(detached).toContainText("Comments whose lines changed", {
+      timeout: 15_000,
+    });
+    await expect(detached).toContainText("Keep the old name.");
+    await expectNothingCut(panel, "changes panel with a detached comment");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await panel.locator('[data-slot="changes-close"]').click();
+    const tray = page.locator('[data-slot="comment-tray"]');
+    await expect(tray.locator('[data-slot="tray-lines-changed"]')).toHaveText(
+      "Lines changed",
+    );
+    // Send asks before anything goes.
+    const textarea = page.locator('[data-slot="composer"] textarea');
+    await textarea.fill("Rename it back");
+    await textarea.press("Enter");
+    await expect(tray.locator('[data-slot="comment-ask"]')).toContainText(
+      "1 comment lost its lines",
+    );
+    await expect(textarea).toHaveValue("Rename it back");
+    await expectNothingCut(tray, "comment tray asking");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // Reattach from the tray: Changes opens with the comment waiting for its lines.
+    await tray.locator('[data-slot="tray-reattach"]').click();
+    await expect(panel.locator('[data-slot="reattach-hint"]')).toBeVisible();
+    // The edited file is the last block now (folded): its row opens it.
+    await panel
+      .locator('[data-slot="changes-row"]')
+      .filter({ hasText: "format-time.ts" })
+      .click();
+    await file
+      .getByRole("button", { name: "New line 1", exact: true })
+      .click();
+    await panel.locator('[data-slot="comment-attach"]').click();
+    await expect(detached).toHaveCount(0);
+    await expect(file.locator('[data-slot="diff-comment"]')).toContainText(
+      "Keep the old name.",
+    );
+    await expect(tray.locator('[data-slot="comment-ask"]')).toHaveCount(0);
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
@@ -2813,6 +3025,14 @@ for (const viewport of SIZES) {
     await expect(
       group.getByText("Keep this Mac awake while an agent works"),
     ).toBeVisible();
+    // Titles in notifications: on by default, as notifications were before the setting.
+    await expect(
+      group.getByText("Show session titles in notifications"),
+    ).toBeVisible();
+    await expect(page.locator("#sessions-notification-titles")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
     await expectNothingCut(group, "sessions group");
     // The group never needs more width than the page has. (Settings → General as a whole can
     // still scroll sideways at 390 px because of other groups: see the report.)
@@ -3127,6 +3347,15 @@ for (const viewport of SIZES) {
       "An ntfy topic or a webhook is not a paired device: removing a device does not stop these posts. Only turning them off here does.",
     );
     await expect(titles).toHaveCount(0);
+    // The link to the phone page: off, and waiting for an address like the events.
+    const phoneLink = group.locator("#remote-notify-phone-link");
+    await expect(phoneLink).not.toBeChecked();
+    await expect(phoneLink).toBeDisabled();
+    await expect(
+      sessions.locator('[data-slot="remote-notify-phone-link"]'),
+    ).toContainText(
+      "The link shows this Mac’s Tailscale name to the ntfy server or the webhook’s receiver.",
+    );
     // An address saved (the preview's store keeps it), then one session event on.
     const url = group.locator("#remote-notify-url");
     await url.fill("https://ntfy.sh/relay-demo");
@@ -3140,6 +3369,9 @@ for (const viewport of SIZES) {
       group.locator("#remote-notify-sessionFinished"),
     ).not.toBeChecked();
     await expect(group.locator("#remote-notify-limit")).toBeChecked();
+    await expect(phoneLink).toBeEnabled();
+    await phoneLink.check();
+    await expect(phoneLink).toBeChecked();
     // The engine's projects, each with its switch, all off.
     await expect(titles).toBeVisible();
     await expect(titles.getByRole("heading")).toHaveText(
@@ -3414,6 +3646,43 @@ for (const size of PHONE_SIZES) {
 test.describe("phone page", () => {
   test.use({ viewport: PHONE_SIZES[0], ...PHONE_DEVICE });
 
+  test("phone page: commands left running and a continuation at the renewal fit a finger, pass axe and are cut nowhere", async ({
+    page,
+  }) => {
+    await openPhone(page);
+    const root = page.locator('[data-slot="phone-root"]');
+    const openSession = async (name: RegExp) => {
+      await page.getByRole("button", { name: "Open sessions list" }).click();
+      const drawer = page.locator(
+        '[data-slot="sheet-content"][data-side="left"]',
+      );
+      await drawer.getByRole("link", { name }).click();
+      await expect(drawer).toHaveCount(0);
+    };
+
+    await openSession(/Review checkout layout/);
+    const commands = page.locator(
+      '[data-slot="thread-header"] [data-slot="background-commands"]',
+    );
+    await expect(commands).toBeVisible();
+    await expect(commands).toHaveAttribute("title", "2 commands still running");
+    await expectPhoneSurface(page, root, "commands left running");
+    await commands
+      .getByRole("button", { name: "Stop the commands still running" })
+      .click();
+    await expect(commands).toHaveCount(0);
+
+    await openSession(/Generate product copy/);
+    const banner = page.locator('[data-slot="failure-banner"]');
+    await banner
+      .getByRole("button", { name: "Continue when it renews" })
+      .click();
+    await expect(banner.locator('[data-slot="continue-at"]')).toContainText(
+      /^Continues at \d{2}:\d{2}/,
+    );
+    await expectPhoneSurface(page, root, "a scheduled continuation");
+  });
+
   test("phone page: a phone gets no adding or removing of projects, no folder picker, no continuing a session started elsewhere and no settings", async ({
     page,
   }) => {
@@ -3646,4 +3915,659 @@ test.describe("phone pairing", () => {
     ).toBeDisabled();
     await expect(page.locator('[data-slot="sessions-layout"]')).toHaveCount(0);
   });
+});
+
+// The menu bar panel at its own 360 px width, with the demo engine's sessions: two wait for the
+// owner, three failed, one finished unread, and some work.
+for (const colorScheme of ["light", "dark"] as const) {
+  test.describe(`panel sessions (${colorScheme})`, () => {
+    test.use({ viewport: { width: 360, height: 900 }, colorScheme });
+
+    test("the sessions summary shows above the accounts, axe finds nothing, and nothing is cut at 360 px", async ({
+      page,
+    }) => {
+      await page.clock.setFixedTime(NOW);
+      await page.goto("/panel.html");
+      const section = page.locator('[data-slot="panel-sessions"]');
+      await expect(section).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready);
+      const counts = section.locator('[data-slot="panel-sessions-counts"]');
+      await expect(counts).toContainText("2 need you");
+      await expect(counts).toContainText("3 failed");
+      await expect(counts).toContainText("1 unread");
+      await expect(counts).toContainText("working");
+      // The waiting sessions first, then the failed ones; each Open names its session.
+      const rows = section.locator('[data-slot="panel-session-row"]');
+      await expect(rows).toHaveCount(5);
+      await expect(rows.first().locator("[data-state-mark]")).toHaveAttribute(
+        "data-state-mark",
+        /^waiting-/,
+      );
+      await expect(rows.last().locator("[data-state-mark]")).toHaveAttribute(
+        "data-state-mark",
+        "failed",
+      );
+      await expect(
+        section.getByRole("button", { name: /^Open .+/ }),
+      ).toHaveCount(5);
+      // It comes before the providers and their accounts.
+      const sectionBox = await settledBox(section);
+      const providers = await page.getByRole("tablist").first().boundingBox();
+      expect(providers).not.toBeNull();
+      expect(
+        (sectionBox?.y ?? 0) + (sectionBox?.height ?? 0),
+      ).toBeLessThanOrEqual(providers?.y ?? 0);
+      expect(
+        inside(sectionBox, { x: 0, y: 0, width: 360, height: 10_000 }),
+      ).toBe(true);
+      await expectNothingCut(section, "panel sessions");
+      // Every control in it is reached by the keyboard.
+      await rows.first().getByRole("button").focus();
+      await expect(rows.first().getByRole("button")).toBeFocused();
+      // The scan covers this section: the account rows below have findings of their own.
+      const { violations } = await new AxeBuilder({ page })
+        .include('[data-slot="panel-sessions"]')
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+        .analyze();
+      const serious = violations
+        .filter((v) => v.impact === "serious" || v.impact === "critical")
+        .map((v) => ({ rule: v.id, targets: v.nodes.map((n) => n.target) }));
+      expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    });
+  });
+}
+
+// The Sessions page's command palette at desktop width, in both color schemes: ⌘K opens it over
+// the page, a session opens from it, and Esc gives the focus back.
+for (const colorScheme of ["light", "dark"] as const) {
+  test.describe(`sessions command palette (${colorScheme})`, () => {
+    test.use({ viewport: { width: 1280, height: 800 }, colorScheme });
+
+    test("the palette opens on ⌘K inside the window, axe finds nothing, nothing is cut, a session opens from it, and Esc gives the focus back", async ({
+      page,
+    }, testInfo) => {
+      await open(page, "#/oturumlar", "Sessions");
+      await openThread(page, /Add sessions client and store/);
+      const textarea = page.locator('[data-slot="composer"] textarea');
+      await textarea.focus();
+      await page.keyboard.press("ControlOrMeta+k");
+      const palette = page.locator('[data-slot="command-palette"]');
+      await expect(palette).toBeVisible();
+      const input = page.locator('[data-slot="command-palette-input"]');
+      await expect(input).toBeFocused();
+      const items = palette.locator('[data-slot="command-palette-item"]');
+      await expect(items.first()).toContainText("New session");
+      await expect(
+        palette.getByRole("option", { name: /Archive this session/ }),
+      ).toBeVisible();
+      expect(
+        inside(await settledBox(palette), {
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+        }),
+      ).toBe(true);
+      await expectNothingCut(palette, "command palette");
+      const serious = await seriousViolations(page);
+      expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+      await page.screenshot({
+        path: testInfo.outputPath(`command-palette-${colorScheme}.png`),
+      });
+
+      // Typed words find a session; Enter opens it.
+      await input.fill("clean build");
+      await expect(items.first()).toContainText("Clean build caches");
+      await expect(items.last()).toContainText(
+        "Search the sessions for “clean build”",
+      );
+      await page.keyboard.press("Enter");
+      await expect(palette).toHaveCount(0);
+      await expect(page.locator('[data-slot="thread-header"]')).toContainText(
+        "Clean build caches",
+      );
+
+      // Esc closes it and gives the focus back to where it was.
+      await textarea.focus();
+      await page.keyboard.press("ControlOrMeta+k");
+      await expect(palette).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(palette).toHaveCount(0);
+      await expect(textarea).toBeFocused();
+
+      // ⌘F focuses the list's search.
+      await page.keyboard.press("ControlOrMeta+f");
+      await expect(page.locator('[data-slot="thread-search"]')).toBeFocused();
+      expect(await pageScrollsSideways(page)).toBe(false);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// A session in a working copy of its own (R4f): the switch of the new session view, the header's
+// chip, deleting the copy, and Settings → Sessions. The demo engine makes nothing on disk.
+
+test("sessions working copy: the switch reads where the copy would start, nothing is cut, the subject is whole on focus, and axe finds nothing at 1280 px", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const choice = page.locator('[data-slot="worktree-choice"]');
+  const toggle = page.locator('[data-slot="worktree-switch"]');
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(choice).toContainText("Separate working copy");
+  await toggle.click();
+  const base = page.locator('[data-slot="worktree-base"]');
+  await expect(base).toHaveAttribute("data-status", "ready");
+  await expect(base.locator('[data-slot="worktree-commit"]')).toContainText(
+    "main",
+  );
+  await expect(base.locator('[data-slot="worktree-short"]')).toHaveText(
+    "4f9c2e1",
+  );
+  await expect(base.locator('[data-slot="worktree-made-in"]')).toHaveText(
+    "Made in /Users/demo/Relay Worktrees/relay. Ignored files, such as .env, are not copied.",
+  );
+  await expectNothingCut(choice, "the working copy choice");
+  // The subject, focused: its whole text under the line, inside the window.
+  const subject = base.locator('[data-slot="worktree-subject"]');
+  await subject.focus();
+  const full = base.locator('[data-slot="worktree-subject-full"]');
+  await expect(full).toBeVisible();
+  expect(
+    inside(await full.boundingBox(), { x: 0, y: 0, width: 1280, height: 800 }),
+  ).toBe(true);
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  expect(await pageScrollsSideways(page)).toBe(false);
+
+  // Storefront has submodules: the engine's sentence, and Send waits.
+  await page.locator('[data-slot="project-select"]').click();
+  await page.getByRole("option", { name: "storefront" }).click();
+  await toggle.click();
+  await expect(base).toHaveAttribute("data-status", "refused");
+  await expect(base.locator('[data-slot="worktree-refused"]')).toHaveText(
+    "Relay does not make working copies of a repository with submodules.",
+  );
+  await page.locator('[data-slot="composer"] textarea').fill("Fix the header");
+  await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
+});
+
+for (const viewport of SIZES) {
+  test(`sessions working copy: the header's chip fits beside the title, and the delete dialog with changes fits, axe finds nothing, and the copy reads deleted after, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    await openThread(page, /Refactor cart reducer/);
+    const header = page.locator('[data-slot="thread-header"]');
+    const chip = header.locator('[data-slot="worktree-chip"]');
+    await expect(chip).toBeVisible();
+    await expect(chip).toHaveAttribute(
+      "aria-label",
+      "Working copy on the branch relay/split-the-cart-reducer, in /Users/demo/Relay Worktrees/storefront/split-the-cart-reducer",
+    );
+    expect(inside(await chip.boundingBox(), window)).toBe(true);
+    // The title keeps a place beside it, and nothing in the header overlaps.
+    const title = header.getByRole("heading", {
+      name: "Refactor cart reducer",
+    });
+    expect((await title.boundingBox())?.width ?? 0).toBeGreaterThan(24);
+    await expectNothingCut(header, "the thread header with a working copy");
+    let serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    expect(await pageScrollsSideways(page)).toBe(false);
+
+    await header.getByRole("button", { name: "Session actions" }).click();
+    await page
+      .getByRole("menuitem", { name: "Delete working copy…" })
+      .click();
+    const dialog = page.locator('[data-slot="delete-worktree-dialog"]');
+    // The demo's seeded copy: a cut listing, ignored entries and commits on no branch.
+    await expect(dialog.locator('[data-slot="delete-worktree-changes"]')).toContainText(
+      "3 or more uncommitted changes will be lost:",
+    );
+    const ignored = dialog.locator('[data-slot="delete-worktree-ignored"]');
+    await expect(ignored).toHaveText(
+      "3 ignored files or folders, such as .env or node_modules, are deleted too.",
+    );
+    const lost = dialog.locator('[data-slot="delete-worktree-lost-commits"]');
+    await expect(lost).toHaveText(
+      "2 commits that are on no branch are lost with it.",
+    );
+    // A warning, in the dialog's destructive tone.
+    await expect(lost).toHaveClass(/\btext-crit\b/);
+    for (const line of [ignored, lost]) {
+      expect(inside(await line.boundingBox(), window)).toBe(true);
+    }
+    await expect(
+      dialog.locator('[data-slot="delete-worktree-branch-fate"]'),
+    ).toHaveText(
+      "The branch relay/split-the-cart-reducer stays, with its commits.",
+    );
+    expect(inside(await settledBox(dialog), window)).toBe(true);
+    await expectNothingCut(dialog, "the delete dialog");
+    serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    await dialog.getByRole("button", { name: "Delete working copy" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(chip).toHaveAttribute("data-removed", "true");
+    await expect(
+      page.locator('[data-slot="composer-worktree-deleted"]'),
+    ).toHaveText("This session’s working copy was deleted.");
+    await page.locator('[data-slot="composer"] textarea').fill("One more");
+    await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
+    await expectNothingCut(header, "the header once the copy was deleted");
+  });
+
+  test(`settings sessions: the working copies' folder row fits, says a refusal and a chosen folder, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/ayarlar/genel", "Settings");
+    const group = page.locator('section[aria-labelledby="settings-sessions"]');
+    const choose = group.locator('[data-slot="worktree-folder-choose"]');
+    await choose.scrollIntoViewIfNeeded();
+    await expect(group).toContainText("Folder for working copies");
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Users/demo/Relay Worktrees",
+    );
+    await expect(group.locator('[data-slot="worktree-folder-default"]')).toHaveCount(0);
+    await expectNothingCut(group, "sessions group with the folder row");
+    const size = await narrowest(group);
+    expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // The preview has no folder dialog: it asks for the path instead.
+    page.once("dialog", (prompt) => void prompt.accept("relative/path"));
+    await choose.click();
+    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveText(
+      "Choose a full path.",
+    );
+    page.once("dialog", (prompt) => void prompt.accept("/Volumes/Work/copies"));
+    await choose.click();
+    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveCount(0);
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Volumes/Work/copies",
+    );
+    const back = group.locator('[data-slot="worktree-folder-default"]');
+    await expect(back).toHaveText("Use the default");
+    await back.click();
+    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
+      "/Users/demo/Relay Worktrees",
+    );
+    // The group never needs more width than the page has. (Settings → General as a whole can
+    // still scroll sideways at 390 px because of other groups, as the Sessions group's test says.)
+    const after = await narrowest(group);
+    expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
+  });
+}
+
+test("phone page: a phone is offered no working copy switch and no deleting of a copy", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPhone(page);
+  await expect(page.locator('[data-slot="composer"]')).toBeVisible();
+  await expect(page.locator('[data-slot="worktree-choice"]')).toHaveCount(0);
+  await expect(page.locator('[data-slot="worktree-switch"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "Open sessions list" }).click();
+  const row = page.locator('[data-slot="thread-row"]').first();
+  await row.click();
+  await page.getByRole("button", { name: "Session actions" }).click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await expect(
+    page.getByRole("menuitem", { name: "Delete working copy…" }),
+  ).toHaveCount(0);
+});
+
+// Stage 4g: undoing turns in a working copy, and the reverse patch of a turn in a project's own
+// folder.
+
+/** Opens "Undo from here…" under the user message of `turn` of the open thread. */
+async function openUndoFrom(page: Page, turn: number) {
+  const action = page
+    .locator('[data-slot="user-message"]')
+    .nth(turn - 1)
+    .getByRole("button", { name: "Undo from here…" });
+  await action.scrollIntoViewIfNeeded();
+  await action.click();
+  const dialog = page.locator('[data-slot="restore-dialog"]');
+  await expect(dialog.locator('[data-slot="restore-look"]')).toBeVisible();
+  return dialog;
+}
+
+test("sessions undo from here: the dialog lists what changes and fits, axe finds nothing, and the restore shows the notice whose Undo puts it back, at 1280 px", async ({
+  page,
+}) => {
+  const viewport = { width: 1280, height: 800 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Refactor cart reducer/);
+  await expect(
+    page.getByRole("button", { name: "Undo from here…" }),
+  ).toHaveCount(3);
+  await expect(page.locator('[data-slot="restore-notice"]')).toHaveCount(0);
+
+  const dialog = await openUndoFrom(page, 2);
+  await expect(
+    dialog.getByRole("heading", { name: "Undo from here?" }),
+  ).toBeVisible();
+  await expect(dialog).toContainText(
+    "The working copy goes back to how it was before turn 2.",
+  );
+  await expect(dialog.locator('[data-slot="restore-path"]')).toHaveCount(5);
+  await expect(dialog.locator('[data-slot="restore-outside"]')).toHaveText(
+    "changed outside the session",
+  );
+  await expect(dialog.locator('[data-slot="restore-later"]')).toHaveText(
+    "The changes of the later turn go too.",
+  );
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the restore dialog");
+  let serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  await dialog.getByRole("button", { name: "Undo from here" }).click();
+  await expect(dialog).toHaveCount(0);
+  const notice = page.locator('[data-slot="restore-notice"]');
+  await expect(notice).toContainText(
+    "The working copy is as it was before turn 2.",
+  );
+  await expectNothingCut(notice, "the restore notice");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  await notice.getByRole("button", { name: "Undo" }).click();
+  const undo = page.locator('[data-slot="restore-dialog"]');
+  await expect(undo).toHaveAttribute("data-form", "undo");
+  await expect(
+    undo.getByRole("heading", { name: "Undo the restore?" }),
+  ).toBeVisible();
+  await expect(undo.locator('[data-slot="restore-look"]')).toBeVisible();
+  await expectNothingCut(undo, "the undo's dialog");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  await undo.getByRole("button", { name: "Undo the restore" }).click();
+  await expect(undo).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+});
+
+test("sessions undo from here: a restore that stops part way says so in the dialog, and its notice fits at 390 px with nothing cut, and axe finds nothing", async ({
+  page,
+}) => {
+  const viewport = { width: 390, height: 844 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Refactor cart reducer/);
+  const dialog = await openUndoFrom(page, 3);
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the restore dialog at 390 px");
+  // The demo's third turn stops part way (T7): the dialog says so and stays.
+  await dialog.getByRole("button", { name: "Undo from here" }).click();
+  await expect(dialog.locator('[data-slot="restore-error"]')).toHaveText(
+    "Relay could not put everything back. Undo the restore to go back.",
+  );
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  const notice = page.locator('[data-slot="restore-notice"]');
+  await expect(notice).toContainText(
+    "Relay could not put the working copy all the way back to before turn 3.",
+  );
+  const undo = notice.getByRole("button", { name: "Undo" });
+  await expect(undo).toBeVisible();
+  expect(inside(await undo.boundingBox(), window)).toBe(true);
+  expect(inside(await notice.boundingBox(), window)).toBe(true);
+  await expectNothingCut(notice, "the restore notice at 390 px");
+  await expectNothingCut(
+    page.locator('[data-slot="thread-header"]'),
+    "the header above the notice",
+  );
+  expect(await pageScrollsSideways(page)).toBe(false);
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+});
+
+for (const viewport of SIZES) {
+  test(`sessions reverse patch: a turn's reverse patch opens in a dialog that fits, says what to check, copies it, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const window = { x: 0, y: 0, ...viewport };
+    // A thread with a working copy offers Undo from here instead.
+    await openThread(page, /Refactor cart reducer/);
+    await expect(
+      page.locator('[data-slot="reverse-patch-action"]'),
+    ).toHaveCount(0);
+    await openThread(page, /Add sessions client and store/);
+    const action = page.getByRole("button", { name: "Copy reverse patch…" });
+    await action.scrollIntoViewIfNeeded();
+    await expect(action).toBeVisible();
+    await action.click();
+    const dialog = page.locator('[data-slot="reverse-patch-dialog"]');
+    await expect(
+      dialog.getByRole("heading", { name: "Reverse patch" }),
+    ).toBeVisible();
+    const patch =
+      "--- a/src/sessions/store/index.ts\n+++ b/src/sessions/store/index.ts\n@@ -1 +1 @@\n-new\n+old\n";
+    await expect(
+      dialog.locator('[data-slot="reverse-patch-text"]'),
+    ).toBeVisible();
+    expect(
+      await dialog
+        .locator('[data-slot="reverse-patch-text"]')
+        .evaluate((el) => el.textContent),
+    ).toBe(patch);
+    await expect(dialog.locator('[data-slot="reverse-patch-note"]')).toHaveText(
+      "Check it before you apply it: it reverses the edits as the agent reported them.",
+    );
+    expect(inside(await settledBox(dialog), window)).toBe(true);
+    await expectNothingCut(dialog, "the reverse patch dialog");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await dialog.getByRole("button", { name: "Copy" }).click();
+    await expect(dialog.getByRole("button", { name: "Copied" })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      patch,
+    );
+    await dialog.getByRole("button", { name: "Close" }).first().click();
+    await expect(dialog).toHaveCount(0);
+  });
+}
+
+test("sessions comments: at 960 px Escape cancels a comment box, then drops a pick, and the Changes sheet stays until the next Escape", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 960, height: 800 });
+  await open(page, "#/oturumlar", "Sessions");
+  await openThread(page, /Clean build caches/);
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  const pick = panel.locator('[data-slot="line-pick"]').first();
+  const bar = panel.locator('[data-slot="comment-pick-bar"]');
+  await pick.click();
+  await panel.getByRole("button", { name: "Comment", exact: true }).click();
+  const box = panel.locator('[data-slot="comment-editor"] textarea');
+  await expect(box).toBeFocused();
+  await box.press("Escape");
+  await expect(box).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  await pick.click();
+  await expect(bar).toBeVisible();
+  await pick.press("Escape");
+  await expect(bar).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  await pick.press("Escape");
+  await expect(panel).toHaveCount(0);
+});
+
+// Stage 4h: a local commit from the Changes panel.
+
+test("sessions commit: Commit… in Changes stages a file with the focus kept on its box, refuses a message that is too long, commits with ⌘Enter, says what was committed and lists fewer changes, with nothing cut and axe clean, at 1280 px", async ({
+  page,
+}) => {
+  const viewport = { width: 1280, height: 800 };
+  await page.setViewportSize(viewport);
+  await open(page, "#/oturumlar", "Sessions");
+  const window = { x: 0, y: 0, ...viewport };
+  await openThread(page, /Clean build caches/);
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  const rows = panel.locator('[data-slot="changes-row"]');
+  await expect(rows).toHaveCount(11);
+  await panel.getByRole("button", { name: "Commit…" }).click();
+
+  const dialog = page.locator('[data-slot="commit-dialog"]');
+  await expect(dialog.locator('[data-slot="commit-look"]')).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Commit to main" }),
+  ).toBeVisible();
+  await expect(
+    dialog.locator('[data-slot="commit-default-branch"]'),
+  ).toHaveText("This commits straight to main, the repository’s main branch.");
+  // `.env.local`, and `config/.env` on disk next to its staged deletion.
+  await expect(dialog.locator('[data-slot="commit-secret"]')).toHaveText([
+    "Relay does not commit this file: it looks like it holds a secret.",
+    "Relay does not commit this file: it looks like it holds a secret.",
+  ]);
+  await expect(dialog.locator('[data-slot="commit-filtered"]')).toHaveText(
+    "git filters this file (for example Git LFS): stage it with git.",
+  );
+  // Another repository inside this one: its box cannot change.
+  const nested = dialog.locator(
+    '[data-slot="commit-file"][data-path="vendor/plugin-kit/"]',
+  );
+  await expect(nested.locator('[data-slot="commit-nested"]')).toHaveText(
+    "This is another git repository inside this one: Relay does not add it.",
+  );
+  await expect(nested.locator('[data-slot="commit-box"]')).toBeDisabled();
+  // What goes in names the staged binary file and the rename that keeps its content.
+  const named = dialog.locator('[data-slot="commit-named"]');
+  await expect(named).toHaveCount(2);
+  await expect(named.nth(0)).toHaveAttribute("data-path", "assets/badge.png");
+  await expect(named.nth(0)).toContainText(
+    "Binary file: its content is not shown.",
+  );
+  await expect(named.nth(1)).toHaveAttribute("data-path", "docs/setup.md");
+  await expect(named.nth(1)).toContainText(
+    "Renamed from docs/install.md, with the same content.",
+  );
+  // Something is staged: the message has the focus.
+  await expect(dialog.locator('[data-slot="commit-message"]')).toBeFocused();
+  expect(inside(await settledBox(dialog), window)).toBe(true);
+  await expectNothingCut(dialog, "the commit dialog");
+  let serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  // Stage the file that is not in git yet.
+  const untracked = dialog.locator(
+    '[data-slot="commit-file"][data-path="notes/todo.txt"] [data-slot="commit-box"]',
+  );
+  await expect(untracked).toHaveAttribute("data-box", "empty");
+  await untracked.focus();
+  await page.keyboard.press("Space");
+  // While it stages, the list is busy and the box keeps the focus.
+  const list = dialog.locator('[data-slot="commit-list"]');
+  await expect(list).toHaveAttribute("aria-busy", "true");
+  await expect(untracked).toBeFocused();
+  await expect(untracked).toBeEnabled();
+  await expect(untracked).toHaveAttribute("data-box", "checked");
+  await expect(list).not.toHaveAttribute("aria-busy", "true");
+  await expect(untracked).toBeFocused();
+  const confirm = dialog.locator('[data-slot="commit-confirm"]');
+  await expect(confirm).toBeDisabled();
+  const message = dialog.locator('[data-slot="commit-message"]');
+  // Over 64 KB: Commit waits, and the message says why.
+  await message.fill("x".repeat(64 * 1024));
+  const long = dialog.locator('[data-slot="commit-message-long"]');
+  await expect(long).toHaveText("The commit message is too long.");
+  await expect(confirm).toBeDisabled();
+  await expectNothingCut(dialog, "the commit dialog with a long message");
+  await message.fill("Add the retry helper and the notes");
+  await expect(long).toHaveCount(0);
+  await expect(confirm).toBeEnabled();
+  await message.press("ControlOrMeta+Enter");
+
+  await expect(dialog).toHaveCount(0);
+  const notice = panel.locator('[data-slot="commit-notice"]');
+  await expect(notice).toContainText(/^Committed [0-9a-f]{7} to main\.$/);
+  await expect(notice.getByRole("button", { name: "Dismiss" })).toBeFocused();
+  // What was committed left Changes: the secrets, the filtered file, the unstaged part and the
+  // repository inside this one stay.
+  await expect(rows).toHaveCount(5);
+  await expect(rows).toContainText([
+    ".env.local",
+    "assets/hero.png",
+    "config/.env",
+    "docs/security.md",
+    "vendor/plugin-kit/",
+  ]);
+  await expectNothingCut(panel, "the Changes panel after a commit");
+  serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  await notice.getByRole("button", { name: "Dismiss" }).click();
+  await expect(notice).toHaveCount(0);
+  expect(await pageScrollsSideways(page)).toBe(false);
+});
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 800, height: 700 },
+]) {
+  test(`sessions commit: a refused look says why and offers Check again; refused again, the sentence and the focus stay, with nothing cut and axe clean, at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions", "&commit=C18");
+    await openThread(page, /Clean build caches/);
+    await page.locator('[data-slot="changes-button"]').click();
+    const panel = page.locator('[data-slot="changes-panel"]');
+    await panel.getByRole("button", { name: "Commit…" }).click();
+    const dialog = page.locator('[data-slot="commit-dialog"]');
+    const refused = dialog.locator('[data-slot="commit-refused"]');
+    await expect(refused).toHaveText(
+      "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+    );
+    const again = dialog.getByRole("button", { name: "Check again" });
+    await expect(again).toBeVisible();
+    expect(inside(await settledBox(dialog), { x: 0, y: 0, ...viewport })).toBe(
+      true,
+    );
+    await expectNothingCut(dialog, "the refused commit look");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    // The demo refuses again at once: the sentence stays, and so does the focus.
+    await again.focus();
+    await page.keyboard.press("Enter");
+    await expect(refused).toHaveText(
+      "Relay does not commit submodules or repositories inside this one. Commit them with git.",
+    );
+    await expect(again).toBeFocused();
+    await expect(dialog.locator('[data-slot="commit-confirm"]')).toBeDisabled();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
+
+test("phone page: Changes offers no Commit…", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPhone(page);
+  await page.getByRole("button", { name: "Open sessions list" }).click();
+  await page
+    .locator('[data-slot="thread-row"]')
+    .filter({ hasText: "Clean build caches" })
+    .click();
+  await page.locator('[data-slot="changes-button"]').click();
+  const panel = page.locator('[data-slot="changes-panel"]');
+  await expect(panel.locator('[data-slot="changes-list"]')).toBeVisible();
+  await expect(panel.locator('[data-slot="changes-commit"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Commit…" })).toHaveCount(0);
 });

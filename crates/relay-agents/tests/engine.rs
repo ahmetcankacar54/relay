@@ -2170,6 +2170,7 @@ fn sized_diff(path: &str, bytes: usize) -> FileDiff {
         patch,
         added: 1,
         removed: 0,
+        exact: false,
     }
 }
 
@@ -2239,6 +2240,7 @@ impl Provider for DiffApprovalProvider {
                 patch: "--- /dev/null\n+++ b/x\n@@ -0,0 +1,1 @@\n+a\tb\u{0007}\r\n".to_owned(),
                 added: 1,
                 removed: 0,
+                exact: false,
             }],
             true,
         );
@@ -4736,6 +4738,7 @@ impl Provider for LongToolProvider {
             patch: patch.repeat(2_000),
             added: 2_000,
             removed: 0,
+            exact: false,
         };
         let kind = ItemKind::ToolCall {
             tool: ToolKind::Edit,
@@ -5038,6 +5041,7 @@ fn bulky_call(n: usize, output: &str) -> ItemKind {
             patch: "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n".to_owned(),
             added: 1,
             removed: 1,
+            exact: false,
         }],
     }
 }
@@ -5240,5 +5244,388 @@ fn a_subscriber_holding_more_bytes_than_its_budget_is_ended_and_replay_keeps_its
     assert!(
         matches!(engine.since(&Caller::Desktop, &near_end), Replay::Events(events) if events.len() == 1)
     );
+    engine.shutdown();
+}
+
+// ---- The commands a turn left running: a failed listing, a slow one, and stopCommands ----
+
+/// The fake agent, whose threads' commands are listed and ended as the test says: each listing
+/// takes the next answer of `answers` (`None`: it fails), the last one again once they run out;
+/// a thread whose turn's text holds "slow" is listed only after `slow`; `stop_commands` waits for
+/// `release` while `ending` is set, and answers `stop_answer`. A turn that starts while commands are
+/// ended is counted in `started_while_ending`.
+struct CommandsAgent {
+    inner: FakeProvider,
+    answers: Mutex<std::collections::VecDeque<Option<usize>>>,
+    last: Mutex<Option<usize>>,
+    listed: Mutex<Vec<(String, Instant)>>,
+    texts: Arc<Mutex<HashMap<String, String>>>,
+    slow: Duration,
+    ending: AtomicBool,
+    started_ending: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    stop_answer: Mutex<Result<(), String>>,
+    started_while_ending: std::sync::atomic::AtomicUsize,
+}
+
+impl CommandsAgent {
+    fn new(answers: Vec<Option<usize>>) -> Self {
+        Self {
+            inner: FakeProvider::new(Duration::from_millis(1)),
+            answers: Mutex::new(answers.into()),
+            last: Mutex::new(Some(0)),
+            listed: Mutex::new(Vec::new()),
+            texts: Arc::new(Mutex::new(HashMap::new())),
+            slow: Duration::from_secs(2),
+            ending: AtomicBool::new(false),
+            started_ending: Mutex::new(None),
+            release: Mutex::new(None),
+            stop_answer: Mutex::new(Ok(())),
+            started_while_ending: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn listed(&self) -> Vec<(String, Instant)> {
+        self.listed.lock().unwrap().clone()
+    }
+}
+
+/// Remembers the native id a turn gets, with the turn's text.
+struct NativeOf<'a> {
+    sink: &'a dyn Sink,
+    text: String,
+    texts: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Sink for NativeOf<'_> {
+    fn event(&self, event: ProviderEvent) {
+        if let ProviderEvent::NativeId(id) = &event {
+            self.texts
+                .lock()
+                .unwrap()
+                .insert(id.clone(), self.text.clone());
+        }
+        self.sink.event(event);
+    }
+}
+
+impl Provider for CommandsAgent {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.inner.models(account_id)
+    }
+
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        if self.ending.load(Ordering::SeqCst) {
+            self.started_while_ending.fetch_add(1, Ordering::SeqCst);
+        }
+        let native = NativeOf {
+            sink,
+            text: request.text.clone(),
+            texts: Arc::clone(&self.texts),
+        };
+        self.inner.run_turn(request, &native, stop)
+    }
+
+    fn background_commands(
+        &self,
+        native_id: &str,
+    ) -> Option<Vec<relay_agents::model::BackgroundCommand>> {
+        let slow = self
+            .texts
+            .lock()
+            .unwrap()
+            .get(native_id)
+            .is_some_and(|text| text.contains("slow"));
+        if slow {
+            std::thread::sleep(self.slow);
+        }
+        self.listed
+            .lock()
+            .unwrap()
+            .push((native_id.to_owned(), Instant::now()));
+        let answer = {
+            let mut answers = self.answers.lock().unwrap();
+            match answers.pop_front() {
+                Some(answer) => {
+                    *self.last.lock().unwrap() = answer;
+                    answer
+                }
+                None => *self.last.lock().unwrap(),
+            }
+        };
+        answer.map(|count| {
+            (0..count)
+                .map(|n| relay_agents::model::BackgroundCommand {
+                    command: format!("server {n}"),
+                    cwd: "/tmp".to_owned(),
+                })
+                .collect()
+        })
+    }
+
+    fn stop_commands(&self, _native_id: &str) -> Result<(), String> {
+        self.ending.store(true, Ordering::SeqCst);
+        if let Some(started) = self.started_ending.lock().unwrap().take() {
+            let _ = started.send(());
+        }
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            let _ = release.recv_timeout(WAIT_TIMEOUT);
+        }
+        self.ending.store(false, Ordering::SeqCst);
+        self.stop_answer.lock().unwrap().clone()
+    }
+}
+
+fn commands_engine(dir: &Path, agent: &Arc<CommandsAgent>) -> (Arc<Engine>, String) {
+    let store = Store::open(dir, LockBy::Cli).unwrap();
+    let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
+    providers.insert(Agent::Claude, Arc::clone(agent) as Arc<dyn Provider>);
+    let engine = rights::allowing(Engine::new(store, providers).unwrap());
+    let folder = dir.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = engine.add_project(&folder).unwrap().id;
+    (engine, project)
+}
+
+fn commands_of(env: &Envelope, thread: &str) -> Option<u32> {
+    match &env.op {
+        Op::ThreadUpsert { thread: t } if t.id == thread => Some(t.background_commands),
+        _ => None,
+    }
+}
+
+/// A listing that fails keeps the count known before and is tried again, each time a little
+/// later; only a complete listing changes the count, and none left ends the reading.
+#[test]
+fn a_failed_listing_keeps_the_count_and_is_read_again_later() {
+    let tmp = tempdir().unwrap();
+    let agent = Arc::new(CommandsAgent::new(vec![Some(2), None, None, None, Some(0)]));
+    let (engine, project) = commands_engine(tmp.path(), &agent);
+    engine.set_commands_every(Duration::from_millis(100));
+    let desk = engine.subscribe(Caller::Desktop);
+    let thread = engine.create_thread(new_thread(&project, "T")).unwrap().id;
+    engine.send(&thread, msg("m-1", "say hi")).unwrap();
+
+    let seen = recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(2)
+    });
+    assert!(
+        seen.iter()
+            .all(|env| commands_of(env, &thread) != Some(2) || env == seen.last().unwrap())
+    );
+    // Through the failed listings the count stays; the complete one that finds none ends it.
+    let seen = recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(0)
+    });
+    let changes: Vec<u32> = seen
+        .iter()
+        .filter_map(|env| commands_of(env, &thread))
+        .filter(|count| *count != 2)
+        .collect();
+    assert_eq!(changes, [0], "{seen:#?}");
+    let listed = agent.listed();
+    assert_eq!(listed.len(), 5, "{listed:?}");
+    // The waits after failed listings grow: 100, 200, 400 ms (and the first one 100 ms).
+    let gaps: Vec<Duration> = listed.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    assert!(gaps[1] >= Duration::from_millis(90), "{gaps:?}");
+    assert!(gaps[2] >= Duration::from_millis(190), "{gaps:?}");
+    assert!(gaps[3] >= Duration::from_millis(390), "{gaps:?}");
+    // None left: no more reading.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(agent.listed().len(), 5);
+    let saved = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(saved.background_commands, 0);
+    engine.shutdown();
+}
+
+/// A thread whose listing is slow never holds up the listing of another thread.
+#[test]
+fn a_slow_listing_does_not_hold_up_another_threads() {
+    let tmp = tempdir().unwrap();
+    let agent = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &agent);
+    let desk = engine.subscribe(Caller::Desktop);
+    let slow = engine
+        .create_thread(new_thread(&project, "Slow"))
+        .unwrap()
+        .id;
+    let fast = engine
+        .create_thread(new_thread(&project, "Fast"))
+        .unwrap()
+        .id;
+
+    engine.send(&slow, msg("m-1", "say slow")).unwrap();
+    recv_until(
+        &desk,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread } if thread.id == slow && thread.turn == 1 && thread.state == ThreadState::Idle),
+    );
+    // The slow listing has started (it waits two seconds) when the other thread's turn ends.
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    engine.send(&fast, msg("m-2", "say fast")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &fast) == Some(1)
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the fast thread waited {:?}",
+        started.elapsed()
+    );
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &slow) == Some(1)
+    });
+    engine.shutdown();
+}
+
+/// While `thread.stopCommands` ends a thread's commands, a turn of that thread never starts: a
+/// message sent then waits until they are ended. A clean the agent could not do is said so.
+#[test]
+fn no_turn_starts_while_stop_commands_ends_the_threads_commands() {
+    let tmp = tempdir().unwrap();
+    let agent = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &agent);
+    let desk = engine.subscribe(Caller::Desktop);
+    let thread = engine.create_thread(new_thread(&project, "T")).unwrap().id;
+    engine.send(&thread, msg("m-1", "say one")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *agent.started_ending.lock().unwrap() = Some(started_tx);
+    *agent.release.lock().unwrap() = Some(release_rx);
+    let stopping = {
+        let engine = Arc::clone(&engine);
+        let thread = thread.clone();
+        std::thread::spawn(move || {
+            engine.call(
+                &Caller::Desktop,
+                "thread.stopCommands",
+                serde_json::json!({ "id": thread }),
+            )
+        })
+    };
+    started_rx.recv_timeout(WAIT_TIMEOUT).unwrap();
+
+    // A message sent while the commands are ended waits.
+    let sent = engine.send(&thread, msg("m-2", "say two")).unwrap();
+    assert!(sent.queued);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(agent.started_while_ending.load(Ordering::SeqCst), 0);
+    let waiting = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(waiting.state, ThreadState::Queued);
+    assert_eq!(waiting.turn, 1);
+
+    // Once they are ended, it runs.
+    release_tx.send(()).unwrap();
+    assert_eq!(stopping.join().unwrap().unwrap(), serde_json::json!({}));
+    recv_until(
+        &desk,
+        WAIT_TIMEOUT,
+        |env| matches!(&env.op, Op::ThreadUpsert { thread: t } if t.id == thread && t.turn == 2 && t.state == ThreadState::Idle),
+    );
+    assert_eq!(agent.started_while_ending.load(Ordering::SeqCst), 0);
+
+    // An agent that could not end them says so; the count stays.
+    *agent.stop_answer.lock().unwrap() = Err("The agent could not end them.".to_owned());
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+    let err = engine
+        .call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            serde_json::json!({ "id": thread }),
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "The agent could not end them.");
+    let saved = engine.with_store(|s| s.thread(&thread)).unwrap().unwrap();
+    assert_eq!(saved.background_commands, 1);
+    engine.shutdown();
+}
+
+/// The commands a thread left on a provider that was replaced while another turn runs on it are
+/// still counted, and `thread.stopCommands` ends them there too.
+#[test]
+fn a_replaced_provider_that_still_runs_is_asked_for_the_commands_it_holds() {
+    let tmp = tempdir().unwrap();
+    let old = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &old);
+    engine.set_commands_every(Duration::from_millis(50));
+    let desk = engine.subscribe(Caller::Desktop);
+    let busy = engine.create_thread(new_thread(&project, "A")).unwrap().id;
+    engine.send(&busy, msg("m-1", "wait")).unwrap();
+    let thread = engine.create_thread(new_thread(&project, "B")).unwrap().id;
+    engine.send(&thread, msg("m-2", "say hi")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+
+    let new = Arc::new(CommandsAgent::new(vec![Some(0)]));
+    engine.set_provider(Agent::Claude, Some(Arc::clone(&new) as Arc<dyn Provider>));
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while new.listed().len() < 3 {
+        assert!(Instant::now() < deadline, "the new provider was not asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let count = || {
+        engine
+            .with_store(|s| s.thread(&thread))
+            .unwrap()
+            .unwrap()
+            .background_commands
+    };
+    assert_eq!(count(), 1);
+
+    // Stop succeeds only when every provider ended them.
+    let stop = || {
+        engine.call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            serde_json::json!({ "id": thread }),
+        )
+    };
+    *old.stop_answer.lock().unwrap() = Err("The agent could not end them.".to_owned());
+    assert_eq!(stop().unwrap_err().message, "The agent could not end them.");
+    assert_eq!(count(), 1);
+    *old.stop_answer.lock().unwrap() = Ok(());
+    *old.last.lock().unwrap() = Some(0);
+    stop().unwrap();
+    assert_eq!(count(), 0);
+    engine.shutdown();
+}
+
+/// An agent taken away took its commands with it: the count goes to none, and Stop does not fail.
+#[test]
+fn a_removed_provider_leaves_no_commands_behind() {
+    let tmp = tempdir().unwrap();
+    let agent = Arc::new(CommandsAgent::new(vec![Some(1)]));
+    let (engine, project) = commands_engine(tmp.path(), &agent);
+    engine.set_commands_every(Duration::from_millis(100));
+    let desk = engine.subscribe(Caller::Desktop);
+    let thread = engine.create_thread(new_thread(&project, "T")).unwrap().id;
+    engine.send(&thread, msg("m-1", "say hi")).unwrap();
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(1)
+    });
+
+    engine.set_provider(Agent::Claude, None);
+    recv_until(&desk, WAIT_TIMEOUT, |env| {
+        commands_of(env, &thread) == Some(0)
+    });
+    engine
+        .call(
+            &Caller::Desktop,
+            "thread.stopCommands",
+            serde_json::json!({ "id": thread }),
+        )
+        .unwrap();
     engine.shutdown();
 }

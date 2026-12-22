@@ -22,7 +22,7 @@ import {
   capabilitiesFor,
   modelsFor,
 } from "./demo-agents";
-import { demoChanges } from "./demo-changes";
+import { createDemoCommits, type DemoCommitRefusal } from "./demo-commit";
 import {
   IMPORT_MESSAGES,
   demoExternalMessages,
@@ -47,6 +47,8 @@ import { demoSearch } from "./demo-search";
 import { seedDemoData } from "./demo-seed";
 import { createDemoThreadCalls } from "./demo-thread-calls";
 import { createDemoTurns } from "./demo-turn";
+import { createDemoRestore } from "./demo-restore";
+import { createDemoWorktrees } from "./demo-worktree";
 import { base64ToBytes, bytesToBase64 } from "../lib/images";
 
 export { deriveThreadTitle } from "./demo-engine";
@@ -64,6 +66,8 @@ export interface DemoClientOptions {
   desktop?: boolean;
   /** `fail`: `limits.get` is refused, as by an engine that does not answer it yet. */
   limits?: "fail";
+  /** Every commit call is refused with this sentence (R4h's C2, C4 or C5). */
+  commitRefusal?: DemoCommitRefusal;
 }
 
 export interface DemoSessionsClient extends SessionsClient {
@@ -123,16 +127,26 @@ export function createDemoClient(
     limitsList,
     subscribers,
     images: new Map(),
+    removedAccounts: new Set(),
     focused: null,
   };
   const records = createDemoRecords(s);
   const { cursor, emit, addImage, dropThreadAttachments, appendItem } = records;
   const turns = createDemoTurns(s, records);
   const { signalStop, finishTurn } = turns;
-  const { threadCall } = createDemoThreadCalls(s, records, turns);
+  const worktrees = createDemoWorktrees(s, records);
+  const restore = createDemoRestore(s, records);
+  const commits = createDemoCommits(s, options.commitRefusal);
+  const { threadCall, clearContinuations } = createDemoThreadCalls(
+    s,
+    records,
+    turns,
+    worktrees,
+  );
 
   if (options.seed !== false) {
     seedDemoData(s, records, turns);
+    worktrees.seed();
   }
 
   async function call<M extends keyof SessionsMethods>(
@@ -168,7 +182,9 @@ export function createDemoClient(
       case "accounts.get": {
         const p = params as SessionsMethods["accounts.get"]["params"];
         return {
-          accounts: accountsFor(p.agent),
+          accounts: accountsFor(p.agent).filter(
+            (account) => !s.removedAccounts.has(account.id),
+          ),
         } as SessionsMethods[M]["result"];
       }
 
@@ -261,18 +277,11 @@ export function createDemoClient(
         const p = params as SessionsMethods["changes.get"]["params"];
         const thread = threads.get(p.threadId);
         if (!thread) throw new SessionsError("not-found", "Not found.");
-        const edits = (itemsByThread.get(p.threadId) ?? []).flatMap((item) =>
-          item.type === "tool-call" ? item.diffs : [],
-        );
         // git takes a moment, so the panel's loading state can be seen.
         await new Promise((resolve) => setTimeout(resolve, stepMs * 3));
+        // The demo's Changes, less what a commit from the thread took out of them.
         return clone(
-          demoChanges({
-            threadId: thread.id,
-            projectId: thread.projectId,
-            seeded: thread.id.startsWith("demo-thread-"),
-            edits,
-          }),
+          commits.changes(threads.get(p.threadId) ?? thread),
         ) as SessionsMethods[M]["result"];
       }
 
@@ -415,6 +424,58 @@ export function createDemoClient(
         return {} as SessionsMethods[M]["result"];
       }
 
+      // A session's working copy (R4f): desktop only.
+      case "worktree.base":
+        return (await worktrees.base(
+          params as SessionsMethods["worktree.base"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "worktree.inspect":
+        return (await worktrees.inspect(
+          params as SessionsMethods["worktree.inspect"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "worktree.remove":
+        return (await worktrees.remove(
+          params as SessionsMethods["worktree.remove"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      // Undoing turns in a working copy (R4g): desktop only.
+      case "restore.preview":
+        return (await restore.preview(
+          params as SessionsMethods["restore.preview"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "restore.apply":
+        return (await restore.apply(
+          params as SessionsMethods["restore.apply"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      // A local commit from Changes (R4h): desktop only.
+      case "commit.preview":
+        return (await commits.preview(
+          params as SessionsMethods["commit.preview"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "commit.stage":
+        return (await commits.stage(
+          params as SessionsMethods["commit.stage"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "commit.apply":
+        return (await commits.apply(
+          params as SessionsMethods["commit.apply"]["params"],
+        )) as SessionsMethods[M]["result"];
+
+      case "thread.create": {
+        // Making a working copy takes a moment, so the page's line can be seen.
+        const p = params as SessionsMethods["thread.create"]["params"];
+        if (p.worktree) {
+          await new Promise((resolve) => setTimeout(resolve, stepMs * 8));
+        }
+        return threadCall(method, params);
+      }
+
       case "limits.get": {
         if (options.limits === "fail") {
           throw new SessionsError("invalid", "Unknown method: limits.get");
@@ -468,6 +529,7 @@ export function createDemoClient(
 
   function shutdown(): void {
     s.shutDown = true;
+    clearContinuations();
     for (const active of [...running.values()]) {
       signalStop(active);
     }

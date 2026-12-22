@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::model::{
-    AccessMode, AccountInfo, Agent, Caller, Capabilities, Cursor, Item, Model, Op, Thread,
+    AccessMode, AccountInfo, Agent, Caller, Capabilities, Cursor, Item, Model, Op, Project, Thread,
 };
 use crate::provider::TurnEnd;
 use crate::store::{NewThread, SearchHits, Store, StoreError};
@@ -42,76 +42,7 @@ impl Engine {
         // The model and the effort a thread keeps are plain names, whoever creates it.
         (new.model, new.effort) = plain_model_and_effort(new.model.take(), new.effort.take())?;
         let mut core = self.lock_core();
-        if core.removing_projects.contains(&new.project_id) {
-            return Err(EngineError::NotFound);
-        }
-        let project = core
-            .store()?
-            .project(&new.project_id)
-            .map_err(map_store_err)?
-            .ok_or(EngineError::NotFound)?;
-
-        if let Caller::Device { id: device_id } = caller {
-            if !core.device_allowed(caller) {
-                return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
-            }
-            // A project or an account closed to phones is to a device as one that is not there.
-            if !project.phone {
-                return Err(EngineError::NotFound);
-            }
-            if let Some(account_id) = new.account_id.as_deref()
-                && !core.policy.account_on_phone(account_id)
-            {
-                return Err(EngineError::NotFound);
-            }
-            if new.access == AccessMode::Full && !core.policy.full_on_phone(device_id) {
-                return Err(EngineError::Forbidden(
-                    "Full access is not allowed from this device.".to_owned(),
-                ));
-            }
-        }
-
-        let provider = core
-            .providers
-            .get(&new.agent)
-            .cloned()
-            .ok_or(EngineError::NoProvider)?;
-
-        let caps = provider.capabilities();
-
-        if validate_access && !caps.access.iter().any(|offer| offer.mode == new.access) {
-            return Err(EngineError::Invalid(
-                "Access mode is not offered by this agent.".to_owned(),
-            ));
-        }
-        // Full access is confirmed for one message at a time; the thread keeps the agent's
-        // ask mode instead.
-        new.access = stored_access(&caps, new.access);
-
-        if caps.accounts {
-            let Some(account_id) = new.account_id.as_deref() else {
-                return Err(EngineError::Invalid(
-                    "This agent requires an account.".to_owned(),
-                ));
-            };
-            let Some(info) = core
-                .accounts
-                .list(new.agent)
-                .into_iter()
-                .find(|account| account.id == account_id)
-            else {
-                return Err(EngineError::Invalid("Unknown account.".to_owned()));
-            };
-            new.account_name = Some(info.name);
-        } else {
-            if new.account_id.is_some() {
-                return Err(EngineError::Invalid(
-                    "This agent does not take an account.".to_owned(),
-                ));
-            }
-            new.account_name = None;
-        }
-
+        core.check_new_thread(caller, &mut new, validate_access)?;
         let thread = core.store()?.create_thread(new).map_err(map_store_err)?;
         core.place_on_phone(&thread);
         core.emit_thread_upsert(thread.clone());
@@ -470,9 +401,7 @@ impl Engine {
             load_visible_thread(&core, caller, thread_id)?;
 
             core.removing.insert(thread_id.to_owned());
-            if let Some(pos) = core.wait_queue.iter().position(|id| id == thread_id) {
-                core.wait_queue.remove(pos);
-            }
+            core.unwait(thread_id);
             super::messages::halt_full(&mut core, thread_id);
 
             let stop_grace = core.stop_grace;
@@ -530,6 +459,7 @@ impl Engine {
             };
             core.fallback_titles.remove(thread_id);
             core.held_said.remove(thread_id);
+            core.continuations.remove(thread_id);
             let devices_saw_it = core.forget_on_phone(thread_id);
             core.emit_op(
                 Op::ThreadRemove {
@@ -546,6 +476,90 @@ impl Engine {
         // Its turn has ended: the provider ends whatever it still runs for the thread.
         forget_threads(forget);
         Ok(())
+    }
+}
+
+impl Core {
+    /// Every check `thread.create` makes before anything is stored, for `caller`: the project is
+    /// there (and, for a device, open to it), the agent is, its access mode is offered (when
+    /// `validate_access`), and its account is one it has. `new` comes out as it is kept: the
+    /// access a thread may keep, the account's name. Answers the project.
+    pub(super) fn check_new_thread(
+        &self,
+        caller: &Caller,
+        new: &mut NewThread,
+        validate_access: bool,
+    ) -> Result<Project, EngineError> {
+        if self.removing_projects.contains(&new.project_id) {
+            return Err(EngineError::NotFound);
+        }
+        let project = self
+            .store()?
+            .project(&new.project_id)
+            .map_err(map_store_err)?
+            .ok_or(EngineError::NotFound)?;
+
+        if let Caller::Device { id: device_id } = caller {
+            if !self.device_allowed(caller) {
+                return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+            }
+            // A project or an account closed to phones is to a device as one that is not there.
+            if !project.phone {
+                return Err(EngineError::NotFound);
+            }
+            if let Some(account_id) = new.account_id.as_deref()
+                && !self.policy.account_on_phone(account_id)
+            {
+                return Err(EngineError::NotFound);
+            }
+            if new.access == AccessMode::Full && !self.policy.full_on_phone(device_id) {
+                return Err(EngineError::Forbidden(
+                    "Full access is not allowed from this device.".to_owned(),
+                ));
+            }
+        }
+
+        let provider = self
+            .providers
+            .get(&new.agent)
+            .cloned()
+            .ok_or(EngineError::NoProvider)?;
+
+        let caps = provider.capabilities();
+
+        if validate_access && !caps.access.iter().any(|offer| offer.mode == new.access) {
+            return Err(EngineError::Invalid(
+                "Access mode is not offered by this agent.".to_owned(),
+            ));
+        }
+        // Full access is confirmed for one message at a time; the thread keeps the agent's
+        // ask mode instead.
+        new.access = stored_access(&caps, new.access);
+
+        if caps.accounts {
+            let Some(account_id) = new.account_id.as_deref() else {
+                return Err(EngineError::Invalid(
+                    "This agent requires an account.".to_owned(),
+                ));
+            };
+            let Some(info) = self
+                .accounts
+                .list(new.agent)
+                .into_iter()
+                .find(|account| account.id == account_id)
+            else {
+                return Err(EngineError::Invalid("Unknown account.".to_owned()));
+            };
+            new.account_name = Some(info.name);
+        } else {
+            if new.account_id.is_some() {
+                return Err(EngineError::Invalid(
+                    "This agent does not take an account.".to_owned(),
+                ));
+            }
+            new.account_name = None;
+        }
+        Ok(project)
     }
 }
 

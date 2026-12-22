@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    Agent, AppendField, ApprovalChoice, ApprovalOption, Capabilities, Failure, FileDiff, ItemKind,
-    ItemStatus, Limits, Model, Thread, TurnOptions, TurnUsage,
+    Agent, AppendField, ApprovalChoice, ApprovalOption, BackgroundCommand, Capabilities, Failure,
+    FileDiff, ItemKind, ItemStatus, Limits, Model, Thread, TurnOptions, TurnUsage,
 };
 
 pub use crate::model::AccountInfo;
@@ -353,6 +353,9 @@ pub struct ExternalSession {
     pub title: String,
     /// Unix ms; 0 when the agent does not say.
     pub updated_at: i64,
+    /// Unix ms it started (its first message, or the creation of the file that keeps it); 0 when
+    /// the agent does not say.
+    pub created_at: i64,
     /// Claude only: the Relay account whose profile keeps it.
     pub account_id: Option<String>,
     pub account_name: Option<String>,
@@ -434,6 +437,28 @@ pub trait Provider: Send + Sync {
     /// or commands its turns left running. Called with the thread's native id once its turn has
     /// ended, outside the engine's lock; the engine does not wait for it beyond a short limit.
     fn forget_thread(&self, _native_id: &str) {}
+    /// The commands the turns of thread `native_id` left running in the background, as the agent
+    /// lists them now. Empty when there are none, when the agent keeps none between turns (the
+    /// default), or when nothing that held the thread runs any more. `None` when they could not
+    /// be listed completely (an error, a refusal, or no answer in time, on any page): the engine
+    /// then keeps what it knew. It never starts anything to find out, and answers within a few
+    /// seconds. Called outside the engine's lock.
+    fn background_commands(&self, _native_id: &str) -> Option<Vec<BackgroundCommand>> {
+        Some(Vec::new())
+    }
+    /// Whether the agent may keep commands running between turns, which
+    /// [`Provider::background_commands`] then lists: until a complete listing after a turn's end,
+    /// such a turn may still be writing in its folder. False by default (none are kept).
+    fn reports_background_commands(&self) -> bool {
+        false
+    }
+    /// Ends the commands the turns of thread `native_id` left running in the background (the
+    /// owner's `thread.stopCommands`). Called outside the engine's lock, while no turn of the
+    /// thread runs or starts; returns within a few seconds. Never ends work of another thread: when
+    /// they cannot be ended without that, `Err` says so in one plain sentence. Nothing by default.
+    fn stop_commands(&self, _native_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Ends everything it started. Called once when the engine shuts down.
     fn shutdown(&self) {}
 }

@@ -813,23 +813,31 @@ pub(crate) fn list_threads(
     Some(listed)
 }
 
-/// The thread `id` as the server keeps it, when its folder is `folder`. `Some(None)` when the
-/// server has no such thread there; `None` when it could not be asked.
+/// The thread `id` as the server keeps it, when its folder is `folder`, with when it was created
+/// (Unix ms; 0 when the server does not say). `Some(None)` when the server has no such thread
+/// there; `None` when it could not be asked.
 pub(crate) fn find_thread(
     call: &mut dyn FnMut(&str, Value) -> Asked,
     id: &str,
     folder: &Path,
-) -> Option<Option<Listed>> {
+) -> Option<Option<(Listed, i64)>> {
     let in_folder =
         |thread: &Listed| thread.id == id && crate::external::same_folder(&thread.folder, folder);
     let params = json!({ "threadId": id, "includeTurns": false });
     match call("thread/read", params) {
-        Asked::Answer(result) => Some(listed_thread(&result["thread"]).filter(in_folder)),
+        Asked::Answer(result) => {
+            let created = crate::external::listed_ms(&when(&result["thread"]["createdAt"]));
+            Some(
+                listed_thread(&result["thread"])
+                    .filter(in_folder)
+                    .map(|listed| (listed, created)),
+            )
+        }
         // A server without the request, or one that does not have the thread: the folder's
-        // listing says which.
+        // listing says which (and not when it was created).
         Asked::Refused => {
             let listed = list_threads(call, Some(folder), LISTED * PAGES)?;
-            Some(listed.into_iter().find(in_folder))
+            Some(listed.into_iter().find(in_folder).map(|listed| (listed, 0)))
         }
         Asked::Failed => None,
     }
@@ -971,7 +979,9 @@ fn last(mut all: Vec<Said>, most: usize) -> Vec<Said> {
 
 /// What the user and the agent said in one turn, in order, each cut to `chars` characters.
 /// The commands, file changes, reasoning and the rest of a turn's items are not messages and
-/// are left out.
+/// are left out. Each is dated by when the turn started (its items name no time of their own),
+/// which is earlier than when the agent answered: an import takes the thread's last activity
+/// from the record's last change when that is later.
 fn messages(turn: &Value, chars: usize) -> Vec<Said> {
     let at = turn["startedAt"]
         .as_i64()

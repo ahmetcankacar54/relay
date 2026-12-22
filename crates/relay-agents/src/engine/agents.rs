@@ -45,7 +45,11 @@ impl Engine {
                         if !core.providers.values().any(|p| same_provider(p, &old))
                             && !core.retiring.iter().any(|(_, p)| same_provider(p, &old)) =>
                     {
-                        if core.workers.values().any(|p| same_provider(p, &old)) {
+                        if core
+                            .workers
+                            .values()
+                            .any(|worker| same_provider(&worker.provider, &old))
+                        {
                             core.retiring.push((agent, old));
                             Vec::new()
                         } else {

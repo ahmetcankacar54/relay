@@ -38,6 +38,7 @@ export function useRowActions({
     y: number;
   }>();
   const [removing, setRemoving] = useState<Thread>();
+  const [deletingWorktree, setDeletingWorktree] = useState<Thread>();
   /** The row whose menu opened last and the list's order then: focus goes back there. */
   const lastRef = useRef<{ id: string; order: readonly string[] }>(undefined);
 
@@ -121,6 +122,9 @@ export function useRowActions({
       case "remove":
         setRemoving(thread);
         return;
+      case "delete-worktree":
+        setDeletingWorktree(thread);
+        return;
     }
   }
 
@@ -135,6 +139,9 @@ export function useRowActions({
     },
     removing,
     closeRemove: () => setRemoving(undefined),
+    /** The thread whose working copy the Delete dialog asks about. */
+    deletingWorktree,
+    closeDeleteWorktree: () => setDeletingWorktree(undefined),
     /** The Remove dialog closed (cancelled, or the thread removed): focus back to the row. */
     afterRemove: () => back(),
   };

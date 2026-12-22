@@ -6,8 +6,8 @@ import type {
 
 /**
  * Every account event on and ntfy picked: what the group shows before a URL is saved. The
- * sessions' events stay off, and no project's posts carry a session's title, until the owner
- * turns them on.
+ * sessions' events stay off, no project's posts carry a session's title, and no post links to the
+ * phone page, until the owner turns them on.
  */
 export const DEFAULT_REMOTE_NOTIFY: Required<
   Omit<RemoteNotifySettings, "url">
@@ -24,6 +24,7 @@ export const DEFAULT_REMOTE_NOTIFY: Required<
     sessionFinished: false,
   },
   sessionTitleProjects: [],
+  phoneLink: false,
 };
 
 /** The sessions' four events, in the order of Settings → Sessions. */
@@ -40,6 +41,7 @@ export function remoteNotifySettings(
 ): RemoteNotifySettings & {
   events: Required<RemoteNotifyEvents>;
   sessionTitleProjects: string[];
+  phoneLink: boolean;
 } {
   const saved = settings.remoteNotify;
   return {
@@ -48,6 +50,7 @@ export function remoteNotifySettings(
     events: { ...DEFAULT_REMOTE_NOTIFY.events, ...saved?.events },
     sessionTitleProjects:
       saved?.sessionTitleProjects ?? DEFAULT_REMOTE_NOTIFY.sessionTitleProjects,
+    phoneLink: saved?.phoneLink ?? DEFAULT_REMOTE_NOTIFY.phoneLink,
   };
 }
 

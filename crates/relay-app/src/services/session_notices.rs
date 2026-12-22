@@ -5,7 +5,9 @@
 //!
 //! A notification says only the thread's title (cut to [`MAX_TITLE_CHARS`], hidden characters
 //! written out by [`approval::visible`]) and the kind of event: never a tool's name, a question's
-//! text or an error's text, since the system shows it on the lock screen. None is raised for a
+//! text or an error's text, since the system shows it on the lock screen. A title can be the
+//! first words of a prompt: with "Show session titles in notifications" (Settings → Sessions) off,
+//! the agent's name stands in its place, and nothing of the thread is said. None is raised for a
 //! thread the main window has in view while it is the front window, more than one per thread and
 //! kind every [`RAISE_EVERY`], or for a thread that was removed. A click shows the main window on
 //! the Sessions page with that thread open (`#/oturumlar/<thread id>`).
@@ -22,14 +24,18 @@
 //! (a topic is usually read on the phone), as the engine holds the session when the post is built
 //! (each try of it), not as the event said. It is held back as the local notification is
 //! (while the main window has the thread in view, and by the same [`RAISE_EVERY`] per thread and
-//! kind), whether or not the local switch is on.
+//! kind), whether or not the local switch is on. With the owner's "Link to the phone page" on, a
+//! post also carries the phone page's root (`https://<tailnet name>/`, never a session's address)
+//! while the phone server answers this Mac's tailnet name. Like the title, the link is asked for
+//! again each time the post is built ([`link_still_allowed`]): a post queued, or retried, after
+//! the owner turned the link off or the phone server stopped answering that name goes without it.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use relay_agents::approval;
-use relay_agents::model::{Envelope, ItemKind, Op, Thread, ThreadState};
-use relay_core::remote_notify::{RemoteEventName, RemoteNotice};
+use relay_agents::model::{Agent, Envelope, ItemKind, Op, Thread, ThreadState};
+use relay_core::remote_notify::{RemoteEventName, RemoteNotice, phone_page_link};
 use relay_core::shared::remote_notify::RemoteSessionChoices;
 use relay_core::shared::routes::{Destination, PageId, ThreadId};
 use relay_core::shared::session_settings::SessionNotifyChoices;
@@ -102,6 +108,11 @@ impl NoticeKind {
 pub trait NoticeHost {
     /// The four switches as they are now.
     fn choices(&self) -> SessionNotifyChoices;
+    /// Whether a notification shows the thread's title ("Show session titles in notifications").
+    fn notification_titles(&self) -> bool;
+    /// The agent's name, as the Sessions page says it: a notification's title in place of the
+    /// thread's when titles are not shown.
+    fn agent_name(&self, agent: Agent) -> String;
     /// Whether the main window is the front window and has thread `thread_id` in view.
     fn in_view(&self, thread_id: &str) -> bool;
     /// The words for `kind` ([`NoticeKind::message_id`]), in the app's language.
@@ -115,6 +126,8 @@ pub trait NoticeHost {
     fn remote(&self) -> RemoteSessionChoices;
     /// The words a post of `kind` says ([`NoticeKind::remote_message_id`]), in the app's language.
     fn remote_text(&self, kind: NoticeKind) -> String;
+    /// The tailnet name the phone server answers now, if it does.
+    fn phone_name(&self) -> Option<String>;
     /// Whether thread `thread_id` is kept from phones now, as the engine holds it (not as the
     /// event that raised the notice said); a thread the engine no longer has counts as kept.
     fn kept_from_phones(&self, thread_id: &str) -> bool;
@@ -285,7 +298,11 @@ impl<C: Clock> SessionNotices<C> {
         }
         self.raised.insert(key, now);
         if local {
-            let title = notice_title(&thread.title).unwrap_or_else(|| host.untitled());
+            let title = if host.notification_titles() {
+                notice_title(&thread.title).unwrap_or_else(|| host.untitled())
+            } else {
+                host.agent_name(thread.agent)
+            };
             host.post(title, host.kind_text(kind), thread_action(&thread.id));
         }
         if to_remote {
@@ -295,18 +312,41 @@ impl<C: Clock> SessionNotices<C> {
             let title = (remote.titles(&thread.project_id) && !host.kept_from_phones(&thread.id))
                 .then(|| notice_title(&thread.title))
                 .flatten();
+            // The phone page's root only: which session it was is never in the link.
+            let click = remote
+                .phone_link
+                .then(|| host.phone_name())
+                .flatten()
+                .and_then(|name| phone_page_link(&name));
             host.post_remote(
-                remote_notice(kind, host.remote_text(kind), title),
+                remote_notice(kind, host.remote_text(kind), title, click),
                 &thread.id,
             );
         }
     }
 }
 
+/// Whether a session's post queued with `link` may still carry it when it is built (each try):
+/// only while "Link to the phone page" is still on and the phone server still answers the name
+/// the link was made from. Asked again as the title is ([`NoticeHost::kept_from_phones`]); once
+/// it is refused the post goes without its link.
+pub fn link_still_allowed(
+    remote: &RemoteSessionChoices,
+    answered: Option<&str>,
+    link: &str,
+) -> bool {
+    remote.phone_link && answered.and_then(phone_page_link).as_deref() == Some(link)
+}
+
 /// A session's post to the owner's ntfy topic or webhook: `text`, the kind of event, as its title,
-/// and the session's `title` (already cleaned by [`notice_title`]) only when given. No account,
-/// thread id, tool, question or error goes with it.
-pub fn remote_notice(kind: NoticeKind, text: String, title: Option<String>) -> RemoteNotice {
+/// the session's `title` (already cleaned by [`notice_title`]) only when given, and `click`, the
+/// phone page's root, only when given. No account, thread id, tool, question or error goes with it.
+pub fn remote_notice(
+    kind: NoticeKind,
+    text: String,
+    title: Option<String>,
+    click: Option<String>,
+) -> RemoteNotice {
     RemoteNotice {
         event: kind.remote_event(),
         account_name: None,
@@ -316,6 +356,7 @@ pub fn remote_notice(kind: NoticeKind, text: String, title: Option<String>) -> R
         title: text,
         message: String::new(),
         session_title: title,
+        click,
     }
 }
 
@@ -332,6 +373,15 @@ pub fn notice_title(title: &str) -> Option<String> {
     let mut cut: String = shown.chars().take(MAX_TITLE_CHARS - 1).collect();
     cut.push('…');
     Some(cut)
+}
+
+/// The catalog message of `agent`'s name: the words the Sessions page says it with.
+pub fn agent_message_id(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "sessions.agentClaude",
+        Agent::Codex => "sessions.agentCodex",
+        Agent::Antigravity => "sessions.agentAntigravity",
+    }
 }
 
 /// What a click on a thread's notification opens: the Sessions page with the thread open
@@ -396,6 +446,10 @@ mod tests {
         kept: RefCell<HashSet<String>>,
         /// The thread each remote post was about.
         remote_threads: RefCell<Vec<String>>,
+        /// "Show session titles in notifications".
+        titles: RefCell<bool>,
+        /// The tailnet name the phone server answers.
+        phone_name: RefCell<Option<String>>,
     }
 
     impl Recorder {
@@ -408,6 +462,8 @@ mod tests {
                 remote_posted: RefCell::new(Vec::new()),
                 kept: RefCell::new(HashSet::new()),
                 remote_threads: RefCell::new(Vec::new()),
+                titles: RefCell::new(true),
+                phone_name: RefCell::new(None),
             }
         }
 
@@ -433,6 +489,18 @@ mod tests {
     impl NoticeHost for Recorder {
         fn choices(&self) -> SessionNotifyChoices {
             *self.choices.borrow()
+        }
+
+        fn notification_titles(&self) -> bool {
+            *self.titles.borrow()
+        }
+
+        fn agent_name(&self, agent: Agent) -> String {
+            relay_i18n::translate(Locale::En, agent_message_id(agent), &Args::new())
+        }
+
+        fn phone_name(&self) -> Option<String> {
+            self.phone_name.borrow().clone()
         }
 
         fn in_view(&self, thread_id: &str) -> bool {
@@ -490,6 +558,10 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             not_for_phones: false,
+            background_commands: 0,
+            continue_at: None,
+            worktree: None,
+            restore: None,
         }
     }
 
@@ -849,6 +921,7 @@ mod tests {
             },
             session_title_projects: (!title_projects.is_empty())
                 .then(|| title_projects.iter().map(|id| (*id).to_owned()).collect()),
+            phone_link: None,
         }
     }
 
@@ -1173,7 +1246,12 @@ mod tests {
             NoticeKind::Failure.remote_message_id(),
             &Args::new(),
         );
-        let notice = remote_notice(NoticeKind::Failure, text, Some("Fix the build".into()));
+        let notice = remote_notice(
+            NoticeKind::Failure,
+            text,
+            Some("Fix the build".into()),
+            None,
+        );
         let handle = notifier.notify(notice.clone()).expect("posted");
         handle.join().unwrap();
         let calls = calls.lock().unwrap();
@@ -1189,5 +1267,217 @@ mod tests {
         assert!(title.1.starts_with("=?UTF-8?B?"), "{}", title.1);
         let tags = headers.iter().find(|(k, _)| k == "Tags").unwrap();
         assert_eq!(tags.1, "x,relay");
+    }
+
+    #[test]
+    fn with_titles_off_a_notification_says_the_agent_and_the_kind_and_nothing_of_the_thread() {
+        let (mut notices, clock, host) = notices();
+        *host.titles.borrow_mut() = false;
+        host.choices.borrow_mut().finished = true;
+        notices.observe(&host, &every_kind());
+        let posted = host.take();
+        assert_eq!(
+            posted,
+            vec![
+                post("Codex", "Needs approval", T1),
+                post("Codex", "Needs an answer", T1),
+                post("Codex", "The agent finished", T1),
+                post("Codex", "Failed", T1),
+            ]
+        );
+        for (title, body, _) in &posted {
+            assert!(
+                !title.contains("Fix") && !body.contains("Fix"),
+                "{title} {body}"
+            );
+        }
+        // A thread without a title yet: the agent's name too, never "Untitled session".
+        let claude = |state: ThreadState| {
+            env(Op::ThreadUpsert {
+                thread: Thread {
+                    agent: Agent::Claude,
+                    ..thread(T2, "", state, 1)
+                },
+            })
+        };
+        notices.observe(
+            &host,
+            &[
+                claude(ThreadState::Running),
+                claude(ThreadState::WaitingApproval),
+            ],
+        );
+        assert_eq!(host.take(), vec![post("Claude", "Needs approval", T2)]);
+        // On again (the default): the thread's title, as before.
+        *host.titles.borrow_mut() = true;
+        clock.advance(RAISE_EVERY);
+        notices.observe(
+            &host,
+            &[
+                upsert(T1, "Fix the build", ThreadState::Running, 3),
+                upsert(T1, "Fix the build", ThreadState::WaitingApproval, 3),
+            ],
+        );
+        assert_eq!(
+            host.take(),
+            vec![post("Fix the build", "Needs approval", T1)]
+        );
+    }
+
+    #[test]
+    fn the_local_titles_switch_leaves_the_remote_posts_to_their_own_rule() {
+        let (mut notices, _clock, host) = notices();
+        *host.titles.borrow_mut() = false;
+        *host.remote.borrow_mut() = Some(remote_group(Some(NTFY), ALL_ON, &["p"]));
+        notices.observe(
+            &host,
+            &[
+                upsert(T1, "Fix the build", ThreadState::Running, 1),
+                upsert(T1, "Fix the build", ThreadState::WaitingApproval, 1),
+            ],
+        );
+        assert_eq!(host.take(), vec![post("Codex", "Needs approval", T1)]);
+        assert_eq!(
+            said(&host.take_remote()),
+            vec![(
+                RemoteEventName::SessionApproval,
+                "A session needs your approval".to_owned(),
+                Some("Fix the build".to_owned())
+            )]
+        );
+    }
+
+    #[test]
+    fn every_agent_s_name_is_in_every_language() {
+        for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+            for locale in [Locale::En, Locale::Tr, Locale::Ja] {
+                let name = relay_i18n::translate(locale, agent_message_id(agent), &Args::new());
+                assert!(
+                    !name.is_empty() && name != agent_message_id(agent),
+                    "{agent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_post_links_to_the_phone_page_only_when_turned_on_and_the_server_answers_its_name() {
+        const NAME: &str = "mac.tail-1234.ts.net";
+        let link = |on: Option<bool>, name: Option<&str>| {
+            let (mut notices, _clock, host) = notices();
+            host.local_off();
+            *host.remote.borrow_mut() = Some(RemoteNotifySettings {
+                phone_link: on,
+                ..remote_group(Some(NTFY), ALL_ON, &[])
+            });
+            *host.phone_name.borrow_mut() = name.map(str::to_owned);
+            notices.observe(&host, &every_kind());
+            let posted = host.take_remote();
+            assert_eq!(posted.len(), 4);
+            let clicks: Vec<Option<String>> = posted.into_iter().map(|n| n.click).collect();
+            assert!(clicks.windows(2).all(|w| w[0] == w[1]), "{clicks:?}");
+            clicks[0].clone()
+        };
+        // On, with the name answered: the phone page's root, and nothing of the session.
+        let on = link(Some(true), Some(NAME)).expect("a link");
+        assert_eq!(on, format!("https://{NAME}/"));
+        assert!(!on.contains(T1) && !on.contains("oturumlar"), "{on}");
+        // Off (the default), or on without a name answered: no link.
+        assert_eq!(link(None, Some(NAME)), None);
+        assert_eq!(link(Some(false), Some(NAME)), None);
+        assert_eq!(link(Some(true), None), None);
+        // A name that is not a plain DNS name never becomes a link.
+        for bad in ["evil.example/x?y=1", "a b.ts.net", "", "-x.ts.net", "mac"] {
+            assert_eq!(link(Some(true), Some(bad)), None, "{bad}");
+        }
+        // Without a URL nothing goes out at all, link or not.
+        let (mut notices, _clock, host) = notices();
+        *host.remote.borrow_mut() = Some(RemoteNotifySettings {
+            phone_link: Some(true),
+            ..remote_group(None, ALL_ON, &[])
+        });
+        *host.phone_name.borrow_mut() = Some(NAME.to_owned());
+        notices.observe(&host, &every_kind());
+        assert!(host.take_remote().is_empty());
+    }
+
+    /// A post is queued with the link; before each try the app asks again whether "Link to the
+    /// phone page" is on and the phone server answers the name it links to. A retry after the
+    /// owner turned the link off, or after the server stopped answering that name, goes without
+    /// it; the post itself still goes.
+    #[test]
+    fn a_retry_after_the_link_was_turned_off_goes_without_it() {
+        use relay_core::remote_notify::{LinkCheck, SessionChecks, post_remote_notice_checked};
+
+        const NAME: &str = "mac.tail-1234.ts.net";
+        let link = phone_page_link(NAME).unwrap();
+        let on = |phone_link: Option<bool>| {
+            remote_session_choices(Some(&RemoteNotifySettings {
+                phone_link,
+                ..remote_group(Some(NTFY), ALL_ON, &[])
+            }))
+        };
+        assert!(link_still_allowed(&on(Some(true)), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(Some(false)), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(None), Some(NAME), &link));
+        assert!(!link_still_allowed(&on(Some(true)), None, &link));
+        assert!(!link_still_allowed(
+            &on(Some(true)),
+            Some("other.tail-1234.ts.net"),
+            &link
+        ));
+
+        // The settings and the answered name as the app holds them, changed between the tries.
+        type Now = (Option<bool>, Option<&'static str>);
+        let cases: [Now; 2] = [(Some(false), Some(NAME)), (Some(true), None)];
+        for between in cases {
+            let now: Arc<Mutex<Now>> = Arc::new(Mutex::new((Some(true), Some(NAME))));
+            let check: LinkCheck = Arc::new({
+                let now = Arc::clone(&now);
+                move |link: &str| {
+                    let (phone_link, name) = *now.lock().unwrap();
+                    link_still_allowed(&on(phone_link), name, link)
+                }
+            });
+            let calls: Arc<Mutex<Vec<RemoteRequest>>> = Arc::default();
+            let fetch: Fetch = Arc::new({
+                let calls = Arc::clone(&calls);
+                move |req| {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(req.request.clone());
+                    Ok(if calls.len() == 1 { 503 } else { 200 })
+                }
+            });
+            let deps = RemoteDeps {
+                fetch: Some(fetch),
+                sleep: Some(Arc::new({
+                    let now = Arc::clone(&now);
+                    move |_| *now.lock().unwrap() = between
+                })),
+                ..RemoteDeps::new(|| "0.0.0".into())
+            };
+            let notice = remote_notice(
+                NoticeKind::Approval,
+                "A session needs your approval".into(),
+                None,
+                Some(link.clone()),
+            );
+            post_remote_notice_checked(
+                relay_core::remote_notify::RemoteTarget {
+                    url: Some(NTFY),
+                    kind: RemoteNotifyKind::Ntfy,
+                },
+                &notice,
+                &deps,
+                &SessionChecks {
+                    title_allowed: None,
+                    link_allowed: Some(check),
+                },
+            );
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{between:?}");
+            assert_eq!(calls[0].header("Click"), Some(link.as_str()));
+            assert_eq!(calls[1].header("Click"), None, "{between:?}");
+        }
     }
 }

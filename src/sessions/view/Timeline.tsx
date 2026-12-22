@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { ArrowDown } from "lucide-react";
 import type { Item, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,12 @@ import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import { MarkdownContent } from "../lib/markdown";
-import { groupTimelineItems, isImageOnly } from "../lib/timeline";
+import {
+  groupTimelineItems,
+  isImageOnly,
+  reversibleTurnEnds,
+  type TimelineEntry,
+} from "../lib/timeline";
 import {
   notPassedOnKey,
   useSessions,
@@ -18,6 +23,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
 import { QuestionCard } from "./QuestionCard";
+import { ReversePatchButton, UndoFromHereButton } from "./RestoreParts";
 import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
 import type { ThreadResponsesState } from "./useThreadResponses";
 import { useJumpToItem } from "./useJumpToItem";
@@ -43,6 +49,12 @@ export interface TimelineProps {
   responses: ThreadResponsesState;
   onOpenLink?: (url: string) => void;
   onRetryPending: (clientMsgId: string) => void;
+  /** "Undo from here…" under each user message: given only on the desktop, for a thread with a
+   * live working copy and no turn running (R4g). */
+  onUndoFrom?: (turn: number) => void;
+  /** "Copy reverse patch…" at the end of each finished turn whose edits the agent reported: given
+   * only for a thread without a live working copy (R4g). */
+  onReversePatch?: (turn: number) => void;
 }
 
 export function Timeline({
@@ -57,6 +69,8 @@ export function Timeline({
   responses,
   onOpenLink,
   onRetryPending,
+  onUndoFrom,
+  onReversePatch,
 }: TimelineProps) {
   const { t, language } = useI18n();
   const notPassedOn = useSessions((s) => s.notPassedOn);
@@ -65,6 +79,20 @@ export function Timeline({
   const entries = useMemo(
     () => groupTimelineItems(items, thread),
     [items, thread],
+  );
+  /** Where each finished turn with reported edits ends: its last entry's index. */
+  const reversible = onReversePatch !== undefined;
+  const moreAfter =
+    openThread?.id === activeThreadId && openThread.moreAfter === true;
+  const turnEnds = useMemo(
+    () =>
+      reversible
+        ? reversibleTurnEnds(entries, items, thread, {
+            moreAfter,
+            projectPath,
+          })
+        : new Map<number, number>(),
+    [entries, items, thread, reversible, moreAfter, projectPath],
   );
   const mark = useJumpToItem({
     scrollerRef: scroll.scrollerRef,
@@ -80,6 +108,109 @@ export function Timeline({
     .reverse()
     .find((item) => item.type === "user-message" && item.turn === thread.turn);
   const turnStartedAt = turnUserMsg?.createdAt ?? thread.updatedAt;
+
+  const renderEntry = (entry: TimelineEntry): ReactNode => {
+    if (entry.kind === "work-group") {
+      return (
+        <WorkGroup
+          key={entry.id}
+          entry={entry}
+          projectPath={projectPath}
+          homeDir={homeDir}
+        />
+      );
+    }
+    const item = entry.item;
+    switch (item.type) {
+      case "user-message":
+        return (
+          <div
+            key={item.id}
+            data-slot="user-message"
+            data-item-id={item.id}
+            data-mark={markOf(item.id)}
+            className={cn("flex flex-col items-end gap-2", JUMP_MARK_CLASS)}
+          >
+            {!isImageOnly(item, imageOnlyText) && (
+              <div
+                data-slot="user-message-text"
+                className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground"
+              >
+                {item.text}
+              </div>
+            )}
+            <MessageImages ids={item.attachments} />
+            {onUndoFrom && item.turn > 0 && (
+              <UndoFromHereButton onClick={() => onUndoFrom(item.turn)} />
+            )}
+          </div>
+        );
+
+      case "assistant-message":
+        return (
+          <div
+            key={item.id}
+            data-slot="assistant-message"
+            data-item-id={item.id}
+            data-mark={markOf(item.id)}
+            className={cn("min-w-0", JUMP_MARK_CLASS)}
+          >
+            <MarkdownContent text={item.text} onOpenLink={onOpenLink} />
+            {item.truncated && (
+              <p
+                data-slot="output-cut"
+                className="mt-1 text-2xs text-muted-foreground"
+              >
+                {t("sessions.outputCut")}
+              </p>
+            )}
+          </div>
+        );
+
+      case "notice":
+        return (
+          <NoticeRow key={item.id} item={item} agent={thread.agent} t={t} />
+        );
+
+      case "approval": {
+        const key = `${activeThreadId}:${item.id}`;
+        return (
+          <ApprovalCard
+            key={item.id}
+            item={item}
+            placement="timeline"
+            primaryAction={false}
+            locked={Boolean(responses.approvalLockedIds[key])}
+            error={responses.approvalErrors[key]}
+            notPassedOn={Boolean(
+              notPassedOn[notPassedOnKey(activeThreadId, item.id)],
+            )}
+            onDecide={(itemId, choice) =>
+              void responses.handleDecideApproval(itemId, choice)
+            }
+          />
+        );
+      }
+
+      case "question": {
+        const key = `${activeThreadId}:${item.id}`;
+        return (
+          <QuestionCard
+            key={item.id}
+            item={item}
+            placement="timeline"
+            draft={responses.questionDrafts[key] ?? ""}
+            onDraftChange={responses.handleQuestionDraftChange}
+            locked={Boolean(responses.questionLockedIds[key])}
+            error={responses.questionErrors[key]}
+            onAnswer={(itemId, answer) =>
+              void responses.handleAnswerQuestion(itemId, answer)
+            }
+          />
+        );
+      }
+    }
+  };
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -133,112 +264,18 @@ export function Timeline({
             </div>
           )}
 
-          {entries.map((entry) => {
-            if (entry.kind === "work-group") {
-              return (
-                <WorkGroup
-                  key={entry.id}
-                  entry={entry}
-                  projectPath={projectPath}
-                  homeDir={homeDir}
-                />
-              );
-            }
-            const item = entry.item;
-            switch (item.type) {
-              case "user-message":
-                return (
-                  <div
-                    key={item.id}
-                    data-slot="user-message"
-                    data-item-id={item.id}
-                    data-mark={markOf(item.id)}
-                    className={cn(
-                      "flex flex-col items-end gap-2",
-                      JUMP_MARK_CLASS,
-                    )}
-                  >
-                    {!isImageOnly(item, imageOnlyText) && (
-                      <div
-                        data-slot="user-message-text"
-                        className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground"
-                      >
-                        {item.text}
-                      </div>
-                    )}
-                    <MessageImages ids={item.attachments} />
-                  </div>
-                );
-
-              case "assistant-message":
-                return (
-                  <div
-                    key={item.id}
-                    data-slot="assistant-message"
-                    data-item-id={item.id}
-                    data-mark={markOf(item.id)}
-                    className={cn("min-w-0", JUMP_MARK_CLASS)}
-                  >
-                    <MarkdownContent text={item.text} onOpenLink={onOpenLink} />
-                    {item.truncated && (
-                      <p
-                        data-slot="output-cut"
-                        className="mt-1 text-2xs text-muted-foreground"
-                      >
-                        {t("sessions.outputCut")}
-                      </p>
-                    )}
-                  </div>
-                );
-
-              case "notice":
-                return (
-                  <NoticeRow
-                    key={item.id}
-                    item={item}
-                    agent={thread.agent}
-                    t={t}
-                  />
-                );
-
-              case "approval": {
-                const key = `${activeThreadId}:${item.id}`;
-                return (
-                  <ApprovalCard
-                    key={item.id}
-                    item={item}
-                    placement="timeline"
-                    primaryAction={false}
-                    locked={Boolean(responses.approvalLockedIds[key])}
-                    error={responses.approvalErrors[key]}
-                    notPassedOn={Boolean(
-                      notPassedOn[notPassedOnKey(activeThreadId, item.id)],
-                    )}
-                    onDecide={(itemId, choice) =>
-                      void responses.handleDecideApproval(itemId, choice)
-                    }
-                  />
-                );
-              }
-
-              case "question": {
-                const key = `${activeThreadId}:${item.id}`;
-                return (
-                  <QuestionCard
-                    key={item.id}
-                    item={item}
-                    placement="timeline"
-                    draft={responses.questionDrafts[key] ?? ""}
-                    onDraftChange={responses.handleQuestionDraftChange}
-                    locked={Boolean(responses.questionLockedIds[key])}
-                    error={responses.questionErrors[key]}
-                    onAnswer={(itemId, answer) =>
-                      void responses.handleAnswerQuestion(itemId, answer)
-                    }
-                  />
-                );
-              }
-            }
+          {entries.flatMap((entry, index) => {
+            const node = renderEntry(entry);
+            const turn = turnEnds.get(index);
+            return turn === undefined || !onReversePatch
+              ? [node]
+              : [
+                  node,
+                  <ReversePatchButton
+                    key={`turn-end-${turn}`}
+                    onClick={() => onReversePatch(turn)}
+                  />,
+                ];
           })}
 
           {openThread?.moreAfter && items.length > 0 && (

@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/sheet";
 import { useI18n } from "@/data/i18n";
 import type { SessionsClient } from "../client/types";
+import { hasCommandKey, isImeKey } from "../lib/keys";
 import {
   clearLastThreadId,
   loadLastThreadId,
@@ -21,16 +22,10 @@ import {
   type SessionsStore,
 } from "../store";
 import { ChangesPanel } from "./ChangesPanel";
+import { CommandPalette, isDialogOpen } from "./CommandPalette";
 import { ConnectionLine } from "./ConnectionLine";
 import { ThreadList } from "./ThreadList";
 import { ThreadView, type RenameRequest } from "./ThreadView";
-
-function isDialogOpen(): boolean {
-  if (typeof document === "undefined" || !document.querySelector) return false;
-  return Boolean(
-    document.querySelector('[role="dialog"], [role="alertdialog"]'),
-  );
-}
 
 /** The search field or one of its result rows. */
 function inSearch(target: EventTarget | null): boolean {
@@ -39,6 +34,19 @@ function inSearch(target: EventTarget | null): boolean {
     slot === "thread-search" ||
     slot === "thread-row" ||
     slot === "search-message-row"
+  );
+}
+
+/** The comment box in Changes, or a line number while lines are picked: Escape there cancels the
+ * box or drops the pick (CommentLines). */
+function inComment(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  if (element?.closest?.('[data-slot="comment-editor"]')) return true;
+  return Boolean(
+    element
+      ?.closest?.('[data-slot="line-pick"]')
+      ?.closest('[data-slot="comment-lines"]')
+      ?.querySelector('[data-picked="true"]'),
   );
 }
 
@@ -163,8 +171,28 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
     else store.closeThread();
   }, [listOrder, openThreadId, openThread, includeArchived, store]);
 
+  // ⌘N (and the palette's New session): a new session, with the composer focused.
+  const startNewSession = () => {
+    mountChoiceHandledRef.current = true;
+    clearLastThreadId();
+    store.closeThread();
+    setDrawerOpen(false);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  };
+  // ⌘F: the list's search field, its words selected; the palette hands it words to search for.
+  const focusSearch = (text?: string) => {
+    if (text !== undefined) setSearch(text);
+    if (isNarrow) setDrawerOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      if (text === undefined) searchInputRef.current?.select();
+    });
+  };
+  const keyActionsRef = useRef({ startNewSession, focusSearch });
+  keyActionsRef.current = { startNewSession, focusSearch };
+
   // Global page shortcuts (UI.md section 8). Never fire while a dialog is open,
-  // and never take over the app's own ⌘1–⌘9 / ⌘, keys.
+  // and never take over the app's own ⌘1–⌘9 / ⌘, keys. ⌘K is the palette's (CommandPalette).
   useEffect(() => {
     if (typeof window === "undefined") return;
     function onKeyDown(event: KeyboardEvent) {
@@ -175,23 +203,17 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
       if (key === "n" && !event.shiftKey) {
         event.preventDefault();
-        mountChoiceHandledRef.current = true;
-        clearLastThreadId();
-        store.closeThread();
-        setDrawerOpen(false);
-        requestAnimationFrame(() => composerRef.current?.focus());
+        keyActionsRef.current.startNewSession();
         return;
       }
 
-      if (key === "k" && !event.shiftKey) {
+      if (
+        key === "f" &&
+        !event.shiftKey &&
+        hasCommandKey(event, store.client.platform)
+      ) {
         event.preventDefault();
-        if (isNarrow) {
-          setDrawerOpen(true);
-        }
-        requestAnimationFrame(() => {
-          searchInputRef.current?.focus();
-          searchInputRef.current?.select();
-        });
+        keyActionsRef.current.focusSearch();
         return;
       }
 
@@ -234,7 +256,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, isNarrow, activeThread, grouped.orderedIds, openThreadId]);
+  }, [store, activeThread, grouped.orderedIds, openThreadId]);
 
   const list = (inDrawer: boolean) => (
     <ThreadList
@@ -324,6 +346,19 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
         renameRequest={renameRequest}
       />
 
+      {/* The command palette is the desktop window's: a phone has none. */}
+      {store.client.desktop === true && (
+        <CommandPalette
+          order={listOrder}
+          onNewSession={() => keyActionsRef.current.startNewSession()}
+          onSearch={(text) => keyActionsRef.current.focusSearch(text)}
+          onOpenThread={(id) => {
+            void store.openThread(id);
+            setDrawerOpen(false);
+          }}
+        />
+      )}
+
       {showSidePanel &&
         (isSidePanelSheet ? (
           <Sheet
@@ -336,6 +371,11 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
               side="right"
               showCloseButton={false}
               className="w-[380px] max-w-[90vw] gap-0 p-0 shadow-none"
+              onEscapeKeyDown={(event) => {
+                // Esc in a comment box or on picked lines is theirs; the panel stays.
+                if (isImeKey(event) || inComment(event.target))
+                  event.preventDefault();
+              }}
             >
               <SheetTitle className="sr-only">
                 {t("sessions.changes.title")}

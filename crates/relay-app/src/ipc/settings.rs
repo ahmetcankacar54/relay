@@ -12,7 +12,7 @@ use relay_core::relay_paths::{Platform, home_dir};
 use relay_core::shared::feature_risk::{meter_risks, planning_risks};
 use relay_core::shared::meters::MeterProvider;
 use relay_core::shared::phone_settings::keep_phone_choices;
-use relay_core::shared::session_settings::keep_cli_paths;
+use relay_core::shared::session_settings::{keep_cli_paths, keep_worktree_folder};
 use relay_core::shared::types::{PlanningSettings, RelaySettings, UpdateChannel, UsageIssue};
 use relay_core::store::schema::boolean;
 use relay_core::store::{planning_patch_schema, planning_schema, settings_patch_schema};
@@ -56,12 +56,13 @@ fn assign<T: serde::Serialize + serde::de::DeserializeOwned>(
 }
 
 /// `settings` with an `updateSettings` patch (already parsed by `settingsPatchSchema`) applied.
-/// The Sessions CLI paths, and what phone access opens (on or off, the accounts open to phones,
-/// the CLIs' limits), stay as stored: the patch cannot carry them, and a patch of the group
-/// replaces the rest of it only.
+/// The Sessions CLI paths and working copies folder, and what phone access opens (on or off, the
+/// accounts open to phones, the CLIs' limits), stay as stored: the patch cannot carry them, and a
+/// patch of the group replaces the rest of it only.
 fn patched(settings: &RelaySettings, patch: &Value) -> Result<RelaySettings, String> {
     let mut next = assign(settings, patch)?;
     keep_cli_paths(settings, &mut next);
+    keep_worktree_folder(settings, &mut next);
     keep_phone_choices(settings, &mut next);
     Ok(next)
 }

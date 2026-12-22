@@ -9,10 +9,9 @@ import type {
   PlanStatus,
   ThreadState,
 } from "../../../shared/sessions";
-import { clockLocative } from "../../../shared/tr-dative";
 import type { Locale, MessageId, T } from "@/data/i18n";
-import { formatClock } from "@/lib/time";
 import { engineText, knownEngineText } from "../lib/engine-text";
+import { renewText } from "../lib/limits";
 
 export function accessModeLabel(mode: AccessMode, t: T): string {
   switch (mode) {
@@ -192,23 +191,17 @@ export function failureBannerText(
   failure: Failure,
   language: Locale,
   t: T,
+  now = Date.now(),
 ): string {
   if (failure.class === "signed-out") {
     return t("sessions.signedOutBanner");
   }
   if (failure.class === "usage-limit") {
+    // When it renews, as the limits say it: the time within a day, the day beyond; nothing once
+    // the renewal has passed.
     const base = t("sessions.usageLimitBanner");
-    if (failure.resetsAt !== undefined && Number.isFinite(failure.resetsAt)) {
-      const clock = formatClock(failure.resetsAt, language);
-      if (clock) {
-        const renews = t("sessions.renewsAt", {
-          time: clock,
-          timeLocative: clockLocative(clock),
-        });
-        return `${base} · ${renews}`;
-      }
-    }
-    return base;
+    const renews = renewText(failure.resetsAt, now, language, t);
+    return renews ? `${base} · ${renews}` : base;
   }
   if (failure.class === "permission") {
     return t("sessions.permissionDeniedBanner");

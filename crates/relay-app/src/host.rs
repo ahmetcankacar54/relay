@@ -98,9 +98,17 @@ fn file_builder(
 
 /// An open panel for a folder; `None` when cancelled (Electron's `openDirectory`).
 pub fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
+    pick_folder_in(app, title, None)
+}
+
+/// [`pick_folder`], opening at `start` when given.
+pub fn pick_folder_in(app: &AppHandle, title: &str, start: Option<&Path>) -> Option<PathBuf> {
     let mut builder = app.dialog().file().set_can_create_directories(true);
     if !title.is_empty() {
         builder = builder.set_title(title);
+    }
+    if let Some(start) = start {
+        builder = builder.set_directory(start);
     }
     builder.blocking_pick_folder()?.into_path().ok()
 }
@@ -202,8 +210,11 @@ impl Shell for TauriShell {
             .map_err(|e| e.to_string())
     }
 
-    fn show_item_in_folder(&self, path: &Path) {
-        let _ = self.app.opener().reveal_item_in_dir(path);
+    fn show_item_in_folder(&self, path: &Path) -> Result<(), String> {
+        self.app
+            .opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| e.to_string())
     }
 
     /// The platform's own notices, whose click opens `action` (crate::notify); the plugin's,
