@@ -3,15 +3,18 @@
 mod lock_child;
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lock_child::hold_in_child;
 use relay_core::clock::now_ms;
 use relay_core::fs_util::{iso_timestamp, parse_iso_ms};
 use relay_core::process_lock::{
-    LockBy, LockDeps, ProcessLock, ProcessLockError, RacePoint, holder_alive, process_started_at,
+    LockBy, LockCall, LockDeps, ProcessLock, ProcessLockError, RacePoint, holder_alive,
+    process_started_at,
 };
 
 /// A lock file in a fresh temporary folder, the folder removed when the guard drops.
@@ -319,4 +322,221 @@ fn busy_messages_name_the_holders_side() {
         error.to_string(),
         "Relay.app is using Claude Desktop. Try again when it ends."
     );
+}
+
+// A lock file Windows refuses for a moment, because it is being deleted or another program has
+// it open. The seam refuses the calls everywhere; the last tests do it for real on Windows.
+
+const CALLS: [LockCall; 4] = [
+    LockCall::Create,
+    LockCall::Look,
+    LockCall::Read,
+    LockCall::Remove,
+];
+
+/// A lock whose first `times` calls of `at` are refused, and the count of those calls.
+fn refusing(file: &Path, at: LockCall, times: usize) -> (ProcessLock, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let deps = LockDeps {
+        refuse: Some(Box::new(move |call| {
+            let refused = call == at && count.fetch_add(1, Ordering::SeqCst) < times;
+            refused.then(|| io::ErrorKind::PermissionDenied.into())
+        })),
+        ..LockDeps::default()
+    };
+    (ProcessLock::with_deps(file, LockBy::App, deps), asked)
+}
+
+/// A lock file its dead holder left: taking it makes every one of the `CALLS`.
+fn stale_lock(file: &Path) {
+    write_lock(
+        file,
+        &format!(
+            r#"{{"pid":{DEAD_PID},"token":"x","by":"cli","kind":"switch","startedAt":"{}"}}"#,
+            iso_timestamp(now_ms())
+        ),
+    );
+}
+
+fn refused(result: Result<(), ProcessLockError>) -> bool {
+    matches!(result, Err(ProcessLockError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+#[test]
+fn a_lock_file_refused_for_a_moment_is_tried_again_and_taken() {
+    for at in CALLS {
+        let (_dir, file) = temp_lock();
+        stale_lock(&file);
+        let (lock, asked) = refusing(&file, at, 3);
+        lock.acquire("state", Duration::from_secs(5)).unwrap();
+        assert!(asked.load(Ordering::SeqCst) > 3, "{at:?}");
+        assert!(lock.held());
+        lock.release();
+        assert!(!file.exists());
+        // A caller that does not wait for a busy lock gets past a refusal too.
+        stale_lock(&file);
+        let (lock, asked) = refusing(&file, at, 1);
+        lock.try_acquire("state").unwrap();
+        assert!(asked.load(Ordering::SeqCst) > 1, "{at:?}");
+        lock.release();
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn a_refusal_that_lasts_is_the_error_it_names_once_the_wait_is_over() {
+    const WAIT: Duration = Duration::from_millis(1300);
+    // Side by side: each waits for a second or more.
+    std::thread::scope(|threads| {
+        for at in CALLS {
+            for wait in [WAIT, Duration::ZERO] {
+                threads.spawn(move || {
+                    let (_dir, file) = temp_lock();
+                    stale_lock(&file);
+                    let (lock, _) = refusing(&file, at, usize::MAX);
+                    let started = Instant::now();
+                    assert!(refused(lock.acquire("state", wait)), "{at:?}, {wait:?}");
+                    // Without a wait it still had a second to pass.
+                    let waited = started.elapsed();
+                    assert!(waited >= wait.max(Duration::from_secs(1)), "{waited:?}");
+                    assert!(waited < Duration::from_secs(10), "{waited:?}");
+                    assert!(!lock.held());
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_lock_whose_file_is_refused_for_a_moment_is_still_given_back() {
+    for at in [LockCall::Read, LockCall::Remove] {
+        let (_dir, file) = temp_lock();
+        let (lock, asked) = refusing(&file, at, 1);
+        lock.try_acquire("state").unwrap();
+        lock.release();
+        assert!(asked.load(Ordering::SeqCst) > 1, "{at:?}");
+        assert!(!file.exists(), "{at:?}");
+    }
+}
+
+#[test]
+fn a_live_holders_old_lock_is_not_swept_because_its_file_cannot_be_read_for_a_moment() {
+    let (_dir, file) = temp_lock();
+    let child = hold_in_child(&file, "switch", "cli", 0);
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    relay_core::fs_util::set_times(&file, old).unwrap();
+    let (lock, _) = refusing(&file, LockCall::Read, 1);
+    assert_eq!(busy(lock.try_acquire("switch")).pid, child.pid());
+    let (lock, _) = refusing(&file, LockCall::Read, usize::MAX);
+    assert!(refused(lock.try_acquire("switch")));
+    let holder = ProcessLock::new(&file, LockBy::App).holder().unwrap();
+    assert_eq!(holder.pid, child.pid());
+}
+
+/// Only Windows refuses a call for a moment: elsewhere waiting would gain nothing.
+#[cfg(unix)]
+#[test]
+fn a_permission_problem_outside_windows_is_reported_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root writes to a read-only folder
+    }
+    let (_dir, file) = temp_lock();
+    let folder = file.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let started = Instant::now();
+    let lock = ProcessLock::new(&file, LockBy::App);
+    assert!(refused(lock.acquire("state", Duration::from_secs(5))));
+    assert!(refused(lock.try_acquire("state")));
+    // Waiting would take 5 s for the first and 1 s for the second.
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(windows)]
+mod refused_by_windows {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use relay_core::fs_util::create_new_private;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+        SetFileInformationByHandle,
+    };
+
+    use super::*;
+
+    /// Lets go of `handle` in 100 ms.
+    fn close_soon(handle: fs::File) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(handle);
+        })
+    }
+
+    /// Marks `file` for deletion, as `DeleteFile` does: it is gone once the handle closes.
+    fn being_deleted(file: &Path) -> fs::File {
+        let handle = fs::OpenOptions::new()
+            .access_mode(DELETE.0)
+            .open(file)
+            .unwrap();
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle is open, and `info` is what `FileDispositionInfo` reads.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(handle.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        }
+        .unwrap();
+        handle
+    }
+
+    #[test]
+    fn a_lock_file_being_deleted_answers_access_denied_to_a_create_and_is_waited_for() {
+        for wait in [Duration::from_secs(5), Duration::ZERO] {
+            let (_dir, file) = temp_lock();
+            stale_lock(&file);
+            let deleting = being_deleted(&file);
+            let error = create_new_private(&file).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5), "{error}");
+            let closed = close_soon(deleting);
+            let lock = ProcessLock::new(&file, LockBy::App);
+            lock.acquire("state", wait).unwrap();
+            closed.join().unwrap();
+            assert!(file.exists());
+            lock.release();
+            assert!(!file.exists());
+        }
+    }
+
+    #[test]
+    fn a_lock_file_another_program_has_open_is_deleted_once_that_lets_go() {
+        // Not sharing the deletion: the file cannot be deleted while this is open.
+        let open = |file: &Path| {
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .open(file)
+                .unwrap();
+            let error = fs::remove_file(file).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32), "{error}");
+            handle
+        };
+        let (_dir, file) = temp_lock();
+        stale_lock(&file);
+        let closed = close_soon(open(&file));
+        let lock = ProcessLock::new(&file, LockBy::App);
+        lock.try_acquire("state").unwrap();
+        closed.join().unwrap();
+        let closed = close_soon(open(&file));
+        lock.release();
+        assert!(!file.exists());
+        closed.join().unwrap();
+    }
 }
