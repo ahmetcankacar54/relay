@@ -3,9 +3,9 @@
 //!
 //! Every doubt ends in "not shown", never in "read anyway": only a folder whose own `.git` is a
 //! real directory, or a working copy git made of a repository whose own record leads back to it
-//! ([`repository`]), is read; git runs with an environment and a configuration of its own, and a
-//! repository whose own configuration names anything git would run (a filter, a diff command,
-//! hooks, an include) is not read at all.
+//! ([`repository`]), is read; git runs with an environment and a configuration of its own (of the
+//! owner's it takes only which files they ignore), and a repository whose own configuration names
+//! anything git would run (a filter, a diff command, hooks, an include) is not read at all.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -124,6 +124,7 @@ enum Run {
 
 /// git on the repository of this very folder, with its git folder named outright
 /// ([`repository`]), so that nothing above it, no other work tree and no submodule is looked at.
+#[derive(Clone)]
 struct Git {
     exe: PathBuf,
     env: Env,
@@ -133,6 +134,39 @@ struct Git {
 }
 
 impl Git {
+    /// `git status` in the given format, without the files the owner's git ignores.
+    fn status(&self, format: &[&str], cap: usize) -> Run {
+        let ignored = self.owner_ignores();
+        let mut settings = GUARDS.to_vec();
+        if let Some(ignored) = &ignored {
+            settings.extend(["-c", ignored.as_str()]);
+        }
+        let mut args = vec!["status"];
+        args.extend(format);
+        args.extend(["--untracked-files=all", "--ignore-submodules=all"]);
+        self.run(&settings, &args, cap)
+    }
+
+    /// The owner's `core.excludesFile` as a setting for the command line (the file git looks for
+    /// by default it finds itself, [`GIT_KEEP`]). `None` when it is not set, and when git cannot
+    /// read their configuration or make a path of it (`~nobody/ignore`), which would fail
+    /// `git status` too: the files it names are listed then, never opened.
+    fn owner_ignores(&self) -> Option<String> {
+        const KEY: &str = "core.excludesFile";
+        let own = Git {
+            env: owner_env(&self.env),
+            ..self.clone()
+        };
+        let args = ["config", "-z", "--type=path", "--get", KEY];
+        match own.run(&[], &args, MAX_CONFIG) {
+            Run::Done(value, false) => {
+                let value = String::from_utf8_lossy(&value);
+                Some(format!("{KEY}={}", value.trim_end_matches('\0')))
+            }
+            _ => None,
+        }
+    }
+
     /// Runs git with `settings` and `args`, reads at most `cap` bytes of what it prints and ends
     /// it. Every call shares the answer's one deadline.
     fn run(&self, settings: &[&str], args: &[&str], cap: usize) -> Run {
@@ -297,6 +331,15 @@ pub(crate) fn git_env(env: &Env, exe: &Path) -> Env {
         out.insert(key.to_owned(), value.to_owned());
     }
     out
+}
+
+/// [`git_env`]'s environment with the owner's system and global configuration read again: only for
+/// a `git config` call, which runs no program of theirs.
+pub(crate) fn owner_env(env: &Env) -> Env {
+    let mut own = env.clone();
+    own.remove("GIT_CONFIG_GLOBAL");
+    own.remove("GIT_CONFIG_NOSYSTEM");
+    own
 }
 
 /// The `HOME` Git for Windows gives itself when none is set: `HOMEDRIVE` and `HOMEPATH` together
@@ -506,17 +549,7 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
         Run::Failed => false,
         Run::Late => return late(out),
     };
-    match git.run(
-        GUARDS,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        MAX_LIST,
-    ) {
+    match git.status(&["--porcelain=v1", "-z"], MAX_LIST) {
         Run::Done(bytes, cut) => {
             let (files, more) = parse_status(&bytes);
             out.files = files;
@@ -593,16 +626,7 @@ pub fn summary(folder: &Path) -> Value {
         Gate::Hidden => return json!({ "repository": true, "hidden": true }),
         Gate::Open(git) => git,
     };
-    let status = git.run(
-        GUARDS,
-        &[
-            "status",
-            "--short",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        MAX_STATUS,
-    );
+    let status = git.status(&["--short"], MAX_STATUS);
     let Run::Done(status, status_cut) = status else {
         return json!({ "repository": false });
     };

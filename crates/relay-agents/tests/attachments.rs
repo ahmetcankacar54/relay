@@ -1,5 +1,7 @@
 //! Images in a message, the engine side: adding (type by content, header bounds, size, label,
 //! budgets, who may), reading, removing, which message carries one, and the sweeps.
+#[path = "support/reopen.rs"]
+mod reopen;
 #[path = "support/rights.rs"]
 mod rights;
 
@@ -853,9 +855,7 @@ fn a_crash_between_adding_and_sending_leaves_the_image_unsent() {
         drop(engine);
         (t.id, id)
     };
-    let engine = rights::allowing(
-        Engine::new(Store::open(&data, LockBy::Cli).unwrap(), providers()).unwrap(),
-    );
+    let engine = rights::allowing(Engine::new(reopen::store(&data), providers()).unwrap());
     assert!(unsent(&engine, &id));
     assert!(
         data.join("attachments")

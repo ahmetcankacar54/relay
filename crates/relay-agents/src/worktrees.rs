@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::changes::{GIT_TIME, MAX_LIST, Repository, end_group, git_env, repository};
+use crate::changes::{GIT_TIME, MAX_LIST, Repository, end_group, git_env, owner_env, repository};
 use crate::delegate::find_executable;
 use crate::env::Env;
 
@@ -1161,9 +1161,7 @@ impl Git {
     /// repository's, includes followed): the runner's environment without what turns the system and
     /// global configuration off.
     pub(crate) fn owner_config(&self, args: &[&str], cap: usize) -> Ran {
-        let mut own = self.env.clone();
-        own.remove("GIT_CONFIG_GLOBAL");
-        own.remove("GIT_CONFIG_NOSYSTEM");
+        let own = owner_env(&self.env);
         let args: Vec<OsString> = std::iter::once(&"config")
             .chain(args)
             .map(OsString::from)
