@@ -59,7 +59,7 @@ fn append(file: &str, event: &str, fields: Option<&Map<String, Value>>) {
 /// `logDraftEvent`: one line of the private draft diagnosis log (never a draft's text). Fields
 /// are ids, states, reasons and counts. Never panics into a restore: a log must not disturb it.
 pub fn log_draft_event(event: &str, fields: Option<&serde_json::Map<String, serde_json::Value>>) {
-    let _ = std::panic::catch_unwind(|| {
+    let _ = relay_core::panic_containment::contain(|| {
         if !(lock(&DRAFT_EVENT_ALLOWED))(event, fields) {
             return;
         }
@@ -71,7 +71,7 @@ pub fn log_draft_event(event: &str, fields: Option<&serde_json::Map<String, serd
 /// each change of its state with what it waited on, and how each conversation's continuation
 /// ended. Never a conversation's text. Never panics.
 pub fn log_fleet_event(event: &str, fields: Option<&Map<String, Value>>) {
-    let _ = std::panic::catch_unwind(|| append("fleet-events.json", event, fields));
+    let _ = relay_core::panic_containment::contain(|| append("fleet-events.json", event, fields));
 }
 
 /// `claudePageBooted`: whether the running Claude's page has booted, from its own log; `None`

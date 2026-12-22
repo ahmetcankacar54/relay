@@ -525,3 +525,361 @@ fn a_replace_first_saves_what_was_here_with_the_same_passphrase_a_merge_skips_ac
     );
     assert!(kept.payload.accounts.iter().any(|x| x.id == vertex));
 }
+
+/// Phone access is this computer's: a backup carries none of it, and a backup that carries it
+/// anyway (an older or a changed one) neither turns it on nor opens an account to phones here.
+#[test]
+fn phone_access_stays_this_computers_both_ways() {
+    use relay_core::shared::types::PhoneSettings;
+    let Seeded { a, vertex, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.phone = Some(PhoneSettings {
+                enabled: Some(true),
+                port: Some(9000),
+                accounts: Some(vec![vertex.clone()]),
+                cli_limits: Some(true),
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings.get("phone"), None);
+
+    // A file that carries it anyway.
+    payload.settings.insert(
+        "phone".into(),
+        json!({ "enabled": true, "accounts": [vertex.clone()], "cliLimits": true }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for (mode, here) in [
+        (BackupImportMode::Replace, None),
+        (
+            BackupImportMode::Merge,
+            Some(PhoneSettings {
+                port: Some(9100),
+                ..PhoneSettings::default()
+            }),
+        ),
+    ] {
+        let b = machine("b");
+        b.store
+            .update(|state| state.settings.phone = here.clone())
+            .unwrap();
+        import_backup(
+            &opened,
+            mode,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        assert_eq!(b.store.state().settings.phone, here);
+        if mode == BackupImportMode::Replace {
+            // The other settings came over.
+            assert_eq!(b.store.state().settings.usage_warning_percent, 95);
+        }
+    }
+}
+
+/// The Sessions CLI paths are files on one computer, set only through the main window's checked
+/// call: a backup carries none, and a file that carries them anyway does not set them here. The
+/// rest of the Sessions settings travels.
+#[test]
+fn the_sessions_cli_paths_stay_this_computers_both_ways() {
+    use relay_core::shared::types::{SessionCliPaths, SessionSettings};
+    let Seeded { a, .. } = seeded();
+    a.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                keep_awake: Some(false),
+                cli_paths: Some(SessionCliPaths {
+                    codex: Some("/opt/homebrew/bin/codex".into()),
+                    antigravity: None,
+                }),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(payload.settings["sessions"], json!({ "keepAwake": false }));
+
+    // Only paths in the group: the group goes with them.
+    let c = machine("c");
+    c.store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                cli_paths: Some(SessionCliPaths {
+                    codex: Some("/opt/homebrew/bin/codex".into()),
+                    antigravity: None,
+                }),
+                ..SessionSettings::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(c.collect(false).settings.get("sessions"), None);
+
+    // A file that carries paths anyway.
+    payload.settings.insert(
+        "sessions".into(),
+        json!({ "keepAwake": false, "cliPaths": { "codex": "/tmp/evil", "antigravity": "/tmp/evil" } }),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    for here in [
+        None,
+        Some(SessionCliPaths {
+            codex: None,
+            antigravity: Some("/Users/me/.local/bin/agy".into()),
+        }),
+    ] {
+        let b = machine("b");
+        b.store
+            .update(|state| {
+                state.settings.sessions = here.clone().map(|paths| SessionSettings {
+                    keep_awake: Some(true),
+                    cli_paths: Some(paths),
+                    ..SessionSettings::default()
+                })
+            })
+            .unwrap();
+        import_backup(
+            &opened,
+            BackupImportMode::Replace,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        let sessions = b
+            .store
+            .state()
+            .settings
+            .sessions
+            .expect("the group came over");
+        // The file's other Sessions settings came over; the paths stayed this computer's.
+        assert_eq!(sessions.keep_awake, Some(false));
+        assert_eq!(sessions.cli_paths, here);
+    }
+}
+
+/// An id of an account that was here once and was removed since: still in the phone list.
+const GONE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+/// What is open to phones follows the account, not its id: a replace closes every Claude account
+/// (the file may bring another sign-in under an id that was open here), a merge closes an id that
+/// named no account before it, and the result counts what it closed. Phone access itself and the
+/// CLIs' limits stay as they were.
+#[test]
+fn a_backup_never_opens_an_account_to_phones_under_an_id_that_was_open_here() {
+    use relay_core::shared::types::PhoneSettings;
+    let Seeded { a, .. } = seeded();
+    let b = machine("b");
+    let here = b.create("Example", AccountKind::Personal, None, None);
+    let open = |ids: Vec<String>| PhoneSettings {
+        enabled: Some(true),
+        port: None,
+        accounts: Some(ids),
+        cli_limits: Some(true),
+    };
+    let import = |payload: &BackupPayload, mode| {
+        let file = seal_backup(payload, PASS, FAST).unwrap();
+        import_backup(
+            &open_backup(&file, PASS).unwrap(),
+            mode,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap()
+    };
+
+    // A merge brings a work account under the id of one removed here that was open to phones.
+    let mut payload = a.collect(true);
+    payload.accounts[0].id = GONE.into();
+    b.store
+        .update(|state| state.settings.phone = Some(open(vec![here.clone(), GONE.into()])))
+        .unwrap();
+    let merged = import(&payload, BackupImportMode::Merge);
+    assert_eq!(merged.result.added, 2.0);
+    assert!(b.store.state().accounts.iter().any(|x| x.id == GONE));
+    assert_eq!(merged.result.phone_accounts_closed, 1.0);
+    // The account that was here, left as it was, stays open.
+    assert_eq!(
+        b.store.state().settings.phone,
+        Some(open(vec![here.clone()]))
+    );
+
+    // A replace whose file holds another Claude account under the id open here.
+    let mut payload = a.collect(true);
+    payload.accounts[0].id = here.clone();
+    let replaced = import(&payload, BackupImportMode::Replace);
+    assert_eq!(replaced.result.phone_accounts_closed, 1.0);
+    assert!(b.store.state().accounts.iter().any(|x| x.id == here));
+    assert_eq!(
+        b.store.state().settings.phone,
+        Some(PhoneSettings {
+            accounts: None,
+            ..open(Vec::new())
+        })
+    );
+    // Nothing was open: nothing closed, nothing said.
+    let again = import(&payload, BackupImportMode::Merge);
+    assert_eq!(again.result.phone_accounts_closed, 0.0);
+}
+
+/// An id stays open after a merge only while it names the same Claude account: here before and
+/// after, the same kind, and a record that changed must say it is signed in as the same Claude
+/// account; when that cannot be told, the id goes.
+#[test]
+fn an_id_stays_open_to_phones_only_while_it_names_the_same_sign_in() {
+    use relay_core::backup::phone_accounts_kept;
+    use relay_core::shared::types::Account;
+    let signed = |uuid: Option<&str>, org: &str| {
+        let mut account = Account::new(GONE, "Example");
+        account.auth = Some(AccountAuth {
+            logged_in: true,
+            account_uuid: uuid.map(str::to_owned),
+            org_id: Some(org.into()),
+            checked_at: "2026-11-20T10:00:00.000Z".into(),
+            ..Default::default()
+        });
+        account
+    };
+    let kept = |before: &Account, after: &Account| {
+        phone_accounts_kept(
+            &[GONE.to_owned()],
+            std::slice::from_ref(before),
+            std::slice::from_ref(after),
+        ) == [GONE.to_owned()]
+    };
+    let was = signed(Some(DESKTOP_UUID), "org-1");
+    // Left as it was.
+    assert!(kept(&was, &was));
+    // Renamed, the same sign-in (told apart by case only).
+    let renamed = Account {
+        name: "Renamed".into(),
+        ..signed(Some(&DESKTOP_UUID.to_uppercase()), "ORG-1")
+    };
+    assert!(kept(&was, &renamed));
+    // Another Claude account, or another organization, under the same id.
+    assert!(!kept(&was, &signed(Some(GONE), "org-1")));
+    assert!(!kept(&was, &signed(Some(DESKTOP_UUID), "org-2")));
+    // Now a work account.
+    let work = Account {
+        kind: AccountKind::Work,
+        ..signed(Some(DESKTOP_UUID), "org-1")
+    };
+    assert!(!kept(
+        &was,
+        &Account {
+            name: "x".into(),
+            ..work
+        }
+    ));
+    // A changed record that does not say which account it is signed in with.
+    let unknown = signed(None, "org-1");
+    assert!(!kept(
+        &unknown,
+        &Account {
+            name: "x".into(),
+            ..unknown.clone()
+        }
+    ));
+    // Not a Claude account any more, or not here before or after.
+    let codex = Account {
+        provider: Some(AccountProvider::Codex),
+        ..was.clone()
+    };
+    assert!(!kept(&was, &codex));
+    assert!(phone_accounts_kept(&[GONE.to_owned()], &[], std::slice::from_ref(&was)).is_empty());
+    assert!(phone_accounts_kept(&[GONE.to_owned()], std::slice::from_ref(&was), &[]).is_empty());
+}
+
+/// What the sessions post to the owner's ntfy topic or webhook is chosen on this computer, like
+/// phone access: a backup carries none of the four session events nor the projects whose posts
+/// carry the session's title, and a file that carries them anyway changes neither here. The
+/// rest of the remote notifications travels.
+#[test]
+fn the_sessions_posts_stay_this_computers_both_ways() {
+    use relay_core::shared::types::{RemoteNotifyEvents, RemoteNotifyKind, RemoteNotifySettings};
+    let Seeded { a, .. } = seeded();
+    let group =
+        |session: Option<bool>, projects: Option<Vec<String>>, url: &str| RemoteNotifySettings {
+            url: Some(url.into()),
+            kind: RemoteNotifyKind::Webhook,
+            events: RemoteNotifyEvents {
+                limit: false,
+                reset: true,
+                auto_switch: false,
+                sign_in: true,
+                session_approval: session,
+                session_answer: session,
+                session_failure: session,
+                session_finished: session,
+            },
+            session_title_projects: projects,
+        };
+    let theirs = group(
+        Some(true),
+        Some(vec!["p1".into()]),
+        "https://hooks.example.com/a",
+    );
+    a.store
+        .update(|state| state.settings.remote_notify = Some(theirs.clone()))
+        .unwrap();
+    let mut payload = a.collect(false);
+    assert_eq!(
+        payload.settings["remoteNotify"],
+        json!({
+            "url": "https://hooks.example.com/a",
+            "kind": "webhook",
+            "events": { "limit": false, "reset": true, "autoSwitch": false, "signIn": true },
+        })
+    );
+
+    // A file that carries them anyway.
+    payload.settings.insert(
+        "remoteNotify".into(),
+        serde_json::to_value(&theirs).unwrap(),
+    );
+    let file = seal_backup(&payload, PASS, FAST).unwrap();
+    let opened = open_backup(&file, PASS).unwrap();
+    let ours = group(Some(false), Some(vec!["p9".into()]), "https://ntfy.sh/ours");
+    for here in [None, Some(ours.clone())] {
+        let b = machine("b");
+        b.store
+            .update(|state| state.settings.remote_notify = here.clone())
+            .unwrap();
+        import_backup(
+            &opened,
+            BackupImportMode::Replace,
+            &b.store,
+            &default_proxy_config(),
+            &b.context(),
+        )
+        .unwrap();
+        let after = b
+            .store
+            .state()
+            .settings
+            .remote_notify
+            .expect("it came over");
+        // The destination and the account events came over; the sessions' choices stayed.
+        assert_eq!(after.url.as_deref(), Some("https://hooks.example.com/a"));
+        assert!(after.events.reset && !after.events.limit);
+        let own = here.as_ref();
+        assert_eq!(
+            after.events.session_approval,
+            own.and_then(|o| o.events.session_approval)
+        );
+        assert_eq!(
+            after.events.session_finished,
+            own.and_then(|o| o.events.session_finished)
+        );
+        assert_eq!(
+            after.session_title_projects,
+            own.and_then(|o| o.session_title_projects.clone())
+        );
+    }
+}

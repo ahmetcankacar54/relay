@@ -11,7 +11,7 @@ use relay_core::process_lock::ProcessLockError;
 use relay_core::shared::browser_extension::{
     BrowserApp, ExtensionMode, ExtensionSetting, ExtensionTarget,
 };
-use relay_core::shared::types::{AccountKind, CreateAccount};
+use relay_core::shared::types::{AccountKind, CreateAccount, PhoneSettings, SessionSettings};
 use relay_core::store::{STATE_SCHEMA, Store, StoreError, StoreOptions, WriteRefusedReason};
 use serde_json::{Value, json};
 
@@ -195,11 +195,52 @@ fn a_schema_3_registry_with_a_browser_profile_opens_without_it_and_is_written_as
     old["accounts"][0]["browser"] = json!({ "app": "brave", "profile": "Default", "name": "Work" });
     write_raw(dir.path(), &old);
     let store = app(dir.path());
-    assert_eq!(STATE_SCHEMA, 8);
-    assert_eq!(raw(dir.path())["schema"], json!(8));
+    assert_eq!(raw(dir.path())["schema"], json!(STATE_SCHEMA));
     assert_eq!(raw(dir.path())["accounts"][0].get("browser"), None);
     // The rest of the account is as it was.
     assert_eq!(store.state().accounts[0].name, "A");
+}
+
+/// Schema 9 brought the Sessions and phone settings and the session events of the notifications:
+/// a schema-8 build parses strictly, so a file with them must say it is newer than 8.
+#[test]
+fn the_sessions_and_phone_settings_are_written_under_schema_9_and_a_schema_8_file_is_stamped_9_by_the_app()
+ {
+    assert_eq!(STATE_SCHEMA, 9);
+    let dir = folder();
+    let store = app(dir.path());
+    store.create(&personal("A")).unwrap();
+    store
+        .update(|state| {
+            state.settings.sessions = Some(SessionSettings {
+                keep_awake: Some(true),
+                ..SessionSettings::default()
+            });
+            state.settings.phone = Some(PhoneSettings {
+                enabled: Some(true),
+                ..PhoneSettings::default()
+            });
+        })
+        .unwrap();
+    let written = raw(dir.path());
+    assert_eq!(written["schema"], json!(9));
+    assert_eq!(written["settings"]["sessions"]["keepAwake"], json!(true));
+    assert_eq!(written["settings"]["phone"]["enabled"], json!(true));
+
+    // A registry an 8 build wrote opens as it was, and the app's open stamps it 9.
+    let mut old = written.clone();
+    old["schema"] = json!(8);
+    old["settings"].as_object_mut().unwrap().remove("sessions");
+    old["settings"].as_object_mut().unwrap().remove("phone");
+    write_raw(dir.path(), &old);
+    let cli = cli(dir.path());
+    assert_eq!(cli.file_schema(), 8);
+    assert_eq!(names(&cli), ["A"]);
+    let app = app(dir.path());
+    assert_eq!(app.file_schema(), 9);
+    assert_eq!(raw(dir.path())["schema"], json!(9));
+    assert_eq!(names(&app), ["A"]);
+    assert_eq!(app.state().settings.sessions, None);
 }
 
 #[test]

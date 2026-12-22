@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Check, CircleAlert } from "lucide-react";
 import { PageBody, PageFrame } from "@/app/PageFrame";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -10,6 +9,7 @@ import {
   OptionSelect,
   SettingGroup,
   SettingRow,
+  SettingStatus as Status,
 } from "@/components/SettingRow";
 import { systemLocale, useI18n, type LanguagePref } from "@/data/i18n";
 import { FORMAT_LOCALE, LOCALE_NAMES, LOCALES, type Locale } from "../../shared/i18n/locales";
@@ -24,6 +24,8 @@ import { NotificationGroup } from "./settings/NotificationSettings";
 import { DataGroups } from "./settings/DataSettings";
 import { ShortcutGroup } from "./settings/ShortcutSettings";
 import { MeterGroup } from "./settings/MeterSettings";
+import { SessionCliRows, SessionsGroup } from "./settings/SessionSettings";
+import { PhoneGroup } from "./settings/PhoneSettings";
 import { Disclosure } from "@/components/Disclosure";
 import { localizeError } from "../../shared/error-text";
 import { updateShown, updateTitle } from "@/lib/update-text";
@@ -213,20 +215,6 @@ export function UpdatesGroup({
   );
 }
 
-/** A system row's value: a check when it is in place, a mark when it is not. */
-function Status({ ok, children }: { ok: boolean; children: string }) {
-  const Icon = ok ? Check : CircleAlert;
-  return (
-    <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
-      <Icon
-        aria-hidden="true"
-        className={ok ? "size-4 text-ok" : "size-4 text-warn"}
-      />
-      {children}
-    </span>
-  );
-}
-
 /** Settings' tab names, in the tabs' order. */
 export function settingsTabTitle(tab: SettingsTab, t: ReturnType<typeof useI18n>["t"]) {
   return {
@@ -358,6 +346,8 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
               </SettingRow>
               <RefreshIntervalRow />
             </SettingGroup>
+            <SessionsGroup />
+            <PhoneGroup />
             <NotificationGroup />
             <ShortcutGroup />
             <MeterGroup />
@@ -485,6 +475,8 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
                   </Button>
                 </span>
               </SettingRow>
+              {/* Where the Codex and Antigravity CLIs are has its one home here, after Claude Code's. */}
+              <SessionCliRows api={api} action={action} busy={busy} t={t} />
               <ClaudeStatuslineRow api={api} action={action} t={t} />
               <SettingRow
                 label={t("settings.diagnosticsFiles")}

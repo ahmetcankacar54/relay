@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import type { Item, NoticeLevel } from "../shared/sessions";
+import { tFor } from "../shared/i18n/translate";
+import "../shared/i18n/catalogs/all";
+import { engineText, noticeText } from "../src/sessions/lib/engine-text";
+
+const en = tFor("en");
+const tr = tFor("tr");
+
+function notice(
+  code: string,
+  text: string,
+  level: NoticeLevel = "warning",
+): Extract<Item, { type: "notice" }> {
+  return {
+    id: "n1",
+    threadId: "t1",
+    seq: 1,
+    turn: 1,
+    status: "completed",
+    type: "notice",
+    level,
+    code,
+    text,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+/** The `&str` constants of an engine source file, by name (read only, for the sentences). */
+function engineConstants(file: string): Record<string, string> {
+  const source = readFileSync(
+    new URL(`../crates/relay-agents/src/${file}`, import.meta.url),
+    "utf8",
+  );
+  const found: Record<string, string> = {};
+  for (const match of source.matchAll(
+    /const (\w+): &str =\s*"((?:[^"\\]|\\.)*)";/g,
+  )) {
+    found[match[1]] = match[2].replace(/\\u\{([0-9a-f]+)\}/gi, (_, hex) =>
+      String.fromCodePoint(Number.parseInt(hex, 16)),
+    );
+  }
+  return found;
+}
+
+test("every notice code the engine sends is worded by the page, in English and in Turkish", () => {
+  const engine = engineConstants("engine/mod.rs");
+  const codex = engineConstants("providers/codex.rs");
+  const claude = engineConstants("providers/claude.rs");
+  const messages = engineConstants("engine/messages.rs");
+  const cases: Array<[Extract<Item, { type: "notice" }>, string, string]> = [
+    [
+      notice("held-hidden", messages.HELD_HIDDEN_TEXT),
+      messages.HELD_HIDDEN_TEXT,
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü bu oturum şu an telefonlara açık değil. Mesajı kaldır ya da oturumu telefonlara yeniden aç.",
+    ],
+    [
+      notice("held-full", messages.HELD_FULL_TEXT),
+      messages.HELD_FULL_TEXT,
+      "Telefondan gönderilen bir mesaj tam erişim istiyor, ama o telefon şu an tam erişim kullanamıyor; bu yüzden mesaj burada bekliyor ve çalışmıyor. Mesajı kaldır ya da o telefonun tam erişim kullanmasına izin ver.",
+    ],
+    [
+      notice("held-unchecked", messages.HELD_UNCHECKED_TEXT),
+      messages.HELD_UNCHECKED_TEXT,
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü Relay o telefonun hâlâ eşli olduğunu henüz denetleyemiyor. Telefon erişimi açılınca oturuma devam et ya da mesajı kaldır.",
+    ],
+    [
+      notice("sender-gone", messages.SENDER_GONE_TEXT),
+      messages.SENDER_GONE_TEXT,
+      "Bekleyen bir mesajı gönderen telefon artık eşli değil, bu yüzden mesaj çalışmadı.",
+    ],
+    [
+      notice("stopped", "Turn stopped.", "info"),
+      "Turn stopped.",
+      "Tur durduruldu.",
+    ],
+    [
+      notice("not-allowed", "Queued message was not allowed to run."),
+      "Queued message was not allowed to run.",
+      "Sıradaki mesajın çalışmasına izin verilmedi.",
+    ],
+    [
+      notice("compacted", "Context compacted.", "info"),
+      "Earlier messages were compacted.",
+      "Önceki mesajlar özetlendi.",
+    ],
+    [
+      notice("stop-left-running", codex.STOP_LEFT_RUNNING_TEXT),
+      codex.STOP_LEFT_RUNNING_TEXT,
+      "Codex bu oturumun başlattığı bir komutu hâlâ çalıştırıyor olabilir. Komut, diğer Codex oturumları turlarını bitirince sona erer.",
+    ],
+    [
+      notice("approval-not-delivered", claude.APPROVAL_NOT_DELIVERED_TEXT),
+      claude.APPROVAL_NOT_DELIVERED_TEXT,
+      "Relay yanıtını Claude Code’a iletemedi. Bu tur sürdükçe denemeye devam edecek.",
+    ],
+    [
+      notice("approval-not-shown", engine.APPROVAL_NOT_SHOWN_TEXT),
+      engine.APPROVAL_NOT_SHOWN_TEXT,
+      "Ajan, tamamı gösterilemeyecek kadar büyük bir şey yapmak istedi; bu yüzden Relay sormadan reddetti. Büyük değişiklikleri sormadan yapabilmesi için bir mesajda “Düzenleyebilir” modunu seç.",
+    ],
+    [
+      notice("approval-not-shown", engine.APPROVAL_EMPTY_TEXT),
+      engine.APPROVAL_EMPTY_TEXT,
+      "Ajan ne için olduğunu söylemeden izin istedi; bu yüzden Relay sormadan reddetti.",
+    ],
+    [
+      notice("approval-not-shown", codex.NO_ALLOW_DECISION_TEXT),
+      codex.NO_ALLOW_DECISION_TEXT,
+      "Codex, izin vermenin hiçbir yolunu sunmayan bir onay istedi; bu yüzden Relay reddetti.",
+    ],
+    [
+      notice("approval-not-shown", codex.FILE_CHANGE_NOT_SHOWN_TEXT),
+      codex.FILE_CHANGE_NOT_SHOWN_TEXT,
+      "Codex, dosyaları Relay’in tam olarak gösteremeyeceği bir şekilde değiştirmek istedi; bu yüzden Relay sormadan reddetti.",
+    ],
+    [
+      notice("approval-not-shown", "A sentence the page has not seen."),
+      "The agent asked for something Relay could not show you in full, so Relay refused it without asking.",
+      "Ajan, Relay’in sana tam olarak gösteremediği bir şey istedi; bu yüzden Relay sormadan reddetti.",
+    ],
+  ];
+  for (const [item, english, turkish] of cases) {
+    assert.equal(noticeText(item, en, "codex"), english, item.code);
+    assert.equal(noticeText(item, tr, "codex"), turkish, item.code);
+  }
+});
+
+test("an import's notices name the thread's agent", () => {
+  const imported = notice(
+    "imported",
+    "Earlier steps of this session are in Codex. This thread shows messages only up to here.",
+    "info",
+  );
+  assert.equal(
+    noticeText(imported, tr, "codex"),
+    "Bu oturumun önceki adımları Codex içinde. Buraya kadar yalnızca mesajları gösteriliyor.",
+  );
+  // Without the thread at hand, the agent the engine named.
+  assert.equal(
+    noticeText(imported, en),
+    "Earlier steps of this session are in Codex. Up to here, only its messages are shown.",
+  );
+  const unread = notice(
+    "imported-unread",
+    "The earlier messages of this session could not be read. They are still in Claude Code.",
+  );
+  assert.equal(
+    noticeText(unread, tr, "claude"),
+    "Bu oturumun önceki mesajları okunamadı. Mesajlar hâlâ Claude içinde.",
+  );
+  // A code the page does not know: the engine's text, as it came.
+  assert.equal(
+    noticeText(notice("context-high", "Context window is 85% full."), tr),
+    "Context window is 85% full.",
+  );
+});
+
+test("refused calls and failed turns the page knows are in its words; the rest stay as they came", () => {
+  const cases: Array<[string, string]> = [
+    ["Not found.", "Bulunamadı."],
+    ["This question is no longer open.", "Bu soru artık açık değil."],
+    [
+      "That item is not waiting for an answer.",
+      "Bu artık bir yanıt beklemiyor.",
+    ],
+    [
+      "Sessions started elsewhere can be continued only on this computer.",
+      "Başka yerde başlatılan oturumlara yalnızca bu bilgisayarda devam edilebilir.",
+    ],
+    [
+      "This session is already a thread here (0123456789abcdef0123456789abcdef).",
+      "Bu oturum zaten burada.",
+    ],
+    [
+      "Message text must be between 1 and 20000 characters.",
+      "Bir mesaj 1 ile 20.000 karakter arasında olabilir.",
+    ],
+    ["An image can be at most 10 MB.", "Bir görsel en fazla 10 MB olabilir."],
+    [
+      "Claude Code takes images of at most 5 MB.",
+      "Bu ajan en fazla 5 MB görsel alıyor.",
+    ],
+    [
+      "An image can be at most 8,192 pixels on a side.",
+      "Bir görselin bir kenarı en fazla 8.192 piksel olabilir.",
+    ],
+    ["Antigravity does not take images.", "Bu ajan görsel almıyor."],
+    [
+      "This thread already holds 20 images that are not sent. Send or remove some first.",
+      "Bu oturumda zaten gönderilmemiş 20 görsel var. Önce bazılarını gönder ya da kaldır.",
+    ],
+    ["Relay could not save this session.", "Relay bu oturumu kaydedemedi."],
+    ["That is not a model name.", "Bu bir model adı değil."],
+    ["That is not an effort level.", "Bu bir düşünme düzeyi değil."],
+    [
+      "Codex is still ending this session's previous turn. Try again in a moment.",
+      "Codex bu oturumun önceki turunu hâlâ bitiriyor. Biraz sonra yeniden dene.",
+    ],
+    // `thread.resume` refuses with the held notice's sentence.
+    [
+      "A message sent from a phone waits here and does not run, because Relay cannot check yet that the phone is still paired. Continue the session once phone access is on, or remove it.",
+      "Telefondan gönderilen bir mesaj burada bekliyor ve çalışmıyor, çünkü Relay o telefonun hâlâ eşli olduğunu henüz denetleyemiyor. Telefon erişimi açılınca oturuma devam et ya da mesajı kaldır.",
+    ],
+    [
+      "Antigravity stopped because it reached the token limit (max_tokens).",
+      "Antigravity token sınırına ulaştığı için durdu.",
+    ],
+    [
+      "This image's file was changed after it was added, so it is not read.",
+      "Bu görselin dosyası eklendikten sonra değişti; bu yüzden okunmuyor.",
+    ],
+    [
+      "Antigravity did not say that it switched to the access mode you chose, so the turn did not start.",
+      "Antigravity seçtiğin erişim moduna geçtiğini doğrulamadı; bu yüzden tur başlamadı.",
+    ],
+    [
+      "The agent kept more unfinished output going at once than Relay holds, so the turn was stopped.",
+      "Ajan aynı anda Relay’in tutabileceğinden fazla bitmemiş çıktı üretti; bu yüzden tur durduruldu.",
+    ],
+    [
+      "A session can hold at most 50 waiting messages. Wait for some of them to run, or remove some.",
+      "Bir oturumda en fazla 50 bekleyen mesaj olabilir. Bazılarının çalışmasını bekle ya da bazılarını kaldır.",
+    ],
+    [
+      "Relay could not pass your answer to Codex, so nothing was allowed and the turn ended.",
+      "Relay yanıtını Codex’e iletemedi; bu yüzden hiçbir şeye izin verilmedi ve tur sona erdi.",
+    ],
+    [
+      "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.",
+      "Relay verdiğin izni Claude Code’a iletemedi; bu yüzden hiçbir şeye izin verilmedi ve tur sona erdi.",
+    ],
+  ];
+  for (const [engine, turkish] of cases) {
+    assert.equal(engineText(engine, tr, "tr"), turkish, engine);
+  }
+  // In English the page keeps the engine's sentence where it reads well.
+  assert.equal(
+    engineText("This question is no longer open.", en, "en"),
+    "This question is no longer open.",
+  );
+  // A sentence with an agent's own words, or a detail the page cannot word, is shown whole.
+  for (const raw of [
+    "Internal store error: database is locked.",
+    "Could not start Claude Code: No such file or directory (os error 2)",
+    "Antigravity stopped early (cancelled).",
+    "The engine refused this image.",
+  ]) {
+    assert.equal(engineText(raw, tr, "tr"), raw);
+  }
+});
+
+test("the engine's own constants are the sentences the page words", () => {
+  const sources = {
+    "engine/mod.rs": [
+      "STORAGE_ERROR_TEXT",
+      "LIVE_ITEMS_TEXT",
+      "NOT_A_MODEL_TEXT",
+      "NOT_AN_EFFORT_TEXT",
+    ],
+    "engine/messages.rs": [
+      "RESUME_FULL_TEXT",
+      "RESUME_CHANGED_TEXT",
+      "QUEUE_FULL_TEXT",
+      "FULL_NOT_ON_DEVICE_TEXT",
+      "HELD_HIDDEN_TEXT",
+      "HELD_FULL_TEXT",
+      "HELD_UNCHECKED_TEXT",
+    ],
+    "engine/phone.rs": [
+      "DATA_FOLDER_TEXT",
+      "FOLDER_MOVED_TEXT",
+      "INSIDE_DATA_FOLDER_TEXT",
+      "PHONE_DATA_FOLDER_TEXT",
+    ],
+    "engine/answers.rs": ["NO_LONGER_OPEN_TEXT"],
+    "engine/external.rs": [
+      "DESKTOP_ONLY_TEXT",
+      "NO_IMPORT_TEXT",
+      "NOT_A_SESSION_TEXT",
+    ],
+    "engine/attachments.rs": ["OWNED_TEXT", "CHANGED_ON_DISK_TEXT"],
+    "providers/claude.rs": [
+      "MISSING_APPROVER_TEXT",
+      "MISSING_ACCOUNT_TEXT",
+      "ALLOW_NOT_DELIVERED_TEXT",
+    ],
+    "providers/codex.rs": [
+      "ANSWER_NOT_DELIVERED_TEXT",
+      "PREVIOUS_TURN_BUSY_TEXT",
+    ],
+    "providers/antigravity.rs": [
+      "MODE_MISMATCH_TEXT",
+      "UNKNOWN_ASK_MODE_TEXT",
+      "MODE_UNCONFIRMED_TEXT",
+    ],
+  } as const;
+  for (const [file, names] of Object.entries(sources)) {
+    const constants = engineConstants(file);
+    for (const name of names) {
+      const sentence = constants[name];
+      assert.ok(sentence, `${file}: ${name}`);
+      assert.notEqual(engineText(sentence, tr, "tr"), sentence, name);
+    }
+  }
+});

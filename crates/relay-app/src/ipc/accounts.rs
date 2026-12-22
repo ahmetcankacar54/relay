@@ -136,6 +136,7 @@ fn test_remote_notify(call: &Call) -> IpcResult {
         resets_at: Some(iso_timestamp(now_ms() + 2 * 3_600_000)),
         title: say("electronMain.remoteTestTitle"),
         message: say("electronMain.remoteTestBody"),
+        session_title: None,
     };
     reply(crate::services::notifications::remote_notifier().test(&target.url, target.kind, &notice))
 }
@@ -167,43 +168,47 @@ fn remove_account(call: &Call) -> IpcResult {
         return Err("Finish the Desktop handoff before starting another Desktop operation.".into());
     }
     let service = STATE.service();
-    let removed = manual_desktop_lock(|| {
-        service.transaction(|| {
-            crate::services::antigravity::stop_bridge(&account);
-            crate::services::antigravity::clear_pending(&account);
-            let vault = STATE.paths().data_dir().join("desktop-vault");
-            let locks = profile_locks();
-            let desktop = || -> Result<DesktopFacts, String> {
-                let state = STATE.desktop().snapshot().msg()?;
-                Ok(DesktopFacts {
-                    active_profile_id: state.active_profile_id,
-                    pending_profile_id: state.pending_profile_id,
-                })
-            };
-            let removed = service.remove(
-                &account,
-                &ServiceRemoval {
-                    vault: &vault,
-                    locks: &locks,
-                    desktop: &desktop,
-                },
-            )?;
-            STATE.usage().forget(&account);
-            // remove_account took it out of proxy-pool.json; the gateway forgets its sessions.
-            crate::services::gateway::reset_proxy_extras_cache();
-            crate::services::gateway::evict_account(&account);
-            // Its Antigravity app sign-in kept in the vault goes with it, like every other
-            // sign-in Relay keeps.
-            if let Some(switcher) = STATE.antigravity_switcher.get() {
-                let _ = switcher.forget(&account);
-            }
-            let forget = account.clone();
-            std::thread::spawn(move || {
-                let _ = STATE.webviews().forget_sign_in_session(&forget);
-            });
-            replan();
-            std::thread::spawn(|| STATE.auto_switch().tick());
-            Ok::<_, relay_core::service::ServiceError>(removed)
+    // The removal takes the account off the list of those open to phones: the engine's policy
+    // takes the settings it leaves in the same step, and the phones lose its sessions at once.
+    let removed = crate::services::phone::change_what_is_open(|| {
+        manual_desktop_lock(|| {
+            service.transaction(|| {
+                crate::services::antigravity::stop_bridge(&account);
+                crate::services::antigravity::clear_pending(&account);
+                let vault = STATE.paths().data_dir().join("desktop-vault");
+                let locks = profile_locks();
+                let desktop = || -> Result<DesktopFacts, String> {
+                    let state = STATE.desktop().snapshot().msg()?;
+                    Ok(DesktopFacts {
+                        active_profile_id: state.active_profile_id,
+                        pending_profile_id: state.pending_profile_id,
+                    })
+                };
+                let removed = service.remove(
+                    &account,
+                    &ServiceRemoval {
+                        vault: &vault,
+                        locks: &locks,
+                        desktop: &desktop,
+                    },
+                )?;
+                STATE.usage().forget(&account);
+                // remove_account took it out of proxy-pool.json; the gateway forgets its sessions.
+                crate::services::gateway::reset_proxy_extras_cache();
+                crate::services::gateway::evict_account(&account);
+                // Its Antigravity app sign-in kept in the vault goes with it, like every other
+                // sign-in Relay keeps.
+                if let Some(switcher) = STATE.antigravity_switcher.get() {
+                    let _ = switcher.forget(&account);
+                }
+                let forget = account.clone();
+                std::thread::spawn(move || {
+                    let _ = STATE.webviews().forget_sign_in_session(&forget);
+                });
+                replan();
+                std::thread::spawn(|| STATE.auto_switch().tick());
+                Ok::<_, relay_core::service::ServiceError>(removed)
+            })
         })
     });
     update_tray();
@@ -323,8 +328,14 @@ fn pick_executable(_call: &Call) -> IpcResult {
         return Err(say("electronMain.thisFileIsTheClaudeDesktop"));
     }
     let service = STATE.service();
+    let before = service.store.with_state(|s| s.executable.clone());
+    let changed = before.as_deref() != Some(file.as_str());
     service.store.update(|s| s.executable = Some(file)).msg()?;
     service.diagnose();
+    // Sessions run Claude Code from the file chosen now, from their next turn.
+    if changed {
+        crate::services::sessions::claude_path_changed();
+    }
     done()
 }
 

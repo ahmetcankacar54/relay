@@ -77,6 +77,11 @@ pub struct BackupImportResult {
     /// Sign-ins in the file that could not be put back.
     #[serde(serialize_with = "ser_num")]
     pub sign_ins_failed: f64,
+    /// Claude accounts that were open to phones and no longer are: every one after a replace,
+    /// and after a merge those whose id no longer names the same account. Opened again only by
+    /// the owner, in Settings → Phone access.
+    #[serde(default, serialize_with = "ser_num")]
+    pub phone_accounts_closed: f64,
     /// A replace first saves what was here, with the same passphrase: that file's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,

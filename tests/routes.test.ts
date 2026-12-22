@@ -4,9 +4,10 @@ import { NAV_PAGES, PAGES, SETTINGS_TABS, parseRoute, routeHash, settingsTab, sh
 
 test("hashes map to the sidebar's pages; former Settings tabs open their pages, unknown ones the overview", () => {
   // Another window may still name every page id.
-  assert.deepEqual(PAGES, ["genel", "hesaplar", "proxy", "kullanim", "tokenlar", "rozetler", "planlama", "gecis", "ayarlar"]);
-  assert.deepEqual(NAV_PAGES, ["genel", "hesaplar", "gecis", "planlama", "kullanim", "tokenlar", "rozetler", "proxy", "ayarlar"]);
+  assert.deepEqual(PAGES, ["genel", "oturumlar", "hesaplar", "proxy", "kullanim", "tokenlar", "rozetler", "planlama", "gecis", "ayarlar"]);
+  assert.deepEqual(NAV_PAGES, ["genel", "oturumlar", "hesaplar", "gecis", "planlama", "kullanim", "tokenlar", "rozetler", "proxy", "ayarlar"]);
   for (const page of NAV_PAGES) assert.equal(parseRoute(routeHash(page)), page);
+  assert.equal(parseRoute("#/oturumlar"), "oturumlar");
   assert.equal(parseRoute(""), "genel");
   assert.equal(parseRoute("#/yok"), "genel");
   assert.equal(parseRoute("#/planlama?x=1"), "planlama");
@@ -42,14 +43,17 @@ test("Settings' tab comes from the hash, a former tab's new tab, or the first", 
 test("command-number shortcuts open pages in sidebar order and command-comma opens settings", () => {
   const key = (k: string, metaKey = true) => ({ key: k, metaKey, ctrlKey: false });
   assert.equal(shortcutPage(key("1")), "genel");
+  assert.equal(shortcutPage(key("2")), "oturumlar");
+  assert.equal(shortcutPage(key("3")), "hesaplar");
   // Switching and Planning sit under Accounts; the gateway's page comes after the usage pages.
-  assert.equal(shortcutPage(key("3")), "gecis");
-  assert.equal(shortcutPage(key("7")), "rozetler");
-  assert.equal(shortcutPage(key("8")), "proxy");
+  assert.equal(shortcutPage(key("4")), "gecis");
+  assert.equal(shortcutPage(key("8")), "rozetler");
+  assert.equal(shortcutPage(key("9")), "proxy");
   assert.equal(shortcutPage(key(",")), "ayarlar");
-  assert.equal(shortcutPage(key("9")), undefined);
+  assert.equal(shortcutPage(key("0")), undefined);
   assert.equal(shortcutPage(key("1", false)), undefined);
-  assert.equal(shortcutPage({ key: "2", metaKey: false, ctrlKey: true }), "hesaplar");
+  assert.equal(shortcutPage({ key: "2", metaKey: false, ctrlKey: true }), "oturumlar");
+  assert.equal(shortcutPage({ key: "3", metaKey: false, ctrlKey: true }), "hesaplar");
 });
 
 test("the add intent can name a provider; anything else is ignored", async () => {
@@ -60,4 +64,23 @@ test("the add intent can name a provider; anything else is ignored", async () =>
   assert.deepEqual(parseIntent("ekle"), ["ekle", undefined]);
   assert.deepEqual(parseIntent("ekle=gemini"), ["ekle", undefined]);
   assert.equal(parseRoute(addAccountHash("antigravity")), "hesaplar");
+});
+
+test("a thread's address is the Sessions page's with the thread id after it; anything else opens no thread", async () => {
+  const { sessionsThread, sessionsThreadHash } = await import("../src/app/routes");
+  const id = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+  assert.equal(sessionsThreadHash(id), `#/oturumlar/${id}`);
+  assert.equal(parseRoute(sessionsThreadHash(id)), "oturumlar");
+  assert.equal(sessionsThread(sessionsThreadHash(id)), id);
+  assert.equal(sessionsThread(`#/oturumlar/${id}?x=1`), id);
+  assert.equal(sessionsThread("#/oturumlar"), undefined);
+  assert.equal(sessionsThread("#/oturumlar/"), undefined);
+  // Only the engine's 32 lowercase hexadecimal characters.
+  assert.equal(sessionsThread("#/oturumlar/demo-thread-idle"), undefined);
+  assert.equal(sessionsThread(`#/oturumlar/${id}0`), undefined);
+  assert.equal(sessionsThread(`#/oturumlar/${id.toUpperCase()}`), undefined);
+  assert.equal(sessionsThread("#/oturumlar/<script>"), undefined);
+  // Another page with an id after it is not a thread's address.
+  assert.equal(sessionsThread(`#/hesaplar/${id}`), undefined);
+  assert.equal(sessionsThread(`#/ayarlar/${id}`), undefined);
 });

@@ -2,12 +2,15 @@
 //! lines the real one was seen to send, and records what it was sent.
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::answer_question;
 use relay_cli::agy_acp::{sessions, transcript, turn};
 use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
@@ -273,6 +276,7 @@ impl Machine {
             env,
             request,
             stopped: &never,
+            started: None,
         })
     }
 
@@ -331,7 +335,7 @@ impl Machine {
                 assert!(Instant::now() < deadline, "no permission question arrived");
                 let question = question_in(&dir);
                 if let Some((id, question)) = question {
-                    std::fs::write(dir.join(format!("{id}.decision")), decision).unwrap();
+                    answer_question(&dir.join(format!("{id}.request.json")), decision);
                     return question;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -373,6 +377,7 @@ fn a_plain_turn_sends_the_task_unchanged_and_returns_the_last_message() {
             session: "conv-new".into(),
             response: "The answer is 42.".into(),
             error: None,
+            denied: Vec::new(),
         }
     );
 
@@ -546,6 +551,7 @@ fn a_cli_without_the_subcommand_or_the_protocol_is_not_used() {
         env: machine.env("plain"),
         request: &request,
         stopped: &never,
+        started: None,
     };
     assert_eq!(turn(&live), None);
 }
@@ -640,6 +646,7 @@ fn stopping_a_turn_ends_the_agent_and_what_it_started() {
         env: machine.env("hang"),
         request: &request,
         stopped: &stopped,
+        started: None,
     })
     .unwrap();
     let took = watcher.join().unwrap().elapsed();
@@ -910,7 +917,7 @@ fn live() {
                         stop.store(true, Ordering::SeqCst);
                         return;
                     }
-                    std::fs::write(dir.join(format!("{id}.decision")), &decision).unwrap();
+                    answer_question(&dir.join(format!("{id}.request.json")), &decision);
                     std::thread::sleep(Duration::from_millis(600));
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -943,6 +950,7 @@ fn live() {
         env: std::env::vars().collect(),
         request: &request,
         stopped: &stopped,
+        started: None,
     });
     println!(
         "ENDED at {:?} after {:?}",
@@ -1035,4 +1043,36 @@ fn each_access_is_a_mode_of_antigravity_s_own_and_full_access_leaves_the_sandbox
             }
         );
     }
+}
+
+#[test]
+fn a_turn_with_an_image_and_nobody_to_ask_reports_each_refused_permission_as_not_done() {
+    let machine = Machine::new();
+    let image = machine.home.join("kite.png");
+    std::fs::write(&image, b"png bytes").unwrap();
+    let mut request = machine.request("Write the year down.");
+    request.images = vec![image.to_string_lossy().into_owned()];
+    // A delegate called over MCP has no approval folder: every request is refused.
+    request.approval_dir = None;
+    let outcome = machine.run("permission", &request).unwrap();
+    assert_eq!(outcome.response, "The owner chose deny.");
+    assert!(!outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.denied,
+        vec![json!({ "tool": "run_command", "detail": "date +%Y > year.txt" })]
+    );
+
+    // As the delegate tool gives it back: `ok` false, and what was refused.
+    let env = machine.env("permission");
+    let path = format!("{}:{}", machine.home.display(), env["PATH"]);
+    let mut env = env;
+    env.insert("PATH".into(), path);
+    let delegates = relay_cli::delegate::Delegates::with_fallback(env, Vec::new());
+    let result = delegates.run(&request);
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(
+        result["denied"],
+        json!([{ "tool": "run_command", "detail": "date +%Y > year.txt" }])
+    );
+    assert_eq!(result["session"], "conv-new");
 }

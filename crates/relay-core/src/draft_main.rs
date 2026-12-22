@@ -6,7 +6,7 @@
 //! starts runs on a thread of its own. Public calls block where the TS returns a promise.
 
 use std::collections::{HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -683,7 +683,7 @@ impl DraftScheduler {
 
     fn fly(&self) {
         // A run never fails; should one, the next tick or switch runs again.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = crate::panic_containment::contain(AssertUnwindSafe(|| {
             loop {
                 self.inner().again = false;
                 self.once();
@@ -693,7 +693,7 @@ impl DraftScheduler {
                 }
             }
         }));
-        let now = catch_unwind(AssertUnwindSafe(|| self.now())).ok();
+        let now = crate::panic_containment::contain(AssertUnwindSafe(|| self.now())).ok();
         // What the watch said meanwhile, now that the run has changed what is pending: weighed
         // as the run ends, so no look between the two finds nothing in flight.
         let next = {

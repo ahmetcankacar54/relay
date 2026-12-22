@@ -286,6 +286,15 @@ fn remove_locked(
         s.settings.desktop_history_accounts.retain(|a| *a != id);
         s.settings.auto_switch_accounts.retain(|a| *a != id);
         s.settings.planning.accounts.retain(|a| a.id != id);
+        // A removed account is open to no phone, and an account made later never inherits it.
+        if let Some(phone_accounts) = s
+            .settings
+            .phone
+            .as_mut()
+            .and_then(|phone| phone.accounts.as_mut())
+        {
+            phone_accounts.retain(|a| *a != id);
+        }
     })?;
     forget_in_pool(&store.root, &account.id)?;
     Ok(result)

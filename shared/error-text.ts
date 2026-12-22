@@ -314,6 +314,10 @@ const BACKEND_ERRORS: ReadonlyArray<readonly [backend: string, id: MessageId]> =
   ["Sign in with this account first.", "errors.signInWithThisAccountFirst"],
   ["This overflow upstream no longer exists.", "errors.overflowUpstreamGone"],
   ["Enter this overflow upstream’s API key first.", "errors.overflowUpstreamNeedsKey"],
+  // crates/relay-app/src/services/phone.rs, refused by Settings → Phone access's calls.
+  ["Turn on phone access before pairing a device.", "errors.phoneTurnOnBeforePairing"],
+  ["That device is not paired.", "errors.phoneDeviceNotPaired"],
+  ["Select an existing Claude account.", "errors.phoneNotAClaudeAccount"],
 ];
 const byText = new Map<string, MessageId>(BACKEND_ERRORS.map(([text, id]) => [text, id]));
 

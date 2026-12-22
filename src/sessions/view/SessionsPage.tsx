@@ -1,0 +1,411 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { useI18n } from "@/data/i18n";
+import type { SessionsClient } from "../client/types";
+import {
+  clearLastThreadId,
+  loadLastThreadId,
+  saveLastThreadId,
+} from "../lib/last-thread";
+import { groupThreads, isActiveThreadState } from "../lib/threads";
+import { useMediaQuery } from "../lib/use-media-query";
+import {
+  SessionsProvider,
+  useSessions,
+  useSessionsStore,
+  type SessionsStore,
+} from "../store";
+import { ChangesPanel } from "./ChangesPanel";
+import { ConnectionLine } from "./ConnectionLine";
+import { ThreadList } from "./ThreadList";
+import { ThreadView, type RenameRequest } from "./ThreadView";
+
+function isDialogOpen(): boolean {
+  if (typeof document === "undefined" || !document.querySelector) return false;
+  return Boolean(
+    document.querySelector('[role="dialog"], [role="alertdialog"]'),
+  );
+}
+
+/** The search field or one of its result rows. */
+function inSearch(target: EventTarget | null): boolean {
+  const slot = (target as HTMLElement | null)?.getAttribute?.("data-slot");
+  return (
+    slot === "thread-search" ||
+    slot === "thread-row" ||
+    slot === "search-message-row"
+  );
+}
+
+function focusChangesButton(): void {
+  if (typeof document === "undefined" || !document.querySelector) return;
+  const button = document.querySelector<HTMLElement>(
+    '[data-slot="changes-button"]',
+  );
+  button?.focus();
+}
+
+/** A thread the page is asked to open (a notification's click: `#/oturumlar/<thread id>`); a new
+ * `key` asks again for the same thread. */
+export interface ThreadRequest {
+  id: string;
+  key: number;
+}
+
+function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
+  const { t } = useI18n();
+  const store = useSessionsStore();
+  const ready = useSessions((s) => s.ready);
+  const projects = useSessions((s) => s.projects);
+  const threads = useSessions((s) => s.threads);
+  const includeArchived = useSessions((s) => s.includeArchived);
+  const openThreadId = useSessions((s) => s.openThreadId);
+  const openThread = useSessions((s) => s.openThread);
+
+  const mountChoiceHandledRef = useRef(false);
+  const handledRequestRef = useRef<number | undefined>(undefined);
+  const [renameRequest, setRenameRequest] = useState<RenameRequest>();
+
+  const isNarrow = useMediaQuery("(max-width: 719px)");
+  const isSidePanelSheet = useMediaQuery("(max-width: 1179px)");
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  // The side column holds the open thread's Changes panel, open per thread (kept in the store).
+  const sidePanelOpen = useSessions((s) =>
+    s.openThreadId ? s.changesOpen[s.openThreadId] === true : false,
+  );
+  const [search, setSearch] = useState("");
+  const [newSessionProjectId, setNewSessionProjectId] = useState<string>();
+  const [newSessionRequestKey, setNewSessionRequestKey] = useState(0);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const submitActionRef = useRef<(() => void) | null>(null);
+  const stopActionRef = useRef<(() => void) | null>(null);
+
+  const untitled = t("sessions.untitled");
+  const grouped = useMemo(
+    () => groupThreads(projects, threads, search, untitled),
+    [projects, threads, search, untitled],
+  );
+
+  const activeThread = openThreadId
+    ? (threads.find((candidate) => candidate.id === openThreadId) ??
+      (openThread?.id === openThreadId ? openThread.thread : undefined))
+    : undefined;
+
+  useEffect(() => {
+    if (!isNarrow && drawerOpen) {
+      setDrawerOpen(false);
+    }
+  }, [isNarrow, drawerOpen]);
+
+  // Remember the open thread so the page comes back to it after the window discards the view.
+  useEffect(() => {
+    if (openThreadId) {
+      mountChoiceHandledRef.current = true;
+      saveLastThreadId(openThreadId);
+    }
+  }, [openThreadId]);
+
+  // On mount, restore the last open thread once state loads (removing the stored entry if that
+  // thread no longer exists), unless a thread was asked for.
+  useEffect(() => {
+    if (mountChoiceHandledRef.current || !ready) return;
+    mountChoiceHandledRef.current = true;
+    if (store.getSnapshot().openThreadId || threadRequest) return;
+    restoreLastThread(store);
+  }, [ready, threadRequest, store]);
+
+  // A thread asked for (on mount, or later while the page is shown) opens; one that no longer
+  // exists leaves the page as it was, or as it opens without one.
+  useEffect(() => {
+    if (!ready || !threadRequest) return;
+    if (handledRequestRef.current === threadRequest.key) return;
+    handledRequestRef.current = threadRequest.key;
+    mountChoiceHandledRef.current = true;
+    setDrawerOpen(false);
+    const { id } = threadRequest;
+    const before = store.getSnapshot().openThreadId;
+    if (before === id) return;
+    void store.openThread(id).then(() => {
+      const now = store.getSnapshot().openThreadId;
+      if (now !== undefined) return;
+      if (before) void store.openThread(before);
+      else restoreLastThread(store);
+    });
+  }, [ready, threadRequest, store]);
+
+  // Archiving the open thread while archived threads are hidden moves the page to the next thread
+  // in the list (the one before it when it was last), or to a new session when none is left.
+  const listOrder = useMemo(
+    () => groupThreads(projects, threads, "", untitled).orderedIds,
+    [projects, threads, untitled],
+  );
+  const lastOrderRef = useRef<string[]>(listOrder);
+  useEffect(() => {
+    const before = lastOrderRef.current;
+    lastOrderRef.current = listOrder;
+    if (!openThreadId || includeArchived) return;
+    if (openThread?.id !== openThreadId || !openThread.thread?.archived) return;
+    if (listOrder.includes(openThreadId)) return;
+    const at = before.indexOf(openThreadId);
+    if (at < 0) return;
+    const next =
+      before.slice(at + 1).find((id) => listOrder.includes(id)) ??
+      [...before.slice(0, at)].reverse().find((id) => listOrder.includes(id));
+    if (next) void store.openThread(next);
+    else store.closeThread();
+  }, [listOrder, openThreadId, openThread, includeArchived, store]);
+
+  // Global page shortcuts (UI.md section 8). Never fire while a dialog is open,
+  // and never take over the app's own ⌘1–⌘9 / ⌘, keys.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (isDialogOpen()) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+
+      const key = event.key.toLowerCase();
+
+      if (key === "n" && !event.shiftKey) {
+        event.preventDefault();
+        mountChoiceHandledRef.current = true;
+        clearLastThreadId();
+        store.closeThread();
+        setDrawerOpen(false);
+        requestAnimationFrame(() => composerRef.current?.focus());
+        return;
+      }
+
+      if (key === "k" && !event.shiftKey) {
+        event.preventDefault();
+        if (isNarrow) {
+          setDrawerOpen(true);
+        }
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+        return;
+      }
+
+      if (event.key === "Enter" && !event.defaultPrevented) {
+        event.preventDefault();
+        submitActionRef.current?.();
+        return;
+      }
+
+      if (event.key === "." && !event.shiftKey) {
+        if (activeThread && isActiveThreadState(activeThread.state)) {
+          event.preventDefault();
+          if (stopActionRef.current) stopActionRef.current();
+          else void store.stop(activeThread.id);
+        }
+        return;
+      }
+
+      if ((event.key === "[" || event.key === "]") && !event.shiftKey) {
+        const ids = grouped.orderedIds;
+        if (ids.length === 0) return;
+        event.preventDefault();
+        const currentIndex = openThreadId ? ids.indexOf(openThreadId) : -1;
+        let nextIndex: number;
+        if (event.key === "[") {
+          nextIndex = currentIndex <= 0 ? ids.length - 1 : currentIndex - 1;
+        } else {
+          nextIndex =
+            currentIndex < 0 || currentIndex >= ids.length - 1
+              ? 0
+              : currentIndex + 1;
+        }
+        const nextId = ids[nextIndex];
+        if (nextId) {
+          void store.openThread(nextId);
+          setDrawerOpen(false);
+        }
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [store, isNarrow, activeThread, grouped.orderedIds, openThreadId]);
+
+  const list = (inDrawer: boolean) => (
+    <ThreadList
+      search={search}
+      onSearchChange={setSearch}
+      searchInputRef={searchInputRef}
+      inDrawer={inDrawer}
+      onNewSession={(projectId) => {
+        if (!store.getSnapshot().openThreadId) {
+          mountChoiceHandledRef.current = true;
+          clearLastThreadId();
+        }
+        if (projectId) {
+          setNewSessionProjectId(projectId);
+          setNewSessionRequestKey((prev) => prev + 1);
+        }
+        setDrawerOpen(false);
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }}
+      onSelectThread={() => {
+        setDrawerOpen(false);
+      }}
+      onRenameThread={(thread, returnFocus) => {
+        setDrawerOpen(false);
+        if (store.getSnapshot().openThreadId !== thread.id) {
+          void store.openThread(thread.id);
+        }
+        setRenameRequest((prev) => ({
+          threadId: thread.id,
+          key: (prev?.key ?? 0) + 1,
+          returnFocus,
+        }));
+      }}
+    />
+  );
+
+  const closeSidePanel = () => {
+    if (openThreadId) store.setChangesOpen(openThreadId, false);
+    requestAnimationFrame(focusChangesButton);
+  };
+  const sidePanel =
+    sidePanelOpen && openThreadId ? (
+      <ChangesPanel
+        key={openThreadId}
+        threadId={openThreadId}
+        onClose={closeSidePanel}
+      />
+    ) : null;
+  const showSidePanel = sidePanel !== null;
+
+  return (
+    <div
+      data-slot="sessions-layout"
+      className="flex h-full min-h-0 w-full flex-1 overflow-hidden bg-background"
+    >
+      {isNarrow ? (
+        <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+          <SheetContent
+            side="left"
+            showCloseButton={false}
+            className="w-70 max-w-[85vw] gap-0 p-0 shadow-none"
+            onEscapeKeyDown={(event) => {
+              // Esc in a search with words leaves the search; the drawer stays.
+              if (search.trim() && inSearch(event.target))
+                event.preventDefault();
+            }}
+          >
+            <SheetTitle className="sr-only">{t("sessions.title")}</SheetTitle>
+            <SheetDescription className="sr-only">
+              {t("sessions.title")}
+            </SheetDescription>
+            {list(true)}
+          </SheetContent>
+        </Sheet>
+      ) : (
+        list(false)
+      )}
+
+      <ThreadView
+        showListButton={isNarrow}
+        onOpenList={() => setDrawerOpen(true)}
+        initialProjectId={newSessionProjectId}
+        newSessionRequestKey={newSessionRequestKey}
+        composerRef={composerRef}
+        submitActionRef={submitActionRef}
+        stopActionRef={stopActionRef}
+        renameRequest={renameRequest}
+      />
+
+      {showSidePanel &&
+        (isSidePanelSheet ? (
+          <Sheet
+            open={sidePanelOpen}
+            onOpenChange={(open) => {
+              if (!open) closeSidePanel();
+            }}
+          >
+            <SheetContent
+              side="right"
+              showCloseButton={false}
+              className="w-[380px] max-w-[90vw] gap-0 p-0 shadow-none"
+            >
+              <SheetTitle className="sr-only">
+                {t("sessions.changes.title")}
+              </SheetTitle>
+              <SheetDescription className="sr-only">
+                {t("sessions.changes.title")}
+              </SheetDescription>
+              {sidePanel}
+            </SheetContent>
+          </Sheet>
+        ) : (
+          <aside
+            data-slot="sessions-side-panel"
+            className="flex h-full min-h-0 w-[380px] shrink-0 flex-col border-l border-border bg-background"
+          >
+            {sidePanel}
+          </aside>
+        ))}
+    </div>
+  );
+}
+
+/**
+ * The page draws again only when its own props or state change: the app around it draws again
+ * each time it polls its snapshot (every few seconds), and a long session must not follow it.
+ */
+export const SessionsPage = memo(function SessionsPage({
+  client,
+  initialThreadId,
+  threadRequest,
+}: {
+  client: SessionsClient;
+  /** A thread to open on mount (the same as a first `threadRequest`). */
+  initialThreadId?: string;
+  /** A thread to open now: on mount or while the page is shown (a notification's click). */
+  threadRequest?: ThreadRequest;
+}) {
+  const request = useMemo(
+    () =>
+      threadRequest ??
+      (initialThreadId ? { id: initialThreadId, key: 0 } : undefined),
+    [threadRequest, initialThreadId],
+  );
+  return (
+    <SessionsProvider client={client}>
+      {client.connection ? (
+        // A client whose stream can break (HTTP: a phone) says so above the page.
+        <div
+          data-slot="sessions-connection"
+          className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
+        >
+          <ConnectionLine connection={client.connection} />
+          <SessionsLayout threadRequest={request} />
+        </div>
+      ) : (
+        <SessionsLayout threadRequest={request} />
+      )}
+    </SessionsProvider>
+  );
+});
+
+/** Opens the thread that was open when the page was last left, if it still exists. */
+function restoreLastThread(store: SessionsStore): void {
+  const savedId = loadLastThreadId();
+  if (!savedId) return;
+  if (
+    store.getSnapshot().threads.some((candidate) => candidate.id === savedId)
+  ) {
+    void store.openThread(savedId);
+  } else {
+    clearLastThreadId();
+  }
+}

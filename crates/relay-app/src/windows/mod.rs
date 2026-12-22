@@ -3,6 +3,7 @@
 //! tray-panel.ts, switch-window.ts, auth-window.ts and quiet-sign-in.ts).
 
 pub mod auth;
+pub mod frame;
 pub mod main;
 pub mod panel;
 pub mod quiet;

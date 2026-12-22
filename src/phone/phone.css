@@ -1,0 +1,99 @@
+/*
+ * The phone page (phone.html marks its root element `data-phone`). The Sessions page keeps its
+ * narrow layout (docs: reports UI.md); this adds what a phone needs on top:
+ * - the page's box is the part of the screen that can be seen (src/phone/viewport.ts writes
+ *   --phone-height and --phone-top from the visual viewport), so the composer stays above the
+ *   on-screen keyboard, and nothing scrolls or bounces behind it;
+ * - the screen's safe areas (notch, rounded corners, home indicator) stay clear, on the page and
+ *   on the sheets that open over it;
+ * - every control is at least 44 px tall (and an icon button 44 px wide) for a finger;
+ * - text in a field is at least 16 px, so the browser does not zoom the page when it is focused.
+ * The page's policy refuses inline styles: everything here is in this file.
+ */
+
+:root[data-phone],
+:root[data-phone] body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+:root[data-phone] body {
+  background-color: var(--background);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-slot="phone-root"] {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--phone-top, 0px);
+  height: var(--phone-height, 100dvh);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+/* With the keyboard up, the home indicator is under it. */
+:root[data-keyboard] [data-slot="phone-root"] {
+  padding-bottom: 0;
+}
+
+/* Sheets open over the whole screen: a transparent border keeps their edges clear of the safe
+   areas while their own background fills it. */
+:root[data-phone] [data-slot="sheet-content"][data-side="bottom"] {
+  border-bottom: env(safe-area-inset-bottom) solid transparent;
+  border-left: env(safe-area-inset-left) solid transparent;
+  border-right: env(safe-area-inset-right) solid transparent;
+}
+
+:root[data-phone] [data-slot="sheet-content"][data-side="left"] {
+  border-top: env(safe-area-inset-top) solid transparent;
+  border-bottom: env(safe-area-inset-bottom) solid transparent;
+  border-left: env(safe-area-inset-left) solid transparent;
+}
+
+:root[data-phone] [data-slot="sheet-content"][data-side="right"] {
+  border-top: env(safe-area-inset-top) solid transparent;
+  border-bottom: env(safe-area-inset-bottom) solid transparent;
+  border-right: env(safe-area-inset-right) solid transparent;
+}
+
+/* Touch targets of at least 44 px. Links inside text keep the line's height. */
+:root[data-phone]
+  :is(
+    button,
+    [role="button"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="tab"],
+    [role="radio"],
+    [role="switch"],
+    select,
+    summary,
+    a[data-slot]
+  ) {
+  min-height: 44px;
+}
+
+:root[data-phone] :is(button, [role="button"]) {
+  min-width: 44px;
+}
+
+/* Text in a field never below 16 px: smaller makes the browser zoom the page on focus. */
+:root[data-phone]
+  :is(
+    input:not([type="checkbox"], [type="radio"], [type="range"]),
+    textarea,
+    select,
+    [contenteditable="true"]
+  ) {
+  font-size: max(1rem, 16px);
+}
+
+/* A long press on a thread opens no link preview over the page. */
+:root[data-phone] a[data-slot="thread-row"] {
+  -webkit-touch-callout: none;
+}

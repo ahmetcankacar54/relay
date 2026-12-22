@@ -31,21 +31,27 @@ use crate::shared::browser_extension::{
 };
 use crate::shared::feature_risk::FEATURE_RISK_IDS;
 use crate::shared::meters::METER_PROVIDERS;
+use crate::shared::phone_settings::MIN_PHONE_PORT;
 use crate::shared::planning::{default_planning, is_clock, system_time_zone};
 use crate::shared::proxy_types::DEFAULT_AFFINITY_TTL_SECONDS;
-use crate::shared::remote_notify::{REMOTE_NOTIFY_URL_MAX, remote_notify_url};
+use crate::shared::remote_notify::{
+    MAX_SESSION_TITLE_PROJECTS, REMOTE_NOTIFY_URL_MAX, SESSION_PROJECT_ID_MAX, remote_notify_url,
+};
 use crate::shared::shortcuts::normalize_accelerator;
 use crate::shared::terminal_identity::TERMINAL_MODES;
 use crate::shared::time_zones::valid_time_zone;
 use crate::shared::types::js::{JsMap, Num};
 use crate::shared::types::{
     Account, AccountKind, AccountProvider, CreateAccount, DesktopHistoryTransfer, PlanningAccount,
-    PlanningHours, PlanningSettings, RelaySettings, default_planning_settings, default_settings,
+    PlanningHours, PlanningSettings, RelaySettings, SessionAccess, default_planning_settings,
+    default_settings,
 };
 
-/// The registry layout this build writes (see the TS for each bump). A file without the field
-/// was written before 0.12 and counts as 1.
-pub const STATE_SCHEMA: i64 = 8;
+/// The registry layout this build writes (see the TS for bumps up to 8). A file without the field
+/// was written before 0.12 and counts as 1. 9 added `settings.sessions`, `settings.phone`, the
+/// session events of `remoteNotify.events` and `remoteNotify.sessionTitleProjects`: a schema-8
+/// build parses strictly, so it reads a 9 file through its newer-schema path and never writes it.
+pub const STATE_SCHEMA: i64 = 9;
 /// A new install starts with "same-group"; a saved registry that never wrote the mode shared
 /// across all accounts, and keeps doing so.
 const SAVED_WITHOUT_HISTORY_MODE: &str = "all";
@@ -402,7 +408,21 @@ pub fn settings_schema() -> Schema {
                         ("reset", boolean()),
                         ("autoSwitch", boolean()),
                         ("signIn", boolean()),
+                        // Missing in a registry from before the sessions' events: off.
+                        ("sessionApproval", boolean().optional()),
+                        ("sessionAnswer", boolean().optional()),
+                        ("sessionFailure", boolean().optional()),
+                        ("sessionFinished", boolean().optional()),
                     ]),
+                ),
+                (
+                    "sessionTitleProjects",
+                    array(
+                        text(Some(1), Some(SESSION_PROJECT_ID_MAX)),
+                        Some(MAX_SESSION_TITLE_PROJECTS),
+                    )
+                    .refine(|list| unique_by(list, Value::clone), "Each project once.")
+                    .optional(),
                 ),
             ])
             .optional(),
@@ -416,6 +436,8 @@ pub fn settings_schema() -> Schema {
             .refine(|list| unique_by(list, Value::clone), "Each meter once.")
             .optional(),
         ),
+        ("sessions", session_settings_schema().optional()),
+        ("phone", phone_settings_schema().optional()),
         // A registry from before the risk notes has accepted none of them.
         (
             "riskAcknowledged",
@@ -430,6 +452,84 @@ pub fn settings_schema() -> Schema {
             .default_to(|| json!({})),
         ),
     ])
+}
+
+/// The longest CLI path a session setting keeps, in UTF-16 code units.
+pub const SESSION_CLI_PATH_MAX: usize = 4096;
+
+/// A stored default access that is not one of the four choices (`full` included) reads as `ask`.
+fn known_session_access(value: &Value) -> Value {
+    json!(SessionAccess::read(value.as_str().unwrap_or_default()).as_str())
+}
+
+/// The Sessions page's settings as a registry keeps them: a default access Relay does not offer
+/// reads as `ask`.
+fn session_settings_schema() -> Schema {
+    let path = || text(Some(1), Some(SESSION_CLI_PATH_MAX)).optional();
+    session_settings_fields(
+        enumeration(SessionAccess::ALL.map(SessionAccess::as_str)).preprocess(known_session_access),
+        Some(strict(vec![("codex", path()), ("antigravity", path())]).optional()),
+    )
+}
+
+/// What `updateSettings` may change of them: a default access Relay does not offer is refused,
+/// and the CLI paths are not there at all. They change only through the Sessions settings' own
+/// calls, which check the file (`relay:sessions-set-cli-path`, `relay:sessions-pick-cli`); a patch
+/// of the group keeps them as stored.
+fn session_settings_patch_schema() -> Schema {
+    session_settings_fields(
+        enumeration(SessionAccess::ALL.map(SessionAccess::as_str)),
+        None,
+    )
+}
+
+fn session_settings_fields(access: Schema, cli_paths: Option<Schema>) -> Schema {
+    let mut fields = vec![
+        ("defaultAccess", access.optional()),
+        (
+            "notify",
+            strict(vec![
+                ("approval", boolean().optional()),
+                ("answer", boolean().optional()),
+                ("failure", boolean().optional()),
+                ("finished", boolean().optional()),
+            ])
+            .optional(),
+        ),
+        ("keepAwake", boolean().optional()),
+    ];
+    if let Some(cli_paths) = cli_paths {
+        fields.push(("cliPaths", cli_paths));
+    }
+    strict(fields)
+}
+
+/// The loopback port phone access listens on: 1024 to 65535.
+fn phone_port() -> Schema {
+    int(f64::from(MIN_PHONE_PORT), 65_535.0)
+}
+
+/// Phone access as a registry keeps it: on or off, its port, the Claude accounts open to phones
+/// (each once) and whether phones see the CLIs' limits.
+fn phone_settings_schema() -> Schema {
+    strict(vec![
+        ("enabled", boolean().optional()),
+        ("port", phone_port().optional()),
+        (
+            "accounts",
+            array(uuid(), Some(MAX_ACCOUNTS))
+                .refine(|list| unique_by(list, Value::clone), "Each account once.")
+                .optional(),
+        ),
+        ("cliLimits", boolean().optional()),
+    ])
+}
+
+/// What `updateSettings` may change of phone access: its port only. Turning it on, opening an
+/// account to phones and showing the CLIs' limits on them are phone access's own calls from the
+/// main window (`relay:phone-*`); a patch of the group keeps them as stored.
+fn phone_settings_patch_schema() -> Schema {
+    strict(vec![("port", phone_port().optional())])
 }
 
 fn accelerator_choice() -> Schema {
@@ -469,6 +569,8 @@ pub fn settings_patch_schema() -> Schema {
             ])
             .optional(),
         ),
+        ("sessions", session_settings_patch_schema().optional()),
+        ("phone", phone_settings_patch_schema().optional()),
     ];
     settings_schema()
         .extend_omit(replaced, &["proxy", "planning", "riskAcknowledged"])

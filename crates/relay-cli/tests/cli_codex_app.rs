@@ -3,12 +3,15 @@
 //! record what they were sent.
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::answer_question;
 use relay_cli::codex_app::{sessions, transcript, turn};
 use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
@@ -201,6 +204,7 @@ impl Machine {
             env,
             request: &request,
             stopped: &stopped,
+            started: None,
         });
         let took = since.lock().unwrap().unwrap_or(started).elapsed();
         done.store(true, Ordering::SeqCst);
@@ -225,7 +229,6 @@ fn answer(dir: &Path, answers: &[String], asked: &Mutex<Vec<(String, String)>>, 
             let Some(id) = name.strip_suffix(".request.json") else {
                 continue;
             };
-            let decision = dir.join(format!("{id}.decision"));
             if seen.contains(id) {
                 continue;
             }
@@ -243,7 +246,7 @@ fn answer(dir: &Path, answers: &[String], asked: &Mutex<Vec<(String, String)>>, 
             let Some(answer) = answers.next() else {
                 continue;
             };
-            std::fs::write(decision, answer).unwrap();
+            answer_question(&entry.path(), answer);
         }
     }
 }
@@ -307,6 +310,7 @@ fn a_new_turn_sends_the_handshake_a_thread_start_and_the_task_unchanged() {
             session: "thread-1".into(),
             response: "shell ran, edit applied".into(),
             error: None,
+            denied: Vec::new(),
         })
     );
 }
@@ -403,6 +407,7 @@ fn a_thread_that_cannot_be_resumed_is_an_error_not_a_fallback() {
             session: "missing".into(),
             response: String::new(),
             error: Some("no rollout found for thread id missing".into()),
+            denied: Vec::new(),
         })
     );
 }
@@ -432,6 +437,7 @@ fn a_failed_turn_carries_the_servers_error() {
             session: "thread-1".into(),
             response: String::new(),
             error: Some("usage limit reached".into()),
+            denied: Vec::new(),
         })
     );
 }
@@ -473,6 +479,7 @@ fn a_cli_without_the_subcommand_falls_back() {
         env: Env::new(),
         request: &request,
         stopped: &|| false,
+        started: None,
     };
     assert_eq!(turn(&live), None);
 }
@@ -527,6 +534,7 @@ fn live() {
         env: std::env::vars().collect(),
         request: &request,
         stopped: &stopped,
+        started: None,
     });
     done.store(true, Ordering::SeqCst);
     owner.join().unwrap();
@@ -791,13 +799,21 @@ fn an_unknown_thread_or_a_dead_server_gives_nothing() {
     assert_eq!(transcript(&shelf.exe, shelf.env("whole"), "missing"), None);
     assert!(!shelf.runs());
 
+    // A server that dies is seen as gone at once: neither call waits out the 20 s a listing or
+    // a reading may take in all (`BROWSE` in codex_app.rs), which a call that missed the death
+    // would. Each is held to half of that, so a slow machine is not mistaken for that fault.
+    let not_waited_out = Duration::from_secs(10);
     let shelf = Shelf::new();
     let started = Instant::now();
     assert_eq!(sessions(&shelf.exe, shelf.env("dies")), Vec::new());
+    let took = started.elapsed();
+    assert!(took < not_waited_out, "the listing took {took:?}");
     assert!(!shelf.runs());
+    let started = Instant::now();
     assert_eq!(transcript(&shelf.exe, shelf.env("dies"), "thread-1"), None);
+    let took = started.elapsed();
+    assert!(took < not_waited_out, "the reading took {took:?}");
     assert!(!shelf.runs());
-    assert!(started.elapsed() < Duration::from_secs(5));
 
     // A page that fails leaves no half list behind.
     let shelf = Shelf::new();
