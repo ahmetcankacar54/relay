@@ -4,6 +4,10 @@
 // to RELAY_SMOKE_RESULT and exits 0 (crates/relay-app/src/smoke.rs). It needs no Claude install,
 // account or network, so it runs on Windows and Linux CI too.
 //
+// On macOS it runs twice, once for each way macOS ends an app, and Relay sends the quit events to
+// its own process only: the Dock's, which is refused while a Desktop operation runs and then ends
+// Relay through its own quit, and a system shutdown's, which ends it even during the operation.
+//
 //   cargo build -p relay-app --features smoke && node scripts/smoke-boot.mjs
 //   node scripts/smoke-boot.mjs --app <binary>    another build of relay-app (with `smoke`)
 //
@@ -98,17 +102,15 @@ export function option(argv, name, fallback) {
   return value;
 }
 
-async function main() {
-  const app = path.resolve(option(process.argv, "app", DEFAULT_APP));
-  if (!existsSync(app)) {
-    console.error(
-      `${app} is missing: run cargo build -p relay-app --features smoke first.`,
-    );
-    process.exit(1);
-  }
+/** Starts Relay once and checks its report; `quit` picks how macOS ends it (smoke.rs). */
+async function boot(app, quit) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "relay-boot-smoke-"));
   const resultFile = path.join(dir, "smoke-result.json");
-  const env = { ...(await isolatedEnv(dir)), RELAY_SMOKE_RESULT: resultFile };
+  const env = {
+    ...(await isolatedEnv(dir)),
+    RELAY_SMOKE_RESULT: resultFile,
+    RELAY_SMOKE_QUIT: quit,
+  };
   const started = Date.now();
   // stderr is kept for the report: a smoke build says there which call failed or was refused.
   const child = spawn(app, [], { stdio: ["ignore", "inherit", "pipe"], env });
@@ -140,6 +142,8 @@ async function main() {
     );
   else if (result.ok !== true || result.rendererIsolated !== true)
     problems.push(`The smoke result is not a pass: ${JSON.stringify(result)}`);
+  else if (quit && result.quitRefused !== true)
+    problems.push("The Dock's quit was not refused while a Desktop operation ran.");
 
   if (problems.length) {
     console.error(problems.join("\n"));
@@ -150,17 +154,30 @@ async function main() {
     );
     console.error(`Test folder kept at ${dir}`);
     process.exitCode = 1;
-    return;
+    return false;
   }
   console.log(
     `PASS: Relay booted, its page answered snapshot through the bridge (${result.accounts} accounts) ` +
-      `and it exited cleanly in ${seconds} s (${process.platform}-${process.arch}). ` +
+      `and it exited cleanly${quit && ` by the ${quit} quit`} in ${seconds} s (${process.platform}-${process.arch}). ` +
       `Isolation: ${JSON.stringify(result.isolation)}`,
   );
   // WebView helper processes can hold files a moment after the exit, Windows longest.
   await fs
     .rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
     .catch((error) => console.warn(`Could not remove ${dir}: ${error.message}`));
+  return true;
+}
+
+async function main() {
+  const app = path.resolve(option(process.argv, "app", DEFAULT_APP));
+  if (!existsSync(app)) {
+    console.error(
+      `${app} is missing: run cargo build -p relay-app --features smoke first.`,
+    );
+    process.exit(1);
+  }
+  const quits = process.platform === "darwin" ? ["dock", "shutdown"] : [""];
+  for (const quit of quits) if (!(await boot(app, quit))) return;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))

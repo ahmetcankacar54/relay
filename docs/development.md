@@ -49,7 +49,8 @@ platform: it builds nothing and starts `target/debug/relay-app`, built with
 `cargo build -p relay-app --features smoke` (`--app <path>` for another binary),
 with a fresh profile in a temp folder; the app exits by itself once its main
 page has loaded the app's state, and the smoke fails on a non-zero exit, an error
-in `main-errors.log` or no exit within 120 s. `cargo test -p relay-app --features
+in `main-errors.log` or no exit within 120 s. On macOS it runs twice and also checks the
+quits macOS asks for (the Dock's, a system shutdown's). `cargo test -p relay-app --features
 smoke` (`crates/relay-app/tests/desktop_smoke.rs`) is the deeper desktop test.
 
 Code health: `npm run lint` (ESLint, `eslint.config.mjs`) and `npm run format:check`
