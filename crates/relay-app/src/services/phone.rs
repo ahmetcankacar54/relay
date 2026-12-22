@@ -12,7 +12,8 @@
 //! this Mac HTTPS certificates for it, and Funnel (which would open it to the internet) is off.
 //! While the server listens without a name (Relay started before Tailscale connected, say), one
 //! background thread reads Tailscale again, after 10 s and then twice as long each time up to every
-//! 5 minutes, and starts the server again with the name as soon as it may be answered.
+//! 5 minutes, and starts the server again with the name, on the same socket, as soon as it may be
+//! answered.
 //!
 //! The page a phone opens is the app's own built page, limited to the phone's entry and the files
 //! the build listed for it (`phone-assets.json`, [`ListedAssets`]), read through Tauri's asset
@@ -449,6 +450,9 @@ pub struct PhoneServer {
     gate: Arc<AppGate>,
     addr: SocketAddr,
     tailnet: Option<String>,
+    /// The socket the thread serves, held here too, so that a server taking this one's place on the
+    /// port can go on with it ([`PhoneServer::hand_over`]).
+    listener: Option<TcpListener>,
     stop: Stopper,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -474,6 +478,18 @@ impl PhoneServer {
                     _ => PhoneProblem::CannotListen,
                 }
             })?;
+        Self::start_on(listener, engine, devices, tailnet, seen, assets)
+    }
+
+    /// As [`PhoneServer::start`], on a socket that already listens on `127.0.0.1`.
+    fn start_on(
+        listener: TcpListener,
+        engine: Arc<Engine>,
+        devices: Arc<PairedDevices>,
+        tailnet: Option<&str>,
+        seen: LastSeen,
+        assets: Arc<dyn Assets>,
+    ) -> Result<PhoneServer, PhoneProblem> {
         let addr = listener
             .local_addr()
             .map_err(|_| PhoneProblem::CannotListen)?;
@@ -494,13 +510,16 @@ impl PhoneServer {
             };
         let gate = Arc::new(AppGate { inner, seen });
         let stop = Stopper::new();
+        let served = listener
+            .try_clone()
+            .map_err(|_| PhoneProblem::CannotListen)?;
         let thread = {
             let engine = Arc::clone(&engine);
             let gate: Arc<dyn Gate> = Arc::clone(&gate) as Arc<dyn Gate>;
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("relay-phone".into())
-                .spawn(move || relay_agents::http::serve(engine, gate, assets, listener, stop))
+                .spawn(move || relay_agents::http::serve(engine, gate, assets, served, stop))
                 .map_err(|_| PhoneProblem::CannotListen)?
         };
         Ok(PhoneServer {
@@ -508,6 +527,7 @@ impl PhoneServer {
             gate,
             addr,
             tailnet,
+            listener: Some(listener),
             stop,
             thread: Some(thread),
         })
@@ -552,6 +572,16 @@ impl PhoneServer {
     /// Stops listening and ends every connection and stream.
     pub fn stop(mut self) {
         self.halt();
+    }
+
+    /// Stops as [`PhoneServer::stop`] does, but gives the socket on, still listening, to the server
+    /// that takes this one's place on the port: a connection made meanwhile waits for that one.
+    /// Closing it and opening the port again could fail. On macOS a socket is opened first and
+    /// kept from child processes in a second step, so a child started in between holds a copy, and
+    /// the port with it, until it ends.
+    fn hand_over(mut self) -> Option<TcpListener> {
+        self.halt();
+        self.listener.take()
     }
 
     fn halt(&mut self) {
@@ -837,21 +867,27 @@ impl PhoneAccess {
 
     fn restart(&self, choices: &PhoneChoices, reading: &TailnetReading) {
         let old = lock(&self.phone).server.take();
-        if let Some(server) = old {
-            server.stop();
-        }
+        // On the port it has, the new server goes on with the old one's socket.
+        let listener = match old {
+            Some(server) if server.listening() && server.port() == choices.port => {
+                server.hand_over()
+            }
+            Some(server) => {
+                server.stop();
+                None
+            }
+            None => None,
+        };
         let Some(engine) = self.host.engine() else {
             lock(&self.phone).problem = Some(PhoneProblem::NoSessions);
             return;
         };
-        let started = PhoneServer::start(
-            engine,
-            self.host.devices(),
-            choices.port,
-            reading.usable_name(),
-            Arc::clone(&self.seen),
-            self.host.assets(),
-        );
+        let (devices, name) = (self.host.devices(), reading.usable_name());
+        let (seen, assets) = (Arc::clone(&self.seen), self.host.assets());
+        let started = match listener {
+            Some(listener) => PhoneServer::start_on(listener, engine, devices, name, seen, assets),
+            None => PhoneServer::start(engine, devices, choices.port, name, seen, assets),
+        };
         let mut phone = lock(&self.phone);
         match started {
             Ok(server) => {
@@ -1476,14 +1512,19 @@ mod tests {
         cookie.split(';').next().unwrap().to_owned()
     }
 
+    /// The request for the device's event stream.
+    fn events_request(host: &str, cookie: &str) -> String {
+        format!(
+            "GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\nx-relay-sessions: 1\r\nCookie: {cookie}\r\n\r\n"
+        )
+    }
+
     /// Asks for the device's event stream; the status line, and the reader at its body.
     fn ask_stream(port: u16, host: &str, cookie: &str) -> (String, BufReader<TcpStream>) {
         let mut stream = connect(port);
-        write!(
-            stream,
-            "GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\nx-relay-sessions: 1\r\nCookie: {cookie}\r\n\r\n"
-        )
-        .unwrap();
+        stream
+            .write_all(events_request(host, cookie).as_bytes())
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let (status, _) = head(&mut reader);
         (status, reader)
@@ -1495,12 +1536,37 @@ mod tests {
         reader
     }
 
-    /// Whether the stream ends (its connection closes or its chunked body ends) within `wait`.
+    /// Whether a server on `port` still opens the paired device's stream, as [`open_stream`] saw
+    /// it do. A connection alone tells nothing: on macOS a child process that another test starts
+    /// while a listener is being made can inherit its socket, and the port then stays open, with
+    /// nobody answering, until that child ends.
+    fn still_serves(port: u16, cookie: &str) -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut status = String::new();
+        stream
+            .write_all(events_request(&format!("127.0.0.1:{port}"), cookie).as_bytes())
+            .is_ok()
+            && BufReader::new(stream).read_line(&mut status).is_ok()
+            && status.starts_with("HTTP/1.1 200")
+    }
+
+    /// Whether the stream ends (its connection closes or its chunked body ends) within `wait`. One
+    /// that only stays silent has not ended.
     fn ends_within(reader: &mut BufReader<TcpStream>, wait: Duration) -> bool {
         let started = Instant::now();
         let mut buf = [0u8; 1024];
         while started.elapsed() < wait {
             match reader.read(&mut buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
                 Ok(0) | Err(_) => return true,
                 Ok(n) if buf[..n].windows(5).any(|w| w == b"0\r\n\r\n") => return true,
                 Ok(_) => {}
@@ -1544,8 +1610,7 @@ mod tests {
         server.stop();
         assert!(ends_within(&mut first, Duration::from_secs(5)));
         assert!(ends_within(&mut second, Duration::from_secs(5)));
-        // Nothing listens any more.
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        assert!(!still_serves(port, &cookie));
         engine.shutdown();
     }
 
@@ -2606,6 +2671,60 @@ esac
         assert_eq!(access.listening_port(), None);
         assert!(!access.watching());
         access.shutdown();
+        engine.shutdown();
+    }
+
+    /// Tailscale connecting later starts the server again, with the name, on the port it has. A child
+    /// process may hold a copy of its socket then ([`PhoneServer::hand_over`]), so the port is not
+    /// free to be opened again; phone access must not be lost for that.
+    #[test]
+    fn a_restart_on_the_same_port_goes_on_while_a_child_process_holds_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let choices: Choices = Arc::new(Mutex::new(PhoneChoices {
+            enabled: true,
+            port: 0,
+            ..default_phone_settings()
+        }));
+        let host = TestHost {
+            choices: Arc::clone(&choices),
+            engine: Arc::clone(&engine),
+            devices: PairedDevices::new(files(dir.path())),
+            env: Env::new(),
+            assets: Arc::new(NoAssets),
+        };
+        let access = PhoneAccess::new(
+            Box::new(host),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let reading = |state, name: Option<&str>| TailnetReading {
+            state,
+            name: name.map(str::to_owned),
+            cli: None,
+            serve: name.map(|_| ServeReading::default()),
+        };
+        access.reconcile(Some(&reading(TailscaleState::NotRunning, None)));
+        let port = access.listening_port().expect("it listens");
+        assert_eq!(access.answered_name(), None);
+        set_choices(&choices, |choices| choices.port = port);
+        // The copy such a child would hold.
+        let held = lock(&access.phone)
+            .server
+            .as_ref()
+            .and_then(|server| server.listener.as_ref()?.try_clone().ok())
+            .expect("a copy of the socket");
+
+        access.reconcile(Some(&reading(TailscaleState::Ready, Some(NAME))));
+        assert_eq!(lock(&access.phone).problem, None);
+        assert_eq!(access.answered_name().as_deref(), Some(NAME));
+        assert_eq!(access.listening_port(), Some(port));
+        // And it is the new server that answers there.
+        let (status, _, _) = get(port, "/");
+        assert!(status.starts_with("HTTP/1.1 404"), "{status}");
+        drop(held);
+        access.shutdown();
+        assert_eq!(access.listening_port(), None);
         engine.shutdown();
     }
 

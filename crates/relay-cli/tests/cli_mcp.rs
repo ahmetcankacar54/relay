@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Options, cli_fixture};
+use common::{Options, answer_question, cli_fixture};
 use relay_cli::CommandRun;
 use relay_cli::args::parse_command;
 use relay_cli::commands::mcp::RelayTools;
@@ -696,8 +696,7 @@ fn the_approver_waits_for_the_owner_s_answer_and_says_no_when_there_is_none() {
                         question,
                         json!({ "tool": "Bash", "detail": "rm -rf build" })
                     );
-                    let name = file.to_string_lossy().replace(".request.json", ".decision");
-                    std::fs::write(name, decision).unwrap();
+                    answer_question(&file, decision);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -780,8 +779,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 .map(|e| e.path())
                 .find(|p| p.to_string_lossy().ends_with(".request.json"));
             if let Some(file) = asked {
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "allow").unwrap();
+                answer_question(&file, "allow");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -804,8 +802,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 .map(|e| e.path())
                 .find(|p| p.to_string_lossy().ends_with(".request.json"));
             if let Some(file) = asked {
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "deny").unwrap();
+                answer_question(&file, "deny");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -842,8 +839,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 assert!(question.get("detail").is_none(), "{question}");
                 assert_eq!(question["tool"], "Bash");
                 *seen_detail_thread.lock().unwrap() = question["input"].as_str().map(str::to_owned);
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "unshown").unwrap();
+                answer_question(&file, "unshown");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -886,8 +882,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 let question: Value =
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
                 *seen_empty_thread.lock().unwrap() = question["input"].as_str().map(str::to_owned);
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "unshown").unwrap();
+                answer_question(&file, "unshown");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -960,8 +955,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
                 *seen_background_thread.lock().unwrap() =
                     question["input"].as_str().map(str::to_owned);
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "deny").unwrap();
+                answer_question(&file, "deny");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1020,8 +1014,7 @@ fn approver_host_mode_waits_for_wait_env_writes_unshowable_actions_and_keeps_leg
                 let question: Value =
                     serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
                 assert_eq!(question, json!({ "tool": "Bash", "detail": "echo hi" }));
-                let name = file.to_string_lossy().replace(".request.json", ".decision");
-                std::fs::write(name, "deny").unwrap();
+                answer_question(&file, "deny");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));

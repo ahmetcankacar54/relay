@@ -48,6 +48,17 @@ fi
 exit 9
 "#;
 
+/// Answers the question file `request` (`<id>.request.json`) with the owner's `decision` as Relay
+/// writes it: whole under another name, then renamed. Whoever asked polls for the answer, and one
+/// written in place can be read while it is still empty, which counts as a refusal.
+pub fn answer_question(request: &Path, decision: &str) {
+    let name = request.file_name().unwrap().to_string_lossy();
+    let id = name.strip_suffix(".request.json").unwrap();
+    let temp = request.with_file_name(format!(".{id}.answer"));
+    fs::write(&temp, decision).unwrap();
+    fs::rename(&temp, request.with_file_name(format!("{id}.decision"))).unwrap();
+}
+
 /// A stand-in for /usr/bin/security in a temp folder: it logs argv and stdin, and serves a
 /// one-item "keychain" file. Never the real tool.
 pub struct FakeSecurity {

@@ -2,12 +2,15 @@
 //! lines the real one was seen to send, and records what it was sent.
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::answer_question;
 use relay_cli::agy_acp::{sessions, transcript, turn};
 use relay_cli::delegate::{Agent, Listed, Live, Outcome, Request};
 use relay_cli::io::Env;
@@ -332,7 +335,7 @@ impl Machine {
                 assert!(Instant::now() < deadline, "no permission question arrived");
                 let question = question_in(&dir);
                 if let Some((id, question)) = question {
-                    std::fs::write(dir.join(format!("{id}.decision")), decision).unwrap();
+                    answer_question(&dir.join(format!("{id}.request.json")), decision);
                     return question;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -914,7 +917,7 @@ fn live() {
                         stop.store(true, Ordering::SeqCst);
                         return;
                     }
-                    std::fs::write(dir.join(format!("{id}.decision")), &decision).unwrap();
+                    answer_question(&dir.join(format!("{id}.request.json")), &decision);
                     std::thread::sleep(Duration::from_millis(600));
                 }
                 std::thread::sleep(Duration::from_millis(100));
