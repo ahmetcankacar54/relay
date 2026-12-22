@@ -1,0 +1,41 @@
+Version symbols section '.gnu.version' contains 82 entries:
+ Addr: 0000000000000a20  Offset: 0x000a20  Link: 1 (.dynsym)
+  000:   0 (*local*)       2 (GLIBC_2.34)    3 (GLIBC_2.2.5)   4 (GLIBC_2.3)  
+  004:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  008:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   5 (GLIBC_2.25)    3 (GLIBC_2.2.5)
+  00c:   6 (GLIBC_2.17)    6 (GLIBC_2.17)    6 (GLIBC_2.17)    3 (GLIBC_2.2.5)
+  010:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   7 (GLIBC_2.9)  
+  014:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  018:   3 (GLIBC_2.2.5)   2 (GLIBC_2.34)    3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  01c:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  020:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  024:   3 (GLIBC_2.2.5)   8 (GLIBC_2.4)     3 (GLIBC_2.2.5)   9 (GLIBC_2.6)  
+  028:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  02c:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   a (GLIBC_2.10)    b (GLIBC_2.27) 
+  030:   c (GLIBC_2.3)     a (GLIBC_2.10)    3 (GLIBC_2.2.5)   d (GLIBC_2.28) 
+  034:   9 (GLIBC_2.6)     8 (GLIBC_2.4)     8 (GLIBC_2.4)     8 (GLIBC_2.4)  
+  038:   8 (GLIBC_2.4)     8 (GLIBC_2.4)     8 (GLIBC_2.4)     c (GLIBC_2.3)  
+  03c:   8 (GLIBC_2.4)     8 (GLIBC_2.4)     3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  040:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   2 (GLIBC_2.34)    2 (GLIBC_2.34) 
+  044:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   2 (GLIBC_2.34)    2 (GLIBC_2.34) 
+  048:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  04c:   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)   3 (GLIBC_2.2.5)
+  050:   1 (*global*)      1 (*global*)   
+
+Version needs section '.gnu.version_r' contains 2 entries:
+ Addr: 0000000000000ac4  Offset: 0x000ac4  Link: 6 (.dynstr)
+  0x0000: Version: 1  File: libc.so.6  Cnt: 11
+  0x0020:   Name: GLIBC_2.2.5  Flags: none  Version: 3
+  0x0030:   Name: GLIBC_2.3  Flags: none  Version: 12
+  0x0040:   Name: GLIBC_2.4  Flags: none  Version: 8
+  0x0050:   Name: GLIBC_2.6  Flags: none  Version: 9
+  0x0060:   Name: GLIBC_2.9  Flags: none  Version: 7
+  0x0070:   Name: GLIBC_2.10  Flags: none  Version: 10
+  0x0080:   Name: GLIBC_2.17  Flags: none  Version: 6
+  0x0090:   Name: GLIBC_2.25  Flags: none  Version: 5
+  0x00a0:   Name: GLIBC_2.27  Flags: none  Version: 11
+  0x00b0:   Name: GLIBC_2.28  Flags: none  Version: 13
+  0x00c0:   Name: GLIBC_2.34  Flags: none  Version: 2
+  0x0010: Version: 1  File: ld-linux-x86-64.so.2  Cnt: 1
+  0x00d0:   Name: GLIBC_2.3  Flags: none  Version: 4
+

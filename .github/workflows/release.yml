@@ -44,7 +44,10 @@ jobs:
               release/latest.yml
               release/beta.yml
               release/relay-*.zip
-          - os: ubuntu-latest
+          # The oldest system Relay promises (glibc 2.35), not ubuntu-latest: an AppImage carries
+          # this machine's libraries but never glibc, so it starts only where glibc is as new.
+          # When GitHub retires this image, build in an ubuntu:22.04 container.
+          - os: ubuntu-22.04
             name: linux
             # Both Linux targets build in cross's older images, for a lower glibc floor.
             cli: --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --cross
@@ -117,6 +120,10 @@ jobs:
         env:
           # linuxdeploy, an AppImage itself, then runs without FUSE.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+
+      - name: The AppImage starts on Ubuntu 22.04's glibc
+        if: runner.os == 'Linux'
+        run: node scripts/check-appimage-glibc.mjs release
 
       # relay-<version>-<target>.tar.gz (.zip on Windows): the CLI alone, for `curl | tar`
       # installs. Beside the installers, so every asset uploads from one folder.

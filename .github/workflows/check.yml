@@ -145,7 +145,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        # Linux on the release's own base (release.yml): this job is what tests that build.
+        os: [macos-latest, windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -160,6 +161,9 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Objects built on a newer Ubuntu would bring its glibc into this build.
+          key: ${{ matrix.os }}
       - name: Tauri's Linux libraries
         if: runner.os == 'Linux'
         run: |
@@ -176,6 +180,9 @@ jobs:
         env:
           # linuxdeploy, an AppImage itself, then runs without FUSE.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+      - name: The AppImage starts on Ubuntu 22.04's glibc
+        if: runner.os == 'Linux'
+        run: node scripts/check-appimage-glibc.mjs release/tauri
   # The Rust CLI and gateway against what the TS originals did (rust/README.md), the golden files
   # the TS wrote opened by Rust, and the cases recorded from deleted shared/ modules. The recordings
   # were made on macOS and replay only there; elsewhere `cargo test` in the job above covers the CLI.
