@@ -85,6 +85,8 @@ const OPTIONS: &[(&str, Kind, Option<char>)] = &[
     ("host", Kind::String, None),
     ("provider", Kind::String, None),
     ("color", Kind::Boolean, None),
+    ("root", Kind::String, None),
+    ("notify", Kind::String, None),
 ];
 
 const GLOBAL: &[&str] = &["yes", "lang", "no-color", "help", "version"];
@@ -103,6 +105,8 @@ pub fn command_flags(command: &str) -> Option<&'static [&'static str]> {
         "tokens" => &["json", "days", "account"],
         "proxy" => &["json", "port", "host"],
         "statusline" => &["color"],
+        "mcp" | "__approver" => &[],
+        "remote" => &["port", "host", "accounts", "root", "notify"],
         _ => return None,
     })
 }
