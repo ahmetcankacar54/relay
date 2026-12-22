@@ -2505,6 +2505,8 @@ export default {
   "sessions.engine.commitLocked": "Ein anderer git-Befehl verwendet dieses Repository. Versuch es gleich noch einmal.",
   "sessions.engine.commitNested": "Relay committet keine Submodule oder Repositorys in diesem Repository. Committe sie mit git.",
   "sessions.fileCount": "{count, plural, one {# Datei} other {# Dateien}}",
+  "sessions.folderGone": "Ordner fehlt",
+  "sessions.folderGoneHint": "{path} ist nicht da. Stelle den Ordner wieder her oder entferne das Projekt.",
   "sessions.fullAccessChanged": "Die wartende Nachricht hat sich geändert. Diese wartet jetzt: Lies sie, bevor du bestätigst.",
   "sessions.fullAccessConfirmBody": "Mit Vollzugriff kann der Agent jeden Befehl ausführen und jede Datei auf diesem Computer ändern, ohne dich zu fragen. Das gilt nur für deine nächste Nachricht und kehrt danach zu {mode} zurück.",
   "sessions.fullAccessConfirmTitle": "Vollzugriff für deine nächste Nachricht verwenden?",

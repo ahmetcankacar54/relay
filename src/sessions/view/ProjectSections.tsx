@@ -79,6 +79,15 @@ export function ProjectSections({
             >
               {project.name}
             </h2>
+            {project.missing && (
+              <span
+                data-slot="project-folder-gone"
+                title={t("sessions.folderGoneHint", { path: project.path })}
+                className="shrink-0 text-2xs text-muted-foreground"
+              >
+                {t("sessions.folderGone")}
+              </span>
+            )}
             {showPhoneMark && project.phone && (
               <span
                 data-slot="project-phone-mark"
@@ -90,18 +99,20 @@ export function ProjectSections({
               </span>
             )}
             <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 [@media(hover:none)]:opacity-100">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t("sessions.newSessionInProject", {
-                  project: project.name,
-                })}
-                onClick={() => startNewSession(project.id)}
-              >
-                <PlusIcon className="size-3.5" />
-              </Button>
-              {(canContinue || canRemove) && (
+              {!project.missing && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t("sessions.newSessionInProject", {
+                    project: project.name,
+                  })}
+                  onClick={() => startNewSession(project.id)}
+                >
+                  <PlusIcon className="size-3.5" />
+                </Button>
+              )}
+              {((canContinue && !project.missing) || canRemove) && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button
@@ -116,7 +127,7 @@ export function ProjectSections({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
-                    {canContinue && (
+                    {canContinue && !project.missing && (
                       <DropdownMenuItem
                         data-slot="continue-session-item"
                         onSelect={() => onContinue(project)}
@@ -124,7 +135,9 @@ export function ProjectSections({
                         {t("sessions.elsewhere.menu")}
                       </DropdownMenuItem>
                     )}
-                    {canContinue && canRemove && <DropdownMenuSeparator />}
+                    {canContinue && !project.missing && canRemove && (
+                      <DropdownMenuSeparator />
+                    )}
                     {canRemove && (
                       <DropdownMenuItem
                         variant="destructive"
@@ -144,19 +157,21 @@ export function ProjectSections({
               slot="project-empty"
               className="mx-1 py-3"
               action={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  data-slot="project-empty-new"
-                  aria-label={t("sessions.newSessionInProject", {
-                    project: project.name,
-                  })}
-                  onClick={() => startNewSession(project.id)}
-                >
-                  <PlusIcon className="size-3" />
-                  <span>{t("sessions.newSession")}</span>
-                </Button>
+                !project.missing && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-slot="project-empty-new"
+                    aria-label={t("sessions.newSessionInProject", {
+                      project: project.name,
+                    })}
+                    onClick={() => startNewSession(project.id)}
+                  >
+                    <PlusIcon className="size-3" />
+                    <span>{t("sessions.newSession")}</span>
+                  </Button>
+                )
               }
             >
               {t("sessions.noThreads")}

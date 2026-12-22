@@ -472,6 +472,7 @@ impl Store {
                 name,
                 phone: false,
                 created_at: (self.clock)(),
+                missing: false,
             };
             tx.execute(
                 "INSERT INTO projects (id, path, name, phone, created_at, real_path)
@@ -2777,6 +2778,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         name: row.get(2)?,
         phone: row.get(3)?,
         created_at: row.get(4)?,
+        missing: false,
     })
 }
 

@@ -34,6 +34,8 @@ export interface Project {
   name: string;
   phone: boolean;
   createdAt: number;
+  /** Its folder was not there when the engine last looked. Present only when so. */
+  missing?: boolean;
 }
 
 export interface Thread {

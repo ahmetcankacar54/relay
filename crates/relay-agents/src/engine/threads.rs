@@ -78,6 +78,12 @@ impl Engine {
             epoch: core.epoch.clone(),
             seq: core.seq,
         };
+        // A folder on a disk that does not answer holds up this answer only, not the engine.
+        drop(core);
+        let projects = projects
+            .into_iter()
+            .map(super::projects::folder_looked_up)
+            .collect();
         Ok(StateSnapshot {
             projects,
             threads,

@@ -270,6 +270,7 @@ mod tests {
             name: name.to_owned(),
             phone: false,
             created_at: 1,
+            missing: false,
         }
     }
 

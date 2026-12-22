@@ -2501,6 +2501,8 @@ export default {
   "sessions.engine.commitLocked": "다른 git 명령이 이 저장소를 사용 중이에요. 잠시 후 다시 시도하세요.",
   "sessions.engine.commitNested": "Relay는 서브모듈이나 이 저장소 안의 저장소를 커밋하지 않아요. git으로 커밋하세요.",
   "sessions.fileCount": "{count}개 파일",
+  "sessions.folderGone": "폴더 없음",
+  "sessions.folderGoneHint": "{path} 폴더를 찾을 수 없어요. 폴더를 되돌리거나 프로젝트를 제거하세요.",
   "sessions.fullAccessChanged": "대기 중인 메시지가 바뀌었어요. 지금 대기 중인 메시지는 이것이에요. 확인하기 전에 읽어 보세요.",
   "sessions.fullAccessConfirmBody": "전체 권한에서는 에이전트가 묻지 않고 이 컴퓨터의 모든 명령을 실행하고 모든 파일을 변경할 수 있어요. 다음 메시지 한 번만 적용되며, 이후 {mode} 모드로 돌아가요.",
   "sessions.fullAccessConfirmTitle": "다음 메시지에 전체 권한을 사용할까요?",

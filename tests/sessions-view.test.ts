@@ -449,6 +449,39 @@ test("each thread state renders its exact mark, tooltip title, and screen-reader
   }
 });
 
+test("a project whose folder is gone says so in the list and offers nothing to start there; the others stay as they were", async () => {
+  const gone = { ...makeProject("p1", "old-work"), missing: true };
+  const here = makeProject("p2", "relay");
+  const { ThreadList } = await loadViews();
+  const script = scriptedClient({
+    projects: [gone, here],
+    threads: [makeThread("t1", here.id, { title: "Fix it" })],
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(SessionsProvider, { store }, createElement(ThreadList)),
+      ),
+    );
+    const at = html.indexOf(`data-project-id="${here.id}"`);
+    const [first, second] = [html.slice(0, at), html.slice(at)];
+    assert.match(
+      first,
+      /data-slot="project-folder-gone" title="\/tmp\/old-work is not there\. Bring the folder back, or remove the project\."[^>]*>folder not found</,
+    );
+    assert.doesNotMatch(first, /New session in old-work/);
+    assert.match(first, /No sessions yet\./);
+    assert.doesNotMatch(second, /project-folder-gone/);
+    assert.match(second, /New session in relay/);
+  } finally {
+    store.dispose();
+  }
+});
+
 test("finished turn folds to its summary line with ICU plurals and cut outputs show their note", async () => {
   const p = makeProject("p1", "relay");
   const finishedThread = makeThread("t1", p.id, {

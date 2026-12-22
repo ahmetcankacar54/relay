@@ -2503,6 +2503,8 @@ export default {
   "sessions.engine.commitLocked": "Een andere git-opdracht gebruikt deze repository. Probeer het zo opnieuw.",
   "sessions.engine.commitNested": "Relay commit geen submodules of repository’s binnen deze. Commit ze met git.",
   "sessions.fileCount": "{count, plural, one {# bestand} other {# bestanden}}",
+  "sessions.folderGone": "map ontbreekt",
+  "sessions.folderGoneHint": "{path} is er niet. Zet de map terug of verwijder het project.",
   "sessions.fullAccessChanged": "Het wachtende bericht is veranderd. Dit wacht nu: lees het voordat je bevestigt.",
   "sessions.fullAccessConfirmBody": "Met volledige toegang kan de agent elk commando uitvoeren en elk bestand op deze computer wijzigen zonder het je te vragen. Dit geldt alleen voor je volgende bericht en keert daarna terug naar {mode}.",
   "sessions.fullAccessConfirmTitle": "Volledige toegang gebruiken voor je volgende bericht?",

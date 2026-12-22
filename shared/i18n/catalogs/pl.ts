@@ -2504,6 +2504,8 @@ export default {
   "sessions.engine.commitLocked": "Inne polecenie git używa tego repozytorium. Spróbuj ponownie za chwilę.",
   "sessions.engine.commitNested": "Relay nie commituje submodułów ani repozytoriów wewnątrz tego. Zrób commit w git.",
   "sessions.fileCount": "{count, plural, one {# plik} few {# pliki} many {# plików} other {# pliku}}",
+  "sessions.folderGone": "brak folderu",
+  "sessions.folderGoneHint": "Nie można znaleźć {path}. Przywróć folder albo usuń projekt.",
   "sessions.fullAccessChanged": "Oczekująca wiadomość się zmieniła. Teraz czeka ta: przeczytaj ją, zanim potwierdzisz.",
   "sessions.fullAccessConfirmBody": "Pełny dostęp pozwala agentowi uruchomić dowolne polecenie i zmienić dowolny plik na tym komputerze bez pytania cię. Obowiązuje tylko dla następnej wiadomości, a potem wraca do trybu {mode}.",
   "sessions.fullAccessConfirmTitle": "Użyć pełnego dostępu dla następnej wiadomości?",

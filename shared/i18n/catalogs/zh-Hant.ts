@@ -2504,6 +2504,8 @@ export default {
   "sessions.engine.commitLocked": "另一個 git 指令正在使用此儲存庫。請稍後再試。",
   "sessions.engine.commitNested": "Relay 不會提交子模組或此儲存庫內的儲存庫。請用 git 提交它們。",
   "sessions.fileCount": "{count} 個檔案",
+  "sessions.folderGone": "資料夾不存在",
+  "sessions.folderGoneHint": "找不到 {path}。請還原該資料夾，或移除此專案。",
   "sessions.fullAccessChanged": "等待中的訊息已變更。現在等待的是這則：確認前請先閱讀。",
   "sessions.fullAccessConfirmBody": "完全存取允許代理不經你確認就在此電腦上執行任何指令並修改任何檔案。它僅對你的下一則訊息生效，之後會恢復為「{mode}」。",
   "sessions.fullAccessConfirmTitle": "對下一則訊息使用完全存取？",

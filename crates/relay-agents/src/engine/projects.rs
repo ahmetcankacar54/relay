@@ -10,6 +10,12 @@ use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{Core, Engine, EngineError, forget_of, forget_threads, map_store_err};
 
+/// `project` with whether its folder is there now ([`Project::missing`]).
+pub(super) fn folder_looked_up(mut project: Project) -> Project {
+    project.missing = !Path::new(&project.path).is_dir();
+    project
+}
+
 impl Engine {
     /// Adds the folder at `path` as a project, or answers the project it already is. A folder
     /// that is Relay's own data folder or lies inside it is refused: an agent working there could
@@ -210,7 +216,7 @@ impl Engine {
             } else {
                 core.phone_projects.remove(&existing.id);
             }
-            return Ok(existing);
+            return Ok(folder_looked_up(existing));
         }
         if !on {
             return core.close_to_phones(project_id);
@@ -225,6 +231,7 @@ impl Engine {
         let project = core
             .store()?
             .set_project_phone(project_id, true)
+            .map(folder_looked_up)
             .map_err(map_store_err)?;
         core.phone_projects.insert(project.id.clone());
         core.emit_op(
@@ -260,6 +267,7 @@ impl Core {
         let project = self
             .store()?
             .set_project_phone(project_id, false)
+            .map(folder_looked_up)
             .map_err(map_store_err)?;
         self.phone_projects.remove(project_id);
         self.emit_op(

@@ -99,6 +99,7 @@ const projectSchema = z.strictObject({
   name: z.string(),
   phone: z.boolean(),
   createdAt: z.number().int(),
+  missing: z.boolean().optional(),
 });
 
 // A thread's working copy (R4f contract §1): `removed` is sent only when true.

@@ -113,6 +113,7 @@ export function ThreadView({
   );
   const effectiveProjectId =
     projects.find((p) => p.id === selectedProjectId)?.id ??
+    projects.find((p) => !p.missing)?.id ??
     projects[0]?.id ??
     "";
   const draftKey = openThreadId

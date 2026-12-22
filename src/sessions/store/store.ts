@@ -159,6 +159,8 @@ export interface SessionsStore {
   start(): Promise<void>;
   dispose(): void;
   resync(): Promise<void>;
+  /** Asks again for the projects whose folder was missing; asks nothing when none is. */
+  lookForFolders(): Promise<void>;
   setIncludeArchived(archived: boolean): Promise<void>;
   openThread(id: string): Promise<void>;
   /** Opens a thread at one of its items (a search result), loading the page that holds it. */
@@ -367,20 +369,21 @@ export function createSessionsStore(
       view,
       setState,
     });
-  const { start, dispose, resync, setIncludeArchived } = createSyncController({
-    client,
-    view,
-    setState,
-    run,
-    focus,
-    search,
-    changes,
-    limits,
-    images,
-    clearThreadState,
-    dropModels,
-    reloadAccounts,
-  });
+  const { start, dispose, resync, lookForFolders, setIncludeArchived } =
+    createSyncController({
+      client,
+      view,
+      setState,
+      run,
+      focus,
+      search,
+      changes,
+      limits,
+      images,
+      clearThreadState,
+      dropModels,
+      reloadAccounts,
+    });
   const { openThread, closeThread, loadEarlier, loadLater } =
     createOpenController({
       client,
@@ -520,6 +523,7 @@ export function createSessionsStore(
     start,
     dispose,
     resync,
+    lookForFolders,
     setIncludeArchived,
     openThread: (id) => openThread(id),
     openThreadAt,

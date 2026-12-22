@@ -2497,6 +2497,8 @@ export default {
   "sessions.engine.commitLocked": "Bu depoyu başka bir git komutu kullanıyor. Birazdan yeniden dene.",
   "sessions.engine.commitNested": "Relay alt modülleri ve bu deponun içindeki depoları commit’lemez. Onları git ile commit’le.",
   "sessions.fileCount": "{count} dosya",
+  "sessions.folderGone": "klasör yok",
+  "sessions.folderGoneHint": "{path} klasörü bulunamıyor. Klasörü geri getir ya da projeyi kaldır.",
   "sessions.fullAccessChanged": "Sırada bekleyen mesaj değişti. Şimdi bekleyen bu: onaylamadan önce oku.",
   "sessions.fullAccessConfirmBody": "Tam erişimle ajan bu bilgisayarda sana sormadan her komutu çalıştırabilir ve her dosyayı değiştirebilir. Yalnızca sonraki mesajında geçerli olur, ardından {mode} moduna döner.",
   "sessions.fullAccessConfirmTitle": "Sonraki mesajın için tam erişim kullanılsın mı?",

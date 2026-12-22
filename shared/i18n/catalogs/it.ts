@@ -2504,6 +2504,8 @@ export default {
   "sessions.engine.commitLocked": "Un altro comando git sta usando questo repository. Riprova tra un momento.",
   "sessions.engine.commitNested": "Relay non fa il commit di sottomoduli o di repository dentro questo. Fai il commit con git.",
   "sessions.fileCount": "{count, plural, one {# file} other {# file}}",
+  "sessions.folderGone": "cartella assente",
+  "sessions.folderGoneHint": "{path} non si trova. Ripristina la cartella o rimuovi il progetto.",
   "sessions.fullAccessChanged": "Il messaggio in attesa è cambiato. Ora attende questo: leggilo prima di confermare.",
   "sessions.fullAccessConfirmBody": "L’accesso completo consente all’agente di eseguire qualsiasi comando e modificare qualsiasi file su questo computer senza chiedertelo. Si applica solo al tuo prossimo messaggio, poi torna a {mode}.",
   "sessions.fullAccessConfirmTitle": "Usare l’accesso completo per il tuo prossimo messaggio?",

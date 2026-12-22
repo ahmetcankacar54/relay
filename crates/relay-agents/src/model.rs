@@ -108,6 +108,9 @@ pub struct Project {
     pub name: String,
     pub phone: bool,
     pub created_at: i64,
+    /// Its folder was not there when the engine last looked (as it answered this). Not kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

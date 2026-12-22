@@ -2525,6 +2525,39 @@ fn model_cache_skips_empty_answers_and_refreshes_after_ttl() {
     engine.shutdown();
 }
 
+#[test]
+fn a_project_whose_folder_went_away_says_so_until_it_is_back() {
+    let tmp = tempdir().unwrap();
+    let engine = new_engine(&tmp.path().join("store"));
+    let folder = tmp.path().join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = engine.add_project(&folder).unwrap();
+    assert!(!project.missing);
+    let missing = || {
+        let state = engine
+            .call(&Caller::Desktop, "state.get", serde_json::json!({}))
+            .unwrap();
+        // Said only when it is so: a page without the field reads a project as it did.
+        state["projects"][0].get("missing").cloned()
+    };
+    assert_eq!(missing(), None);
+
+    std::fs::remove_dir(&folder).unwrap();
+    assert_eq!(missing(), Some(serde_json::json!(true)));
+    // A project that changes meanwhile does not lose the mark.
+    assert!(engine.set_project_phone(&project.id, true).unwrap().missing);
+    assert!(
+        engine
+            .set_project_phone(&project.id, false)
+            .unwrap()
+            .missing
+    );
+
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(missing(), None);
+    engine.shutdown();
+}
+
 struct WithdrawSingleProvider {
     withdraw_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
     finish_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,

@@ -66,6 +66,8 @@ export interface DemoClientOptions {
   desktop?: boolean;
   /** `fail`: `limits.get` is refused, as by an engine that does not answer it yet. */
   limits?: "fail";
+  /** The second sample project's folder is not there any more. */
+  missingFolder?: boolean;
   /** Every commit call is refused with this sentence (R4h's C2, C4 or C5). */
   commitRefusal?: DemoCommitRefusal;
 }
@@ -147,6 +149,8 @@ export function createDemoClient(
   if (options.seed !== false) {
     seedDemoData(s, records, turns);
     worktrees.seed();
+    const second = [...projects.values()][1];
+    if (options.missingFolder && second) second.missing = true;
   }
 
   async function call<M extends keyof SessionsMethods>(

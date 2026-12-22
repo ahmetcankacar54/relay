@@ -2502,6 +2502,8 @@ export default {
   "sessions.engine.commitLocked": "別の git コマンドがこのリポジトリを使用中です。少ししてからもう一度お試しください。",
   "sessions.engine.commitNested": "Relay はサブモジュールやこのリポジトリ内のリポジトリをコミットしません。git でコミットしてください。",
   "sessions.fileCount": "{count}ファイル",
+  "sessions.folderGone": "フォルダなし",
+  "sessions.folderGoneHint": "{path} が見つかりません。フォルダを元に戻すか、プロジェクトを削除してください。",
   "sessions.fullAccessChanged": "待機中のメッセージが変わりました。現在待機しているのはこのメッセージです。確認する前に読んでください。",
   "sessions.fullAccessConfirmBody": "フルアクセスでは、エージェントが確認なしでこのコンピューター上の任意のコマンドを実行し、任意のファイルを変更できます。次のメッセージのみに適用され、その後 {mode} に戻ります。",
   "sessions.fullAccessConfirmTitle": "次のメッセージでフルアクセスを使用しますか？",

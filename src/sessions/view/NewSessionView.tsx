@@ -117,16 +117,20 @@ export function NewSessionView({
 
   const requiresAccount = Boolean(chosenAgentInfo?.capabilities.accounts);
   const missingRequiredAccount = requiresAccount && !newSelectedAccount;
+  const project = projects.find((p) => p.id === effectiveProjectId);
   const canSendNew = Boolean(
     !creating &&
-    effectiveProjectId &&
+    project &&
+    !project.missing &&
     chosenAgentInfo?.available &&
     effectiveNewAccess &&
     !missingRequiredAccount &&
     // A separate working copy is made at the commit shown: none shown, nothing to send.
     !(worktree?.offered && worktree.blocked),
   );
-  const showWorktree = Boolean(worktree?.offered && effectiveProjectId);
+  const showWorktree = Boolean(
+    worktree?.offered && project && !project.missing,
+  );
 
   return (
     <section
@@ -225,8 +229,14 @@ export function NewSessionView({
                       </option>
                     )}
                     {projects.map((proj) => (
-                      <option key={proj.id} value={proj.id}>
-                        {proj.name}
+                      <option
+                        key={proj.id}
+                        value={proj.id}
+                        disabled={proj.missing}
+                      >
+                        {proj.missing
+                          ? `${proj.name} · ${t("sessions.folderGone")}`
+                          : proj.name}
                       </option>
                     ))}
                     {canPickFolder && (
@@ -266,8 +276,17 @@ export function NewSessionView({
                     </SelectTrigger>
                     <SelectContent position="popper">
                       {projects.map((proj) => (
-                        <SelectItem key={proj.id} value={proj.id}>
+                        <SelectItem
+                          key={proj.id}
+                          value={proj.id}
+                          disabled={proj.missing}
+                        >
                           {proj.name}
+                          {proj.missing && (
+                            <span className="text-xs text-muted-foreground">
+                              {t("sessions.folderGone")}
+                            </span>
+                          )}
                         </SelectItem>
                       ))}
                       {canPickFolder && (
@@ -282,6 +301,16 @@ export function NewSessionView({
                   </Select>
                 )}
               </div>
+
+              {project?.missing && (
+                <p
+                  role="status"
+                  data-slot="project-folder-gone"
+                  className="text-center text-xs break-words text-warn-foreground"
+                >
+                  {t("sessions.folderGoneHint", { path: project.path })}
+                </p>
+              )}
 
               {showWorktree && worktree && (
                 <NewSessionWorktreeChoice
