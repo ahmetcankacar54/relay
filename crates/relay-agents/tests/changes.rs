@@ -514,6 +514,36 @@ fn hooks_external_diffs_and_outside_settings_are_never_run() {
     );
 }
 
+/// What the owner's git ignores is no change here either. Their `core.excludesFile` counts, read from
+/// their own configuration; one that git cannot read hides nothing, and no repository.
+#[test]
+fn files_the_owner_ignores_in_their_own_excludes_file_are_not_listed() {
+    let s = Scratch::new();
+    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+    write(&repo.join("docs/kept.md"), b"listed\n");
+    write(&repo.join("docs/notes.mine"), b"the owner's\n");
+    let home = s.path("home");
+    write(&home.join("ignore"), b"*.mine\n");
+    let mut env = env();
+    env.insert("HOME".into(), home.display().to_string());
+    env.remove("XDG_CONFIG_HOME");
+    let listed = |config: &[u8]| -> Vec<String> {
+        write(&home.join(".gitconfig"), config);
+        let changes = changes::read(&repo, &env);
+        assert!(changes.repository && !changes.hidden, "{changes:#?}");
+        changes.files.into_iter().map(|file| file.path).collect()
+    };
+    let all = ["a.txt", "docs/kept.md", "docs/notes.mine"];
+    assert_eq!(listed(b"[core]\n\texcludesFile = ~/ignore\n"), all[..2]);
+    assert_eq!(listed(b""), all);
+    assert_eq!(listed(b"[core\n"), all);
+    assert_eq!(
+        listed(b"[core]\n\texcludesFile = ~nobody-here/ignore\n"),
+        all
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn an_untracked_symbolic_link_out_of_the_folder_is_listed_not_read() {
