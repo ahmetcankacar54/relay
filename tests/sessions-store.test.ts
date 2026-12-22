@@ -294,6 +294,51 @@ test("a missing folder is looked for again on request, and only that mark is tak
   store.dispose();
 });
 
+test("an answer about the folders that a newer sync overtook changes nothing", async () => {
+  const script = scriptedClient();
+  const answers: Array<(missing: boolean) => void> = [];
+  script.on(
+    "state.get",
+    () =>
+      new Promise((resolve) => {
+        answers.push((missing) =>
+          resolve({
+            projects: [
+              { ...makeProject("p1", "disk"), ...(missing && { missing }) },
+            ],
+            threads: [],
+            cursor: { epoch: "e1", seq: 5 },
+          }),
+        );
+      }),
+  );
+  const missing = () => store.getSnapshot().projects[0].missing;
+  const store = createSessionsStore(script.client);
+  const started = store.start();
+  answers[0](true);
+  await started;
+
+  // The folder was there for a moment, and the sync after it already saw it gone again.
+  const look = store.lookForFolders();
+  const newer = store.resync();
+  answers[2](true);
+  await newer;
+  answers[1](false);
+  await look;
+  assert.equal(missing(), true);
+
+  // One asked before the page was left does not land in the page opened after it.
+  const left = store.lookForFolders();
+  store.dispose();
+  const again = store.start();
+  answers[4](true);
+  await again;
+  answers[3](false);
+  await left;
+  assert.equal(missing(), true);
+  store.dispose();
+});
+
 test("a jump in seq whose prev is the cursor is applied and does not resync", async () => {
   const script = scriptedClient();
   let stateGets = 0;

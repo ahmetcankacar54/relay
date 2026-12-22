@@ -510,8 +510,10 @@ export function createSyncController({
    */
   async function lookForFolders(): Promise<void> {
     if (!view.state.projects.some((project) => project.missing)) return;
+    const gen = syncGen;
     const answer = await client.call("state.get", {}).catch(() => undefined);
-    if (!answer || !run.started) return;
+    // A sync since then, or a page left and opened again, knows better.
+    if (!answer || gen !== syncGen || !run.started) return;
     const back = new Set(
       answer.projects.filter((p) => !p.missing).map((p) => p.id),
     );

@@ -2710,6 +2710,14 @@ fn a_project_whose_folder_went_away_says_so_until_it_is_back() {
     assert_eq!(missing(), None);
 
     std::fs::remove_dir(&folder).unwrap();
+    // Phone access goes by the last look: closing it never waits for a disk that does not answer.
+    assert!(!engine.set_project_phone(&project.id, true).unwrap().missing);
+    assert!(
+        !engine
+            .set_project_phone(&project.id, false)
+            .unwrap()
+            .missing
+    );
     assert_eq!(missing(), Some(serde_json::json!(true)));
     // A project that changes meanwhile does not lose the mark.
     assert!(engine.set_project_phone(&project.id, true).unwrap().missing);

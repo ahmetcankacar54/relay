@@ -96,6 +96,33 @@ export function modelEfforts(model: Model): string[] {
   return out;
 }
 
+/** A Claude model's full name taken apart: `claude-haiku-4-5-20251001` is "haiku" and "4.5". */
+function claudeFullName(
+  id: string,
+): { kind: string; version: string } | undefined {
+  const parts = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(
+    id,
+  );
+  if (!parts) return undefined;
+  const [, kind, major, minor] = parts;
+  return { kind, version: minor ? `${major}.${minor}` : major };
+}
+
+/**
+ * Whether `model` is the Claude model `id` under its other name. Claude Code takes a short name
+ * ("fable") and a full one ("claude-fable-5-2"), and which of them a list holds depends on the
+ * account, so a choice made before the account, or for another one, may be listed by the other. A
+ * short name stands for the version its label says, where it says one.
+ */
+function isOtherClaudeName(model: Model, id: string): boolean {
+  const listed = claudeFullName(model.id);
+  if (listed) return listed.kind === id;
+  const asked = claudeFullName(id);
+  if (asked?.kind !== model.id) return false;
+  const version = /\d+(?:\.\d+)?$/.exec(model.name)?.[0];
+  return version === undefined || version === asked.version;
+}
+
 export function findModelById(
   models: readonly Model[],
   id: string | undefined,
@@ -115,7 +142,8 @@ export function findModelById(
       return { model, matchedVariant: variant };
     }
   }
-  return undefined;
+  const model = models.find((candidate) => isOtherClaudeName(candidate, id));
+  return model && { model };
 }
 
 /**

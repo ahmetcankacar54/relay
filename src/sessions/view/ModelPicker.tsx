@@ -93,16 +93,16 @@ export function ModelPickerContent({
     ];
   }, [agents, allowAgentSwitch, selectedAgent]);
 
-  // Load models independently for every available displayed agent on open (skipping already-errored entries until Retry).
-  const modelsEntryForRef = useRef(modelsEntryFor);
-  modelsEntryForRef.current = modelsEntryFor;
+  // Load models independently for every available displayed agent that has no list yet, or none
+  // any more once its account is known (an already-errored entry waits for Retry).
+  const lacking = displayedAgents
+    .filter((info) => info.available && !modelsEntryFor(info.agent))
+    .map((info) => info.agent)
+    .join(" ");
   useEffect(() => {
-    for (const info of displayedAgents) {
-      if (info.available && !modelsEntryForRef.current(info.agent)) {
-        onRequestModels(info.agent);
-      }
-    }
-  }, [displayedAgents, onRequestModels]);
+    if (!lacking) return;
+    for (const agent of lacking.split(" ")) onRequestModels(agent as Agent);
+  }, [lacking, onRequestModels]);
 
   // Focus the search field when the picker opens.
   useEffect(() => {

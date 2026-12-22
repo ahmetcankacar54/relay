@@ -155,9 +155,13 @@ export function useNewSessionOptions({
 
   const readLimits = () => store.getSnapshot().limits;
   const limits = useSyncExternalStore(store.subscribe, readLimits, readLimits);
+  // Read again whenever this view is come back to: a session sent since has saved its own.
   const rememberedAccounts = useMemo(
-    () => loadProjectDefaults(effectiveProjectId)?.accounts,
-    [effectiveProjectId],
+    () =>
+      openThreadId
+        ? undefined
+        : loadProjectDefaults(effectiveProjectId)?.accounts,
+    [effectiveProjectId, openThreadId],
   );
   /**
    * The account a new session of `agent` would run as: the one picked here for the project; else

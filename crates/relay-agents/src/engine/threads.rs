@@ -57,9 +57,19 @@ impl Engine {
         if !self.device_allowed(caller) {
             return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
         }
+        self.look_for_folders()?;
         let mut core = self.lock_core();
+        // Asked again: a slow disk may have taken long enough for the device to be removed.
+        if !core.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
         let store = core.store()?;
-        let mut projects = store.projects().map_err(map_store_err)?;
+        let mut projects: Vec<Project> = store
+            .projects()
+            .map_err(map_store_err)?
+            .into_iter()
+            .map(|project| core.with_missing(project))
+            .collect();
         let mut threads = store.threads(include_archived).map_err(map_store_err)?;
         if matches!(caller, Caller::Device { .. }) {
             projects.retain(|p| p.phone);
@@ -78,12 +88,6 @@ impl Engine {
             epoch: core.epoch.clone(),
             seq: core.seq,
         };
-        // A folder on a disk that does not answer holds up this answer only, not the engine.
-        drop(core);
-        let projects = projects
-            .into_iter()
-            .map(super::projects::folder_looked_up)
-            .collect();
         Ok(StateSnapshot {
             projects,
             threads,
