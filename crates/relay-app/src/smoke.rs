@@ -1,8 +1,10 @@
 //! The boot smoke check (cargo feature `smoke`, scripts/smoke-boot.mjs). Once the main page is
 //! up, a script in it measures the page's isolation and then calls `snapshot` through the
 //! bridge (as the Electron smoke ran `window.relay.snapshot()` in the page). That answer writes
-//! `RELAY_SMOKE_RESULT` as `{ok, accounts, rendererIsolated}` and Relay exits 0.
+//! `RELAY_SMOKE_RESULT` as `{ok, accounts, rendererIsolated}` and Relay exits 0. On macOS it ends
+//! by the quit event the Dock sends, after one was refused while a Desktop operation ran.
 
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
@@ -88,11 +90,66 @@ pub fn snapshot_called(snapshot: &Value, argument: &Value) {
         "rendererIsolated": renderer_isolated,
         "isolation": checks,
     });
-    if let Err(error) = std::fs::write(&file, result.to_string()) {
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || quit_as_macos_asks(&file, result));
+    #[cfg(not(target_os = "macos"))]
+    {
+        write_result(&file, &result);
+        crate::state::STATE.set_quitting(true);
+        if let Some(app) = crate::state::app() {
+            app.exit(0);
+        }
+    }
+}
+
+fn write_result(file: &OsStr, result: &Value) {
+    if let Err(error) = std::fs::write(file, result.to_string()) {
         eprintln!("relay smoke: could not write the result: {error}");
     }
-    crate::state::STATE.set_quitting(true);
-    if let Some(app) = crate::state::app() {
-        app.exit(0);
+}
+
+/// Holds the Desktop lock, as a switch does, and sends this process the Dock's quit event: AppKit
+/// and then Relay's own quit must refuse it, which the result says as `quitRefused`. Then the same
+/// event must end Relay with the lock free, or with `RELAY_SMOKE_QUIT=shutdown` the event of a
+/// system shutdown with the lock still held.
+#[cfg(target_os = "macos")]
+fn quit_as_macos_asks(file: &OsStr, mut result: Value) {
+    use std::time::Duration;
+
+    use crate::macos::terminate::quit_event_refused;
+    use relay_core::desktop_lock::DesktopLockError;
+
+    let refused = |reason| {
+        quit_event_refused(reason).unwrap_or_else(|error| {
+            eprintln!("relay smoke: the quit event failed: {error}");
+            false
+        })
+    };
+    let held = crate::services::desktop_lock::with_desktop_lock(|| {
+        let by_appkit = refused(None);
+        // Relay's own quit waits in the event loop's queue; what is queued after it runs after it.
+        let (done, relay_answered) = std::sync::mpsc::channel::<()>();
+        if let Some(app) = crate::state::app() {
+            let _ = app.run_on_main_thread(move || drop(done));
+        }
+        let _ = relay_answered.recv_timeout(Duration::from_secs(30));
+        result["quitRefused"] = json!(by_appkit && !crate::state::STATE.quitting());
+        write_result(file, &result);
+        if std::env::var_os("RELAY_SMOKE_QUIT").is_some_and(|quit| quit == "shutdown") {
+            refused(Some(*b"shut"));
+            // AppKit ends the process only after its reply.
+            std::thread::sleep(Duration::from_secs(30));
+            eprintln!("relay smoke: a system shutdown did not end Relay");
+            std::process::exit(1);
+        }
+        Ok::<_, DesktopLockError>(())
+    });
+    if let Err(error) = held {
+        eprintln!("relay smoke: could not take the Desktop lock: {error}");
+    }
+    // Again until it ends: work Relay itself does at its start may hold the lock for a moment.
+    loop {
+        refused(None);
+        std::thread::sleep(Duration::from_secs(1));
     }
 }

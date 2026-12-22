@@ -3,6 +3,8 @@
 //! Replaces Electron's window-space.node and widget-center.node addons. AppKit calls need the main
 //! thread; each function that needs it returns `None`/does nothing elsewhere.
 
+pub mod terminate;
+
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 

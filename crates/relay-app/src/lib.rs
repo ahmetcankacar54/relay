@@ -77,6 +77,8 @@ pub fn run() {
             boot::shell::note_launch();
             // A shutdown or restart quits Relay without asking: a veto there would stall it.
             shutdown::watch();
+            #[cfg(target_os = "macos")]
+            macos::terminate::answer_system_quits();
             listen_for_links(&handle);
             // The Keychain, Claude's files and the first reads may take a while: the event
             // loop keeps running meanwhile.
