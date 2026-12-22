@@ -92,15 +92,60 @@ pub struct LockDeps {
 /// such process runs or its start cannot be read.
 pub fn process_started_at(pid: i64) -> Option<i64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let pid = Pid::from_u32(u32::try_from(pid).ok()?);
+    let number = u32::try_from(pid).ok()?;
+    let pid = Pid::from_u32(number);
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
         ProcessRefreshKind::nothing(),
     );
-    let seconds = system.process(pid)?.start_time();
-    (seconds > 0).then(|| (seconds as i64).saturating_mul(1000))
+    let seconds = system
+        .process(pid)
+        .map(|process| process.start_time() as i64)
+        .filter(|&seconds| seconds > 0);
+    #[cfg(target_os = "macos")]
+    let seconds = seconds.or_else(|| kernel_start_time(number));
+    Some(seconds?.saturating_mul(1000))
+}
+
+/// When `pid` started, epoch seconds, from the kernel's process table. macOS tells it for every
+/// process there, as `ps` does; what sysinfo asks is refused for another user's.
+#[cfg(target_os = "macos")]
+fn kernel_start_time(pid: u32) -> Option<i64> {
+    /// `struct kinfo_proc` of <sys/sysctl.h>, 648 bytes, which libc does not have: it starts
+    /// with `kp_proc.p_starttime`.
+    #[repr(C)]
+    struct KinfoProc {
+        started: libc::timeval,
+        _rest: [u8; 632],
+    }
+    let mut query = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        libc::c_int::try_from(pid).ok()?,
+    ];
+    let mut found = std::mem::MaybeUninit::<KinfoProc>::zeroed();
+    let mut size = size_of::<KinfoProc>();
+    // SAFETY: the kernel writes at most `size` bytes into `found`, and `size` is its size.
+    let answer = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            query.len() as libc::c_uint,
+            found.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // No such process answers with nothing written, and no error.
+    if answer != 0 || size != size_of::<KinfoProc>() {
+        return None;
+    }
+    // SAFETY: plain numbers, for which any bytes are valid, zeroed and then filled whole.
+    let seconds = unsafe { found.assume_init() }.started.tv_sec;
+    (seconds > 0).then_some(seconds)
 }
 
 /// Whether `pid` is gone for sure (`kill(pid, 0)` says ESRCH).

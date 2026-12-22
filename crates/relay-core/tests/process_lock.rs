@@ -235,6 +235,57 @@ fn a_lock_this_pid_wrote_before_this_process_started_is_stale() {
     assert!(holder_alive(me, &iso_timestamp(now_ms()), &deps));
 }
 
+/// When pid 1 started, epoch ms, as 0.28.0 read it: `ps -o lstart=`, in local time.
+#[cfg(target_os = "macos")]
+fn start_of_pid_1_by_ps() -> i64 {
+    use chrono::TimeZone;
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", "1"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let local = chrono::NaiveDateTime::parse_from_str(text.trim(), "%a %b %e %H:%M:%S %Y").unwrap();
+    // Not `single`: an hour that a clock change repeats has two, and the first is as good.
+    let began = chrono::Local.from_local_datetime(&local).earliest();
+    began.unwrap().timestamp_millis()
+}
+
+// Pid 1 is root's, which `proc_pidinfo` (sysinfo's way) refuses to describe to another user.
+#[test]
+#[cfg(target_os = "macos")]
+fn the_start_of_roots_process_is_known_and_is_what_ps_says() {
+    assert_eq!(process_started_at(1), Some(start_of_pid_1_by_ps()));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_lock_from_before_the_mac_started_whose_pid_root_has_now_is_stale_and_can_be_taken() {
+    let (_dir, file) = temp_lock();
+    let written_at = |ms: i64| {
+        let at = iso_timestamp(ms);
+        write_lock(
+            &file,
+            &format!(
+                r#"{{"pid":1,"token":"theirs","by":"app","kind":"switch","startedAt":"{at}"}}"#
+            ),
+        );
+    };
+    let lock = ProcessLock::new(&file, LockBy::Cli);
+    let began = start_of_pid_1_by_ps();
+
+    // Written after that process started: it may be the holder.
+    written_at(began + 1000);
+    assert_eq!(lock.holder().unwrap().pid, 1);
+    assert_eq!(busy(lock.try_acquire("switch")).token, "theirs");
+
+    written_at(began - 1000);
+    assert!(lock.holder().is_none());
+    lock.try_acquire("switch").unwrap();
+    assert_eq!(lock.holder().unwrap().pid, i64::from(std::process::id()));
+    lock.release();
+}
+
 // Cross-language: the file the TS ProcessLock writes (`JSON.stringify(info)`) is read by the
 // Rust one, and the Rust one writes the same shape.
 
