@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Proje klasörü bulunamadı. Klasörü yeniden seç.",
   "errors.relayCannotOpenAnyOfThe": "Eski kayıtlı giriş dosyalarının hiçbiri açılamadı, bu yüzden hiçbir şey taşınmadı. Relay bir sonraki açılışta yeniden dener.",
   "errors.relayCannotOpenItsOldSaved": "Relay eski kayıtlı girişleri bu sefer açamadı (macOS anahtarlarına erişim izni vermedi). Hiçbir şey taşınmadı; Relay bir sonraki açılışta yeniden dener.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay eski kayıtlı girişleri bu sefer açamadı (sistem anahtarlığı bu girişlerin anahtarını vermedi). Hiçbir şey taşınmadı; Relay bir sonraki açılışta yeniden dener.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay eski kayıtlı girişleri bu sefer açamadı (Windows bu girişlerin anahtarını vermedi). Hiçbir şey taşınmadı; Relay bir sonraki açılışta yeniden dener.",
   "errors.relayCannotOpenTheRecoveryBackup": "journal.json’daki kurtarma yedeği açılamadı, bu yüzden kayıtlı girişler yeni biçime taşınmadı.",
   "errors.relayCannotReadTheClaudeApp": "Claude uygulaması verisi okunamadı. Dosyalar değiştirilmedi.",
   "errors.relayCannotReadTheClaudeCode": "Claude Code sürümü okunamadı. Çalıştırılabilir dosyayı kontrol et.",

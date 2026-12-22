@@ -58,6 +58,10 @@ windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win3
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native", "async-secret-service", "crypto-rust", "async-io"] }
 
+# What keyring uses for the Secret Service, with the same features: one more item is read from it.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "4.0.0", features = ["rt-async-io-crypto-rust"] }
+
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
 

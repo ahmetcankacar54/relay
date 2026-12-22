@@ -1033,6 +1033,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay nie może znaleźć folderu projektu. Wybierz go ponownie.",
   "errors.relayCannotOpenAnyOfThe": "Relay nie może otworzyć żadnego ze starych plików zapisanych logowań, więc ich nie przeniósł. Spróbuje ponownie przy następnym uruchomieniu.",
   "errors.relayCannotOpenItsOldSaved": "Relay nie może otworzyć starych zapisanych logowań: macOS nie zezwolił na dostęp do ich klucza. Relay ich nie przeniósł i spróbuje ponownie przy następnym uruchomieniu.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay nie może otworzyć starych zapisanych logowań: systemowy magazyn kluczy nie dał dostępu do ich klucza. Relay ich nie przeniósł i spróbuje ponownie przy następnym uruchomieniu.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay nie może otworzyć starych zapisanych logowań: Windows nie dał dostępu do ich klucza. Relay ich nie przeniósł i spróbuje ponownie przy następnym uruchomieniu.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay nie może otworzyć kopii odzyskiwania wskazanej w journal.json, więc nie przeniósł zapisanych logowań do nowego formatu.",
   "errors.relayCannotReadTheClaudeApp": "Relay nie może odczytać danych aplikacji Claude. Nie zmienił żadnych plików.",
   "errors.relayCannotReadTheClaudeCode": "Relay nie może odczytać wersji Claude Code. Sprawdź plik Claude Code CLI.",

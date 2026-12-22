@@ -4066,6 +4066,7 @@ dependencies = [
  "rustls",
  "rusty-leveldb",
  "scrypt",
+ "secret-service",
  "serde",
  "serde_json",
  "sha1 0.11.0",

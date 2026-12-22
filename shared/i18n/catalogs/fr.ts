@@ -1033,6 +1033,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay ne trouve pas le dossier du projet. Choisissez-le à nouveau.",
   "errors.relayCannotOpenAnyOfThe": "Relay ne peut ouvrir aucun des anciens fichiers de connexion enregistrés et ne les a donc pas déplacés. Relay réessaie au prochain démarrage.",
   "errors.relayCannotOpenItsOldSaved": "Relay ne peut pas ouvrir ses anciennes connexions enregistrées : macOS n’a pas autorisé l’accès à leur clé. Relay ne les a pas déplacées et réessaie au prochain démarrage.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay ne peut pas ouvrir ses anciennes connexions enregistrées : le trousseau de clés système n’a pas donné accès à leur clé. Relay ne les a pas déplacées et réessaie au prochain démarrage.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay ne peut pas ouvrir ses anciennes connexions enregistrées : Windows n’a pas donné accès à leur clé. Relay ne les a pas déplacées et réessaie au prochain démarrage.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay ne peut pas ouvrir la sauvegarde de récupération indiquée dans journal.json et n’a donc pas converti les connexions enregistrées au nouveau format.",
   "errors.relayCannotReadTheClaudeApp": "Relay ne peut pas lire les données de l’app Claude. Aucun fichier n’a été modifié.",
   "errors.relayCannotReadTheClaudeCode": "Relay ne peut pas lire la version de Claude Code. Vérifiez le fichier Claude Code CLI.",

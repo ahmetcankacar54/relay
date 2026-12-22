@@ -259,7 +259,8 @@ this file. Windows 10 stays "should work" until the checklist passes there too.
 
 The Check workflow (`.github/workflows/check.yml`) runs on `windows-latest` and
 `ubuntu-latest` as well as macOS: typecheck, the UI tests, `cargo test --workspace`,
-the build, and an unsigned package. On Windows and Linux it also runs the boot
+the build, and an unsigned package (the Linux one on `ubuntu-22.04`, as the release
+builds it). On Windows and Linux it also runs the boot
 smoke, `npm run test:boot` (`scripts/smoke-boot.mjs`), on `target/debug/relay-app`
 built with `cargo build -p relay-app --features smoke`. The smoke starts Relay with
 a fresh profile in a temporary folder, waits until its main page has loaded the

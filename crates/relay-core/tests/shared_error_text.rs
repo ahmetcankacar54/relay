@@ -129,6 +129,8 @@ fn the_saved_sign_in_vault_errors_read_in_turkish_inner_reason_included() {
         "No system keyring was found (Secret Service or KWallet), so Claude app sign-ins cannot be saved. Install and unlock gnome-keyring or KWallet, then restart Relay.",
         "System encryption is unavailable, so Claude app sign-ins cannot be saved.",
         "Relay could not open its old saved sign-ins this time (macOS did not allow access to their key). Nothing was moved; Relay tries again at its next start.",
+        "Relay could not open its old saved sign-ins this time (Windows did not give access to their key). Nothing was moved; Relay tries again at its next start.",
+        "Relay could not open its old saved sign-ins this time (the system keyring did not give access to their key). Nothing was moved; Relay tries again at its next start.",
         "Save this account’s Claude app sign-in first.",
     ] {
         assert_ne!(localize_error(message, Tr), message, "{message}");

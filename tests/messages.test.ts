@@ -121,6 +121,8 @@ test("the saved sign-in (vault) errors read in Turkish, inner reason included", 
     "No system keyring was found (Secret Service or KWallet), so Claude app sign-ins cannot be saved. Install and unlock gnome-keyring or KWallet, then restart Relay.",
     "System encryption is unavailable, so Claude app sign-ins cannot be saved.",
     "Relay could not open its old saved sign-ins this time (macOS did not allow access to their key). Nothing was moved; Relay tries again at its next start.",
+    "Relay could not open its old saved sign-ins this time (Windows did not give access to their key). Nothing was moved; Relay tries again at its next start.",
+    "Relay could not open its old saved sign-ins this time (the system keyring did not give access to their key). Nothing was moved; Relay tries again at its next start.",
     "Save this account’s Claude app sign-in first.",
   ])
     assert.notEqual(localizeError(message, "tr"), message, message);

@@ -1033,6 +1033,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay не може знайти папку проєкту. Виберіть її знову.",
   "errors.relayCannotOpenAnyOfThe": "Relay не може відкрити жоден зі старих файлів збережених входів, тому не переніс їх. Relay спробує знову під час наступного запуску.",
   "errors.relayCannotOpenItsOldSaved": "Relay не може відкрити свої старі збережені входи: macOS не дозволила доступ до їхнього ключа. Relay не переніс їх і спробує знову під час наступного запуску.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay не може відкрити свої старі збережені входи: системне сховище ключів не надало доступу до їхнього ключа. Relay не переніс їх і спробує знову під час наступного запуску.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay не може відкрити свої старі збережені входи: Windows не надала доступу до їхнього ключа. Relay не переніс їх і спробує знову під час наступного запуску.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay не може відкрити резервну копію відновлення, вказану в journal.json, тому не переніс збережені входи в новий формат.",
   "errors.relayCannotReadTheClaudeApp": "Relay не може прочитати дані застосунку Claude. Жоден файл не змінено.",
   "errors.relayCannotReadTheClaudeCode": "Relay не може прочитати версію Claude Code. Перевірте файл Claude Code CLI.",

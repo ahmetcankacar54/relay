@@ -30,7 +30,10 @@ To give Relay to someone else, `npm run dist:mac:share` makes a DMG for Apple
 silicon and one for Intel Macs (`--arch arm64` or `x64` for one); the same
 document explains the one-time "Open Anyway" step. On Windows and Linux,
 `npm run dist` builds the NSIS installer `Relay-Setup-<version>-x64.exe` or the
-AppImage `Relay-<version>-x86_64.AppImage` in `release/`.
+AppImage `Relay-<version>-x86_64.AppImage` in `release/`. The AppImage carries the
+building system's WebKitGTK but not its glibc, so it starts only on systems as new
+as the one it was built on: the workflows build it on Ubuntu 22.04 (glibc 2.35), and
+`node scripts/check-appimage-glibc.mjs release` fails when a file in it needs more.
 
 Development: `npm run dev` runs `tauri dev` (through `@tauri-apps/cli`): the UI
 from Vite on `127.0.0.1:5173` with hot reload, inside the Rust app.

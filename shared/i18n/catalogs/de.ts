@@ -1034,6 +1034,8 @@ export default {
   "errors.relayCannotFindTheProjectFolder": "Relay findet den Projektordner nicht. Wähle ihn erneut.",
   "errors.relayCannotOpenAnyOfThe": "Relay kann keine der alten gespeicherten Anmeldedateien öffnen und hat sie daher nicht verschoben. Relay versucht es beim nächsten Start erneut.",
   "errors.relayCannotOpenItsOldSaved": "Relay kann seine alten gespeicherten Anmeldungen nicht öffnen: macOS hat den Zugriff auf ihren Schlüssel nicht erlaubt. Relay hat sie nicht verschoben und versucht es beim nächsten Start erneut.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay kann seine alten gespeicherten Anmeldungen nicht öffnen: Der System-Schlüsselring hat keinen Zugriff auf ihren Schlüssel gegeben. Relay hat sie nicht verschoben und versucht es beim nächsten Start erneut.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay kann seine alten gespeicherten Anmeldungen nicht öffnen: Windows hat keinen Zugriff auf ihren Schlüssel gegeben. Relay hat sie nicht verschoben und versucht es beim nächsten Start erneut.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay kann die in journal.json genannte Wiederherstellungssicherung nicht öffnen und hat die gespeicherten Anmeldungen daher nicht ins neue Format verschoben.",
   "errors.relayCannotReadTheClaudeApp": "Relay kann die Claude-App-Daten nicht lesen. Es wurden keine Dateien geändert.",
   "errors.relayCannotReadTheClaudeCode": "Relay kann die Claude-Code-Version nicht lesen. Prüfe die Claude-Code-CLI-Datei.",

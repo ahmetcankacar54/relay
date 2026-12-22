@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay 找不到项目文件夹。请重新选择。",
   "errors.relayCannotOpenAnyOfThe": "Relay 无法打开任何旧的已保存登录文件，因此没有移动它们。Relay 下次启动时会重试。",
   "errors.relayCannotOpenItsOldSaved": "Relay 无法打开旧的已保存登录：macOS 不允许访问它们的密钥。Relay 没有移动它们，下次启动时会重试。",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay 无法打开旧的已保存登录：系统密钥环未提供它们的密钥。Relay 没有移动它们，下次启动时会重试。",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay 无法打开旧的已保存登录：Windows 未提供它们的密钥。Relay 没有移动它们，下次启动时会重试。",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay 无法打开 journal.json 中指定的恢复备份，因此没有将已保存的登录迁移到新格式。",
   "errors.relayCannotReadTheClaudeApp": "Relay 无法读取 Claude 应用数据。未更改任何文件。",
   "errors.relayCannotReadTheClaudeCode": "Relay 无法读取 Claude Code 版本。请检查 Claude Code CLI 文件。",

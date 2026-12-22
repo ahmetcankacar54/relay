@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay non trova la cartella del progetto. Sceglila di nuovo.",
   "errors.relayCannotOpenAnyOfThe": "Relay non riesce ad aprire nessuno dei vecchi file di accesso salvati, quindi non li ha spostati. Relay riprova al prossimo avvio.",
   "errors.relayCannotOpenItsOldSaved": "Relay non riesce ad aprire i vecchi accessi salvati: macOS non ha consentito l’accesso alla loro chiave. Relay non li ha spostati e riprova al prossimo avvio.",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay non riesce ad aprire i vecchi accessi salvati: il portachiavi di sistema non ha dato accesso alla loro chiave. Relay non li ha spostati e riprova al prossimo avvio.",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay non riesce ad aprire i vecchi accessi salvati: Windows non ha dato accesso alla loro chiave. Relay non li ha spostati e riprova al prossimo avvio.",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay non riesce ad aprire il backup di ripristino indicato in journal.json, quindi non ha spostato gli accessi salvati nel nuovo formato.",
   "errors.relayCannotReadTheClaudeApp": "Relay non riesce a leggere i dati dell’app Claude. Non ha modificato alcun file.",
   "errors.relayCannotReadTheClaudeCode": "Relay non riesce a leggere la versione di Claude Code. Controlla il file della CLI di Claude Code.",

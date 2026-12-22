@@ -1024,6 +1024,8 @@
   "errors.relayCannotFindTheProjectFolder": "Relay 找不到專案資料夾。請重新選擇。",
   "errors.relayCannotOpenAnyOfThe": "Relay 無法開啟任何舊的已儲存登入檔案，因此未移動它們。Relay 下次啟動時會再試一次。",
   "errors.relayCannotOpenItsOldSaved": "Relay 無法開啟舊的已儲存登入：macOS 不允許存取其金鑰。Relay 未移動它們，下次啟動時會再試一次。",
+  "errors.relayCannotOpenItsOldSavedLinux": "Relay 無法開啟舊的已儲存登入：系統金鑰圈未提供其金鑰。Relay 未移動它們，下次啟動時會再試一次。",
+  "errors.relayCannotOpenItsOldSavedWindows": "Relay 無法開啟舊的已儲存登入：Windows 未提供其金鑰。Relay 未移動它們，下次啟動時會再試一次。",
   "errors.relayCannotOpenTheRecoveryBackup": "Relay 無法開啟 journal.json 中指定的復原備份，因此未將已儲存的登入移到新格式。",
   "errors.relayCannotReadTheClaudeApp": "Relay 無法讀取 Claude App 資料。未變更任何檔案。",
   "errors.relayCannotReadTheClaudeCode": "Relay 無法讀取 Claude Code 版本。請檢查 Claude Code CLI 檔案。",

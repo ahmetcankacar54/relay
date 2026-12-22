@@ -15,8 +15,8 @@ use base64::engine::general_purpose::STANDARD;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
 use relay_core::legacy_unseal::{
-    LegacyKeySource, LegacyUnsealError, cbc_key, legacy_unseal, linux_kwallet, linux_v11_secret,
-    windows_key_from_local_state,
+    KeyringAnswer, LegacyKeySource, LegacyUnsealError, cbc_key, keyring_answer_within,
+    legacy_unseal, linux_kwallet, linux_v11_secret, windows_key_from_local_state,
 };
 use relay_core::vault_crypto::Sealer;
 use relay_core::vault_key::ToolRun;
@@ -380,8 +380,96 @@ fn exited(code: i32, stdout: &str) -> ToolRun {
     }
 }
 
+/// A Secret Service that does not answer.
+fn no_answer(_: &[(&str, &str)]) -> KeyringAnswer {
+    KeyringAnswer::Nothing
+}
+
 #[test]
-fn secret_service_is_read_with_secret_tool_lookup() {
+fn the_secret_service_is_read_without_secret_tool_installed() {
+    let asked = RefCell::new(Vec::new());
+    let ask = |attributes: &[(&str, &str)]| {
+        asked.borrow_mut().push(format!("{attributes:?}"));
+        KeyringAnswer::Secret("s3cret".to_owned())
+    };
+    let run =
+        |file: &Path, _: &[&str], _: Duration| -> ToolRun { panic!("{} was run", file.display()) };
+    assert_eq!(
+        linux_v11_secret(&env_of(&[]), &ask, &run).as_deref(),
+        Some("s3cret")
+    );
+    assert_eq!(
+        asked.into_inner(),
+        [r#"[("xdg:schema", "chrome_libsecret_os_crypt_password_v2"), ("application", "Relay")]"#]
+    );
+}
+
+#[test]
+fn a_user_who_did_not_unlock_the_keyring_is_not_asked_again_by_secret_tool() {
+    let run =
+        |file: &Path, _: &[&str], _: Duration| -> ToolRun { panic!("{} was run", file.display()) };
+    assert_eq!(
+        linux_v11_secret(&env_of(&[]), &|_| KeyringAnswer::NotUnlocked, &run),
+        None
+    );
+}
+
+#[test]
+fn a_keyring_that_never_answers_does_not_hold_relay_up() {
+    let quick = Duration::from_millis(50);
+    let long = Duration::from_secs(60);
+    let started = std::time::Instant::now();
+    // Silent from the start: the user is not asked once nobody waits.
+    let (tell, told) = std::sync::mpsc::channel();
+    let silent = keyring_answer_within(quick, long, move |asking_user| {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = tell.send(asking_user());
+        KeyringAnswer::Secret("late".to_owned())
+    });
+    assert_eq!(silent, KeyringAnswer::Nothing);
+    assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(false));
+    // Silent after the unlock prompt opened.
+    let unanswered = keyring_answer_within(long, quick, |asking_user| {
+        assert!(asking_user());
+        std::thread::sleep(Duration::from_secs(120));
+        KeyringAnswer::Nothing
+    });
+    assert_eq!(unanswered, KeyringAnswer::NotUnlocked);
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn an_open_unlock_prompt_gets_the_longer_limit() {
+    let answer = keyring_answer_within(
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        |asking_user| {
+            assert!(asking_user());
+            std::thread::sleep(Duration::from_millis(2_500));
+            KeyringAnswer::Secret("s3cret".to_owned())
+        },
+    );
+    assert_eq!(answer, KeyringAnswer::Secret("s3cret".to_owned()));
+}
+
+#[test]
+fn a_reader_that_panics_is_no_answer() {
+    let limit = Duration::from_secs(60);
+    assert_eq!(
+        keyring_answer_within(limit, limit, |_| panic!("the connection closed")),
+        KeyringAnswer::Nothing
+    );
+    assert_eq!(
+        keyring_answer_within(limit, limit, |asking_user| {
+            asking_user();
+            panic!("the connection closed")
+        }),
+        KeyringAnswer::Nothing
+    );
+}
+
+#[test]
+fn a_secret_service_that_does_not_answer_is_read_with_secret_tool_lookup() {
     let calls = RefCell::new(Vec::new());
     let run = |file: &Path, args: &[&str], _: Duration| {
         calls
@@ -394,7 +482,7 @@ fn secret_service_is_read_with_secret_tool_lookup() {
         }
     };
     assert_eq!(
-        linux_v11_secret(&env_of(&[]), &run).as_deref(),
+        linux_v11_secret(&env_of(&[]), &no_answer, &run).as_deref(),
         Some("s3cret")
     );
     assert_eq!(
@@ -405,7 +493,7 @@ fn secret_service_is_read_with_secret_tool_lookup() {
         ]
     );
     let missing = |_: &Path, _: &[&str], _: Duration| exited(1, "");
-    assert_eq!(linux_v11_secret(&env_of(&[]), &missing), None);
+    assert_eq!(linux_v11_secret(&env_of(&[]), &no_answer, &missing), None);
 }
 
 #[test]
@@ -424,7 +512,11 @@ fn kwallet_is_read_through_busctl_and_its_handle_closed() {
         }
     };
     let env = env_of(&[("XDG_CURRENT_DESKTOP", "KDE"), ("KDE_SESSION_VERSION", "5")]);
-    assert_eq!(linux_v11_secret(&env, &run).as_deref(), Some("kw-secret"));
+    let ask = |_: &[(&str, &str)]| -> KeyringAnswer { panic!("the Secret Service was asked") };
+    assert_eq!(
+        linux_v11_secret(&env, &ask, &run).as_deref(),
+        Some("kw-secret")
+    );
     assert_eq!(
         calls.into_inner(),
         [

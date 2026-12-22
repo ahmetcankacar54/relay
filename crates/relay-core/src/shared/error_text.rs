@@ -933,6 +933,14 @@ pub const BACKEND_ERRORS: &[(&str, &str)] = &[
         "Relay eski kayıtlı girişleri bu sefer açamadı (macOS anahtarlarına erişim izni vermedi). Hiçbir şey taşınmadı; Relay bir sonraki açılışta yeniden dener.",
         "errors.relayCannotOpenItsOldSaved",
     ),
+    (
+        "Relay could not open its old saved sign-ins this time (Windows did not give access to their key). Nothing was moved; Relay tries again at its next start.",
+        "errors.relayCannotOpenItsOldSavedWindows",
+    ),
+    (
+        "Relay could not open its old saved sign-ins this time (the system keyring did not give access to their key). Nothing was moved; Relay tries again at its next start.",
+        "errors.relayCannotOpenItsOldSavedLinux",
+    ),
     // Core errors thrown in English since the i18n migration (electron/core, main), then their former Turkish text.
     (
         "The data folder cannot be a symbolic link.",
