@@ -2561,7 +2561,7 @@ export default {
   "sessions.limits.fiveHour": "5 часов",
   "sessions.limits.hit": "Последнее сообщение упёрлось в лимит",
   "sessions.limits.lineUsed": "{period}: {used}",
-  "sessions.limits.modelPoolUnknown": "Неизвестно, какой из них расходует сеанс.",
+  "sessions.limits.modelPoolUnknown": "Неизвестно, какой из этих лимитов сеанс расходует.",
   "sessions.limits.notKnown": "Пока неизвестно. Появится после первого сообщения.",
   "sessions.limits.notKnownShort": "Пока неизвестно",
   "sessions.limits.outOfDate": "Данные о лимитах устарели · прочитаны {formatRelative}",

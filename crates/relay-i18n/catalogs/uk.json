@@ -2552,7 +2552,7 @@
   "sessions.limits.fiveHour": "5 год",
   "sessions.limits.hit": "Останнє повідомлення вперлося в ліміт",
   "sessions.limits.lineUsed": "{period}: {used}",
-  "sessions.limits.modelPoolUnknown": "Невідомо, який із них витрачає сеанс.",
+  "sessions.limits.modelPoolUnknown": "Невідомо, який із цих лімітів сеанс витрачає.",
   "sessions.limits.notKnown": "Поки невідомо. З’явиться після першого повідомлення.",
   "sessions.limits.notKnownShort": "Поки невідомо",
   "sessions.limits.outOfDate": "Дані про використання застаріли · прочитано {formatRelative}",
