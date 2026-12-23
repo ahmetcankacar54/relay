@@ -317,6 +317,33 @@ for (const [width, lines] of [
   });
 }
 
+test("sessions approvals: one answered by keyboard and the next with the mouse, from its line in the stream: the focus is left alone", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("link", { name: /Run database migration/ }).click();
+  const card = page.locator('[data-slot="approval-bar-card"]');
+  const dialog = page.locator('[data-slot="approval-dialog"]');
+  await card.getByRole("button", { name: "Review" }).press("Enter");
+  await page.clock.runFor(1000);
+  await dialog.getByRole("button", { name: "Allow once" }).press("Enter");
+  await expect(card).toHaveAccessibleName("Run this command? bash");
+  await expect(card).toBeFocused();
+
+  // The next is not answered on its card, which is what the keyboard's focus went to.
+  await page
+    .locator('[data-slot="approval-trace"][data-status="in-progress"]')
+    .getByRole("button", { name: "Show" })
+    .click();
+  await page.clock.runFor(1000);
+  await dialog.getByRole("button", { name: "Allow once" }).click();
+  await expect(card).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.locator('[data-slot="composer"] textarea'),
+  ).not.toBeFocused();
+});
+
 test("sessions approvals: a Deny that ends the turn leaves the focus in the composer; after the mouse the focus is left alone", async ({
   page,
 }) => {
