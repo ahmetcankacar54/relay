@@ -258,6 +258,16 @@ while True:
     if method == "initialized":
         continue
 
+    if method == "config/read":
+        # What the owner's configuration names, from a file; "refuse" is a Codex without the call.
+        path = os.path.join(root, "config-model")
+        named = open(path).read() if os.path.exists(path) else None
+        if named == "refuse":
+            send({"id": req_id, "error": {"code": -32600, "message": "Invalid request: unknown variant `config/read`"}})
+        else:
+            send({"id": req_id, "result": {"config": {"model": named}, "origins": {}}})
+        continue
+
     if method == "model/list":
         send({
             "id": req_id,
@@ -1120,6 +1130,25 @@ fn capabilities_and_models_match_spec() {
     assert_eq!(sent[1]["method"], "initialized");
     assert_eq!(sent[2]["method"], "model/list");
 
+    provider.shutdown();
+}
+
+#[test]
+fn the_default_is_the_model_the_owner_s_configuration_names_before_the_list_s_own() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let default_when = |named: &str| -> Vec<String> {
+        std::fs::write(h.log.with_file_name("config-model"), named).unwrap();
+        let models = provider.models(None);
+        assert_eq!(models.len(), 2);
+        let marked = models.into_iter().filter(|model| model.is_default);
+        marked.map(|model| model.id).collect()
+    };
+    assert_eq!(default_when("gpt-mini"), vec!["gpt-mini".to_owned()]);
+    // One the list does not hold: none of its models is what Codex starts on.
+    assert_eq!(default_when("my-own-model"), Vec::<String>::new());
+    // A Codex that does not know the call: the list's own default stands.
+    assert_eq!(default_when("refuse"), vec!["gpt-5.4".to_owned()]);
     provider.shutdown();
 }
 

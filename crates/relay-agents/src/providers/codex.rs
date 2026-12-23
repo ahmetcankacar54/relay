@@ -1477,6 +1477,24 @@ impl Provider for CodexProvider {
             }
         }
 
+        // The list's default is what someone with no configuration gets; the owner's own names the
+        // model Codex really starts on. Nothing else is taken from the answer.
+        match server
+            .inner
+            .rpc
+            .request("config/read", json!({}), MODELS_TIMEOUT)
+        {
+            Ok(res) => {
+                if let Some(named) = res["config"]["model"].as_str() {
+                    for model in &mut models {
+                        model.is_default = model.id == named;
+                    }
+                }
+            }
+            // A Codex that does not know the call: the list's own default stands.
+            Err(RpcError::Server { .. }) => {}
+            Err(_) => self.reset_server(&server),
+        }
         models
     }
 
