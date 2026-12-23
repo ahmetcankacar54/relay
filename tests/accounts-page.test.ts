@@ -864,6 +864,18 @@ test("an old reading is quieter, says how old it is, and offers to read again", 
   assert.equal(rowsOf(suggestedTable({ suggestion: undefined, usageBusy: new Set(["c"]) }, stale))[1].step?.disabled, true);
 });
 
+test("a read that failed with no limits kept says so, quietly, and never as an old reading or an empty bar", () => {
+  const failed = { c: { accountId: "c", status: "error", stale: true, issue: "unavailable" } as AccountUsage };
+  const line = rowsOf(suggestedTable({ suggestion: undefined }, failed))[1];
+  assert.deepEqual([line.figure, line.meter, line.words, line.wordsTone, line.step?.words], ["", undefined, "Okunamadı", undefined, "Yenile"]);
+  assert.doesNotMatch(line.html, /bg-track/);
+  assert.equal(rowsOf(suggestedTable({ suggestion: undefined }, failed, "en"))[1].words, "Could not be read");
+  // Its page says it in full; with limits kept they are old there too.
+  assert.deepEqual(statusOf(headerOf(c, {}, failed))?.slice(1), ["Limitler okunamadı", "Limitler okunamadı"]);
+  const kept = { c: { ...failed.c, checkedAt: new Date(Date.now() - 7_200_000).toISOString(), fiveHour: { usedPercent: 5 } } as AccountUsage };
+  assert.deepEqual(statusOf(headerOf(c, {}, kept))?.slice(1), ["Limit verisi eski", "Limit verisi eski"]);
+});
+
 test("the inline switch and refresh run the ⋯ menu's own actions, without opening the account", async () => {
   const checkedAt = new Date(Date.now() - 3_600_000).toISOString();
   const switched: [string, string][] = [];

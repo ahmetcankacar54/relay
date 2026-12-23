@@ -22,6 +22,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Verbindung muss erneuert werden",
   "accountHealth.coolingDown": "Kühlt ab",
   "accountHealth.coolingDownShort": "Kühlt ab",
+  "accountHealth.couldNotRead": "Lesen fehlgeschlagen",
+  "accountHealth.couldNotReadLimits": "Limits konnten nicht gelesen werden",
   "accountHealth.keychainAccess": "Schlüsselbund-Zugriff",
   "accountHealth.keychainAccessNeeded": "Schlüsselbund-Zugriff nötig",
   "accountHealth.keyringAccess": "Schlüsselring-Zugriff",

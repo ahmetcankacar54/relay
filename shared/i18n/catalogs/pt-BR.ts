@@ -21,6 +21,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "A conexão precisa ser renovada",
   "accountHealth.coolingDown": "Em espera",
   "accountHealth.coolingDownShort": "Em espera",
+  "accountHealth.couldNotRead": "Não foi possível ler",
+  "accountHealth.couldNotReadLimits": "Não foi possível ler os limites",
   "accountHealth.keychainAccess": "Acesso ao Chaveiro",
   "accountHealth.keychainAccessNeeded": "Acesso ao Chaveiro necessário",
   "accountHealth.keyringAccess": "Acesso ao chaveiro do sistema",

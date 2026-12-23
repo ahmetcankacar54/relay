@@ -77,7 +77,7 @@ test("an old reading says its age on the Overview line, and a problem still outr
   assert.equal(accountTileLine(kept, tr, "tr", "UTC", NOW), "Max · Limit verisi 2 sa önce okundu · 3 sa 10 dk sonra yenilenir");
   // Nothing kept: no age to tell.
   const lost = row("unknown", { accountId: "x", status: "error", issue: "unavailable", stale: false }, max());
-  assert.equal(accountTileLine(lost, tr, "tr", "UTC", NOW), "Max · Limit verisi eski");
+  assert.equal(accountTileLine(lost, tr, "tr", "UTC", NOW), "Max · Limitler okunamadı");
   // A sign-in problem or a pending approval is said instead.
   const locked = row("unknown", old(use(22, 35, { status: "error", issue: "keychain-locked", stale: true })), max());
   assert.equal(accountTileLine(locked, tr, "tr", "UTC", NOW), "Max · Anahtarlık izni gerekli");

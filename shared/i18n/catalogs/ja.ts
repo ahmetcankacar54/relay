@@ -19,6 +19,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "接続の更新が必要",
   "accountHealth.coolingDown": "クールダウン中",
   "accountHealth.coolingDownShort": "待機中",
+  "accountHealth.couldNotRead": "読み取れませんでした",
+  "accountHealth.couldNotReadLimits": "上限を読み取れませんでした",
   "accountHealth.keychainAccess": "キーチェーンへのアクセス",
   "accountHealth.keychainAccessNeeded": "キーチェーンへのアクセスが必要",
   "accountHealth.keyringAccess": "キーリングへのアクセス",

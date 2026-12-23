@@ -20,6 +20,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Verbinding moet worden vernieuwd",
   "accountHealth.coolingDown": "Even in rust",
   "accountHealth.coolingDownShort": "In rust",
+  "accountHealth.couldNotRead": "Lezen mislukt",
+  "accountHealth.couldNotReadLimits": "Limieten konden niet worden gelezen",
   "accountHealth.keychainAccess": "Toegang tot sleutelhanger",
   "accountHealth.keychainAccessNeeded": "Toegang tot sleutelhanger nodig",
   "accountHealth.keyringAccess": "Toegang tot sleutelbos",

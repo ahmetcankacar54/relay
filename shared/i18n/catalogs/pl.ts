@@ -21,6 +21,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Połączenie wymaga odnowienia",
   "accountHealth.coolingDown": "Chwilowa przerwa",
   "accountHealth.coolingDownShort": "Przerwa",
+  "accountHealth.couldNotRead": "Nie udało się odczytać",
+  "accountHealth.couldNotReadLimits": "Nie udało się odczytać limitów",
   "accountHealth.keychainAccess": "Dostęp do pęku kluczy",
   "accountHealth.keychainAccessNeeded": "Wymagany dostęp do pęku kluczy",
   "accountHealth.keyringAccess": "Dostęp do magazynu kluczy",

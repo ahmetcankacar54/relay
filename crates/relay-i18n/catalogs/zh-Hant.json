@@ -12,6 +12,8 @@
   "accountHealth.connectionNeedsRenewing": "連線需要更新",
   "accountHealth.coolingDown": "冷卻中",
   "accountHealth.coolingDownShort": "冷卻中",
+  "accountHealth.couldNotRead": "無法讀取",
+  "accountHealth.couldNotReadLimits": "無法讀取額度",
   "accountHealth.keychainAccess": "鑰匙圈存取權",
   "accountHealth.keychainAccessNeeded": "需要鑰匙圈存取權",
   "accountHealth.keyringAccess": "金鑰圈存取權",

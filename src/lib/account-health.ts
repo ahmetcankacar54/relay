@@ -6,7 +6,7 @@ import {
   readsThroughApp,
 } from "../../shared/account-state";
 import { clockLocative } from "../../shared/tr-dative";
-import { modelLimitFull } from "@/data/selectors";
+import { modelLimitFull, usageWindowRows } from "@/data/selectors";
 import { formatClock } from "@/lib/time";
 import { macWording } from "@/data/platform";
 import { FORMAT_LOCALE, type Locale } from "../../shared/i18n/locales";
@@ -43,6 +43,7 @@ const SHORT: Partial<Record<MessageId, MessageId>> = {
   "accountHealth.connectionNeedsRenewing": "accountHealth.needsRenewing",
   "accountHealth.noUsageSignIn": "accountHealth.noUsageSignInShort",
   "accountRow.usageDataIsOutOfDate": "accountStatus.oldReading",
+  "accountHealth.couldNotReadLimits": "accountHealth.couldNotRead",
   "accountHealth.coolingDown": "accountHealth.coolingDownShort",
 };
 
@@ -82,6 +83,10 @@ export function modelLimitWords(spent: ModelWindow[], now: number, language: Loc
       : `${new Intl.DateTimeFormat(FORMAT_LOCALE[language], { weekday: "short", timeZone: zone }).format(first)} `;
   return t("accountHealth.modelLimitFullOpens", { count, names, at: `${day}${clock}`, atLocative: `${day}${clockLocative(clock)}` });
 }
+
+/** A read that failed: the limits kept from before are old, and with none kept there is nothing to call old. */
+const failedRead = (usage: AccountUsage): MessageId =>
+  usageWindowRows(usage).length ? "accountRow.usageDataIsOutOfDate" : "accountHealth.couldNotReadLimits";
 
 /**
  * What the usage connection waits for the user to do, when only a prompting refresh (`renew`) can clear it:
@@ -187,7 +192,7 @@ function otherProviderHealth(
   if (Number.isFinite(cooldown) && cooldown > now)
     return result("warn", "accountHealth.coolingDown");
   if (usage && usage.issue !== "unsupported" && (usage.stale || usage.status === "error"))
-    return result("warn", "accountRow.usageDataIsOutOfDate");
+    return result("warn", failedRead(usage));
   const spent = modelLimitWords(modelLimitFull(usage, now), now, context.language, t, context.zone);
   if (spent) return { tone: "warn", label: spent, short: spent, detail, limit: true };
   return result("ok", "common.ready");
@@ -197,7 +202,7 @@ function otherProviderHealth(
  * The one status an account shows, in the table and in the details sheet. The first problem found wins,
  * in this order: a browser approval in progress, no Claude app sign-in, a usage sign-in that must be
  * renewed (or belongs to another account), a locked Keychain, a connection to renew, no usage sign-in,
- * a usage read that failed or is out of date, a model's own limit used up (`modelLimitWords`).
+ * a usage read that failed (its limits old, or none kept), a model's own limit used up (`modelLimitWords`).
  * Otherwise the account is running in Claude, or ready. The Overview and the panel rows
  * (`accountRowSubtitle`) read this same status.
  */
@@ -235,7 +240,7 @@ export function accountHealth(
   // A failed or old read is not "Ready": the limits shown are not current (a transient error
   // keeps the previous limits, marked stale). The Overview names it the same way.
   if (usage && (usage.stale || usage.status === "error"))
-    return result("warn", "accountRow.usageDataIsOutOfDate");
+    return result("warn", failedRead(usage));
   // Never read (idle, or the first read still loading): neither "Ready" nor "out of date".
   if (!usage?.checkedAt) return result("off", "accountHealth.noUsageDataYet");
   // Fable's week spent is not "Ready": the account answers other models only, so the status says so.

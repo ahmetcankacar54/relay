@@ -21,6 +21,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Потрібно поновити підключення",
   "accountHealth.coolingDown": "Охолодження",
   "accountHealth.coolingDownShort": "Охолодження",
+  "accountHealth.couldNotRead": "Не вдалося прочитати",
+  "accountHealth.couldNotReadLimits": "Не вдалося прочитати ліміти",
   "accountHealth.keychainAccess": "Доступ до Зв’язки ключів",
   "accountHealth.keychainAccessNeeded": "Потрібен доступ до Зв’язки ключів",
   "accountHealth.keyringAccess": "Доступ до сховища ключів",

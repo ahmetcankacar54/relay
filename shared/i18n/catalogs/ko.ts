@@ -18,6 +18,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "연결 갱신 필요",
   "accountHealth.coolingDown": "대기 중",
   "accountHealth.coolingDownShort": "대기 중",
+  "accountHealth.couldNotRead": "읽을 수 없음",
+  "accountHealth.couldNotReadLimits": "한도를 읽을 수 없음",
   "accountHealth.keychainAccess": "키체인 접근",
   "accountHealth.keychainAccessNeeded": "키체인 접근 필요",
   "accountHealth.keyringAccess": "키링 접근",

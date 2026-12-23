@@ -339,23 +339,18 @@ export function AccountRow({
             state
           ))}
       </span>
-      <span
-        className={cn(
-          "relative hidden h-1 rounded-full bg-track @[40rem]:block",
-          dim,
-          !limit && "opacity-50",
-        )}
-        {...(limit
-          ? {
-              role: "meter",
-              "aria-label": `${limitName(limit, t)} ${figure}`,
-              "aria-valuemin": 0,
-              "aria-valuemax": 100,
-              "aria-valuenow": Math.round(limit.usedPercent),
-            }
-          : { "aria-hidden": true })}
-      >
-        {limit && (
+      {limit ? (
+        <span
+          role="meter"
+          aria-label={`${limitName(limit, t)} ${figure}`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(limit.usedPercent)}
+          className={cn(
+            "relative hidden h-1 rounded-full bg-track @[40rem]:block",
+            dim,
+          )}
+        >
           <span
             className={cn(
               "absolute inset-y-0 left-0 rounded-full",
@@ -363,8 +358,11 @@ export function AccountRow({
             )}
             style={{ width: `${Math.min(100, limit.usedPercent)}%` }}
           />
-        )}
-      </span>
+        </span>
+      ) : (
+        // Nothing was read: an empty bar would say that nothing is used.
+        <span aria-hidden="true" className="hidden @[40rem]:block" />
+      )}
       <span id={`${id}limit`} className="contents">
         <span
           data-slot="row-figure"

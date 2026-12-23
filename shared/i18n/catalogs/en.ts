@@ -16,6 +16,8 @@ export const en = {
   "accountHealth.connectionNeedsRenewing": "Connection needs renewing",
   "accountHealth.coolingDown": "Cooling down",
   "accountHealth.coolingDownShort": "Cooling down",
+  "accountHealth.couldNotRead": "Could not be read",
+  "accountHealth.couldNotReadLimits": "Could not read the limits",
   "accountHealth.keychainAccess": "Keychain access",
   "accountHealth.keychainAccessNeeded": "Keychain access needed",
   "accountHealth.keyringAccess": "Keyring access",

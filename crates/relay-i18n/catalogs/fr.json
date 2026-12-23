@@ -12,6 +12,8 @@
   "accountHealth.connectionNeedsRenewing": "Connexion à renouveler",
   "accountHealth.coolingDown": "En pause",
   "accountHealth.coolingDownShort": "En pause",
+  "accountHealth.couldNotRead": "Lecture impossible",
+  "accountHealth.couldNotReadLimits": "Impossible de lire les limites",
   "accountHealth.keychainAccess": "Accès au trousseau",
   "accountHealth.keychainAccessNeeded": "Accès au trousseau requis",
   "accountHealth.keyringAccess": "Accès au trousseau de clés",

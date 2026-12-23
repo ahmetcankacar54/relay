@@ -14,6 +14,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Bağlantı yenilenmeli",
   "accountHealth.coolingDown": "Bekleme süresinde",
   "accountHealth.coolingDownShort": "Beklemede",
+  "accountHealth.couldNotRead": "Okunamadı",
+  "accountHealth.couldNotReadLimits": "Limitler okunamadı",
   "accountHealth.keychainAccess": "Anahtarlık izni",
   "accountHealth.keychainAccessNeeded": "Anahtarlık izni gerekli",
   "accountHealth.keyringAccess": "Anahtar deposu izni",

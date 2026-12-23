@@ -12,6 +12,8 @@
   "accountHealth.connectionNeedsRenewing": "Hay que renovar la conexión",
   "accountHealth.coolingDown": "En pausa temporal",
   "accountHealth.coolingDownShort": "En pausa",
+  "accountHealth.couldNotRead": "No se pudo leer",
+  "accountHealth.couldNotReadLimits": "No se pudieron leer los límites",
   "accountHealth.keychainAccess": "Acceso al Llavero",
   "accountHealth.keychainAccessNeeded": "Falta acceso al Llavero",
   "accountHealth.keyringAccess": "Acceso al depósito de claves",

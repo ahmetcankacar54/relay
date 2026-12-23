@@ -214,7 +214,8 @@ export function useAccountLines({
                 settings.planning.timeZone,
               ),
       said,
-      ...((said || !limits.shown) &&
+      // A read that failed is quiet: offline, every account would shout, and its step says what to do.
+      ...((said || (fix && !limits.shown)) &&
       (health.tone === "warn" || health.tone === "crit")
         ? { tone: health.tone }
         : {}),

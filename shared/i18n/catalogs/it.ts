@@ -21,6 +21,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Connessione da rinnovare",
   "accountHealth.coolingDown": "In pausa",
   "accountHealth.coolingDownShort": "In pausa",
+  "accountHealth.couldNotRead": "Lettura non riuscita",
+  "accountHealth.couldNotReadLimits": "Impossibile leggere i limiti",
   "accountHealth.keychainAccess": "Accesso al Portachiavi",
   "accountHealth.keychainAccessNeeded": "Serve l’accesso al Portachiavi",
   "accountHealth.keyringAccess": "Accesso al portachiavi di sistema",

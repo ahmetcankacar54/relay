@@ -21,6 +21,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "Подключение нужно обновить",
   "accountHealth.coolingDown": "Пауза",
   "accountHealth.coolingDownShort": "Пауза",
+  "accountHealth.couldNotRead": "Не удалось прочитать",
+  "accountHealth.couldNotReadLimits": "Не удалось прочитать лимиты",
   "accountHealth.keychainAccess": "Доступ к Связке ключей",
   "accountHealth.keychainAccessNeeded": "Нужен доступ к Связке ключей",
   "accountHealth.keyringAccess": "Доступ к хранилищу ключей",

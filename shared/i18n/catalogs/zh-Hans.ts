@@ -20,6 +20,8 @@ export default {
   "accountHealth.connectionNeedsRenewing": "连接需要续期",
   "accountHealth.coolingDown": "冷却中",
   "accountHealth.coolingDownShort": "冷却中",
+  "accountHealth.couldNotRead": "无法读取",
+  "accountHealth.couldNotReadLimits": "无法读取限额",
   "accountHealth.keychainAccess": "钥匙串访问",
   "accountHealth.keychainAccessNeeded": "需要钥匙串访问权限",
   "accountHealth.keyringAccess": "密钥环访问",
