@@ -472,6 +472,7 @@ impl Store {
                 name,
                 phone: false,
                 created_at: (self.clock)(),
+                missing: false,
             };
             tx.execute(
                 "INSERT INTO projects (id, path, name, phone, created_at, real_path)
@@ -843,7 +844,7 @@ impl Store {
         })
     }
 
-    /// Brings session `old_id` of the old `relay remote` server in as [`Store::import_thread`]
+    /// Brings session `old_id` of the old `relay remote` server in as [`Store::import_thread_at`]
     /// does, and records `old_id` in the same transaction, so it is never brought in twice:
     /// `None` when it was recorded before (nothing is written). Its native id may be missing (the
     /// old session never finished a turn); with one, a thread that already carries that
@@ -853,15 +854,14 @@ impl Store {
         &self,
         old_id: &str,
         new_thread: NewThread,
-        items: Vec<ItemKind>,
+        times: (i64, i64),
+        items: Vec<(ItemKind, i64)>,
     ) -> Result<Option<Imported>, StoreError> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             if old_remote_thread_tx(tx, old_id)?.is_some() {
                 return Ok(None);
             }
-            let now = (self.clock)();
-            let items = items.into_iter().map(|kind| (kind, now)).collect();
-            let imported = import_tx(tx, (now, now), new_thread, items)?;
+            let imported = import_tx(tx, times, new_thread, items)?;
             let thread_id = match &imported {
                 Imported::Created { thread, .. } => thread.id.as_str(),
                 Imported::Exists(id) => id.as_str(),
@@ -869,7 +869,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO old_remote_sessions (old_id, thread_id, imported_at)
                  VALUES (?1, ?2, ?3)",
-                params![old_id, thread_id, now],
+                params![old_id, thread_id, (self.clock)()],
             )?;
             Ok(Some(imported))
         })
@@ -1149,6 +1149,24 @@ fn import_tx(
         thread: Box::new(thread),
         items: saved,
     })
+}
+
+/// Where `meta` keeps [`Store::default_model`].
+fn default_model_key(agent: Agent, account_id: Option<&str>) -> String {
+    format!(
+        "default_model/{}/{}",
+        agent.as_str(),
+        account_id.unwrap_or_default()
+    )
+}
+
+/// See [`Store::default_model`].
+fn default_model_tx(tx: &Transaction<'_>, key: &str) -> Result<Option<String>, StoreError> {
+    tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(StoreError::Sql)
 }
 
 /// See [`Store::old_remote_thread`].
@@ -1498,6 +1516,39 @@ impl Store {
                 return Err(StoreError::NotFound("thread"));
             }
             Ok(())
+        })
+    }
+
+    /// The model `agent` last chose by itself for a new session, for `account_id` where the agent
+    /// runs as one.
+    pub fn default_model(
+        &self,
+        agent: Agent,
+        account_id: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            default_model_tx(tx, &default_model_key(agent, account_id))
+        })
+    }
+
+    /// Keeps `model` as what [`Store::default_model`] answers; whether that changed anything.
+    pub fn keep_default_model(
+        &self,
+        agent: Agent,
+        account_id: Option<&str>,
+        model: &str,
+    ) -> Result<bool, StoreError> {
+        let key = default_model_key(agent, account_id);
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if default_model_tx(tx, &key)?.as_deref() == Some(model) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, model],
+            )?;
+            Ok(true)
         })
     }
 
@@ -2778,6 +2829,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         name: row.get(2)?,
         phone: row.get(3)?,
         created_at: row.get(4)?,
+        missing: false,
     })
 }
 

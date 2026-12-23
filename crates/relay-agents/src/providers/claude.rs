@@ -322,22 +322,29 @@ impl Provider for ClaudeProvider {
         messages
     }
 
+    /// Without an account (a new session whose account is not chosen yet) the short names, which
+    /// every account takes, so the model and its effort can be chosen first. With one, its own list,
+    /// the default marked where its `settings.json` names a model.
     fn models(&self, account_id: Option<&str>) -> Vec<Model> {
         let Some(account_id) = account_id.filter(|id| !id.is_empty()) else {
-            return Vec::new();
+            return claude_models(&[]);
         };
         let Ok(opened) = self.accounts.open(Agent::Claude, account_id) else {
             return Vec::new();
         };
-        let config: Option<Value> = std::fs::read_to_string(opened.profile.join(".claude.json"))
-            .ok()
-            .and_then(|text| relay_core::lenient_json::from_str(&text).ok());
+        let config = read_json(&opened.profile.join(".claude.json"));
+        let named = named_model(&opened.profile.join("settings.json"));
         // Release the opened account and its profile lock immediately.
         drop(opened);
-        match config {
-            Some(cfg) => claude_models(&[cfg]),
-            None => claude_models(&[]),
+        let mut models = claude_models(config.as_slice());
+        if let Some(named) = named {
+            mark_claude_default(&mut models, &named);
         }
+        models
+    }
+
+    fn mark_default(&self, models: &mut Vec<Model>, ran: &str) {
+        mark_claude_default(models, ran);
     }
 
     fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
@@ -449,6 +456,14 @@ impl Provider for ClaudeProvider {
         }
 
         let mut state = TurnState::new(account.name.clone(), request.folder.clone());
+        // Nothing but Claude Code itself chooses the model of a new session whose turn names none:
+        // a resumed session keeps its own, and a project's settings speak for that project alone.
+        let unset = |value: Option<&str>| value.is_none_or(str::is_empty);
+        state.own_model = unset(request.options.model.as_deref())
+            && unset(request.thread.native_id.as_deref())
+            && ["settings.json", "settings.local.json"]
+                .iter()
+                .all(|file| named_model(&request.folder.join(".claude").join(file)).is_none());
         let mut seen_approvals: HashSet<String> = HashSet::new();
         let mut pending_approvals: Vec<PendingApproval> = Vec::new();
         let mut undelivered = Undelivered::default();
@@ -1365,6 +1380,8 @@ struct TurnState {
     last_plan: Option<Vec<PlanEntry>>,
     last_context_used: Option<i64>,
     last_rate_limit_resets_at: Option<i64>,
+    /// Claude Code chooses the turn's model by itself, and has not said which yet.
+    own_model: bool,
 }
 
 impl TurnState {
@@ -1382,6 +1399,7 @@ impl TurnState {
             last_plan: None,
             last_context_used: None,
             last_rate_limit_resets_at: None,
+            own_model: false,
         }
     }
 
@@ -1421,6 +1439,12 @@ impl TurnState {
             "system" => {
                 if event.get("subtype").and_then(Value::as_str) == Some("init") {
                     self.report_native_id(event.get("session_id").and_then(Value::as_str), sink);
+                    if self.own_model
+                        && let Some(model) = event.get("model").and_then(Value::as_str)
+                    {
+                        self.own_model = false;
+                        sink.event(ProviderEvent::DefaultModel(model.to_owned()));
+                    }
                 }
                 None
             }
@@ -2837,48 +2861,30 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
     }
 
     // The newest version of each kind Claude Code knows, for the short names' labels.
-    let known: Vec<&str> = configs
+    let known: Vec<(&str, Vec<u32>)> = configs
         .iter()
         .filter_map(|c| c["additionalModelCostsCache"].as_object())
-        .flat_map(|costs| costs.keys().map(String::as_str))
+        .flat_map(|costs| costs.keys())
+        .filter_map(|id| kind_and_version(id))
         .collect();
-    let newest = |kind: &str| -> Option<String> {
-        let prefix = format!("claude-{kind}-");
+    let newest = |kind: &str| {
         known
             .iter()
-            .filter_map(|id| id.strip_prefix(prefix.as_str()))
-            .filter_map(|rest| {
-                // "5-5", "5", or "4-5-20251001" whose last part is a date.
-                let parts: Vec<u32> = rest
-                    .split('-')
-                    .filter(|p| p.len() < 8)
-                    .map(|p| p.parse().ok())
-                    .collect::<Option<_>>()?;
-                (!parts.is_empty() && parts.len() <= 2).then_some(parts)
-            })
+            .filter(|(of, _)| *of == kind)
+            .map(|(_, version)| version)
             .max()
-            .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
     };
 
     let mut models = Vec::new();
-    for (kind, label) in [
-        ("opus", "Opus"),
-        ("sonnet", "Sonnet"),
-        ("haiku", "Haiku"),
-        ("fable", "Fable"),
-    ] {
+    for kind in ["opus", "sonnet", "haiku", "fable"] {
         // A kind the account is offered by its full name is listed so, once.
         let prefix = format!("claude-{kind}");
         if offered.iter().any(|m| m.id.starts_with(&prefix)) {
             continue;
         }
-        let name = match newest(kind) {
-            Some(version) => format!("{label} {version}"),
-            None => label.to_owned(),
-        };
         models.push(Model {
             id: kind.to_owned(),
-            name,
+            name: claude_label(kind, newest(kind).map(Vec::as_slice).unwrap_or_default()),
             note: None,
             // Haiku takes no effort.
             efforts: if kind == "haiku" {
@@ -2893,6 +2899,86 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
     }
     models.extend(offered);
     models
+}
+
+/// A full Claude model name taken apart: `claude-opus-5-5` is `opus` and 5.5;
+/// `claude-haiku-4-5-20251001`, whose last part is a date, `haiku` and 4.5.
+fn kind_and_version(id: &str) -> Option<(&str, Vec<u32>)> {
+    let (kind, rest) = id.strip_prefix("claude-")?.split_once('-')?;
+    let version: Vec<u32> = rest
+        .split('-')
+        .filter(|part| part.len() < 8)
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    (!version.is_empty() && version.len() <= 2).then_some((kind, version))
+}
+
+/// A kind and its version as they read on the page: "Opus 5.5", or "Opus" with no version known.
+fn claude_label(kind: &str, version: &[u32]) -> String {
+    let mut label: String = kind
+        .chars()
+        .enumerate()
+        .map(|(at, c)| if at == 0 { c.to_ascii_uppercase() } else { c })
+        .collect();
+    for (at, part) in version.iter().enumerate() {
+        label.push(if at == 0 { ' ' } else { '.' });
+        label.push_str(&part.to_string());
+    }
+    label
+}
+
+/// Marks the model Claude Code calls `name` as the default. A short name stands for the version
+/// its label says and no other. A model the list does not hold (an older version, `opusplan`)
+/// joins it: `--model` takes its name as well.
+fn mark_claude_default(models: &mut Vec<Model>, name: &str) {
+    // `[1m]` asks for the wide context, which the versions the short names stand for have anyway.
+    let plain = |id: &str| id.strip_suffix("[1m]").unwrap_or(id).to_owned();
+    let wanted = plain(name);
+    let full = kind_and_version(&wanted);
+    let label = full.as_ref().map(|(kind, v)| claude_label(kind, v));
+    let listed = models.iter().position(|m| plain(&m.id) == wanted);
+    let short = || {
+        let (kind, _) = full.as_ref()?;
+        models
+            .iter()
+            .position(|m| m.id == *kind && Some(&m.name) == label.as_ref())
+    };
+    if let Some(at) = listed.or_else(short) {
+        models[at].is_default = true;
+        return;
+    }
+    let takes_effort = full.as_ref().is_none_or(|(kind, _)| *kind != "haiku");
+    models.push(Model {
+        id: name.to_owned(),
+        name: label.unwrap_or_else(|| name.to_owned()),
+        note: None,
+        efforts: CLAUDE_EFFORTS
+            .iter()
+            .filter(|_| takes_effort)
+            .map(|effort| (*effort).to_owned())
+            .collect(),
+        default_effort: None,
+        is_default: true,
+        variants: Vec::new(),
+    });
+}
+
+/// The model a Claude Code `settings.json` names (its `env` first, as Claude Code reads it);
+/// `None` when it leaves the choice to the account ("default") or names none.
+fn named_model(settings: &Path) -> Option<String> {
+    let settings = read_json(settings)?;
+    let name = [&settings["env"]["ANTHROPIC_MODEL"], &settings["model"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|name| !name.is_empty())?;
+    (name != "default" && is_model(name)).then(|| name.to_owned())
+}
+
+/// The JSON in `file`; `None` when it is not there or cannot be read.
+fn read_json(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    relay_core::lenient_json::from_str(&text).ok()
 }
 
 #[cfg(test)]

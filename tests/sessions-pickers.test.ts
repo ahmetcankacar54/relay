@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { act, createElement } from "react";
+import { act, createElement, type FunctionComponent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type {
   AccountInfo,
   Agent,
   AgentInfo,
+  Limits,
   Model,
+  Op,
   Project,
   SessionsMethods,
   Thread,
   TurnOptions,
 } from "../shared/sessions";
 import { I18nContext } from "../src/data/i18n";
+import { LOCALES } from "../shared/i18n/locales";
 import { createDemoClient } from "../src/sessions/client/demo";
+import { modelsFor } from "../src/sessions/client/demo-agents";
 import {
   SessionsError,
   type Batch,
@@ -21,12 +25,19 @@ import {
 } from "../src/sessions/client/types";
 import {
   PROJECT_DEFAULTS_STORAGE_KEY,
+  findModelById,
   loadProjectDefaults,
+  offeredEfforts,
   resolveModelState,
   resolveTurnOptions,
+  saveProjectAccount,
   saveProjectDefaults,
+  saveProjectWorktree,
+  startingAccount,
 } from "../src/sessions/lib/pickers";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
+import { effortLabel } from "../src/sessions/view/labels";
+import type { ThreadViewProps } from "../src/sessions/view/ThreadView";
 import { find, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
 import {
@@ -185,6 +196,9 @@ function makeScriptedClient(config: {
   threads?: Thread[];
   agents?: AgentInfo[];
   accountsByAgent?: Partial<Record<Agent, AccountInfo[]>>;
+  /** The accounts are answered only once this settles. */
+  accountsAfter?: Promise<void>;
+  limits?: Limits[];
   modelsHandler?: (
     agent: Agent,
     accountId?: string,
@@ -203,20 +217,13 @@ function makeScriptedClient(config: {
   }> = [];
   const modelsCalls: Array<{ agent: Agent; accountId?: string }> = [];
 
-  const emitThread = (thread: Thread) => {
+  const push = (op: Op) => {
     seq += 1;
     for (const listener of [...listeners]) {
-      listener([
-        {
-          epoch: "e1",
-          seq,
-          prev: seq - 1,
-          op: "thread-upsert",
-          thread,
-        },
-      ]);
+      listener([{ epoch: "e1", seq, prev: seq - 1, ...op }]);
     }
   };
+  const emitThread = (thread: Thread) => push({ op: "thread-upsert", thread });
 
   const client: SessionsClient = {
     async call<M extends keyof SessionsMethods>(
@@ -236,10 +243,16 @@ function makeScriptedClient(config: {
 
         case "accounts.get": {
           const p = params as SessionsMethods["accounts.get"]["params"];
+          await config.accountsAfter;
           return {
             accounts: config.accountsByAgent?.[p.agent] ?? [],
           } as SessionsMethods[M]["result"];
         }
+
+        case "limits.get":
+          return {
+            limits: config.limits ?? [],
+          } as SessionsMethods[M]["result"];
 
         case "models.get": {
           const p = params as SessionsMethods["models.get"]["params"];
@@ -341,7 +354,7 @@ function makeScriptedClient(config: {
     },
   };
 
-  return { client, createdThreads, sentMessages, modelsCalls };
+  return { client, createdThreads, sentMessages, modelsCalls, push };
 }
 
 test("access picker shows each agent's own mode notes (never another's) and falls back to enforcer alone for unmapped pairs", async () => {
@@ -1743,5 +1756,481 @@ test("effort chip accessible name contains its visible text in order", async () 
       if (root) await act(async () => root!.unmount());
       env.uninstall();
     }
+  }
+});
+
+/** The new session view, mounted on a scripted client, with what these tests press and read. */
+async function mountNewSession(
+  script: ReturnType<typeof makeScriptedClient>,
+  storage: Storage = makeStorage(),
+) {
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const env = mountRadixDom({ storage });
+  const { ThreadView } = await loadViews();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const settle = async () => {
+    for (let turn = 0; turn < 6; turn++) await Promise.resolve();
+  };
+  const render = (projectId?: string, key = 0) =>
+    act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(
+            SessionsProvider,
+            { store },
+            createElement(ThreadView as FunctionComponent<ThreadViewProps>, {
+              initialProjectId: projectId,
+              newSessionRequestKey: key,
+            }),
+          ),
+        ),
+      );
+      await settle();
+    });
+  const slot = (name: string, more: (n: Fake) => boolean = () => true) =>
+    find(env.body, (n) => attr(n, "data-slot") === name && more(n));
+  const press = (node: Fake | undefined) =>
+    act(async () => {
+      assert.ok(node, "the control to press is on the page");
+      env.dispatch(node, "click", { detail: 1 });
+      await settle();
+    });
+  await render();
+  return {
+    store,
+    env,
+    render,
+    slot,
+    press,
+    account: () => textOf(slot("account-chip")).trim(),
+    async pickAccount(id: string) {
+      await press(slot("account-chip"));
+      await press(
+        slot("account-row", (n) => attr(n, "data-account-id") === id),
+      );
+    },
+    async send(text: string) {
+      const textarea = find(env.body, (n) => n.tagName === "textarea")!;
+      await act(async () => {
+        Object.assign(textarea, { value: text });
+        env.dispatch(textarea, "input");
+      });
+      await act(async () => {
+        env.dispatch(textarea, "keydown", { key: "Enter" });
+        await settle();
+      });
+    },
+    async unmount() {
+      await act(async () => root.unmount());
+      env.uninstall();
+      store.dispose();
+    },
+  };
+}
+
+const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+/** Claude Code's list as the engine answers it: no model is said to be the default. */
+const claudeList = (version: string): Model[] =>
+  (
+    [
+      ["opus", "Opus", CLAUDE_EFFORTS],
+      ["sonnet", "Sonnet", CLAUDE_EFFORTS],
+      ["haiku", "Haiku", []],
+    ] as const
+  ).map(([id, name, efforts]) => ({
+    id,
+    name: `${name}${version}`,
+    efforts: [...efforts],
+    isDefault: false,
+    variants: [],
+  }));
+const TWO_ACCOUNTS: AccountInfo[] = [
+  { id: "acc-personal", name: "Personal" },
+  { id: "acc-work", name: "Work" },
+];
+
+test("offered efforts: the model's own, the marked default's, or with none marked every one that needs no model", () => {
+  const claude = claudeList("");
+  assert.deepEqual(offeredEfforts(claude, undefined), CLAUDE_EFFORTS);
+  assert.deepEqual(offeredEfforts(claude, "opus"), CLAUDE_EFFORTS);
+  assert.deepEqual(offeredEfforts(claude, "haiku"), []);
+  // A model the list does not hold: nothing is known of it.
+  assert.deepEqual(offeredEfforts(claude, "gone"), []);
+  // The default is marked: its efforts, also when it takes none.
+  const marked = claude.map((m) => ({ ...m, isDefault: m.id === "haiku" }));
+  assert.deepEqual(offeredEfforts(marked, undefined), []);
+  // Efforts that are part of a model's id (Antigravity) need the model first.
+  const levels: Model[] = [
+    {
+      id: "neon-high",
+      name: "Neon",
+      efforts: ["low", "high"],
+      isDefault: false,
+      variants: [
+        { effort: "low", id: "neon-low" },
+        { effort: "high", id: "neon-high" },
+      ],
+    },
+  ];
+  assert.deepEqual(offeredEfforts(levels, undefined), []);
+  assert.deepEqual(offeredEfforts(levels, "neon-low"), ["low", "high"]);
+  assert.deepEqual(offeredEfforts([], undefined), []);
+});
+
+test("a Claude model is found by either of its names, the short one only for the version its label says", () => {
+  const found = (models: Model[], id: string) =>
+    findModelById(models, id)?.listed.id;
+  // Without an account the short names, and no versions; with one, Fable by its full name.
+  const early = modelsFor("claude");
+  const own = modelsFor("claude", "acc-1");
+  assert.equal(found(own, "fable"), "claude-fable-5-2");
+  assert.equal(found(early, "claude-fable-5-2"), "fable");
+  assert.equal(found(early, "claude-opus-4-8"), "opus");
+  assert.equal(found(own, "claude-opus-5-5"), "opus");
+  assert.equal(found(own, "claude-haiku-5-5-20261001"), "haiku");
+  assert.equal(found(own, "claude-opus-4-8"), undefined);
+  assert.equal(found(own, "claude-fable-5-1"), undefined);
+  assert.equal(found(own, "opusplan"), undefined);
+  assert.equal(found(modelsFor("codex"), "gpt-6.3"), undefined);
+
+  // Found by the other name, it is still sent as it was chosen: a list that says no version (the
+  // account was busy) never moves a session to another one. It is shown with its version, too.
+  const sent = (models: Model[], selectedModelId: string) =>
+    resolveTurnOptions({
+      modelsEntry: { status: "ready", models },
+      selectedModelId,
+      selectedEffort: "high",
+      access: "edit",
+    });
+  for (const [models, id] of [
+    [early, "claude-opus-4-8"],
+    [early, "claude-fable-5-2"],
+    [own, "claude-opus-5-5"],
+    [own, "fable"],
+  ] as const) {
+    assert.deepEqual(sent(models, id), {
+      model: id,
+      effort: "high",
+      access: "edit",
+    });
+  }
+  const shown = (models: Model[], id: string) =>
+    findModelById(models, id)?.model.name;
+  assert.equal(shown(early, "claude-opus-4-8"), "Opus 4.8");
+  assert.equal(shown(own, "claude-opus-5-5"), "Opus 5.5");
+  assert.equal(shown(own, "fable"), "Fable 5.2");
+  assert.equal(shown(early, "opus"), "Opus");
+});
+
+test("every effort an agent offers in the sample lists has a name in every language", () => {
+  const efforts = new Set(
+    (["claude", "codex", "antigravity"] as const).flatMap((agent) =>
+      modelsFor(agent).flatMap((model) => model.efforts),
+    ),
+  );
+  assert.ok(efforts.has("ultra"));
+  for (const id of LOCALES) {
+    const { t } = i18nValue(id);
+    const names = [...efforts].map((effort) => effortLabel(effort, t));
+    // The engine's own word ("ultra") is what an effort without a name falls back to.
+    for (const name of names) assert.ok(!efforts.has(name), `${id}: ${name}`);
+    assert.equal(new Set(names).size, efforts.size, `${id}: ${names}`);
+  }
+});
+
+test("Claude's effort is chosen before a model and before an account, and goes with the first message", async () => {
+  const script = makeScriptedClient({
+    agents: [CLAUDE_AGENT],
+    accountsByAgent: { claude: TWO_ACCOUNTS },
+    modelsHandler: (_agent, accountId) => claudeList(accountId ? " 5.5" : ""),
+  });
+  const page = await mountNewSession(script);
+  try {
+    assert.match(page.account(), /Choose an account/);
+    assert.match(textOf(page.slot("model-chip")), /Default/);
+    // No account, no model, no default the engine knows of: the levels are there to choose from.
+    await page.press(page.slot("effort-chip"));
+    const offered = collect(page.env.body)
+      .filter((n) => attr(n, "data-slot") === "effort-option")
+      .map((n) => attr(n, "data-effort"));
+    assert.deepEqual(offered, ["__default__", ...CLAUDE_EFFORTS]);
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "high"),
+    );
+    assert.match(textOf(page.slot("effort-chip")), /High/);
+
+    // Choosing the account reads its own list, and the level stays chosen.
+    await page.pickAccount("acc-personal");
+    assert.match(page.account(), /Personal/);
+    assert.match(textOf(page.slot("effort-chip")), /High/);
+    // "Default" pressed again keeps it too: the level does not hang on a model.
+    await page.press(page.slot("model-chip"));
+    await page.press(
+      page.slot("model-row", (n) => attr(n, "data-model-kind") === "default"),
+    );
+    assert.match(textOf(page.slot("effort-chip")), /High/);
+
+    await page.send("Hello");
+    assert.equal(script.createdThreads.length, 1);
+    assert.equal(script.createdThreads[0].effort, "high");
+    assert.equal(script.createdThreads[0].model, undefined);
+    assert.equal(script.createdThreads[0].accountId, "acc-personal");
+    assert.deepEqual(script.sentMessages[0].options, {
+      effort: "high",
+      access: "edit",
+    });
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("a model and an effort chosen before the account stay chosen when the account names the model in full", async () => {
+  const script = makeScriptedClient({
+    agents: [CLAUDE_AGENT],
+    accountsByAgent: { claude: TWO_ACCOUNTS },
+    modelsHandler: (agent, accountId) => modelsFor(agent, accountId),
+  });
+  const page = await mountNewSession(script);
+  try {
+    await page.press(page.slot("model-chip"));
+    await page.press(
+      page.slot("model-row", (n) => attr(n, "data-model-id") === "fable"),
+    );
+    await page.press(page.slot("effort-chip"));
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "high"),
+    );
+    await page.pickAccount("acc-personal");
+    assert.match(textOf(page.slot("model-chip")), /^\s*Fable 5\.2\s*$/);
+    assert.match(textOf(page.slot("effort-chip")), /High/);
+    // Its row in the account's list is the chosen one, and another effort leaves the model alone.
+    await page.press(page.slot("model-chip"));
+    assert.equal(
+      attr(
+        page.slot("model-row", (n) => attr(n, "aria-selected") === "true"),
+        "data-model-id",
+      ),
+      "claude-fable-5-2",
+    );
+    await page.press(page.slot("model-chip"));
+    await page.press(page.slot("effort-chip"));
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "max"),
+    );
+    await page.send("Hello");
+    assert.equal(script.createdThreads[0].model, "fable");
+    assert.equal(script.sentMessages[0].options?.model, "fable");
+    assert.equal(script.sentMessages[0].options?.effort, "max");
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("an account whose sign-in ends after its first session is not replaced by another one in the next", async () => {
+  const limits = (accountId: string, signedIn: boolean): Limits => ({
+    agent: "claude",
+    source: "account",
+    accountId,
+    signedIn,
+    windows: [],
+    stale: false,
+  });
+  const script = makeScriptedClient({
+    agents: [CLAUDE_AGENT],
+    accountsByAgent: { claude: TWO_ACCOUNTS },
+    modelsHandler: () => claudeList(" 5.5"),
+    limits: [limits("acc-personal", true), limits("acc-work", false)],
+  });
+  const page = await mountNewSession(script);
+  try {
+    // The only one signed in, so chosen by itself; the session sent makes it the project's.
+    assert.match(page.account(), /Personal/);
+    await page.send("Hello");
+    assert.equal(script.createdThreads[0].accountId, "acc-personal");
+    await act(async () => {
+      script.push({ op: "limits-changed", limits: limits("acc-work", true) });
+      script.push({
+        op: "limits-changed",
+        limits: limits("acc-personal", false),
+      });
+      page.store.closeThread();
+    });
+    assert.match(page.account(), /Choose an account/);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("an open model picker reads an account's own list once the accounts are known", async () => {
+  let arrive = () => {};
+  const script = makeScriptedClient({
+    agents: [CODEX_AGENT, CLAUDE_AGENT],
+    accountsByAgent: { claude: [TWO_ACCOUNTS[0]] },
+    accountsAfter: new Promise((resolve) => {
+      arrive = resolve;
+    }),
+    modelsHandler: () => claudeList(""),
+  });
+  const page = await mountNewSession(script);
+  try {
+    await page.press(page.slot("model-chip"));
+    const asked = () =>
+      script.modelsCalls
+        .filter((call) => call.agent === "claude")
+        .map((call) => call.accountId);
+    assert.deepEqual(asked(), [undefined]);
+    await act(async () => {
+      arrive();
+      for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+    });
+    assert.deepEqual(asked(), [undefined, "acc-personal"]);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("a new session starts as the account its project used last, never as one that cannot run", async () => {
+  const signedOut = (id: string) => id === "acc-work";
+  const none = () => false;
+  assert.equal(startingAccount(TWO_ACCOUNTS, none, "acc-work")?.name, "Work");
+  // Removed, or its sign-in ended: the owner chooses, although one other account is left.
+  assert.equal(startingAccount(TWO_ACCOUNTS, none, "acc-gone"), undefined);
+  assert.equal(startingAccount(TWO_ACCOUNTS, signedOut, "acc-work"), undefined);
+  // Nothing remembered: the only one there is to use, else the owner chooses.
+  assert.equal(
+    startingAccount(TWO_ACCOUNTS, signedOut, undefined)?.name,
+    "Personal",
+  );
+  assert.equal(startingAccount(TWO_ACCOUNTS, none, undefined), undefined);
+
+  const storage = makeStorage();
+  const config = {
+    projects: [makeProject("p1", "relay"), makeProject("p2", "storefront")],
+    agents: [CLAUDE_AGENT, CODEX_AGENT],
+    accountsByAgent: { claude: TWO_ACCOUNTS },
+    modelsHandler: () => claudeList(" 5.5"),
+  };
+  // Picked in one project, it is carried to a project that never had one, and remembered there
+  // once a session is sent.
+  const first = await mountNewSession(makeScriptedClient(config), storage);
+  try {
+    await first.render("p1", 1);
+    await first.pickAccount("acc-work");
+    await first.render("p2", 2);
+    assert.match(first.account(), /Work/);
+    assert.equal(loadProjectDefaults("p2", storage)?.accounts, undefined);
+    await first.pickAccount("acc-personal");
+    await first.render("p1", 3);
+    assert.match(first.account(), /Work/);
+  } finally {
+    await first.unmount();
+  }
+  // The page opened again: each project's own account, also after its other choices were saved.
+  saveProjectDefaults("p1", { agent: "claude", access: "ask" }, storage);
+  const again = await mountNewSession(makeScriptedClient(config), storage);
+  try {
+    await again.render("p1", 1);
+    assert.match(again.account(), /Work/);
+    await again.render("p2", 2);
+    assert.match(again.account(), /Personal/);
+  } finally {
+    await again.unmount();
+  }
+  // Its sign-in ended meanwhile, as the limits say.
+  const ended = await mountNewSession(
+    makeScriptedClient({
+      ...config,
+      limits: [
+        {
+          agent: "claude",
+          source: "account",
+          accountId: "acc-work",
+          signedIn: false,
+          windows: [],
+          stale: false,
+        },
+      ],
+    }),
+    storage,
+  );
+  try {
+    await ended.render("p1", 1);
+    assert.match(ended.account(), /Choose an account/);
+  } finally {
+    await ended.unmount();
+  }
+  // The only account: chosen by itself, and remembered with the session sent.
+  const single = makeStorage();
+  const script = makeScriptedClient({
+    ...config,
+    accountsByAgent: { claude: [TWO_ACCOUNTS[0]] },
+  });
+  const only = await mountNewSession(script, single);
+  try {
+    assert.match(only.account(), /Personal/);
+    await only.send("Hello");
+    assert.equal(script.createdThreads[0].accountId, "acc-personal");
+    assert.deepEqual(loadProjectDefaults("p1", single)?.accounts, {
+      claude: "acc-personal",
+    });
+  } finally {
+    await only.unmount();
+  }
+});
+
+test("a project's account and working copy switch survive its other choices, and odd stored values are left out", () => {
+  const storage = makeStorage();
+  saveProjectAccount("p1", "claude", "acc-1", storage);
+  saveProjectWorktree("p1", true, storage);
+  saveProjectDefaults("p1", { agent: "codex", effort: "ultra" }, storage);
+  saveProjectWorktree("p1", false, storage);
+  assert.deepEqual(loadProjectDefaults("p1", storage), {
+    agent: "codex",
+    effort: "ultra",
+    accounts: { claude: "acc-1" },
+  });
+  storage.setItem(
+    PROJECT_DEFAULTS_STORAGE_KEY,
+    JSON.stringify({
+      p2: { accounts: { claude: 5, codex: "", gemini: "x" } },
+      p3: { accounts: "acc-1", agent: "claude" },
+    }),
+  );
+  assert.equal(loadProjectDefaults("p2", storage), undefined);
+  assert.deepEqual(loadProjectDefaults("p3", storage), { agent: "claude" });
+});
+
+test("a project whose folder is gone is not started in: another is offered first, and with no other the page says why", async () => {
+  const gone = { ...makeProject("p1", "old-work"), missing: true };
+  const config = { agents: [CODEX_AGENT], modelsHandler: () => [] };
+  const page = await mountNewSession(
+    makeScriptedClient({
+      ...config,
+      projects: [gone, makeProject("p2", "relay")],
+    }),
+  );
+  try {
+    assert.match(textOf(page.slot("project-select")), /relay/);
+    assert.equal(page.slot("project-folder-gone"), undefined);
+  } finally {
+    await page.unmount();
+  }
+
+  const script = makeScriptedClient({ ...config, projects: [gone] });
+  const alone = await mountNewSession(script);
+  try {
+    assert.match(
+      textOf(alone.slot("project-folder-gone")),
+      /\/tmp\/old-work is not there\. Bring the folder back, or remove the project\./,
+    );
+    await alone.send("Hello");
+    assert.equal(script.createdThreads.length, 0);
+    assert.equal(attr(alone.slot("composer-send"), "disabled"), "");
+  } finally {
+    await alone.unmount();
   }
 });

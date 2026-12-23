@@ -559,6 +559,18 @@ fn the_files_are_private_and_written_whole() {
     assert_eq!(names, vec!["devices.json".to_owned()]);
 }
 
+/// `change` once it gets the lock. One call waits 5 s for it, which writers that never rest can
+/// outlast on a slow machine (seen in CI on Windows), so it is asked for again.
+fn when_it_gets_the_lock<T>(change: impl Fn() -> io::Result<T>) -> T {
+    for _ in 0..12 {
+        match change() {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            done => return done.unwrap(),
+        }
+    }
+    panic!("the lock was never free for a minute");
+}
+
 #[test]
 fn two_writers_do_not_lose_each_other_s_change() {
     let dir = tempdir().unwrap();
@@ -589,19 +601,17 @@ fn two_writers_do_not_lose_each_other_s_change() {
     // third writer removes every fifth device: each a read, a change and a write of one file.
     let a = spawn(app.clone(), |files, i| {
         if i % 2 == 0 {
-            files.set_full_access(&format!("dev{i:05}"), true).unwrap();
+            when_it_gets_the_lock(|| files.set_full_access(&format!("dev{i:05}"), true));
         }
     });
     let b = spawn(cli.clone(), |files, i| {
         if i % 2 == 1 {
-            files
-                .rename(&format!("dev{i:05}"), &format!("Renamed {i}"))
-                .unwrap();
+            when_it_gets_the_lock(|| files.rename(&format!("dev{i:05}"), &format!("Renamed {i}")));
         }
     });
     let c = spawn(cli.clone(), |files, i| {
         if i % 5 == 4 {
-            files.remove(&format!("dev{i:05}")).unwrap();
+            when_it_gets_the_lock(|| files.remove(&format!("dev{i:05}")));
         }
     });
     for writer in [a, b, c] {

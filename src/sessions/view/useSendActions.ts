@@ -287,6 +287,11 @@ export function useSendActions({
     if (chosenAgentInfo.capabilities.accounts && !newSelectedAccount) {
       return;
     }
+    // Nothing runs in a folder that is not there: the page says so beside the project.
+    const project = store
+      .getSnapshot()
+      .projects.find((candidate) => candidate.id === effectiveProjectId);
+    if (project?.missing) return;
     // In a separate working copy: made at exactly the commit shown, named after the first words.
     const copyBase = worktree?.on ? worktree.base : undefined;
     if (worktree?.on && !copyBase) return;
@@ -313,6 +318,7 @@ export function useSendActions({
       effort: newModelState.effectiveEffort,
       access: effectiveNewAccess,
       previousAccess: newReturnAccess ?? fallbackNewNonFullAccess,
+      accountId: newSelectedAccount?.id,
     });
 
     const newKey = newSessionDraftKey(effectiveProjectId);

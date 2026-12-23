@@ -8,9 +8,8 @@ import type {
 } from "../../../shared/sessions";
 import {
   defaultAccessMode,
-  findModelById,
   loadProjectDefaults,
-  modelEfforts,
+  offeredEfforts,
   resolveModelState,
 } from "../lib/pickers";
 import {
@@ -197,10 +196,7 @@ export function useComposerOptions({
     if (!currentThreadDraft) return;
     let nextEffort = currentThreadDraft.effort;
     if (threadModelsEntry?.status === "ready") {
-      const nextModel = modelId
-        ? findModelById(threadModelsEntry.models, modelId)?.model
-        : threadModelsEntry.models.find((m) => m.isDefault);
-      const nextEfforts = nextModel ? modelEfforts(nextModel) : [];
+      const nextEfforts = offeredEfforts(threadModelsEntry.models, modelId);
       if (nextEffort && !nextEfforts.includes(nextEffort)) {
         nextEffort = undefined;
       }

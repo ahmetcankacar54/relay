@@ -57,9 +57,19 @@ impl Engine {
         if !self.device_allowed(caller) {
             return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
         }
+        self.look_for_folders()?;
         let mut core = self.lock_core();
+        // Asked again: a slow disk may have taken long enough for the device to be removed.
+        if !core.device_allowed(caller) {
+            return Err(EngineError::Forbidden(super::DEVICE_GONE_TEXT.to_owned()));
+        }
         let store = core.store()?;
-        let mut projects = store.projects().map_err(map_store_err)?;
+        let mut projects: Vec<Project> = store
+            .projects()
+            .map_err(map_store_err)?
+            .into_iter()
+            .map(|project| core.with_missing(project))
+            .collect();
         let mut threads = store.threads(include_archived).map_err(map_store_err)?;
         if matches!(caller, Caller::Device { .. }) {
             projects.retain(|p| p.phone);
@@ -163,10 +173,25 @@ impl Engine {
         };
 
         // Call the provider outside the engine order lock so CLI probes never stall turns.
-        let fetched = provider.models(account_id.as_deref());
+        let mut fetched = provider.models(account_id.as_deref());
+        // An account that cannot be read now (Relay holds its profile while it renews the sign-in)
+        // is offered what every account takes, for this answer only.
+        let read = !fetched.is_empty();
+        if !read && account_id.is_some() {
+            fetched = provider.models(None);
+        }
 
         let mut core = self.lock_core();
-        let _ = core.store()?;
+        // Where the list says no default, the model the agent last chose by itself is it.
+        let ran = core
+            .store()?
+            .default_model(agent, account_id.as_deref())
+            .map_err(map_store_err)?;
+        if let Some(ran) = ran
+            && !fetched.iter().any(|model| model.is_default)
+        {
+            provider.mark_default(&mut fetched, &ran);
+        }
         // A list from a provider replaced meanwhile is answered but never kept.
         if !core
             .providers
@@ -175,7 +200,7 @@ impl Engine {
         {
             return Ok(fetched);
         }
-        if fetched.is_empty() {
+        if !read {
             core.models_cache.remove(&cache_key);
             return Ok(fetched);
         }

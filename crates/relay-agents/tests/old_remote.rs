@@ -84,17 +84,17 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
         {
             "id": "old-codex", "agent": "codex", "folder": open, "read_only": false,
             "title": "Fix the tests", "native": "codex-native-1", "running": true,
-            "model": "fake-pro", "effort": "high", "access": "full", "updated_at": 5,
+            "model": "fake-pro", "effort": "high", "access": "full", "updated_at": 5_000,
             "messages": [
-                { "role": "user", "text": "Fix the tests", "at": 1, "files": ["/tmp/a.png"] },
-                { "role": "agent", "text": "Done.", "at": 2, "steps": [{ "kind": "tool", "text": "ls" }] },
-                { "role": "error", "text": "Stopped with a problem.", "at": 3 },
+                { "role": "user", "text": "Fix the tests", "at": 1_000, "files": ["/tmp/a.png"] },
+                { "role": "agent", "text": "Done.", "at": 2_000, "steps": [{ "kind": "tool", "text": "ls" }] },
+                { "role": "error", "text": "Stopped with a problem.", "at": 3_000 },
             ],
         },
         {
             "id": "old-claude", "agent": "claude", "account_id": "acct-1", "account": "Personal",
-            "folder": fresh, "read_only": true, "title": "", "updated_at": 6,
-            "messages": [{ "role": "user", "text": "Read the README\nand more", "at": 1 }],
+            "folder": fresh, "read_only": true, "title": "", "updated_at": 6_000,
+            "messages": [{ "role": "user", "text": "Read the README\nand more" }],
         },
         // Relay's own data folder is never a project.
         {
@@ -179,6 +179,14 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
     assert_eq!(items[2]["type"], "notice");
     assert_eq!(items[2]["code"], OLD_FAILED_CODE);
     assert_eq!(items[3]["code"], "imported");
+    // It keeps the times it had there, and so its place among the other threads.
+    assert_eq!(codex["createdAt"], 1_000);
+    assert_eq!(codex["updatedAt"], 5_000);
+    let written: Vec<i64> = items[..3]
+        .iter()
+        .map(|item| item["createdAt"].as_i64().unwrap())
+        .collect();
+    assert_eq!(written, vec![1_000, 2_000, 3_000]);
 
     // The Claude session keeps its account and stays read only; its title is its first words.
     let claude = threads.iter().find(|t| t["agent"] == "claude").unwrap();
@@ -187,6 +195,9 @@ fn old_sessions_come_in_once_kept_from_phones_with_unreadable_ones_counted() {
     assert_eq!(claude["accountName"], "Personal");
     assert_eq!(claude["access"], json!(AccessMode::Read.as_str()));
     assert_eq!(claude["title"], "Read the README");
+    // A message with no time of its own: the session's last change stands for both.
+    assert_eq!(claude["createdAt"], 6_000);
+    assert_eq!(claude["updatedAt"], 6_000);
 
     // A second run brings nothing in, and does not add back a project the owner removed.
     let before = ids(&desk["threads"]);

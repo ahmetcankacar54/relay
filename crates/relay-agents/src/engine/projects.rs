@@ -11,6 +11,29 @@ use super::turns::spawn_turn;
 use super::{Core, Engine, EngineError, forget_of, forget_threads, map_store_err};
 
 impl Engine {
+    /// Looks which projects' folders are there now and keeps it ([`Project::missing`]). It looks
+    /// before it takes the engine's lock: a disk that does not answer holds up only this call.
+    pub(super) fn look_for_folders(&self) -> Result<(), EngineError> {
+        let (projects, look) = {
+            let mut core = self.lock_core();
+            core.folder_looks += 1;
+            let projects = core.store()?.projects().map_err(map_store_err)?;
+            (projects, core.folder_looks)
+        };
+        let missing = projects
+            .into_iter()
+            .filter(|project| !Path::new(&project.path).is_dir())
+            .map(|project| project.id)
+            .collect();
+        let mut core = self.lock_core();
+        // One that began later and ended first saw the folders as they are now.
+        if look > core.folders_seen {
+            core.folders_seen = look;
+            core.missing_folders = missing;
+        }
+        Ok(())
+    }
+
     /// Adds the folder at `path` as a project, or answers the project it already is. A folder
     /// that is Relay's own data folder or lies inside it is refused: an agent working there could
     /// break Relay's own files. One that holds it is added (the owner's agents may run there); it
@@ -199,6 +222,7 @@ impl Engine {
             .store()?
             .project(project_id)
             .map_err(map_store_err)?
+            .map(|project| core.with_missing(project))
             .ok_or(EngineError::NotFound)?;
         if on && core.overlaps_data_folder(Path::new(&existing.path)) {
             return Err(EngineError::Invalid(PHONE_DATA_FOLDER_TEXT.to_owned()));
@@ -225,6 +249,7 @@ impl Engine {
         let project = core
             .store()?
             .set_project_phone(project_id, true)
+            .map(|project| core.with_missing(project))
             .map_err(map_store_err)?;
         core.phone_projects.insert(project.id.clone());
         core.emit_op(
@@ -242,6 +267,13 @@ impl Engine {
 }
 
 impl Core {
+    /// `project` with whether its folder was there at the last look. Nothing is looked for here:
+    /// closing a project to phones never waits for a disk.
+    pub(super) fn with_missing(&self, mut project: Project) -> Project {
+        project.missing = self.missing_folders.contains(&project.id);
+        project
+    }
+
     /// Every thread of project `project_id`, archived ones too.
     fn project_threads(&self, project_id: &str) -> Result<Vec<Thread>, EngineError> {
         Ok(self
@@ -260,6 +292,7 @@ impl Core {
         let project = self
             .store()?
             .set_project_phone(project_id, false)
+            .map(|project| self.with_missing(project))
             .map_err(map_store_err)?;
         self.phone_projects.remove(project_id);
         self.emit_op(

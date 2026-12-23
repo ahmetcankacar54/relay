@@ -8,6 +8,7 @@ import type {
   Project,
   Thread,
 } from "../../../shared/sessions";
+import { DEMO_MODEL } from "./demo-agents";
 import { demoMigrationApproval } from "./demo-approvals";
 import type { ActiveTurn, DemoState } from "./demo-engine";
 import { demoTallPicture, demoWidePicture } from "./demo-images";
@@ -63,7 +64,7 @@ export function seedDemoData(
     accountName: "Personal",
     nativeId: "demo-native-1",
     title: "Add sessions client and store",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     effort: "medium",
     access: "edit",
     state: "idle",
@@ -189,7 +190,7 @@ export function seedDemoData(
     accountName: "Personal",
     nativeId: "demo-native-2",
     title: "Run database migration",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     effort: "high",
     access: "ask",
     state: "waiting-approval",
@@ -320,7 +321,7 @@ export function seedDemoData(
     agent: "codex",
     nativeId: "demo-native-3",
     title: "Choose cache backend",
-    model: "fake-pro",
+    model: DEMO_MODEL.codex,
     access: "edit",
     state: "waiting-input",
     unread: false,
@@ -402,7 +403,7 @@ export function seedDemoData(
     agent: "antigravity",
     nativeId: "demo-native-4",
     title: "Scan workspace diagnostics",
-    model: "fake-fast",
+    model: DEMO_MODEL.antigravity,
     access: "auto",
     state: "running",
     unread: false,
@@ -467,7 +468,7 @@ export function seedDemoData(
     agent: "codex",
     nativeId: "demo-native-5",
     title: "Review checkout layout",
-    model: "fake-pro",
+    model: DEMO_MODEL.codex,
     access: "read",
     state: "idle",
     unread: true,
@@ -511,7 +512,7 @@ export function seedDemoData(
     accountId: "demo-account-work",
     accountName: "Work",
     title: "Generate product copy",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     access: "edit",
     state: "failed",
     unread: false,
@@ -546,7 +547,7 @@ export function seedDemoData(
     accountId: "demo-account-work",
     accountName: "Work",
     title: "Summarize release notes",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     access: "read",
     state: "failed",
     unread: false,
@@ -578,7 +579,7 @@ export function seedDemoData(
     projectId: pRelay.id,
     agent: "codex",
     title: "Check IPC reconnection",
-    model: "fake-pro",
+    model: DEMO_MODEL.codex,
     access: "edit",
     state: "failed",
     unread: false,
@@ -615,7 +616,7 @@ export function seedDemoData(
     accountId: "demo-account-personal",
     accountName: "Personal",
     title: "Refactor cart reducer",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     access: "edit",
     state: "interrupted",
     unread: false,
@@ -788,7 +789,7 @@ export function seedDemoData(
     accountId: "demo-account-personal",
     accountName: "Personal",
     title: "Clean build caches",
-    model: "fake-pro",
+    model: DEMO_MODEL.claude,
     access: "ask",
     state: "interrupted",
     unread: false,
@@ -827,20 +828,21 @@ export function seedDemoData(
     threadId: "demo-thread-full-waiting",
     text: "run cargo clean\nsay Cleaned the build caches; the next build starts fresh.",
     attachments: [],
-    options: { model: "fake-pro", access: "full" },
+    options: { model: DEMO_MODEL.claude, access: "full" },
     state: "queued",
     createdAt: now - 990_000,
   };
   messagesById.set(fullWaitingMsg.id, fullWaitingMsg);
   queuedByThread.get("demo-thread-full-waiting")!.push(fullWaitingMsg);
 
-  // 8. Queued thread.
+  // 8. Queued thread, on a model its agent does not list any more.
+  const retiredModel = "gpt-5-astra";
   addThread({
     id: "demo-thread-queued",
     projectId: pStorefront.id,
     agent: "codex",
     title: "Update shipping rates",
-    model: "fake-fast",
+    model: retiredModel,
     access: "edit",
     state: "queued",
     unread: false,
@@ -855,7 +857,7 @@ export function seedDemoData(
     threadId: "demo-thread-queued",
     text: "say Shipping rates updated.",
     attachments: [],
-    options: { model: "fake-fast", access: "edit" },
+    options: { model: retiredModel, access: "edit" },
     state: "queued",
     createdAt: now - 180_000,
   };
@@ -869,7 +871,7 @@ export function seedDemoData(
     agent: "codex",
     nativeId: "demo-native-12",
     title: "Match the login page to the mock-ups",
-    model: "fake-pro",
+    model: DEMO_MODEL.codex,
     access: "edit",
     state: "idle",
     unread: false,

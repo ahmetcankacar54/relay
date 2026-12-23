@@ -1284,23 +1284,27 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
         ..new_thread(&project.id, Agent::Codex, "Old")
     };
     let history = || {
-        vec![ItemKind::UserMessage {
+        let hi = ItemKind::UserMessage {
             text: "hi".to_owned(),
             attachments: vec![],
             client_msg_id: None,
-        }]
+        };
+        vec![(hi, 40)]
     };
+    let times = (30, 50);
 
     // Without a native id (it never finished a turn) it is still a thread, kept from phones.
     let Some(Imported::Created { thread, items }) = store
-        .import_old_remote_session("old-1", old(None), history())
+        .import_old_remote_session("old-1", old(None), times, history())
         .unwrap()
     else {
         panic!("expected a new thread");
     };
     assert!(thread.not_for_phones);
     assert_eq!(thread.native_id, None);
+    assert_eq!((thread.created_at, thread.updated_at), times);
     assert_eq!(items.len(), 1);
+    assert_eq!(items[0].created_at, 40);
     assert_eq!(
         store.old_remote_thread("old-1").unwrap(),
         Some(thread.id.clone())
@@ -1308,14 +1312,14 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
     // A second time nothing is written, also when its thread was removed since.
     assert_eq!(
         store
-            .import_old_remote_session("old-1", old(None), history())
+            .import_old_remote_session("old-1", old(None), times, history())
             .unwrap(),
         None
     );
     store.remove_thread(&thread.id).unwrap();
     assert_eq!(
         store
-            .import_old_remote_session("old-1", old(None), history())
+            .import_old_remote_session("old-1", old(None), times, history())
             .unwrap(),
         None
     );
@@ -1330,7 +1334,7 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
         .unwrap();
     assert_eq!(
         store
-            .import_old_remote_session("old-2", old(Some("codex-1")), history())
+            .import_old_remote_session("old-2", old(Some("codex-1")), times, history())
             .unwrap(),
         Some(Imported::Exists(own.id.clone()))
     );
@@ -1347,7 +1351,7 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
     .unwrap();
     assert!(
         store
-            .import_old_remote_session("old-3", old(Some("codex-3")), history())
+            .import_old_remote_session("old-3", old(Some("codex-3")), times, history())
             .is_err()
     );
     assert_eq!(store.threads(true).unwrap().len(), 1);
@@ -1361,7 +1365,7 @@ fn an_old_remote_session_is_brought_in_once_with_its_id_recorded_in_the_same_tra
     drop(db);
     assert!(matches!(
         store
-            .import_old_remote_session("old-3", old(Some("codex-3")), history())
+            .import_old_remote_session("old-3", old(Some("codex-3")), times, history())
             .unwrap(),
         Some(Imported::Created { .. })
     ));

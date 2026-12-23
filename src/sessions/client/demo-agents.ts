@@ -78,45 +78,85 @@ export function capabilitiesFor(agent: Agent, images?: boolean): Capabilities {
   };
 }
 
-export function modelsFor(): Model[] {
-  return [
-    {
-      id: "fake-pro",
-      name: "Fake Pro",
-      note: "Scripted test model with reasoning efforts",
-      efforts: ["low", "medium", "high"],
+/** The model each agent's sample sessions run on. */
+export const DEMO_MODEL: Record<Agent, string> = {
+  claude: "opus",
+  codex: "gpt-6.3-astra",
+  antigravity: "gemini-4-neon-high",
+};
+
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Lists shaped as the real agents answer them, so the pickers are seen as their users see them.
+ * Claude Code marks no default, and names the versions once an account is chosen; Codex marks one
+ * and has a note and six efforts for each; Antigravity's effort is part of a model's id.
+ */
+export function modelsFor(agent: Agent, accountId?: string): Model[] {
+  const plain = { isDefault: false, variants: [] };
+  if (agent === "claude") {
+    const short = (id: string, name: string, version: string) => ({
+      id,
+      name: accountId ? `${name} ${version}` : name,
+      efforts: id === "haiku" ? [] : EFFORTS,
+      ...plain,
+    });
+    return clone([
+      short("opus", "Opus", "5.5"),
+      short("sonnet", "Sonnet", "5.5"),
+      short("haiku", "Haiku", "5.5"),
+      accountId
+        ? {
+            id: "claude-fable-5-2",
+            name: "Fable 5.2",
+            note: "For your hardest and longest-running tasks",
+            efforts: EFFORTS,
+            ...plain,
+          }
+        : short("fable", "Fable", "5.2"),
+    ]);
+  }
+  if (agent === "codex") {
+    const model = (id: string, name: string, note: string, max = "ultra") => ({
+      id,
+      name,
+      note,
+      efforts: max === "ultra" ? [...EFFORTS, max] : EFFORTS,
       defaultEffort: "medium",
-      isDefault: true,
-      variants: [],
-    },
-    {
-      id: "fake-fast",
-      name: "Fake Fast",
-      note: "Scripted test model without efforts",
-      efforts: [],
-      isDefault: false,
-      variants: [],
-    },
-    {
-      id: "fake-think",
-      name: "Fake Think",
-      note: "Scripted model whose efforts pick a variant",
-      efforts: ["low", "high"],
-      defaultEffort: "low",
-      isDefault: false,
-      variants: [
-        { effort: "low", id: "fake-think-low" },
-        { effort: "high", id: "fake-think-high" },
-      ],
-    },
-    {
-      // As long as a real agent's note (Codex): wider than the picker, so it is cut.
-      id: "fake-long",
-      name: "Fake Long",
-      note: "Our most capable model for complex coding and professional work.",
-      efforts: [],
-      isDefault: false,
-      variants: [],
-    },
-  ];
+      ...plain,
+    });
+    return clone([
+      {
+        ...model("gpt-6.3-astra", "GPT-6.3-Astra", "The most capable model"),
+        isDefault: true,
+      },
+      // As long as a real note gets: wider than the picker, so it is cut.
+      model(
+        "gpt-6.2-astra",
+        "GPT-6.2-Astra",
+        "The generation before, for complex coding and professional work",
+      ),
+      model("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, for everyday work"),
+      model("gpt-6.1-terra", "GPT-6.1 Terra", "Good at images"),
+      model("gpt-6.1-sol", "GPT-6.1-Sol", "The fast one before it"),
+      model("gpt-6-astra", "GPT-6-Astra", "An older generation"),
+      model("gpt-6-sol", "GPT-6-Sol", "An older generation"),
+      model("gpt-6-luna", "GPT-6-Luna", "Small and quick", "max"),
+      model("gpt-5.6-luna", "GPT-5.6-Luna", "Small and quick", "max"),
+    ]);
+  }
+  const levels = (stem: string, name: string, efforts: string[]) => ({
+    id: `${stem}-high`,
+    name,
+    efforts,
+    defaultEffort: "high",
+    isDefault: false,
+    variants: efforts.map((effort) => ({ effort, id: `${stem}-${effort}` })),
+  });
+  return clone([
+    levels("gemini-4-neon", "Gemini 4 Neon", EFFORTS.slice(0, 4)),
+    levels("gemini-4-carbon", "Gemini 4 Carbon", EFFORTS.slice(0, 3)),
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: [], ...plain },
+    { id: "gpt-oss-2", name: "GPT-OSS 2", efforts: [], ...plain },
+  ]);
 }

@@ -35,7 +35,13 @@ export function SessionsProvider({
   useEffect(() => {
     if (providedStore) return;
     void store.start();
-    return () => store.dispose();
+    // Back from Finder, or with a disk plugged in: a missing folder may be there again.
+    const look = () => void store.lookForFolders();
+    window.addEventListener("focus", look);
+    return () => {
+      window.removeEventListener("focus", look);
+      store.dispose();
+    };
   }, [store, providedStore]);
 
   return (

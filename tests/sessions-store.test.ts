@@ -252,6 +252,93 @@ test("applies live operations in order and ignores envelopes at or below the cur
   store.dispose();
 });
 
+test("a missing folder is looked for again on request, and only that mark is taken from the answer", async () => {
+  const script = scriptedClient();
+  const gone = { ...makeProject("p1", "disk"), missing: true };
+  let answer: Project[] = [gone, makeProject("p2", "here")];
+  let fail = false;
+  script.on("state.get", () => {
+    if (fail) throw new SessionsError("internal", "no answer");
+    return {
+      projects: answer,
+      threads: [],
+      cursor: { epoch: "e1", seq: 5 },
+    };
+  });
+  const asked = () => script.calls.filter((c) => c.method === "state.get");
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const before = store.getSnapshot();
+  assert.equal(before.projects[0].missing, true);
+
+  // Still gone, or no answer: nothing on the page changes.
+  await store.lookForFolders();
+  fail = true;
+  await store.lookForFolders();
+  assert.equal(store.getSnapshot(), before);
+  assert.equal(asked().length, 3);
+
+  // Back, with a project the page has not been told of yet: that one comes as its own operation.
+  fail = false;
+  answer = [{ ...makeProject("p1", "renamed") }, makeProject("p3", "new")];
+  await store.lookForFolders();
+  assert.deepEqual(store.getSnapshot().projects, [
+    makeProject("p1", "disk"),
+    makeProject("p2", "here"),
+  ]);
+  assert.deepEqual(store.getSnapshot().cursor, before.cursor);
+
+  // Nothing is missing any more: nothing is asked.
+  await store.lookForFolders();
+  assert.equal(asked().length, 4);
+  store.dispose();
+});
+
+test("an answer about the folders that a newer sync overtook changes nothing", async () => {
+  const script = scriptedClient();
+  const answers: Array<(missing: boolean) => void> = [];
+  script.on(
+    "state.get",
+    () =>
+      new Promise((resolve) => {
+        answers.push((missing) =>
+          resolve({
+            projects: [
+              { ...makeProject("p1", "disk"), ...(missing && { missing }) },
+            ],
+            threads: [],
+            cursor: { epoch: "e1", seq: 5 },
+          }),
+        );
+      }),
+  );
+  const missing = () => store.getSnapshot().projects[0].missing;
+  const store = createSessionsStore(script.client);
+  const started = store.start();
+  answers[0](true);
+  await started;
+
+  // The folder was there for a moment, and the sync after it already saw it gone again.
+  const look = store.lookForFolders();
+  const newer = store.resync();
+  answers[2](true);
+  await newer;
+  answers[1](false);
+  await look;
+  assert.equal(missing(), true);
+
+  // One asked before the page was left does not land in the page opened after it.
+  const left = store.lookForFolders();
+  store.dispose();
+  const again = store.start();
+  answers[4](true);
+  await again;
+  answers[3](false);
+  await left;
+  assert.equal(missing(), true);
+  store.dispose();
+});
+
 test("a jump in seq whose prev is the cursor is applied and does not resync", async () => {
   const script = scriptedClient();
   let stateGets = 0;

@@ -1,6 +1,7 @@
 import type {
   AccessMode,
   AccessOffer,
+  AccountInfo,
   Agent,
   Model,
   ModelVariant,
@@ -28,6 +29,8 @@ export interface ProjectDefaults {
   model?: string;
   effort?: string;
   access?: RememberedAccessMode;
+  /** The account its last session ran as, by agent (where the agent runs as one). */
+  accounts?: Partial<Record<Agent, string>>;
   /** A new session of the project starts in a separate working copy (desktop only). */
   worktree?: true;
 }
@@ -93,15 +96,48 @@ export function modelEfforts(model: Model): string[] {
   return out;
 }
 
+/** A Claude model's full name taken apart: `claude-haiku-4-5-20251001` is "haiku" and "4.5". */
+function claudeFullName(
+  id: string,
+): { kind: string; version: string } | undefined {
+  const parts = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(
+    id,
+  );
+  if (!parts) return undefined;
+  const [, kind, major, minor] = parts;
+  return { kind, version: minor ? `${major}.${minor}` : major };
+}
+
+/**
+ * Whether `model` is the Claude model `id` under its other name. Claude Code takes a short name
+ * ("fable") and a full one ("claude-fable-5-2"), and which of them a list holds depends on the
+ * account, so a choice made before the account, or for another one, may be listed by the other. A
+ * short name stands for the version its label says, where it says one.
+ */
+function isOtherClaudeName(model: Model, id: string): boolean {
+  const listed = claudeFullName(model.id);
+  if (listed) return listed.kind === id;
+  const asked = claudeFullName(id);
+  if (asked?.kind !== model.id) return false;
+  const version = /\d+(?:\.\d+)?$/.exec(model.name)?.[0];
+  return version === undefined || version === asked.version;
+}
+
+/**
+ * The model of a list that `id` stands for, and `listed`, its entry there. A Claude model found by
+ * its other name goes by the name it was chosen by, which is the one that is sent: a list never
+ * moves a session to another version.
+ */
 export function findModelById(
   models: readonly Model[],
   id: string | undefined,
-): { model: Model; matchedVariant?: ModelVariant } | undefined {
+): { model: Model; listed: Model; matchedVariant?: ModelVariant } | undefined {
   if (!id) return undefined;
   for (const model of models) {
     if (model.id === id) {
       return {
         model,
+        listed: model,
         matchedVariant: model.variants.find((variant) => variant.id === id),
       };
     }
@@ -109,10 +145,53 @@ export function findModelById(
   for (const model of models) {
     const variant = model.variants.find((candidate) => candidate.id === id);
     if (variant) {
-      return { model, matchedVariant: variant };
+      return { model, listed: model, matchedVariant: variant };
     }
   }
-  return undefined;
+  const listed = models.find((candidate) => isOtherClaudeName(candidate, id));
+  if (!listed) return undefined;
+  const version = claudeFullName(id)?.version;
+  const name =
+    version && !/\d/.test(listed.name)
+      ? `${listed.name} ${version}`
+      : listed.name;
+  return { model: { ...listed, id, name }, listed };
+}
+
+/**
+ * The efforts a choice of model offers: the model's own; for "Default", those of the model the
+ * agent marks as its default. Where it marks none, every effort its models take beside their name,
+ * which the agent then takes without a model too (Claude Code's `--effort`). One that is part of
+ * a model's id (Antigravity) needs the model first.
+ */
+export function offeredEfforts(
+  models: readonly Model[],
+  modelId: string | undefined,
+): string[] {
+  const model = modelId
+    ? findModelById(models, modelId)?.model
+    : models.find((m) => m.isDefault);
+  if (model) return modelEfforts(model);
+  if (modelId) return [];
+  return [
+    ...new Set(models.flatMap((m) => (m.variants.length > 0 ? [] : m.efforts))),
+  ];
+}
+
+/**
+ * The account a new session starts as: the one `remembered` for its project while its sign-in
+ * holds; with none remembered, the only one there is to use. Undefined when the owner chooses: an
+ * account that cannot run is never replaced by another one unasked.
+ */
+export function startingAccount(
+  accounts: readonly AccountInfo[],
+  signedOut: (accountId: string) => boolean,
+  remembered: string | undefined,
+): AccountInfo | undefined {
+  const usable = accounts.filter((account) => !signedOut(account.id));
+  if (remembered !== undefined)
+    return usable.find((account) => account.id === remembered);
+  return usable.length === 1 ? usable[0] : undefined;
 }
 
 export interface ResolvedModelState {
@@ -149,7 +228,7 @@ export function resolveModelState(params: {
   const isMissingModel = Boolean(selectedModelId && listReady && !matched);
 
   const activeModel = matched ?? (!selectedModelId ? defaultModel : undefined);
-  const availableEfforts = activeModel ? modelEfforts(activeModel) : [];
+  const availableEfforts = offeredEfforts(models, selectedModelId);
 
   if (!listReady) {
     return {
@@ -342,6 +421,12 @@ function sanitizeProjectDefaults(raw: unknown): ProjectDefaults | undefined {
   if (isNonFullAccessMode(obj.access)) {
     out.access = obj.access;
   }
+  if (typeof obj.accounts === "object" && obj.accounts !== null) {
+    const accounts = Object.entries(obj.accounts).filter(
+      ([agent, id]) => isAgent(agent) && typeof id === "string" && id !== "",
+    );
+    if (accounts.length > 0) out.accounts = Object.fromEntries(accounts);
+  }
   if (obj.worktree === true) out.worktree = true;
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -387,13 +472,27 @@ export function saveProjectDefaults(
 
   try {
     const map = readDefaultsMap(target);
-    // The working copy switch is saved on its own (`saveProjectWorktree`) and kept here.
-    if (map[projectId]?.worktree === true) record.worktree = true;
+    // The account and the working copy switch are saved on their own and kept here.
+    const kept = sanitizeProjectDefaults(map[projectId]);
+    if (kept?.accounts) record.accounts = kept.accounts;
+    if (kept?.worktree) record.worktree = true;
     map[projectId] = record as Record<string, unknown>;
     target.setItem(PROJECT_DEFAULTS_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Storage may be unavailable or full; fail quietly.
   }
+}
+
+/** Remembers the account a session of the project ran as; its other choices stay as they are. */
+export function saveProjectAccount(
+  projectId: string,
+  agent: Agent,
+  accountId: string,
+  storage?: Storage,
+): void {
+  changeProjectDefaults(projectId, storage, (record) => {
+    record.accounts = { ...record.accounts, [agent]: accountId };
+  });
 }
 
 /** Remembers whether a new session of the project starts in a separate working copy; the
@@ -403,14 +502,25 @@ export function saveProjectWorktree(
   on: boolean,
   storage?: Storage,
 ): void {
+  changeProjectDefaults(projectId, storage, (record) => {
+    if (on) record.worktree = true;
+    else delete record.worktree;
+  });
+}
+
+/** Changes what is remembered for one project, and leaves the rest of it as it is. */
+function changeProjectDefaults(
+  projectId: string,
+  storage: Storage | undefined,
+  change: (record: ProjectDefaults) => void,
+): void {
   if (!projectId) return;
   const target = browserStorage(storage);
   if (!target) return;
   try {
     const map = readDefaultsMap(target);
     const record = { ...(sanitizeProjectDefaults(map[projectId]) ?? {}) };
-    if (on) record.worktree = true;
-    else delete record.worktree;
+    change(record);
     map[projectId] = record as Record<string, unknown>;
     target.setItem(PROJECT_DEFAULTS_STORAGE_KEY, JSON.stringify(map));
   } catch {

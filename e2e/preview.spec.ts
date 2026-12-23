@@ -1482,14 +1482,17 @@ for (const viewport of SIZES) {
     await modelChip.click();
     const models = page.locator('[data-picker="model-picker"]');
     await expect(models).toBeVisible();
+    await models
+      .locator('[data-slot="model-picker-agent"][data-agent="codex"]')
+      .click();
     const long = models
       .locator('[data-slot="model-row"]')
-      .filter({ hasText: "Fake Long" });
+      .filter({ hasText: "GPT-6.2-Astra" });
     await expect(long).toHaveCount(1);
     const note = long.locator('[data-slot="model-row-note"]');
     await expect(note).toHaveAttribute(
       "title",
-      "Our most capable model for complex coding and professional work.",
+      "The generation before, for complex coding and professional work",
     );
     const cut = await note.evaluate((el) => {
       const row = el.closest('[data-slot="model-row"]')!;
@@ -2425,6 +2428,20 @@ test("sessions chips: at 1280 px in English the row fits whole, every label draw
   await expect(row).not.toHaveAttribute("data-compact", "");
   await expect(row).not.toHaveAttribute("data-more-end", "");
   await expect(row.locator('[data-slot="effort-chip-label"]')).toBeVisible();
+});
+
+test("sessions chips: a model its agent does not list any more says so on screen and to screen readers, and axe finds nothing", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("link", { name: /Update shipping rates/ }).click();
+  const chip = page.locator('[data-slot="model-chip"]');
+  await expect(chip).toHaveText("gpt-5-astra Not in the list");
+  await expect(chip).toHaveAccessibleName(
+    "Model: Codex · gpt-5-astra Not in the list",
+  );
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
 });
 
 test("sessions images: the paperclip of an agent that takes no images is reached by Tab, says why on screen and to screen readers, and opens no chooser", async ({

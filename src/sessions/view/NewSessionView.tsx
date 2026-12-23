@@ -15,11 +15,7 @@ import {
 import { useI18n } from "@/data/i18n";
 import { strictStyles } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
-import {
-  modelsCacheKey,
-  type AccountsCacheEntry,
-  type ModelsCacheEntry,
-} from "../store";
+import { modelsCacheKey, type ModelsCacheEntry } from "../store";
 import { AccessPicker } from "./AccessPicker";
 import { AccountPicker } from "./AccountPicker";
 import { Composer, type ComposerAttach } from "./Composer";
@@ -40,7 +36,6 @@ export interface NewSessionViewProps {
   projects: readonly Project[];
   agents: readonly AgentInfo[];
   models: Readonly<Record<string, ModelsCacheEntry>>;
-  accounts: Readonly<Partial<Record<Agent, AccountsCacheEntry>>>;
   isNarrow: boolean;
   creating: boolean;
   actionError?: { id: number; message: string };
@@ -74,7 +69,6 @@ export function NewSessionView({
   projects,
   agents,
   models,
-  accounts,
   isNarrow,
   creating,
   actionError,
@@ -98,13 +92,12 @@ export function NewSessionView({
   const { t, language } = useI18n();
   const {
     newOptions,
-    selectedAccountByAgent,
+    newAccountFor,
     chosenAgentInfo,
     newAccessOffers,
     fallbackNewNonFullAccess,
     effectiveNewAccess,
     newReturnAccess,
-    newSelectedAccountId,
     newAccountsEntry,
     newSelectedAccount,
     newModelState,
@@ -117,16 +110,20 @@ export function NewSessionView({
 
   const requiresAccount = Boolean(chosenAgentInfo?.capabilities.accounts);
   const missingRequiredAccount = requiresAccount && !newSelectedAccount;
+  const project = projects.find((p) => p.id === effectiveProjectId);
   const canSendNew = Boolean(
     !creating &&
-    effectiveProjectId &&
+    project &&
+    !project.missing &&
     chosenAgentInfo?.available &&
     effectiveNewAccess &&
     !missingRequiredAccount &&
     // A separate working copy is made at the commit shown: none shown, nothing to send.
     !(worktree?.offered && worktree.blocked),
   );
-  const showWorktree = Boolean(worktree?.offered && effectiveProjectId);
+  const showWorktree = Boolean(
+    worktree?.offered && project && !project.missing,
+  );
 
   return (
     <section
@@ -225,8 +222,14 @@ export function NewSessionView({
                       </option>
                     )}
                     {projects.map((proj) => (
-                      <option key={proj.id} value={proj.id}>
-                        {proj.name}
+                      <option
+                        key={proj.id}
+                        value={proj.id}
+                        disabled={proj.missing}
+                      >
+                        {proj.missing
+                          ? `${proj.name} · ${t("sessions.folderGone")}`
+                          : proj.name}
                       </option>
                     ))}
                     {canPickFolder && (
@@ -266,8 +269,17 @@ export function NewSessionView({
                     </SelectTrigger>
                     <SelectContent position="popper">
                       {projects.map((proj) => (
-                        <SelectItem key={proj.id} value={proj.id}>
+                        <SelectItem
+                          key={proj.id}
+                          value={proj.id}
+                          disabled={proj.missing}
+                        >
                           {proj.name}
+                          {proj.missing && (
+                            <span className="text-xs text-muted-foreground">
+                              {t("sessions.folderGone")}
+                            </span>
+                          )}
                         </SelectItem>
                       ))}
                       {canPickFolder && (
@@ -282,6 +294,16 @@ export function NewSessionView({
                   </Select>
                 )}
               </div>
+
+              {project?.missing && (
+                <p
+                  role="status"
+                  data-slot="project-folder-gone"
+                  className="text-center text-xs break-words text-warn-foreground"
+                >
+                  {t("sessions.folderGoneHint", { path: project.path })}
+                </p>
+              )}
 
               {showWorktree && worktree && (
                 <NewSessionWorktreeChoice
@@ -311,20 +333,12 @@ export function NewSessionView({
                         allowAgentSwitch={true}
                         isNarrow={isNarrow}
                         disabled={creating}
-                        modelsEntryFor={(agent) => {
-                          const info = agents.find((a) => a.agent === agent);
-                          const acctId = info?.capabilities.accounts
-                            ? selectedAccountByAgent[agent]
-                            : undefined;
-                          return models[modelsCacheKey(agent, acctId)];
-                        }}
-                        accountNameFor={(agent) => {
-                          const acctId = selectedAccountByAgent[agent];
-                          if (!acctId) return undefined;
-                          return accounts[agent]?.accounts.find(
-                            (a) => a.id === acctId,
-                          )?.name;
-                        }}
+                        modelsEntryFor={(agent) =>
+                          models[
+                            modelsCacheKey(agent, newAccountFor(agent)?.id)
+                          ]
+                        }
+                        accountNameFor={(agent) => newAccountFor(agent)?.name}
                         onRequestModels={requestNewSessionModels}
                         onSelect={handleSelectNewModel}
                       />
@@ -358,7 +372,7 @@ export function NewSessionView({
                       {chosenAgentInfo.capabilities.accounts && (
                         <AccountPicker
                           entry={newAccountsEntry}
-                          selectedAccountId={newSelectedAccountId}
+                          selectedAccountId={newSelectedAccount?.id}
                           isNarrow={isNarrow}
                           disabled={creating}
                           onOpen={() => onLoadAccounts(chosenAgentInfo.agent)}

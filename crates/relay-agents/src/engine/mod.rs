@@ -311,6 +311,11 @@ struct Core {
     /// Each paired device's right to act ([`Engine::set_device_rights`]). While none is set no
     /// device may act.
     device_rights: Option<Arc<dyn DeviceRights>>,
+    /// The projects whose folder was not there at the last look ([`Engine::look_for_folders`]).
+    missing_folders: HashSet<String>,
+    /// How many looks have begun, and which of them `missing_folders` is from.
+    folder_looks: u64,
+    folders_seen: u64,
     phone_projects: HashSet<String>,
     /// The threads of projects open to phones, as devices see them ([`phone`]).
     phone_threads: HashMap<String, PhoneThread>,
@@ -411,6 +416,9 @@ impl Core {
             policy,
             accounts,
             device_rights: None,
+            missing_folders: HashSet::new(),
+            folder_looks: 0,
+            folders_seen: 0,
             phone_projects,
             phone_threads: HashMap::new(),
             data_folders: Vec::new(),

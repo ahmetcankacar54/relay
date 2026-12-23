@@ -504,11 +504,35 @@ export function createSyncController({
     return p;
   }
 
+  /**
+   * A project's folder that was not there may be back (a disk plugged in again), and the engine
+   * says so only when asked. Only that mark is taken: everything else has its own operations.
+   */
+  async function lookForFolders(): Promise<void> {
+    if (!view.state.projects.some((project) => project.missing)) return;
+    const gen = syncGen;
+    const answer = await client.call("state.get", {}).catch(() => undefined);
+    // A sync since then, or a page left and opened again, knows better.
+    if (!answer || gen !== syncGen || !run.started) return;
+    const back = new Set(
+      answer.projects.filter((p) => !p.missing).map((p) => p.id),
+    );
+    if (!view.state.projects.some((p) => p.missing && back.has(p.id))) return;
+    setState({
+      ...view.state,
+      projects: view.state.projects.map((project) => {
+        if (!back.has(project.id)) return project;
+        const { missing: _, ...there } = project;
+        return there;
+      }),
+    });
+  }
+
   async function setIncludeArchived(archived: boolean): Promise<void> {
     if (view.state.includeArchived === archived) return;
     setState({ ...view.state, includeArchived: archived });
     await resync();
   }
 
-  return { start, dispose, resync, setIncludeArchived };
+  return { start, dispose, resync, lookForFolders, setIncludeArchived };
 }

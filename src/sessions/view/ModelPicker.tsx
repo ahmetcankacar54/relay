@@ -93,16 +93,16 @@ export function ModelPickerContent({
     ];
   }, [agents, allowAgentSwitch, selectedAgent]);
 
-  // Load models independently for every available displayed agent on open (skipping already-errored entries until Retry).
-  const modelsEntryForRef = useRef(modelsEntryFor);
-  modelsEntryForRef.current = modelsEntryFor;
+  // Load models independently for every available displayed agent that has no list yet, or none
+  // any more once its account is known (an already-errored entry waits for Retry).
+  const lacking = displayedAgents
+    .filter((info) => info.available && !modelsEntryFor(info.agent))
+    .map((info) => info.agent)
+    .join(" ");
   useEffect(() => {
-    for (const info of displayedAgents) {
-      if (info.available && !modelsEntryForRef.current(info.agent)) {
-        onRequestModels(info.agent);
-      }
-    }
-  }, [displayedAgents, onRequestModels]);
+    if (!lacking) return;
+    for (const agent of lacking.split(" ")) onRequestModels(agent as Agent);
+  }, [lacking, onRequestModels]);
 
   // Focus the search field when the picker opens.
   useEffect(() => {
@@ -180,7 +180,7 @@ export function ModelPickerContent({
     }
 
     const matchedSelectedId = isViewingSelectedAgent
-      ? findModelById(viewedModels, selectedModelId)?.model.id
+      ? findModelById(viewedModels, selectedModelId)?.listed.id
       : undefined;
 
     for (const model of filterModels(viewedModels, search)) {
@@ -589,6 +589,7 @@ export function ModelPicker({
     selectedModelId === undefined
       ? t("sessions.default")
       : (resolved.matched?.name ?? selectedModelId);
+  const missingNote = resolved.isMissingModel && t("sessions.modelNotInList");
 
   const trigger = (
     <button
@@ -597,22 +598,22 @@ export function ModelPicker({
       data-slot="model-chip"
       data-agent={selectedAgent}
       data-model-missing={resolved.isMissingModel ? "true" : undefined}
-      aria-label={`${t("sessions.model")}: ${agentLabel(selectedAgent, t)} · ${chipLabel}`}
-      className={cn(
-        pickerChipClass,
-        resolved.isMissingModel && "border-warn/40",
-      )}
+      aria-label={`${t("sessions.model")}: ${agentLabel(selectedAgent, t)} · ${chipLabel}${missingNote ? ` ${missingNote}` : ""}`}
+      className={cn(pickerChipClass, missingNote && "border-warn/40")}
     >
       <ProviderLogo provider={selectedAgent} size="sm" />
       <span className="truncate">{chipLabel}</span>
-      {resolved.isMissingModel && (
-        <Badge
-          variant="warn"
-          data-slot="model-missing-badge"
-          className="h-4 px-1 text-2xs"
-        >
-          {t("sessions.modelNotInList")}
-        </Badge>
+      {missingNote && (
+        <>
+          {/* Two words on screen are two words to whoever says the button's name. */}{" "}
+          <Badge
+            variant="warn"
+            data-slot="model-missing-badge"
+            className="h-4 px-1 text-2xs"
+          >
+            {missingNote}
+          </Badge>
+        </>
       )}
       <ChevronDown
         aria-hidden="true"

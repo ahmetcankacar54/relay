@@ -867,6 +867,7 @@ enum Recorded {
     ),
     Question(String, String, Vec<String>),
     Usage(TurnUsage),
+    DefaultModel(String),
 }
 
 type ApprovalCallback = Box<
@@ -961,6 +962,7 @@ impl Sink for RecordingSink {
                 Recorded::Question(key, prompt, choices)
             }
             ProviderEvent::Usage(usage) => Recorded::Usage(usage),
+            ProviderEvent::DefaultModel(model) => Recorded::DefaultModel(model),
         };
         if let Some(cb) = &self.on_event {
             cb(&rec);
@@ -1100,6 +1102,25 @@ fn streamed_message_and_thought_chunks_split_on_interleaving_and_preserve_text()
             .iter()
             .any(|e| matches!(e, Recorded::NativeId(id) if id.starts_with("agy-sess-")))
     );
+    // The model a new session starts on is the agent's own choice; the list marks it, by the
+    // level that is part of its name.
+    let own: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::DefaultModel(model) => Some(model.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(own, vec!["gemini-4-neon-high"]);
+    let mut models = provider.models(None);
+    assert!(models.iter().all(|m| !m.is_default));
+    provider.mark_default(&mut models, "gemini-4-neon-low");
+    let marked: Vec<(&str, Option<&str>)> = models
+        .iter()
+        .filter(|m| m.is_default)
+        .map(|m| (m.name.as_str(), m.default_effort.as_deref()))
+        .collect();
+    assert_eq!(marked, vec![("Gemini 4 Neon", Some("low"))]);
     assert!(
         events
             .iter()

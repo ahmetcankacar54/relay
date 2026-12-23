@@ -151,6 +151,7 @@ fn samples() -> WireSamples {
         name: "relay".to_string(),
         phone: true,
         created_at: 1_750_000_000_000,
+        missing: false,
     };
     let thread_full = Thread {
         id: "11111111222222223333333344444444".to_string(),
@@ -463,7 +464,10 @@ fn samples() -> WireSamples {
             id: thread_minimal.id.clone(),
         },
         Op::ProjectUpsert {
-            project: project.clone(),
+            project: Project {
+                missing: true,
+                ..project.clone()
+            },
         },
         Op::ProjectRemove {
             id: project.id.clone(),
