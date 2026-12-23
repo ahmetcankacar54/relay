@@ -123,15 +123,21 @@ function isOtherClaudeName(model: Model, id: string): boolean {
   return version === undefined || version === asked.version;
 }
 
+/**
+ * The model of a list that `id` stands for, and `listed`, its entry there. A Claude model found by
+ * its other name goes by the name it was chosen by, which is the one that is sent: a list never
+ * moves a session to another version.
+ */
 export function findModelById(
   models: readonly Model[],
   id: string | undefined,
-): { model: Model; matchedVariant?: ModelVariant } | undefined {
+): { model: Model; listed: Model; matchedVariant?: ModelVariant } | undefined {
   if (!id) return undefined;
   for (const model of models) {
     if (model.id === id) {
       return {
         model,
+        listed: model,
         matchedVariant: model.variants.find((variant) => variant.id === id),
       };
     }
@@ -139,11 +145,17 @@ export function findModelById(
   for (const model of models) {
     const variant = model.variants.find((candidate) => candidate.id === id);
     if (variant) {
-      return { model, matchedVariant: variant };
+      return { model, listed: model, matchedVariant: variant };
     }
   }
-  const model = models.find((candidate) => isOtherClaudeName(candidate, id));
-  return model && { model };
+  const listed = models.find((candidate) => isOtherClaudeName(candidate, id));
+  if (!listed) return undefined;
+  const version = claudeFullName(id)?.version;
+  const name =
+    version && !/\d/.test(listed.name)
+      ? `${listed.name} ${version}`
+      : listed.name;
+  return { model: { ...listed, id, name }, listed };
 }
 
 /**

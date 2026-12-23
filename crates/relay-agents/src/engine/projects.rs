@@ -14,17 +14,23 @@ impl Engine {
     /// Looks which projects' folders are there now and keeps it ([`Project::missing`]). It looks
     /// before it takes the engine's lock: a disk that does not answer holds up only this call.
     pub(super) fn look_for_folders(&self) -> Result<(), EngineError> {
-        let projects = self
-            .lock_core()
-            .store()?
-            .projects()
-            .map_err(map_store_err)?;
+        let (projects, look) = {
+            let mut core = self.lock_core();
+            core.folder_looks += 1;
+            let projects = core.store()?.projects().map_err(map_store_err)?;
+            (projects, core.folder_looks)
+        };
         let missing = projects
             .into_iter()
             .filter(|project| !Path::new(&project.path).is_dir())
             .map(|project| project.id)
             .collect();
-        self.lock_core().missing_folders = missing;
+        let mut core = self.lock_core();
+        // One that began later and ended first saw the folders as they are now.
+        if look > core.folders_seen {
+            core.folders_seen = look;
+            core.missing_folders = missing;
+        }
         Ok(())
     }
 

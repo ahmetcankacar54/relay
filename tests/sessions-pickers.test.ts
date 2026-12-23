@@ -1883,7 +1883,7 @@ test("offered efforts: the model's own, the marked default's, or with none marke
 
 test("a Claude model is found by either of its names, the short one only for the version its label says", () => {
   const found = (models: Model[], id: string) =>
-    findModelById(models, id)?.model.id;
+    findModelById(models, id)?.listed.id;
   // Without an account the short names, and no versions; with one, Fable by its full name.
   const early = modelsFor("claude");
   const own = modelsFor("claude", "acc-1");
@@ -1896,6 +1896,34 @@ test("a Claude model is found by either of its names, the short one only for the
   assert.equal(found(own, "claude-fable-5-1"), undefined);
   assert.equal(found(own, "opusplan"), undefined);
   assert.equal(found(modelsFor("codex"), "gpt-6.3"), undefined);
+
+  // Found by the other name, it is still sent as it was chosen: a list that says no version (the
+  // account was busy) never moves a session to another one. It is shown with its version, too.
+  const sent = (models: Model[], selectedModelId: string) =>
+    resolveTurnOptions({
+      modelsEntry: { status: "ready", models },
+      selectedModelId,
+      selectedEffort: "high",
+      access: "edit",
+    });
+  for (const [models, id] of [
+    [early, "claude-opus-4-8"],
+    [early, "claude-fable-5-2"],
+    [own, "claude-opus-5-5"],
+    [own, "fable"],
+  ] as const) {
+    assert.deepEqual(sent(models, id), {
+      model: id,
+      effort: "high",
+      access: "edit",
+    });
+  }
+  const shown = (models: Model[], id: string) =>
+    findModelById(models, id)?.model.name;
+  assert.equal(shown(early, "claude-opus-4-8"), "Opus 4.8");
+  assert.equal(shown(own, "claude-opus-5-5"), "Opus 5.5");
+  assert.equal(shown(own, "fable"), "Fable 5.2");
+  assert.equal(shown(early, "opus"), "Opus");
 });
 
 test("every effort an agent offers in the sample lists has a name in every language", () => {
@@ -1979,9 +2007,24 @@ test("a model and an effort chosen before the account stay chosen when the accou
     await page.pickAccount("acc-personal");
     assert.match(textOf(page.slot("model-chip")), /^\s*Fable 5\.2\s*$/);
     assert.match(textOf(page.slot("effort-chip")), /High/);
+    // Its row in the account's list is the chosen one, and another effort leaves the model alone.
+    await page.press(page.slot("model-chip"));
+    assert.equal(
+      attr(
+        page.slot("model-row", (n) => attr(n, "aria-selected") === "true"),
+        "data-model-id",
+      ),
+      "claude-fable-5-2",
+    );
+    await page.press(page.slot("model-chip"));
+    await page.press(page.slot("effort-chip"));
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "max"),
+    );
     await page.send("Hello");
-    assert.equal(script.sentMessages[0].options?.model, "claude-fable-5-2");
-    assert.equal(script.sentMessages[0].options?.effort, "high");
+    assert.equal(script.createdThreads[0].model, "fable");
+    assert.equal(script.sentMessages[0].options?.model, "fable");
+    assert.equal(script.sentMessages[0].options?.effort, "max");
   } finally {
     await page.unmount();
   }

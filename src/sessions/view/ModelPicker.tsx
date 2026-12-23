@@ -180,7 +180,7 @@ export function ModelPickerContent({
     }
 
     const matchedSelectedId = isViewingSelectedAgent
-      ? findModelById(viewedModels, selectedModelId)?.model.id
+      ? findModelById(viewedModels, selectedModelId)?.listed.id
       : undefined;
 
     for (const model of filterModels(viewedModels, search)) {
