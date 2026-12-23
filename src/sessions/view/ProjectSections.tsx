@@ -24,6 +24,17 @@ import type { ListView } from "./useListView";
 export const projectRowKey = (projectId: string) => `project:${projectId}`;
 export const moreRowKey = (projectId: string) => `more:${projectId}`;
 
+/** A project's buttons show at the end of its line while the pointer is on it or they are used, and
+ * always on a touch screen. Then the line leaves them their room, and, but for a touch screen, what
+ * stands there at rest gives way. */
+const ROOM: Record<number, string> = {
+  0: "",
+  1: "group-hover/project:pr-8 group-has-[[data-slot=project-actions]_:is(:focus-visible,[data-state=open])]/project:pr-8 [@media(hover:none)]:pr-11!",
+  2: "group-hover/project:pr-14.5 group-has-[[data-slot=project-actions]_:is(:focus-visible,[data-state=open])]/project:pr-14.5 [@media(hover:none)]:pr-20!",
+};
+const AT_REST_ONLY =
+  "group-hover/project:hidden group-has-[[data-slot=project-actions]_:is(:focus-visible,[data-state=open])]/project:hidden [@media(hover:none)]:flex!";
+
 const ROW =
   "flex w-full min-w-0 items-center rounded-sm pr-2 text-left outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
@@ -130,10 +141,14 @@ function ProjectGroup({
   const line = roomy ? "min-h-11 text-xs" : "h-7 text-sm";
   const mark = hiddenMark(hidden);
   const empty = threads.length === 0 && !group.elsewhere && !closed;
+  const hasMenu = canRemove || (canContinue && !project.missing);
+  const buttons = (project.missing ? 0 : 1) + (hasMenu ? 1 : 0);
 
   const name = (
     <>
-      <span className="min-w-0 truncate font-medium">{project.name}</span>
+      <span data-slot="project-name" className="min-w-0 truncate font-medium">
+        {project.name}
+      </span>
       {showPhoneMark && project.phone && (
         <span
           data-slot="project-phone-mark"
@@ -144,8 +159,12 @@ function ProjectGroup({
           <span className="sr-only">{t("sessions.openToPhones")}</span>
         </span>
       )}
-      {/* The buttons take this place while they show. */}
-      <span className="ml-auto flex shrink-0 items-center gap-2 pl-2 text-2xs text-muted-foreground group-hover/project:invisible group-has-[[data-slot=project-actions]_:is(:focus-visible,[data-state=open])]/project:invisible [@media(hover:none)]:visible!">
+      <span
+        className={cn(
+          "ml-auto flex shrink-0 items-center gap-2 pl-2 text-2xs text-muted-foreground",
+          buttons > 0 && AT_REST_ONLY,
+        )}
+      >
         {project.missing && (
           <span data-slot="project-folder-gone">
             {t("sessions.folderGone")}
@@ -181,7 +200,14 @@ function ProjectGroup({
           }
         >
           {narrowed ? (
-            <span className={cn(ROW, line, "pl-6 hover:bg-transparent")}>
+            <span
+              className={cn(
+                ROW,
+                line,
+                ROOM[buttons],
+                "pl-6 hover:bg-transparent",
+              )}
+            >
               {name}
             </span>
           ) : (
@@ -204,15 +230,7 @@ function ProjectGroup({
                 else if (closed) view.setClosed(project.id, false);
                 else if (shown[0]) focusRow(shown[0].id);
               }}
-              className={cn(
-                ROW,
-                line,
-                "gap-1.5 pl-1",
-                // On a touch screen the buttons are always there, beside what stands at the end.
-                canRemove || (canContinue && !project.missing)
-                  ? "[@media(hover:none)]:pr-18"
-                  : "[@media(hover:none)]:pr-11",
-              )}
+              className={cn(ROW, line, ROOM[buttons], "gap-1.5 pl-1")}
             >
               <ChevronRight
                 aria-hidden="true"

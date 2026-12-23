@@ -127,3 +127,30 @@ export interface DemoState {
   /** The thread a subscriber has in view (`thread.focus`); forgotten when the last one ends. */
   focused: string | null;
 }
+
+/** A turn of `thread` that only waits for Stop: what a sample session shown at work has. */
+export function parkTurn(
+  s: DemoState,
+  thread: Thread,
+  finishTurn: (threadId: string, token: number, end: TurnEnd) => void,
+): ActiveTurn {
+  s.nextToken += 1;
+  const active: ActiveTurn = {
+    token: s.nextToken,
+    threadId: thread.id,
+    turn: thread.turn,
+    messageId: "",
+    startedAt: thread.updatedAt,
+    stopped: false,
+    timers: new Set(),
+    stopWaiters: new Set(),
+    itemIds: [],
+    pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+  };
+  active.stopWaiters.add(() =>
+    finishTurn(thread.id, active.token, { kind: "interrupted" }),
+  );
+  s.running.set(thread.id, active);
+  return active;
+}

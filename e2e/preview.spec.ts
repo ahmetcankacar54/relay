@@ -968,6 +968,24 @@ test("sessions list: the filter narrows it to an agent and a state, says so abov
   await expect(page.locator('[data-slot="project-toggle"]')).toHaveCount(2);
 });
 
+test("sessions list: ⌘] opens what a search lists, an archived session among it", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await searchStress(page, false);
+  const list = page.locator('[data-slot="thread-list"]');
+  await list.locator('[data-slot="thread-search"]').fill("needle search 60");
+  // The engine is asked 250 ms after the last key; the page clock is fixed.
+  await page.clock.runFor(300);
+  await expect(list.locator('[data-slot="thread-row"]')).toHaveText([
+    /Needle search 60.*Archived/,
+  ]);
+  await page.keyboard.press("Control+]");
+  await expect(page.locator('[data-slot="thread-header"] h2')).toHaveText(
+    "Needle search 60",
+  );
+});
+
 /**
  * Sends `search stress` in the pinned sample thread: sixty sessions holding "needle" (one pinned,
  * unread and waiting for approval, one with a title of 300 characters, one archived), each with a
@@ -1157,6 +1175,24 @@ for (const viewport of [
       .locator('a, [data-slot="project-toggle"], [data-slot="project-more"]')
       .evaluateAll((lines) => lines.map((line) => line.clientHeight));
     expect(new Set(tall)).toEqual(new Set([narrow ? 44 : 28]));
+
+    // Under the pointer the project's buttons take the place at the end of its line, never of
+    // its name.
+    if (!narrow) {
+      const long = group("client-portal");
+      await long.locator('[data-slot="project-toggle"]').hover();
+      const [name, buttons] = [
+        await long.locator('[data-slot="project-name"]').boundingBox(),
+        await long.locator('[data-slot="project-actions"]').boundingBox(),
+      ];
+      expect(name!.x + name!.width).toBeLessThanOrEqual(buttons!.x);
+    }
+
+    // A session shown at work can be stopped, as any other.
+    await group("client-portal").getByRole("link").first().click();
+    await page.locator('[data-slot="composer-stop"]').click();
+    await expect(page.locator('[data-slot="composer-stop"]')).toHaveCount(0);
+    await openList();
 
     // Closed, a project says how many it holds and what is most telling; opened again it is
     // folded as before.

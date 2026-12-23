@@ -43,12 +43,20 @@ import { useRowActions } from "./useRowActions";
 const RELATIVE_TICK_MS = 30_000;
 const AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
 
+/** Whether nothing on the page has the focus: what had it is gone. */
+function focusIsLost(): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  return !active || active === document.body || active.isConnected === false;
+}
+
 /** The session whose row has the focus, as the page is drawn now. */
 function focusedRowId(): string | undefined {
   if (typeof document === "undefined") return undefined;
-  const { slot, threadId } =
-    (document.activeElement as HTMLElement | null)?.dataset ?? {};
-  return slot === "thread-row" ? threadId : undefined;
+  const focused = document.activeElement;
+  return focused?.getAttribute?.("data-slot") === "thread-row"
+    ? (focused.getAttribute("data-thread-id") ?? undefined)
+    : undefined;
 }
 
 export interface ThreadListProps {
@@ -238,14 +246,18 @@ export function ThreadList({
     found.search.status !== "error";
 
   // A session that starts or stops waiting moves to another section, and its row is drawn anew:
-  // the focus it had goes along.
+  // the focus it had goes along, or to its project where that does not list it.
   const focusedRef = useRef<string>(undefined);
   focusedRef.current = focusedRowId();
   useLayoutEffect(() => {
     const id = focusedRef.current;
-    if (id === undefined || focusedRowId() === id) return;
-    rowRefs.current.get(id)?.focus({ preventScroll: true });
-  }, [arranged]);
+    if (id === undefined || !focusIsLost()) return;
+    const thread = listThreads.find((candidate) => candidate.id === id);
+    const row =
+      rowRefs.current.get(id) ??
+      (thread && rowRefs.current.get(projectRowKey(thread.projectId)));
+    row?.focus({ preventScroll: true });
+  }, [arranged, listThreads]);
 
   // Focus given back to a row after its menu or dialog: to the row itself, or, once it is gone
   // (removed, archived out of the list), to the row that took its place, else the search field.
@@ -284,12 +296,7 @@ export function ThreadList({
     followRef.current = undefined;
     // The row went away after focus came back to it (its removal arrived later): the focus,
     // left on nothing, moves to the row that took its place.
-    if (Date.now() - follow.at > 5000 || typeof document === "undefined")
-      return;
-    const active = document.activeElement;
-    if (active && active !== document.body && active.isConnected !== false) {
-      return;
-    }
+    if (Date.now() - follow.at > 5000 || !focusIsLost()) return;
     focusNear(follow.id, follow.order);
   }, [rowKeys]);
 

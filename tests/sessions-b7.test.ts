@@ -23,7 +23,7 @@ import { saveProjectDefaults } from "../src/sessions/lib/pickers";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
 import type { RelayAPI, SessionAccess } from "../shared/types";
 import { find, textOf, type Fake } from "./fake-dom";
-import { i18nValue, testT } from "./i18n";
+import { i18nValue } from "./i18n";
 import {
   attr,
   collect,

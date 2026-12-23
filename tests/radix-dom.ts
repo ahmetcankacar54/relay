@@ -147,9 +147,14 @@ export function mountRadixDom(
     return collect(body).filter((n) => n.tagName === lower);
   };
   doc.createDocumentFragment = () => enhance(createElementOrig("#fragment"));
+  /** As in a browser, an element that is taken off the page has the focus no more. */
+  const focusedEl = () =>
+    activeEl && (body.contains as (n: Fake) => boolean)(activeEl)
+      ? activeEl
+      : null;
   Object.defineProperty(doc, "activeElement", {
     configurable: true,
-    get: () => activeEl ?? body,
+    get: () => focusedEl() ?? body,
   });
   doc.contains = (other: Fake | null) =>
     (body.contains as (n: Fake | null) => boolean)(other);
@@ -331,7 +336,7 @@ export function mountRadixDom(
     dispatch,
     pressKey,
     /** The element that has focus, or null (where `document.activeElement` would say body). */
-    activeElement: () => activeEl,
+    activeElement: focusedEl,
     uninstall() {
       for (const [key, value] of Object.entries(prevGlobal)) {
         if (value === undefined) Reflect.deleteProperty(globalThis, key);

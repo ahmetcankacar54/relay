@@ -3,7 +3,7 @@
 
 import type { Agent, Project, Thread } from "../../../shared/sessions";
 
-const NAMES = ["client-portal", "api", "old-demo"];
+const NAMES = ["client-portal-and-shared-components", "api", "old-demo"];
 const TITLES = [
   "Tidy the release notes",
   "Fix the flaky login test",

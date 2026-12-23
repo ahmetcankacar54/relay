@@ -22,6 +22,7 @@ import {
 import {
   clone,
   newId,
+  parkTurn,
   type ActiveTurn,
   type DemoState,
   type TurnEnd,
@@ -475,6 +476,7 @@ export function createDemoScript(
           threads.set(thread.id, thread);
           itemsByThread.set(thread.id, []);
           queuedByThread.set(thread.id, []);
+          if (thread.state === "running") parkTurn(s, thread, finishTurn);
           emit({ op: "thread-upsert", thread: clone(thread) });
         }
       } else if (/^long \d+$/.test(line)) {
