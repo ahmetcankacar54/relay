@@ -42,8 +42,9 @@ export function summaryOf(changes: Changes): ChangesSummary {
 
 export interface SummaryReader {
   ask(threadId: string, how: SummaryAsk): void;
-  /** A whole answer just said it: the next paced read counts from now. */
-  known(threadId: string): void;
+  /** The panel's read of the whole begins: what this returns takes its answer, which the header says
+   * in short. The next paced read counts from then. */
+  whole(threadId: string): (changes: Changes) => void;
   /** An answer on its way is of a folder that changed meanwhile, or of a thread that is gone. */
   drop(threadId: string): void;
   dispose(): void;
@@ -62,8 +63,12 @@ export function createSummaryReader({
   /** Nothing: the folder could not be read. */
   put: (threadId: string, summary: ChangesSummary | undefined) => void;
 }): SummaryReader {
-  /** One read per thread at a time; its token tells its answer from one that was dropped. */
-  const running = new Map<string, object>();
+  /** Reads are numbered as they begin, the panel's too. */
+  let begun = 0;
+  /** The read whose answer the header says: one begun before it that answers later is not put. */
+  const said = new Map<string, number>();
+  /** One read per thread at a time; its number tells its answer from one that was dropped. */
+  const running = new Map<string, number>();
   /** Asked for again while one ran: that one may have missed the last edit. */
   const again = new Map<string, SummaryAsk>();
   const readAt = new Map<string, number>();
@@ -75,15 +80,27 @@ export function createSummaryReader({
     timer = undefined;
   }
 
+  /** Whether it was put: false for an answer that a later read overtook. */
+  function say(
+    threadId: string,
+    number: number,
+    summary: ChangesSummary | undefined,
+  ): boolean {
+    if (number < (said.get(threadId) ?? 0)) return false;
+    said.set(threadId, number);
+    put(threadId, summary);
+    return true;
+  }
+
   function read(threadId: string): void {
     if (!wanted(threadId)) return;
-    const token = {};
-    running.set(threadId, token);
+    const number = (begun += 1);
+    running.set(threadId, number);
     readAt.set(threadId, clock.now());
     const done = (summary?: ChangesSummary) => {
-      if (running.get(threadId) !== token) return;
+      if (running.get(threadId) !== number) return;
       running.delete(threadId);
-      put(threadId, summary);
+      say(threadId, number, summary);
       const how = again.get(threadId);
       again.delete(threadId);
       if (how) ask(threadId, how);
@@ -123,8 +140,12 @@ export function createSummaryReader({
 
   return {
     ask,
-    known(threadId) {
-      readAt.set(threadId, clock.now());
+    whole(threadId) {
+      const number = (begun += 1);
+      return (changes) => {
+        if (say(threadId, number, summaryOf(changes)))
+          readAt.set(threadId, clock.now());
+      };
     },
     drop(threadId) {
       running.delete(threadId);

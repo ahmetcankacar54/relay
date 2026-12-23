@@ -255,6 +255,44 @@ test("with the panel open its whole answer says it, and nothing is read twice", 
   assert.equal(run.calls().at(-1), "changes.summary t1");
 });
 
+test("of two reads on their way the header says the one begun later, whichever answers last", async () => {
+  // The panel opens while the header's own read runs: its whole answer is the newer one.
+  const opening = setup();
+  opening.open("t1");
+  opening.advance(SUMMARY_DELAY_MS);
+  opening.changes.setOpen("t1", true);
+  assert.deepEqual(opening.calls(), ["changes.summary t1", "changes.get t1"]);
+  const newer = whole({ branch: "relay/new" });
+  await opening.asked[1].answer(newer);
+  await opening.asked[0].answer(summary({ added: 99 }));
+  assert.deepEqual(opening.known(), summaryOf(newer));
+
+  // An older one that fails takes nothing away.
+  const failing = setup();
+  failing.open("t1");
+  failing.advance(SUMMARY_DELAY_MS);
+  failing.changes.setOpen("t1", true);
+  await failing.asked[1].answer(newer);
+  await failing.asked[0].fail();
+  assert.deepEqual(failing.known(), summaryOf(newer));
+
+  // The panel closes while its read runs: the header's own is the newer one now.
+  const closing = setup();
+  closing.open("t1");
+  closing.changes.setOpen("t1", true);
+  closing.changes.setOpen("t1", false);
+  closing.advance(SUMMARY_DELAY_MS);
+  assert.deepEqual(closing.calls(), ["changes.get t1", "changes.summary t1"]);
+  await closing.asked[1].answer(summary({ branch: "relay/new", added: 9 }));
+  await closing.asked[0].answer(whole());
+  assert.deepEqual(closing.known(), summary({ branch: "relay/new", added: 9 }));
+  assert.equal(closing.state().changes.t1.status, "ready", "the panel has it");
+  // It says nothing of when the header was last read.
+  closing.advance(SUMMARY_REFRESH_MS);
+  closing.changes.lookedAt();
+  assert.equal(closing.asked.length, 3);
+});
+
 test("a restore or a commit takes the counts away at once, keeps the branch, and an answer from before it is dropped", async () => {
   const run = setup();
   run.open("t1");

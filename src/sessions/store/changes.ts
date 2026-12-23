@@ -14,7 +14,7 @@ import type { SessionsClient } from "../client/types";
 import { reanchorThreadComments } from "../lib/comment-store";
 import { isActiveThreadState } from "../lib/threads";
 import { worktreeDeleted } from "../lib/worktree";
-import { createSummaryReader, summaryOf } from "./summary";
+import { createSummaryReader } from "./summary";
 
 export type ChangesStatus = "idle" | "loading" | "ready" | "failed";
 
@@ -185,6 +185,7 @@ export function createChangesController<S extends ChangesSlice>({
     const generation = generations.get(threadId) ?? 0;
     const startedIn = epoch;
     lastStart.set(threadId, clock.now());
+    const tellHeader = summary.whole(threadId);
     const previous = getState().changes[threadId];
     putEntry(threadId, {
       ...(previous?.result
@@ -208,8 +209,7 @@ export function createChangesController<S extends ChangesSlice>({
             result,
             fetchedAt: clock.now(),
           });
-          summary.known(threadId);
-          putSummary(threadId, summaryOf(result));
+          tellHeader(result);
           followUp(threadId);
         }
         return result;

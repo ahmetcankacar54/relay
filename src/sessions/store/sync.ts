@@ -28,8 +28,8 @@ import type { SessionsState } from "./store";
 
 /**
  * `state` without what it keeps for threads not in `known` (a fresh snapshot's, and the open
- * thread): their Changes, the open Changes panels, the messages being sent and the answers known
- * not passed on.
+ * thread): their Changes, what their headers say of them, the open Changes panels, the messages
+ * being sent and the answers known not passed on.
  */
 export function keepKnownThreads(
   state: SessionsState,
@@ -47,6 +47,7 @@ export function keepKnownThreads(
     ...state,
     changes: keep(state.changes),
     changesOpen: keep(state.changesOpen),
+    summaries: keep(state.summaries),
     pending: keep(state.pending),
     // `threadId:itemId`; the engine's thread ids hold no colon.
     notPassedOn: keep(state.notPassedOn, (key) => key.split(":")[0]),
@@ -389,9 +390,13 @@ export function createSyncController({
       // came. The open thread stays when the engine answered it (an archived one, say).
       const known = new Set(stateRes.threads.map((thread) => thread.id));
       if (nextOpenThread) known.add(nextOpenThread.id);
-      for (const id of Object.keys(view.state.changes)) {
-        if (!known.has(id)) changes.forget(id);
-      }
+      // The thread that was open too: a read of its folder may still be on its way.
+      const held = new Set([
+        ...Object.keys(view.state.changes),
+        ...Object.keys(view.state.summaries),
+        ...(targetThreadId ? [targetThreadId] : []),
+      ]);
+      for (const id of held) if (!known.has(id)) changes.forget(id);
       if (view.state.openThread && !nextOpenThread) images.clear();
 
       const beforeSync = view.state;

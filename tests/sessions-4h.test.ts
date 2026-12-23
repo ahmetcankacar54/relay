@@ -17,7 +17,10 @@ import { tFor } from "../shared/i18n/translate";
 import "../shared/i18n/catalogs/all";
 import { I18nContext } from "../src/data/i18n";
 import { createDemoClient } from "../src/sessions/client/demo";
-import { DEMO_COMMIT_THREAD } from "../src/sessions/client/demo-commit";
+import {
+  DEMO_COMMIT_THREAD,
+  DEMO_DETACHED_THREAD,
+} from "../src/sessions/client/demo-commit";
 import { DEMO_WORKTREE_THREAD } from "../src/sessions/client/demo-worktree";
 import {
   SessionsError,
@@ -437,6 +440,23 @@ const rejectsWith =
     if (code) assert.equal(error.code, code);
     return true;
   };
+
+test("the demo's detached session has no branch, before the commit dialog is opened and after", async () => {
+  const demo = createDemoClient({ stepMs: 0 });
+  try {
+    const threadId = DEMO_DETACHED_THREAD;
+    const branch = async (id: string) =>
+      (await demo.call("changes.summary", { threadId: id })).branch;
+    assert.equal(await branch(threadId), undefined);
+    const { preview } = await demo.call("commit.preview", { threadId });
+    assert.equal(preview.branch, undefined);
+    assert.ok(!preview.defaultBranch);
+    assert.equal(await branch(threadId), undefined);
+    assert.equal(await branch(DEMO_COMMIT_THREAD), "main");
+  } finally {
+    demo.shutdown();
+  }
+});
 
 test("the demo's commit thread lists a file of every kind, and Changes say the same files", async () => {
   const demo = createDemoClient({ stepMs: 0 });

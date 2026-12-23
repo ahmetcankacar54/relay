@@ -3,6 +3,7 @@ import test from "node:test";
 import { act, createElement } from "react";
 import type {
   AccessMode,
+  ChangesSummary,
   AgentInfo,
   Project,
   SessionsMethods,
@@ -128,6 +129,8 @@ function scriptedClient(
     modelsGate: undefined as Promise<void> | undefined,
   };
   const threads = config.threads ?? [];
+  /** The `changes.summary` calls that wait for their answer. */
+  const summaries: ((summary: ChangesSummary) => void)[] = [];
   const client: SessionsClient = {
     async call<M extends keyof SessionsMethods>(
       method: M,
@@ -167,6 +170,10 @@ function scriptedClient(
             cursor: { epoch: "e1", seq },
           } as SessionsMethods[M]["result"];
         }
+        case "changes.summary":
+          return new Promise<ChangesSummary>((resolve) => {
+            summaries.push(resolve);
+          }) as Promise<SessionsMethods[M]["result"]>;
         case "models.get": {
           const id = `${state.cli}-model`;
           if (state.modelsGate) await state.modelsGate;
@@ -199,6 +206,8 @@ function scriptedClient(
     client,
     calls,
     state,
+    threads,
+    summaries,
     /** The engine's `agents-changed`, in one batch `count` times. */
     agentsChanged(count = 1) {
       const batch = Array.from({ length: count }, () => {
@@ -498,6 +507,49 @@ test("agents-changed reads the agents again and replaces them, keeping the open 
       store.getSnapshot().agents[0].capabilities.access.map((o) => o.mode),
       ["read", "ask"],
     );
+  } finally {
+    store.dispose();
+  }
+});
+
+test("a session that went in a gap takes along what its header said, and an answer still on its way", async () => {
+  const said: ChangesSummary = {
+    repository: true,
+    branch: "main",
+    files: 1,
+    untracked: 0,
+    added: 2,
+    removed: 0,
+    truncated: false,
+  };
+  const script = scriptedClient({
+    threads: [makeThread("t1"), makeThread("t2"), makeThread("t3")],
+  });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  try {
+    const reads = async (count: number) => {
+      for (let i = 0; i < 100 && script.summaries.length < count; i++)
+        await new Promise((r) => setTimeout(r, 10));
+      assert.equal(script.summaries.length, count);
+    };
+    await store.openThread("t1");
+    await reads(1);
+    script.summaries[0](said);
+    await store.openThread("t2");
+    await reads(2);
+    const { summaries } = store.getSnapshot();
+    assert.deepEqual(summaries, { t1: said });
+
+    // Both are gone, t2 while it is open and its folder is being read; no removal ever came.
+    script.threads.splice(0, 2);
+    script.gap();
+    for (let i = 0; i < 100 && store.getSnapshot().threads.length > 1; i++)
+      await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(store.getSnapshot().summaries, {});
+    script.summaries[1](said);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(store.getSnapshot().summaries, {});
   } finally {
     store.dispose();
   }
