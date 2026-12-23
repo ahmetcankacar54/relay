@@ -5,7 +5,9 @@ use std::process::Command;
 #[cfg(unix)]
 use std::time::Duration;
 
-use relay_agents::changes::{self, ChangeStatus, ChangedFile, Changes, MAX_DIFF, MAX_FILES};
+use relay_agents::changes::{
+    self, ChangeStatus, ChangedFile, Changes, ChangesSummary, MAX_DIFF, MAX_FILES,
+};
 use relay_agents::env::Env;
 use tempfile::TempDir;
 
@@ -117,6 +119,10 @@ fn file<'a>(changes: &'a Changes, path: &str) -> &'a ChangedFile {
         .unwrap_or_else(|| panic!("{path} not listed in {:#?}", changes.files))
 }
 
+fn summary(folder: &Path) -> ChangesSummary {
+    changes::read_summary(folder, &env())
+}
+
 fn not_repository() -> Changes {
     Changes::default()
 }
@@ -198,6 +204,92 @@ fn each_kind_of_change_is_listed_with_its_status_and_counts() {
         !changes.diff.contains("never"),
         "an untracked file was read"
     );
+}
+
+#[test]
+fn a_summary_names_the_branch_and_counts_what_the_list_counts() {
+    let s = Scratch::new();
+    let repo = s.repo(
+        "app",
+        &[
+            ("edit.txt", b"one\ntwo\n"),
+            ("gone.txt", b"a\nb\nc\n"),
+            ("logo.png", b"\0\x01"),
+        ],
+    );
+    let clean = summary(&repo);
+    assert_eq!(
+        clean,
+        ChangesSummary {
+            repository: true,
+            branch: Some("main".to_owned()),
+            ..ChangesSummary::default()
+        }
+    );
+
+    write(&repo.join("edit.txt"), b"one\n2\nthree\n");
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+    write(&repo.join("logo.png"), b"\0\x02");
+    // New, staged or not: only what git tracks has its lines counted.
+    write(&repo.join("staged.txt"), b"x\n");
+    s.git(&repo, &["add", "staged.txt"]);
+    write(&repo.join("new.txt"), b"many\nlines\nhere\n");
+    write(&repo.join("folder/a.txt"), b"a\n");
+    write(&repo.join("folder/b.txt"), b"b\n");
+    s.git(&repo, &["checkout", "-q", "-b", "fix/header"]);
+    let found = summary(&repo);
+    assert_eq!(
+        found,
+        ChangesSummary {
+            repository: true,
+            branch: Some("fix/header".to_owned()),
+            files: 4,
+            untracked: 3,
+            added: 3,
+            removed: 4,
+            truncated: false,
+        }
+    );
+    // The panel's answer says the same branch and the same files.
+    let whole = read(&repo);
+    assert_eq!(whole.branch.as_deref(), Some("fix/header"));
+    assert_eq!(whole.files.len() as u32, found.files + found.untracked);
+
+    // No branch is checked out: none is named.
+    s.git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(summary(&repo).branch, None);
+    assert_eq!(read(&repo).branch, None);
+    assert_eq!(summary(&repo).files, 4);
+}
+
+#[test]
+fn a_summary_of_a_repository_without_a_commit_names_its_branch() {
+    let s = Scratch::new();
+    let repo = s.path("fresh");
+    s.git(&repo, &["init", "-q"]);
+    write(&repo.join("a.txt"), b"one\ntwo\n");
+    s.git(&repo, &["add", "a.txt"]);
+    assert_eq!(
+        summary(&repo),
+        ChangesSummary {
+            repository: true,
+            branch: Some("main".to_owned()),
+            files: 1,
+            added: 2,
+            ..ChangesSummary::default()
+        }
+    );
+}
+
+#[test]
+fn a_folder_that_is_not_read_has_no_summary() {
+    let s = Scratch::new();
+    assert_eq!(summary(&s.path("plain")), ChangesSummary::default());
+    let repo = s.repo("filtered", &[("a.txt", b"one\n")]);
+    write(&repo.join("a.txt"), b"two\n");
+    configure(&repo, "[filter \"x\"]\n\tclean = touch ran");
+    assert_eq!(read(&repo), hidden());
+    assert_eq!(summary(&repo), ChangesSummary::default());
 }
 
 #[test]

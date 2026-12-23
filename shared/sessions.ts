@@ -536,10 +536,28 @@ export interface Changes {
   repository: boolean;
   /** Its own configuration names something git would run, or could not be checked: nothing was read. */
   hidden: boolean;
+  /** The branch checked out in the folder; absent when `HEAD` is detached or nothing was read. */
+  branch?: string;
   files: ChangedFile[];
   /** Unified diff against `HEAD` (or of the work tree when there is no `HEAD`). */
   diff: string;
   /** A cap or the time limit cut something. */
+  truncated: boolean;
+}
+
+/** How much changed in a thread's folder since its last commit, and on which branch. */
+export interface ChangesSummary {
+  /** The folder is itself a git repository, and was read. */
+  repository: boolean;
+  /** As `Changes.branch`. */
+  branch?: string;
+  /** Changed files git tracks. */
+  files: number;
+  /** New files git does not track yet: never opened, so their lines are not counted. */
+  untracked: number;
+  added: number;
+  removed: number;
+  /** A cap or the time limit cut something: there is more than this says. */
   truncated: boolean;
 }
 
@@ -752,6 +770,11 @@ export interface SessionsMethods {
   "changes.get": {
     params: { threadId: string };
     result: Changes;
+  };
+  /** What the thread's header says of it: no file and no line of the diff is sent. */
+  "changes.summary": {
+    params: { threadId: string };
+    result: ChangesSummary;
   };
   /** The conversations the agents keep for a project's folder, newest first; desktop only.
    * An agent that could not be read is named in `failed` and the rest still answer. */

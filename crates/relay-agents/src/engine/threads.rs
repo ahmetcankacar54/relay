@@ -303,11 +303,11 @@ impl Engine {
     }
 
     /// Fences an answer built outside the engine's lock (`search`, `attachment.get`,
-    /// `changes.get`): after the work and before the answer goes out, a device asks again whether
-    /// it keeps its right to act and which of `thread_ids` it may still see. One that lost its
-    /// right is refused ([`super::DEVICE_GONE_TEXT`]); a thread it may no longer see is left out
-    /// of the answer, which then says what it says of a thread that does not exist. The desktop
-    /// keeps every one.
+    /// `changes.get`, `changes.summary`): after the work and before the answer goes out, a device
+    /// asks again whether it keeps its right to act and which of `thread_ids` it may still see.
+    /// One that lost its right is refused ([`super::DEVICE_GONE_TEXT`]); a thread it may no longer
+    /// see is left out of the answer, which then says what it says of a thread that does not
+    /// exist. The desktop keeps every one.
     pub(crate) fn fence_answer<'a>(
         &self,
         caller: &Caller,

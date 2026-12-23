@@ -500,7 +500,7 @@ fn cases(w: &World, method: &str, thread: &str) -> Vec<(Value, Expect)> {
             Expect::Forbidden,
         ),
         "limits.get" => one(json!({ "refresh": true }), Expect::Answers),
-        "changes.get" => one(json!({ "threadId": thread }), Expect::NotFound),
+        "changes.get" | "changes.summary" => one(json!({ "threadId": thread }), Expect::NotFound),
         // Working copies are the desktop's alone: a device is refused before anything is looked
         // at, a thread it may see or not.
         "worktree.base" => one(json!({ "projectId": project }), Expect::Forbidden),
@@ -1515,6 +1515,7 @@ fn search_an_image_and_changes_ask_again_before_their_answer_goes_out() {
         ("search", json!({ "query": "needle" })),
         ("attachment.get", json!({ "id": image })),
         ("changes.get", json!({ "threadId": thread })),
+        ("changes.summary", json!({ "threadId": thread })),
     ];
     let found = |answer: &Value| {
         answer["threads"]

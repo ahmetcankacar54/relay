@@ -1033,6 +1033,7 @@
   "changes": {
     "repository": true,
     "hidden": false,
+    "branch": "fix/renames",
     "files": [
       {
         "path": "src/new name.rs",
@@ -1063,6 +1064,15 @@
       }
     ],
     "diff": "diff --git a/src/added.rs b/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1,3 @@\n+fn main() {\n+    println!(\"hi\");\n+}\n",
+    "truncated": false
+  },
+  "changesSummary": {
+    "repository": true,
+    "branch": "fix/renames",
+    "files": 4,
+    "untracked": 1,
+    "added": 5,
+    "removed": 5,
     "truncated": false
   },
   "attachmentAdd": {

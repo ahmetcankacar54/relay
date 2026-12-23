@@ -383,9 +383,9 @@ impl Engine {
 }
 
 impl Engine {
-    /// `changes.get`'s folder: the one a turn of a thread `caller` may see runs in, resolved
-    /// again now ([`Core::checked_thread_folder`]): its working copy's when it has one, else its
-    /// project's. A folder that no longer leads where it led, or (for a device) overlaps Relay's
+    /// The folder `changes.get` and `changes.summary` read: the one a turn of a thread `caller`
+    /// may see runs in, resolved again now ([`Core::checked_thread_folder`]): its working copy's
+    /// when it has one, else its project's. A folder that no longer leads where it led, or (for a device) overlaps Relay's
     /// own data folder, is refused with the sentence that says why.
     pub(crate) fn changes_folder_for(
         &self,

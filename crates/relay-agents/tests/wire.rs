@@ -5,7 +5,7 @@ use relay_agents::api::{
     AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, LimitsGetAnswer,
     PairAnswer, PairedDevice, SearchAnswer, SearchMessage, ThreadImportAnswer, ThreadOpenAnswer,
 };
-use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
+use relay_agents::changes::{ChangeStatus, ChangedFile, Changes, ChangesSummary};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
     Capabilities, Cursor, Enforcer, Envelope, Failure, FailureClass, FileDiff, Item, ItemKind,
@@ -57,6 +57,7 @@ struct WireSamples {
     ops: Vec<Op>,
     envelopes: Vec<Envelope>,
     changes: Changes,
+    changes_summary: ChangesSummary,
     attachment_add: AttachmentAnswer,
     attachment_get: AttachmentDataAnswer,
     external_list: ExternalListAnswer,
@@ -654,6 +655,16 @@ fn samples() -> WireSamples {
         ops,
         envelopes,
         changes: changes_sample(),
+        // `changes.summary` of the same folder.
+        changes_summary: ChangesSummary {
+            repository: true,
+            branch: Some("fix/renames".to_string()),
+            files: 4,
+            untracked: 1,
+            added: 5,
+            removed: 5,
+            truncated: false,
+        },
         external_list: ExternalListAnswer {
             sessions: vec![
                 ExternalEntry {
@@ -731,6 +742,7 @@ fn changes_sample() -> Changes {
     Changes {
         repository: true,
         hidden: false,
+        branch: Some("fix/renames".to_string()),
         files: vec![
             ChangedFile {
                 old_path: Some("src/old name.rs".to_string()),
