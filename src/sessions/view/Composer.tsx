@@ -22,8 +22,9 @@ import {
   type HistorySession,
 } from "../lib/history";
 import { IMAGE_ACCEPT } from "../lib/images";
+import { ComposerMenus } from "./ComposerMenus";
 
-/** 10 lines of 16 px body text (24 px line-height) plus vertical padding. */
+/** 10 lines of 16 px body text (24 px line-height), or 12 of the compact 14 px, plus padding. */
 const MAX_TEXTAREA_PX = 252;
 
 function setCaret(el: HTMLTextAreaElement, position: number): void {
@@ -67,9 +68,10 @@ function markChipEdges(row: HTMLElement): void {
 }
 
 /**
- * Fits the chips row: when the chips are wider than the row, it is `data-compact` (the effort
- * chip then draws its value only, and keeps its label for screen readers); then its edges are
- * marked. Measured with the labels shown each time, so the row goes back as soon as they fit.
+ * Fits the chips row: when the chips are wider than the row, it is `data-compact` (the model chip
+ * then says less, and the access chip has no icon; both keep their whole name for screen readers);
+ * then its edges are marked. Measured with everything shown each time, so the row goes back as
+ * soon as it fits.
  */
 function fitChipsRow(row: HTMLElement | null): void {
   if (!row || typeof row.scrollWidth !== "number") return;
@@ -160,6 +162,9 @@ export interface ComposerProps {
   limitLine?: ReactNode;
   /** Comments on lines that go with the message: Send works without text. */
   comments?: number;
+  /** A wide window's size: smaller text and chips. Never on a phone, whose browser zooms the page
+   * into a field with small text. */
+  compact?: boolean;
 }
 
 /** How long a tap on a paperclip that opens nothing shows why. */
@@ -184,6 +189,7 @@ export function Composer({
   attach,
   limitLine,
   comments = 0,
+  compact = false,
 }: ComposerProps) {
   const { t, language } = useI18n();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
@@ -341,6 +347,7 @@ export function Composer({
         onDragOver={attach ? handleDragOver : undefined}
         onDrop={attach ? handleDrop : undefined}
         data-slot="composer"
+        data-density={compact ? "compact" : undefined}
         data-drop-target={showDropTarget ? "" : undefined}
         className={cn(
           "relative flex flex-col rounded-lg border border-input bg-control focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
@@ -378,7 +385,7 @@ export function Composer({
           }}
           onPaste={attach?.onPaste}
           placeholder={placeholder}
-          className="max-h-[252px] min-h-10 resize-none overflow-y-auto border-0 bg-transparent px-3 pt-2.5 pb-1 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0 dark:bg-transparent"
+          className="max-h-[252px] min-h-10 resize-none overflow-y-auto border-0 bg-transparent px-3 pt-2.5 pb-1 text-base shadow-none focus-visible:border-transparent focus-visible:ring-0 dark:bg-transparent"
         />
         {limitLine}
         <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-1">
@@ -409,6 +416,8 @@ export function Composer({
                     data-slot="composer-attach"
                     aria-label={t("sessions.images.attach")}
                     onClick={() => fileInputRef.current?.click()}
+                    // Tinted as the chips beside it are.
+                    className="hover:bg-foreground/8 dark:hover:bg-foreground/8"
                   >
                     <Paperclip aria-hidden="true" className="size-4" />
                   </Button>
@@ -455,7 +464,7 @@ export function Composer({
             data-slot="composer-chips"
             className={CHIPS_ROW_CLASS}
           >
-            {chips}
+            <ComposerMenus>{chips}</ComposerMenus>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {running && onStop && (

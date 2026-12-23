@@ -61,6 +61,8 @@ export function useNewSessionOptions({
     Partial<Record<Agent, { id: string; projectId: string }>>
   >({});
   const restoredProjectKeyRef = useRef<string>("");
+  /** The model and effort each agent has here, so changing to another and back loses nothing. */
+  const givenRef = useRef<Partial<Record<Agent, NewSessionOptions>>>({});
 
   const availableAgents = useMemo(
     () => agents.filter((a) => a.available),
@@ -79,6 +81,7 @@ export function useNewSessionOptions({
     const restoreKey = effectiveProjectId;
     if (restoredProjectKeyRef.current === restoreKey) return;
     restoredProjectKeyRef.current = restoreKey;
+    givenRef.current = {};
 
     const saved = loadProjectDefaults(effectiveProjectId);
     if (!saved) {
@@ -276,7 +279,24 @@ export function useNewSessionOptions({
     [],
   );
 
-  const handleSelectNewModel = (agent: Agent, modelId: string | undefined) => {
+  /** Another agent, with the model and effort it had here before, or its own defaults. */
+  const handleSelectNewAgent = (agent: Agent) => {
+    if (chosenAgentInfo) {
+      const { model, effort } = newOptions;
+      givenRef.current[chosenAgentInfo.agent] = { model, effort };
+    }
+    const given = givenRef.current[agent];
+    selectNew(agent, given?.model, given?.effort);
+  };
+
+  const handleSelectNewModel = (agent: Agent, modelId: string | undefined) =>
+    selectNew(agent, modelId, newOptions.effort);
+
+  const selectNew = (
+    agent: Agent,
+    modelId: string | undefined,
+    effort: string | undefined,
+  ) => {
     const agentInfo = agents.find((a) => a.agent === agent);
     const nextOffers = agentInfo?.capabilities.access ?? [];
     const switchingAgent = agent !== chosenAgentInfo?.agent;
@@ -288,8 +308,8 @@ export function useNewSessionOptions({
         : startAccess(nextOffers)
       : effectiveNewAccess;
     const entry = models[modelsCacheKey(agent, newAccountFor(agent)?.id)];
-    let nextEffort = switchingAgent ? undefined : newOptions.effort;
-    if (!switchingAgent && entry?.status === "ready") {
+    let nextEffort = effort;
+    if (entry?.status === "ready") {
       const nextEfforts = offeredEfforts(entry.models, modelId);
       if (nextEffort && !nextEfforts.includes(nextEffort)) {
         nextEffort = undefined;
@@ -382,6 +402,7 @@ export function useNewSessionOptions({
     newModelState,
     requestNewSessionModels,
     persistNewSessionDefaults,
+    handleSelectNewAgent,
     handleSelectNewModel,
     handleSelectNewEffort,
     handleSelectNewAccess,

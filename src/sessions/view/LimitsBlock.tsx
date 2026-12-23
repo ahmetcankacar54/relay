@@ -15,12 +15,12 @@ import {
 import { agentLabel } from "./labels";
 
 /**
- * One entry of the Limits popover, drawn as the Overview's meter rows are: the provider's logo and
- * name, the account (or the CLI's own label), then each window as the app's limit line. A CLI
- * entry says it is the CLI's sign-in; an old reading says so and fades; a signed-out Claude
- * account hides its figures and points to Accounts.
+ * One account's limits in the composer's menu, drawn as the Overview's meter rows are: the
+ * provider's logo and name, the account (or the CLI's own label), then each window as the app's
+ * limit line. A CLI entry says it is the CLI's sign-in; an old reading says so and fades; a
+ * signed-out Claude account hides its figures and points to Accounts.
  */
-function LimitsBlock({
+export function LimitsBlock({
   slot,
   now,
   onOpenAccounts,
@@ -41,7 +41,6 @@ function LimitsBlock({
     <section
       data-slot="limits-block"
       data-agent={slot.agent}
-      data-key={slot.key}
       data-stale={stale ? "" : undefined}
       data-signed-out={signedOut ? "" : undefined}
       data-hit={hit ? "" : undefined}
@@ -159,56 +158,5 @@ function LimitsBlock({
         )
       )}
     </section>
-  );
-}
-
-/**
- * The entries in use, one block each, in the row's order (Claude, Codex, Antigravity). The limits
- * of the other accounts have their home on the Accounts page: one line says so when there are any.
- */
-export function LimitsPanel({
-  slots,
-  now,
-  others = false,
-  onOpenAccounts,
-}: {
-  slots: readonly LimitsSlot[];
-  now: number;
-  /** The engine reports entries no session here runs on. */
-  others?: boolean;
-  onOpenAccounts?: () => void;
-}) {
-  const { t } = useI18n();
-  return (
-    <div data-slot="limits-panel" className="divide-y divide-border">
-      {slots.map((slot) => (
-        <LimitsBlock
-          key={slot.key}
-          slot={slot}
-          now={now}
-          onOpenAccounts={onOpenAccounts}
-        />
-      ))}
-      {others && (
-        <div
-          data-slot="limits-others"
-          className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2.5 text-xs text-muted-foreground"
-        >
-          <span className="min-w-0">{t("sessions.limits.others")}</span>
-          {onOpenAccounts && (
-            <Button
-              type="button"
-              variant="link"
-              size="xs"
-              data-slot="limits-others-open"
-              onClick={onOpenAccounts}
-              className="h-auto px-0 text-xs"
-            >
-              {t("sessions.openAccounts")}
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
   );
 }

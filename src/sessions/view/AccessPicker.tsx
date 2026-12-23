@@ -1,5 +1,14 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Check, ChevronDown, ShieldAlert } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import {
+  Ban,
+  ChevronDown,
+  Eye,
+  FilePenLine,
+  Hand,
+  ShieldAlert,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
 import type { AccessMode, AccessOffer, Agent } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,98 +22,115 @@ import {
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { accessModeLabel, accessOfferNote } from "./labels";
+import { useComposerMenu } from "./ComposerMenus";
+import { MenuOption, menuTitle, useMenuRows } from "./MenuParts";
 import { PickerSurface, pickerChipClass } from "./PickerSurface";
 import { useClickGuard } from "./useClickGuard";
 import { useReturnFocus } from "./useReturnFocus";
+
+const ACCESS_ICONS: Record<AccessMode, LucideIcon> = {
+  read: Eye,
+  ask: Hand,
+  edit: FilePenLine,
+  auto: Zap,
+  refuse: Ban,
+  full: ShieldAlert,
+};
 
 export interface AccessPickerContentProps {
   agent: Agent;
   offers: readonly AccessOffer[];
   value: AccessMode;
+  isNarrow?: boolean;
   onChoose: (mode: AccessMode) => void;
 }
 
+/**
+ * The modes the agent offers, a line each, and under them what the one in view lets this agent do
+ * and who holds it to that (the pointer's or the keys', else the one chosen).
+ */
 export function AccessPickerContent({
   agent,
-  offers,
+  offers: given,
   value,
+  isNarrow = false,
   onChoose,
 }: AccessPickerContentProps) {
   const { t } = useI18n();
-  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const noteId = useId();
+  // Full access stands apart, last.
+  const offers = [
+    ...given.filter((offer) => offer.mode !== "full"),
+    ...given.filter((offer) => offer.mode === "full"),
+  ];
+  const keys = useMenuRows(offers.length);
+  const [inView, setInView] = useState<AccessMode>();
+  const chosen = Math.max(
+    0,
+    offers.findIndex((offer) => offer.mode === value),
+  );
+  const shown = offers.find((offer) => offer.mode === inView) ?? offers[chosen];
 
-  useEffect(() => {
-    const selectedIdx = offers.findIndex((offer) => offer.mode === value);
-    rowRefs.current[selectedIdx >= 0 ? selectedIdx : 0]?.focus();
-  }, [offers, value]);
-
-  function handleKeyDown(
-    event: KeyboardEvent<HTMLButtonElement>,
-    index: number,
-  ) {
-    if (offers.length === 0) return;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      rowRefs.current[Math.min(offers.length - 1, index + 1)]?.focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      rowRefs.current[Math.max(0, index - 1)]?.focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      rowRefs.current[0]?.focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      rowRefs.current[offers.length - 1]?.focus();
-    }
-  }
+  const focusRef = useRef(keys.focus);
+  focusRef.current = keys.focus;
+  useEffect(() => focusRef.current(chosen), [chosen]);
 
   return (
-    <div
-      role="listbox"
-      aria-label={t("sessions.access")}
-      data-slot="access-picker-content"
-      className="flex flex-col gap-0.5 p-1.5"
-    >
-      {offers.map((offer, index) => {
-        const selected = offer.mode === value;
-        return (
-          <button
-            key={offer.mode}
-            ref={(el) => {
-              rowRefs.current[index] = el;
-            }}
-            type="button"
-            role="option"
-            aria-selected={selected}
-            data-slot="access-option"
-            data-access-mode={offer.mode}
-            data-enforcer={offer.by}
-            onClick={() => onChoose(offer.mode)}
-            onKeyDown={(event) => handleKeyDown(event, index)}
-            className={cn(
-              "flex w-full items-start justify-between gap-2 rounded-sm px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50",
-              selected && "bg-accent/70",
-            )}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="text-xs font-medium text-foreground">
-                {accessModeLabel(offer.mode, t)}
-              </div>
-              <p className="mt-0.5 text-2xs text-muted-foreground">
-                {accessOfferNote(agent, offer, t)}
-              </p>
-            </div>
-            <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
-              {selected && (
-                <Check
+    <div data-slot="access-picker-content">
+      <div
+        role="listbox"
+        aria-label={t("sessions.access")}
+        onMouseLeave={() => setInView(undefined)}
+        className="p-1"
+      >
+        {offers.map((offer, index) => {
+          const Icon = ACCESS_ICONS[offer.mode];
+          const full = offer.mode === "full";
+          return (
+            <MenuOption
+              key={offer.mode}
+              ref={keys.ref(index)}
+              // It asks once more before it is chosen.
+              label={`${accessModeLabel(offer.mode, t)}${full ? "…" : ""}`}
+              icon={
+                <Icon
                   aria-hidden="true"
-                  className="size-3.5 text-foreground"
+                  className={cn(
+                    "size-3.5 shrink-0",
+                    full ? "text-warn-foreground" : "text-muted-foreground",
+                  )}
                 />
+              }
+              selected={offer.mode === value}
+              roomy={isNarrow}
+              className={cn(
+                full &&
+                  "relative mt-2 before:absolute before:-inset-x-1 before:-top-1 before:border-t before:border-border",
               )}
-            </span>
-          </button>
-        );
-      })}
+              tabIndex={index === chosen ? 0 : -1}
+              aria-describedby={shown === offer ? noteId : undefined}
+              title={accessOfferNote(agent, offer, t)}
+              data-slot="access-option"
+              data-access-mode={offer.mode}
+              data-enforcer={offer.by}
+              onClick={() => onChoose(offer.mode)}
+              onFocus={() => setInView(offer.mode)}
+              onMouseEnter={() => setInView(offer.mode)}
+              onKeyDown={(event) => keys.onKeyDown(event, index)}
+            />
+          );
+        })}
+      </div>
+      {shown && (
+        <p
+          id={noteId}
+          data-slot="access-note"
+          // As tall as the longest of them, so the lines above do not move.
+          className="min-h-15 border-t border-border px-3 py-1.5 text-2xs text-muted-foreground"
+        >
+          {accessOfferNote(agent, shown, t)}
+        </p>
+      )}
     </div>
   );
 }
@@ -233,6 +259,8 @@ export interface AccessPickerProps {
   returnMode: AccessMode;
   isNarrow: boolean;
   disabled?: boolean;
+  /** The agent works: a choice counts from the next message, and the menu says so. */
+  running?: boolean;
   onSelect: (mode: AccessMode) => void;
 }
 
@@ -243,10 +271,11 @@ export function AccessPicker({
   returnMode,
   isNarrow,
   disabled = false,
+  running = false,
   onSelect,
 }: AccessPickerProps) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const menu = useComposerMenu(["access"], !disabled && offers.length > 0);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const openingConfirmRef = useRef(false);
 
@@ -254,6 +283,7 @@ export function AccessPicker({
 
   const isFull = value === "full";
   const label = accessModeLabel(value, t);
+  const Icon = ACCESS_ICONS[value];
 
   const trigger = (
     <button
@@ -262,15 +292,21 @@ export function AccessPicker({
       data-slot="access-chip"
       data-access-mode={value}
       aria-label={`${t("sessions.access")}: ${label}`}
+      title={menuTitle(t("sessions.access"), menu.keysText)}
       className={cn(
         pickerChipClass,
         isFull &&
-          "border-warn/40 bg-warn/10 text-warn-foreground hover:bg-warn/15",
+          "border-warn/40 bg-warn/10 text-warn-foreground hover:bg-warn/15 aria-expanded:bg-warn/15",
       )}
     >
-      {isFull && (
-        <ShieldAlert aria-hidden="true" className="size-3.5 shrink-0" />
-      )}
+      <Icon
+        aria-hidden="true"
+        className={cn(
+          "size-3.5 shrink-0",
+          // A row too narrow for every chip keeps the word; full access keeps its shield too.
+          !isFull && "text-muted-foreground group-data-[compact]/chips:hidden",
+        )}
+      />
       <span className="truncate">{label}</span>
       <ChevronDown
         aria-hidden="true"
@@ -282,32 +318,34 @@ export function AccessPicker({
   return (
     <>
       <PickerSurface
-        open={open}
-        onOpenChange={setOpen}
+        open={menu.open !== undefined}
+        onOpenChange={menu.setOpen}
         onCloseAutoFocus={(event) => {
           if (openingConfirmRef.current) {
             event.preventDefault();
             openingConfirmRef.current = false;
-          }
+          } else menu.returnFocus?.(event);
         }}
         isNarrow={isNarrow}
         title={t("sessions.access")}
         appliesNote={t("sessions.appliesNextMessage")}
+        noteShown={running}
         slot="access-picker"
         trigger={trigger}
-        popoverClassName="w-80 max-w-[calc(100vw-2rem)]"
+        popoverClassName="w-[272px]"
       >
         <AccessPickerContent
           agent={agent}
           offers={offers}
           value={value}
+          isNarrow={isNarrow}
           onChoose={(mode) => {
             if (mode === "full") {
               openingConfirmRef.current = true;
-              setOpen(false);
+              menu.setOpen(false);
               setConfirmOpen(true);
             } else {
-              setOpen(false);
+              menu.setOpen(false);
               onSelect(mode);
             }
           }}

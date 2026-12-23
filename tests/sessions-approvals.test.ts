@@ -1457,64 +1457,17 @@ test("live region announces approval, answer, finished, and failed transitions f
   }
 });
 
-test("A9 review fixes: honest agent sign-in copy, account picker footer note, demo auto-naming and seed states", async () => {
-  // 1. ModelPicker shows "Uses its own sign-in" / "Kendi girişini kullanır" for Codex & Antigravity.
+test("A9 review fixes: account picker footer note, demo auto-naming and seed states", async () => {
   const g = globalThis as Record<string, unknown>;
   const hadDoc = "document" in g;
   const hadWin = "window" in g;
   if (!hadDoc) g.document = { createElement() {} };
   if (!hadWin) g.window = { document: g.document };
-  const [{ ModelPickerContent }, { AccountPicker }] = await Promise.all([
-    import("../src/sessions/view/ModelPicker"),
-    import("../src/sessions/view/AccountPicker"),
-  ]);
+  const { AccountPicker } = await import("../src/sessions/view/AccountPicker");
   if (!hadDoc) Reflect.deleteProperty(g, "document");
   if (!hadWin) Reflect.deleteProperty(g, "window");
 
-  const agents = [
-    makeAgent("claude", true),
-    makeAgent("codex", false),
-    makeAgent("antigravity", false),
-  ];
-
-  const modelEn = renderToStaticMarkup(
-    createElement(
-      I18nContext.Provider,
-      { value: i18nValue("en") },
-      createElement(ModelPickerContent, {
-        agents,
-        selectedAgent: "claude",
-        allowAgentSwitch: true,
-        isNarrow: false,
-        modelsEntryFor: () => ({ status: "ready" as const, models: [] }),
-        accountNameFor: () => "Personal",
-        onRequestModels() {},
-        onSelect() {},
-      }),
-    ),
-  );
-  assert.match(modelEn, /Uses its own sign-in/);
-  assert.doesNotMatch(modelEn, /Signed in/);
-
-  const modelTr = renderToStaticMarkup(
-    createElement(
-      I18nContext.Provider,
-      { value: i18nValue("tr") },
-      createElement(ModelPickerContent, {
-        agents,
-        selectedAgent: "claude",
-        allowAgentSwitch: true,
-        isNarrow: false,
-        modelsEntryFor: () => ({ status: "ready" as const, models: [] }),
-        accountNameFor: () => "Personal",
-        onRequestModels() {},
-        onSelect() {},
-      }),
-    ),
-  );
-  assert.match(modelTr, /Kendi girişini kullanır/);
-
-  // 2. AccountPicker footer note says a session keeps its starting account (not "Applies from your next message").
+  // 1. AccountPicker's note says a session keeps its starting account (not "Applies from your next message").
   const acctDom = fakeDom();
   acctDom.install();
   readableText();

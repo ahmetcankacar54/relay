@@ -1,56 +1,59 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Check, ChevronDown } from "lucide-react";
-import type { AccountInfo, Limits } from "../../../shared/sessions";
+// The account a new Claude session runs as: a line for each, with how full its five hours and its
+// week are.
+
+import { useEffect, useRef, useState } from "react";
+import type {
+  AccountInfo,
+  Limits,
+  LimitWindow,
+} from "../../../shared/sessions";
 import { AccountDot } from "@/components/AccountDot";
-import { MiniMeter } from "@/components/LimitLine";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useI18n, type Locale, type T } from "@/data/i18n";
-import { formatUsed } from "@/lib/meter";
+import { useI18n } from "@/data/i18n";
+import { meterTone } from "@/lib/meter";
 import { cn } from "@/lib/utils";
-import { entryForThread, windowOfKind, windowUsed } from "../lib/limits";
+import {
+  entryForThread,
+  usedFigure,
+  windowOfKind,
+  windowUsed,
+  type LimitsSlot,
+} from "../lib/limits";
 import { accountDotColor } from "../lib/pickers";
 import { useSessions, type AccountsCacheEntry } from "../store";
-import { PickerSurface, pickerChipClass } from "./PickerSurface";
+import { AccountChipButton, useLimitsNow } from "./AccountChip";
+import { MenuHeading, MenuOption, useMenuRows } from "./MenuParts";
+import { PickerSurface } from "./PickerSurface";
 
 const EMPTY_ACCOUNTS: readonly AccountInfo[] = [];
 const EMPTY_LIMITS: readonly Limits[] = [];
+/** The two figures of a line, under their two headings. */
+const FIGURE = "w-12 shrink-0 text-right tabular-nums";
 
-/** An account's two meters, its five hours and its week, from its limits entry. */
-function AccountMeters({
-  entry,
+/** How much of one window is used, in the meter's tone; a dash while nobody knows. */
+function Figure({
+  window,
+  label,
   now,
-  t,
-  language,
 }: {
-  entry: Limits | undefined;
+  window: LimitWindow | undefined;
+  label: string;
   now: number;
-  t: T;
-  language: Locale;
 }) {
-  const meters = (
-    [
-      ["five-hour", t("sessions.limits.fiveHour")],
-      ["weekly", t("sessions.limits.week")],
-    ] as const
-  ).map(([kind, label]) => {
-    const window = windowOfKind(entry, kind);
-    const used = window ? windowUsed(window, now) : undefined;
-    const text = t("sessions.limits.periodUsed", {
-      period: label,
-      used: formatUsed(used, language),
-    });
-    return { kind, used, text };
-  });
+  const { t, language } = useI18n();
+  const used = window ? windowUsed(window, now) : undefined;
+  const tone = meterTone(used === undefined ? 0 : Math.min(100, used));
   return (
     <span
-      data-slot="account-row-meters"
-      title={meters.map((m) => m.text).join("\n")}
-      className={cn("grid w-16 shrink-0 gap-1", entry?.stale && "opacity-60")}
+      className={cn(
+        FIGURE,
+        tone === "warn" && "text-warn-foreground",
+        tone === "crit" && "text-crit",
+      )}
     >
-      {meters.map((m) => (
-        <MiniMeter key={m.kind} usedPercent={m.used} label={m.text} />
-      ))}
+      <span className="sr-only">{label} </span>
+      {used === undefined ? "—" : usedFigure(used, language, t)}
     </span>
   );
 }
@@ -58,10 +61,11 @@ function AccountMeters({
 export interface AccountPickerContentProps {
   entry: AccountsCacheEntry | undefined;
   selectedAccountId?: string;
+  isNarrow?: boolean;
   onSelect: (account: AccountInfo) => void;
   onRetry: () => void;
   onOpenAccounts?: () => void;
-  /** The accounts' limits entries: each row's two meters; a signed-out account is disabled. */
+  /** The accounts' limits entries: each line's two figures; a signed-out account is disabled. */
   limits?: readonly Limits[];
   /** Unix ms, for a window whose renewal has passed; now by default. */
   now?: number;
@@ -70,14 +74,14 @@ export interface AccountPickerContentProps {
 export function AccountPickerContent({
   entry,
   selectedAccountId,
+  isNarrow = false,
   onSelect,
   onRetry,
   onOpenAccounts,
   limits = EMPTY_LIMITS,
   now: givenNow,
 }: AccountPickerContentProps) {
-  const { t, language } = useI18n();
-  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const { t } = useI18n();
   const accounts = entry?.accounts ?? EMPTY_ACCOUNTS;
   const now = givenNow ?? Date.now();
   const entryOf = (account: AccountInfo) =>
@@ -85,198 +89,163 @@ export function AccountPickerContent({
   const signedOut = accounts.map(
     (account) => entryOf(account)?.signedIn === false,
   );
-  const signedOutKey = signedOut.join(",");
-
+  // A signed-out account cannot be chosen: the keys pass over it.
+  const keys = useMenuRows(accounts.length, (index) => !signedOut[index]);
+  const chosen = accounts.findIndex(
+    (account, index) => account.id === selectedAccountId && !signedOut[index],
+  );
+  const start = chosen >= 0 ? chosen : signedOut.indexOf(false);
+  const focusRef = useRef(keys.focus);
+  focusRef.current = keys.focus;
+  const ready = entry?.status === "ready";
   useEffect(() => {
-    if (entry?.status !== "ready" || accounts.length === 0) return;
-    const out = signedOutKey.split(",");
-    const idx = accounts.findIndex(
-      (a, i) => a.id === selectedAccountId && out[i] !== "true",
-    );
-    const target = idx >= 0 ? idx : out.findIndex((value) => value !== "true");
-    if (target >= 0) rowRefs.current[target]?.focus();
-  }, [entry?.status, accounts, selectedAccountId, signedOutKey]);
+    if (ready && start >= 0) focusRef.current(start);
+  }, [ready, start]);
 
   if (!entry || entry.status === "loading") {
     return (
       <div
         aria-busy="true"
         data-slot="account-picker-loading"
-        className="flex flex-col gap-1.5 p-2"
+        className="grid gap-3 px-3 py-3"
       >
-        {[0, 1].map((idx) => (
-          <div key={idx} className="flex items-center gap-2 px-2 py-2">
-            <Skeleton className="size-2.5 rounded-full" />
-            <Skeleton className="h-3.5 w-28" />
-          </div>
+        {["w-28", "w-24"].map((width) => (
+          <Skeleton key={width} className={cn("h-3.5", width)} />
         ))}
       </div>
     );
   }
 
-  if (entry.status === "error") {
+  if (entry.status === "error" || accounts.length === 0) {
+    const failed = entry.status === "error";
+    const action = failed ? onRetry : onOpenAccounts;
     return (
       <div
-        data-slot="account-picker-error"
-        className="flex flex-col items-center gap-2 px-3 py-5 text-center"
+        data-slot={failed ? "account-picker-error" : "account-picker-empty"}
+        className="grid justify-items-start gap-2 px-3 py-3"
       >
-        <p className="text-xs text-muted-foreground">
-          {t("sessions.accountsLoadFailed")}
+        <p className="text-2xs text-muted-foreground">
+          {t(failed ? "sessions.accountsLoadFailed" : "sessions.noAccounts")}
         </p>
-        <Button type="button" variant="outline" size="xs" onClick={onRetry}>
-          {t("sessions.retry")}
-        </Button>
-      </div>
-    );
-  }
-
-  if (accounts.length === 0) {
-    return (
-      <div
-        data-slot="account-picker-empty"
-        className="flex flex-col items-center gap-2 px-3 py-5 text-center"
-      >
-        <p className="text-xs text-muted-foreground">
-          {t("sessions.noAccounts")}
-        </p>
-        {onOpenAccounts && (
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={onOpenAccounts}
-          >
-            {t("sessions.openAccounts")}
+        {action && (
+          <Button type="button" variant="outline" size="xs" onClick={action}>
+            {t(failed ? "sessions.retry" : "sessions.openAccounts")}
           </Button>
         )}
       </div>
     );
   }
 
-  // A signed-out account cannot be chosen: the keys pass over it.
-  const enabled = accounts
-    .map((_, index) => index)
-    .filter((index) => !signedOut[index]);
-  function handleKeyDown(
-    event: KeyboardEvent<HTMLButtonElement>,
-    index: number,
-  ) {
-    const at = enabled.indexOf(index);
-    let next: number | undefined;
-    if (event.key === "ArrowDown") {
-      next = enabled[Math.min(enabled.length - 1, at + 1)];
-    } else if (event.key === "ArrowUp") {
-      next = enabled[Math.max(0, at - 1)];
-    } else if (event.key === "Home") {
-      next = enabled[0];
-    } else if (event.key === "End") {
-      next = enabled[enabled.length - 1];
-    } else {
-      return;
-    }
-    event.preventDefault();
-    if (next !== undefined) rowRefs.current[next]?.focus();
-  }
-
-  const anySignedOut = signedOut.some(Boolean);
+  const periods = [
+    ["five-hour", t("sessions.limits.fiveHour")],
+    ["weekly", t("sessions.limits.week")],
+  ] as const;
+  const anySignedOut = signedOut.includes(true);
   return (
     <>
+      <MenuHeading className="gap-2 px-3 pt-1">
+        <span className="min-w-0 flex-1 truncate">{t("sessions.account")}</span>
+        {periods.map(([kind, label]) => (
+          <span key={kind} className={cn(FIGURE, "truncate")}>
+            {label}
+          </span>
+        ))}
+        {/* Where the check of the chosen one stands. */}
+        <span className="w-3.5 shrink-0" />
+      </MenuHeading>
       <div
         role="listbox"
         aria-label={t("sessions.account")}
         data-slot="account-picker-content"
-        className="flex flex-col gap-0.5 p-1.5"
+        className="p-1 pt-0"
       >
         {accounts.map((account, index) => {
           const selected = account.id === selectedAccountId;
           const out = signedOut[index];
+          const limitsEntry = entryOf(account);
           return (
-            <button
+            <MenuOption
               key={account.id}
-              ref={(el) => {
-                rowRefs.current[index] = el;
-              }}
-              type="button"
-              role="option"
-              aria-selected={selected}
-              aria-disabled={out || undefined}
+              ref={keys.ref(index)}
+              label={account.name}
+              title={account.name}
+              selected={selected}
+              roomy={isNarrow}
               disabled={out}
+              aria-disabled={out || undefined}
+              tabIndex={index === start ? 0 : -1}
               data-slot="account-row"
               data-account-id={account.id}
               data-signed-out={out ? "" : undefined}
-              title={account.name}
               onClick={() => {
                 if (!out) onSelect(account);
               }}
-              onKeyDown={(event) => handleKeyDown(event, index)}
-              className={cn(
-                "flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:hover:bg-transparent",
-                selected && "bg-accent/70",
-              )}
-            >
-              <AccountDot
-                color={accountDotColor(account.id, index)}
-                size="md"
-                className={cn(out && "opacity-60")}
-              />
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-xs font-medium text-foreground",
-                  out && "text-muted-foreground",
-                )}
-              >
-                {account.name}
-              </span>
-              <span
-                data-slot="account-row-meta"
-                className="flex shrink-0 items-center gap-2"
-              >
-                {out ? (
-                  <span
-                    data-slot="account-row-signed-out"
-                    className="text-2xs text-warn-foreground"
-                  >
-                    {t("sessions.limits.signInEnded")}
-                  </span>
-                ) : (
-                  <AccountMeters
-                    entry={entryOf(account)}
-                    now={now}
-                    t={t}
-                    language={language}
-                  />
-                )}
-              </span>
-              <span className="flex size-4 shrink-0 items-center justify-center">
-                {selected && (
-                  <Check
-                    aria-hidden="true"
-                    className="size-3.5 text-foreground"
-                  />
-                )}
-              </span>
-            </button>
+              onKeyDown={(event) => keys.onKeyDown(event, index)}
+              icon={
+                <AccountDot
+                  color={accountDotColor(account.id, index)}
+                  size="sm"
+                  className={cn(out && "opacity-60")}
+                />
+              }
+              mark={
+                <>
+                  {out ? (
+                    <span
+                      data-slot="account-row-signed-out"
+                      className="text-warn-foreground"
+                    >
+                      {t("sessions.limits.signInEnded")}
+                    </span>
+                  ) : (
+                    <span
+                      data-slot="account-row-figures"
+                      className={cn(
+                        "flex gap-2",
+                        limitsEntry?.stale && "opacity-60",
+                      )}
+                    >
+                      {periods.map(([kind, label]) => (
+                        <Figure
+                          key={kind}
+                          window={windowOfKind(limitsEntry, kind)}
+                          label={label}
+                          now={now}
+                        />
+                      ))}
+                    </span>
+                  )}
+                  {!selected && <span className="w-3.5" />}
+                </>
+              }
+            />
           );
         })}
       </div>
-      {anySignedOut && (
-        <div
-          data-slot="account-picker-renew"
-          className="flex justify-end border-t border-border px-3 py-2"
-        >
+      {(onOpenAccounts || anySignedOut) && (
+        <div className="border-t border-border p-1">
           {onOpenAccounts ? (
             <Button
               type="button"
-              variant="outline"
-              size="xs"
+              variant="ghost"
+              size="sm"
+              data-slot="account-picker-renew"
               onClick={onOpenAccounts}
+              className={cn(
+                "w-full justify-start px-2 font-normal text-muted-foreground",
+                isNarrow ? "min-h-11" : "h-7",
+              )}
             >
-              {t("sessions.limits.renewInAccounts")}
+              {t(
+                anySignedOut
+                  ? "sessions.limits.renewInAccounts"
+                  : "sessions.openAccounts",
+              )}
             </Button>
           ) : (
             <span
               data-slot="account-picker-renew-mac"
-              className="text-2xs text-muted-foreground"
+              className="block px-2 py-1 text-2xs text-muted-foreground"
             >
               {t("sessions.limits.renewOnMac")}
             </span>
@@ -310,41 +279,14 @@ export function AccountPicker({
 }: AccountPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const now = useLimitsNow(open);
   const limits = useSessions((s) => s.limits);
-  const accounts = entry?.accounts ?? [];
-  const selectedIndex = accounts.findIndex((a) => a.id === selectedAccountId);
-  const selectedAccount =
-    selectedIndex >= 0 ? accounts[selectedIndex] : undefined;
-
-  const label = selectedAccount
-    ? selectedAccount.name
-    : t("sessions.chooseAccount");
-
-  const trigger = (
-    <button
-      type="button"
-      disabled={disabled}
-      data-slot="account-chip"
-      data-account-selected={selectedAccount ? "true" : "false"}
-      aria-label={`${t("sessions.account")}: ${label}`}
-      className={cn(
-        pickerChipClass,
-        !selectedAccount && "border-input text-muted-foreground",
-      )}
-    >
-      {selectedAccount && (
-        <AccountDot
-          color={accountDotColor(selectedAccount.id, selectedIndex)}
-          size="sm"
-        />
-      )}
-      <span className="truncate">{label}</span>
-      <ChevronDown
-        aria-hidden="true"
-        className="size-3 shrink-0 text-muted-foreground"
-      />
-    </button>
-  );
+  const selected = entry?.accounts.find((a) => a.id === selectedAccountId);
+  const slot: LimitsSlot | undefined = selected && {
+    agent: "claude",
+    name: selected.name,
+    entry: entryForThread(limits, { agent: "claude", accountId: selected.id }),
+  };
 
   return (
     <PickerSurface
@@ -357,12 +299,22 @@ export function AccountPicker({
       title={t("sessions.account")}
       appliesNote={t("sessions.accountStaysWithSession")}
       slot="account-picker"
-      trigger={trigger}
-      popoverClassName="w-72 max-w-[calc(100vw-2rem)]"
+      align="end"
+      trigger={
+        <AccountChipButton
+          slot={slot}
+          placeholder={t("sessions.chooseAccount")}
+          now={now}
+          disabled={disabled}
+          data-account-selected={selected ? "true" : "false"}
+        />
+      }
+      popoverClassName="w-[312px]"
     >
       <AccountPickerContent
         entry={entry}
         selectedAccountId={selectedAccountId}
+        isNarrow={isNarrow}
         onRetry={onRetry}
         onOpenAccounts={
           onOpenAccounts
@@ -373,51 +325,12 @@ export function AccountPicker({
             : undefined
         }
         limits={limits}
+        now={now}
         onSelect={(account) => {
           onSelect(account);
           setOpen(false);
         }}
       />
     </PickerSurface>
-  );
-}
-
-/** Quiet, non-interactive account chip shown on an existing thread (whose account is fixed). */
-export function AccountReadOnlyChip({
-  accountId,
-  accountName,
-  accounts,
-}: {
-  accountId?: string;
-  accountName?: string;
-  accounts?: readonly AccountInfo[];
-}) {
-  const { t } = useI18n();
-  const label = accountName ?? accountId;
-  if (!label) return null;
-  const idx =
-    accountId && accounts
-      ? accounts.findIndex((a) => a.id === accountId)
-      : undefined;
-  // It changes nothing, but Tab still reaches it: in a chips row too narrow for every chip, that
-  // is how a keyboard brings it into view.
-  return (
-    <span
-      data-slot="account-chip"
-      data-readonly="true"
-      tabIndex={0}
-      title={`${t("sessions.account")}: ${label}`}
-      className="inline-flex h-7 max-w-[200px] shrink-0 items-center gap-1.5 rounded-sm bg-secondary px-2 text-xs font-medium text-muted-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-    >
-      <span className="sr-only">{t("sessions.account")}: </span>
-      <AccountDot
-        color={accountDotColor(
-          accountId,
-          idx !== undefined && idx >= 0 ? idx : undefined,
-        )}
-        size="sm"
-      />
-      <span className="truncate">{label}</span>
-    </span>
   );
 }

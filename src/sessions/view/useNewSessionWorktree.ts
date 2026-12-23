@@ -1,6 +1,6 @@
-// "Separate working copy" in the new session view (desktop only): the switch, remembered per
-// project, and where the copy would start (`worktree.base`), read when the switch is turned on,
-// when the project changes while it is on, and again on "Check again".
+// Where a new session works (desktop only): in the project's folder or in a separate working copy,
+// remembered per project, and where a copy would start (`worktree.base`), read when the project
+// is chosen (its branch is said for its folder too), when a copy is chosen, and on "Check again".
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { WorktreeBase } from "../../../shared/sessions";
@@ -14,13 +14,15 @@ export type WorktreeBaseRead =
   | { status: "refused"; message: string };
 
 export interface NewSessionWorktree {
-  /** The switch is offered: the desktop's page, never a device's. */
+  /** The choice is offered: the desktop's page, never a device's. */
   offered: boolean;
   /** A new session of the chosen project starts in a separate working copy. */
   on: boolean;
   setOn(on: boolean): void;
   /** While on: reading, the base, or the engine's refusal. */
   read?: WorktreeBaseRead;
+  /** The branch the project's folder is on, once read; none for a folder without git. */
+  branch?: string;
   /** Reads the base again. */
   checkAgain(): void;
   /** On, with no base to make the copy at: Send waits. */
@@ -62,7 +64,7 @@ export function useNewSessionWorktree({
   }>();
 
   useEffect(() => {
-    if (!on || !active || !projectId) return;
+    if (!offered || !active || !projectId) return;
     let live = true;
     const at = { projectId, nonce };
     store.worktreeBase(projectId).then(
@@ -81,14 +83,16 @@ export function useNewSessionWorktree({
     return () => {
       live = false;
     };
-  }, [store, on, active, projectId, nonce]);
+  }, [store, offered, active, projectId, nonce]);
 
   // An answer for another project, or for an earlier read, is not shown: this one is reading.
-  const read: WorktreeBaseRead | undefined = !on
-    ? undefined
-    : answer?.projectId === projectId && answer.nonce === nonce
+  const known =
+    answer?.projectId === projectId && answer.nonce === nonce
       ? answer.read
-      : { status: "reading" };
+      : undefined;
+  const read: WorktreeBaseRead | undefined = on
+    ? (known ?? { status: "reading" })
+    : undefined;
 
   const setOn = useCallback(
     (next: boolean) => {
@@ -108,6 +112,7 @@ export function useNewSessionWorktree({
     on,
     setOn,
     read,
+    branch: known?.status === "ready" ? known.base.branch : undefined,
     checkAgain,
     blocked: on && !base,
     base,

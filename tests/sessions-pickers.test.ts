@@ -53,10 +53,10 @@ import {
 type Views = {
   AccessPickerContent: typeof import("../src/sessions/view/AccessPicker").AccessPickerContent;
   AccountPickerContent: typeof import("../src/sessions/view/AccountPicker").AccountPickerContent;
-  EffortPicker: typeof import("../src/sessions/view/EffortPicker").EffortPicker;
-  EffortPickerContent: typeof import("../src/sessions/view/EffortPicker").EffortPickerContent;
   MarkdownContent: typeof import("../src/sessions/lib/markdown").MarkdownContent;
-  ModelPickerContent: typeof import("../src/sessions/view/ModelPicker").ModelPickerContent;
+  ModelMenu: typeof import("../src/sessions/view/ModelMenu").ModelMenu;
+  ModelMenuContent: typeof import("../src/sessions/view/ModelMenu").ModelMenuContent;
+  modelMenuRows: typeof import("../src/sessions/view/ModelMenu").modelMenuRows;
   PickerSurface: typeof import("../src/sessions/view/PickerSurface").PickerSurface;
   ThreadView: typeof import("../src/sessions/view/ThreadView").ThreadView;
 };
@@ -68,19 +68,18 @@ function loadViews(): Promise<Views> {
       Promise.all([
         import("../src/sessions/view/AccessPicker"),
         import("../src/sessions/view/AccountPicker"),
-        import("../src/sessions/view/EffortPicker"),
         import("../src/sessions/lib/markdown"),
-        import("../src/sessions/view/ModelPicker"),
+        import("../src/sessions/view/ModelMenu"),
         import("../src/sessions/view/PickerSurface"),
         import("../src/sessions/view/ThreadView"),
       ]),
-    ).then(([access, account, effort, markdown, model, surface, thread]) => ({
+    ).then(([access, account, markdown, model, surface, thread]) => ({
       AccessPickerContent: access.AccessPickerContent,
       AccountPickerContent: account.AccountPickerContent,
-      EffortPicker: effort.EffortPicker,
-      EffortPickerContent: effort.EffortPickerContent,
       MarkdownContent: markdown.MarkdownContent,
-      ModelPickerContent: model.ModelPickerContent,
+      ModelMenu: model.ModelMenu,
+      ModelMenuContent: model.ModelMenuContent,
+      modelMenuRows: model.modelMenuRows,
       PickerSurface: surface.PickerSurface,
       ThreadView: thread.ThreadView,
     }));
@@ -388,27 +387,27 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.equal((claudeEn.match(/data-slot="access-option"/g) ?? []).length, 6);
   assert.match(
     claudeEn,
-    /Plan mode: reads and plans, edits no file\. Commands its safety check approves can still run\. · Enforced by plan mode/,
+    /Plan mode: reads and plans, edits no file\. Commands its safety check approves can still run · Enforced by plan mode/,
   );
   assert.match(
     claudeEn,
-    /Asks before edits, commands and network access\. · Enforced by approval prompts/,
+    /Asks before edits, commands and network access · Enforced by approval prompts/,
   );
   assert.match(
     claudeEn,
-    /Edits files and runs common file commands; asks before other commands\. · Enforced by approval prompts/,
+    /Edits files and runs common file commands; asks before other commands · Enforced by approval prompts/,
   );
   assert.match(
     claudeEn,
-    /Works without asking; its safety check reviews each action\. · Enforced by the agent’s classifier/,
+    /Works without asking; its safety check reviews each action · Enforced by the agent’s classifier/,
   );
   assert.match(
     claudeEn,
-    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+    /Runs any command and changes any file, without asking · No restrictions enforced/,
   );
   assert.match(
     claudeEn,
-    /Runs what your Claude Code settings already allow; refuses the rest without asking\. · Enforced by approval prompts/,
+    /Runs what your Claude Code settings already allow; refuses the rest without asking · Enforced by approval prompts/,
   );
   assert.doesNotMatch(
     claudeEn,
@@ -428,27 +427,27 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.match(codexEn, /Read only/);
   assert.match(
     codexEn,
-    /Reads and answers; its sandbox blocks every change\. · Enforced by the sandbox/,
+    /Reads and answers; its sandbox blocks every change · Enforced by the sandbox/,
   );
   assert.match(codexEn, /Ask first/);
   assert.match(
     codexEn,
-    /Asks before every command and edit, reading included\. · Enforced by approval prompts/,
+    /Asks before every command and edit, reading included · Enforced by approval prompts/,
   );
   assert.match(codexEn, /Can edit/);
   assert.match(
     codexEn,
-    /Edits and runs commands inside the project and temporary folders; asks before reaching outside\. · Enforced by the sandbox/,
+    /Edits and runs commands inside the project and temporary folders; asks before reaching outside · Enforced by the sandbox/,
   );
   assert.match(codexEn, /Auto/);
   assert.match(
     codexEn,
-    /As Can edit, and Codex itself reviews requests to reach outside, without asking you\. · Enforced by the agent’s classifier/,
+    /As Can edit, and Codex itself reviews requests to reach outside, without asking you · Enforced by the agent’s classifier/,
   );
   assert.match(codexEn, /Full access/);
   assert.match(
     codexEn,
-    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+    /Runs any command and changes any file, without asking · No restrictions enforced/,
   );
   assert.doesNotMatch(
     codexEn,
@@ -467,23 +466,23 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.equal((agyEn.match(/data-slot="access-option"/g) ?? []).length, 5);
   assert.match(
     agyEn,
-    /Plan mode: reads and writes a plan in its own folder; changes nothing in the project\. · Enforced by plan mode/,
+    /Plan mode: reads and writes a plan in its own folder; changes nothing in the project · Enforced by plan mode/,
   );
   assert.match(
     agyEn,
-    /Asks before edits and commands\. Commands start in a sandbox that cannot write; it asks again to run one outside it\. · Enforced by approval prompts/,
+    /Asks before edits and commands\. Commands start in a sandbox that cannot write; it asks again to run one outside it · Enforced by approval prompts/,
   );
   assert.match(
     agyEn,
-    /Edits files without asking; asks before commands, which start in its sandbox\. · Enforced by approval prompts/,
+    /Edits files without asking; asks before commands, which start in its sandbox · Enforced by approval prompts/,
   );
   assert.match(
     agyEn,
-    /Edits and runs commands in the project without asking; cannot write outside it\. · Enforced by the sandbox/,
+    /Edits and runs commands in the project without asking; cannot write outside it · Enforced by the sandbox/,
   );
   assert.match(
     agyEn,
-    /Runs any command and changes any file, without asking\. · No restrictions enforced/,
+    /Runs any command and changes any file, without asking · No restrictions enforced/,
   );
   assert.doesNotMatch(
     agyEn,
@@ -511,7 +510,7 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.match(claudeTr, /Salt okunur/);
   assert.match(
     claudeTr,
-    /Plan modu: okur ve planlar, dosya düzenlemez\. Güvenlik denetiminin onayladığı komutlar yine çalışabilir\. · Plan modu uygular/,
+    /Plan modu: okur ve planlar, dosya düzenlemez\. Güvenlik denetiminin onayladığı komutlar yine çalışabilir · Plan modu uygular/,
   );
   assert.match(claudeTr, /Önce sor/);
   assert.match(claudeTr, /Düzenleyebilir/);
@@ -520,7 +519,7 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   assert.match(claudeTr, /Sormadan reddet/);
   assert.match(
     claudeTr,
-    /Claude Code ayarlarının zaten izin verdiğini çalıştırır; gerisini sormadan reddeder\./,
+    /Claude Code ayarlarının zaten izin verdiğini çalıştırır; gerisini sormadan reddeder · Onay istemleri uygular/,
   );
   assert.doesNotMatch(claudeTr, /geçici klasörler|kendi klasörüne/);
 
@@ -532,22 +531,22 @@ test("access picker shows each agent's own mode notes (never another's) and fall
   );
   assert.match(
     codexTr,
-    /Okur ve yanıtlar; sandbox&#x27;ı her değişikliği engeller\. · Korumalı alan uygular/,
+    /Okur ve yanıtlar; sandbox&#x27;ı her değişikliği engeller · Korumalı alan uygular/,
   );
   assert.match(
     codexTr,
-    /Düzenleyebilir gibi; dışarı çıkma isteklerini sana sormadan Codex kendisi inceler\./,
+    /Düzenleyebilir gibi; dışarı çıkma isteklerini sana sormadan Codex kendisi inceler · /,
   );
   assert.doesNotMatch(codexTr, /Güvenlik denetimi|kendi klasörüne/);
 
   const agyTr = renderPicker("tr", "antigravity", agyOffers, "ask");
   assert.match(
     agyTr,
-    /Plan modu: okur ve kendi klasörüne bir plan yazar; projede hiçbir şeyi değiştirmez\. · Plan modu uygular/,
+    /Plan modu: okur ve kendi klasörüne bir plan yazar; projede hiçbir şeyi değiştirmez · Plan modu uygular/,
   );
   assert.match(
     agyTr,
-    /Komutlar yazamayan bir sandbox&#x27;ta başlar; dışında çalıştırmak için yeniden sorar\./,
+    /Komutlar yazamayan bir sandbox&#x27;ta başlar; dışında çalıştırmak için yeniden sorar · /,
   );
   assert.doesNotMatch(agyTr, /Güvenlik denetimi|geçici klasörler/);
 });
@@ -781,18 +780,18 @@ test("a model with variants is one row and sends the variant's id for the chosen
 
     const modelChip = () =>
       find(env.body, (n) => attr(n, "data-slot") === "model-chip")!;
-    // Initially no model chosen -> chip says "Default".
-    assert.match(textOf(modelChip()), /Default/);
+    // Initially no model chosen -> the chip names the one that is the default.
+    assert.match(textOf(modelChip()), /Fast/);
 
-    // Open model picker: Gemini Pro is ONE row (not two variant rows), and agent column shows only Antigravity.
+    // Open the menu: Gemini Pro is ONE row (not two variant rows), and an open session's agent is
+    // not there to change.
     await act(async () => {
       env.dispatch(modelChip(), "click", { detail: 1 });
     });
-    const agentRows = collect(env.body).filter(
-      (n) => attr(n, "data-slot") === "model-picker-agent",
+    assert.equal(
+      find(env.body, (n) => attr(n, "data-slot") === "model-menu-agent"),
+      undefined,
     );
-    assert.equal(agentRows.length, 1);
-    assert.equal(attr(agentRows[0], "data-agent"), "antigravity");
 
     const modelRows = collect(env.body).filter(
       (n) => attr(n, "data-slot") === "model-row",
@@ -802,20 +801,11 @@ test("a model with variants is one row and sends the variant's id for the chosen
     );
     assert.equal(geminiRows.length, 1);
 
-    // Choose Gemini Pro -> model chip shows "Gemini Pro" and effort chip appears.
+    // Choose Gemini Pro -> the chip shows it, and its efforts are there in the same menu.
     await act(async () => {
       env.dispatch(geminiRows[0], "click", { detail: 1 });
     });
-    assert.match(textOf(modelChip()), /Gemini Pro/);
-
-    const effortChip = () =>
-      find(env.body, (n) => attr(n, "data-slot") === "effort-chip");
-    assert.ok(effortChip(), "Effort chip shown for variant model");
-
-    // Open effort picker and choose "High".
-    await act(async () => {
-      env.dispatch(effortChip()!, "click", { detail: 1 });
-    });
+    assert.match(textOf(modelChip()), /Gemini Pro\s+Default effort/);
     const highOpt = find(
       env.body,
       (n) =>
@@ -882,7 +872,8 @@ test("loading agent shows three skeletons while another agent's list is usable, 
         ];
       }
       agyCalls += 1;
-      if (agyCalls === 1) {
+      // Asked for when the menu opens, and again when its agent is chosen.
+      if (agyCalls <= 2) {
         return Promise.reject(new SessionsError("internal", "CLI timed out"));
       }
       return [
@@ -919,7 +910,7 @@ test("loading agent shows three skeletons while another agent's list is usable, 
     const modelChip = () =>
       find(env.body, (n) => attr(n, "data-slot") === "model-chip")!;
 
-    // Open Model picker in new session -> triggers independent models.get for all 3 agents.
+    // Open the menu in a new session -> asks for the models of all 3 agents, each on its own.
     await act(async () => {
       env.dispatch(modelChip(), "click", { detail: 1 });
       await Promise.resolve();
@@ -932,30 +923,38 @@ test("loading agent shows three skeletons while another agent's list is usable, 
       );
     assert.equal(skeletons().length, 3);
 
-    // Switch to Codex in the left column while Claude is STILL pending -> Codex's models are immediately usable!
+    // Change to Codex while Claude is STILL pending -> its models are usable at once, and it is
+    // the session's agent from then on.
     const agentBtn = (agent: Agent) =>
       find(
         env.body,
         (n) =>
-          attr(n, "data-slot") === "model-picker-agent" &&
+          attr(n, "data-slot") === "model-menu-agent" &&
           attr(n, "data-agent") === agent,
       )!;
     await act(async () => {
       env.dispatch(agentBtn("codex"), "click", { detail: 1 });
     });
     assert.equal(skeletons().length, 0);
+    assert.equal(attr(modelChip(), "data-agent"), "codex");
+    assert.equal(attr(agentBtn("codex"), "aria-checked"), "true");
     const codexText = textOf(
-      find(env.body, (n) => attr(n, "data-slot") === "model-picker-content"),
+      find(env.body, (n) => attr(n, "data-slot") === "model-menu-content"),
     );
     assert.match(codexText, /Codex Pro/);
     assert.match(codexText, /Codex Mini/);
 
-    // Typing filters and Enter chooses via keyboard!
-    const searchInput = () =>
-      find(env.body, (n) => attr(n, "data-slot") === "model-picker-search")!;
+    // A short list has no filter field until something is typed.
+    const filterInput = () =>
+      find(env.body, (n) => attr(n, "data-slot") === "model-menu-filter")!;
+    assert.equal(filterInput(), undefined);
     await act(async () => {
-      Object.assign(searchInput(), { value: "mini" });
-      env.dispatch(searchInput(), "input");
+      const row = find(env.body, (n) => attr(n, "data-slot") === "model-row")!;
+      env.dispatch(row, "keydown", { key: "m" });
+    });
+    await act(async () => {
+      Object.assign(filterInput(), { value: "mini" });
+      env.dispatch(filterInput(), "input");
     });
     const filteredRows = collect(env.body).filter(
       (n) => attr(n, "data-slot") === "model-row",
@@ -965,10 +964,10 @@ test("loading agent shows three skeletons while another agent's list is usable, 
 
     // Switch to Antigravity -> failed list shows Retry, clicking Retry loads it in place.
     await act(async () => {
-      Object.assign(searchInput(), { value: "" });
-      env.dispatch(searchInput(), "input");
       env.dispatch(agentBtn("antigravity"), "click", { detail: 1 });
     });
+    // What was typed for the other agent's models went with them.
+    assert.equal(filterInput(), undefined);
     const retryBtn = find(
       env.body,
       (n) => attr(n, "data-slot") === "models-retry",
@@ -980,16 +979,20 @@ test("loading agent shows three skeletons while another agent's list is usable, 
     });
     assert.match(
       textOf(
-        find(env.body, (n) => attr(n, "data-slot") === "model-picker-content"),
+        find(env.body, (n) => attr(n, "data-slot") === "model-menu-content"),
       ),
       /Agy One/,
     );
 
-    // Switch back to Claude while still pending -> resolve Claude's promise while picker is open -> appears in place!
+    const focusedAgent = () =>
+      attr(env.activeElement() ?? undefined, "data-agent");
+    // On to Claude with the arrow, while still pending -> its list appears in place, and the keys
+    // stay on the agents: a list that arrives late takes no focus.
     await act(async () => {
-      env.dispatch(agentBtn("claude"), "click", { detail: 1 });
+      env.dispatch(agentBtn("antigravity"), "keydown", { key: "ArrowRight" });
     });
     assert.equal(skeletons().length, 3);
+    assert.equal(focusedAgent(), "claude");
     await act(async () => {
       resolveClaude([
         {
@@ -1007,19 +1010,20 @@ test("loading agent shows three skeletons while another agent's list is usable, 
     assert.equal(skeletons().length, 0);
     assert.match(
       textOf(
-        find(env.body, (n) => attr(n, "data-slot") === "model-picker-content"),
+        find(env.body, (n) => attr(n, "data-slot") === "model-menu-content"),
       ),
       /Claude Sonnet/,
     );
 
-    // ArrowDown from Default to Claude Sonnet and Enter chooses it!
-    await act(async () => {
-      env.dispatch(searchInput(), "keydown", { key: "ArrowDown" });
-    });
-    await act(async () => {
-      env.dispatch(searchInput(), "keydown", { key: "Enter" });
-    });
-    assert.match(textOf(modelChip()), /Claude Sonnet/);
+    assert.equal(focusedAgent(), "claude");
+
+    // It is the default, so it says so itself: there is no "Default" line beside it.
+    const claudeRows = collect(env.body).filter(
+      (n) => attr(n, "data-slot") === "model-row",
+    );
+    assert.equal(claudeRows.length, 1);
+    assert.equal(attr(claudeRows[0], "aria-selected"), "true");
+    assert.match(textOf(modelChip()), /Claude Sonnet\s+Default effort/);
   } finally {
     if (root) await act(async () => root!.unmount());
     env.uninstall();
@@ -1162,7 +1166,7 @@ test("efforts are hidden for a model without them, and an unsupported saved effo
 
     const textarea = () => find(env.body, (n) => n.tagName === "textarea")!;
     const effortChip = () =>
-      find(env.body, (n) => attr(n, "data-slot") === "effort-chip");
+      find(env.body, (n) => attr(n, "data-slot") === "model-chip-effort");
 
     // Before models finish loading: saved effort "high" has NOT been dropped yet.
     await act(async () => {
@@ -1296,8 +1300,11 @@ test("an account is required for an agent with accounts, and hidden for agents w
     );
     assert.equal(accountRows.length, 2);
     assert.ok(
-      find(accountRows[1], (n) => attr(n, "data-slot") === "account-row-meta"),
-      "Reserved metadata slot in account row",
+      find(
+        accountRows[1],
+        (n) => attr(n, "data-slot") === "account-row-figures",
+      ),
+      "The two figures' place in an account's line",
     );
 
     // Choose "Work" -> chip shows "Work", Send becomes enabled, and sending passes accountId/accountName.
@@ -1329,21 +1336,12 @@ test("an account is required for an agent with accounts, and hidden for agents w
     const codexAgentBtn = find(
       env.body,
       (n) =>
-        attr(n, "data-slot") === "model-picker-agent" &&
+        attr(n, "data-slot") === "model-menu-agent" &&
         attr(n, "data-agent") === "codex",
     )!;
     await act(async () => {
       env.dispatch(codexAgentBtn, "click", { detail: 1 });
       await Promise.resolve();
-    });
-    const defaultRow = find(
-      env.body,
-      (n) =>
-        attr(n, "data-slot") === "model-row" &&
-        attr(n, "data-model-kind") === "default",
-    )!;
-    await act(async () => {
-      env.dispatch(defaultRow, "click", { detail: 1 });
     });
     assert.equal(accountChip(), undefined);
     await act(async () => {
@@ -1432,7 +1430,7 @@ test("remembered choices per project restore agent/model/effort/access and never
     const modelChip = () =>
       find(env.body, (n) => attr(n, "data-slot") === "model-chip")!;
     const effortChip = () =>
-      find(env.body, (n) => attr(n, "data-slot") === "effort-chip")!;
+      find(env.body, (n) => attr(n, "data-slot") === "model-chip-effort")!;
 
     // Pick model "Codex Pro", effort "High", access "Ask first", then arm "Full access".
     await act(async () => {
@@ -1446,10 +1444,6 @@ test("remembered choices per project restore agent/model/effort/access and never
     )!;
     await act(async () => {
       env.dispatch(codexProRow, "click", { detail: 1 });
-    });
-
-    await act(async () => {
-      env.dispatch(effortChip(), "click", { detail: 1 });
     });
     const highOpt = find(
       env.body,
@@ -1530,7 +1524,7 @@ test("remembered choices per project restore agent/model/effort/access and never
 test("pickers use Popover on wide windows and bottom Sheet below 720 px with the next-message note", async () => {
   for (const isNarrow of [false, true]) {
     const env = mountRadixDom({ narrow: isNarrow });
-    const { PickerSurface, EffortPickerContent } = await loadViews();
+    const { PickerSurface } = await loadViews();
     let root: { unmount(): void } | undefined;
     try {
       const { createRoot } = await import("react-dom/client");
@@ -1552,11 +1546,7 @@ test("pickers use Popover on wide windows and bottom Sheet below 720 px with the
                 slot: "effort-picker",
                 trigger: createElement("button", { type: "button" }, "Effort"),
               },
-              createElement(EffortPickerContent, {
-                efforts: ["low", "high"],
-                value: "low",
-                onSelect() {},
-              }),
+              "Low, High",
             ),
           ),
         );
@@ -1583,7 +1573,7 @@ test("pickers use Popover on wide windows and bottom Sheet below 720 px with the
 });
 
 test("account picker renders colour dots and reserved metadata space, and demo client answers accounts.get with markdown seed", async () => {
-  const { AccountPickerContent, MarkdownContent, ModelPickerContent } =
+  const { AccountPickerContent, MarkdownContent, ModelMenuContent } =
     await loadViews();
   const html = renderToStaticMarkup(
     createElement(
@@ -1605,32 +1595,38 @@ test("account picker renders colour dots and reserved metadata space, and demo c
   );
   assert.match(html, /bg-account-terra/);
   assert.match(html, /bg-account-olive/);
-  assert.match(html, /data-slot="account-row-meta"/);
+  // Nothing read of them yet: a dash under each heading.
+  assert.equal(
+    (html.match(/data-slot="account-row-figures"/g) ?? []).length,
+    2,
+  );
+  assert.equal((html.match(/—/g) ?? []).length, 4);
   assert.match(html, /Personal/);
   assert.match(html, /Work/);
 
-  // ModelPickerContent renders single agent column when switching is disallowed.
+  // An open session keeps its agent: the menu holds its models and efforts alone.
+  const modelsEntry = { status: "ready" as const, models: claudeList("") };
   const fixedModelHtml = renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
       { value: i18nValue("en") },
-      createElement(ModelPickerContent, {
+      createElement(ModelMenuContent, {
         agents: [CLAUDE_AGENT, CODEX_AGENT, AGY_AGENT],
         selectedAgent: "claude",
+        modelState: resolveModelState({ modelsEntry }),
         allowAgentSwitch: false,
         isNarrow: false,
-        modelsEntryFor: () => ({ status: "ready" as const, models: [] }),
-        accountNameFor: () => "Personal",
+        modelsEntryFor: () => modelsEntry,
         onRequestModels() {},
-        onSelect() {},
+        onSelectModel() {},
+        onSelectEffort() {},
+        onClose() {},
       }),
     ),
   );
-  assert.equal(
-    (fixedModelHtml.match(/data-slot="model-picker-agent"/g) ?? []).length,
-    1,
-  );
-  assert.match(fixedModelHtml, /Personal/);
+  assert.doesNotMatch(fixedModelHtml, /model-menu-agent|Codex/);
+  assert.match(fixedModelHtml, /data-model-id="sonnet"/);
+  assert.match(fixedModelHtml, /data-effort="xhigh"/);
 
   // Demo client answers accounts.get and seeds a rich markdown answer.
   const demo = createDemoClient({ stepMs: 0 });
@@ -1664,99 +1660,90 @@ test("account picker renders colour dots and reserved metadata space, and demo c
   }
 });
 
-test("effort chip accessible name contains its visible text in order", async () => {
-  const { EffortPicker } = await loadViews();
-  const cases = [
-    {
-      locale: "en" as const,
-      value: undefined,
-      isNarrow: false,
-      expected: "Effort Default",
-    },
-    {
-      locale: "en" as const,
-      value: "high",
-      isNarrow: true,
-      expected: "Effort High",
-    },
-    {
-      locale: "tr" as const,
-      value: undefined,
-      isNarrow: false,
-      expected: "Düşünme düzeyi Varsayılan",
-    },
-    {
-      locale: "tr" as const,
-      value: "high",
-      isNarrow: true,
-      expected: "Düşünme düzeyi Yüksek",
-    },
-  ];
-
-  const rawVisibleText = (node: Fake): string => {
-    if (attr(node, "aria-hidden") === "true") return "";
-    const n = node as { data?: string; textContent?: string };
-    const own =
-      (n.data ?? "") + (typeof n.textContent === "string" ? n.textContent : "");
-    return (own + node.childNodes.map(rawVisibleText).join("")).replace(
-      /\u00a0/g,
-      " ",
-    );
-  };
-
-  for (const { locale, value, isNarrow, expected } of cases) {
-    const env = mountRadixDom({ narrow: isNarrow });
-    let root: { unmount(): void } | undefined;
+test("the model chip says the real model and effort, one word for what nobody can name, and its name holds what is on screen", async () => {
+  const { ModelMenu } = await loadViews();
+  const known = claudeList(" 5.5").map((m) => ({
+    ...m,
+    isDefault: m.id === "opus",
+  }));
+  const chipText = async (
+    locale: "en" | "tr",
+    models: Model[],
+    model?: string,
+    effort?: string,
+  ) => {
+    const modelsEntry = { status: "ready" as const, models };
+    const env = mountRadixDom();
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(env.rootEl as unknown as Element);
     try {
-      const { createRoot } = await import("react-dom/client");
-      const mounted = createRoot(env.rootEl as unknown as Element);
-      root = mounted;
       await act(async () => {
-        mounted.render(
+        root.render(
           createElement(
             I18nContext.Provider,
             { value: i18nValue(locale) },
-            createElement(EffortPicker, {
-              efforts: ["low", "medium", "high"],
-              value,
-              isNarrow,
-              onSelect() {},
+            createElement(ModelMenu, {
+              agents: [CLAUDE_AGENT],
+              selectedAgent: "claude",
+              selectedModelId: model,
+              modelState: resolveModelState({
+                modelsEntry,
+                selectedModelId: model,
+                selectedEffort: effort,
+              }),
+              allowAgentSwitch: false,
+              isNarrow: false,
+              modelsEntryFor: () => modelsEntry,
+              onRequestModels() {},
+              onSelectModel() {},
+              onSelectEffort() {},
             }),
           ),
         );
       });
-
       const chip = find(
         env.body,
-        (n) => attr(n, "data-slot") === "effort-chip",
+        (n) => attr(n, "data-slot") === "model-chip",
+      )!;
+      // The word a row too narrow shows instead is not on screen here.
+      const spans = collect(chip).filter(
+        (n) => !(attr(n, "class") ?? "").startsWith("hidden"),
       );
-      assert.ok(
-        chip,
-        `effort chip rendered (${locale}, value=${String(value)})`,
-      );
-
-      const visibleText = rawVisibleText(chip).replace(/\s+/g, " ").trim();
-      const ariaLabel = attr(chip, "aria-label")?.replace(/\s+/g, " ").trim();
-      const accessibleName = ariaLabel || visibleText;
-
-      assert.ok(
-        accessibleName
-          .toLocaleLowerCase(locale)
-          .includes(visibleText.toLocaleLowerCase(locale)),
-        `expected accessible name "${accessibleName}" to contain visible text "${visibleText}"`,
-      );
-      assert.equal(visibleText, expected);
-      assert.ok(
-        accessibleName
-          .toLocaleLowerCase(locale)
-          .includes(expected.toLocaleLowerCase(locale)),
-        `expected accessible name "${accessibleName}" to contain "${expected}"`,
-      );
+      const seen = spans
+        .filter((n) => n.childNodes.every((c) => c.childNodes.length === 0))
+        .map((n) => textOf(n).trim())
+        .filter(Boolean)
+        .join(" ");
+      const name = attr(chip, "aria-label")!;
+      assert.ok(name.includes(seen), `"${name}" holds "${seen}"`);
+      return seen;
     } finally {
-      if (root) await act(async () => root!.unmount());
+      await act(async () => root.unmount());
       env.uninstall();
     }
-  }
+  };
+  // Nobody chose, nobody can name it: said once.
+  assert.equal(
+    await chipText("en", claudeList("")),
+    "Default model and effort",
+  );
+  assert.equal(
+    await chipText("tr", claudeList("")),
+    "Varsayılan model ve düzey",
+  );
+  assert.equal(
+    await chipText("en", claudeList(""), undefined, "high"),
+    "Default model High",
+  );
+  // The default is known: its own name, although nobody chose it.
+  assert.equal(await chipText("en", known), "Opus 5.5 Default effort");
+  assert.equal(
+    await chipText("tr", known, "sonnet", "high"),
+    "Sonnet 5.5 Yüksek",
+  );
+  // No efforts: no word about them.
+  assert.equal(await chipText("en", known, "haiku"), "Haiku 5.5");
+  assert.equal(await chipText("en", known, "gone"), "gone Not in the list");
 });
 
 /** The new session view, mounted on a scripted client, with what these tests press and read. */
@@ -1953,7 +1940,7 @@ test("Claude's effort is chosen before a model and before an account, and goes w
     assert.match(page.account(), /Choose an account/);
     assert.match(textOf(page.slot("model-chip")), /Default/);
     // No account, no model, no default the engine knows of: the levels are there to choose from.
-    await page.press(page.slot("effort-chip"));
+    await page.press(page.slot("model-chip"));
     const offered = collect(page.env.body)
       .filter((n) => attr(n, "data-slot") === "effort-option")
       .map((n) => attr(n, "data-effort"));
@@ -1961,18 +1948,18 @@ test("Claude's effort is chosen before a model and before an account, and goes w
     await page.press(
       page.slot("effort-option", (n) => attr(n, "data-effort") === "high"),
     );
-    assert.match(textOf(page.slot("effort-chip")), /High/);
+    assert.match(textOf(page.slot("model-chip-effort")), /High/);
 
     // Choosing the account reads its own list, and the level stays chosen.
     await page.pickAccount("acc-personal");
     assert.match(page.account(), /Personal/);
-    assert.match(textOf(page.slot("effort-chip")), /High/);
+    assert.match(textOf(page.slot("model-chip-effort")), /High/);
     // "Default" pressed again keeps it too: the level does not hang on a model.
     await page.press(page.slot("model-chip"));
     await page.press(
       page.slot("model-row", (n) => attr(n, "data-model-kind") === "default"),
     );
-    assert.match(textOf(page.slot("effort-chip")), /High/);
+    assert.match(textOf(page.slot("model-chip-effort")), /High/);
 
     await page.send("Hello");
     assert.equal(script.createdThreads.length, 1);
@@ -2000,13 +1987,12 @@ test("a model and an effort chosen before the account stay chosen when the accou
     await page.press(
       page.slot("model-row", (n) => attr(n, "data-model-id") === "fable"),
     );
-    await page.press(page.slot("effort-chip"));
     await page.press(
       page.slot("effort-option", (n) => attr(n, "data-effort") === "high"),
     );
     await page.pickAccount("acc-personal");
-    assert.match(textOf(page.slot("model-chip")), /^\s*Fable 5\.2\s*$/);
-    assert.match(textOf(page.slot("effort-chip")), /High/);
+    assert.match(textOf(page.slot("model-chip")), /^\s*Fable 5\.2\s+High\s*$/);
+    assert.match(textOf(page.slot("model-chip-effort")), /High/);
     // Its row in the account's list is the chosen one, and another effort leaves the model alone.
     await page.press(page.slot("model-chip"));
     assert.equal(
@@ -2016,8 +2002,6 @@ test("a model and an effort chosen before the account stay chosen when the accou
       ),
       "claude-fable-5-2",
     );
-    await page.press(page.slot("model-chip"));
-    await page.press(page.slot("effort-chip"));
     await page.press(
       page.slot("effort-option", (n) => attr(n, "data-effort") === "max"),
     );
@@ -2025,6 +2009,124 @@ test("a model and an effort chosen before the account stay chosen when the accou
     assert.equal(script.createdThreads[0].model, "fable");
     assert.equal(script.sentMessages[0].options?.model, "fable");
     assert.equal(script.sentMessages[0].options?.effort, "max");
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("the model list has a Default line only while nobody can name the default, and in an open session only while it has no model", async () => {
+  const { modelMenuRows } = await loadViews();
+  const { t } = i18nValue("en");
+  const rows = (
+    models: Model[],
+    selectedModelId: string | undefined,
+    newSession: boolean,
+  ) =>
+    modelMenuRows({ models, selectedModelId, newSession, t }).map(
+      (row) => `${row.selected ? "*" : ""}${row.key}`,
+    );
+  const early = modelsFor("claude", "acc-1");
+  const known = early.map((m) => ({ ...m, isDefault: m.id === "opus" }));
+  const ids = ["opus", "sonnet", "haiku", "claude-fable-5-2"];
+  assert.deepEqual(rows(early, undefined, true), ["*__default__", ...ids]);
+  // A session on Sonnet goes on with it when no model is named: Default would not mean the default.
+  assert.deepEqual(rows(early, "sonnet", false), [
+    "opus",
+    "*sonnet",
+    ...ids.slice(2),
+  ]);
+  assert.deepEqual(rows(early, undefined, false)[0], "*__default__");
+  // Known, the default says so itself, and is what a session nobody chose a model for shows.
+  assert.deepEqual(rows(known, undefined, true), ["*opus", ...ids.slice(1)]);
+  assert.deepEqual(rows(known, "fable", true), [
+    ...ids.slice(0, 3),
+    "*claude-fable-5-2",
+  ]);
+  assert.deepEqual(rows(known, "gone", true), ["*missing:gone", ...ids]);
+});
+
+test("a long model list shows its first five and the rest on request, or at once when the chosen one is among them", async () => {
+  const script = makeScriptedClient({
+    agents: [CODEX_AGENT],
+    modelsHandler: (agent) => modelsFor(agent),
+  });
+  const page = await mountNewSession(script);
+  const shown = () =>
+    collect(page.env.body)
+      .filter((n) => attr(n, "data-slot") === "model-row")
+      .map((n) => attr(n, "data-model-id"));
+  try {
+    const all = modelsFor("codex").map((m) => m.id);
+    await page.press(page.slot("model-chip"));
+    assert.deepEqual(shown(), all.slice(0, 5));
+    assert.match(textOf(page.slot("model-menu-more")), /4 more models/);
+    await page.press(page.slot("model-menu-more"));
+    assert.deepEqual(shown(), all);
+    assert.equal(page.slot("model-menu-more"), undefined);
+    // Its efforts are there; the one the list recommends says so, and none is chosen yet.
+    const recommended = page.slot(
+      "effort-option",
+      (n) => attr(n, "data-effort") === "medium",
+    );
+    assert.match(textOf(recommended), /Medium\s*recommended/);
+    await page.press(
+      page.slot("model-row", (n) => attr(n, "data-model-id") === all[7]),
+    );
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "max"),
+    );
+    assert.match(textOf(page.slot("model-chip")), /GPT-6-Luna\s+Max/);
+    await page.press(page.slot("model-chip"));
+    assert.deepEqual(shown(), all);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("changing to another agent and back keeps what each was given; another project starts with its own", async () => {
+  const script = makeScriptedClient({
+    projects: [makeProject("p1", "relay"), makeProject("p2", "storefront")],
+    agents: [CLAUDE_AGENT, CODEX_AGENT],
+    accountsByAgent: { claude: [TWO_ACCOUNTS[0]] },
+    modelsHandler: (agent, accountId) => modelsFor(agent, accountId),
+  });
+  const page = await mountNewSession(script);
+  const agent = (id: Agent) =>
+    page.press(
+      page.slot("model-menu-agent", (n) => attr(n, "data-agent") === id),
+    );
+  const chip = () =>
+    textOf(page.slot("model-chip")).replace(/\s+/g, " ").trim();
+  try {
+    await page.render("p1", 1);
+    await page.press(page.slot("model-chip"));
+    await page.press(
+      page.slot("model-row", (n) => attr(n, "data-model-id") === "sonnet"),
+    );
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "xhigh"),
+    );
+    assert.equal(chip(), "Sonnet 5.5 Extra high");
+    // Choosing an effort closed the menu: nothing more is to be chosen in it.
+    assert.equal(page.slot("model-menu-content"), undefined);
+
+    await page.press(page.slot("model-chip"));
+    await agent("codex");
+    assert.equal(chip(), "GPT-6.3-Astra Default effort");
+    await agent("claude");
+    assert.equal(chip(), "Sonnet 5.5 Extra high");
+    // Haiku takes no effort: chosen, it closes the menu at once.
+    await page.press(
+      page.slot("model-row", (n) => attr(n, "data-model-id") === "haiku"),
+    );
+    assert.equal(page.slot("model-menu-content"), undefined);
+    assert.equal(chip(), "Haiku 5.5");
+
+    await page.render("p2", 2);
+    await page.press(page.slot("model-chip"));
+    await agent("codex");
+    await agent("claude");
+    assert.match(chip(), /^Default model and effort/);
   } finally {
     await page.unmount();
   }

@@ -12,11 +12,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { T } from "@/data/i18n";
 import type { SessionsStore } from "../store";
-import { LimitsRow } from "./LimitsRow";
 
 /**
- * The foot of the list: the limits row, Add project and the list's menu (Show archived, and
- * Session settings… where the client can open the app's pages).
+ * The foot of the list: Add project and the list's menu (Show archived, and Session settings…
+ * where the client can open the app's pages).
  */
 export function ThreadListFooter({
   store,
@@ -40,8 +39,6 @@ export function ThreadListFooter({
   const canOpenPages = Boolean(store.client.openPage);
   return (
     <>
-      <LimitsRow />
-
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-border px-2">
         <div>
           {canPickFolder && projects.length > 0 && (

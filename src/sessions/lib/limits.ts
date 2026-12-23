@@ -1,5 +1,6 @@
 // What the Sessions page shows about limits, worked out from the engine's neutral entries: which
-// entries are in use, each window's name and how full it is now, and the sentences around them.
+// one a session counts against, each window's name and how full it is now, and the sentences
+// around them.
 // Every name here (an account's, a CLI's label, a vendor's window label) is text, never markup.
 
 import type {
@@ -11,32 +12,17 @@ import type {
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
 import { clockLocative } from "../../../shared/tr-dative";
 import type { Locale, T } from "@/data/i18n";
-import { formatUsed } from "@/lib/meter";
+import { formatPercent, formatUsed, percentUsed } from "@/lib/meter";
 import { formatClock } from "@/lib/time";
-import { limitsKey } from "../store/limits";
-
-const AGENT_ORDER: readonly Agent[] = ["claude", "codex", "antigravity"];
 
 /** The composer shows a window's line from this much used. */
 export const COMPOSER_LIMIT_FROM = 80;
 
-/** An entry the page shows: the engine's entry when it has one, otherwise only who it is for. */
+/** An account the page shows: the engine's entry when it has one, otherwise only who it is. */
 export interface LimitsSlot {
-  key: string;
   agent: Agent;
-  accountId?: string;
   name?: string;
   entry?: Limits;
-}
-
-function slotOf(entry: Limits): LimitsSlot {
-  return {
-    key: limitsKey(entry),
-    agent: entry.agent,
-    ...(entry.accountId !== undefined ? { accountId: entry.accountId } : {}),
-    ...(entry.name !== undefined ? { name: entry.name } : {}),
-    entry,
-  };
 }
 
 /** The entry a thread's turns count against: its Claude account, or its agent's CLI sign-in. */
@@ -89,72 +75,6 @@ export function accountRemoved(
 ): boolean {
   const id = accountNotListed(accounts, thread);
   return id !== undefined && accounts?.missing?.includes(id) === true;
-}
-
-/**
- * The entries in use, in the order Claude, Codex, Antigravity: each Claude account a thread runs
- * as, and an agent with at least one thread. One with no entry yet is still listed (no numbers).
- */
-export function slotsInUse(
-  limits: readonly Limits[],
-  threads: readonly (Pick<Thread, "agent" | "accountId" | "accountName"> &
-    Partial<Pick<Thread, "archived">>)[],
-): LimitsSlot[] {
-  const slots: LimitsSlot[] = [];
-  for (const agent of AGENT_ORDER) {
-    // An archived thread runs on nothing: it does not make its account "in use".
-    const own = threads.filter(
-      (thread) => thread.agent === agent && thread.archived !== true,
-    );
-    if (own.length === 0) continue;
-    if (agent !== "claude") {
-      const entry = entryForThread(limits, { agent });
-      slots.push(entry ? slotOf(entry) : { key: `${agent}:cli:`, agent });
-      continue;
-    }
-    const seen = new Set<string>();
-    const used = own.filter((thread) => {
-      if (thread.accountId === undefined || seen.has(thread.accountId)) {
-        return false;
-      }
-      seen.add(thread.accountId);
-      return true;
-    });
-    // In the engine's order of accounts; one it does not know about yet goes last.
-    const known = limits.filter(
-      (entry) =>
-        entry.agent === "claude" &&
-        entry.accountId !== undefined &&
-        seen.has(entry.accountId),
-    );
-    for (const entry of known) slots.push(slotOf(entry));
-    for (const thread of used) {
-      if (known.some((entry) => entry.accountId === thread.accountId)) continue;
-      slots.push({
-        key: `claude:account:${thread.accountId}`,
-        agent: "claude",
-        accountId: thread.accountId,
-        ...(thread.accountName !== undefined
-          ? { name: thread.accountName }
-          : {}),
-      });
-    }
-  }
-  return slots;
-}
-
-/** Entries as the popover draws them, in the order given. */
-export function slotsFor(limits: readonly Limits[]): LimitsSlot[] {
-  return limits.map(slotOf);
-}
-
-/** Whether the engine reports entries that no session here runs on (their home is Accounts). */
-export function hasOtherEntries(
-  limits: readonly Limits[],
-  inUse: readonly LimitsSlot[],
-): boolean {
-  const used = new Set(inUse.map((slot) => slot.key));
-  return limits.some((entry) => !used.has(limitsKey(entry)));
 }
 
 /** The entry's "last message hit a limit" flag, while it still holds (its renewal not passed). */
@@ -261,9 +181,16 @@ function agentName(agent: Agent, t: T): string {
 }
 
 /** Who an entry is for: "Claude · Personal", "Codex", "Codex · Plus". */
-export function slotName(slot: Pick<LimitsSlot, "agent" | "name">, t: T) {
+function slotName(slot: Pick<LimitsSlot, "agent" | "name">, t: T) {
   const agent = agentName(slot.agent, t);
   return slot.name ? `${agent} · ${slot.name}` : agent;
+}
+
+/** "86%" where what it is a share of is said beside it, or "Full" for a window that is used up. */
+export function usedFigure(used: number, language: Locale, t: T): string {
+  return used >= 100
+    ? t("common.full")
+    : formatPercent(percentUsed(used), language);
 }
 
 /** "86% used", or "Full" for a window that is used up. */
