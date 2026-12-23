@@ -145,13 +145,18 @@ export function AccountUsageChip({
   const { t } = useI18n();
   const store = useSessionsStore();
   const [open, setOpen] = useState(false);
-  const now = useLimitsNow(open);
   const entry = useSessions((s): Limits | undefined =>
     entryForThread(s.limits, thread),
   );
   const claude = thread.agent === "claude";
   const name = entry?.name ?? thread.accountName ?? thread.accountId;
-  if (!entry && !name) return null;
+  const known = Boolean(entry || name);
+  const now = useLimitsNow(open && known);
+  // A sign-in that goes away takes its open menu with it.
+  useEffect(() => {
+    if (!known) setOpen(false);
+  }, [known]);
+  if (!known) return null;
   const slot: LimitsSlot = { agent: thread.agent, name, entry };
   const toAccounts =
     store.client.openPage &&

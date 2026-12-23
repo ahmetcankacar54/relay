@@ -349,9 +349,11 @@ export function ModelMenuContent({
                   onChange={(event) => {
                     const typed = event.target.value;
                     setFilter(typed || undefined);
-                    // Emptied, the field goes: the keys are back on the list.
+                    // Emptied, the field goes: the keys are back on the list, once it is there.
                     if (!typed && models.length <= FILTER_OVER)
-                      startRef.current.modelKeys.focus(0);
+                      requestAnimationFrame(() =>
+                        startRef.current.modelKeys.focus(0),
+                      );
                   }}
                   onKeyDown={(event) => {
                     if (isImeKey(event) || rows.length === 0) return;

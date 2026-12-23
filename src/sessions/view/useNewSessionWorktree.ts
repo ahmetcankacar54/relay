@@ -21,7 +21,10 @@ export interface NewSessionWorktree {
   setOn(on: boolean): void;
   /** While on: reading, the base, or the engine's refusal. */
   read?: WorktreeBaseRead;
-  /** The branch the project's folder is on, once read; none for a folder without git. */
+  /**
+   * The branch the project's folder is on, once read; none where no copy can be made (no git,
+   * submodules, files a filter changes).
+   */
   branch?: string;
   /** Reads the base again. */
   checkAgain(): void;

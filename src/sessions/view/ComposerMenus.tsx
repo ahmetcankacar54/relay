@@ -11,7 +11,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { hasCommandKey, isImeKey } from "../lib/keys";
+import { hasCommandKey, isImeKey, shortcutLetter } from "../lib/keys";
 import { usePlatform } from "../store";
 import { isDialogOpen } from "./CommandPalette";
 
@@ -25,6 +25,7 @@ const LETTERS: Readonly<Record<ComposerMenu, string>> = {
 
 interface Menus {
   open: ComposerMenu | undefined;
+  /** By a menu's own chip, or to close it. */
   setOpen: (menu: ComposerMenu | undefined) => void;
   /** The menus there are now; the answer takes them back. */
   offer: (menus: readonly ComposerMenu[]) => () => void;
@@ -45,23 +46,29 @@ export function ComposerMenus({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const openRef = useRef(open);
+  openRef.current = open;
   const cameFrom = useRef<HTMLElement | null>(null);
   const returnFocus = useCallback((event: Event) => {
+    // Another menu took this one's place: the focus is there, and goes back when that one closes.
+    if (openRef.current !== undefined) return event.preventDefault();
     const from = cameFrom.current;
     cameFrom.current = null;
     if (!from?.isConnected) return;
     event.preventDefault();
     from.focus();
   }, []);
-
-  const openRef = useRef(open);
-  openRef.current = open;
+  const openByChip = useCallback((menu: ComposerMenu | undefined) => {
+    // What a key left behind is over: the focus goes back to the chip.
+    if (menu !== undefined) cameFrom.current = null;
+    setOpen(menu);
+  }, []);
   useEffect(() => {
     if (typeof window === "undefined") return;
     function onKeyDown(event: KeyboardEvent) {
       if (!event.shiftKey || event.altKey || isImeKey(event)) return;
       if (!hasCommandKey(event, platform)) return;
-      const letter = event.key.toUpperCase();
+      const letter = shortcutLetter(event);
       const menu = [...offered.current].find((m) => LETTERS[m] === letter);
       // From one menu to another is fine; over a dialog the page's keys rest.
       if (!menu || (openRef.current === undefined && isDialogOpen())) return;
@@ -75,8 +82,8 @@ export function ComposerMenus({ children }: { children: ReactNode }) {
   }, [platform]);
 
   const menus = useMemo(
-    () => ({ open, setOpen, offer, returnFocus }),
-    [open, offer, returnFocus],
+    () => ({ open, setOpen: openByChip, offer, returnFocus }),
+    [open, openByChip, offer, returnFocus],
   );
   return <Context.Provider value={menus}>{children}</Context.Provider>;
 }

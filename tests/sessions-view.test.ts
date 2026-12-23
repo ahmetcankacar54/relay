@@ -4142,19 +4142,24 @@ test("limits popover: the account chip opens its limits and asks for fresh numbe
     const thread = store
       .getSnapshot()
       .threads.find((t) => t.id === "demo-thread-idle")!;
-    await act(async () => {
-      root.render(
-        createElement(
-          I18nContext.Provider,
-          { value: i18nValue("en") },
+    const show = (shown: Pick<Thread, "agent" | "accountId">) =>
+      act(async () => {
+        root.render(
           createElement(
-            SessionsProvider,
-            { store },
-            createElement(AccountUsageChip, { thread, isNarrow: false }),
+            I18nContext.Provider,
+            { value: i18nValue("en") },
+            createElement(
+              SessionsProvider,
+              { store },
+              createElement(AccountUsageChip, {
+                thread: shown,
+                isNarrow: false,
+              }),
+            ),
           ),
-        ),
-      );
-    });
+        );
+      });
+    await show(thread);
     assert.deepEqual(limitCalls(), [{}]);
 
     await open();
@@ -4182,6 +4187,16 @@ test("limits popover: the account chip opens its limits and asks for fresh numbe
     });
     await settle();
     assert.deepEqual(pages, ["hesaplar"]);
+    assert.equal(all("limits-block").length, 0);
+
+    // A sign-in that goes away takes its open menu with it: back, it opens nothing by itself.
+    await open();
+    assert.equal(all("limits-block").length, 1);
+    await show({ agent: "claude" });
+    assert.equal(all("account-chip").length, 0);
+    await show(thread);
+    await settle();
+    assert.equal(all("account-chip").length, 1);
     assert.equal(all("limits-block").length, 0);
   } finally {
     await act(async () => root.unmount());

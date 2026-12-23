@@ -2364,6 +2364,69 @@ test("sessions keys: ⇧ and the command key open the models, the efforts and th
   await expect(menu).toHaveCount(0);
 });
 
+test("sessions keys: one menu gives way to another opened by its key, and each gives the focus back to where it was opened from, animations on", async ({
+  page,
+}) => {
+  // A menu that fades is still there when the next one opens.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await open(page, "#/oturumlar", "Sessions");
+  const message = page.locator('[data-slot="composer"] textarea');
+  const chip = page.locator('[data-slot="model-chip"]');
+  const models = page.locator('[data-picker="model-menu"]');
+  const access = page.locator('[data-picker="access-picker"]');
+  const focused = (slot: string) => page.locator(`[data-slot="${slot}"]:focus`);
+
+  await message.click();
+  await page.keyboard.press("Control+Shift+M");
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Control+Shift+A");
+  await expect(models).toHaveCount(0);
+  await expect(focused("access-option")).toHaveText("Can edit");
+  await page.keyboard.press("Control+Shift+E");
+  await expect(access).toHaveCount(0);
+  await expect(focused("effort-option")).toHaveText("Default");
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+  await expect(message).toBeFocused();
+
+  // Full access asks once more. After it, a menu opened by its chip gives the focus to the chip.
+  await page.keyboard.press("Control+Shift+A");
+  await expect(focused("access-option")).toHaveCount(1);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(focused("full-access-cancel")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(message).toBeFocused();
+  await chip.click();
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+  await expect(chip).toBeFocused();
+
+  // A filter that found nothing, emptied again: the keys are on the list.
+  await chip.click();
+  await page.keyboard.type("zz");
+  await expect(models.locator('[data-slot="model-row"]')).toHaveCount(0);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+
+  // On a Cyrillic layout the M key types "Ь"; on a French one "Q" stands where our "A" does.
+  const press = (key: string, code: string) =>
+    message.dispatchEvent("keydown", {
+      key,
+      code,
+      ctrlKey: true,
+      shiftKey: true,
+    });
+  await press("Q", "KeyA");
+  await expect(access).toHaveCount(0);
+  await press("Ь", "KeyM");
+  await expect(focused("model-row")).toHaveCount(1);
+});
+
 test("sessions chips: at 1280 px in English the row fits whole, every label drawn and no fade", async ({
   page,
 }) => {
