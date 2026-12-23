@@ -1,5 +1,4 @@
 import type { KeyboardEvent } from "react";
-import { MessageSquare } from "lucide-react";
 import type { SearchMessage, Thread } from "../../../shared/sessions";
 import { ProviderLogo } from "@/components/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
@@ -7,6 +6,7 @@ import type { T } from "@/data/i18n";
 import { leadTrimmed, snippetParts } from "../lib/snippet";
 import { formatShortRelativeTime } from "../lib/threads";
 import type { SearchState } from "../store";
+import { SectionName } from "./ProjectSections";
 
 /** A message the engine found, with the thread it is in. */
 export interface MessageResult {
@@ -93,12 +93,9 @@ export function SearchResults({
       aria-label={label}
       aria-busy={search.status === "waiting" ? true : undefined}
       data-slot="search-messages"
-      className="mb-3 flex flex-col gap-0.5 last:mb-0"
+      className="mt-3 flex flex-col gap-0.5 first:mt-0"
     >
-      <h2 className="flex h-7 items-center gap-1.5 px-2 text-xs font-semibold text-muted-foreground">
-        <MessageSquare aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="truncate">{label}</span>
-      </h2>
+      <SectionName>{label}</SectionName>
       {waiting && (
         <p className="px-2 py-1 text-2xs text-muted-foreground">
           {t("sessions.search.searching")}
@@ -129,7 +126,7 @@ export function SearchResults({
                     onOpen(row);
                   }}
                   onKeyDown={(event) => onRowKeyDown(event, row.key)}
-                  className="flex w-full min-w-0 flex-col gap-0.5 rounded-sm px-2 py-1.5 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  className="flex w-full min-w-0 flex-col gap-0.5 rounded-sm px-2 py-1.5 text-xs text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 in-data-[density=compact]:text-sm"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <ProviderLogo provider={thread.agent} size="lg" />

@@ -13,9 +13,10 @@ import {
   loadLastThreadId,
   saveLastThreadId,
 } from "../lib/last-thread";
-import { groupThreads, isActiveThreadState } from "../lib/threads";
+import { arrangeList, isActiveThreadState, NO_FILTER } from "../lib/threads";
 import { useMediaQuery } from "../lib/use-media-query";
 import {
+  searchWords,
   SessionsProvider,
   useSessions,
   useSessionsStore,
@@ -26,6 +27,10 @@ import { CommandPalette, isDialogOpen } from "./CommandPalette";
 import { ConnectionLine } from "./ConnectionLine";
 import { ThreadList } from "./ThreadList";
 import { ThreadView, type RenameRequest } from "./ThreadView";
+import { searchedThreads } from "./useListSearch";
+import { useListView } from "./useListView";
+
+const NONE: ReadonlySet<string> = new Set();
 
 /** The search field or one of its result rows. */
 function inSearch(target: EventTarget | null): boolean {
@@ -97,9 +102,32 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   const stopActionRef = useRef<(() => void) | null>(null);
 
   const untitled = t("sessions.untitled");
-  const grouped = useMemo(
-    () => groupThreads(projects, threads, search, untitled),
-    [projects, threads, search, untitled],
+  const view = useListView();
+  const found = useSessions((s) => s.search);
+  /** The sessions listed now, as the list shows them: what ⌘[ and ⌘] walk. */
+  const visibleIds = useMemo(
+    () =>
+      arrangeList({
+        projects,
+        threads: searchedThreads(threads, found, searchWords(search)),
+        query: search,
+        untitled,
+        filter: view.filter,
+        closed: view.closed,
+        unfolded: view.unfolded,
+        openThreadId,
+      }).visibleIds,
+    [
+      projects,
+      threads,
+      found,
+      search,
+      untitled,
+      view.filter,
+      view.closed,
+      view.unfolded,
+      openThreadId,
+    ],
   );
 
   const activeThread = openThreadId
@@ -152,7 +180,17 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   // Archiving the open thread while archived threads are hidden moves the page to the next thread
   // in the list (the one before it when it was last), or to a new session when none is left.
   const listOrder = useMemo(
-    () => groupThreads(projects, threads, "", untitled).orderedIds,
+    () =>
+      arrangeList({
+        projects,
+        threads,
+        query: "",
+        untitled,
+        filter: NO_FILTER,
+        closed: NONE,
+        unfolded: NONE,
+        openThreadId: undefined,
+      }).orderedIds,
     [projects, threads, untitled],
   );
   const lastOrderRef = useRef<string[]>(listOrder);
@@ -233,7 +271,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
       }
 
       if ((event.key === "[" || event.key === "]") && !event.shiftKey) {
-        const ids = grouped.orderedIds;
+        const ids = visibleIds;
         if (ids.length === 0) return;
         event.preventDefault();
         const currentIndex = openThreadId ? ids.indexOf(openThreadId) : -1;
@@ -256,13 +294,14 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, activeThread, grouped.orderedIds, openThreadId]);
+  }, [store, activeThread, visibleIds, openThreadId]);
 
   const list = (inDrawer: boolean) => (
     <ThreadList
       search={search}
       onSearchChange={setSearch}
       searchInputRef={searchInputRef}
+      view={view}
       inDrawer={inDrawer}
       onNewSession={(projectId) => {
         if (!store.getSnapshot().openThreadId) {

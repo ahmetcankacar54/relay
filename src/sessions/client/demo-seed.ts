@@ -10,7 +10,7 @@ import type {
 } from "../../../shared/sessions";
 import { DEMO_MODEL } from "./demo-agents";
 import { demoMigrationApproval } from "./demo-approvals";
-import type { ActiveTurn, DemoState } from "./demo-engine";
+import { parkTurn, type ActiveTurn, type DemoState } from "./demo-engine";
 import { demoTallPicture, demoWidePicture } from "./demo-images";
 import type { DemoRecords } from "./demo-records";
 import type { DemoTurns } from "./demo-turn";
@@ -440,26 +440,14 @@ export function seedDemoData(
     "in-progress",
     false,
   );
-  s.nextToken += 1;
-  const runningActive: ActiveTurn = {
-    token: s.nextToken,
-    threadId: "demo-thread-running",
-    turn: 1,
-    messageId: "seed-msg-4",
-    startedAt: now - 15_000,
-    stopped: false,
-    timers: new Set(),
-    stopWaiters: new Set(),
-    itemIds: [seedRunningTool.id],
-    pendingApprovals: new Map(),
-    pendingQuestions: new Map(),
-  };
-  runningActive.stopWaiters.add(() => {
-    finishTurn("demo-thread-running", runningActive.token, {
-      kind: "interrupted",
-    });
-  });
-  running.set("demo-thread-running", runningActive);
+  const runningActive = parkTurn(
+    s,
+    threads.get("demo-thread-running")!,
+    finishTurn,
+  );
+  runningActive.messageId = "seed-msg-4";
+  runningActive.startedAt = now - 15_000;
+  runningActive.itemIds.push(seedRunningTool.id);
 
   // 5. Unread idle thread in second project.
   addThread({

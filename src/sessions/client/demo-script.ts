@@ -1,7 +1,8 @@
 // The script words a turn plays, one per line of the message (`say`, `think`, `run`, `edit`,
-// `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `long`, `images`, `pause`,
-// `commands`, `fail`, `big`, `wait`), as the engine's FakeProvider reads them (`long`, `images`,
-// `undelivered`, `pause`, `commands` and `limit gone` are the demo's own: one to measure a long
+// `ask`, `undelivered`, `question`, `title`, `limit`, `search stress`, `projects stress`, `long`,
+// `images`, `pause`, `commands`, `fail`, `big`, `wait`), as the engine's FakeProvider reads them
+// (`projects stress`, `long`, `images`, `undelivered`, `pause`, `commands` and `limit gone` are the
+// demo's own: one for a list with many projects, one to measure a long
 // session, one to change an agent's capabilities as a real agent's can change by itself, one for
 // an allow the agent never gets, one to wait a while so something can be opened first, one for
 // commands a turn leaves running, and one for an entry the engine says is gone).
@@ -21,12 +22,14 @@ import {
 import {
   clone,
   newId,
+  parkTurn,
   type ActiveTurn,
   type DemoState,
   type TurnEnd,
 } from "./demo-engine";
 import { limitWord, stressLimits } from "./demo-limits";
 import { longSessionItems } from "./demo-long";
+import { stressProjects } from "./demo-projects";
 import type { DemoRecords } from "./demo-records";
 import { stressSessions } from "./demo-search";
 
@@ -457,6 +460,24 @@ export function createDemoScript(
             }
             emit({ op: "thread-upsert", thread: clone(thread) });
           }
+        }
+      } else if (line === "projects stress") {
+        const made = stressProjects(
+          [...projects.keys()],
+          threads.size,
+          Date.now(),
+          newId,
+        );
+        for (const project of made.projects) {
+          projects.set(project.id, project);
+          emit({ op: "project-upsert", project: clone(project) });
+        }
+        for (const thread of made.threads) {
+          threads.set(thread.id, thread);
+          itemsByThread.set(thread.id, []);
+          queuedByThread.set(thread.id, []);
+          if (thread.state === "running") parkTurn(s, thread, finishTurn);
+          emit({ op: "thread-upsert", thread: clone(thread) });
         }
       } else if (/^long \d+$/.test(line)) {
         // A new session of that many items in this thread's project, to open and scroll.

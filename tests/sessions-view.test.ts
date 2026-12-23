@@ -414,24 +414,35 @@ test("each thread state renders its exact mark, tooltip title, and screen-reader
     assert.match(rowFor("t-queued"), /<span class="sr-only">Working<\/span>/);
 
     assert.match(rowFor("t-approval"), /data-state-mark="waiting-approval"/);
-    assert.match(rowFor("t-approval"), /bg-warn/);
+    // A word on screen, its whole name for screen readers.
+    assert.match(
+      rowFor("t-approval"),
+      /text-warn-foreground"><span aria-hidden="true">approval<\/span>/,
+    );
     assert.match(
       rowFor("t-approval"),
       /<span class="sr-only">Needs approval<\/span>/,
     );
 
     assert.match(rowFor("t-input"), /data-state-mark="waiting-input"/);
-    assert.match(rowFor("t-input"), /bg-warn/);
+    assert.match(
+      rowFor("t-input"),
+      /text-warn-foreground"><span aria-hidden="true">answer<\/span>/,
+    );
     assert.match(
       rowFor("t-input"),
       /<span class="sr-only">Needs an answer<\/span>/,
     );
 
     assert.match(rowFor("t-failed"), /data-state-mark="failed"/);
-    assert.match(rowFor("t-failed"), /bg-crit/);
+    assert.match(
+      rowFor("t-failed"),
+      /text-crit"><span aria-hidden="true">error<\/span>/,
+    );
     assert.match(rowFor("t-failed"), /<span class="sr-only">Failed<\/span>/);
 
     assert.match(rowFor("t-interrupted"), /data-state-mark="interrupted"/);
+    assert.match(rowFor("t-interrupted"), />stopped<\/span>/);
     assert.match(
       rowFor("t-interrupted"),
       /<span class="sr-only">Stopped midway<\/span>/,
@@ -445,6 +456,58 @@ test("each thread state renders its exact mark, tooltip title, and screen-reader
     assert.match(rowFor("t-idle"), /data-state-mark="idle"/);
     assert.match(rowFor("t-idle"), />5m</);
   } finally {
+    store.dispose();
+  }
+});
+
+test("the focus on a session that waits goes along when it waits no more, or to its project where that does not list it", async () => {
+  const p = makeProject("p1", "relay");
+  const asks = makeThread("t1", p.id, { state: "waiting-approval" });
+  const { ThreadList } = await loadViews();
+  const script = scriptedClient({ projects: [p], threads: [asks] });
+  const store = createSessionsStore(script.client);
+  await store.start();
+  const env = mountRadixDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.rootEl as unknown as Element);
+  const slot = (name: string) =>
+    collect(env.body).find((n) => attr(n, "data-slot") === name);
+  const state = (state: Thread["state"]) =>
+    act(async () => script.pushThread({ ...asks, state }));
+  const focused = () => {
+    const el = env.activeElement();
+    return el ? attr(el, "data-slot") : undefined;
+  };
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsProvider, { store }, createElement(ThreadList)),
+        ),
+      );
+    });
+    const row = () => slot("thread-row") as unknown as HTMLElement;
+    const waiting = row();
+    await act(async () => waiting.focus());
+    // Another client answers: the row moves to its project.
+    await state("running");
+    assert.ok(row() !== waiting, "it is drawn anew there");
+    assert.ok(env.activeElement() === (row() as unknown as Fake), focused());
+
+    // The same with the project closed, which lists none of its own.
+    await state("waiting-approval");
+    await act(async () => {
+      env.dispatch(slot("project-toggle")!, "click", { detail: 1 });
+    });
+    await act(async () => row().focus());
+    await state("idle");
+    assert.ok(!slot("thread-row"));
+    assert.equal(focused(), "project-toggle");
+  } finally {
+    await act(async () => root.unmount());
+    env.uninstall();
     store.dispose();
   }
 });
@@ -469,9 +532,11 @@ test("a project whose folder is gone says so in the list and offers nothing to s
     );
     const at = html.indexOf(`data-project-id="${here.id}"`);
     const [first, second] = [html.slice(0, at), html.slice(at)];
+    assert.match(first, /data-slot="project-folder-gone">folder not found</);
+    // What to do about it is the line's tooltip, in the place of the folder's path.
     assert.match(
       first,
-      /data-slot="project-folder-gone" title="\/tmp\/old-work is not there\. Bring the folder back, or remove the project\."[^>]*>folder not found</,
+      /<h2 title="\/tmp\/old-work is not there\. Bring the folder back, or remove the project\.">/,
     );
     assert.doesNotMatch(first, /New session in old-work/);
     assert.match(first, /No sessions yet\./);

@@ -1,6 +1,7 @@
 export const LAST_THREAD_STORAGE_KEY = "relay.sessions.lastThread.v1";
 
-function browserStorage(explicit?: Storage): Storage | undefined {
+/** The browser's storage, or the one given (a test's); none where it may not be used. */
+export function browserStorage(explicit?: Storage): Storage | undefined {
   if (explicit) return explicit;
   try {
     return typeof window !== "undefined" ? window.localStorage : undefined;

@@ -10,9 +10,27 @@ import {
   SEARCH_MIN_CHARS,
   searchWords,
   useSessions,
+  type SearchState,
   type SessionsStore,
 } from "../store";
 import { messageResults, type MessageResult } from "./SearchResults";
+
+/** What `words` are looked for in: the store's threads, and the archived title matches it does not
+ * hold. */
+export function searchedThreads(
+  threads: readonly Thread[],
+  search: SearchState,
+  words: string,
+): readonly Thread[] {
+  if (words.length === 0) return threads;
+  const known = new Set(threads.map((thread) => thread.id));
+  const archived: Thread[] = [];
+  for (const id of search.threads) {
+    const thread = search.extra[id];
+    if (thread && !known.has(id)) archived.push(thread);
+  }
+  return archived.length > 0 ? [...threads, ...archived] : threads;
+}
 
 /**
  * The thread list's search: titles filter at once from what the store holds; from three
@@ -48,17 +66,10 @@ export function useListSearch({
   const searching = words.length > 0;
   const asksEngine = [...words].length >= SEARCH_MIN_CHARS;
 
-  /** The store's threads, and the archived title matches it does not hold. */
-  const listThreads = useMemo(() => {
-    if (!searching) return threads;
-    const known = new Set(threads.map((thread) => thread.id));
-    const archived: Thread[] = [];
-    for (const id of search.threads) {
-      const thread = search.extra[id];
-      if (thread && !known.has(id)) archived.push(thread);
-    }
-    return archived.length > 0 ? [...threads, ...archived] : threads;
-  }, [searching, threads, search.threads, search.extra]);
+  const listThreads = useMemo(
+    () => searchedThreads(threads, search, words),
+    [threads, search, words],
+  );
 
   const messageRows: MessageResult[] = useMemo(
     () => (asksEngine ? messageResults(search, listThreads) : []),

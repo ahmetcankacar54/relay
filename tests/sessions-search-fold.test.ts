@@ -5,7 +5,7 @@ import type { SessionsClient } from "../src/sessions/client/types";
 import { filterModels } from "../src/sessions/lib/pickers";
 import { foldForSearch, searchMatches } from "../src/sessions/lib/search-fold";
 import { snippetParts } from "../src/sessions/lib/snippet";
-import { filterThreads, groupThreads } from "../src/sessions/lib/threads";
+import { arrangeList, filterThreads } from "../src/sessions/lib/threads";
 import {
   createSearchController,
   EMPTY_SEARCH,
@@ -50,10 +50,17 @@ test("the thread list finds a title with a capital I from a lowercase search", (
     ["t2"],
   );
   const projects = [{ id: "p1", name: "One" } as unknown as Project];
-  assert.deepEqual(
-    groupThreads(projects, threads, "IMAGE", "Untitled").orderedIds,
-    ["t1"],
-  );
+  const found = arrangeList({
+    projects,
+    threads,
+    query: "IMAGE",
+    untitled: "Untitled",
+    filter: {},
+    closed: new Set(),
+    unfolded: new Set(),
+    openThreadId: undefined,
+  });
+  assert.deepEqual(found.orderedIds, ["t1"]);
 });
 
 test("the model picker and the continue dialog fold their search the same way", () => {

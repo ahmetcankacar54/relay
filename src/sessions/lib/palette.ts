@@ -7,16 +7,10 @@ import type { Project, Thread } from "../../../shared/sessions";
 import type { SessionFolderApp } from "../../../shared/types";
 import type { MessageId } from "@/data/i18n";
 import { foldForSearch } from "./search-fold";
+import { waitsForOwner } from "./threads";
 
 /** At most this many sessions show under the commands. */
 export const PALETTE_SESSION_MAX = 8;
-
-/** Whether a thread waits for the owner: an approval or an answer. */
-export function waitsForOwner(thread: Pick<Thread, "state">): boolean {
-  return (
-    thread.state === "waiting-approval" || thread.state === "waiting-input"
-  );
-}
 
 /**
  * The next thread in `order` (the list's order) that waits for the owner, after `openId` and

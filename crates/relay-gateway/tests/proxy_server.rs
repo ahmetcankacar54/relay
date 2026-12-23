@@ -1311,8 +1311,17 @@ async fn an_answer_billed_as_extra_usage_moves_the_accounts_sessions_and_keeps_i
     )
     .await;
     pool.send("s-1").await;
-    // The answer reached the client; the gateway settles its outcome right after.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The answer reached the client; the gateway settles its outcome right after, which on a busy
+    // machine takes a while.
+    let settled = || {
+        pool.cooldown("a").is_some()
+            && pool.peek("hdr:s-1").is_none()
+            && pool.gateway.server.metrics().extra_usage.is_some()
+    };
+    let patience = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !settled() && tokio::time::Instant::now() < patience {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let cooldown = pool.cooldown("a").unwrap();
     assert_eq!(cooldown.reason, CooldownReason::Limit);
     assert!((cooldown.until - parse(&reset)).abs() < 2_000);
