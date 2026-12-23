@@ -1,6 +1,6 @@
-// B1c: the larger dialog of an approval and the folding of an answered card's diffs. These need
-// Radix's dialog and collapsible to run, so the views are imported with a document present (the
-// other approval tests import ThreadView statically and cannot open a dialog).
+// An approval whole, in its dialog: opened from its line in the stream or by Review above the
+// composer. Radix's dialog needs a document to run, so the views are imported with one present
+// (the other approval tests import ThreadView statically and cannot open a dialog).
 import assert from "node:assert/strict";
 import test from "node:test";
 import { act, createElement } from "react";
@@ -103,7 +103,7 @@ function makeAgent(): AgentInfo {
   };
 }
 
-function makeClient(items: Item[]) {
+function makeClient(items: Item[], options: { answerFails?: boolean } = {}) {
   const approvalCalls: Array<SessionsMethods["approval.answer"]["params"]> = [];
   const listeners = new Set<(batch: Batch) => void>();
   let seq = 1;
@@ -135,6 +135,7 @@ function makeClient(items: Item[]) {
           approvalCalls.push(
             params as SessionsMethods["approval.answer"]["params"],
           );
+          if (options.answerFails) throw new Error("offline");
           return {} as SessionsMethods[M]["result"];
         default:
           return {} as SessionsMethods[M]["result"];
@@ -159,9 +160,9 @@ function makeClient(items: Item[]) {
   return { client, approvalCalls, emit };
 }
 
-async function mount(items: Item[]) {
+async function mount(items: Item[], options?: { answerFails?: boolean }) {
   const { ThreadView, GUARD_MS } = await views;
-  const script = makeClient(items);
+  const script = makeClient(items, options);
   const store = createSessionsStore(script.client);
   await store.start();
   await store.openThread("t1");
@@ -193,7 +194,14 @@ async function mount(items: Item[]) {
     click,
     GUARD_MS,
     dialog: () => slot("approval-dialog"),
-    card: () => slot("approval-card", env.rootEl),
+    /** The approval's line in the stream. */
+    trace: (id = "ap1") =>
+      find(
+        env.rootEl,
+        (n) =>
+          attr(n, "data-slot") === "approval-trace" &&
+          attr(n, "data-item-id") === id,
+      ),
     async unmount() {
       await act(async () => root.unmount());
       env.uninstall();
@@ -202,21 +210,22 @@ async function mount(items: Item[]) {
   };
 }
 
-test("Open larger shows the same approval in a dialog: every line, the buttons under its scroller, the click guard counted from opening, and answering closes it", async (t) => {
+test("an approval's line opens the whole of it: every line, the buttons under its scroller, the click guard counted from opening, and answering closes it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   const view = await mount([makeApproval()]);
   try {
-    // The card has been on screen long enough to accept clicks.
+    // The approval has been on screen long enough to accept clicks.
     await act(async () => {
       t.mock.timers.tick(view.GUARD_MS + 100);
     });
-    await view.click(view.slot("approval-open-larger", view.card()));
+    await view.click(view.slot("approval-show", view.trace()));
     const dialog = view.dialog();
     assert.ok(dialog, "the dialog opened");
     assert.equal(
-      attr(view.slot("approval-open-larger", view.card()), "aria-label"),
-      "Open larger",
+      textOf(view.slot("approval-title", dialog)),
+      "Change this file?",
     );
+    assert.equal(textOf(view.slot("approval-tool", dialog)), "Edit");
 
     const scroller = view.slot("approval-dialog-scroller", dialog)!;
     assert.ok(scroller);
@@ -275,13 +284,18 @@ test("Esc closes the dialog without answering, and Review in the bar opens it", 
     });
     assert.equal(view.dialog(), undefined, "Esc closes it");
     assert.equal(view.script.approvalCalls.length, 0, "nothing was answered");
-    assert.equal(attr(view.card(), "data-status"), "in-progress");
+    assert.equal(attr(view.trace(), "data-status"), "in-progress");
   } finally {
     await view.unmount();
   }
 });
 
-test("an answered card's diffs are folded to their header lines and open again", async () => {
+const lineCount = (root: Fake) =>
+  collect(root).filter(
+    (n) => n.tagName === "span" && /^\+line \d+$/.test(textOf(n)),
+  ).length;
+
+test("an answered approval opens whole from its line, nothing folded, with what was chosen and no button", async () => {
   const view = await mount([
     makeApproval({
       status: "completed",
@@ -293,31 +307,252 @@ test("an answered card's diffs are folded to their header lines and open again",
     }),
   ]);
   try {
-    const card = view.card()!;
+    const trace = view.trace()!;
     assert.equal(
-      attr(view.slot("approval-result", card), "data-decision"),
+      attr(view.slot("approval-result", trace), "data-decision"),
       "allow-once",
     );
-    const toggles = collect(card).filter(
-      (n) => attr(n, "data-slot") === "diff-toggle",
-    );
-    assert.equal(toggles.length, 2);
-    const lineCount = () =>
-      collect(view.card()!).filter(
-        (n) => n.tagName === "span" && /^\+line \d+$/.test(textOf(n)),
-      ).length;
-    assert.equal(lineCount(), 0, "folded to the header lines");
-    assert.equal(attr(toggles[0], "aria-expanded"), "false");
-
-    await view.click(toggles[0]);
-    assert.equal(lineCount(), 3, "the first diff opened again");
-    assert.equal(attr(toggles[0], "aria-expanded"), "true");
+    assert.equal(lineCount(trace), 0, "the stream keeps one line of it");
+    await view.click(view.slot("approval-show", trace));
+    const dialog = view.dialog()!;
+    assert.equal(lineCount(dialog), 5, "every line of both files");
+    assert.equal(textOf(view.slot("approval-title", dialog)), "Approval");
+    assert.equal(textOf(view.slot("approval-result", dialog)), "Allowed once");
+    assert.equal(view.slot("approval-actions", dialog), undefined);
   } finally {
     await view.unmount();
   }
 });
 
-test("an approval shows each path exactly as the engine sent it, in its card, its bar, its dialog and once answered", async (t) => {
+test("two approvals wait: each is answered in one place, the first above the composer, the other from its own line before its turn comes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const first = makeApproval();
+  const second = makeApproval({
+    id: "ap2",
+    seq: 2,
+    tool: "Bash",
+    detail: "npm test\nTime limit: 60000 ms.",
+    diffs: [],
+  });
+  const view = await mount([first, second]);
+  const options = (root: Fake | undefined) =>
+    root
+      ? collect(root).filter((n) => attr(n, "data-slot") === "approval-option")
+      : [];
+  const stream = () => view.slot("timeline-scroller", view.env.rootEl);
+  const bar = () => view.slot("approval-bar", view.env.rootEl);
+  try {
+    assert.deepEqual(options(stream()), [], "the stream answers nothing");
+    assert.equal(textOf(view.slot("approval-counter", bar())), "1 of 2");
+    // A change to a file is allowed only where all of it is on screen.
+    assert.deepEqual(
+      options(bar()).map((n) => attr(n, "data-choice")),
+      ["deny"],
+    );
+    assert.equal(
+      textOf(view.slot("approval-show", view.trace("ap2"))),
+      "Needs approval·npm testShow",
+    );
+
+    await view.click(view.slot("approval-show", view.trace("ap2")));
+    const dialog = view.dialog()!;
+    assert.equal(
+      textOf(view.slot("approval-title", dialog)),
+      "Run this command?",
+    );
+    assert.equal(
+      textOf(view.slot("approval-detail", dialog)),
+      "npm test\nTime limit: 60000 ms.",
+      "the whole text, beside the buttons",
+    );
+    await act(async () => {
+      t.mock.timers.tick(view.GUARD_MS);
+    });
+    await view.click(options(dialog)[0]);
+    assert.deepEqual(view.script.approvalCalls, [
+      { threadId: "t1", itemId: "ap2", choice: "allow-once" },
+    ]);
+    await act(async () => {
+      view.script.emit({
+        op: "item-upsert",
+        item: { ...second, status: "completed", decision: "allow-once" },
+      });
+    });
+    // The first still waits, alone now, where it was asked.
+    assert.equal(view.slot("approval-counter", bar()), undefined);
+    assert.equal(
+      attr(view.slot("approval-bar-card", bar()), "data-item-id"),
+      "ap1",
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("an answer that did not go out is said once: by the card that asked, or under the line it was given from", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  const view = await mount(
+    [
+      makeApproval({ tool: "Bash", detail: "ls", diffs: [] }),
+      makeApproval({
+        id: "ap2",
+        seq: 2,
+        tool: "Bash",
+        detail: "pwd",
+        diffs: [],
+      }),
+    ],
+    { answerFails: true },
+  );
+  const errors = () =>
+    collect(view.env.body).filter(
+      (n) => attr(n, "data-slot") === "approval-error",
+    );
+  const allow = (root: Fake) =>
+    find(root, (n) => attr(n, "data-choice") === "allow-once");
+  try {
+    await act(async () => {
+      t.mock.timers.tick(view.GUARD_MS);
+    });
+    const bar = view.slot("approval-bar", view.env.rootEl)!;
+    await view.click(allow(bar));
+    assert.equal(errors().length, 1);
+    assert.ok(collect(bar).includes(errors()[0]), "in the card");
+
+    await view.click(view.slot("approval-show", view.trace("ap2")));
+    await act(async () => {
+      t.mock.timers.tick(view.GUARD_MS);
+    });
+    await view.click(allow(view.dialog()!));
+    assert.equal(view.dialog(), undefined);
+    assert.equal(errors().length, 2);
+    assert.ok(
+      collect(view.trace("ap2")!).includes(errors()[0]),
+      "under its line",
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("B1c: the dialog shows the detail and every diff in one scroller, the buttons outside it, paths as the engine sent them", async () => {
+  const view = await mount([
+    makeApproval({
+      tool: "fileChange",
+      detail:
+        '{\n  "file_path": "/tmp/relay/src/a.ts",\n  "replace_all": true\n}',
+      diffs: [
+        longDiff("/tmp/relay/src/a.ts", 2),
+        longDiff("/tmp/relay/src/b.ts", 1),
+        longDiff("/Users/someone/elsewhere/c.ts", 1),
+      ],
+    }),
+  ]);
+  try {
+    await view.click(view.slot("approval-show", view.trace()));
+    const dialog = view.dialog()!;
+    const scroller = view.slot("approval-dialog-scroller", dialog)!;
+    assert.match(attr(scroller, "class") ?? "", /overflow-auto/);
+    assert.equal(attr(scroller, "aria-label"), "Approval fileChange");
+    const detail = view.slot("approval-detail", scroller)!;
+    assert.ok(detail, "the detail is inside the scroller");
+    assert.doesNotMatch(attr(detail, "class") ?? "", /max-h-/);
+    assert.equal(
+      textOf(detail),
+      '{\n  "file_path": "/tmp/relay/src/a.ts",\n  "replace_all": true\n}',
+    );
+    const diffs = collect(scroller).filter(
+      (n) => attr(n, "data-slot") === "approval-diff",
+    );
+    assert.equal(diffs.length, 3, "every diff is inside the scroller");
+    for (const diff of diffs) {
+      const pre = find(diff, (n) => n.tagName === "pre")!;
+      assert.doesNotMatch(attr(pre, "class") ?? "", /max-h-/);
+      assert.match(attr(diff, "class") ?? "", /shrink-0/, "never squeezed");
+    }
+    // An approval's paths are the ones the engine sent, not made relative to the project.
+    assert.deepEqual(
+      diffs.map((diff) => textOf(view.slot("diff-path", diff))),
+      [
+        "/tmp/relay/src/a.ts",
+        "/tmp/relay/src/b.ts",
+        "/Users/someone/elsewhere/c.ts",
+      ],
+    );
+    assert.match(textOf(diffs[0]), /\+2−0/);
+    assert.match(textOf(diffs[0]), /Lines: 2 added, 0 removed/);
+    const actions = view.slot("approval-actions", dialog)!;
+    assert.ok(actions);
+    assert.ok(
+      !collect(scroller).includes(actions),
+      "buttons sit under the scroller",
+    );
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("B1c: every line of a 600-line diff is in the dialog, hidden characters and the no-newline line as sent, and markup stays text", async () => {
+  const big = longDiff("/tmp/relay/src/big.ts", 600);
+  big.patch += "\\ No newline at end of file\n";
+  const hostile: FileDiff = {
+    path: "/tmp/relay/src/<b>x</b>.html",
+    patch: [
+      "@@ -0,0 +1,2 @@",
+      '+<img src=x onerror="alert(1)">',
+      "+tab⇥here \\u{200B} and **bold** [link](https://example.com)",
+      "",
+    ].join("\n"),
+    added: 2,
+    removed: 0,
+  };
+  const view = await mount([
+    makeApproval({
+      tool: "Write <script>",
+      detail: "<em>not markup</em>",
+      diffs: [big, hostile],
+    }),
+  ]);
+  try {
+    // Untrusted text reaches the screen as text nodes only, in the stream and above the composer
+    // as in the dialog.
+    const noMarkup = (root: Fake, where: string) => {
+      for (const tag of ["img", "script", "em", "b", "a", "strong"]) {
+        assert.equal(
+          collect(root).filter((n) => n.tagName === tag).length,
+          0,
+          `${where}: no <${tag}> element`,
+        );
+      }
+    };
+    const trace = view.trace()!;
+    noMarkup(trace, "line");
+    assert.match(textOf(trace), /src\/<b>x<\/b>\.html/);
+    const bar = view.slot("approval-bar", view.env.rootEl)!;
+    noMarkup(bar, "card");
+    assert.match(textOf(bar), /Write <script>/);
+
+    await view.click(view.slot("approval-show", trace));
+    const dialog = view.dialog()!;
+    noMarkup(dialog, "dialog");
+    assert.equal(lineCount(dialog), 600, "nothing is shortened");
+    assert.match(textOf(dialog), /\+line 600\\ No newline at end of file/);
+    assert.ok(
+      !collect(dialog).some(
+        (n) => n.tagName === "button" && /show all lines/i.test(textOf(n)),
+      ),
+    );
+    assert.match(textOf(dialog), /\+<img src=x onerror="alert\(1\)">/);
+    assert.match(textOf(dialog), /\+tab⇥here \\u\{200B\} and \*\*bold\*\*/);
+    assert.match(textOf(dialog), /<em>not markup<\/em>/);
+    assert.match(textOf(dialog), /Write <script>/);
+    assert.match(textOf(dialog), /src\/<b>x<\/b>\.html/);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("an approval shows each path exactly as the engine sent it, in its card, its dialog and once answered", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   const sent = [
     // `..` is not collapsed (a symlink can change what it reaches), nor made relative.
@@ -352,9 +587,8 @@ test("an approval shows each path exactly as the engine sent it, in its card, it
     }
   };
   try {
-    expectSent(paths(view.card()!, "diff-path"), "card");
     const bar = view.slot("approval-bar", view.env.rootEl)!;
-    expectSent(paths(bar, "approval-summary-path"), "bar");
+    expectSent(paths(bar, "approval-summary-path"), "card");
 
     await view.click(view.slot("approval-review", bar));
     const dialog = view.dialog()!;
@@ -365,7 +599,8 @@ test("an approval shows each path exactly as the engine sent it, in its card, it
       await Promise.resolve();
     });
 
-    // Answered, each diff folds to its header line: the path in it is still as sent.
+    // Answered: its line says the paths the short way, with them as sent in its tooltip, and
+    // opens the whole of it again.
     await act(async () => {
       view.script.emit({
         op: "item-upsert",
@@ -376,14 +611,17 @@ test("an approval shows each path exactly as the engine sent it, in its card, it
         }),
       });
     });
-    assert.equal(paths(view.card()!, "diff-toggle").length, sent.length);
-    expectSent(paths(view.card()!, "diff-path"), "answered card");
+    const [subject] = paths(view.trace()!, "approval-subject");
+    assert.match(textOf(subject), /^src\/b\/config\.ts, notes\.txt, /);
+    assert.equal(attr(subject, "title"), sent.join("\n"));
+    await view.click(view.slot("approval-show", view.trace()));
+    expectSent(paths(view.dialog()!, "diff-path"), "answered dialog");
   } finally {
     await view.unmount();
   }
 });
 
-test("an allow the agent never got reads 'Not passed on to the agent' in the card and its dialog; a withdrawn approval still reads 'No longer needed'", async (t) => {
+test("an allow the agent never got reads 'Not passed on to the agent' in its line and its dialog; a withdrawn approval still reads 'No longer needed'", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   const waiting = makeApproval();
   const other = makeApproval({ id: "ap2", seq: 2, diffs: [] });
@@ -404,22 +642,15 @@ test("an allow the agent never got reads 'Not passed on to the agent' in the car
         item: { ...other, status: "cancelled" },
       });
     });
-    const card = (id: string) =>
-      find(
-        view.env.rootEl,
-        (n) =>
-          attr(n, "data-slot") === "approval-card" &&
-          attr(n, "data-item-id") === id,
-      )!;
-    const taken = view.slot("approval-result", card("ap1"))!;
-    assert.equal(attr(card("ap1"), "data-status"), "cancelled");
+    const taken = view.slot("approval-result", view.trace())!;
+    assert.equal(attr(view.trace(), "data-status"), "cancelled");
     assert.equal(attr(taken, "data-decision"), "not-passed-on");
     assert.equal(textOf(taken), "Not passed on to the agent");
-    const withdrawn = view.slot("approval-result", card("ap2"))!;
+    const withdrawn = view.slot("approval-result", view.trace("ap2"))!;
     assert.equal(attr(withdrawn, "data-decision"), "cancelled");
     assert.equal(textOf(withdrawn), "No longer needed");
 
-    await view.click(view.slot("approval-open-larger", card("ap1")));
+    await view.click(view.slot("approval-show", view.trace()));
     const inDialog = view.slot("approval-result", view.dialog())!;
     assert.equal(attr(inDialog, "data-decision"), "not-passed-on");
     assert.equal(textOf(inDialog), "Not passed on to the agent");

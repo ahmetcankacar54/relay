@@ -398,6 +398,7 @@ export function ThreadView({
     return (
       <section
         data-slot="thread-column"
+        data-density={isNarrow ? undefined : "reading"}
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
       >
         {sharedOverlays}
@@ -435,6 +436,7 @@ export function ThreadView({
   return (
     <section
       data-slot="thread-column"
+      data-density={isNarrow ? undefined : "reading"}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       {sharedOverlays}
@@ -492,6 +494,7 @@ export function ThreadView({
         onRetryPending={(clientMsgId) =>
           void store.retrySend(activeThreadId, clientMsgId)
         }
+        askedApprovalId={waitingApprovals[0]?.id}
         onUndoFrom={onUndoFrom}
         onReversePatch={onReversePatch}
       />

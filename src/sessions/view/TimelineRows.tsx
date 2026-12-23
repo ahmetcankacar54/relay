@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, Info } from "lucide-react";
+import { AlertCircle, AlertTriangle, HelpCircle, Info } from "lucide-react";
 import type { Agent, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { useI18n, type T } from "@/data/i18n";
@@ -7,6 +7,58 @@ import { engineText, noticeText } from "../lib/engine-text";
 import { formatDuration, isImageOnly } from "../lib/timeline";
 import type { PendingMessage } from "../store";
 import { SessionSpinner } from "./StateMark";
+
+/**
+ * A line of the stream for something decided above the composer. Its fill (one that opens has one)
+ * reaches past its words, which stay in line and in step with the text around it.
+ */
+export const TRACE_CLASS =
+  "-mx-2 -my-1 flex min-h-7 w-[calc(100%+1rem)] min-[720px]:w-fit min-[720px]:max-w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground";
+
+/** The words of such a line: what it is about and its state beside it, or under it where a narrow
+ * window has no room for both. */
+export const TRACE_TEXT_CLASS =
+  "flex min-w-0 flex-1 flex-col min-[720px]:flex-row min-[720px]:items-baseline min-[720px]:gap-x-1.5";
+
+/** Between the two while they share a line. */
+export function TraceDot() {
+  return (
+    <span aria-hidden="true" className="max-[719px]:hidden">
+      ·
+    </span>
+  );
+}
+
+/** What the stream keeps of a question while it waits: it is asked above the composer. */
+export function WaitingQuestionRow({
+  item,
+  t,
+}: {
+  item: Extract<Item, { type: "question" }>;
+  t: T;
+}) {
+  return (
+    <div
+      data-slot="question-waiting"
+      data-item-id={item.id}
+      className={TRACE_CLASS}
+    >
+      <HelpCircle
+        aria-hidden="true"
+        className="size-3.5 shrink-0 text-warn-foreground"
+      />
+      <span className={TRACE_TEXT_CLASS}>
+        <span className="shrink-0 text-warn-foreground">
+          {t("sessions.stateWaitingInput")}
+        </span>
+        <TraceDot />
+        <span title={item.prompt} className="max-w-full min-w-0 truncate">
+          {item.prompt}
+        </span>
+      </span>
+    </div>
+  );
+}
 
 export function NoticeRow({
   item,

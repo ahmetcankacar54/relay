@@ -19,12 +19,17 @@ import {
   type OpenThreadState,
   type PendingMessage,
 } from "../store";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalTrace } from "./ApprovalTrace";
 import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
-import { QuestionCard } from "./QuestionCard";
+import { AnsweredQuestion } from "./QuestionCard";
 import { ReversePatchButton, UndoFromHereButton } from "./RestoreParts";
-import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
+import {
+  NoticeRow,
+  PendingRow,
+  WaitingQuestionRow,
+  WorkingRow,
+} from "./TimelineRows";
 import type { ThreadResponsesState } from "./useThreadResponses";
 import { useJumpToItem } from "./useJumpToItem";
 import type { ThreadScrollState } from "./useThreadScroll";
@@ -49,6 +54,8 @@ export interface TimelineProps {
   responses: ThreadResponsesState;
   onOpenLink?: (url: string) => void;
   onRetryPending: (clientMsgId: string) => void;
+  /** The approval the card above the composer asks now. */
+  askedApprovalId?: string;
   /** "Undo from here…" under each user message: given only on the desktop, for a thread with a
    * live working copy and no turn running (R4g). */
   onUndoFrom?: (turn: number) => void;
@@ -69,6 +76,7 @@ export function Timeline({
   responses,
   onOpenLink,
   onRetryPending,
+  askedApprovalId,
   onUndoFrom,
   onReversePatch,
 }: TimelineProps) {
@@ -175,13 +183,14 @@ export function Timeline({
       case "approval": {
         const key = `${activeThreadId}:${item.id}`;
         return (
-          <ApprovalCard
+          <ApprovalTrace
             key={item.id}
             item={item}
-            placement="timeline"
-            primaryAction={false}
+            projectPath={projectPath}
+            homeDir={homeDir}
             locked={Boolean(responses.approvalLockedIds[key])}
             error={responses.approvalErrors[key]}
+            asked={item.id === askedApprovalId}
             notPassedOn={Boolean(
               notPassedOn[notPassedOnKey(activeThreadId, item.id)],
             )}
@@ -193,19 +202,13 @@ export function Timeline({
       }
 
       case "question": {
-        const key = `${activeThreadId}:${item.id}`;
-        return (
-          <QuestionCard
+        return item.status === "in-progress" ? (
+          <WaitingQuestionRow key={item.id} item={item} t={t} />
+        ) : (
+          <AnsweredQuestion
             key={item.id}
             item={item}
-            placement="timeline"
-            draft={responses.questionDrafts[key] ?? ""}
-            onDraftChange={responses.handleQuestionDraftChange}
-            locked={Boolean(responses.questionLockedIds[key])}
-            error={responses.questionErrors[key]}
-            onAnswer={(itemId, answer) =>
-              void responses.handleAnswerQuestion(itemId, answer)
-            }
+            error={responses.questionErrors[`${activeThreadId}:${item.id}`]}
           />
         );
       }

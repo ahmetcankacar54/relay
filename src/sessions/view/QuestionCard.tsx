@@ -7,12 +7,14 @@ import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 
+type QuestionItem = Extract<Item, { type: "question" }>;
+
 export interface QuestionCardProps {
-  item: Extract<Item, { type: "question" }>;
-  placement?: "timeline" | "bar";
+  /** A question that waits. */
+  item: QuestionItem;
   /** Counter shown beside the header when several questions wait at once (e.g. 1 of 2). */
   pendingPosition?: { current: number; total: number };
-  /** Controlled draft text for free-text questions so bar and timeline stay in sync. */
+  /** The text typed so far for a question without choices. */
   draft: string;
   onDraftChange: (itemId: string, next: string) => void;
   /** True from the first click/submit until the updated item comes back (or rejects). */
@@ -22,9 +24,9 @@ export interface QuestionCardProps {
   onAnswer: (itemId: string, answer: string) => void;
 }
 
+/** The one place a question is asked, above the composer. */
 export function QuestionCard({
   item,
-  placement = "timeline",
   pendingPosition,
   draft,
   onDraftChange,
@@ -32,13 +34,10 @@ export function QuestionCard({
   error,
   onAnswer,
 }: QuestionCardProps) {
-  const { t, language } = useI18n();
-  const isWaiting = item.status === "in-progress";
-  const showCounter =
-    isWaiting && pendingPosition !== undefined && pendingPosition.total > 1;
+  const { t } = useI18n();
 
   function submitAnswer(answer: string) {
-    if (!isWaiting || locked) return;
+    if (item.status !== "in-progress" || locked) return;
     const trimmed = answer.trim();
     if (!trimmed) return;
     onAnswer(item.id, trimmed);
@@ -46,46 +45,30 @@ export function QuestionCard({
 
   return (
     <div
-      data-slot={placement === "bar" ? "question-bar-card" : "question-card"}
+      data-slot="question-bar-card"
       data-item-id={item.id}
       data-status={item.status}
-      data-placement={placement}
       className="min-w-0"
     >
-      <div
-        className={cn(
-          "rounded-lg border px-3 py-2.5",
-          isWaiting ? "border-warn/35 bg-warn/8" : "border-border bg-card",
-        )}
-      >
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            {isWaiting ? (
+      <div className="rounded-lg border border-warn/35 bg-warn/8 px-3 py-2.5">
+        <div className="mb-2 flex items-start justify-between gap-2">
+          <div className="flex min-w-0 items-start gap-2 text-sm">
+            {/* As tall as a line of the text, so the mark stands beside its first one. */}
+            <span className="flex h-lh shrink-0 items-center">
               <HelpCircle
                 aria-hidden="true"
-                className="size-3.5 shrink-0 text-warn-foreground"
+                className="size-3.5 text-warn-foreground"
               />
-            ) : item.answer !== undefined ? (
-              <Check
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-ok-foreground"
-              />
-            ) : (
-              <HelpCircle
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-            )}
-            <span
-              className={cn(
-                "text-2xs font-medium",
-                isWaiting ? "text-warn-foreground" : "text-muted-foreground",
-              )}
-            >
-              {t("sessions.roleQuestion")}
+              <span className="sr-only">{t("sessions.roleQuestion")}</span>
             </span>
+            <p
+              data-slot="question-prompt"
+              className="min-w-0 font-semibold whitespace-pre-wrap break-words text-foreground"
+            >
+              {item.prompt}
+            </p>
           </div>
-          {showCounter && (
+          {pendingPosition !== undefined && pendingPosition.total > 1 && (
             <Badge
               variant="secondary"
               data-slot="question-counter"
@@ -99,6 +82,93 @@ export function QuestionCard({
           )}
         </div>
 
+        {item.choices.length > 0 ? (
+          <div
+            data-slot="question-choices"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {item.choices.map((choice, index) => (
+              <Button
+                key={`${index}:${choice}`}
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={locked}
+                data-slot="question-choice"
+                onClick={() => submitAnswer(choice)}
+              >
+                {choice}
+              </Button>
+            ))}
+          </div>
+        ) : (
+          <form
+            data-slot="question-form"
+            className="flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitAnswer(draft);
+            }}
+          >
+            <Input
+              type="text"
+              value={draft}
+              onChange={(event) => onDraftChange(item.id, event.target.value)}
+              placeholder={t("sessions.answerPlaceholder")}
+              aria-label={t("sessions.answerPlaceholder")}
+              disabled={locked}
+              data-slot="question-input"
+              className="h-7 min-w-0 flex-1 bg-control text-xs shadow-none"
+            />
+            <Button
+              type="submit"
+              variant="outline"
+              size="sm"
+              disabled={locked || !draft.trim()}
+              data-slot="question-send"
+            >
+              {t("sessions.send")}
+            </Button>
+          </form>
+        )}
+      </div>
+
+      {error && <QuestionError error={error} />}
+    </div>
+  );
+}
+
+/** A question that no longer waits, as the stream keeps it: what was asked and the answer. */
+export function AnsweredQuestion({
+  item,
+  error,
+}: {
+  item: QuestionItem;
+  error?: string;
+}) {
+  const { t } = useI18n();
+  const answered = item.answer !== undefined;
+  const Icon = answered ? Check : HelpCircle;
+  return (
+    <div
+      data-slot="question-card"
+      data-item-id={item.id}
+      data-status={item.status}
+      className="min-w-0"
+    >
+      <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+        <div className="mb-1.5 flex min-w-0 items-center gap-1.5">
+          <Icon
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0",
+              answered ? "text-ok-foreground" : "text-muted-foreground",
+            )}
+          />
+          <span className="text-2xs font-medium text-muted-foreground">
+            {t("sessions.roleQuestion")}
+          </span>
+        </div>
         <div className="flex flex-col gap-2">
           <p
             data-slot="question-prompt"
@@ -106,60 +176,7 @@ export function QuestionCard({
           >
             {item.prompt}
           </p>
-
-          {isWaiting ? (
-            item.choices.length > 0 ? (
-              <div
-                data-slot="question-choices"
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                {item.choices.map((choice, index) => (
-                  <Button
-                    key={`${index}:${choice}`}
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={locked}
-                    data-slot="question-choice"
-                    onClick={() => submitAnswer(choice)}
-                  >
-                    {choice}
-                  </Button>
-                ))}
-              </div>
-            ) : (
-              <form
-                data-slot="question-form"
-                className="flex items-center gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  submitAnswer(draft);
-                }}
-              >
-                <Input
-                  type="text"
-                  value={draft}
-                  onChange={(event) =>
-                    onDraftChange(item.id, event.target.value)
-                  }
-                  placeholder={t("sessions.answerPlaceholder")}
-                  aria-label={t("sessions.answerPlaceholder")}
-                  disabled={locked}
-                  data-slot="question-input"
-                  className="h-7 min-w-0 flex-1 bg-control text-xs shadow-none"
-                />
-                <Button
-                  type="submit"
-                  variant="outline"
-                  size="sm"
-                  disabled={locked || !draft.trim()}
-                  data-slot="question-send"
-                >
-                  {t("sessions.send")}
-                </Button>
-              </form>
-            )
-          ) : item.answer !== undefined ? (
+          {answered ? (
             <p
               data-slot="question-answer"
               className="flex items-start gap-1.5 text-xs whitespace-pre-wrap break-words text-muted-foreground"
@@ -170,26 +187,33 @@ export function QuestionCard({
               />
               <span className="min-w-0 break-words">{item.answer}</span>
             </p>
-          ) : item.status === "cancelled" ? (
-            <p
-              data-slot="question-status"
-              className="text-xs text-muted-foreground"
-            >
-              {t("sessions.noLongerNeeded")}
-            </p>
-          ) : null}
+          ) : (
+            item.status === "cancelled" && (
+              <p
+                data-slot="question-status"
+                className="text-xs text-muted-foreground"
+              >
+                {t("sessions.noLongerNeeded")}
+              </p>
+            )
+          )}
         </div>
       </div>
-
-      {error && (
-        <p
-          role="status"
-          data-slot="question-error"
-          className="mt-1 px-1 text-2xs text-muted-foreground"
-        >
-          {engineText(error, t, language)}
-        </p>
-      )}
+      {error && <QuestionError error={error} />}
     </div>
+  );
+}
+
+/** Why the last answer did not go out. */
+function QuestionError({ error }: { error: string }) {
+  const { t, language } = useI18n();
+  return (
+    <p
+      role="status"
+      data-slot="question-error"
+      className="mt-1 px-1 text-2xs text-muted-foreground"
+    >
+      {engineText(error, t, language)}
+    </p>
   );
 }

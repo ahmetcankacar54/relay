@@ -116,7 +116,7 @@ test.describe("sessions against the real engine", () => {
       await expect(approvalBar).toHaveCount(0, { timeout: 15_000 });
       await expect(
         page.locator(
-          '[data-slot="approval-card"] [data-slot="approval-result"][data-decision="allow-once"]',
+          '[data-slot="approval-trace"] [data-slot="approval-result"][data-decision="allow-once"]',
         ),
       ).toBeVisible({ timeout: 15_000 });
       await expect(page.locator('[data-slot="composer-stop"]')).toHaveCount(0, {

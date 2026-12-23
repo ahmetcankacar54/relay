@@ -176,29 +176,30 @@ for (const viewport of [
     }
     await page.getByRole("link", { name: /Run database migration/ }).click();
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .filter({ has: page.locator('[data-slot="approval-diff"]') })
-      .first();
-    await expect(card).toBeVisible();
-    const scroller = card.locator('[data-slot="approval-scroller"]');
-    const inCard = await reachLines(scroller);
-    expect(inCard.blocks).toBeGreaterThan(0);
-    expect(
-      inCard.clipped.every((gap) => gap <= 1),
-      JSON.stringify(inCard),
-    ).toBe(true);
-    expect(inCard.scrolls).toBe(true);
-    expect(inCard.lastInside).toBe(true);
-    expect(
-      await buttonsInView(
-        page,
-        card.locator('[data-slot="approval-actions"]'),
-        scroller,
-      ),
-    ).toEqual({ inViewport: true, inScroller: false });
+    // Two approvals wait. The stream has a line for each and asks nothing; the card above the
+    // composer asks the first one, and allows a change to a file only through Review.
+    const stream = page.locator('[data-slot="timeline-scroller"]');
+    const waiting = stream.locator(
+      '[data-slot="approval-trace"][data-status="in-progress"]',
+    );
+    await expect(waiting).toHaveCount(2);
+    await expect(stream.locator('[data-slot="approval-option"]')).toHaveCount(
+      0,
+    );
+    const bar = page.locator('[data-slot="approval-bar"]');
+    await expect(
+      bar.locator('[data-slot="approval-option"]'),
+      "Deny alone",
+    ).toHaveText(["Deny"]);
+    const id = await bar
+      .locator('[data-slot="approval-bar-card"]')
+      .getAttribute("data-item-id");
+    const line = page.locator(
+      `[data-slot="approval-trace"][data-item-id="${id}"]`,
+    );
+    await expect(line).toHaveAttribute("data-status", "in-progress");
 
-    await card.locator('[data-slot="approval-open-larger"]').click();
+    await bar.locator('[data-slot="approval-review"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
     await expect(dialog).toBeVisible();
     const dialogScroller = dialog.locator(
@@ -222,21 +223,24 @@ for (const viewport of [
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
 
-    // Answered, the diff folds; opened again it keeps its full height.
-    const id = await card.getAttribute("data-item-id");
-    const answered = page.locator(
-      `[data-slot="approval-card"][data-item-id="${id}"]`,
-    );
-    // The page clock is fixed, so let the click guard of the card run out.
+    // Allowed in the dialog, its line says so and opens every line again.
+    await bar.locator('[data-slot="approval-review"]').click();
+    // The page clock is fixed, so let the dialog's click guard run out.
     await page.clock.runFor(1000);
-    await answered
+    await dialog
       .locator('[data-slot="approval-option"][data-choice="allow-once"]')
       .click();
-    await expect(answered).toHaveAttribute("data-status", "completed");
-    await answered.locator('[data-slot="diff-toggle"]').first().click();
-    const reopened = await reachLines(
-      answered.locator('[data-slot="approval-scroller"]'),
+    await expect(dialog).toHaveCount(0);
+    await expect(line).toHaveAttribute("data-status", "completed");
+    await expect(line.locator('[data-slot="approval-result"]')).toHaveText(
+      "Allowed once",
     );
+    await line.locator('[data-slot="approval-show"]').click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-slot="approval-option"]')).toHaveCount(
+      0,
+    );
+    const reopened = await reachLines(dialogScroller);
     expect(
       reopened.clipped.every((gap) => gap <= 1),
       JSON.stringify(reopened),
@@ -1634,7 +1638,7 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions approvals: each shape real agents send fits its card and its dialog with every line in reach, the input as labelled lines, and focus comes back at ${viewport.width} px`, async ({
+  test(`sessions approvals: each shape real agents send is asked in a card that fits and shown whole in a dialog with every line in reach, the input as labelled lines, and focus comes back at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -1652,18 +1656,35 @@ for (const viewport of SIZES) {
     await sendMessage(page, shapes.map((shape) => `ask ${shape}`).join("\n"));
 
     for (const shape of shapes) {
-      const asking = page
-        .locator('[data-slot="approval-card"][data-status="in-progress"]')
-        .last();
-      await expect(asking, shape).toBeVisible();
-      // This card, by its item: the next one may ask as soon as it is answered.
-      const id = await asking.getAttribute("data-item-id");
-      const card = page.locator(
-        `[data-slot="approval-card"][data-status="in-progress"][data-item-id="${id}"]`,
+      const card = page.locator('[data-slot="approval-bar-card"]');
+      await expect(card, shape).toBeVisible();
+      const id = await card.getAttribute("data-item-id");
+      const line = page.locator(
+        `[data-slot="approval-trace"][data-item-id="${id}"]`,
       );
-      await card.scrollIntoViewIfNeeded();
-      const scroller = card.locator('[data-slot="approval-scroller"]');
+      // Its line in the stream: one line on a wide window, two on a narrow one, inside the column.
+      await line.scrollIntoViewIfNeeded();
+      const lineBox = await settledBox(line);
+      expect(inside(lineBox, window), shape).toBe(true);
+      expect(lineBox!.height, shape).toBeLessThanOrEqual(
+        viewport.width < 720 ? 52 : 32,
+      );
+      // The card asks: all of it is on screen, and nothing serious for axe.
+      expect(inside(await settledBox(card), window), shape).toBe(true);
       await expectNothingCut(card, `${shape} card`);
+      const waiting = await seriousViolations(page);
+      expect(waiting, `${shape}: ${JSON.stringify(waiting, null, 2)}`).toEqual(
+        [],
+      );
+
+      // Review opens the whole of it: inside the window, every line in reach.
+      const review = card.locator('[data-slot="approval-review"]');
+      await review.click();
+      const dialog = page.locator('[data-slot="approval-dialog"]');
+      await expect(dialog).toBeVisible();
+      expect(inside(await settledBox(dialog), window), shape).toBe(true);
+      await expectNothingCut(dialog, `${shape} dialog`);
+      const scroller = dialog.locator('[data-slot="approval-dialog-scroller"]');
       // Every diff block keeps its lines; the last line of the last one can be reached.
       const lines = await reachLines(scroller);
       expect(lines.blocks, shape).toBeGreaterThan(0);
@@ -1673,7 +1694,7 @@ for (const viewport of SIZES) {
       ).toBe(true);
       if (shape !== "cut") expect(lines.lastInside, shape).toBe(true);
 
-      const detail = card.locator('[data-slot="approval-detail"]');
+      const detail = dialog.locator('[data-slot="approval-detail"]');
       if (shape === "codex-edit" || shape === "cut") {
         // Only diffs: no text box above them.
         await expect(detail).toHaveCount(0);
@@ -1695,23 +1716,27 @@ for (const viewport of SIZES) {
         await expect(
           detail.locator('[data-slot="approval-field"]'),
         ).toHaveCount(1);
-        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+        await expect(dialog.locator("pre").last()).toContainText(
+          "--- /dev/null",
+        );
       } else if (shape === "codex-new") {
         await expect(detail).toContainText("reason: Add the cache settings");
-        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+        await expect(dialog.locator("pre").last()).toContainText(
+          "--- /dev/null",
+        );
       } else if (shape === "part") {
         // A boolean in it: the input stays as it came.
         await expect(detail).not.toHaveAttribute("data-shape", "fields");
         await expect(detail).toContainText('"replace_all": false');
-        await expect(card).toContainText("\\ Ends with a line break");
+        await expect(dialog).toContainText("\\ Ends with a line break");
       }
       if (shape === "cut") {
-        const cutLines = card.locator('[data-slot="diff-cut"]');
+        const cutLines = dialog.locator('[data-slot="diff-cut"]');
         await expect(cutLines).toHaveCount(2);
         await expect(cutLines.first()).toHaveText(
           "The rest of this change is not shown",
         );
-        // Each is in reach in the card's scroller.
+        // Each is in reach in the dialog's scroller.
         for (const line of await cutLines.all()) {
           await line.scrollIntoViewIfNeeded();
           expect(await insideScroller(line, scroller)).toBe(true);
@@ -1719,7 +1744,7 @@ for (const viewport of SIZES) {
       }
       if (shape === "agy-edit") {
         // The `---` and `+++` lines stay whole: the block scrolls sideways to their end.
-        const pre = card.locator('[data-slot="approval-diff"] pre').first();
+        const pre = dialog.locator('[data-slot="approval-diff"] pre').first();
         const sideways = await pre.evaluate(async (el) => {
           const scrolls = el.scrollWidth > el.clientWidth;
           el.scrollLeft = el.scrollWidth;
@@ -1747,37 +1772,8 @@ for (const viewport of SIZES) {
       expect(
         await buttonsInView(
           page,
-          card.locator('[data-slot="approval-actions"]'),
-          scroller,
-        ),
-        shape,
-      ).toEqual({ inViewport: true, inScroller: false });
-      // Waiting, with the bar above the composer: nothing serious for axe.
-      const waiting = await seriousViolations(page);
-      expect(waiting, `${shape}: ${JSON.stringify(waiting, null, 2)}`).toEqual(
-        [],
-      );
-
-      // The larger dialog: inside the window, all of it reachable, nothing serious for axe.
-      const openLarger = card.locator('[data-slot="approval-open-larger"]');
-      await openLarger.click();
-      const dialog = page.locator('[data-slot="approval-dialog"]');
-      await expect(dialog).toBeVisible();
-      expect(inside(await settledBox(dialog), window), shape).toBe(true);
-      await expectNothingCut(dialog, `${shape} dialog`);
-      const dialogScroller = dialog.locator(
-        '[data-slot="approval-dialog-scroller"]',
-      );
-      const inDialog = await reachLines(dialogScroller);
-      expect(
-        inDialog.clipped.every((gap) => gap <= 1),
-        shape,
-      ).toBe(true);
-      expect(
-        await buttonsInView(
-          page,
           dialog.locator('[data-slot="approval-actions"]'),
-          dialogScroller,
+          scroller,
         ),
         shape,
       ).toEqual({ inViewport: true, inScroller: false });
@@ -1787,14 +1783,15 @@ for (const viewport of SIZES) {
       );
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
-      await expect.poll(() => hasFocus(openLarger), shape).toBe(true);
+      await expect.poll(() => hasFocus(review), shape).toBe(true);
 
       // Allowed, the next one comes.
+      await review.click();
       await page.clock.runFor(1000);
-      await card
+      await dialog
         .locator('[data-slot="approval-option"][data-choice="allow-once"]')
         .click();
-      await expect(card).toHaveCount(0);
+      await expect(line).toHaveAttribute("data-status", "completed");
     }
     expect(await pageScrollsSideways(page)).toBe(false);
   });
@@ -2141,7 +2138,7 @@ for (const viewport of SIZES) {
     ).toContainText("delete the build folder and every cache under it");
   });
 
-  test(`sessions approvals: each path is drawn exactly as the engine sent it and whole, in the card, the bar and the dialog, at ${viewport.width} px`, async ({
+  test(`sessions approvals: each path is drawn exactly as the engine sent it and whole, in the card and the dialog, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -2192,17 +2189,10 @@ for (const viewport of SIZES) {
       expect(paths[1].lead, what).toBeGreaterThan(4);
     };
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .last();
-    await expect(card).toBeVisible();
-    await card.scrollIntoViewIfNeeded();
-    await expectSent(card, "diff-path", "card");
-    await expectNothingCut(card, "paths card");
-
     const bar = page.locator('[data-slot="approval-bar"]');
-    await expectSent(bar, "approval-summary-path", "bar");
-    await expectNothingCut(bar, "paths bar");
+    await expect(bar).toBeVisible();
+    await expectSent(bar, "approval-summary-path", "card");
+    await expectNothingCut(bar, "paths card");
 
     await bar.locator('[data-slot="approval-review"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
@@ -2227,7 +2217,7 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions approvals: an allow the agent never got says so in the card and its dialog, and the turn's failure says why, at ${viewport.width} px`, async ({
+  test(`sessions approvals: an allow the agent never got says so in its line and its dialog, and the turn's failure says why, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -2236,13 +2226,11 @@ for (const viewport of SIZES) {
     await openThread(page, /Add sessions client and store/);
     await sendMessage(page, "undelivered deploy");
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .last();
+    const card = page.locator('[data-slot="approval-bar-card"]');
     await expect(card).toBeVisible();
     const id = await card.getAttribute("data-item-id");
     const answered = page.locator(
-      `[data-slot="approval-card"][data-item-id="${id}"]`,
+      `[data-slot="approval-trace"][data-item-id="${id}"]`,
     );
     // The page clock is fixed, so let the click guard of the card run out.
     await page.clock.runFor(1000);
@@ -2257,7 +2245,7 @@ for (const viewport of SIZES) {
     await expect(result).toHaveText("Not passed on to the agent");
     await result.scrollIntoViewIfNeeded();
     expect(inside(await settledBox(result), window)).toBe(true);
-    await expectNothingCut(answered, "not passed on card");
+    await expectNothingCut(answered, "not passed on line");
 
     // The turn's failure says why, in the page's words, not "The agent stopped unexpectedly."
     const banner = page.locator('[data-slot="failure-banner"]');
@@ -2269,8 +2257,8 @@ for (const viewport of SIZES) {
     expect(inside(await settledBox(banner), window)).toBe(true);
     await expectNothingCut(banner, "not passed on banner");
 
-    // The larger form says the same.
-    await answered.locator('[data-slot="approval-open-larger"]').click();
+    // The whole of it says the same.
+    await answered.locator('[data-slot="approval-show"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
     await expect(dialog).toBeVisible();
     const inDialog = dialog.locator('[data-slot="approval-result"]');

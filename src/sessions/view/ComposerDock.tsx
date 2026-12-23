@@ -244,7 +244,7 @@ export function ComposerDock({
   return (
     <div
       data-slot="composer-dock"
-      className="shrink-0 border-t border-border bg-background px-4 pt-2.5 pb-1 min-[720px]:px-6"
+      className="shrink-0 bg-background px-4 pt-2 min-[720px]:px-6"
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
         {showInterrupted && (
@@ -326,7 +326,6 @@ export function ComposerDock({
             <QuestionCard
               key={oldestQuestion.id}
               item={oldestQuestion}
-              placement="bar"
               pendingPosition={{
                 current: 1,
                 total: waitingQuestions.length,
@@ -345,8 +344,6 @@ export function ComposerDock({
             <ApprovalCard
               key={oldestApproval.id}
               item={oldestApproval}
-              placement="bar"
-              primaryAction={true}
               pendingPosition={{
                 current: 1,
                 total: waitingApprovals.length,

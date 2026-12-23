@@ -171,6 +171,22 @@
   --text-2xl: 1.375rem;
   --text-2xl--line-height: 1.75rem;
 }
+/*
+ * An open session on a wide window is read beside those compact parts: 14 px messages, 13 px rows
+ * and buttons, 12 px for the rest.
+ */
+[data-density="reading"] {
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.25rem;
+  --text-lg: 0.9375rem;
+  --text-lg--line-height: 1.375rem;
+}
 @theme inline {
   /* The system font (SF Pro on macOS), so Relay reads like the rest of the Mac. */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;

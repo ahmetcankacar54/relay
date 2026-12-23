@@ -25,10 +25,8 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
-import {
-  APPROVAL_CLICK_GUARD_MS,
-  ApprovalCard,
-} from "../src/sessions/view/ApprovalCard";
+import { APPROVAL_CLICK_GUARD_MS } from "../src/sessions/view/ApprovalCard";
+import { ApprovalTrace } from "../src/sessions/view/ApprovalTrace";
 import { ThreadView } from "../src/sessions/view/ThreadView";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
@@ -448,15 +446,20 @@ test("approval card shows only offered options, keeps the whole action verbatim,
     assert.equal(attr(denyBtn, "data-variant"), "outline");
     assert.equal(attr(sendBtn, "data-variant"), "outline");
 
-    // Timeline copy also renders, without a competing primary orange button.
-    const timelineAllow = find(
+    // The stream keeps one line of it, which answers nothing.
+    const trace = find(
       timeline,
-      (n) =>
-        attr(n, "data-slot") === "approval-option" &&
-        attr(n, "data-choice") === "allow-once",
+      (n) => attr(n, "data-slot") === "approval-trace",
+    )!;
+    assert.equal(attr(trace, "data-item-id"), "ap1");
+    assert.equal(attr(trace, "data-status"), "in-progress");
+    assert.match(textOf(trace), /^Needs approval·mcp__db__run_sqlsqlite3 /);
+    assert.deepEqual(
+      collect(timeline).filter(
+        (n) => attr(n, "data-slot") === "approval-option",
+      ),
+      [],
     );
-    assert.ok(timelineAllow);
-    assert.equal(attr(timelineAllow, "data-variant"), "outline");
 
     // Advance past 400 ms guard.
     await act(async () => {
@@ -476,12 +479,11 @@ test("approval card shows only offered options, keeps the whole action verbatim,
       choice: "allow-once",
     });
 
-    // Buttons stay disabled on BOTH bar and timeline until item comes back!
+    // The buttons stay disabled until the item comes back!
     const lockedBarButtons = collect(
       find(view.container, (n) => attr(n, "data-slot") === "approval-bar")!,
     ).filter((n) => attr(n, "data-slot") === "approval-option");
     assert.ok(lockedBarButtons.every((b) => attr(b, "disabled") === ""));
-    assert.equal(attr(timelineAllow, "disabled"), "");
 
     // Another click while still waiting for item-upsert does nothing.
     await act(async () => {
@@ -489,7 +491,7 @@ test("approval card shows only offered options, keeps the whole action verbatim,
     });
     assert.equal(script.approvalCalls.length, 1);
 
-    // Item returns as completed -> bar closes, Send returns to primary, timeline shows "Allowed once".
+    // Item returns as completed -> bar closes, Send returns to primary, its line says "Allowed once".
     await act(async () => {
       script.pushItem({
         ...approval,
@@ -763,7 +765,7 @@ test("approval states after allow-once, allow-session, deny, cancel, and failed 
     store.dispose();
   }
 
-  // Failed answer (e.g. turn ended meanwhile): shows quiet line under card and takes state from item.
+  // Failed answer (e.g. turn ended meanwhile): a quiet line under its line, and the item's state.
   const waitingThread = makeThread("t2", p.id, { state: "waiting-approval" });
   const apRace = makeApproval("ap-race", "t2", 1);
   const failScript = makeScriptedClient({
@@ -801,7 +803,7 @@ test("approval states after allow-once, allow-session, deny, cancel, and failed 
     const card = find(
       view.container,
       (n) =>
-        attr(n, "data-slot") === "approval-card" &&
+        attr(n, "data-slot") === "approval-trace" &&
         attr(n, "data-item-id") === "ap-race",
     )!;
     assert.match(
@@ -818,7 +820,7 @@ test("approval states after allow-once, allow-session, deny, cancel, and failed 
   }
 });
 
-test("question card renders choices and free-text field in timeline and bar, sends answer, and shows answered state", async () => {
+test("a question is asked in the bar alone, with its choices or a text field; the stream says that it waits, then shows the answer", async () => {
   const p = makeProject("p1", "relay");
   const tChoices = makeThread("t-q1", p.id, { state: "waiting-input" });
   const qChoices = makeQuestion("q1", "t-q1", 1, {
@@ -846,7 +848,7 @@ test("question card renders choices and free-text field in timeline and bar, sen
   const view = await mountThreadView(store);
 
   try {
-    // 1. Question with choices appears in BOTH timeline and bar above composer.
+    // 1. A question with choices is asked above the composer; the stream has one line of it.
     const bar = find(
       view.container,
       (n) => attr(n, "data-slot") === "question-bar",
@@ -859,6 +861,20 @@ test("question card renders choices and free-text field in timeline and bar, sen
     assert.deepEqual(
       choiceBtns.map((b) => textOf(b)),
       ["SQLite", "In-memory"],
+    );
+
+    const timeline = find(
+      view.container,
+      (n) => attr(n, "data-slot") === "timeline-scroller",
+    )!;
+    const waiting = find(
+      timeline,
+      (n) => attr(n, "data-slot") === "question-waiting",
+    );
+    assert.equal(textOf(waiting), "Needs an answer·Which cache backend?");
+    assert.equal(
+      find(timeline, (n) => attr(n, "data-slot") === "question-choice"),
+      undefined,
     );
 
     await act(async () => {
@@ -1596,148 +1612,6 @@ const allSlots = (root: Fake, name: string) =>
 const contains = (outer: Fake, inner: Fake) =>
   collect(outer).some((n) => n === inner);
 
-test("B1c: the timeline card shows the detail and every diff in one scroller, the buttons outside it, paths as the engine sent them", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
-  const p = makeProject("p1", "relay");
-  const one = makeApproval("ap1", "t1", 1, {
-    tool: "Edit",
-    detail:
-      '{\n  "file_path": "/tmp/relay/src/a.ts",\n  "replace_all": true\n}',
-    diffs: [makeDiff("/tmp/relay/src/a.ts", [" keep", "-old", "+new"])],
-  });
-  const three = makeApproval("ap2", "t1", 2, {
-    tool: "fileChange",
-    detail: "reason: Split the helper",
-    diffs: [
-      makeDiff("/tmp/relay/src/a.ts", ["+a1", "+a2"]),
-      makeDiff("/tmp/relay/src/b.ts", ["-b1"]),
-      makeDiff("/Users/someone/elsewhere/c.ts", [" c", "+c2"]),
-    ],
-  });
-  const script = makeScriptedClient({
-    projects: [p],
-    threads: [makeThread("t1", p.id, { state: "waiting-approval" })],
-    itemsByThread: { t1: [one, three] },
-  });
-  const store = createSessionsStore(script.client);
-  await store.start();
-  await store.openThread("t1");
-  const view = await mountThreadView(store);
-  try {
-    const cards = allSlots(view.container, "approval-card");
-    assert.equal(cards.length, 2);
-    for (const [card, count] of [
-      [cards[0], 1],
-      [cards[1], 3],
-    ] as const) {
-      const scroller = find(card, slotOf("approval-scroller"))!;
-      assert.ok(scroller, "one scroller per card");
-      assert.match(attr(scroller, "class") ?? "", /max-h-80/);
-      assert.match(attr(scroller, "class") ?? "", /overflow-auto/);
-      const detail = find(scroller, slotOf("approval-detail"));
-      assert.ok(detail, "the detail is inside the scroller");
-      assert.doesNotMatch(attr(detail, "class") ?? "", /max-h-/);
-      const diffs = allSlots(scroller, "approval-diff");
-      assert.equal(diffs.length, count, "every diff is inside the scroller");
-      for (const diff of diffs) {
-        const pre = find(diff, (n) => n.tagName === "pre")!;
-        assert.doesNotMatch(attr(pre, "class") ?? "", /max-h-/);
-      }
-      const actions = find(card, slotOf("approval-actions"))!;
-      assert.ok(actions);
-      assert.ok(!contains(scroller, actions), "buttons sit under the scroller");
-      assert.ok(find(card, slotOf("approval-open-larger")));
-      for (const diff of diffs) {
-        assert.match(attr(diff, "class") ?? "", /shrink-0/, "never squeezed");
-      }
-    }
-    // Two waiting approvals are told apart by their regions' names.
-    assert.deepEqual(
-      cards.map((card) =>
-        attr(find(card, slotOf("approval-scroller")), "aria-label"),
-      ),
-      ["Approval Edit", "Approval fileChange"],
-    );
-
-    assert.equal(textOf(find(cards[0], slotOf("approval-detail"))), one.detail);
-    // An approval's paths are the ones the engine sent, not made relative to the project.
-    const paths = allSlots(cards[1], "diff-path").map((n) => textOf(n));
-    assert.deepEqual(paths, [
-      "/tmp/relay/src/a.ts",
-      "/tmp/relay/src/b.ts",
-      "/Users/someone/elsewhere/c.ts",
-    ]);
-    const firstDiff = allSlots(cards[0], "approval-diff")[0];
-    assert.match(textOf(firstDiff), /\+1−1/);
-    assert.match(textOf(firstDiff), /Lines: 1 added, 1 removed/);
-  } finally {
-    await view.unmount();
-    store.dispose();
-  }
-});
-
-test("B1c: every line of a 600-line diff is in the document, hidden characters and the no-newline line as sent, and markup stays text", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
-  const p = makeProject("p1", "relay");
-  const body = Array.from({ length: 600 }, (_, i) => `+line ${i + 1}`);
-  body.push("\\ No newline at end of file");
-  const big = makeDiff("/tmp/relay/src/big.ts", body);
-  const hostile = makeDiff("/tmp/relay/src/<b>x</b>.html", [
-    '+<img src=x onerror="alert(1)">',
-    "+tab⇥here \\u{200B} and **bold** [link](https://example.com)",
-  ]);
-  const approval = makeApproval("ap1", "t1", 1, {
-    tool: "Write <script>",
-    detail: "<em>not markup</em>",
-    diffs: [big, hostile],
-  });
-  const script = makeScriptedClient({
-    projects: [p],
-    threads: [makeThread("t1", p.id, { state: "waiting-approval" })],
-    itemsByThread: { t1: [approval] },
-  });
-  const store = createSessionsStore(script.client);
-  await store.start();
-  await store.openThread("t1");
-  const view = await mountThreadView(store);
-  try {
-    const card = find(view.container, slotOf("approval-card"))!;
-    const lines = collect(card)
-      .filter((n) => n.tagName === "span" && /^\+line \d+$/.test(textOf(n)))
-      .map((n) => textOf(n));
-    assert.equal(lines.length, 600, "nothing is shortened");
-    assert.equal(lines[599], "+line 600");
-    assert.ok(
-      collect(card).some(
-        (n) =>
-          n.tagName === "span" && textOf(n) === "\\ No newline at end of file",
-      ),
-    );
-    assert.equal(
-      collect(card).filter(
-        (n) => /show all lines/i.test(textOf(n)) && n.tagName === "button",
-      ).length,
-      0,
-    );
-    // Untrusted text reaches the screen as text nodes only.
-    for (const tag of ["img", "script", "em", "b", "a", "strong"]) {
-      assert.equal(
-        collect(card).filter((n) => n.tagName === tag).length,
-        0,
-        `no <${tag}> element`,
-      );
-    }
-    assert.match(textOf(card), /\+<img src=x onerror="alert\(1\)">/);
-    assert.match(textOf(card), /\+tab⇥here \\u\{200B\} and \*\*bold\*\*/);
-    assert.match(textOf(card), /<em>not markup<\/em>/);
-    assert.match(textOf(card), /Write <script>/);
-    assert.match(textOf(card), /src\/<b>x<\/b>\.html/);
-  } finally {
-    await view.unmount();
-    store.dispose();
-  }
-});
-
 test("B1c: the bar above the composer names the files and their summed counts with Review; one without diffs stays as it was", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   const p = makeProject("p1", "relay");
@@ -1809,44 +1683,42 @@ test("B1c: the bar above the composer names the files and their summed counts wi
   }
 });
 
-test("B1c: an answered card keeps what was chosen and folds its diffs to their header lines", () => {
+test("an answered approval's line keeps what was asked, the counts and what was chosen, and no line of the change", () => {
   const html = renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
       { value: i18nValue("en") },
-      createElement(ApprovalCard, {
+      createElement(ApprovalTrace, {
         item: makeApproval("ap1", "t1", 1, {
           status: "completed",
           decision: "allow-once",
           tool: "Edit",
           detail: "{}",
           diffs: [
-            makeDiff("/tmp/relay/src/a.ts", ["+folded-away-line"]),
-            makeDiff("/tmp/relay/src/b.ts", ["-also-folded"]),
+            makeDiff("/tmp/relay/src/a.ts", ["+not-in-the-line"]),
+            makeDiff("/tmp/relay/src/b.ts", ["-nor-this"]),
           ],
         }),
+        projectPath: "/tmp/relay",
         onDecide: () => {},
       }),
     ),
   );
   assert.match(html, /data-slot="approval-result" data-decision="allow-once"/);
-  assert.equal(html.match(/data-slot="approval-diff"/g)?.length, 2);
-  assert.equal(html.match(/data-slot="diff-toggle"/g)?.length, 2);
-  assert.match(html, /aria-expanded="false"/);
-  assert.match(html, /src\/a\.ts/);
-  assert.doesNotMatch(html, /folded-away-line/);
-  assert.doesNotMatch(html, /also-folded/);
+  assert.match(html, />src\/a\.ts, src\/b\.ts</);
+  assert.match(html, /Lines: 1 added, 1 removed/);
+  assert.doesNotMatch(html, /not-in-the-line|nor-this/);
   assert.doesNotMatch(html, /data-slot="approval-option"/);
 });
 
-test("G6-page2: a cancelled card whose answer never reached the agent says so in the page's words; without that it stays 'No longer needed'", () => {
+test("G6-page2: a cancelled approval whose answer never reached the agent says so in the page's words; without that it stays 'No longer needed'", () => {
   const item = makeApproval("ap1", "t1", 1, { status: "cancelled" });
   const render = (locale: "en" | "tr", notPassedOn: boolean) =>
     renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
         { value: i18nValue(locale) },
-        createElement(ApprovalCard, { item, notPassedOn, onDecide: () => {} }),
+        createElement(ApprovalTrace, { item, notPassedOn, onDecide: () => {} }),
       ),
     );
   assert.match(
@@ -1859,12 +1731,12 @@ test("G6-page2: a cancelled card whose answer never reached the agent says so in
     render("en", false),
     /data-decision="cancelled"[^>]*>No longer needed/,
   );
-  // An answered card is what it says, whatever the flag.
+  // An answered one is what it says, whatever the flag.
   const answered = renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
       { value: i18nValue("en") },
-      createElement(ApprovalCard, {
+      createElement(ApprovalTrace, {
         item: { ...item, status: "completed", decision: "deny" },
         notPassedOn: true,
         onDecide: () => {},
