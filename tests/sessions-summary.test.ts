@@ -333,7 +333,7 @@ test("a restore or a commit takes the counts away at once, keeps the branch, and
   assert.equal(first.known()?.added, 2);
 });
 
-test("an answer for a session that is not there any more is not kept", async () => {
+test("an answer for a session that is not there any more is not kept, one for a session that is being opened is", async () => {
   const run = setup();
   run.open("t1");
   run.advance(SUMMARY_DELAY_MS);
@@ -342,6 +342,12 @@ test("an answer for a session that is not there any more is not kept", async () 
   run.set({ ...run.state(), threads: [thread("t2")] });
   await run.asked[0].answer(summary());
   assert.deepEqual(run.state().summaries, {});
+
+  // An archived one that a search found: the list does not hold it, nor has the engine sent it yet.
+  run.open("t9");
+  run.advance(SUMMARY_DELAY_MS);
+  await run.asked[1].answer(summary({ branch: "old" }));
+  assert.deepEqual(run.known("t9"), summary({ branch: "old" }));
 });
 
 test("a read that fails says nothing more; a deleted copy is not read, and a removed session leaves nothing", async () => {

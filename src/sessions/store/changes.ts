@@ -168,8 +168,11 @@ export function createChangesController<S extends ChangesSlice>({
       );
     },
     put(threadId, found) {
-      // Nothing is kept for a thread that went while its folder was being read.
-      if (live() && threadBefore(getState(), threadId))
+      if (!live()) return;
+      // Nothing is kept for a thread that went while its folder was being read. The open one is
+      // there, also before the engine has answered it (an archived one that a search found).
+      const state = getState();
+      if (state.openThreadId === threadId || threadBefore(state, threadId))
         putSummary(threadId, found);
     },
   });
