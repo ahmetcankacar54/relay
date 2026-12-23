@@ -95,7 +95,11 @@ export function ThreadComposer({
             copyDeleted ? (
               <WorktreeDeletedLine />
             ) : (
-              <ThreadLimitLine thread={thread} />
+              <ThreadLimitLine
+                thread={thread}
+                running={running}
+                model={currentThreadDraft.model}
+              />
             )
           }
           chips={
@@ -127,9 +131,15 @@ export function ThreadComposer({
                   onSelect={composerOptions.handleSelectThreadAccess}
                 />
               )}
-
-              <AccountUsageChip thread={thread} isNarrow={isNarrow} />
             </>
+          }
+          account={
+            <AccountUsageChip
+              thread={thread}
+              model={currentThreadDraft.model}
+              pinned
+              isNarrow={isNarrow}
+            />
           }
         />
       </div>

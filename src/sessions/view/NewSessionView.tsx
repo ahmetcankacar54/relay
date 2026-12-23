@@ -262,6 +262,7 @@ export function NewSessionView({
                         <AccountPicker
                           entry={newAccountsEntry}
                           selectedAccountId={newSelectedAccount?.id}
+                          model={newOptions.model}
                           isNarrow={isNarrow}
                           disabled={creating}
                           onOpen={() => onLoadAccounts(chosenAgentInfo.agent)}

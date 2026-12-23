@@ -1609,8 +1609,6 @@ function makeDiff(path: string, body: string[]): FileDiff {
 const slotOf = (name: string) => (n: Fake) => attr(n, "data-slot") === name;
 const allSlots = (root: Fake, name: string) =>
   collect(root).filter(slotOf(name));
-const contains = (outer: Fake, inner: Fake) =>
-  collect(outer).some((n) => n === inner);
 
 test("B1c: the bar above the composer names the files and their summed counts with Review; one without diffs stays as it was", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });

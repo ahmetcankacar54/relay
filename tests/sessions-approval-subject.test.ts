@@ -77,7 +77,7 @@ test("another tool is named, with the first thing it was given", () => {
 });
 
 test("a long text is cut, never inside a character", () => {
-  const { text, title } = approvalSubject(asked("Bash", "😀".repeat(1_000)));
+  const { text, title } = approvalSubject(asked("Bash", "😀".repeat(9_000)));
   assert.equal(text, `${"😀".repeat(300)}…`);
-  assert.equal(title, "😀".repeat(1_000));
+  assert.equal(title, `${"😀".repeat(2_000)}…`, "a tooltip has its end too");
 });

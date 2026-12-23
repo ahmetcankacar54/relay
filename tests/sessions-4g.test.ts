@@ -38,10 +38,7 @@ import {
   reverseTurn,
   turnEdits,
 } from "../src/sessions/lib/reverse-patch";
-import {
-  groupTimelineItems,
-  reversibleTurnEnds,
-} from "../src/sessions/lib/timeline";
+import { reversibleTurns } from "../src/sessions/lib/timeline";
 import { WORKTREE_SENTENCES } from "../src/sessions/lib/worktree";
 import { textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
@@ -339,14 +336,7 @@ test("the reverse patch is offered only for a turn whose items are all loaded, a
   });
   const thread = { state: "idle", turn: 3 } as Thread;
   const turns = (items: Item[], page?: { moreAfter?: boolean }) =>
-    [
-      ...reversibleTurnEnds(
-        groupTimelineItems(items, thread),
-        items,
-        thread,
-        page,
-      ).values(),
-    ].sort();
+    [...reversibleTurns(items, thread, page)].sort();
   const all = [
     user(1, 1),
     edit(1, 2),
@@ -749,10 +739,26 @@ async function mountPage(
         (n) => n.tagName === "button" && textOf(n).trim() === label,
       );
     },
-    /** "Undo from here…" under the user message of `turn` (1 for the first). */
-    undoFrom(turn: number) {
-      const messages = all("user-message");
-      return all("undo-from-here", messages[turn - 1]!)[0];
+    /** Opens the menu beside the user message of `turn` (1 for the first): its rows' words. */
+    async openTurnMenu(turn: number) {
+      const trigger = slot("turn-actions", all("user-message")[turn - 1]!);
+      assert.ok(trigger, `turn ${turn} has a menu`);
+      await act(async () => {
+        env.dispatch(trigger, "pointerdown", {
+          button: 0,
+          ctrlKey: false,
+          pointerType: "mouse",
+        });
+      });
+      await settle();
+      return collect(slot("turn-menu")!)
+        .filter((n) => attr(n, "role") === "menuitem")
+        .map((n) => textOf(n).trim());
+    },
+    /** Chooses "Undo from here…" in that menu. */
+    async undoFrom(turn: number) {
+      await this.openTurnMenu(turn);
+      await click(slot("undo-from-here"));
     },
     async unmount() {
       await act(async () => root.unmount());
@@ -762,20 +768,18 @@ async function mountPage(
   };
 }
 
-test("Undo from here shows under each user message of an idle thread with a live copy, on the desktop only", async () => {
+test("Undo from here is in the menu beside each user message of an idle thread with a live copy, on the desktop only", async () => {
   const page = await mountPage();
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
     assert.equal(page.all("user-message").length, 3);
-    const actions = page.all("undo-from-here");
-    assert.equal(actions.length, 3);
-    assert.equal(textOf(actions[0]).trim(), "Undo from here…");
-    // A real button: reached by Tab and by touch, never only on hover.
-    assert.equal(actions[0]!.tagName, "button");
-    assert.equal(attr(actions[0], "type"), "button");
-    // A thread in its project's own folder has none.
-    await page.openThread("demo-thread-idle");
-    assert.equal(page.all("undo-from-here").length, 0);
+    const menus = page.all("turn-actions");
+    assert.equal(menus.length, 3);
+    // A real button that is always there: reached by Tab and by touch, never only on hover.
+    assert.equal(menus[0]!.tagName, "button");
+    assert.equal(attr(menus[0], "type"), "button");
+    assert.equal(attr(menus[0], "aria-label"), "Turn actions");
+    assert.deepEqual(await page.openTurnMenu(1), ["Undo from here…"]);
   } finally {
     await page.unmount();
   }
@@ -788,7 +792,7 @@ test("Undo from here shows under each user message of an idle thread with a live
     try {
       await busy.openThread(DEMO_WORKTREE_THREAD);
       assert.ok(busy.all("user-message").length > 0);
-      assert.equal(busy.all("undo-from-here").length, 0, state);
+      assert.equal(busy.all("turn-actions").length, 0, state);
     } finally {
       await busy.unmount();
     }
@@ -802,7 +806,7 @@ test("Undo from here shows under each user message of an idle thread with a live
   });
   try {
     await deleted.openThread(DEMO_WORKTREE_THREAD);
-    assert.equal(deleted.all("undo-from-here").length, 0);
+    assert.equal(deleted.all("turn-actions").length, 0);
   } finally {
     await deleted.unmount();
   }
@@ -812,7 +816,7 @@ test("Undo from here's dialog lists the paths with their change, marks one chang
   const page = await mountPage();
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
-    await page.click(page.undoFrom(2));
+    await page.undoFrom(2);
     const dialog = page.slot("restore-dialog")!;
     assert.ok(dialog, "the dialog opened");
     assert.equal(attr(dialog, "data-form"), "restore");
@@ -893,7 +897,7 @@ test("Undo from here's dialog says how many more paths there are, the later turn
   });
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
-    await page.click(page.undoFrom(2));
+    await page.undoFrom(2);
     assert.match(textOf(page.slot("restore-changes")), /^4 files change:/);
     assert.equal(textOf(page.slot("restore-more")), "and 3 more");
     assert.equal(page.slot("restore-staged"), undefined);
@@ -903,7 +907,7 @@ test("Undo from here's dialog says how many more paths there are, the later turn
     );
     await page.click(page.button("Cancel"));
     assert.equal(page.slot("restore-dialog"), undefined, "closed");
-    await page.click(page.undoFrom(3));
+    await page.undoFrom(3);
     assert.equal(
       textOf(page.slot("restore-nothing")),
       "Nothing in the working copy changes.",
@@ -919,7 +923,7 @@ test("Undo from here: a refused preview says the engine's sentence and keeps Und
   const page = await mountPage();
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
-    await page.click(page.undoFrom(1));
+    await page.undoFrom(1);
     assert.equal(
       textOf(page.slot("restore-refused")),
       "Commits were made since this turn. Relay does not undo commits.",
@@ -949,7 +953,7 @@ test("Undo from here: T6 says so and previews again; T2 and T7 say so and keep t
   });
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
-    await page.click(page.undoFrom(3));
+    await page.undoFrom(3);
     assert.equal(page.methodCalls("restore.preview").length, 1);
     await page.click(page.slot("restore-confirm"));
     assert.equal(
@@ -988,7 +992,7 @@ test("after a restore the notice says which turn, its Undo opens the undo's dial
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
     assert.equal(page.slot("restore-notice"), undefined);
-    await page.click(page.undoFrom(2));
+    await page.undoFrom(2);
     await page.click(page.slot("restore-confirm"));
     assert.equal(page.slot("restore-dialog"), undefined, "closed");
     const applied = page.methodCalls("restore.apply") as Array<{
@@ -1046,23 +1050,11 @@ test("the reverse patch: a finished turn with edits offers it in a thread withou
   });
   const page = await mountPage();
   try {
-    // A thread with a live copy has Undo from here instead.
-    await page.openThread(DEMO_WORKTREE_THREAD);
-    assert.equal(page.all("reverse-patch-action").length, 0);
-
+    // A thread with a live copy has Undo from here instead (above): the two never meet.
     await page.openThread("demo-thread-idle");
-    const actions = page.all("reverse-patch-action");
-    assert.equal(actions.length, 1);
-    assert.equal(textOf(actions[0]).trim(), "Copy reverse patch…");
-    assert.equal(actions[0]!.tagName, "button");
-    // At the turn's end: after its last entry.
-    const column = page.all("turn-actions")[0]!;
-    const siblings = (column as unknown as { parentNode: Fake }).parentNode
-      .childNodes;
-    const at = siblings.indexOf(column);
-    assert.equal(attr(siblings[at - 1], "data-slot"), "assistant-message");
-
-    await page.click(actions[0]);
+    assert.equal(page.all("turn-actions").length, 1);
+    assert.deepEqual(await page.openTurnMenu(1), ["Copy reverse patch…"]);
+    await page.click(page.slot("reverse-patch-action"));
     const dialog = page.slot("reverse-patch-dialog")!;
     assert.ok(dialog, "the dialog opened");
     assert.match(textOf(dialog), /Reverse patch/);
@@ -1142,6 +1134,7 @@ test("the reverse patch's dialog names each edited file it leaves out", async ()
   });
   try {
     await page.openThread("demo-thread-idle");
+    await page.openTurnMenu(1);
     await page.click(page.slot("reverse-patch-action"));
     assert.equal(
       textOf(page.slot("reverse-patch-left-out")),
@@ -1187,7 +1180,7 @@ test("no reverse patch for a turn with no exact edit, one the page cut, or a thr
     try {
       await page.openThread("demo-thread-idle");
       assert.ok(page.slot("assistant-message"), name);
-      assert.equal(page.all("reverse-patch-action").length, 0, name);
+      assert.equal(page.all("turn-actions").length, 0, name);
     } finally {
       await page.unmount();
     }
@@ -1206,7 +1199,7 @@ test("a device page never offers Undo from here, and shows the notice after a re
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
     assert.ok(page.all("user-message").length > 0);
-    assert.equal(page.all("undo-from-here").length, 0);
+    assert.equal(page.all("turn-actions").length, 0);
     assert.equal(
       textOf(page.slot("restore-notice-text")),
       "The working copy is as it was before turn 2.",
@@ -1223,7 +1216,7 @@ test("a restore that stopped part way says so in the notice, and its Undo still 
   try {
     await page.openThread(DEMO_WORKTREE_THREAD);
     // The demo's third turn stops part way (T7): the dialog says so and stays.
-    await page.click(page.undoFrom(3));
+    await page.undoFrom(3);
     await page.click(page.slot("restore-confirm"));
     assert.equal(
       textOf(page.slot("restore-error")),

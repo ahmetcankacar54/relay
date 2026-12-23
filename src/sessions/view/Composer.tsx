@@ -69,9 +69,9 @@ function markChipEdges(row: HTMLElement): void {
 
 /**
  * Fits the chips row: when the chips are wider than the row, it is `data-compact` (the model chip
- * then says less, and the access chip has no icon; both keep their whole name for screen readers);
- * then its edges are marked. Measured with everything shown each time, so the row goes back as
- * soon as it fits.
+ * then says less, the access chip has no icon and no chip its arrow; all keep their whole name for
+ * screen readers); then its edges are marked. Measured with everything shown each time, so the row
+ * goes back as soon as it fits.
  */
 function fitChipsRow(row: HTMLElement | null): void {
   if (!row || typeof row.scrollWidth !== "number") return;
@@ -158,8 +158,10 @@ export interface ComposerProps {
   error?: string;
   /** Images in the message; absent where the composer takes none. */
   attach?: ComposerAttach;
-  /** One slim line above the chips row (the thread's limit running low, or its sign-in ended). */
+  /** One slim line above the chips row: a limit that is used up, or a sign-in that ended. */
   limitLine?: ReactNode;
+  /** The account an open session runs as: beside Send, so it never scrolls away with the chips. */
+  account?: ReactNode;
   /** Comments on lines that go with the message: Send works without text. */
   comments?: number;
   /** A wide window's size: smaller text and chips. Never on a phone, whose browser zooms the page
@@ -188,6 +190,7 @@ export function Composer({
   error,
   attach,
   limitLine,
+  account,
   comments = 0,
   compact = false,
 }: ComposerProps) {
@@ -273,12 +276,13 @@ export function Composer({
       !event.ctrlKey
     ) {
       event.preventDefault();
-      if (canSend) onSend();
+      // A key that is held down sends nothing: it may have been pressed on what had the focus before.
+      if (canSend && !event.repeat) onSend();
       return;
     }
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      if (canSend) onSend();
+      if (canSend && !event.repeat) onSend();
       return;
     }
 
@@ -350,7 +354,7 @@ export function Composer({
         data-density={compact ? "compact" : undefined}
         data-drop-target={showDropTarget ? "" : undefined}
         className={cn(
-          "relative flex flex-col rounded-lg border border-input bg-control focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
+          "@container/composer relative flex flex-col rounded-lg border border-input bg-control focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
           showDropTarget && "border-dashed border-ring",
         )}
       >
@@ -466,17 +470,19 @@ export function Composer({
           >
             <ComposerMenus>{chips}</ComposerMenus>
           </div>
+          {account}
           <div className="flex shrink-0 items-center gap-1.5">
             {running && onStop && (
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
+                size="icon-sm"
                 onClick={onStop}
+                aria-label={t("sessions.stop")}
+                title={t("sessions.stop")}
                 data-slot="composer-stop"
               >
                 <Square aria-hidden="true" className="size-3 fill-current" />
-                <span>{t("sessions.stop")}</span>
               </Button>
             )}
             <span

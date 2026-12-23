@@ -341,6 +341,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
       <ChangesPanel
         key={openThreadId}
         threadId={openThreadId}
+        isNarrow={isNarrow}
         onClose={closeSidePanel}
       />
     ) : null;

@@ -20,6 +20,7 @@ import { continueText } from "../lib/limits";
 import { ApprovalCard } from "./ApprovalCard";
 import { accessModeLabel, failureBannerText } from "./labels";
 import { QuestionCard } from "./QuestionCard";
+import { useAnswerFocus } from "./useAnswerFocus";
 
 const MAX_VISIBLE_QUEUED_CHIPS = 3;
 
@@ -78,6 +79,8 @@ export interface ComposerDockProps {
   onResume: () => void;
   onOpenAccounts?: () => void;
   onTryAgain?: () => void;
+  /** The composer, for the focus of a card that was answered by keyboard and is gone. */
+  returnFocusTo: () => HTMLElement | null;
 }
 
 /**
@@ -112,12 +115,17 @@ export function ComposerDock({
   onResume,
   onOpenAccounts,
   onTryAgain,
+  returnFocusTo,
 }: ComposerDockProps) {
   const { t, language } = useI18n();
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
 
   const oldestApproval = waitingApprovals[0];
   const oldestQuestion = waitingQuestions[0];
+  const answerFocus = useAnswerFocus(
+    `${oldestQuestion?.id ?? ""} ${oldestApproval?.id ?? ""}`,
+    returnFocusTo,
+  );
   const showFailure = Boolean(error && !running);
   const showInterrupted = threadState === "interrupted";
   const showQueued = queued.length > 0;
@@ -244,6 +252,7 @@ export function ComposerDock({
   return (
     <div
       data-slot="composer-dock"
+      onClickCapture={answerFocus.onClickCapture}
       className="shrink-0 bg-background px-4 pt-2 min-[720px]:px-6"
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
@@ -325,6 +334,7 @@ export function ComposerDock({
           <div data-slot="question-bar">
             <QuestionCard
               key={oldestQuestion.id}
+              ref={answerFocus.cardRef}
               item={oldestQuestion}
               pendingPosition={{
                 current: 1,
@@ -343,6 +353,7 @@ export function ComposerDock({
           <div data-slot="approval-bar">
             <ApprovalCard
               key={oldestApproval.id}
+              ref={oldestQuestion ? undefined : answerFocus.cardRef}
               item={oldestApproval}
               pendingPosition={{
                 current: 1,

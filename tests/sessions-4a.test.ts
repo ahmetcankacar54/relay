@@ -651,7 +651,7 @@ test("an account's limits entry going away reads the accounts again, so its thre
   }
 });
 
-test("an account opened after the accounts were read is read again, and its thread shows its limits line, not that it was removed", async () => {
+test("an account opened after the accounts were read is read again, and its thread's chip shows its limits, not that it was removed", async () => {
   const entry = (accountId: string, usedPercent: number): Limits => ({
     agent: "claude",
     source: "account",
@@ -690,8 +690,8 @@ test("an account opened after the accounts were read is read again, and its thre
     });
     await view.settle();
     assert.ok(script.calls.accountsGet > reads, "read again");
-    const line = view.slot("composer-limit-line");
-    assert.match(textOf(line), /86% used/);
+    assert.equal(textOf(view.slot("account-chip")), "acc-c 86%");
+    assert.equal(view.slot("composer-limit-line"), undefined);
     assert.deepEqual(seen, [], "never called removed");
 
     // Closed again: the entry goes, the fresh read lacks it, and the line says so. More of its
@@ -723,7 +723,7 @@ test("an account opened after the accounts were read is read again, and its thre
   }
 });
 
-test("Antigravity's composer line names no pool it cannot map; the other lines stay as they were", async () => {
+test("Antigravity: neither the composer line nor the chip names a pool it cannot map; its menu says that it is not known", async () => {
   const { ComposerLimitLine } =
     await import("../src/sessions/view/ComposerLimitLine");
   const now = Date.now();
@@ -756,13 +756,31 @@ test("Antigravity's composer line names no pool it cannot map; the other lines s
     stale: false,
   });
 
-  // A pool near its limit: the line says the model's pool is not known, and names none.
-  const near = render(antigravity(86));
-  assert.match(near, /data-tone="pool-unknown"/);
-  assert.match(near, />Limits for this model: unknown</);
-  assert.doesNotMatch(near, /Gemini|86%|Renews/);
-  // No pool near its limit: no line, as before.
+  // A pool that is used up may not be the session's: no line. The menu, which lists the pools,
+  // says that it is not known which one is.
+  assert.equal(render(antigravity(100)), "");
   assert.equal(render(antigravity(40)), "");
+  const { LimitsBlock } = await import("../src/sessions/view/LimitsBlock");
+  const menu = (entry: Limits) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(LimitsBlock, {
+          slot: { agent: entry.agent, entry },
+          now,
+        }),
+      ),
+    );
+  assert.match(
+    menu(antigravity(100)),
+    /data-slot="limits-block-pools"[^>]*>Which of these a session uses is not known\.</,
+  );
+  // With one pool there is nothing to tell apart.
+  const single = antigravity(100);
+  single.windows.pop();
+  assert.doesNotMatch(menu(single), /limits-block-pools/);
+  assert.match(render(single), />Gemini Pro: Full · Renews at \d{2}:\d{2}</);
   // The last message hit a limit: said as for every agent (it names no pool).
   const hit = render({
     ...antigravity(40),
@@ -770,15 +788,16 @@ test("Antigravity's composer line names no pool it cannot map; the other lines s
   });
   assert.match(hit, /data-tone="hit"/);
   assert.match(hit, /The last message hit a limit/);
-  // Codex keeps its period's figures.
+  // Codex says its period.
   const codex = render({
     agent: "codex",
     source: "cli",
     signedIn: true,
-    windows: [{ id: "weekly", label: "weekly", usedPercent: 91 }],
+    windows: [{ id: "weekly", label: "weekly", usedPercent: 100 }],
     stale: false,
   });
-  assert.match(codex, /Weekly period: 91% used/);
+  assert.match(codex, /Weekly period: Full/);
+  assert.doesNotMatch(menu({ ...single, agent: "codex" }), /not known/);
 });
 
 test("the demo engine schedules, cancels and refuses continuations, and ends commands left running, as the engine does", async () => {

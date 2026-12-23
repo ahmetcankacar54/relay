@@ -15,6 +15,7 @@ import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { engineText } from "../lib/engine-text";
+import { focusIsLost } from "../lib/focus";
 import { clearLastThreadId } from "../lib/last-thread";
 import {
   arrangeList,
@@ -42,13 +43,6 @@ import { useListView, type ListView } from "./useListView";
 import { useRowActions } from "./useRowActions";
 
 const RELATIVE_TICK_MS = 30_000;
-
-/** Whether nothing on the page has the focus: what had it is gone. */
-function focusIsLost(): boolean {
-  if (typeof document === "undefined") return false;
-  const active = document.activeElement;
-  return !active || active === document.body || active.isConnected === false;
-}
 
 /** The session whose row has the focus, as the page is drawn now. */
 function focusedRowId(): string | undefined {

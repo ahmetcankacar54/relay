@@ -370,9 +370,13 @@ export function WorkGroup({
     prevFinished.current = entry.finished;
   }, [entry.finished]);
 
-  const summaryLine = entry.finished
-    ? formatWorkSummary(entry.summary, entry.items, t, projectPath)
-    : t("sessions.stateRunning");
+  // While it runs the row under it says that it works, and for how long: here only the steps.
+  const summaryLine = formatWorkSummary(
+    entry.summary,
+    entry.items,
+    t,
+    projectPath,
+  );
 
   return (
     <Collapsible

@@ -14,6 +14,7 @@ import { useI18n } from "@/data/i18n";
 import { meterTone } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import {
+  entryForModel,
   entryForThread,
   usedFigure,
   windowOfKind,
@@ -259,6 +260,8 @@ export function AccountPickerContent({
 export interface AccountPickerProps {
   entry: AccountsCacheEntry | undefined;
   selectedAccountId?: string;
+  /** The model chosen for the session: the chip leaves out the limits of other models. */
+  model?: string;
   isNarrow: boolean;
   disabled?: boolean;
   onOpen?: () => void;
@@ -270,6 +273,7 @@ export interface AccountPickerProps {
 export function AccountPicker({
   entry,
   selectedAccountId,
+  model,
   isNarrow,
   disabled = false,
   onOpen,
@@ -285,7 +289,10 @@ export function AccountPicker({
   const slot: LimitsSlot | undefined = selected && {
     agent: "claude",
     name: selected.name,
-    entry: entryForThread(limits, { agent: "claude", accountId: selected.id }),
+    entry: entryForModel(
+      entryForThread(limits, { agent: "claude", accountId: selected.id }),
+      model,
+    ),
   };
 
   return (

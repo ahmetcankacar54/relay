@@ -5,6 +5,7 @@
 
 import {
   useEffect,
+  useMemo,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -17,7 +18,9 @@ import { useI18n } from "@/data/i18n";
 import { meterTone } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import {
+  entryForModel,
   entryForThread,
+  poolUnknown,
   ringText,
   usedFigure,
   type LimitsSlot,
@@ -50,29 +53,37 @@ export function useLimitsNow(open: boolean): number {
   return open ? now : Date.now();
 }
 
-/** The chip: the account's ring, its name and its percent; without one, `placeholder`. */
+/**
+ * The chip: the account's ring, its name and its percent; without one, `placeholder`. It is where a
+ * limit that fills up is said: the figure turns amber from 75 %, red from 90 %. `pinned`: beside
+ * Send, where a composer that is not wide has room for the ring and the figure alone, and a phone's
+ * for the ring until the figure warns.
+ */
 export function AccountChipButton({
   slot,
   placeholder,
   now,
+  pinned = false,
   className,
   ...props
 }: Omit<ComponentProps<"button">, "slot"> & {
   slot: LimitsSlot | undefined;
   placeholder?: ReactNode;
   now: number;
+  pinned?: boolean;
 }) {
   const { t, language } = useI18n();
   const ring = slot && ringText(slot, now, language, t);
   const name = slot && (slot.name ?? agentLabel(slot.agent, t));
-  // Antigravity's windows are its model pools, and no source says which one the session draws
-  // from: the ring sums the account up, and no figure is given for the session.
+  // Where the pool is not known the ring sums the account up, and no figure is given.
   const figure =
-    ring?.used !== undefined &&
-    (slot?.agent !== "antigravity" || slot.entry?.windows.length === 1)
+    ring?.used !== undefined && !poolUnknown(slot?.entry)
       ? usedFigure(ring.used, language, t)
       : undefined;
   const tone = meterTone(Math.min(100, ring?.used ?? 0));
+  const wide = pinned && "@max-[640px]/composer:hidden";
+  // An account nothing is known of has an empty ring: there its name stays.
+  const named = ring?.used === undefined;
   return (
     <button
       type="button"
@@ -88,7 +99,7 @@ export function AccountChipButton({
       }
       className={cn(
         pickerChipClass,
-        "ms-auto",
+        pinned ? "max-w-[220px]" : "ms-auto",
         !slot && "border-input text-muted-foreground",
         className,
       )}
@@ -103,7 +114,12 @@ export function AccountChipButton({
               label=""
             />
           </span>
-          <span className="truncate">{name}</span>
+          <span
+            data-slot="account-chip-name"
+            className={cn("truncate", !named && wide)}
+          >
+            {name}
+          </span>
           {figure && (
             <>
               {" "}
@@ -111,6 +127,7 @@ export function AccountChipButton({
                 data-slot="account-chip-used"
                 className={cn(
                   "shrink-0 font-normal text-muted-foreground tabular-nums",
+                  pinned && tone === "ok" && "@max-[400px]/composer:hidden",
                   tone === "warn" && "text-warn-foreground",
                   tone === "crit" && "text-crit",
                 )}
@@ -125,7 +142,10 @@ export function AccountChipButton({
       )}
       <ChevronDown
         aria-hidden="true"
-        className="size-3 shrink-0 text-muted-foreground"
+        className={cn(
+          "size-3 shrink-0 text-muted-foreground group-data-[compact]/chips:hidden",
+          wide,
+        )}
       />
     </button>
   );
@@ -137,9 +157,16 @@ export function AccountChipButton({
  */
 export function AccountUsageChip({
   thread,
+  model,
+  pinned,
   isNarrow,
 }: {
   thread: Pick<Thread, "agent" | "accountId" | "accountName">;
+  /** The model the next message goes to, when it is known: the chip leaves out the limits of other
+   * models, which the menu lists. */
+  model?: string;
+  /** Beside Send, not among the chips that scroll. */
+  pinned?: boolean;
   isNarrow: boolean;
 }) {
   const { t } = useI18n();
@@ -148,6 +175,7 @@ export function AccountUsageChip({
   const entry = useSessions((s): Limits | undefined =>
     entryForThread(s.limits, thread),
   );
+  const met = useMemo(() => entryForModel(entry, model), [entry, model]);
   const claude = thread.agent === "claude";
   const name = entry?.name ?? thread.accountName ?? thread.accountId;
   const known = Boolean(entry || name);
@@ -158,6 +186,7 @@ export function AccountUsageChip({
   }, [known]);
   if (!known) return null;
   const slot: LimitsSlot = { agent: thread.agent, name, entry };
+  const chipSlot: LimitsSlot = { ...slot, entry: met };
   const toAccounts =
     store.client.openPage &&
     (() => {
@@ -179,7 +208,14 @@ export function AccountUsageChip({
       slot="account-limits"
       align="end"
       popoverClassName="w-[288px]"
-      trigger={<AccountChipButton slot={slot} now={now} data-readonly="true" />}
+      trigger={
+        <AccountChipButton
+          slot={chipSlot}
+          now={now}
+          pinned={pinned}
+          data-readonly="true"
+        />
+      }
     >
       <LimitsBlock slot={slot} now={now} onOpenAccounts={toAccounts} />
       {toAccounts && (

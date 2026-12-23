@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState, type Ref } from "react";
 import { ShieldAlert } from "lucide-react";
 import type { ApprovalChoice } from "../../../shared/sessions";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +27,7 @@ export interface ApprovalCardProps {
   /** Quiet error line shown under the card when answering failed. */
   error?: string;
   onDecide: (itemId: string, choice: ApprovalChoice) => void;
+  ref?: Ref<HTMLDivElement>;
 }
 
 /**
@@ -41,11 +42,13 @@ export function ApprovalCard({
   locked = false,
   error,
   onDecide,
+  ref,
 }: ApprovalCardProps) {
   const { t, language } = useI18n();
   const waiting = item.status === "in-progress";
   const guard = useClickGuard(item.id, waiting);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const titleId = useId();
   const changesFiles = item.diffs.length > 0;
 
   function choose(choice: ApprovalChoice) {
@@ -55,10 +58,14 @@ export function ApprovalCard({
 
   return (
     <div
+      ref={ref}
+      role="group"
+      aria-labelledby={titleId}
+      tabIndex={-1}
       data-slot="approval-bar-card"
       data-item-id={item.id}
       data-status={item.status}
-      className="min-w-0"
+      className="min-w-0 rounded-lg outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
       <div className="rounded-lg border border-warn/35 bg-warn/8 px-3 py-2.5">
         <div className="mb-2 flex items-start justify-between gap-2">
@@ -70,7 +77,7 @@ export function ApprovalCard({
                 className="size-3.5 text-warn-foreground"
               />
             </span>
-            <p className="min-w-0 break-words">
+            <p id={titleId} className="min-w-0 break-words">
               <ApprovalTitle item={item} />
             </p>
           </div>

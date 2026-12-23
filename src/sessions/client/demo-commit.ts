@@ -490,7 +490,14 @@ function changesOf(state: CommitState, truncated: boolean): Changes {
     });
     diff += entry.whole.diff;
   }
-  return { repository: true, hidden: false, files, diff, truncated };
+  return {
+    repository: true,
+    hidden: false,
+    ...(state.branch !== undefined ? { branch: state.branch } : {}),
+    files,
+    diff,
+    truncated,
+  };
 }
 
 const refuse = (code: "invalid" | "busy" | "forbidden", id: CommitSentenceId) =>
@@ -591,7 +598,10 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
       return changesOf(stateOf(thread), false);
     }
     const base = baseChanges(thread);
-    if (!states.has(thread.id) || !base.repository || base.hidden) return base;
+    if (!base.repository || base.hidden) return base;
+    if (!states.has(thread.id)) {
+      return { ...base, branch: thread.worktree?.branch ?? "main" };
+    }
     return changesOf(stateOf(thread), base.truncated);
   }
 

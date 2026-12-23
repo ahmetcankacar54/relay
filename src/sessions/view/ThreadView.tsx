@@ -445,6 +445,7 @@ export function ThreadView({
         thread={thread}
         project={project}
         listButton={listButton}
+        isNarrow={isNarrow}
         rename={rename}
         onTogglePin={() => void actions.handleTogglePin()}
         onToggleArchive={() => void actions.handleToggleArchive()}
@@ -497,6 +498,7 @@ export function ThreadView({
         askedApprovalId={waitingApprovals[0]?.id}
         onUndoFrom={onUndoFrom}
         onReversePatch={onReversePatch}
+        isNarrow={isNarrow}
       />
 
       <ComposerDock
@@ -540,6 +542,7 @@ export function ThreadView({
         onRemoveQueued={(messageId) =>
           void actions.handleRemoveQueued(messageId)
         }
+        returnFocusTo={composerElement}
         onResume={resumeConfirm.onContinue}
         onOpenAccounts={
           store.client.openPage

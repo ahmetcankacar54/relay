@@ -1,3 +1,4 @@
+import { useId, type Ref } from "react";
 import { Check, HelpCircle } from "lucide-react";
 import type { Item } from "../../../shared/sessions";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +23,7 @@ export interface QuestionCardProps {
   /** Quiet error line shown under the card when answering failed. */
   error?: string;
   onAnswer: (itemId: string, answer: string) => void;
+  ref?: Ref<HTMLDivElement>;
 }
 
 /** The one place a question is asked, above the composer. */
@@ -33,8 +35,10 @@ export function QuestionCard({
   locked = false,
   error,
   onAnswer,
+  ref,
 }: QuestionCardProps) {
   const { t } = useI18n();
+  const titleId = useId();
 
   function submitAnswer(answer: string) {
     if (item.status !== "in-progress" || locked) return;
@@ -45,10 +49,14 @@ export function QuestionCard({
 
   return (
     <div
+      ref={ref}
+      role="group"
+      aria-labelledby={titleId}
+      tabIndex={-1}
       data-slot="question-bar-card"
       data-item-id={item.id}
       data-status={item.status}
-      className="min-w-0"
+      className="min-w-0 rounded-lg outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
       <div className="rounded-lg border border-warn/35 bg-warn/8 px-3 py-2.5">
         <div className="mb-2 flex items-start justify-between gap-2">
@@ -62,6 +70,7 @@ export function QuestionCard({
               <span className="sr-only">{t("sessions.roleQuestion")}</span>
             </span>
             <p
+              id={titleId}
               data-slot="question-prompt"
               className="min-w-0 font-semibold whitespace-pre-wrap break-words text-foreground"
             >

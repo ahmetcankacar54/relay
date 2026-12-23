@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -62,6 +63,7 @@ test.describe("sessions against the real engine", () => {
     const projectDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), "relay-sessions-e2e-project-")),
     );
+    changedRepository(projectDir);
 
     try {
       const { project } = await callEngine<{
@@ -98,6 +100,15 @@ test.describe("sessions against the real engine", () => {
       await expect(page.locator('[data-slot="composer-stop"]')).toHaveCount(0, {
         timeout: 15_000,
       });
+
+      // The header says the branch git has checked out and what changed, the panel closed.
+      await expect(page.locator('[data-slot="thread-branch"]')).toHaveText(
+        "Branch fix/header",
+        { timeout: 15_000 },
+      );
+      await expect(page.locator('[data-slot="changes-count"]')).toContainText(
+        "+2 −1 · 1 new",
+      );
 
       // Send `ask Bash`, allow it once the approval guard arms, and see the turn complete.
       await composer.fill("ask Bash");
@@ -141,6 +152,25 @@ test.describe("sessions against the real engine", () => {
     }
   });
 });
+
+/** Makes `folder` a git repository on the branch `fix/header`, with a file edited and one new. */
+function changedRepository(folder: string): void {
+  const none = os.devNull;
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", folder, ...args], {
+      env: { ...process.env, GIT_CONFIG_GLOBAL: none, GIT_CONFIG_SYSTEM: none },
+    });
+  fs.writeFileSync(path.join(folder, "a.txt"), "one\ntwo\n");
+  git("init", "-q");
+  git("checkout", "-q", "-b", "fix/header");
+  git("add", "a.txt");
+  git(
+    ...["-c", "user.name=t", "-c", "user.email=t@example.com"],
+    ...["commit", "-q", "-m", "first"],
+  );
+  fs.writeFileSync(path.join(folder, "a.txt"), "one\n2\nthree\n");
+  fs.writeFileSync(path.join(folder, "new.txt"), "new\n");
+}
 
 /**
  * Writes a one-time pairing code into the devices' folder of `relay __sessions-dev --phone`, as

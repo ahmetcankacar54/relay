@@ -56,5 +56,13 @@ export function useThreadStatus({ store, thread, t }: UseThreadStatusParams) {
     return () => document.removeEventListener("visibilitychange", update);
   }, [store]);
 
+  // Back from another window (an editor, a terminal): the branch or the files may have changed.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.addEventListener) return;
+    const looked = () => store.lookedAt();
+    window.addEventListener("focus", looked);
+    return () => window.removeEventListener("focus", looked);
+  }, [store]);
+
   return liveAnnouncement;
 }

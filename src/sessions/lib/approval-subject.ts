@@ -22,8 +22,10 @@ export function approvalKind(
   return COMMAND_TOOL.test(item.tool) ? "command" : "other";
 }
 
-/** A line shows no more of a text than this, whatever an agent sent. */
+/** A line shows no more of a text than this, whatever an agent sent, and its tooltip no more than
+ * `TITLE_CHARS`. */
 const SUBJECT_CHARS = 300;
+const TITLE_CHARS = 2_000;
 
 export interface ApprovalSubject {
   /** The tool's name, where the text beside it does not say what is done. */
@@ -74,11 +76,14 @@ function firstWords(detail: string): string {
 }
 
 function cut(text: string, whole: string): ApprovalSubject {
+  const shown = firstChars(text, SUBJECT_CHARS);
+  return shown === whole
+    ? { text: shown }
+    : { text: shown, title: firstChars(whole, TITLE_CHARS) };
+}
+
+function firstChars(text: string, count: number): string {
   // A character is one or two code units: enough of them to know whether there are more.
-  const chars = [...text.slice(0, 2 * SUBJECT_CHARS + 2)];
-  const shown =
-    chars.length > SUBJECT_CHARS
-      ? `${chars.slice(0, SUBJECT_CHARS).join("")}…`
-      : text;
-  return shown === whole ? { text: shown } : { text: shown, title: whole };
+  const chars = [...text.slice(0, 2 * count + 2)];
+  return chars.length > count ? `${chars.slice(0, count).join("")}…` : text;
 }

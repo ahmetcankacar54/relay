@@ -116,7 +116,7 @@ export function ApprovalTitle({ item }: { item: ApprovalItem }) {
       </span>{" "}
       <span
         data-slot="approval-tool"
-        className="ms-1 min-w-0 break-words font-mono text-2xs font-normal text-muted-foreground"
+        className="min-w-0 break-words font-mono text-2xs font-normal text-muted-foreground"
       >
         {item.tool}
       </span>
