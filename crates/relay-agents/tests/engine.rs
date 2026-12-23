@@ -4407,8 +4407,11 @@ fn a_removed_message_stays_removed_when_it_is_sent_again() {
 }
 
 /// Shows one approval and one question, then lets their receivers go without telling the engine,
-/// as a CLI that stopped waiting does; the turn then runs until it is stopped.
-struct GoneReceiverProvider;
+/// as a CLI that stopped waiting does, and says so to the test through `gone`; the turn then runs
+/// until it is stopped.
+struct GoneReceiverProvider {
+    gone: Mutex<std::sync::mpsc::Sender<()>>,
+}
 
 impl Provider for GoneReceiverProvider {
     fn capabilities(&self) -> Capabilities {
@@ -4447,6 +4450,7 @@ impl Provider for GoneReceiverProvider {
         });
         drop(approval_rx);
         drop(question_rx);
+        let _ = self.gone.lock().unwrap().send(());
         while !stop.wait(Duration::from_secs(60)) {}
         TurnEnd::Interrupted
     }
@@ -4457,7 +4461,13 @@ fn an_answer_nobody_waits_for_is_never_saved_as_the_decision() {
     let tmp = tempdir().unwrap();
     let store = Store::open(tmp.path(), LockBy::Cli).unwrap();
     let mut providers: HashMap<Agent, Arc<dyn Provider>> = HashMap::new();
-    providers.insert(Agent::Claude, Arc::new(GoneReceiverProvider));
+    let (gone, let_go) = std::sync::mpsc::channel();
+    providers.insert(
+        Agent::Claude,
+        Arc::new(GoneReceiverProvider {
+            gone: Mutex::new(gone),
+        }),
+    );
     let engine = rights::allowing(Engine::new(store, providers).unwrap());
     let project = engine.add_project(tmp.path()).unwrap();
     let thread = engine
@@ -4485,6 +4495,8 @@ fn an_answer_nobody_waits_for_is_never_saved_as_the_decision() {
     };
     let approval_id = item_id(false);
     let question_id = item_id(true);
+    // The question is shown a moment before anybody stops waiting for it.
+    let_go.recv_timeout(WAIT_TIMEOUT).unwrap();
 
     let refused = engine
         .call(

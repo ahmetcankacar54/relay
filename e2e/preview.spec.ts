@@ -922,7 +922,10 @@ test("sessions list: the arrows walk projects and sessions, Right and Left open 
   const textarea = page.locator('[data-slot="composer"] textarea');
   await textarea.fill("ask Bash");
   await textarea.press("Enter");
+  // Once the message is sent the composer leaves the focus alone.
+  await expect(page.locator('[data-slot="composer-stop"]')).toBeVisible();
   await pinned.focus();
+  await expect(pinned).toBeFocused();
   await page.clock.runFor(3000);
   const waiting = page.locator('[data-slot="waiting-section"]');
   await expect(
@@ -1181,11 +1184,18 @@ for (const viewport of [
     if (!narrow) {
       const long = group("client-portal");
       await long.locator('[data-slot="project-toggle"]').hover();
-      const [name, buttons] = [
-        await long.locator('[data-slot="project-name"]').boundingBox(),
-        await long.locator('[data-slot="project-actions"]').boundingBox(),
-      ];
-      expect(name!.x + name!.width).toBeLessThanOrEqual(buttons!.x);
+      // Polled: with less motion every change of style still takes one frame.
+      await expect
+        .poll(async () => {
+          const name = await long
+            .locator('[data-slot="project-name"]')
+            .boundingBox();
+          const buttons = await long
+            .locator('[data-slot="project-actions"]')
+            .boundingBox();
+          return name!.x + name!.width <= buttons!.x;
+        })
+        .toBe(true);
     }
 
     // A session shown at work can be stopped, as any other.
