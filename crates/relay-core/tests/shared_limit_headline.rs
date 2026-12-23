@@ -92,6 +92,64 @@ fn a_claude_accounts_figure_is_the_fuller_of_its_five_hours_and_its_week_a_model
 }
 
 #[test]
+fn two_used_up_windows_show_the_one_that_opens_last_since_nothing_goes_through_before_it() {
+    let key = |five: UsageWindow, week: UsageWindow| {
+        let u = AccountUsage {
+            five_hour: Some(five),
+            seven_day: Some(week),
+            ..claude()
+        };
+        limit_headline(Some(&u), now()).map(|h| h.key)
+    };
+    let (soon, late) = (at(60.0), at(3.0 * 1440.0));
+    let full = |resets_at: Option<&str>| UsageWindow::new(100.0, resets_at);
+    assert_eq!(
+        key(full(Some(&soon)), full(Some(&late))).as_deref(),
+        Some("seven_day")
+    );
+    // The week about to reset, the five hours later: the five hours then.
+    assert_eq!(
+        key(full(Some(&at(240.0))), full(Some(&soon))).as_deref(),
+        Some("five_hour")
+    );
+    // One that does not say when it opens cannot be counted on to open first.
+    assert_eq!(
+        key(full(Some(&soon)), full(None)).as_deref(),
+        Some("seven_day")
+    );
+    assert_eq!(key(full(None), full(None)).as_deref(), Some("five_hour"));
+    // One of the two used up: that one, however soon it opens.
+    assert_eq!(
+        key(full(Some(&soon)), UsageWindow::new(99.0, Some(&late))).as_deref(),
+        Some("five_hour")
+    );
+}
+
+#[test]
+fn a_pools_figure_is_its_own_window_that_counts_and_the_fullest_pool_leads() {
+    let usage = |windows: serde_json::Value| -> AccountUsage {
+        from_json(
+            json!({ "accountId": "g", "status": "ready", "stale": false, "modelWindows": windows }),
+        )
+    };
+    let pool = |label: &str, period: &str, used: f64, minutes: f64| json!({ "key": format!("antigravity_{label}_{period}"), "label": label, "period": period, "usedPercent": used, "resetsAt": at(minutes) });
+    let key = |u: AccountUsage| limit_headline(Some(&u), now()).map(|h| h.key);
+    // Gemini is spent twice over: its week decides, not the five hours that open sooner.
+    let both = usage(json!([
+        pool("Gemini", "five_hour", 100.0, 30.0),
+        pool("Gemini", "seven_day", 100.0, 2000.0),
+        pool("Other", "five_hour", 40.0, 100.0),
+    ]));
+    assert_eq!(key(both).as_deref(), Some("antigravity_Gemini_seven_day"));
+    // Two spent pools: the one that opens first, since either lets work go on.
+    let pools = usage(json!([
+        pool("Gemini", "seven_day", 100.0, 2000.0),
+        pool("Other", "five_hour", 100.0, 100.0),
+    ]));
+    assert_eq!(key(pools).as_deref(), Some("antigravity_Other_five_hour"));
+}
+
+#[test]
 fn antigravity_pools_the_tables_columns_take_the_fullest_five_hours_and_the_fullest_week_named() {
     let usage: AccountUsage = from_json(json!({
         "accountId": "g",

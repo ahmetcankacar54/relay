@@ -94,46 +94,69 @@ fn window_headline(key: &str, w: &UsageWindow, now: f64) -> LimitHeadline {
     }
 }
 
-/// The limit that stops the account first, as its one figure: the fuller of the five-hour and
-/// weekly windows (the five hours on a tie), or for model-only usage the fullest model.
-pub fn limit_headline(u: Option<&AccountUsage>, now: f64) -> Option<LimitHeadline> {
-    let mut candidates: Vec<LimitHeadline> = if model_only_usage(u) {
-        model_windows(u)
-            .iter()
-            .map(|w| LimitHeadline {
-                key: w.key.clone(),
-                label: Some(w.label.clone()),
-                used_percent: used_at(w.used_percent, w.resets_at.as_deref(), now),
-                resets_at: w.resets_at.clone(),
-                model: true,
-                source: w.source,
-                read_at: empty_to_none(&w.read_at),
-            })
-            .collect()
+/// When a limit resets, in ms; one that does not say so comes after every one that does.
+fn reset_ms(h: &LimitHeadline) -> f64 {
+    let ms = date_parse(h.resets_at.as_deref().unwrap_or(""));
+    if ms.is_finite() { ms } else { f64::INFINITY }
+}
+
+/// The fuller first; of two alike the one that resets first.
+fn by_share(a: &LimitHeadline, b: &LimitHeadline) -> f64 {
+    let by_used = b.used_percent - a.used_percent;
+    if by_used != 0.0 && !by_used.is_nan() {
+        by_used
     } else {
-        let u = u?;
-        let mut list = Vec::new();
-        if let Some(w) = &u.five_hour {
-            list.push(window_headline("five_hour", w, now));
-        }
-        if let Some(w) = &u.seven_day {
-            list.push(window_headline("seven_day", w, now));
-        }
-        list
-    };
-    let reset_ms = |h: &LimitHeadline| {
-        let ms = date_parse(h.resets_at.as_deref().unwrap_or(""));
-        if ms.is_finite() { ms } else { f64::INFINITY }
-    };
-    super::types::js::sort_by(&mut candidates, |a, b| {
-        let by_used = b.used_percent - a.used_percent;
-        if by_used != 0.0 && !by_used.is_nan() {
-            by_used
-        } else {
-            reset_ms(a) - reset_ms(b)
-        }
-    });
-    candidates.into_iter().next()
+        reset_ms(a) - reset_ms(b)
+    }
+}
+
+/// The window that counts among those that stop the same thing (an account's five hours and its
+/// week, a pool's): a used-up one that opens last, since nothing goes through before that, else the
+/// fullest; on a tie the one that resets first.
+fn binding_window(mut windows: Vec<LimitHeadline>) -> Option<LimitHeadline> {
+    if windows.iter().any(|w| w.used_percent >= 100.0) {
+        windows.retain(|w| w.used_percent >= 100.0);
+        super::types::js::sort_by(&mut windows, |a, b| reset_ms(b) - reset_ms(a));
+    } else {
+        super::types::js::sort_by(&mut windows, by_share);
+    }
+    windows.into_iter().next()
+}
+
+/// The limit that stops the account first, as its one figure: the window that counts of the five
+/// hours and the week (`binding_window`), or for model-only usage that window of each pool, and of
+/// those the fullest (of two spent pools, the one that opens first).
+pub fn limit_headline(u: Option<&AccountUsage>, now: f64) -> Option<LimitHeadline> {
+    if model_only_usage(u) {
+        return pool_headlines(u, now).into_iter().next();
+    }
+    let u = u?;
+    let windows = [("five_hour", &u.five_hour), ("seven_day", &u.seven_day)];
+    binding_window(
+        windows
+            .into_iter()
+            .filter_map(|(key, w)| w.as_ref().map(|w| window_headline(key, w, now)))
+            .collect(),
+    )
+}
+
+/// Each pool's (or model's) window that counts, the fullest pool first; of two alike, the first to reset.
+fn pool_headlines(u: Option<&AccountUsage>, now: f64) -> Vec<LimitHeadline> {
+    let mut pools: IndexMap<&str, Vec<LimitHeadline>> = IndexMap::new();
+    for w in model_windows(u) {
+        pools.entry(&w.label).or_default().push(LimitHeadline {
+            key: w.key.clone(),
+            label: Some(w.label.clone()),
+            used_percent: used_at(w.used_percent, w.resets_at.as_deref(), now),
+            resets_at: w.resets_at.clone(),
+            model: true,
+            source: w.source,
+            read_at: empty_to_none(&w.read_at),
+        });
+    }
+    let mut heads: Vec<LimitHeadline> = pools.into_values().filter_map(binding_window).collect();
+    super::types::js::sort_by(&mut heads, by_share);
+    heads
 }
 
 /// The fullest model window of each length (Antigravity pools as five hours and a week), keyed

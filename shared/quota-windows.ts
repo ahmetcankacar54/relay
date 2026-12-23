@@ -67,27 +67,53 @@ const originOf = (w: Pick<UsageWindow, "source" | "readAt">) => ({
   ...(w.readAt ? { readAt: w.readAt } : {}),
 });
 
+/** When a window resets, in ms; one that does not say so comes after every one that does. */
+const resetMs = (w: Pick<UsageWindow, "resetsAt">) => {
+  const ms = Date.parse(w.resetsAt ?? "");
+  return Number.isFinite(ms) ? ms : Infinity;
+};
+
 /**
- * The limit that stops the account first, as its one figure. For Claude and Codex the fuller of the
- * five-hour and weekly windows (the five hours on a tie, since they end first). For usage made only of
- * model limits (`modelOnlyUsage`) the fullest model, so a spent model is never hidden behind the
- * roomiest one. A window whose reset has passed counts as empty. Undefined without a reading.
+ * The window that counts among those that stop the same thing (an account's five hours and its week,
+ * a pool's): a used-up one that opens last, since nothing goes through before that, else the
+ * fullest; on a tie the one that resets first.
+ */
+export function bindingWindow<W extends UsageWindow>(windows: readonly W[]): W | undefined {
+  const full = windows.filter((w) => w.usedPercent >= 100);
+  // `|| 0`: two windows that say no reset are Infinity apart from each other, which is NaN.
+  if (full.length) return full.sort((a, b) => resetMs(b) - resetMs(a) || 0)[0];
+  return [...windows].sort((a, b) => b.usedPercent - a.usedPercent || resetMs(a) - resetMs(b) || 0)[0];
+}
+
+/**
+ * The limit that stops the account first, as its one figure. For Claude and Codex the window that
+ * counts of the five hours and the week (`bindingWindow`). For usage made only of model limits
+ * (`modelOnlyUsage`) that window of each pool, and of those the fullest, so a spent model is never
+ * hidden behind the roomiest one; of two spent pools, the one that opens first. A window whose
+ * reset has passed counts as empty. Undefined without a reading.
  */
 export function limitHeadline(
   u: Pick<AccountUsage, "fiveHour" | "sevenDay" | "modelWindows"> | undefined,
   now: number,
 ): LimitHeadline | undefined {
-  const candidates: LimitHeadline[] = modelOnlyUsage(u)
-    ? (u?.modelWindows ?? []).map((w) => ({ key: w.key, label: w.label, usedPercent: usedAt(w, now), resetsAt: w.resetsAt, model: true, ...originOf(w) }))
-    : [
-        ...(u?.fiveHour ? [{ key: "five_hour", usedPercent: usedAt(u.fiveHour, now), resetsAt: u.fiveHour.resetsAt, model: false, ...originOf(u.fiveHour) }] : []),
-        ...(u?.sevenDay ? [{ key: "seven_day", usedPercent: usedAt(u.sevenDay, now), resetsAt: u.sevenDay.resetsAt, model: false, ...originOf(u.sevenDay) }] : []),
-      ];
-  const resetMs = (h: LimitHeadline) => {
-    const ms = Date.parse(h.resetsAt ?? "");
-    return Number.isFinite(ms) ? ms : Infinity;
-  };
-  return candidates.sort((a, b) => b.usedPercent - a.usedPercent || resetMs(a) - resetMs(b))[0];
+  if (modelOnlyUsage(u)) return poolHeadlines(u, now)[0];
+  return bindingWindow([
+    ...(u?.fiveHour ? [{ key: "five_hour", usedPercent: usedAt(u.fiveHour, now), resetsAt: u.fiveHour.resetsAt, model: false, ...originOf(u.fiveHour) }] : []),
+    ...(u?.sevenDay ? [{ key: "seven_day", usedPercent: usedAt(u.sevenDay, now), resetsAt: u.sevenDay.resetsAt, model: false, ...originOf(u.sevenDay) }] : []),
+  ]);
+}
+
+/** Each pool's (or model's) window that counts, the fullest pool first; of two alike, the first to reset. */
+export function poolHeadlines(u: Pick<AccountUsage, "modelWindows"> | undefined, now: number): LimitHeadline[] {
+  const pools = new Map<string, LimitHeadline[]>();
+  for (const w of u?.modelWindows ?? [])
+    pools.set(w.label, [
+      ...(pools.get(w.label) ?? []),
+      { key: w.key, label: w.label, usedPercent: usedAt(w, now), resetsAt: w.resetsAt, model: true, ...originOf(w) },
+    ]);
+  return [...pools.values()]
+    .flatMap((windows) => bindingWindow(windows) ?? [])
+    .sort((a, b) => b.usedPercent - a.usedPercent || resetMs(a) - resetMs(b) || 0);
 }
 
 /**
