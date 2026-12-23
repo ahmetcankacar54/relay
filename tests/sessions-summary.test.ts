@@ -317,6 +317,31 @@ test("a restore or a commit takes the counts away at once, keeps the branch, and
   run.changes.invalidate("t1");
   assert.equal(run.known()?.added, 0);
   assert.equal(run.asked.length, 4);
+
+  // Missed in a gap, while the first read of all was on its way: that one is of before it too.
+  const first = setup();
+  first.open("t1");
+  first.advance(SUMMARY_DELAY_MS);
+  const before = first.state();
+  const restored = thread("t1", { restore: { turn: 1, at: 5 } });
+  first.set({ ...before, threads: [restored, ...before.threads.slice(1)] });
+  first.changes.resynced(before);
+  assert.equal(first.asked.length, 2, "read again at once");
+  await first.asked[0].answer(summary({ added: 99 }));
+  assert.equal(first.known(), undefined, "the late answer is dropped");
+  await first.asked[1].answer(summary({ added: 2 }));
+  assert.equal(first.known()?.added, 2);
+});
+
+test("an answer for a session that is not there any more is not kept", async () => {
+  const run = setup();
+  run.open("t1");
+  run.advance(SUMMARY_DELAY_MS);
+  // Another is opened, and a snapshot lacks the first (archived elsewhere, say).
+  run.open("t2");
+  run.set({ ...run.state(), threads: [thread("t2")] });
+  await run.asked[0].answer(summary());
+  assert.deepEqual(run.state().summaries, {});
 });
 
 test("a read that fails says nothing more; a deleted copy is not read, and a removed session leaves nothing", async () => {

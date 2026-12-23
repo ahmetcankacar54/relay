@@ -390,13 +390,10 @@ export function createSyncController({
       // came. The open thread stays when the engine answered it (an archived one, say).
       const known = new Set(stateRes.threads.map((thread) => thread.id));
       if (nextOpenThread) known.add(nextOpenThread.id);
-      // The thread that was open too: a read of its folder may still be on its way.
-      const held = new Set([
-        ...Object.keys(view.state.changes),
-        ...Object.keys(view.state.summaries),
-        ...(targetThreadId ? [targetThreadId] : []),
-      ]);
-      for (const id of held) if (!known.has(id)) changes.forget(id);
+      const held = { ...view.state.changes, ...view.state.summaries };
+      for (const id of Object.keys(held)) {
+        if (!known.has(id)) changes.forget(id);
+      }
       if (view.state.openThread && !nextOpenThread) images.clear();
 
       const beforeSync = view.state;

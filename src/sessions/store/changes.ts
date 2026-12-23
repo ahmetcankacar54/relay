@@ -168,7 +168,9 @@ export function createChangesController<S extends ChangesSlice>({
       );
     },
     put(threadId, found) {
-      if (live()) putSummary(threadId, found);
+      // Nothing is kept for a thread that went while its folder was being read.
+      if (live() && threadBefore(getState(), threadId))
+        putSummary(threadId, found);
     },
   });
 
@@ -391,8 +393,13 @@ export function createChangesController<S extends ChangesSlice>({
 
   function resynced(before: ChangesSlice): void {
     const state = getState();
-    const known = { ...state.changes, ...state.summaries };
-    for (const threadId of Object.keys(known)) {
+    const known = new Set([
+      ...Object.keys(state.changes),
+      ...Object.keys(state.summaries),
+    ]);
+    // Of the open thread the first answer may still be on its way.
+    if (state.openThreadId !== undefined) known.add(state.openThreadId);
+    for (const threadId of known) {
       const prior = threadBefore(before, threadId);
       const now = threadBefore(state, threadId);
       if (prior && now && restoreMoved(prior, now)) invalidate(threadId);
