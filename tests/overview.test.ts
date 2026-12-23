@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Overview } from "../src/pages/Overview";
-import { AccountsBoard } from "../src/pages/overview/AccountsBoard";
-import { ActiveAccountCard } from "../src/pages/overview/ActiveAccountCard";
+import { ProviderBoard } from "../src/pages/overview/ProviderBoard";
 import { TodayCard } from "../src/pages/overview/TodayCard";
 import { ProviderPane, relayProviders } from "../src/features/Providers";
-import { suggestedAccount } from "../shared/usage";
+import { suggestedAccount, switchTarget } from "../shared/usage";
 import { DesktopActionBody } from "../src/app/DesktopActionDialog";
 import type { PageId } from "../src/app/routes";
+import { columnOf, drawnInUse, drawnLines, lineOf, readText, slotOf } from "./account-lines";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
@@ -62,7 +62,7 @@ const render = (relay: Relay) =>
     ),
   );
 
-test("overview shows the active account, limits, accounts, today and automation", () => {
+test("the Overview says who is in use and what is left, who comes next, and how the day runs", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const vertex = acct("vertex", "Vertex", "pro");
   const usage = {
@@ -70,41 +70,26 @@ test("overview shows the active account, limits, accounts, today and automation"
     vertex: use("vertex", 12, 31),
   };
   const html = render(relayFor(active, [active, vertex], usage, { suggestion: vertex }));
-  // The card of the account in the Claude app is named for screen readers, not by a heading.
-  assert.match(html, /<section aria-label="Claude uygulamasında açık"/);
-  assert.match(html, /Kişisel · Max/);
-  // One chip: the provider and the plan.
-  assert.match(html, /data-provider="claude" title="Planlama için seçildi">[\s\S]*?Claude<span[^>]*>· Max 5×<\/span>/);
-  assert.deepEqual(heroStatus(html), { tone: "ok", title: "Kullanımda", text: "Kullanımda" });
-  // The hero is a grouped box: the account, then one line per limit with its percent.
-  assert.match(html, /data-slot="active-account"/);
-  assert.match(html, /role="meter" aria-label="5 saat %38"[^>]*aria-valuenow="38"/);
-  assert.match(html, /role="meter" aria-label="Hafta %78"[^>]*aria-valuenow="78"/);
-  assert.match(html, /Opus · haftalık/);
-  // No suggestion band: the hero's "Sıradaki" line names the suggested account, its five hours,
-  // and offers the switch as the filled button.
-  assert.doesNotMatch(html, /uyarı eşiğini geçti|Önerilen:/);
-  const hint = suggestionBlock(html);
-  assert.match(hint, />Sıradaki</);
-  assert.match(hint, />Vertex<\/span>/);
-  assert.match(hint, />5 saat %12 kullanıldı</);
-  assert.match(hint, /<button[^>]*data-variant="default"[^>]*aria-label="Vertex hesabına geç">Geç<\/button>/);
-  assert.doesNotMatch(html, /Önerilen üstte|en uygunu üstte|Geçişi incele/);
-  // Every other account is a row of the board that opens the account's page: its 5 hours and its week.
-  const row = rowFor(html, "Vertex");
-  assert.match(row, /^ data-account="vertex" class="[^"]*"><[\s\S]*?<button type="button" data-list-nav=""[^>]*title="Vertex">Vertex<\/button>/);
-  assert.match(row, /role="meter" aria-label="5 saat %12"/);
-  assert.match(row, /role="meter" aria-label="Hafta %31"/);
-  assert.doesNotMatch(row, /<button(?! type="button" data-list-nav)/);
-  // The account in the Claude app is the card above, not a row again; the aside counts the usable ones.
-  assert.equal(rowsOf(html).length, 1);
-  assert.match(listOf(html), /<h2[^>]*>Tüm hesaplar<\/h2>[\s\S]*?>2\/2 kullanılabilir</);
-  assert.match(html, /Bugün/);
-  // Today's line says the day, how switching runs and early start: there is no automation card.
-  assert.match(html, />(?:Çalışma 09:00–18:00|Bugün çalışma yok) · otomatik geçiş kapalı · önceden başlatma kapalı</);
+  // The account in use, by name: the fuller limit large, then the other one. Its plan and a model's
+  // limit with room are in its details.
+  const inUse = drawnInUse(html)!;
+  assert.deepEqual([inUse.name, inUse.figure, inUse.figureTone, inUse.meter], ["Kişisel · Max", "%78kullanıldı", "warn", "Hafta %78"]);
+  assert.deepEqual(inUse.lines, [["Haftalık limit", "4 gün sonra yenilenir"], ["5 saat", "%38"]]);
+  assert.match(inUse.html, /<span class="sr-only">Kullanımda<\/span>/);
+  assert.doesNotMatch(html, /Max 5×|Opus/);
+  // No suggestion band: the suggested account comes first among the others, its switch filled.
+  assert.doesNotMatch(html, /uyarı eşiğini geçti|Önerilen|Geçişi incele/);
+  const [next, ...rest] = drawnLines(columnOf(html));
+  assert.deepEqual(rest, []);
+  assert.deepEqual([next.id, next.name, next.figure], ["vertex", "Vertex", "%31"]);
+  assert.deepEqual([next.step?.words, next.step?.label, next.step?.strong, next.waits], ["Geç", "Vertex hesabına geç", true, false]);
+  // Today: the hours and how switching runs. Early start is off, so it has nothing to say.
+  assert.match(html, /<h2[^>]*>Bugün<\/h2>/);
+  assert.equal(said(html, "today-switching"), "otomatik geçiş kapalı");
+  assert.equal(slotOf(html, "today-early-start"), undefined);
   assert.doesNotMatch(html, />Otomasyon<\/h2>|Otomatik başlatma|Claude uygulaması kapanınca hazırla/);
-  // Refresh and bring-to-front live in the page header.
-  assert.match(html, /<button[^>]*aria-label="Limitleri yenile"/);
+  // Refresh, how old the figures are and bring-to-front live in the page header.
+  assert.match(html, /<span[^>]*title="[^"]*güncellendi[^"]*">1 dk önce<\/span><button[^>]*aria-label="Limitleri yenile"/);
   assert.match(html, /<button[^>]*>Claude uygulamasını aç<\/button>/);
 });
 
@@ -119,59 +104,22 @@ test("overview without an active account offers onboarding", () => {
   assert.doesNotMatch(emptyHtml, /CLAUDE UYGULAMASINDA AÇIK/);
 });
 
-test("before the first snapshot the active account card is a placeholder, not the onboarding", () => {
-  const html = renderToStaticMarkup(
-    createElement(
-      I18nContext.Provider,
-      { value: i18nValue("tr") },
-      createElement(
-        RelayContext.Provider,
-        { value: relayFor(undefined, [], {}, { data: undefined }) },
-        createElement(ActiveAccountCard, { go: () => {}, now: NOW }),
-      ),
-    ),
-  );
-  assert.match(html, /data-slot="active-account-skeleton"[\s\S]*aria-busy="true"/);
+test("before the first snapshot the accounts are placeholders, not the onboarding", () => {
+  const html = render(relayFor(undefined, [], {}, { data: undefined }));
+  assert.match(html, /data-slot="provider-board-skeleton" aria-busy="true"/);
   assert.doesNotMatch(html, /İlk hesabını ekle|Hesap ekle|data-scene=/);
 });
 
-test("unlinked accounts lead to their page instead of offering a switch", async () => {
-  const active = acct("active", "Kişisel · Max", "max5");
-  const other = acct("other", "Studio", "pro", false);
-  const relay = relayFor(active, [active, other], { active: use("active", 10, 10) });
-  const html = render(relay);
-  const row = rowFor(html, "Studio");
-  // The row opens like a link and offers no switch; nothing is suggested.
-  assert.match(row, /<button type="button" data-list-nav=""[^>]*title="Studio">Studio<\/button>/);
-  assert.doesNotMatch(row, /<button(?! type="button" data-list-nav)/);
-  assert.equal(switchButtons(html).length, 0);
-  assert.equal(suggestionBlock(html), "");
-  // Choosing it opens the account's page, where its sign-in is saved.
-  assert.equal(await openRow(relay, "other"), "#/hesaplar/other");
-});
+/** What a slot says, as it is read. */
+const said = (html: string, slot: string) => {
+  const found = slotOf(html, slot);
+  return found && readText(found.html);
+};
+/** Every "Geç" the Overview shows without the pointer or the focus. */
+const offeredSwitches = (html: string) => drawnLines(html).filter((l) => l.step?.words === "Geç" && !l.waits);
 
-/** The board of every other account, up to the end of its section. */
-const listOf = (html: string) => {
-  const start = html.indexOf('data-slot="accounts-board"');
-  return start < 0 ? "" : html.slice(start, html.indexOf("</section>", start));
-};
-const rowsOf = (html: string) => listOf(html).split('data-slot="list-row"').slice(1);
-const rowFor = (html: string, name: string) => rowsOf(html).find((r) => r.includes(`>${name}<`)) ?? "";
-/** The hero's "Sıradaki" line: the suggested account and its switch. */
-const suggestionBlock = (html: string) => {
-  const start = html.indexOf('data-slot="suggestion"');
-  return start < 0 ? "" : html.slice(start, html.indexOf("</section>", start));
-};
-/** Every "Geç" on the page. */
-const switchButtons = (html: string) => html.match(/<button[^>]*>Geç<\/button>/g) ?? [];
-/** The status of the account in the Claude app: its tone, the reason on its title and its words. */
-const heroStatus = (html: string) => {
-  const hero = html.slice(html.indexOf('data-slot="active-account"'));
-  const found = /data-slot="status-label" data-tone="(\w+)" title="([^"]*)"[^>]*>[\s\S]*?<span class="truncate">([^<]*)<\/span>/.exec(hero);
-  return found ? { tone: found[1], title: found[2], text: found[3] } : undefined;
-};
-/** Clicks an account's row on the board and returns where it led. */
-async function openRow(relay: Relay, id: string): Promise<string> {
+/** Mounts the board, runs `act` on it, and returns where the page went. */
+async function onBoard(relay: Relay, use: (container: Fake, click: (node: unknown) => Promise<void>) => Promise<void>): Promise<string> {
   const dom = fakeDom();
   dom.install();
   const location = { hash: "#/genel" };
@@ -184,19 +132,38 @@ async function openRow(relay: Relay, id: string): Promise<string> {
         createElement(
           I18nContext.Provider,
           { value: i18nValue("tr") },
-          createElement(RelayContext.Provider, { value: relay }, createElement(AccountsBoard, { now: NOW })),
+          createElement(RelayContext.Provider, { value: relay }, createElement(ProviderBoard, { now: NOW })),
         ),
       ),
     );
-    const row = find(dom.container as unknown as Fake, (n) => (n as { attributes?: Map<string, string> }).attributes?.get?.("data-account") === id);
-    assert.ok(row, id);
-    await act(async () => dom.dispatch(row as never, "click", { detail: 1 }));
+    await use(dom.container as unknown as Fake, async (node) => {
+      assert.ok(node, "the element is drawn");
+      await act(async () => dom.dispatch(node as never, "click", { detail: 1 }));
+    });
     await act(async () => root.unmount());
     return location.hash;
   } finally {
     dom.uninstall();
   }
 }
+const attributeOf = (node: Fake, name: string) => (node as { attributes?: Map<string, string> }).attributes?.get?.(name);
+const byAttribute = (container: Fake, name: string, value: string) => find(container, (n) => attributeOf(n, name) === value);
+
+test("an account without a Claude app sign-in offers to save it, on its own page, and no switch", async () => {
+  const active = acct("active", "Kişisel · Max", "max5");
+  const other = acct("other", "Studio", "pro", false);
+  const setups: (string | undefined)[] = [];
+  const relay = relayFor(active, [active, other], { active: use("active", 10, 10) }, { setSetupId: (id) => void setups.push(id) });
+  const line = lineOf(render(relay), "Studio");
+  assert.deepEqual([line.step?.words, line.waits], ["Girişi kaydet", false]);
+  assert.equal(offeredSwitches(render(relay)).length, 0);
+  // The step opens the account's page at the sign-in to save.
+  assert.equal(await onBoard(relay, (c, click) => click(byAttribute(c, "aria-label", "Girişi kaydet: Claude uygulaması girişini kaydet · Studio"))), "#/hesaplar/other");
+  assert.deepEqual(setups, ["other"]);
+  // Anywhere else the line opens the page alone.
+  assert.equal(await onBoard(relay, (c, click) => click(byAttribute(c, "data-account", "other"))), "#/hesaplar/other");
+  assert.deepEqual(setups, ["other"]);
+});
 
 test("the Overview says how switching runs and leaves the choice to its page, and Today opens Planning", async () => {
   const active = acct("active", "Kişisel · Max", "max5");
@@ -207,7 +174,7 @@ test("the Overview says how switching runs and leaves the choice to its page, an
     (relay.data as Snapshot).fleet = { enabled: true, status, sourceId: "active", targetId: "active" };
     const html = render(relay);
     assert.doesNotMatch(html, /id="automation-mode"|role="switch"|role="radio"/, status);
-    assert.match(html, / · geçiş: limit dolunca · /, status);
+    assert.equal(said(html, "today-switching"), "geçiş: limit dolunca", status);
   }
   // Today's link opens its page.
   const opened: PageId[] = [];
@@ -240,48 +207,46 @@ test("the Overview says how switching runs and leaves the choice to its page, an
   }
 });
 
-test("the hero names the suggested account even when the board lists another first", () => {
+test("the next account comes first: the suggested one with a filled switch, else the one Relay would choose", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const x = acct("x", "Xeno", "max5");
   const y = acct("y", "Yarn", "pro");
-  const usage = { active: use("active", 90, 90), x: use("x", 5, 5), y: use("y", 30, 40) };
-  const base = render(relayFor(active, [active, x, y], usage));
-  // No suggestion, no "Sıradaki" line.
-  assert.equal(suggestionBlock(base), "");
-  const first = /data-account="(\w+)"/.exec(listOf(base))?.[1];
-  const leading = first === "x" ? x : y;
-  const other = first === "x" ? y : x;
-  const html = render(relayFor(active, [active, x, y], usage, { suggestion: other }));
-  assert.match(suggestionBlock(html), new RegExp(`>${other.name}</span>`));
-  assert.doesNotMatch(suggestionBlock(html), new RegExp(`>${leading.name}<`));
-  // The board keeps its own order.
-  assert.equal(/data-account="(\w+)"/.exec(listOf(html))?.[1], first);
+  const usage = { active: use("active", 40, 50), x: use("x", 30, 40), y: use("y", 5, 5) };
+  // Nothing is near its limit: the account automatic switching would take leads, quietly.
+  const chosen = switchTarget(active, [active, x, y], usage, DEFAULT_SETTINGS, NOW)!;
+  const other = chosen.id === "x" ? y : x;
+  const calm = drawnLines(render(relayFor(active, [active, x, y], usage)));
+  assert.deepEqual(calm.map((l) => [l.name, l.step?.words, l.step?.strong, l.waits]), [
+    [chosen.name, "Geç", false, false],
+    [other.name, "Geç", false, true],
+  ]);
+  // Relay suggests one: that one leads whatever the others have, with the page's one filled switch.
+  const due = drawnLines(render(relayFor(active, [active, x, y], usage, { suggestion: other })));
+  assert.deepEqual(due.map((l) => [l.name, l.step?.strong, l.waits]), [
+    [other.name, true, false],
+    [chosen.name, false, true],
+  ]);
 });
 
-test("switch actions are withheld or disabled while Desktop is busy, pending or needs recovery", () => {
+test("every switch is disabled, and says why, while the Claude app is busy, pending or needs recovery", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const other = acct("other", "Vertex", "pro");
-  const accounts = [active, other];
-  const usage = { active: use("active", 10, 10), other: use("other", 10, 10) };
-  // The board offers no switch of its own: its row opens the account.
-  assert.equal(switchButtons(render(relayFor(active, accounts, usage))).length, 0);
-  /** The hero's switch to the suggested account. */
-  const hero = (html: string) => /<button[^>]*aria-label="Vertex hesabına geç">Geç<\/button>/.exec(suggestionBlock(html))?.[0] ?? "";
-  const offered = hero(render(relayFor(active, accounts, usage, { suggestion: other })));
-  assert.ok(offered);
-  assert.doesNotMatch(offered, /disabled=""/);
-  const cases: Partial<Relay>[] = [
-    { desktopBusy: true },
-    { pendingDesktop: other },
-    { desktop: { available: true, running: true, organizations: [], busy: false, recoveryRequired: true, errorRevision: 0, activeProfileId: "active" } },
-  ];
-  for (const extra of cases) {
-    const label = JSON.stringify(Object.keys(extra));
-    assert.equal(switchButtons(render(relayFor(active, accounts, usage, extra))).length, 0, label);
-    // The hero's switch to the suggestion is disabled.
-    const offer = hero(render(relayFor(active, accounts, usage, { ...extra, suggestion: other })));
-    assert.ok(offer, label);
-    assert.match(offer, /disabled=""/, label);
+  const third = acct("third", "Alto", "pro");
+  const usage = { active: use("active", 90, 10), other: use("other", 10, 10), third: use("third", 50, 10) };
+  const board = (extra: Partial<Relay>) => render(relayFor(active, [active, other, third], usage, { suggestion: other, ...extra }));
+  const free = board({});
+  assert.deepEqual(drawnLines(free).map((l) => [l.name, l.step?.disabled]), [["Vertex", false], ["Alto", false]]);
+  assert.equal(said(free, "switch-reason"), undefined);
+  const recovery = { available: true, running: true, organizations: [], busy: false, recoveryRequired: true, errorRevision: 0, activeProfileId: "active" };
+  for (const [extra, reason] of [
+    [{ desktopBusy: true }, "Claude uygulamasında bir işlem sürüyor."],
+    [{ pendingDesktop: other }, "Önce devam eden Claude uygulaması girişini tamamla veya iptal et."],
+    [{ desktop: recovery }, "Önce Claude uygulaması yedeğini geri yükle."],
+  ] as [Partial<Relay>, string][]) {
+    const html = board(extra);
+    // On the title of each, and once in words under the accounts.
+    assert.deepEqual(drawnLines(html).map((l) => [l.step?.disabled, l.step?.title]), [[true, reason], [true, reason]], reason);
+    assert.equal(said(html, "switch-reason"), reason);
   }
 });
 
@@ -300,39 +265,43 @@ test("stale and unlinked accounts are never recommended", () => {
   const fresh = acct("fresh", "Fresh", "pro");
   assert.equal(suggestedAccount(active, [active, stale, unlinked, fresh], { ...usage, fresh: use("fresh", 0, 0) }, DEFAULT_SETTINGS, NOW)?.id, "fresh");
   const html = render(relayFor(active, [active, stale, unlinked], usage));
-  assert.equal(rowsOf(html).length, 2);
-  assert.equal(suggestionBlock(html), "");
-  assert.equal(switchButtons(html).length, 0);
-  // The stale account's figures are faded: an old reading.
-  assert.match(rowFor(html, "Stale"), /data-slot="limit-line" class="[^"]*opacity-60/);
-  assert.doesNotMatch(rowFor(html, "Loose"), /opacity-60/);
+  assert.equal(offeredSwitches(html).length, 0);
+  // An old reading keeps its figure, faded, and says how old it is; a fresh one is not faded.
+  const old = lineOf(html, "Stale");
+  assert.deepEqual([old.figure, old.faded], ["%0", true]);
+  assert.match(old.html, /title="1 sa önce okundu"/);
+  assert.equal(lineOf(html, "Loose").faded, false);
 });
 
-test("the hero shows the account's status where something is wrong, in a few words with the reason on its title", () => {
+test("the account in use says what is wrong in place of a figure, with the step that mends it", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const failed = (issue: UsageIssue): AccountUsage => ({ accountId: "active", status: "error", stale: true, issue });
-  const stale = { ...use("active", 1, 1), checkedAt: iso(NOW - 3_600_000) };
-  const status = (account: Account, usage: AccountUsage, extra: Partial<Relay> = {}) => {
-    const found = heroStatus(render(relayFor(account, [account], { active: usage }, extra)));
-    return [found?.text, found?.title];
+  const shown = (account: Account, usage: AccountUsage, extra: Partial<Relay> = {}) => {
+    const found = drawnInUse(render(relayFor(account, [account], { active: usage }, extra)))!;
+    return [found.words, found.wordsTitle, found.wordsTone, found.step?.words];
   };
-  assert.deepEqual(status(active, failed("expired")), ["Giriş gerekli", "Limit okuma girişi gerekli"]);
-  assert.deepEqual(status(active, failed("keychain-locked")), ["Anahtarlık izni", "Anahtarlık izni gerekli"]);
-  assert.deepEqual(status(active, failed("renewal-required")), ["Yenilenmeli", "Bağlantı yenilenmeli"]);
-  assert.deepEqual(status(active, { ...use("active", 1, 1), connectionRenewalRequired: true }), ["Yenilenmeli", "Bağlantı yenilenmeli"]);
-  assert.deepEqual(status({ ...active, auth: undefined }, stale), ["Limit girişi yok", "Limit okuma girişi yok"]);
-  // A browser approval in progress for that account.
+  assert.deepEqual(shown(active, failed("expired")), ["Giriş gerekli", "Limit okuma girişi gerekli", "crit", "Bağla"]);
+  assert.deepEqual(shown(active, failed("keychain-locked")), ["Anahtarlık izni", "Anahtarlık izni gerekli", "warn", "Yenile"]);
+  assert.deepEqual(shown(active, failed("renewal-required")), ["Yenilenmeli", "Bağlantı yenilenmeli", "warn", "Yenile"]);
+  // With the last figures still there they stay, and the step says what they need.
+  const renewing = drawnInUse(render(relayFor(active, [active], { active: { ...use("active", 1, 1), connectionRenewalRequired: true } })))!;
+  assert.deepEqual([renewing.figure, renewing.step?.words, renewing.step?.label], ["%1kullanıldı", "Yenile", "Yenilemeye izin ver · Kişisel · Max"]);
+  const stale = { ...use("active", 1, 1), checkedAt: iso(NOW - 3_600_000) };
+  const unsigned = drawnInUse(render(relayFor({ ...active, auth: undefined }, [{ ...active, auth: undefined }], { active: stale })))!;
+  assert.deepEqual([unsigned.faded, unsigned.step?.words], [true, "Bağla"]);
+  // A browser approval in progress has no step here: the words say it.
   const waiting = relayFor(active, [active], { active: stale });
   Object.assign(waiting.data as Snapshot, { authFlows: [{ id: "f", accountId: "active", status: "waiting" }] as unknown as AuthFlow[] });
-  assert.equal(heroStatus(render(waiting))?.text, "Tarayıcıda onayla");
-  // Stale but healthy: an old reading, quiet; fresh and healthy: in use.
-  assert.deepEqual(heroStatus(render(relayFor(active, [active], { active: stale }))), { tone: "off", title: "Eski okuma", text: "Eski okuma" });
-  assert.deepEqual(status(active, use("active", 1, 1)), ["Kullanımda", "Kullanımda"]);
-  // Another account's problem is on its own page: its board row has no figure to show and opens it.
+  const approving = drawnInUse(render(waiting))!;
+  assert.deepEqual([approving.lines[0][1], approving.step], ["Tarayıcıda onayla", undefined]);
+  // Old but healthy: faded, with how old it is.
+  const old = drawnInUse(render(relayFor(active, [active], { active: stale })))!;
+  assert.deepEqual([old.faded, old.lines[0][1], old.step], [true, "1 sa önce okundu", undefined]);
+  assert.equal(drawnInUse(render(relayFor(active, [active], { active: use("active", 1, 1) })))!.faded, false);
+  // Another account's problem is on its line: why, and its step.
   const other = acct("other", "Vertex", "pro");
-  const row = rowFor(render(relayFor(active, [active, other], { active: use("active", 10, 10), other: { ...failed("expired"), accountId: "other" } })), "Vertex");
-  assert.match(row, /^ data-account="other"[\s\S]*?data-list-nav=""[^>]*title="Vertex"/);
-  assert.equal(row.match(/>—<\/span>/g)?.length, 2);
+  const line = lineOf(render(relayFor(active, [active, other], { active: use("active", 10, 10), other: { ...failed("expired"), accountId: "other" } })), "Vertex");
+  assert.deepEqual([line.figure, line.step?.words, line.waits], ["", "Bağla", false]);
 });
 
 test("onboarding with saved accounts but none open looks out instead of greeting", () => {
@@ -351,12 +320,12 @@ test("today's card shows a lookout panda when automatic start has no planned acc
   const usage = { active: use("active", 10, 10) };
   const settings = { ...DEFAULT_SETTINGS, planning: { ...DEFAULT_PLANNING, autoStart: true, accounts: [] } };
   const html = render(relayFor(active, [active], usage, { settings }));
-  assert.match(html, / · plana hesap eklenmedi/);
+  assert.equal(said(html, "today-early-start"), "plana hesap eklenmedi");
   assert.match(/<svg[^>]*data-scene="lookout"[^>]*>/.exec(html)?.[0] ?? "", /width="32"/);
   assert.doesNotMatch(render(relayFor(active, [active], usage)), /data-scene="lookout"/);
 });
 
-test("today's card names the day's work hours and early start, with an hour axis under the rows", () => {
+test("today's part names the day's work hours and how switching runs, with an hour axis under planned starts", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const usage = { active: use("active", 10, 10) };
   const at = (now: number, planning: Partial<typeof DEFAULT_PLANNING> = {}) => {
@@ -373,19 +342,18 @@ test("today's card names the day's work hours and early start, with an hour axis
       ),
     );
   };
+  const work = (html: string) => readText(/<span[^>]*title="[^"]*çalışma[^"]*"[^>]*>([^<]*)<\/span>/i.exec(slotOf(html, "today")!.html)?.[1] ?? "");
   // A Friday noon in Istanbul: the weekday's hours.
   const friday = Date.parse("2026-10-23T09:00:00Z");
-  // How switching runs sits between the day and early start.
-  assert.match(at(friday), />Çalışma 09:00–17:00 · otomatik geçiş kapalı · önceden başlatma kapalı</);
+  assert.equal(work(at(friday)), "09:00 – 17:00");
+  assert.equal(said(at(friday), "today-switching"), "otomatik geçiş kapalı");
   // Saturday: the weekend's hours, off by default.
   const saturday = Date.parse("2026-10-24T09:00:00Z");
-  assert.match(at(saturday), />Bugün çalışma yok · otomatik geçiş kapalı · önceden başlatma kapalı</);
-  assert.match(
-    at(saturday, { weekend: { enabled: true, start: "11:00", end: "15:00" } }),
-    />Çalışma 11:00–15:00 · otomatik geçiş kapalı · önceden başlatma kapalı</,
-  );
-  // The axis: 00 06 12 18 24, at the day's quarters, the ends inside the track.
-  const axis = [...at(friday).matchAll(/<span class="absolute top-0([^"]*)" style="left:([\d.]+)%">(\d\d)<\/span>/g)].map(
+  assert.equal(work(at(saturday)), "Bugün çalışma yok");
+  assert.equal(work(at(saturday, { weekend: { enabled: true, start: "11:00", end: "15:00" } })), "11:00 – 15:00");
+  // The axis, once there are starts to read off it: 00 06 12 18 24, at the day's quarters, the ends inside the track.
+  assert.doesNotMatch(at(friday), />06<\/span>/);
+  const axis = [...at(friday, { autoStart: true, accounts: [{ id: "active" }] }).matchAll(/<span class="absolute top-0([^"]*)" style="left:([\d.]+)%">(\d\d)<\/span>/g)].map(
     ([, shift, left, hour]) => `${hour}@${Number(left).toFixed(0)}${shift.trim() ? ` ${shift.trim()}` : ""}`,
   );
   assert.deepEqual(axis, ["00@0", "06@25 -translate-x-1/2", "12@50 -translate-x-1/2", "18@75 -translate-x-1/2", "24@100 -translate-x-full"]);
@@ -425,7 +393,7 @@ test("today's card calls automatic start early start in both languages", () => {
     } as unknown as Snapshot,
   });
   const html = render(relay);
-  assert.match(html, / · sonraki başlatma \d\d:\d\d Vertex/);
+  assert.match(said(html, "today-early-start") ?? "", /^sonraki başlatma \d\d:\d\d Vertex$/);
   // With no automation card, Today's line is where the next start is said.
   assert.doesNotMatch(html, />Sonraki başlatma<\/span>|>Otomasyon<\/h2>/);
   assert.doesNotMatch(html, /Otomatik başlatma/);
@@ -440,12 +408,14 @@ test("today's card calls automatic start early start in both languages", () => {
       ),
     ),
   );
-  assert.match(en, /(?:Work 09:00–18:00|No work today) · automatic switching off · next start \d\d:\d\d Vertex/);
+  assert.equal(said(en, "today-switching"), "automatic switching off");
+  assert.match(said(en, "today-early-start") ?? "", /^next start \d\d:\d\d Vertex$/);
   assert.doesNotMatch(en, /Automatic start/);
   const off = render(
     relayFor(active, [active], { active: use("active", 10, 10) }),
   );
-  assert.match(off, / · önceden başlatma kapalı/);
+  // Off, it has nothing to say on the Overview.
+  assert.equal(said(off, "today-early-start"), undefined);
 });
 
 test("the onboarding and the today lookout pandas are playful, the welcome and the lookouts alike", () => {
@@ -463,10 +433,10 @@ test("the onboarding and the today lookout pandas are playful, the welcome and t
   assert.doesNotMatch(render(relayFor(active, [active], usage)), /data-playful/);
 });
 
-test("Today's line, which says how switching runs, is set in text-xs, and nothing on the Overview in 11 px", () => {
+test("how switching runs is set in text-xs, and nothing on the Overview in 11 px", () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const html = render(relayFor(active, [active, acct("other", "Vertex", "pro")], { active: use("active", 10, 10) }));
-  assert.match(html, /<div class="[^"]*\btext-xs\b[^"]*"><span>[^<]* · otomatik geçiş kapalı · [^<]*<\/span>/);
+  assert.match(slotOf(html, "today-switching")!.tag, /\btext-xs\b/);
   assert.doesNotMatch(html, /text-\[11px\]/);
 });
 
@@ -490,10 +460,7 @@ const renderIn = (language: "tr" | "en", relay: Relay) =>
       createElement(RelayContext.Provider, { value: relay }, createElement(Overview, { go: () => {}, now: NOW })),
     ),
   );
-const checklist = (html: string) => {
-  const start = html.indexOf('aria-label="Relay’i kur"');
-  return start < 0 ? "" : html.slice(start, html.indexOf("</ul>", start));
-};
+const checklist = (html: string) => slotOf(html, "setup")?.html ?? "";
 const codeOpenNoCli = (diagnostics: Partial<Diagnostics> = {}) =>
   firstRun({
     desktop: { currentAccountUuid: "00000000-0000-4000-8000-000000000001", organizations: ["00000000-0000-4000-8000-000000000002"] },
@@ -639,7 +606,7 @@ test("Today shows from one connected account and says how switching runs; there 
   const pair = render(relayFor(one, [one, two], usage));
   for (const html of [single, pair]) {
     assert.match(html, /Planlama →/);
-    assert.match(html, / · otomatik geçiş kapalı · /);
+    assert.equal(said(html, "today-switching"), "otomatik geçiş kapalı");
     assert.doesNotMatch(html, />Otomasyon<\/h2>|>Otomatik geçiş</);
   }
   // Without a Claude app sign-in there is no day to plan.
@@ -652,7 +619,7 @@ test("the welcome says what to do first, in both languages", () => {
 });
 
 const welcomeButton = (html: string) => {
-  const card = html.slice(0, html.indexOf('aria-label="Relay’i kur"'));
+  const card = html.slice(0, html.indexOf('data-slot="setup"'));
   const button = /<button[^>]*>(?:(?!<\/button>)[\s\S])*?Hesap ekle<\/button>/.exec(card)?.[0] ?? "";
   return { button, after: card.slice(card.indexOf(button) + button.length) };
 };
@@ -683,7 +650,7 @@ test("with no profile yet, an unlinked Claude sign-in is added, not linked", () 
   assert.doesNotMatch(html, /Hesabı eşleştir/);
 });
 
-test("the Overview's one Geç is the suggestion's, filled, and every other account's row opens its page", async () => {
+test("the suggestion's Geç is the one that shows, filled; it asks for the switch and leaves the page", async () => {
   const active = acct("active", "Kişisel · Max", "max5");
   const vertex = acct("vertex", "Vertex", "pro");
   const alto = acct("alto", "Alto", "pro");
@@ -695,38 +662,14 @@ test("the Overview's one Geç is the suggestion's, filled, and every other accou
     requestDesktop: (account: Account, kind: string) => void requested.push(`${account.id}:${kind}`),
   });
   const html = render(relay);
-  const buttons = switchButtons(html);
-  assert.equal(buttons.length, 1);
-  assert.match(buttons[0], /data-variant="default"[^>]*class="[^"]*bg-primary[^"]*"[^>]*aria-label="Vertex hesabına geç"/);
-  // The rows, linked or not, open the account; none of them switches.
-  for (const [name, id] of [["Vertex", "vertex"], ["Alto", "alto"], ["Studio", "studio"]]) {
-    assert.match(rowFor(html, name), new RegExp(`^ data-account="${id}"[\\s\\S]*?data-list-nav=""[^>]*title="${name}"`), name);
-    assert.doesNotMatch(rowFor(html, name), /<button(?! type="button" data-list-nav)/, name);
-  }
-  // The hero's Geç asks for the switch, as every switch does.
-  const dom = fakeDom();
-  dom.install();
-  try {
-    const { createRoot } = await import("react-dom/client");
-    const root = createRoot(dom.container as unknown as Element);
-    await act(async () =>
-      root.render(
-        createElement(
-          I18nContext.Provider,
-          { value: i18nValue("tr") },
-          createElement(RelayContext.Provider, { value: relay }, createElement(ActiveAccountCard, { go: () => {}, now: NOW })),
-        ),
-      ),
-    );
-    const label = (n: Fake) => (n as { attributes?: Map<string, string> }).attributes?.get("aria-label") ?? "";
-    const go = find(dom.container as unknown as Fake, (n) => n.tagName === "button" && label(n) === "Vertex hesabına geç");
-    assert.ok(go);
-    await act(async () => dom.dispatch(go as never, "click", { detail: 1 }));
-    assert.deepEqual(requested, ["vertex:switch"]);
-    await act(async () => root.unmount());
-  } finally {
-    dom.uninstall();
-  }
+  assert.deepEqual(offeredSwitches(html).map((l) => [l.name, l.step?.strong]), [["Vertex", true]]);
+  // The next one, then the one that needs a step, then the rest.
+  assert.deepEqual(drawnLines(html).map((l) => l.name), ["Vertex", "Studio", "Alto"]);
+  // A press on a Geç, the waiting one too, asks for that switch and does not open the account.
+  const press = (label: string) => onBoard(relay, (c, click) => click(byAttribute(c, "aria-label", label)));
+  assert.equal(await press("Vertex hesabına geç"), "#/genel");
+  assert.equal(await press("Alto hesabına geç"), "#/genel");
+  assert.deepEqual(requested, ["vertex:switch", "alto:switch"]);
 });
 
 test("a full account's row says when its limit opens and leads to its page, and the review says when it opens", async () => {
@@ -734,12 +677,12 @@ test("a full account's row says when its limit opens and leads to its page, and 
   const full = acct("full", "Dolu", "pro");
   const usage = { active: use("active", 10, 10), full: use("full", 100, 40, NOW + 90 * 60_000) };
   const relay = relayFor(active, [active, full], usage);
-  const row = rowFor(render(relay), "Dolu");
-  // Not dimmed: its five hours say it is full, in red, and when it opens.
-  assert.doesNotMatch(row, /opacity-60/);
-  assert.match(row, /text-crit">Dolu · 1 sa 30 dk<\/span>/);
-  // Its row leads to its page, whose switch says when the limit opens (the Accounts tests check it).
-  assert.equal(await openRow(relay, "full"), "#/hesaplar/full");
+  const line = lineOf(render(relay), "Dolu");
+  // When it opens stands where its share would, not dimmed.
+  assert.match(line.figure, /^\d\d:\d\d’[a-zıi]+ açılır$/);
+  assert.equal(line.faded, false);
+  // Its line leads to its page, whose switch says the same (the Accounts tests check it).
+  assert.equal(await onBoard(relay, (c, click) => click(byAttribute(c, "data-account", "full"))), "#/hesaplar/full");
   // The review before the switch says the limit is full and when it opens.
   const review = renderToStaticMarkup(
     createElement(
@@ -767,72 +710,41 @@ test("a full account's row says when its limit opens and leads to its page, and 
   assert.doesNotMatch(plain, /switch-full-limit/);
 });
 
-test("Overview rows show each account's five hours and week, fade an old reading, and say when a full one opens", () => {
+test("the other accounts show one figure each: an old one faded, a full one by when it opens, an unread one in words", () => {
   const active = acct("active", "Kişisel · Max", "max5");
-  const fresh = acct("fresh", "Fresh", "pro");
-  const old = acct("old", "Old", "pro");
-  const none = acct("none", "None", "pro");
-  const full = acct("full", "Full", "pro");
+  const accounts = [active, ...["Fresh", "Old", "None", "Full"].map((name) => acct(name.toLowerCase(), name, "pro"))];
   const usage = {
     active: use("active", 10, 10),
     fresh: use("fresh", 20, 30),
     old: { ...use("old", 20, 30), checkedAt: iso(NOW - 2 * 3_600_000) },
     full: use("full", 100, 30, NOW + 3_600_000),
   };
-  const html = render(relayFor(active, [active, fresh, old, none, full], usage));
-  assert.match(rowFor(html, "Fresh"), /role="meter" aria-label="5 saat %20"/);
-  assert.match(rowFor(html, "Fresh"), />%30<\/span>/);
-  assert.doesNotMatch(rowFor(html, "Fresh"), /opacity-60/);
-  // An old reading keeps its figures and bars, faded.
-  assert.equal(rowFor(html, "Old").match(/data-slot="limit-line" class="[^"]*opacity-60/g)?.length, 2);
-  assert.match(rowFor(html, "Old"), />%30<\/span>/);
-  // Never read: a dash in each column.
-  assert.equal(rowFor(html, "None").match(/>—<\/span>/g)?.length, 2);
-  // A full limit says so in red, with when it opens.
-  assert.match(rowFor(html, "Full"), /text-crit">Dolu · 1 sa<\/span>/);
-  // Room first, the full one after, the unread one last.
-  assert.deepEqual([...listOf(html).matchAll(/data-account="(\w+)"/g)].map((m) => m[1]), ["fresh", "old", "full", "none"]);
+  const html = render(relayFor(active, accounts, usage));
+  const line = (name: string) => lineOf(html, name);
+  assert.deepEqual([line("Fresh").figure, line("Fresh").faded], ["%30", false]);
+  assert.deepEqual([line("Old").figure, line("Old").faded], ["%30", true]);
+  assert.match(line("Full").figure, /açılır$/);
+  assert.equal(line("None").figure, "Okunmadı");
+  // The one to switch to first, then the rest as they are kept.
+  assert.deepEqual(drawnLines(html).map((l) => l.name), ["Fresh", "Old", "None", "Full"]);
 });
 
-test("the hero shows the plan, else the subscription, and says when Claude is closed", () => {
+test("the account in use says when Claude is closed, and when its limit is used up", () => {
   const active = acct("active", "Kişisel", "max5");
   const usage = { active: use("active", 10, 10) };
-  // One chip: the provider, then the plan.
-  assert.match(render(relayFor(active, [active], usage)), /data-provider="claude" title="Planlama için seçildi">[\s\S]*?Claude<span[^>]*>· Max 5×<\/span>/);
-  const subscribed: Account = { ...active, planning: undefined, auth: { ...active.auth!, subscription: "team" } };
-  const html = render(relayFor(subscribed, [subscribed], usage));
-  assert.match(html, /data-provider="claude" title="Abonelik · planlama için plan seçilmedi">[\s\S]*?Claude<span[^>]*>· Team<\/span>/);
-  // Running, the account is in use: a green dot; closed, the status says so in grey.
-  assert.match(html, /data-slot="status-label" data-tone="ok"[^>]*><span aria-hidden="true" class="[^"]*bg-ok[^"]*"><\/span><span class="truncate">Kullanımda<\/span>/);
+  assert.doesNotMatch(columnOf(render(relayFor(active, [active], usage))), /Claude kapalı/);
   const closed = render(relayFor(active, [active], usage, {
     desktop: { available: true, running: false, organizations: [], busy: false, recoveryRequired: false, errorRevision: 0, activeProfileId: "active" },
   }));
-  assert.match(closed, /data-slot="status-label" data-tone="off"[^>]*><span aria-hidden="true" class="[^"]*bg-muted-foreground\/40[^"]*"><\/span><span class="truncate">Claude kapalı<\/span>/);
-  // A used-up limit draws its line red and the status says the account is full.
-  const exhausted = render(relayFor(active, [active], { active: use("active", 100, 40, NOW + 3_600_000) }));
-  assert.match(exhausted, /role="meter" aria-label="5 saat %100"[^>]*><div class="h-full rounded-full bg-crit"/);
-  assert.deepEqual(heroStatus(exhausted), { tone: "crit", title: "Kullanımda · Dolu", text: "Kullanımda · Dolu" });
-});
-
-test("the hero says why its switch to the suggestion is disabled", () => {
-  const active = acct("active", "Kişisel · Max", "max5");
-  const other = acct("other", "Vertex", "pro");
-  const usage = { active: use("active", 90, 40), other: use("other", 10, 10) };
-  const block = (extra: Partial<Relay>) => {
-    const html = render(relayFor(active, [active, other], usage, { suggestion: other, ...extra }));
-    const start = html.indexOf('data-slot="suggestion"');
-    return html.slice(start, html.indexOf("</section>", start));
-  };
-  assert.doesNotMatch(block({}), /data-slot="switch-reason"/);
-  const recovery = { available: true, running: true, organizations: [], busy: false, recoveryRequired: true, errorRevision: 0, activeProfileId: "active" };
-  for (const [extra, reason] of [
-    [{ desktopBusy: true }, "Claude uygulamasında bir işlem sürüyor."],
-    [{ pendingDesktop: other }, "Önce devam eden Claude uygulaması girişini tamamla veya iptal et."],
-    [{ desktop: recovery }, "Önce Claude uygulaması yedeğini geri yükle."],
-  ] as [Partial<Relay>, string][]) {
-    // Disabled, with the reason on its title and under it.
-    assert.match(block(extra), new RegExp(`disabled="" title="${reason}" aria-label="Vertex hesabına geç">Geç</button><p data-slot="switch-reason" class="[^"]*">${reason}</p>`), reason);
-  }
+  // Beside the provider's name, before any limit; the figures stay.
+  assert.match(columnOf(closed), /<h2[^>]*><svg[\s\S]*?<\/svg>Claude<span[^>]*>Claude kapalı<\/span><\/h2>/);
+  assert.equal(drawnInUse(closed)?.figure, "%10kullanıldı");
+  // Used up: the word in place of the figure, and when it opens.
+  const spent = drawnInUse(render(relayFor(active, [active], { active: use("active", 100, 40, NOW + 3_600_000) })))!;
+  assert.deepEqual([spent.figure, spent.figureTone, spent.meter], ["Dolu", "crit", "5 saat Dolu"]);
+  assert.equal(spent.lines[0][0], "5 saatlik limit");
+  assert.match(spent.lines[0][1], /^\d\d:\d\d’[a-zıi]+ açılır$/);
+  assert.deepEqual(spent.lines[1], ["Hafta", "%40"]);
 });
 
 test("the Overview lists Antigravity's accounts on the board: the account the app uses, its pools, and the move to another", () => {
@@ -857,22 +769,20 @@ test("the Overview lists Antigravity's accounts on the board: the account the ap
     relay.data = { ...relay.data!, antigravity };
     return relay;
   };
-  // The board's Antigravity group, with the apostrophes renderToStaticMarkup escapes put back.
-  const group = (html: string) => {
-    const board = listOf(html).replaceAll("&#x27;", "'");
-    const start = board.indexOf('data-slot="list-group" data-provider="antigravity"');
-    return start < 0 ? "" : board.slice(start);
-  };
+  const column = (html: string) => columnOf(html, "antigravity").replaceAll("&#x27;", "'");
   const plainRelay = withApp({ installed: true, canOpen: false, accountId: "g1" });
-  const plain = group(render(plainRelay));
-  // The account the app uses is marked; its spent pool leads, red, with when it opens; the other pool beside it.
-  assert.match(plain, /data-account="g1"[\s\S]*?>AG 1<\/button>[\s\S]*?<span[^>]*>kullanımda<\/span>/);
-  assert.match(plain, /data-account="g1"[\s\S]*?Gemini 4 Carbon \(High\)[\s\S]*?text-crit">Dolu · 25 dk</);
-  assert.match(plain, /data-account="g1"[\s\S]*?data-slot="other-limit"[^>]*><span[^>]*>Gemini 4 Argon %0</);
-  // Never the roomiest pool as "%0" for the other account: its own figure.
-  assert.match(plain, /data-account="g2"[\s\S]*?>%6</);
-  // Not on macOS Relay cannot move the app: no button on the board. The tray's pane walks through it by hand.
-  assert.doesNotMatch(plain, /<button(?! type="button" data-list-nav)/);
+  const plain = render(plainRelay);
+  // The account the app uses is the column's own; its spent pool leads, with when it opens, the other pool under it.
+  const inUse = drawnInUse(plain, "antigravity")!;
+  assert.deepEqual([inUse.name, inUse.figure, inUse.figureTone, inUse.lines[0][0]], ["AG 1", "Dolu", "crit", "Gemini 4 Carbon (High)"]);
+  assert.match(inUse.lines[0][1], /açılır$/);
+  assert.deepEqual(inUse.lines[1], ["Gemini 4 Argon", "%0"]);
+  // The other account by its own fullest pool, never the roomiest as "%0".
+  const other = lineOf(plain, "AG 2");
+  assert.equal(other.figure, "%6");
+  // Not on macOS Relay cannot move the app: no button here. Under the accounts, as in the tray's pane, the steps by hand.
+  assert.equal(other.step, undefined);
+  assert.match(column(plain), /Antigravity'de hesap menüsünden çıkış yap/);
   const pane = renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
@@ -885,66 +795,17 @@ test("the Overview lists Antigravity's accounts on the board: the account the ap
     ),
   ).replaceAll("&#x27;", "'");
   assert.match(pane, /Antigravity'de hesap menüsünden çıkış yap/);
-  // The Antigravity accounts are not in the Claude group.
-  const claude = listOf(render(plainRelay)).slice(0, listOf(render(plainRelay)).indexOf('data-provider="antigravity"'));
-  assert.doesNotMatch(claude, /data-account="g\d"/);
-  // On macOS with both sign-ins kept: the other account's one button moves the app there.
-  const saved = group(render(withApp({ installed: true, canOpen: true, canSwitch: true, accountId: "g1", saved: ["g1", "g2"] })));
-  assert.match(saved, /<button[^>]*aria-label="Antigravity'yi AG 2 hesabına geçir">Geç<\/button>/);
-  assert.doesNotMatch(saved, /hesap menüsünden çıkış yap/);
-  const unsaved = group(render(withApp({ installed: true, canOpen: true, canSwitch: true, accountId: "g1", saved: ["g1"] })));
-  assert.match(unsaved, />Girişi kaydet<\/button>/);
-  const done = group(render(withApp({ installed: true, canOpen: true, canSwitch: true, accountId: "g2", saved: ["g1", "g2"], result: { kind: "switched", accountId: "g2", agyRunning: 1, at: NOW - 1000 } })));
+  // The Antigravity accounts are not among Claude's.
+  assert.doesNotMatch(columnOf(plain), /data-account="g\d"/);
+  // On macOS with both sign-ins kept: the other account's one button moves the app there, filled since this one is spent.
+  const onMac = (state: Partial<NonNullable<Snapshot["antigravity"]>>) => render(withApp({ installed: true, canOpen: true, canSwitch: true, accountId: "g1", ...state }));
+  const saved = onMac({ saved: ["g1", "g2"] });
+  const go = lineOf(saved, "AG 2");
+  assert.deepEqual([go.step?.words, go.step?.label, go.step?.strong, go.waits], ["Geç", "Antigravity'yi AG 2 hesabına geçir", true, false]);
+  assert.doesNotMatch(column(saved), /hesap menüsünden çıkış yap/);
+  assert.equal(lineOf(onMac({ saved: ["g1"] }), "AG 2").step?.words, "Girişi kaydet");
+  const done = column(onMac({ accountId: "g2", saved: ["g1", "g2"], result: { kind: "switched", accountId: "g2", agyRunning: 1, at: NOW - 1000 } }));
   assert.match(done, /data-slot="antigravity-result"[^>]*>AG 2 hesabına geçildi · açık 1 agy eski hesapta, yeniden başlat/);
-  const failed = group(render(withApp({ installed: true, canOpen: true, canSwitch: true, accountId: "g1", saved: ["g1", "g2"], result: { kind: "failed", accountId: "g2", reason: "still-running", at: NOW - 1000 } })));
+  const failed = column(onMac({ saved: ["g1", "g2"], result: { kind: "failed", accountId: "g2", reason: "still-running", at: NOW - 1000 } }));
   assert.match(failed, /Antigravity kapanmadı/);
-  const waiting = group(render(withApp({ installed: true, canOpen: true, canSwitch: true, saved: ["g1"], busy: "signing-in", signInFor: "g2" })));
-  assert.match(waiting, /data-slot="antigravity-sign-in"[\s\S]*Antigravity'de <b>AG 2<\/b>/);
-  // Without Antigravity accounts there is no Antigravity group.
-  assert.doesNotMatch(render(relayFor(active, [active], { active: use("active", 10, 10) })), /data-provider="antigravity"/);
-});
-
-test("on macOS an Antigravity account's button asks first, and the confirmation switches", async () => {
-  const active = acct("active", "Kişisel · Max", "max5");
-  const google = (id: string, name: string): Account => ({
-    id, name, kind: "personal", group: "personal", color: "blue", createdAt: iso(NOW), provider: "antigravity",
-    auth: { loggedIn: true, email: `${id}@example.com`, checkedAt: iso(NOW) },
-  });
-  const models = (carbon: number): AccountUsage => ({
-    accountId: "", status: "ready", stale: false, checkedAt: iso(NOW - 60_000),
-    modelWindows: [{ key: "antigravity_gemini_4_carbon_high", label: "Gemini 4 Carbon (High)", usedPercent: carbon, resetsAt: iso(NOW + 25 * 60_000) }],
-  });
-  const relay = relayFor(active, [active, google("g1", "AG 1"), google("g2", "AG 2")], { active: use("active", 10, 10), g1: models(100), g2: models(6) });
-  relay.data = { ...relay.data!, antigravity: { installed: true, canOpen: true, canSwitch: true, accountId: "g1", saved: ["g1", "g2"] } };
-  const calls: string[] = [];
-  (relay as any).action = async (_key: string, fn: () => Promise<unknown>) => fn();
-  (relay as any).api = { switchAntigravity: async (id: string) => void calls.push(`switch:${id}`) };
-  const dom = fakeDom();
-  dom.install();
-  readableText();
-  try {
-    const { createRoot } = await import("react-dom/client");
-    const { AccountsBoard } = await import("../src/pages/overview/AccountsBoard");
-    const root = createRoot(dom.container as unknown as Element);
-    await act(async () =>
-      root.render(
-        createElement(
-          I18nContext.Provider,
-          { value: i18nValue("tr") },
-          createElement(RelayContext.Provider, { value: relay }, createElement(AccountsBoard, { now: NOW })),
-        ),
-      ),
-    );
-    const label = (n: Fake) => (n as { attributes?: Map<string, string> }).attributes?.get("aria-label") ?? "";
-    const ask = find(dom.container as unknown as Fake, (n) => n.tagName === "button" && label(n) === "Antigravity'yi AG 2 hesabına geçir");
-    await act(async () => dom.dispatch(ask as never, "click", { detail: 1 }));
-    assert.match(textOf(dom.container as unknown as Fake), /Antigravity kapanıp AG 2 ile açılır\. Çalışan işler durur\./);
-    assert.deepEqual(calls, [], "asking does not switch");
-    const confirm = find(dom.container as unknown as Fake, (n) => n.tagName === "button" && textOf(n).trim() === "Geç" && !label(n));
-    await act(async () => dom.dispatch(confirm as never, "click", { detail: 1 }));
-    assert.deepEqual(calls, ["switch:g2"]);
-    await act(async () => root.unmount());
-  } finally {
-    dom.uninstall();
-  }
 });

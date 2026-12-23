@@ -1,26 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ProviderLogo } from "@/components/ProviderLogo";
-import { ArrowUpDown, Link2 } from "lucide-react";
-import { PlusIcon, SearchIcon } from "@/components/icons";
+import { Link2 } from "lucide-react";
+import { PlusIcon } from "@/components/icons";
 import { Panda } from "@/components/Panda";
+import { SearchField } from "@/components/SearchField";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
 import { macWording, usePlatform } from "@/data/platform";
@@ -40,19 +23,16 @@ import { EditAccountDialog } from "./accounts/EditAccountDialog";
 import {
   filterAccounts,
   providerCounts,
-  providerShortLabel,
   type AccountFilter,
   type ProviderFilter,
 } from "./accounts/accountLabels";
 import {
   ACCOUNTS_VIEW_KEYS,
   readAccountsView,
-  type AccountGroupBy,
   type AccountsView,
-  type AccountSort,
 } from "./accounts/accountGroups";
+import { AccountsFilterLine, AccountsViewMenu } from "./accounts/AccountsViewMenu";
 import { blockReason, type Block } from "@/lib/onboarding";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 type IntentGuards = {
   busy: boolean;
@@ -141,10 +121,6 @@ export function Accounts() {
   const toggleSection = (key: string) =>
     setView("collapsed", view.collapsed.includes(key) ? view.collapsed.filter((k) => k !== key) : [...view.collapsed, key]);
   const mac = macWording(usePlatform());
-  // The button says the current grouping and order, so a screen reader hears what the dot shows.
-  const groupByLabel = { provider: t("common.provider"), workGroup: t("accounts.workGroup"), none: t("accounts.none") }[view.groupBy];
-  const sortLabel = { default: t("accounts.default"), name: t("accounts.name"), usage: t("accounts.n5HourUse"), reset: t("accounts.nextReset") }[view.sort];
-  const viewLabel = `${t("accounts.groupBy")}: ${groupByLabel} · ${t("accounts.sort")}: ${sortLabel}`;
   const [adding, setAdding] = useState(false);
   const [addProvider, setAddProvider] = useState<AddProvider>();
   const [linking, setLinking] = useState(false);
@@ -284,9 +260,38 @@ export function Accounts() {
   return (
     <PageFrame
       title={t("common.accounts")}
-      description={t("accounts.accounts", { accountsLength: accounts.length })}
+      list
       actions={
         <>
+          {accounts.length > 0 && (
+            <>
+              <SearchField
+                ref={search}
+                label={t("accounts.searchAccounts")}
+                keys={mac ? "⌘K" : "Ctrl+K"}
+                openWidth="has-[input:is(:focus,:not(:placeholder-shown))]:w-52"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  setQuery("");
+                  e.currentTarget.blur();
+                }}
+              />
+              <AccountsViewMenu
+                provider={provider}
+                onProvider={setProvider}
+                counts={counts}
+                total={accounts.length}
+                filter={filter}
+                onFilter={setFilter}
+                groupBy={view.groupBy}
+                onGroupBy={(value) => setView("groupBy", value)}
+                sort={view.sort}
+                onSort={(value) => setView("sort", value)}
+              />
+            </>
+          )}
           {/* Linking needs a profile; with none, adding one links it in the dialog. */}
           {relay.hasUnclaimedDesktop && accounts.length > 0 && (
             <>
@@ -305,6 +310,7 @@ export function Accounts() {
             </>
           )}
           <Button
+            variant="soft"
             disabled={!!addBlock}
             onClick={() => {
               setSetupId(undefined);
@@ -318,114 +324,15 @@ export function Accounts() {
         </>
       }
     >
-      <PageBody>
-        {/* One toolbar: the provider filter on the left, search and the group filter on the right. */}
-        <div className="flex flex-wrap items-center gap-2">
-        {/* Only once accounts of more than one provider exist: a Claude-only list needs no filter. */}
-          {Object.values(counts).filter(Boolean).length > 1 && (
-            <ToggleGroup
-              type="single"
-              variant="outline"
-              size="sm"
-              aria-label={t("accounts.filterByProvider")}
-              data-slot="provider-filter"
-              className="flex-wrap"
-              value={provider}
-              onValueChange={(v) => v && setProvider(v as ProviderFilter)}
-            >
-              {(
-                [
-                  ["all", t("accounts.all"), accounts.length],
-                  ["claude", providerShortLabel("claude"), counts.claude],
-                  ["codex", providerShortLabel("codex"), counts.codex],
-                  ["antigravity", providerShortLabel("antigravity"), counts.antigravity],
-                ] as const
-              )
-                .filter(([id, , count]) => id === "all" || count > 0)
-                .map(([id, label, count]) => (
-                  <ToggleGroupItem key={id} value={id}>
-                    {id !== "all" && <ProviderLogo provider={id} size="sm" />}
-                    {label}
-                    <span className="tabular-nums text-muted-foreground">{count}</span>
-                  </ToggleGroupItem>
-                ))}
-            </ToggleGroup>
-          )}
-          <div className="ml-auto flex min-w-0 flex-1 basis-64 items-center justify-end gap-2">
-          <div className="relative w-40 min-w-24 shrink">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                ref={search}
-                aria-label={t("accounts.searchAccounts")}
-                placeholder={t("accounts.search")}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className={mac ? "pr-12 pl-8" : "pr-16 pl-8"}
-              />
-              <kbd className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs text-muted-foreground">
-                {mac ? "⌘K" : "Ctrl+K"}
-              </kbd>
-            </div>
-          <Select
-              value={filter}
-              onValueChange={(v) => setFilter(v as AccountFilter)}
-            >
-              <SelectTrigger
-                aria-label={t("accounts.filterAccounts")}
-                className="w-fit min-w-0 max-w-56 shrink"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">{t("accounts.allAccounts")}</SelectItem>
-                <SelectItem value="connected">
-                  {t("accounts.claudeAppSignInSaved")}
-                </SelectItem>
-                <SelectItem value="personal">
-                  {t("common.personal")}
-                </SelectItem>
-                <SelectItem value="work">{t("common.work")}</SelectItem>
-              </SelectContent>
-            </Select>
-            {/*
-             * Grouping and order in one menu behind one button: with three selects the toolbar took two
-             * rows in a 1000 px window. A dot on the button says the list is not in its default view.
-             */}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  className="relative shrink-0"
-                  aria-label={viewLabel}
-                  title={viewLabel}
-                  data-slot="accounts-view"
-                >
-                  <ArrowUpDown />
-                  {(view.groupBy !== "provider" || view.sort !== "default") && (
-                    <span aria-hidden="true" className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
-                  )}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuLabel>{t("accounts.groupBy")}</DropdownMenuLabel>
-                <DropdownMenuRadioGroup value={view.groupBy} onValueChange={(v) => setView("groupBy", v as AccountGroupBy)}>
-                  <DropdownMenuRadioItem value="provider">{t("common.provider")}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="workGroup">{t("accounts.workGroup")}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="none">{t("accounts.none")}</DropdownMenuRadioItem>
-                </DropdownMenuRadioGroup>
-                <DropdownMenuSeparator />
-                <DropdownMenuLabel>{t("accounts.sort")}</DropdownMenuLabel>
-                <DropdownMenuRadioGroup value={view.sort} onValueChange={(v) => setView("sort", v as AccountSort)}>
-                  <DropdownMenuRadioItem value="default">{t("accounts.default")}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="name">{t("accounts.name")}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="usage">{t("accounts.n5HourUse")}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="reset">{t("accounts.nextReset")}</DropdownMenuRadioItem>
-                </DropdownMenuRadioGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
+      <PageBody className="max-w-[66rem] pt-3">
+        <AccountsFilterLine
+          provider={provider}
+          filter={filter}
+          onClear={() => {
+            setProvider("all");
+            setFilter("all");
+          }}
+        />
         {visible.length ? (
           <AccountsTable
             accounts={visible}

@@ -7,6 +7,7 @@ import { Sidebar } from "../src/app/Sidebar";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
+import { drawnGroups, drawnLines } from "./account-lines";
 import { i18nValue, testT } from "./i18n";
 import { antigravitySnippet, claudeCodeSnippet, codexSnippet, gatewayUrl, proxyCurlSnippet, quotaTone, resetLabel } from "../src/lib/proxy-ui";
 import { DEFAULT_SETTINGS, type Account, type ProxyStatus, type Snapshot } from "../shared/types";
@@ -107,7 +108,7 @@ test("the head reads what the gateway does in one line, with the address and a h
   assert.match(off, /role="alert"[^>]*>port busy/);
 });
 
-test("the Live tab lists the pool in order with both limit windows, and the latest requests", () => {
+test("the Live tab lists the pool in order with the limit that counts, and the latest requests", () => {
   const accountsWithWindows = status().accounts.map((a, i) =>
     i === 0
       ? { ...a, fiveHourPercent: 30, fiveHourResetMinutes: 90, weeklyPercent: 50, weeklyResetMinutes: 600, inPool: true, requests: 7, tokens: { input: 1, output: 1, cacheRead: 412_000, cacheWrite: 0 } }
@@ -134,17 +135,27 @@ test("the Live tab lists the pool in order with both limit windows, and the late
   // How the order works is behind the pool's ⓘ, not a sentence on the page.
   assert.match(html, /data-slot="pool"[\s\S]*?aria-label="Nasıl çalışır"/);
   assert.doesNotMatch(html, /Hesaplar bu sırayla kullanılır/);
-  // Providers are grouped under their names; both windows show with their resets, and what the account served.
-  assert.match(html, /data-slot="list-group" data-provider="claude"[\s\S]*?data-account="c1"[\s\S]*?data-slot="list-group" data-provider="codex"/);
-  const text = html.replace(/<!-- -->/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-  assert.match(text, /5 saat[\s\S]*?%30 · 1 sa 30 dk[\s\S]*?%50 · 10 sa/);
-  assert.match(html, /7 istek · önbellek 412K/);
-  // Half the week is left and it resets in 10 hours: that room is about to be lost.
-  assert.match(html, /data-slot="at-risk"[^>]*>%50 yanacak/);
-  assert.match(html, /Havuz dışı/);
-  assert.match(html, /Google Ultra[\s\S]*?Giriş yok/);
+  // Providers once, by name, with their accounts in the gateway's order.
+  assert.deepEqual(
+    drawnGroups(html).map((g) => [g.name, g.names]),
+    [
+      ["Claude", ["Claude Max", "Claude Pro"]],
+      ["Codex", ["Codex Pro"]],
+      ["Antigravity", ["Google Ultra"]],
+    ],
+  );
+  const [max, pro, codex, google] = drawnLines(html);
+  // One limit an account, the fuller, with its reset; half the week is left and it resets in 10 hours:
+  // that room is about to be lost.
+  assert.deepEqual([max.meter, max.figure, max.words, max.state], ["Hafta %50", "%50", "10 sa sonra yenilenir", "%50 yanacak"]);
+  assert.match(max.html, /data-slot="at-risk"/);
+  // What it served is in its details, not on the line.
+  assert.doesNotMatch(html, /7 istek|önbellek 412K/);
+  // Out of the pool: said, and the line steps back.
+  assert.deepEqual([pro.state, pro.faded], ["Havuz dışı", true]);
   // Relay reads no Codex limits: said so, never an empty bar.
-  assert.match(html, /Relay bu sağlayıcının limitini okuyamıyor/);
+  assert.deepEqual([codex.figure, codex.meter, codex.words, codex.wordsTitle], ["", undefined, "Okunamıyor", "Relay bu sağlayıcının limitini okuyamıyor"]);
+  assert.equal(google.state, "Giriş yok");
   // The feed: answered, moved on to the next account, and no account at all.
   assert.match(html, /claude-sonnet-4-5[\s\S]*?Claude Max[\s\S]*?200/);
   assert.match(html, /Claude Pro[\s\S]*?429 → sıradaki/);

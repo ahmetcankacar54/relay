@@ -39,6 +39,8 @@ async function open(page: Page, hash: string, title: string, query = "") {
   await expect(accept).toBeVisible({ timeout: 15_000 });
   await accept.click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // Off the page: the pointer would rest on whatever the dialog covered, and a line opens its details then.
+  await page.mouse.move(0, 0);
   await expect(
     page.getByRole("heading", { level: 1, name: title, exact: true }),
   ).toBeVisible();
@@ -50,10 +52,12 @@ async function open(page: Page, hash: string, title: string, query = "") {
 async function seriousViolations(page: Page) {
   const { violations } = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
-    // Limits read long ago, or of an account out of the gateway's pool, are faded on purpose
-    // (opacity-60 in src/components/LimitLine.tsx and AccountCard.tsx): not the figures to act on.
+    // Limits read long ago, and an account out of the gateway's pool, are faded on purpose
+    // (opacity-60 in src/components/LimitLine.tsx and AccountRow.tsx): not the figures to act on.
     .exclude('[data-slot="limit-line"].opacity-60')
-    .exclude('[data-slot="row-limits"].opacity-60')
+    .exclude('[data-slot="row-figure"].opacity-60')
+    .exclude('[data-slot="hero-figure"].opacity-60')
+    .exclude('[data-slot="list-row"] > .opacity-60')
     .exclude('[data-slot="cost-line"].opacity-60')
     .analyze();
   return violations
@@ -86,6 +90,169 @@ for (const { name, hash, title } of PAGES) {
     });
   });
 }
+
+// --- The account lists ---------------------------------------------------------------------------
+
+/** The lines of an account list, and the account in use on the Overview. */
+const accountLines = (page: Page) => page.locator('[data-slot="list-row"]');
+const accountDetails = (page: Page) =>
+  page.locator('[data-slot="account-details"]');
+
+/**
+ * What of the account pages is drawn wrong: a line's cell that runs into the next or out of the line,
+ * a page wider than its window, words that spill out of the account in use.
+ */
+const misdrawn = (page: Page) =>
+  page.evaluate(() => {
+    const wrong: string[] = [];
+    const main = document.querySelector("main")!;
+    if (main.scrollWidth > main.clientWidth + 1)
+      wrong.push("the page scrolls sideways");
+    for (const line of document.querySelectorAll<HTMLElement>(
+      '[data-slot="list-row"]',
+    )) {
+      const box = line.getBoundingClientRect();
+      const cells = [...line.children]
+        .flatMap((cell) =>
+          getComputedStyle(cell).display === "contents"
+            ? [...cell.children]
+            : [cell],
+        )
+        .filter(
+          (cell) =>
+            getComputedStyle(cell).position !== "absolute" &&
+            cell.getBoundingClientRect().width > 0,
+        );
+      let end = box.left;
+      for (const cell of cells) {
+        const { left, right } = cell.getBoundingClientRect();
+        if (left < end - 1 || right > box.right + 1)
+          wrong.push(`${line.textContent}: ${cell.textContent}`);
+        end = right;
+      }
+    }
+    for (const part of document.querySelectorAll<HTMLElement>(
+      '[data-slot="account-in-use"] *',
+    )) {
+      const style = getComputedStyle(part);
+      if (
+        style.position !== "absolute" &&
+        style.display !== "inline" &&
+        style.overflowX === "visible" &&
+        part.scrollWidth > part.clientWidth + 1
+      )
+        wrong.push(`in use: ${part.textContent}`);
+    }
+    return wrong;
+  });
+
+test.describe("account lists in German", () => {
+  // The longest words of the fifteen languages beside the shortest room for them.
+  test.use({ locale: "de-DE" });
+  for (const width of [720, 1000, 1451])
+    test(`account lists: at ${width} px every line keeps its cells apart and inside, on each page that shows accounts`, async ({
+      page,
+    }) => {
+      await page.addInitScript(() =>
+        localStorage.setItem("relay-language", "de"),
+      );
+      await page.setViewportSize({ width, height: 900 });
+      await load(page, "#/hesaplar", "&scenario=proxy-waiting");
+      await page.locator('[data-slot="risk-accept"]').click();
+      for (const [hash, slot] of [
+        ["#/hesaplar", "accounts-list"],
+        ["#/genel", "provider-board"],
+        ["#/proxy", "pool-accounts"],
+      ]) {
+        await page.evaluate((to) => {
+          location.hash = to;
+        }, hash);
+        await expect(page.locator(`[data-slot="${slot}"]`)).toBeVisible();
+        await expect(accountLines(page).first()).toBeVisible();
+        expect(await misdrawn(page), hash).toEqual([]);
+      }
+    });
+});
+
+test("account lists: a rest of the pointer or the keyboard's focus opens an account's details, Escape and leaving close them, and axe finds nothing", async ({
+  page,
+}) => {
+  await open(page, "#/hesaplar", "Accounts");
+  const line = accountLines(page).nth(1);
+  await line.hover();
+  await expect(accountDetails(page)).toBeVisible();
+  // The pointer can go into them, to read or to copy.
+  await accountDetails(page).hover();
+  await page.waitForTimeout(300);
+  await expect(accountDetails(page)).toBeVisible();
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  // Its address is blurred until it is pressed, which neither closes them nor opens the account.
+  const address = accountDetails(page).locator("[data-private]");
+  await address.click({ position: { x: 12, y: 7 } });
+  await expect(address).toHaveAttribute("data-private", "shown");
+  expect(new URL(page.url()).hash).toBe("#/hesaplar");
+  await page.mouse.move(4, 4);
+  await expect(accountDetails(page)).toHaveCount(0);
+  // A line's menu is not the line: the pointer resting in it opens nothing over it.
+  await line.hover();
+  await line.locator('button[aria-haspopup="menu"]').click();
+  const menu = (await page.getByRole("menu").boundingBox())!;
+  await page.mouse.move(4, 4);
+  await page.mouse.move(menu.x + 40, menu.y + 40, { steps: 4 });
+  await page.waitForTimeout(700);
+  await expect(accountDetails(page)).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await page.mouse.move(4, 4);
+  // The arrows walk the names, from an owner to its accounts; the focus opens the same details.
+  const owner = page.locator('button[data-slot="list-group"]').first();
+  await owner.focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(line.locator("[data-list-nav]")).toBeFocused();
+  await expect(accountDetails(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(accountDetails(page)).toHaveCount(0);
+  await expect(line.locator("[data-list-nav]")).toBeFocused();
+  // Left goes to the owner and closes its accounts, saying how many; Right opens them again.
+  await page.keyboard.press("ArrowLeft");
+  await expect(owner).toBeFocused();
+  const before = await accountLines(page).count();
+  await page.keyboard.press("ArrowLeft");
+  await expect(owner).toHaveAttribute("aria-expanded", "false");
+  expect(await accountLines(page).count()).toBeLessThan(before);
+  await page.keyboard.press("ArrowRight");
+  await expect(accountLines(page)).toHaveCount(before);
+});
+
+test("account lists: a switch nothing asks for shows under the pointer and to the keyboard, takes no room on the Overview before, and leaves the page", async ({
+  page,
+}) => {
+  // The few accounts of the sample, one of them linked and full: nothing asks to switch to it.
+  await page.clock.setFixedTime(NOW);
+  await page.goto("/?scenario=limit-full#/genel");
+  await page.locator('[data-slot="risk-accept"]').click();
+  await page.mouse.move(4, 4);
+  const waiting = page
+    .locator('[data-slot="provider-board"] [data-slot="list-row"]')
+    .filter({ has: page.locator("[data-waits]") })
+    .first();
+  const step = waiting.locator('[data-slot="row-step"]');
+  const width = async () => (await step.boundingBox())!.width;
+  expect(await width()).toBeLessThanOrEqual(1);
+  await waiting.hover();
+  await expect.poll(width).toBeGreaterThan(20);
+  await page.mouse.move(4, 4);
+  await waiting.locator("[data-list-nav]").focus();
+  await page.keyboard.press("Tab");
+  await expect(step.getByRole("button")).toBeFocused();
+  await expect.poll(width).toBeGreaterThan(20);
+  // It asks first, as every switch does, and the account's page stays closed.
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  expect(new URL(page.url()).hash).toBe("#/genel");
+});
 
 test("the risk consent dialog has no serious accessibility violations", async ({
   page,

@@ -8,7 +8,7 @@ import { displayedIssue as sharedDisplayedIssue } from "../shared/account-state"
 import { Disclosure } from "../src/components/Disclosure";
 import { reconnectIssues } from "../src/app/Banners";
 import { UsageCard } from "../src/features/UsageCard";
-import { rowActions } from "../src/pages/accounts/AccountsTable";
+import { rowActions } from "../src/features/AccountActions";
 import type { Relay } from "../src/data/relay-context";
 import type { AccountFix } from "../src/lib/account-health";
 import { DEFAULT_SETTINGS, type Account, type AccountUsage, type UsageIssue } from "../shared/types";

@@ -24,7 +24,7 @@ import {
 import { PRANK_LAYERS } from "../src/pranks/registry";
 import { I18nContext } from "../src/data/i18n";
 import { RelayContext, type Relay } from "../src/data/relay-context";
-import { itemHandlers } from "../src/pages/accounts/AccountsTable";
+import { itemHandlers } from "../src/features/AccountActions";
 import { Panel } from "../src/panel/Panel";
 import { PanelAccounts } from "../src/panel/PanelAccounts";
 import { PrankContext } from "../src/pranks/context";
@@ -1270,8 +1270,7 @@ test("the nibble's slides, flight and transition animate only with motion on", (
 test("every nibble trigger goes through offerAfter, so the button's own action runs first", () => {
   const files = [
     "src/panel/PanelAccounts.tsx",
-    "src/pages/overview/ActiveAccountCard.tsx",
-    "src/pages/accounts/AccountsTable.tsx",
+    "src/features/AccountActions.tsx",
   ];
   for (const file of files) {
     const source = readFileSync(file, "utf8");
@@ -1281,8 +1280,10 @@ test("every nibble trigger goes through offerAfter, so the button's own action r
       /import \{[^}]*\bofferAfter\b[^}]*\} from "@\/pranks\/PrankStage"/,
       `${file} imports offerAfter`,
     );
-    assert.match(source, /usePrank\(\)/, `${file} reads the stage`);
   }
+  // The stage is read where the buttons are drawn: the tray's rows, and every account line of the app.
+  for (const file of ["src/panel/PanelAccounts.tsx", "src/features/useAccountLines.tsx"])
+    assert.match(readFileSync(file, "utf8"), /usePrank\(\)/, `${file} reads the stage`);
 });
 
 test("each trigger still runs its own action, and the Accounts menu's items keep theirs", () => {
@@ -1295,10 +1296,10 @@ test("each trigger still runs its own action, and the Accounts menu's items keep
   // The panel has no suggestion strip: the suggested row is its switch offer (the mounted Panel
   // test below drives it), so the panel itself offers no nibble.
   assert.doesNotMatch(readFileSync("src/panel/Panel.tsx", "utf8"), /nibble-cursor/);
-  // The Overview hero's "limit is near" block switches to the suggestion the same way.
+  // A line's Geç, on the Overview and in the Accounts list, is the menu's own switch item.
   assert.match(
-    readFileSync("src/pages/overview/ActiveAccountCard.tsx", "utf8"),
-    /offerAfter\(prank, "nibble-cursor", e, \(\) =>\s*relay\.requestDesktop\(suggestion, "switch"\),?\s*\)/,
+    readFileSync("src/features/useAccountLines.tsx", "utf8"),
+    /onClick=\{\(e\) => itemHandlers\(switchTo, prank\)\.onClick\?\.\(e\)\}/,
   );
   // The page itself offers no nibble: its header's refresh offers the wheel.
   assert.doesNotMatch(
@@ -1307,7 +1308,7 @@ test("each trigger still runs its own action, and the Accounts menu's items keep
   );
   // The menu's items take their handlers from itemHandlers: the switch item switches from its click, through
   // offerAfter, and every other item keeps onSelect. No item has a bare `onSelect={run}` any more.
-  const table = readFileSync("src/pages/accounts/AccountsTable.tsx", "utf8");
+  const table = readFileSync("src/features/AccountActions.tsx", "utf8");
   assert.match(
     table,
     /\{\.\.\.itemHandlers\(\{ key, disabled, run \}, prank\)\}/,
@@ -1637,15 +1638,12 @@ test("only a switch request nibbles: no confirmation button offers it", () => {
   assert.ok(call > 0, "the confirmation button is still where this test looks");
   assert.ok(!panelAccounts.slice(call - 300, call + 300).includes("nibble"));
   assert.equal(panelAccounts.match(/"nibble-cursor"/g)?.length, 1);
-  for (const file of [
-    "src/pages/overview/ActiveAccountCard.tsx",
-    "src/pages/accounts/AccountsTable.tsx",
-  ])
-    assert.equal(
-      readFileSync(file, "utf8").match(/"nibble-cursor"/g)?.length,
-      1,
-      file,
-    );
+  // In the app one place offers it, for the menus and the lines alike.
+  assert.equal(
+    readFileSync("src/features/AccountActions.tsx", "utf8").match(/"nibble-cursor"/g)?.length,
+    1,
+  );
+  assert.doesNotMatch(readFileSync("src/features/useAccountLines.tsx", "utf8"), /nibble-cursor/);
   // The panel's only switch requests are its rows'.
   assert.equal(readFileSync("src/panel/Panel.tsx", "utf8").match(/"nibble-cursor"/g), null);
 });

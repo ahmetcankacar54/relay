@@ -16,6 +16,7 @@ const Switching = () => createElement(Fragment, null, createElement(SwitchingTab
 import { Banners } from "../src/app/Banners";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
+import { drawnLines } from "./account-lines";
 import { i18nValue } from "./i18n";
 import {
   DEFAULT_SETTINGS,
@@ -453,8 +454,8 @@ test("Overview has no suggestion band: automation's switch-now stays its one off
   assert.doesNotMatch(offered, /uyarı eşiğini geçti/);
   assert.doesNotMatch(offered, /Geçişi incele/);
   assert.equal(count(offered, SWITCH_NOW), 1);
-  // Without an automation offer there is still no band: the active account's card names the
-  // suggestion on its "Sıradaki" line with its own Geç, and nothing offers a switch-now.
+  // Without an automation offer there is still no band: the suggested account comes first under the
+  // one in use, with the filled Geç, and nothing offers a switch-now.
   const suggested = render(
     {
       ...relayFor({ usage: { a: usage("a", 90), b: usage("b", 10) } }),
@@ -464,7 +465,8 @@ test("Overview has no suggestion band: automation's switch-now stays its one off
   );
   assert.doesNotMatch(suggested, /uyarı eşiğini geçti/);
   assert.doesNotMatch(suggested, /Önerilen üstte|en uygunu üstte/);
-  assert.match(suggested, /data-slot="suggestion"[^>]*>(?:(?!<\/button>)[\s\S])*?Sıradaki(?:(?!<\/button>)[\s\S])*?>Kişisel · İkinci<\/span>(?:(?!<\/button>)[\s\S])*?aria-label="Kişisel · İkinci hesabına geç">Geç<\/button>/);
+  const [first] = drawnLines(suggested);
+  assert.deepEqual([first.name, first.step?.words, first.step?.strong], ["Kişisel · İkinci", "Geç", true]);
   assert.doesNotMatch(suggested, /Geçişi incele/);
   assert.equal(count(suggested, SWITCH_NOW), 0);
 });

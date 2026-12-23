@@ -24,7 +24,7 @@ export function PageSection({
 }) {
   const id = useId();
   return (
-    <section data-slot={slot ?? "page-section"} aria-labelledby={id} className="grid gap-2">
+    <section data-slot={slot ?? "page-section"} aria-labelledby={id} className="grid content-start gap-2">
       <div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1">
         <h2 id={id} className="text-sm font-semibold">
           {title}

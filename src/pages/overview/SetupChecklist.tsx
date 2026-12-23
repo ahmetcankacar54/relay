@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Check, Circle, X } from "lucide-react";
+import { QuietSection } from "@/components/QuietSection";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
 import { macWording } from "@/data/platform";
@@ -213,19 +213,21 @@ export function SetupChecklist({ go }: { go?: (to: Destination) => void }) {
   const current = pending.find((s) => !prerequisite(s.key))?.key;
   const blocked = pending.some((s) => prerequisite(s.key) && !s.optional);
   return (
-    <Card className="gap-0 px-4 py-3" role="region" aria-label={title}>
-      <div className="mb-1 flex items-center justify-between gap-2">
-        <span className="text-sm font-semibold">{title}</span>
-        <span className="flex items-center gap-2 text-xs text-muted-foreground">
+    <QuietSection
+      title={title}
+      slot="setup"
+      aside={
+        <span className="flex items-center gap-2 pe-2 text-xs text-muted-foreground">
           {`${finished.length} / ${steps.length}`}
           {state.ready && (
-            <Button variant="ghost" size="xs" onClick={() => settle("hidden")}>
+            <Button variant="ghost" size="xs" className="-me-2" onClick={() => settle("hidden")}>
               {t("common.hide")}
             </Button>
           )}
         </span>
-      </div>
-      <ul>
+      }
+    >
+      <ul className="max-w-[44rem]">
         {finished.length > 0 && (
           <li data-step="done" className="flex items-start gap-2.5 py-2 text-sm text-muted-foreground">
             <Check aria-hidden="true" className="mt-px size-4 shrink-0 text-ok-foreground" />
@@ -272,6 +274,6 @@ export function SetupChecklist({ go }: { go?: (to: Destination) => void }) {
           );
         })}
       </ul>
-    </Card>
+    </QuietSection>
   );
 }

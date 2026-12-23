@@ -9,11 +9,12 @@ import { overviewCards } from "@/lib/onboarding";
 import { PageBody, PageFrame } from "@/app/PageFrame";
 import { offerAfter, usePrank } from "@/pranks/PrankStage";
 import type { Destination } from "@/app/routes";
-import { ActiveAccountCard } from "./overview/ActiveAccountCard";
-import { AccountsBoard } from "./overview/AccountsBoard";
+import { GatewayLine } from "./overview/GatewayLine";
 import { MetersCard } from "./overview/MetersCard";
-import { TodayCard } from "./overview/TodayCard";
+import { Onboarding } from "./overview/Onboarding";
+import { ProviderBoard } from "./overview/ProviderBoard";
 import { SetupChecklist } from "./overview/SetupChecklist";
+import { TodayCard } from "./overview/TodayCard";
 
 export function Overview({
   go,
@@ -39,18 +40,22 @@ export function Overview({
     .filter((c): c is string => !!c && Number.isFinite(Date.parse(c)))
     .sort()
     .at(-1);
-  const description = latest
-    ? t("overview.updated", { date, formatRelative: formatRelative(latest, now, language) })
-    : date;
+  const age = latest && formatRelative(latest, now, language);
   const refreshing = usageBusy.size > 0;
   // Today plans a connected account; automatic switching needs two.
   const cards = overviewCards(accounts);
   return (
     <PageFrame
+      list
       title={t("overview.overview")}
-      description={description}
       actions={
         <>
+          {/* How old the figures are, beside the button that reads them again; the day is its title. */}
+          {age && (
+            <span className="text-xs text-muted-foreground" title={t("overview.updated", { date, formatRelative: age })}>
+              {age}
+            </span>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -67,7 +72,7 @@ export function Overview({
           </Button>
           {relay.active && (
             <Button
-              variant="outline"
+              variant="soft"
               disabled={relay.desktopBusy}
               onClick={() => void relay.action("open", () => relay.api.openDesktop())}
             >
@@ -77,16 +82,16 @@ export function Overview({
         </>
       }
     >
-      <PageBody className="gap-5 pb-5">
-        {/* Now: the account in the Claude app, then every other account in one board, then today. */}
-        <ActiveAccountCard go={go} now={now} />
-        {/* Before the first account the checklist is the next step; after, the accounts come first.
-            Until the first snapshot the board's placeholders stand in for both. */}
+      <PageBody className="gap-10 pt-4 pb-10">
+        {/* Now: who is in use and who comes next, per provider; then what moves them, then today. */}
+        {relay.data !== undefined && !relay.active && <Onboarding />}
+        {/* Before the first account the checklist is the next step; after, the accounts come first. */}
         {accounts.length === 0 && relay.data !== undefined && <SetupChecklist go={go} />}
-        <AccountsBoard now={now} />
-        {/* The other tools' meters, read-only: after the accounts Relay switches, before the plan. */}
-        <MetersCard now={now} />
+        <ProviderBoard now={now} />
+        <GatewayLine go={go} now={now} />
         {cards.today && <TodayCard go={go} now={now} />}
+        {/* The other tools' meters, read-only: after the accounts Relay switches. */}
+        <MetersCard now={now} />
         {accounts.length > 0 && <SetupChecklist go={go} />}
       </PageBody>
     </PageFrame>

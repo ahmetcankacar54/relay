@@ -5,13 +5,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { PlanEditor } from "../src/features/PlanEditor";
 import { AccountsTable } from "../src/pages/accounts/AccountsTable";
 import { AccountDetail } from "../src/pages/accounts/AccountDetail";
+import { AccountDetails } from "../src/features/AccountDetails";
 import { ProviderForm } from "../src/pages/accounts/AddAccountProviders";
 import { accountPlan, planLabel, planTitle, providerPlan } from "../src/pages/accounts/accountLabels";
 import { accountTileLine } from "../src/lib/account-row";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
 import { i18nValue, testT } from "./i18n";
-import { DEFAULT_SETTINGS, type Account, type AccountProvider, type Snapshot } from "../shared/types";
+import { DEFAULT_SETTINGS, type Account, type AccountProvider, type AccountUsage, type Snapshot } from "../shared/types";
 
 const NOW = Date.parse("2026-11-14T10:00:00Z");
 const checkedAt = new Date(NOW).toISOString();
@@ -122,16 +123,20 @@ const wrap = (relay: Relay, child: ReturnType<typeof createElement>) =>
     ),
   );
 
-test("the Accounts list, the account page and the Overview line name the plan the same way", () => {
+test("an account's details, its page and the tray's line name the plan the same way", () => {
   const codex = account("codex", { auth: signedIn("plus") });
   const google = account("antigravity", { auth: signedIn("Antigravity OAuth") });
-  const html = wrap(relayFor([codex, google]), createElement(AccountsTable, { accounts: [codex, google], open() {}, link() {} }));
-  // The list names it short beside the name, under the provider's group; where it came from is the title.
   assert.equal(accountPlan(codex)?.short, "Plus");
-  assert.match(html, /data-slot="list-group" data-provider="codex"[\s\S]*?title="Hesap codex">Hesap codex<\/button><span[^>]*title="Hesaptan algılandı">Plus<\/span>/);
-  // A placeholder plan word is never shown.
-  assert.doesNotMatch(html, />(Oauth|OAuth|Antigravity OAuth)</);
-  // The account page's chip names it in full beside the provider.
+  const usage: AccountUsage = { accountId: "codex", status: "ready", stale: false, fiveHour: { usedPercent: 10 } };
+  const details = (a: Account) => wrap(relayFor([a]), createElement(AccountDetails, { account: a, usage, now: Date.now() }));
+  assert.match(details(codex), /<span[^>]*>ChatGPT Plus<\/span>/);
+  // Nothing readable: the provider's name, never the raw word the sign-in reported.
+  assert.match(details(google), /<span[^>]*>Antigravity<\/span>/);
+  assert.doesNotMatch(details(google), /OAuth/);
+  // The list at rest names no plan; it is one rest of the pointer away.
+  const list = wrap(relayFor([codex, google]), createElement(AccountsTable, { accounts: [codex, google], open() {}, link() {} }));
+  assert.doesNotMatch(list, /Plus|OAuth/);
+  // The account page's chip names it beside the provider, where it came from on its title.
   const page = wrap(relayFor([codex, google]), createElement(AccountDetail, { account: codex, back() {} }));
   assert.match(page, /data-slot="badge"[^>]*data-provider="codex"[^>]*title="Hesaptan algılandı"[^>]*>.*Codex<span[^>]*>· ChatGPT Plus<\/span>/);
   const row = { account: codex, state: "ready", recommended: false } as const;

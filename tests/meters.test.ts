@@ -15,9 +15,10 @@ import { isExternalLink } from "../shared/external-links";
 import type { MeterProvider, MeterReading } from "../shared/meters";
 import { DEFAULT_SETTINGS, type Snapshot } from "../shared/types";
 import { en } from "../shared/i18n/catalogs/en";
-import { MetersCard } from "../src/pages/overview/MetersCard";
+import { MeterDetails, MetersCard } from "../src/pages/overview/MetersCard";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
+import { readText } from "./account-lines";
 import { i18nValue } from "./i18n";
 
 const NOW = Date.parse("2026-11-23T12:00:00Z");
@@ -144,26 +145,35 @@ const overview = (meters: MeterReading[] | undefined) =>
     ),
   );
 
-test("the Overview shows a row per enabled meter with its plan, its bars and its source", () => {
+test("the Overview names each enabled tool with its fullest limit, and says why one could not be read", () => {
   assert.equal(overview(undefined), "");
   assert.equal(overview([]), "");
   const html = overview(READINGS);
-  const rows = [...html.matchAll(/data-meter="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(rows, ["copilot", "cursor", "gemini-cli"]);
-  assert.match(html, /GitHub Copilot[\s\S]*?individual · alto/);
-  assert.match(html, /Premium requests[\s\S]*?62%/);
+  const tools = [...html.matchAll(/data-meter="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)].map((m) => [m[1], readText(m[2])]);
+  assert.deepEqual(tools, [
+    ["copilot", "GitHub Copilot62%"],
+    ["cursor", "Cursor91%"],
+    ["gemini-cli", "Gemini CLI"],
+  ]);
+  // Nearly used up reads in red; the rest stays quiet.
+  assert.match(html, /<span class="[^"]*text-crit[^"]*">91%<\/span>/);
+  assert.doesNotMatch(html, /text-crit[^"]*">62%/);
+  // Gemini CLI's refusal says whom it leaves out, under the line.
+  assert.match(html, /data-issue="not-available"[^>]*>Gemini CLI: Not available for personal Google accounts\./);
+  // Its plan, amounts and source are in its details.
+  assert.doesNotMatch(html, /individual · alto|186 of|Unofficial endpoint/);
+});
+
+test("a tool's details say its plan, every limit with its amount and reset, and where they were read", () => {
+  const details = (reading: MeterReading) =>
+    renderToStaticMarkup(
+      createElement(I18nContext.Provider, { value: i18nValue("en") }, createElement(MeterDetails, { reading, now: NOW })),
+    );
+  const copilot = details(READINGS[0]);
+  assert.match(copilot, /GitHub Copilot[\s\S]*?individual · alto/);
+  assert.match(copilot, /Premium requests · 186 of 300[\s\S]*?62%/);
   // Its own reset, and the amount, source and age in the tooltip, as a limit line words them.
-  assert.match(
-    html,
-    /title="Premium requests 186 of 300 62% · 8 d\nSource: Unofficial endpoint · 4 min ago"/,
-  );
-  assert.match(
-    html,
-    /title="Plan budget \$18\.20 of \$20\.00 91% · 12 d\nSource: Unofficial endpoint · 9 min ago"/,
-  );
-  // Gemini CLI's refusal says whom it leaves out, inline.
-  assert.match(
-    html,
-    /data-issue="not-available"[^>]*>Not available for personal Google accounts\./,
-  );
+  assert.match(copilot, /title="Premium requests 186 of 300 62% · 8 d\nSource: Unofficial endpoint · 4 min ago"/);
+  assert.match(copilot, /<p class="[^"]*">Source: Unofficial endpoint · 4 min ago<\/p>/);
+  assert.match(details(READINGS[1]), /title="Plan budget \$18\.20 of \$20\.00 91% · 12 d\nSource: Unofficial endpoint · 9 min ago"/);
 });

@@ -12,10 +12,11 @@ import { shortcutPage } from "../src/app/routes";
 import { AddAccountSteps } from "../src/pages/accounts/AddAccountDialog";
 import { AccountDetailBody } from "../src/pages/accounts/account-detail/Body";
 import { AccountsTable } from "../src/pages/accounts/AccountsTable";
-import { AccountsBoard } from "../src/pages/overview/AccountsBoard";
+import { ProviderBoard } from "../src/pages/overview/ProviderBoard";
 import { forgetSetupOnLeave } from "../src/pages/Accounts";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
+import { drawnLines, lineOf } from "./account-lines";
 import { i18nValue } from "./i18n";
 import {
   DEFAULT_SETTINGS,
@@ -177,42 +178,34 @@ test("leaving the accounts page forgets the setup target", () => {
   assert.deepEqual(calls, [undefined]);
 });
 
-// 5 + 6. Overview's accounts board: no Desktop setup from the Overview, and a spent limit says when it opens.
-test("the overview never starts a Desktop setup itself: an unlinked account's row leads to its page", () => {
+// 5 + 6. The Overview's accounts: a Desktop setup starts on the account's page, and a spent limit says when it opens.
+test("the Overview never starts a Desktop setup itself: an unlinked account's step leads to its page, and waits while Desktop cannot", () => {
   const usage: Record<string, AccountUsage> = { a: { accountId: "a", status: "ready", stale: false, checkedAt: iso(NOW), fiveHour: { usedPercent: 10 }, sevenDay: { usedPercent: 10 } } };
-  const row = (extra: Partial<Relay>) => {
-    const html = wrap(relayFor(extra, usage), createElement(AccountsBoard, { now: NOW }));
-    const at = html.indexOf('data-account="b"');
-    return at < 0 ? "" : html.slice(html.lastIndexOf("<div", at), html.indexOf('data-slot="list-row"', at + 1) > 0 ? html.indexOf('data-slot="list-row"', at + 1) : undefined);
-  };
-  // Whatever state Desktop is in, the row opens the account (whose page gates the setup) and holds
-  // no button that could start one while Desktop cannot.
+  const step = (extra: Partial<Relay>) => lineOf(wrap(relayFor(extra, usage), createElement(ProviderBoard, { now: NOW })), "Studio").step;
+  assert.deepEqual([step({})?.words, step({})?.disabled], ["Girişi kaydet", false]);
   for (const extra of [
-    {},
     { desktopBusy: true },
     { pendingDesktop: a },
     { desktop: { available: false, running: false, organizations: [], busy: false, recoveryRequired: false, errorRevision: 0 } },
     { desktop: { available: true, running: true, organizations: [], busy: false, recoveryRequired: true, errorRevision: 0 } },
   ] as Partial<Relay>[]) {
     const label = JSON.stringify(extra);
-    const studio = row(extra);
-    // The row opens through its name; that name is the row's only control.
-    assert.match(studio, /<button type="button" data-list-nav=""[^>]*title="Studio">Studio<\/button>/, label);
-    assert.equal(studio.match(/<button/g)?.length, 1, label);
-    assert.doesNotMatch(studio, /Girişi kaydet|Geç</, label);
+    assert.equal(step(extra)?.disabled, true, label);
+    // Nothing else on the Overview starts one, and nothing offers a switch to it.
+    assert.doesNotMatch(wrap(relayFor(extra, usage), createElement(ProviderBoard, { now: NOW })), /aria-label="Studio hesabına geç"/, label);
   }
 });
 
-test("a spent limit on the board says it is full and how long until it opens", () => {
+test("a spent limit on the board says when it opens in place of its share", () => {
   const other: Account = { ...a, id: "o", name: "Other" };
   const reset = iso(NOW + 2 * 3_600_000);
   const usage: Record<string, AccountUsage> = {
     a: { accountId: "a", status: "ready", stale: false, checkedAt: iso(NOW), fiveHour: { usedPercent: 10 }, sevenDay: { usedPercent: 10 } },
     o: { accountId: "o", status: "ready", stale: false, checkedAt: iso(NOW), fiveHour: { usedPercent: 100, resetsAt: reset }, sevenDay: { usedPercent: 10 } },
   };
-  const relay = relayFor({ accounts: [a, other] }, usage);
-  assert.match(wrap(relay, createElement(AccountsBoard, { now: NOW })), />Dolu · 2 sa</);
-  assert.match(wrap(relay, createElement(AccountsBoard, { now: NOW }), "en"), />Full · 2 h</);
+  const relay = relayFor({ accounts: [a, other], settings: { ...DEFAULT_SETTINGS, planning: { ...DEFAULT_SETTINGS.planning, timeZone: "UTC" } } }, usage);
+  assert.equal(lineOf(wrap(relay, createElement(ProviderBoard, { now: NOW })), "Other").figure, "12:00’de açılır");
+  assert.equal(lineOf(wrap(relay, createElement(ProviderBoard, { now: NOW }), "en"), "Other").figure, "Opens 12:00");
 });
 
 // 7 + 8. Theme: native controls follow the scheme and small success text has a readable token.
@@ -250,15 +243,13 @@ test("only the shell provides tooltips", () => {
 });
 
 // 11. Percent formatting follows the language, and every limit percentage is what is used, as on Claude's usage page.
-test("limit percentages read %38 in Turkish and 38% in English", () => {
+test("limit percentages read %78 in Turkish and 78% in English", () => {
   const usage: Record<string, AccountUsage> = { a: { accountId: "a", status: "ready", stale: false, checkedAt: iso(NOW), fiveHour: { usedPercent: 38 }, sevenDay: { usedPercent: 78 } } };
   const table = (language: Language) =>
     wrap(relayFor({}, usage), createElement(AccountsTable, { accounts, open() {}, link() {} }), language);
-  assert.match(table("tr"), />%38<.*>%78</);
-  assert.match(table("en"), />38%<.*>78%</);
-  // Each row names its two limits.
-  assert.match(table("tr"), /data-slot="row-limits"[^>]*>.*>5 saat<.*>Hafta</);
-  assert.match(table("en"), /data-slot="row-limits"[^>]*>.*>5 hours<.*>Week</);
+  const shown = (language: Language) => drawnLines(table(language)).map((l) => [l.figure, l.meter])[0];
+  assert.deepEqual(shown("tr"), ["%78", "Hafta %78"]);
+  assert.deepEqual(shown("en"), ["78%", "Week 78%"]);
 });
 
 test("a confirmed Desktop action shows the travelling panda until it finishes", () => {

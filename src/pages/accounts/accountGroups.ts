@@ -4,11 +4,9 @@ import { boardOrder } from "@/lib/limit-standing";
 import { accountProvider, groupName, providerShortLabel } from "./accountLabels";
 import type { T } from "../../../shared/i18n/translate";
 
-
 /*
- * The Accounts list's sections: by provider (with work groups below a provider whose accounts span
- * more than one), by work group, or one flat list; and the order inside each. Pure, so the hierarchy
- * is tested without rendering.
+ * The Accounts list's groups: by provider, by work group, or one flat list; and the order inside each.
+ * Pure, so it is tested without rendering.
  */
 
 export type AccountGroupBy = "provider" | "workGroup" | "none";
@@ -19,11 +17,9 @@ export const PROVIDER_ORDER = ["claude", "codex", "antigravity", "gemini"] as co
 
 export interface AccountSection {
   key: string;
-  level: 0 | 1;
   label: string;
   provider?: AccountProvider;
   accounts: Account[];
-  children: AccountSection[];
 }
 
 export type WorkGroupKey = "personal" | "separate" | `work:${string}`;
@@ -57,13 +53,14 @@ function workGroups(accounts: Account[], language: string, t: T): { key: WorkGro
     .sort((a, b) => rank(a.key) - rank(b.key) || (rank(a.key) === 1 ? a.label.localeCompare(b.label, language) : 0));
 }
 
-/** One run of accounts in the chosen order (default keeps the given order). */
-export function sortLeaf(
+/** One run of accounts in the chosen order; the default keeps the given one, the accounts in use first. */
+function sortLeaf(
   accounts: Account[],
   sort: AccountSort,
   usage: Record<string, AccountUsage | undefined>,
   now: number,
   language: string,
+  inUse: ReadonlySet<string> | undefined,
 ): Account[] {
   if (sort === "name") {
     // Case and accents only break ties, so "a" and "Ä" sit together and "a" comes first.
@@ -79,39 +76,34 @@ export function sortLeaf(
     };
     return [...accounts].sort((a, b) => used(a) - used(b));
   }
-  return accounts;
+  return [...accounts].sort((a, b) => Number(!!inUse?.has(b.id)) - Number(!!inUse?.has(a.id)));
 }
 
 export function groupAccounts(
   accounts: Account[],
-  o: { by: AccountGroupBy; sort: AccountSort; usage: Record<string, AccountUsage | undefined>; now: number; language: string; t: T },
+  o: {
+    by: AccountGroupBy;
+    sort: AccountSort;
+    usage: Record<string, AccountUsage | undefined>;
+    now: number;
+    language: string;
+    t: T;
+    /** The accounts in use, which lead their group in its own order. */
+    inUse?: ReadonlySet<string>;
+  },
 ): AccountSection[] {
-  const leaf = (own: Account[]) => sortLeaf(own, o.sort, o.usage, o.now, o.language);
-  if (o.by === "none") return [{ key: "all", level: 0, label: "", accounts: leaf(accounts), children: [] }];
+  const leaf = (own: Account[]) => sortLeaf(own, o.sort, o.usage, o.now, o.language, o.inUse);
+  if (o.by === "none") return [{ key: "all", label: "", accounts: leaf(accounts) }];
   if (o.by === "workGroup")
-    return workGroups(accounts, o.language, o.t).map((g) => ({
-      key: `group:${g.key}`,
-      level: 0,
-      label: g.label,
-      accounts: leaf(g.accounts),
-      children: [],
-    }));
+    return workGroups(accounts, o.language, o.t).map((g) => ({ key: `group:${g.key}`, label: g.label, accounts: leaf(g.accounts) }));
   return PROVIDER_ORDER.flatMap((provider): AccountSection[] => {
     const own = accounts.filter((a) => accountProvider(a) === provider);
     if (!own.length) return [];
-    const key = `provider:${provider}`;
-    const groups = workGroups(own, o.language, o.t);
-    const children: AccountSection[] =
-      groups.length < 2
-        ? []
-        : groups.map((g) => ({ key: `${key}/group:${g.key}`, level: 1, label: g.label, accounts: leaf(g.accounts), children: [] }));
-    return [{ key, level: 0, label: providerShortLabel(provider), provider, accounts: children.length ? [] : leaf(own), children }];
+    // In their own order the accounts of a work group stay together (personal first), though no heading says so.
+    const ordered = o.sort === "default" ? workGroups(own, o.language, o.t).flatMap((g) => g.accounts) : own;
+    return [{ key: `provider:${provider}`, label: providerShortLabel(provider), provider, accounts: leaf(ordered) }];
   });
 }
-
-/** How many accounts a section holds, its subsections' included. */
-export const sectionCount = (s: AccountSection): number =>
-  s.accounts.length + s.children.reduce((n, c) => n + sectionCount(c), 0);
 
 /** Where the Accounts page keeps its grouping, order and closed sections. */
 export const ACCOUNTS_VIEW_KEYS = {
@@ -138,8 +130,8 @@ export function readAccountsView(get: (key: string) => string | null): AccountsV
     const sort = get(ACCOUNTS_VIEW_KEYS.sort);
     if (sort && SORTS.includes(sort)) view.sort = sort as AccountSort;
     const collapsed: unknown = JSON.parse(get(ACCOUNTS_VIEW_KEYS.collapsed) ?? "[]");
-    // Work groups under a provider have no heading of their own any more (their cards flow together),
-    // so a closed one from an older view is dropped instead of kept for ever.
+    // Work groups under a provider have no heading of their own any more, so a closed one from an older
+    // view is dropped instead of kept for ever.
     if (Array.isArray(collapsed))
       view.collapsed = collapsed.filter((k): k is string => typeof k === "string" && !/^provider:[^/]+\/group:/.test(k));
   } catch {

@@ -4,8 +4,8 @@ import { localDate, wallTime } from "../../../shared/planning";
 import { isWeekend } from "../../../shared/work-hours";
 import { fallbackTempo } from "../../../shared/tempo";
 import { Panda } from "@/components/Panda";
+import { QuietSection } from "@/components/QuietSection";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
 import {
@@ -58,17 +58,13 @@ export function TodayCard({
   // Today's work hours (weekday or weekend), then how early start stands.
   const today = localDate(now, zone);
   const hours = isWeekend(today) ? settings.weekend : settings.weekday;
-  const work = hours.enabled
-    ? t("todayCard.work", { hoursStart: hours.start, hoursEnd: hours.end })
-    : t("todayCard.noWorkToday");
-  const early = !settings.autoStart
-    ? t("todayCard.earlyStartOff")
-    : !planned.accounts.length
-      ? t("todayCard.noAccountsInThePlan")
-      : upcoming
-        ? t("todayCard.nextStart", { clock: clock(upcoming.at), name: name(upcoming.accountId) })
-        : t("todayCard.startsPlannedToday", { plannedToday });
-  // The Automation card's place: how switching runs, in the same line as the day.
+  const work = hours.enabled ? `${hours.start} – ${hours.end}` : t("todayCard.noWorkToday");
+  const early = !planned.accounts.length
+    ? t("todayCard.noAccountsInThePlan")
+    : upcoming
+      ? t("todayCard.nextStart", { clock: clock(upcoming.at), name: name(upcoming.accountId) })
+      : t("todayCard.startsPlannedToday", { plannedToday });
+  // How switching runs, at the end of the day's line.
   const automation = useAutomation(now);
   const switching =
     automation.mode === "off"
@@ -76,66 +72,65 @@ export function TodayCard({
       : automation.mode === "after-exit"
         ? t("todayCard.switchingWhenTheClaudeAppQuits")
         : t("todayCard.switchingWhenTheLimitIsReached");
-  const summary = `${work} · ${switching} · ${early}`;
   // The hour axis under the rows; 24 is the day's end, wherever DST puts it.
   const ticks = ["00", "06", "12", "18", "24"].map((hour) => ({
     hour,
     at: hour === "24" ? 100 : pct(wallTime(today, `${hour}:00`, zone) ?? now),
   }));
-  const nowLine = showNow && (
-    <div
-      className="absolute -inset-y-1 w-0.5 bg-foreground"
-      style={{ left: `${pct(now)}%` }}
-    />
-  );
+  const nowLine = showNow && <div className="absolute -inset-y-1 w-0.5 rounded-full bg-brand" style={{ left: `${pct(now)}%` }} />;
   const span = (start: number, end: number) => ({
     left: `${pct(start)}%`,
     width: `${pct(end) - pct(start)}%`,
   });
+  // One set of columns for the day, the accounts and the hours; a narrow page has no column for the words.
+  const row = "col-span-full grid grid-cols-subgrid items-center";
+  const words = "text-xs text-muted-foreground first-letter:uppercase";
   return (
-    <Card className="gap-0 px-4 py-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-sm font-semibold">{t("common.today")}</span>
-        <Button variant="ghost" size="xs" className="ml-auto" onClick={() => go("gecis")}>
-          {t("todayCard.switching2")}
-        </Button>
-        <Button variant="ghost" size="xs" onClick={() => go("planlama")}>
-          {t("todayCard.planning")}
-        </Button>
-      </div>
-      <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
-        {unplanned && <Panda scene="lookout" size={32} playful />}
-        <span>{summary}</span>
-      </div>
-      <div className="grid gap-1.5 text-xs">
-        <div className="grid grid-cols-[84px_1fr] items-center gap-2">
-          <span className="truncate text-muted-foreground">
-            {t("todayCard.work2")}
+    <QuietSection
+      title={t("common.today")}
+      slot="today"
+      aside={
+        <>
+          <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => go("gecis")}>
+            {t("todayCard.switching2")}
+          </Button>
+          <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => go("planlama")}>
+            {t("todayCard.planning")}
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 @3xl:grid-cols-[7.5rem_minmax(0,1fr)_fit-content(20rem)] @3xl:gap-x-6">
+        <div className={row}>
+          <span className="truncate text-sm tabular-nums" title={t("todayCard.work2")}>
+            {work}
           </span>
-          <div className="relative h-3.5 rounded bg-track">
+          <div className="relative h-1 rounded-full bg-track">
             {intervals.map((i) => (
               <div
                 key={i.start}
                 title={`${clock(i.start)}–${clock(i.end)}`}
-                className="absolute inset-y-0 rounded bg-brand/20"
+                className="absolute inset-y-0 rounded-full bg-meter"
                 style={span(i.start, i.end)}
               />
             ))}
             {nowLine}
           </div>
+          <span data-slot="today-switching" className={cn(words, "col-span-full @3xl:col-span-1 @3xl:truncate @3xl:text-end")}>
+            {switching}
+          </span>
         </div>
         {rows.map(({ account, windows }) => (
-          <div
-            key={account.id}
-            className="grid grid-cols-[84px_1fr] items-center gap-2"
-          >
-            <span className="truncate">{account.name}</span>
-            <div className="relative h-3.5 rounded bg-track">
+          <div key={account.id} className={row}>
+            <span className="truncate text-xs text-muted-foreground" title={account.name}>
+              {account.name}
+            </span>
+            <div className="relative h-1 rounded-full bg-track">
               {windows.map((w) => (
                 <div
                   key={w.start}
                   title={`${clock(w.start)}–${clock(w.end)}`}
-                  className={`absolute inset-y-0.5 rounded ${accountTone(account)}`}
+                  className={`absolute inset-y-0 rounded-full ${accountTone(account)}`}
                   style={span(w.start, w.end)}
                 />
               ))}
@@ -143,24 +138,31 @@ export function TodayCard({
             </div>
           </div>
         ))}
-        <div aria-hidden="true" className="grid grid-cols-[84px_1fr] gap-2">
-          <span />
-          <div className="relative h-3.5 text-2xs tabular-nums text-muted-foreground">
-            {ticks.map(({ hour, at }, index) => (
-              <span
-                key={hour}
-                className={cn(
-                  "absolute top-0",
-                  index === ticks.length - 1 ? "-translate-x-full" : index > 0 && "-translate-x-1/2",
-                )}
-                style={{ left: `${at}%` }}
-              >
-                {hour}
-              </span>
-            ))}
+        {/* The hours, once there are starts to read off them. */}
+        {rows.length > 0 && (
+          <div aria-hidden="true" className={row}>
+            <span />
+            <div className="relative h-4 text-2xs text-muted-foreground tabular-nums">
+              {ticks.map(({ hour, at }, index) => (
+                <span
+                  key={hour}
+                  className={cn("absolute top-0", index === ticks.length - 1 ? "-translate-x-full" : index > 0 && "-translate-x-1/2")}
+                  style={{ left: `${at}%` }}
+                >
+                  {hour}
+                </span>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
+        {/* Off, early start has nothing to say here; its page turns it on. */}
+        {settings.autoStart && (
+          <p data-slot="today-early-start" className={cn("col-span-full flex items-center gap-2", words)}>
+            {unplanned && <Panda scene="lookout" size={32} playful />}
+            <span className="inline-block first-letter:uppercase">{early}</span>
+          </p>
+        )}
       </div>
-    </Card>
+    </QuietSection>
   );
 }

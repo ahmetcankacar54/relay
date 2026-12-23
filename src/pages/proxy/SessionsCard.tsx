@@ -1,7 +1,6 @@
 import { ArrowRight } from "lucide-react";
 import { PageSection } from "@/components/PageSection";
 import { StatusDot } from "@/components/StatusDot";
-import { Card } from "@/components/ui/card";
 import { useI18n } from "@/data/i18n";
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
 import { sessionCacheLine } from "@/lib/proxy-ui";
@@ -19,7 +18,7 @@ export function SessionsCard({ status }: { status: ProxyStatus }) {
       title={t("sessionsCard.sessions")}
       info={t("sessionsCard.aSessionSCacheLivesOn")}
     >
-      <Card padded>
+      <div data-density="reading">
         <ol aria-label={t("sessionsCard.sessions")} className="grid">
           {(status.sessions ?? []).map((session) => {
             const line = sessionCacheLine(session, now, t, locale);
@@ -43,7 +42,7 @@ export function SessionsCard({ status }: { status: ProxyStatus }) {
             );
           })}
         </ol>
-      </Card>
+      </div>
     </PageSection>
   );
 }

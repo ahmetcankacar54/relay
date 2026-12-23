@@ -84,9 +84,37 @@ export function remaining(w?: UsageWindow) {
   return w ? Math.max(0, 100 - w.usedPercent) : undefined;
 }
 /**
- * The account to suggest once the active one passes its switch line (its own, else the warning
- * threshold), ranked like automatic switching (`rate`: the tempo, Pro units per hour; the
- * strategy from Settings → Switching). A target past its own line is never suggested.
+ * The account a switch would move to: the first of those automatic switching may choose, in its
+ * order (`rate`: the tempo, Pro units per hour; the strategy from Settings → Switching). Its
+ * history may follow, its Claude app sign-in is saved, its limits are known, and it is under its
+ * own switch line.
+ */
+export function switchTarget(
+  active: Account | undefined,
+  accounts: Account[],
+  usage: Record<string, AccountUsage>,
+  settings: RelaySettings,
+  now = Date.now(),
+  rate?: number,
+): Account | undefined {
+  if (!active) return;
+  const eligible = accounts.filter(
+    (a) =>
+      a.id !== active.id &&
+      allowedHistoryPair(active, a, settings) &&
+      a.desktop &&
+      (!a.cooldownUntil || Date.parse(a.cooldownUntil) <= now) &&
+      freshUsage(usage[a.id], now) &&
+      (maxUsedPercent(usage[a.id]) ?? 100) < switchAtPercent(a, settings.usageWarningPercent),
+  );
+  return rankContinuationTargets(
+    eligible.map((a) => ({ account: a, usage: usage[a.id] })),
+    { now, rate, strategy: settings.autoSwitchStrategy },
+  )[0]?.account;
+}
+/**
+ * The account to suggest (`switchTarget`) once the active one passes its switch line: its own,
+ * else the warning threshold.
  */
 export function suggestedAccount(
   active: Account | undefined,
@@ -111,17 +139,5 @@ export function suggestedAccount(
     )
   )
     return;
-  const eligible = accounts.filter(
-    (a) =>
-      a.id !== active.id &&
-      allowedHistoryPair(active, a, settings) &&
-      a.desktop &&
-      (!a.cooldownUntil || Date.parse(a.cooldownUntil) <= now) &&
-      freshUsage(usage[a.id], now) &&
-      (maxUsedPercent(usage[a.id]) ?? 100) < switchAtPercent(a, settings.usageWarningPercent),
-  );
-  return rankContinuationTargets(
-    eligible.map((a) => ({ account: a, usage: usage[a.id] })),
-    { now, rate, strategy: settings.autoSwitchStrategy },
-  )[0]?.account;
+  return switchTarget(active, accounts, usage, settings, now, rate);
 }

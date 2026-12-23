@@ -42,8 +42,8 @@ test("reduce motion stops animations and transitions, but spinners keep turning"
 test("dialogs and sheets scroll instead of running off a short window; a status stays one line with its reason in the title", () => {
   assert.match(read("../src/components/ui/dialog.tsx"), /max-h-\[calc\(100dvh-2rem\)\][^"]*overflow-y-auto/);
   assert.match(read("../src/components/ui/sheet.tsx"), /max-h-dvh[^"]*overflow-y-auto/);
-  // The list's status column is a StatusLabel: cut short rather than wrapped, the full reason on hover.
-  assert.match(read("../src/pages/accounts/AccountsTable.tsx"), /<StatusLabel status=\{status\} \/>/);
+  // An account page's status is a StatusLabel: cut short rather than wrapped, the full reason on hover.
+  assert.match(read("../src/pages/accounts/AccountDetail.tsx"), /<StatusLabel status=\{/);
   const label = read("../src/components/StatusLabel.tsx");
   assert.match(label, /title=\{status\.reason \?\? status\.text\}/);
   assert.match(label, /<span className="truncate">\{status\.text\}<\/span>/);
