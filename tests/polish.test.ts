@@ -12,7 +12,7 @@ const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf
 
 test("body text is 16 px; the compact panel ramp keeps every text at 11 px or more", () => {
   const theme = read("../src/styles/theme.css");
-  const [main, compact] = theme.split(':root[data-density="compact"]');
+  const [main, compact] = theme.split('\n[data-density="compact"]');
   assert.match(main, /--text-sm: 1rem;/);
   assert.match(main, /--text-xs: 0\.875rem;/);
   assert.match(compact, /--text-sm: 0\.8125rem;/);

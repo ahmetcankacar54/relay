@@ -485,6 +485,14 @@ async function mountPage(
     });
     await settle();
   };
+  /** Chooses where the new session works, in the menu under the composer. */
+  const choosePlace = async (place: "project" | "copy") => {
+    await click(slot("where-chip"));
+    await click(
+      all("where-option").find((n) => attr(n, "data-where") === place),
+    );
+  };
+  const place = () => attr(slot("where-chip"), "data-where");
   const textarea = () => find(env.rootEl, (n) => n.tagName === "textarea")!;
   const dialog = () => find(env.body, (n) => attr(n, "role") === "dialog");
   return {
@@ -496,6 +504,8 @@ async function mountPage(
     all,
     slot,
     click,
+    choosePlace,
+    place,
     settle,
     dialog,
     methodCalls: (method: string) =>
@@ -580,26 +590,40 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-test("new session: the switch starts off; on, it reads the base and shows it, then Send makes the thread at that commit with the message's name", async () => {
+test("new session: it works in the project's folder at first and names its branch; in a separate copy it reads the base again and shows it, then Send makes the thread at that commit with the message's name", async () => {
+  const inFolder = {
+    commit: "0ddba110ddba110ddba110ddba110ddba110ddba",
+    short: "0ddba11",
+    subject: "Before",
+    branch: "topic/header",
+    folder: "/Users/demo/Relay Worktrees/relay",
+  };
+  let reads = 0;
   const base = deferred<SessionsMethods["worktree.base"]["result"]>();
   const create = deferred<void>();
   const page = await mountPage({
     intercept(method, _params, pass) {
-      if (method === "worktree.base") return base.promise;
+      if (method === "worktree.base")
+        return ++reads === 1
+          ? Promise.resolve({ base: inFolder })
+          : base.promise;
       if (method === "thread.create") return create.promise.then(pass);
       return undefined;
     },
   });
   try {
-    const toggle = page.slot("worktree-switch")!;
-    assert.ok(toggle, "the switch is offered on the desktop");
-    assert.equal(attr(toggle, "aria-checked"), "false");
-    assert.match(textOf(page.slot("worktree-choice")), /Separate working copy/);
-    assert.equal(page.methodCalls("worktree.base").length, 0);
+    assert.equal(page.place(), "project");
+    assert.match(textOf(page.slot("where-chip")), /In the project’s folder/);
+    assert.match(textOf(page.slot("project-branch")), /topic\/header/);
+    assert.equal(page.slot("worktree-base"), undefined);
 
-    await page.click(toggle);
-    assert.equal(attr(page.slot("worktree-switch"), "aria-checked"), "true");
+    await page.choosePlace("copy");
+    assert.equal(page.place(), "copy");
+    assert.match(textOf(page.slot("where-chip")), /In a separate working copy/);
+    assert.equal(page.slot("project-branch"), undefined);
+    // Read again: a copy starts at the commit there is now, never at one read before.
     assert.deepEqual(page.methodCalls("worktree.base"), [
+      { projectId: "demo-project-relay" },
       { projectId: "demo-project-relay" },
     ]);
     assert.equal(
@@ -656,7 +680,7 @@ test("new session: the switch starts off; on, it reads the base and shows it, th
   }
 });
 
-test("new session: a refused base says the engine's sentence in the page's words, and Send stays disabled until the switch is off", async () => {
+test("new session: a refused base says the engine's sentence in the page's words, and Send stays disabled until it works in the folder", async () => {
   const page = await mountPage({
     intercept(method) {
       if (method === "worktree.base") {
@@ -671,7 +695,10 @@ test("new session: a refused base says the engine's sentence in the page's words
     await page.type("Fix the header");
     await page.settle();
     assert.equal(attr(page.send(), "disabled"), undefined);
-    await page.click(page.slot("worktree-switch"));
+    // The folder's branch is not known then, and nothing is said about it.
+    assert.equal(page.slot("project-branch"), undefined);
+    assert.equal(page.slot("worktree-refused"), undefined);
+    await page.choosePlace("copy");
     const refused = page.slot("worktree-refused")!;
     assert.equal(attr(refused, "role"), "alert");
     assert.equal(
@@ -684,9 +711,9 @@ test("new session: a refused base says the engine's sentence in the page's words
     const again = page.slot("worktree-check-again")!;
     assert.equal(attr(again, "aria-label"), "Check again");
     await page.click(again);
-    assert.equal(page.methodCalls("worktree.base").length, 2);
-    // Off: Send is back, and no copy is asked for.
-    await page.click(page.slot("worktree-switch"));
+    assert.equal(page.methodCalls("worktree.base").length, 3);
+    // In the folder: Send is back, and no copy is asked for.
+    await page.choosePlace("project");
     assert.equal(page.slot("worktree-base"), undefined);
     assert.equal(attr(page.send(), "disabled"), undefined);
     await page.enter();
@@ -712,7 +739,7 @@ test("new session: a refused create shows in the action error banner and the dra
     },
   });
   try {
-    await page.click(page.slot("worktree-switch"));
+    await page.choosePlace("copy");
     await page.type("Fix the header");
     await page.settle();
     await page.enter();
@@ -731,18 +758,18 @@ test("new session: a refused create shows in the action error banner and the dra
   }
 });
 
-test("new session: a project whose switch was left on opens with it on and reads its base; turned off, it is remembered off", async () => {
+test("new session: a project whose last one worked in a copy opens so and reads its base; the folder chosen, that is remembered", async () => {
   const page = await mountPage({
     remembered: { agent: "codex", worktree: true },
   });
   try {
-    assert.equal(attr(page.slot("worktree-switch"), "aria-checked"), "true");
+    assert.equal(page.place(), "copy");
     assert.deepEqual(page.methodCalls("worktree.base"), [
       { projectId: "demo-project-relay" },
     ]);
     assert.equal(attr(page.slot("worktree-base"), "data-status"), "ready");
     assert.match(textOf(page.slot("worktree-commit")), /4f9c2e1/);
-    await page.click(page.slot("worktree-switch"));
+    await page.choosePlace("project");
     const saved = JSON.parse(
       page.storage.getItem(PROJECT_DEFAULTS_STORAGE_KEY)!,
     ) as Record<string, Record<string, unknown>>;
@@ -1276,10 +1303,10 @@ test("the palette opens the working copy's folder by the thread's id", async () 
   }
 });
 
-test("a device page offers neither the switch nor deleting a copy, and shows the chip only", async () => {
+test("a device page offers neither the choice of place nor deleting a copy, and shows the chip only", async () => {
   const page = await mountPage({ desktop: false });
   try {
-    assert.equal(page.slot("worktree-switch"), undefined);
+    assert.equal(page.slot("where-chip"), undefined);
     assert.equal(page.slot("worktree-choice"), undefined);
     assert.equal(page.slot("worktree-making"), undefined);
     await page.openThread(DEMO_WORKTREE_THREAD);

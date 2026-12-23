@@ -1,33 +1,23 @@
 import type { ReactNode, RefObject } from "react";
-import { AlertCircle, Folder } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import type { Agent, AgentInfo, Project } from "../../../shared/sessions";
 import { Banner } from "@/components/Banner";
 import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectSeparator,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useI18n } from "@/data/i18n";
-import { strictStyles } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import { modelsCacheKey, type ModelsCacheEntry } from "../store";
 import { AccessPicker } from "./AccessPicker";
+import { AccountUsageChip } from "./AccountChip";
 import { AccountPicker } from "./AccountPicker";
 import { Composer, type ComposerAttach } from "./Composer";
-import { EffortPicker } from "./EffortPicker";
 import { EmptyState } from "./EmptyState";
-import { ModelPicker } from "./ModelPicker";
+import { ModelMenu } from "./ModelMenu";
+import { NewSessionHeading } from "./NewSessionHeading";
 import type { ComposerOptionsState } from "./useComposerOptions";
 import type { NewSessionWorktree } from "./useNewSessionWorktree";
 import type { ThreadDraftState } from "./useThreadDraft";
-import { NewSessionWorktreeChoice, WorktreeMaking } from "./WorktreeParts";
-
-const ADD_PROJECT_VALUE = "__add_project__";
+import { NewSessionWhere, WorktreeMaking } from "./WorktreeParts";
 
 export interface NewSessionViewProps {
   sharedOverlays: ReactNode;
@@ -102,6 +92,7 @@ export function NewSessionView({
     newSelectedAccount,
     newModelState,
     requestNewSessionModels,
+    handleSelectNewAgent,
     handleSelectNewModel,
     handleSelectNewEffort,
     handleSelectNewAccess,
@@ -140,9 +131,20 @@ export function NewSessionView({
 
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-6 min-[720px]:px-6">
         <div className="flex w-full max-w-[760px] flex-col gap-4">
-          <h2 className="text-center text-xl font-semibold text-foreground">
-            {t("sessions.newSessionHeading")}
-          </h2>
+          {projects.length > 0 ? (
+            <NewSessionHeading
+              projects={projects}
+              projectId={effectiveProjectId}
+              disabled={creating}
+              canPickFolder={canPickFolder}
+              onSelectProject={onSelectProject}
+              onAddProject={onAddProject}
+            />
+          ) : (
+            <h2 className="text-center text-xl font-semibold text-foreground">
+              {t("sessions.newSessionHeading")}
+            </h2>
+          )}
 
           {actionError && (
             <div key={actionError.id} data-slot="action-error-banner">
@@ -192,109 +194,6 @@ export function NewSessionView({
             </EmptyState>
           ) : (
             <>
-              <div className="flex items-center justify-center gap-2">
-                <label
-                  htmlFor="sessions-new-project"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  {t("sessions.project")}
-                </label>
-                {strictStyles() ? (
-                  // Radix's select adds a `<style>` element, which the phone page's policy
-                  // refuses: there the phone's own picker chooses the project.
-                  <select
-                    id="sessions-new-project"
-                    data-slot="project-select"
-                    value={effectiveProjectId}
-                    disabled={creating || projects.length === 0}
-                    onChange={(event) => {
-                      if (event.target.value === ADD_PROJECT_VALUE) {
-                        onAddProject();
-                        return;
-                      }
-                      onSelectProject(event.target.value);
-                    }}
-                    className="h-8 max-w-full min-w-44 truncate rounded-sm border border-input bg-control px-2.5 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-transparent"
-                  >
-                    {!effectiveProjectId && (
-                      <option value="" disabled>
-                        {t("sessions.chooseProject")}
-                      </option>
-                    )}
-                    {projects.map((proj) => (
-                      <option
-                        key={proj.id}
-                        value={proj.id}
-                        disabled={proj.missing}
-                      >
-                        {proj.missing
-                          ? `${proj.name} · ${t("sessions.folderGone")}`
-                          : proj.name}
-                      </option>
-                    ))}
-                    {canPickFolder && (
-                      <option value={ADD_PROJECT_VALUE}>
-                        {t("sessions.addProjectOption")}
-                      </option>
-                    )}
-                  </select>
-                ) : (
-                  <Select
-                    value={effectiveProjectId}
-                    disabled={creating || projects.length === 0}
-                    onValueChange={(nextValue) => {
-                      if (nextValue === ADD_PROJECT_VALUE) {
-                        onAddProject();
-                        return;
-                      }
-                      onSelectProject(nextValue);
-                    }}
-                  >
-                    <SelectTrigger
-                      id="sessions-new-project"
-                      size="sm"
-                      aria-label={t("sessions.project")}
-                      data-slot="project-select"
-                      className="w-auto min-w-44 max-w-full"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <Folder
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0 text-muted-foreground"
-                        />
-                        <SelectValue
-                          placeholder={t("sessions.chooseProject")}
-                        />
-                      </span>
-                    </SelectTrigger>
-                    <SelectContent position="popper">
-                      {projects.map((proj) => (
-                        <SelectItem
-                          key={proj.id}
-                          value={proj.id}
-                          disabled={proj.missing}
-                        >
-                          {proj.name}
-                          {proj.missing && (
-                            <span className="text-xs text-muted-foreground">
-                              {t("sessions.folderGone")}
-                            </span>
-                          )}
-                        </SelectItem>
-                      ))}
-                      {canPickFolder && (
-                        <>
-                          <SelectSeparator />
-                          <SelectItem value={ADD_PROJECT_VALUE}>
-                            {t("sessions.addProjectOption")}
-                          </SelectItem>
-                        </>
-                      )}
-                    </SelectContent>
-                  </Select>
-                )}
-              </div>
-
               {project?.missing && (
                 <p
                   role="status"
@@ -303,14 +202,6 @@ export function NewSessionView({
                 >
                   {t("sessions.folderGoneHint", { path: project.path })}
                 </p>
-              )}
-
-              {showWorktree && worktree && (
-                <NewSessionWorktreeChoice
-                  worktree={worktree}
-                  disabled={creating}
-                  homeDir={homeDir}
-                />
               )}
 
               <Composer
@@ -323,13 +214,15 @@ export function NewSessionView({
                 textareaRef={activeComposerRef}
                 error={draftState.composerError}
                 attach={attach}
+                compact={!isNarrow}
                 chips={
                   chosenAgentInfo ? (
                     <>
-                      <ModelPicker
+                      <ModelMenu
                         agents={agents}
                         selectedAgent={chosenAgentInfo.agent}
                         selectedModelId={newOptions.model}
+                        modelState={newModelState}
                         allowAgentSwitch={true}
                         isNarrow={isNarrow}
                         disabled={creating}
@@ -338,20 +231,11 @@ export function NewSessionView({
                             modelsCacheKey(agent, newAccountFor(agent)?.id)
                           ]
                         }
-                        accountNameFor={(agent) => newAccountFor(agent)?.name}
                         onRequestModels={requestNewSessionModels}
-                        onSelect={handleSelectNewModel}
+                        onSelectAgent={handleSelectNewAgent}
+                        onSelectModel={handleSelectNewModel}
+                        onSelectEffort={handleSelectNewEffort}
                       />
-
-                      {newModelState.showEffortChip && (
-                        <EffortPicker
-                          efforts={newModelState.availableEfforts}
-                          value={newModelState.effectiveEffort}
-                          isNarrow={isNarrow}
-                          disabled={creating}
-                          onSelect={handleSelectNewEffort}
-                        />
-                      )}
 
                       {effectiveNewAccess && (
                         <AccessPicker
@@ -369,7 +253,12 @@ export function NewSessionView({
                         />
                       )}
 
-                      {chosenAgentInfo.capabilities.accounts && (
+                      {!chosenAgentInfo.capabilities.accounts ? (
+                        <AccountUsageChip
+                          thread={{ agent: chosenAgentInfo.agent }}
+                          isNarrow={isNarrow}
+                        />
+                      ) : (
                         <AccountPicker
                           entry={newAccountsEntry}
                           selectedAccountId={newSelectedAccount?.id}
@@ -390,6 +279,14 @@ export function NewSessionView({
                   ) : null
                 }
               />
+              {showWorktree && worktree && (
+                <NewSessionWhere
+                  worktree={worktree}
+                  disabled={creating}
+                  isNarrow={isNarrow}
+                  homeDir={homeDir}
+                />
+              )}
               {showWorktree && <WorktreeMaking making={makingWorktree} />}
             </>
           )}

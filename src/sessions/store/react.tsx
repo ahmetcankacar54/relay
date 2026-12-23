@@ -59,6 +59,11 @@ export function useSessionsStore(): SessionsStore {
   return store;
 }
 
+/** The desktop's platform as its client knows it; undefined on a phone and in the preview. */
+export function usePlatform(): string | undefined {
+  return useContext(SessionsStoreContext)?.client.platform;
+}
+
 export function useSessions<T>(selector: (state: SessionsState) => T): T {
   const store = useSessionsStore();
   return useSyncExternalStore(

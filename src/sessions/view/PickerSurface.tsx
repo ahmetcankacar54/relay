@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import {
   Popover,
   PopoverContent,
@@ -13,8 +13,12 @@ import {
 } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 
+/**
+ * Under the pointer and while its menu is open a chip is tinted, which shows on any ground in both
+ * themes (dark's `accent` is the composer's own colour).
+ */
 export const pickerChipClass =
-  "inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-sm border border-transparent bg-secondary px-2 text-xs font-medium text-foreground transition-colors outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50";
+  "inline-flex h-7 max-w-[280px] shrink-0 items-center gap-1.5 rounded-sm border border-transparent px-2 text-xs font-medium text-foreground transition-colors outline-none hover:bg-foreground/8 in-data-[density=compact]:text-sm focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-expanded:bg-foreground/8";
 
 export interface PickerSurfaceProps {
   open: boolean;
@@ -22,8 +26,13 @@ export interface PickerSurfaceProps {
   onCloseAutoFocus?: (event: Event) => void;
   isNarrow: boolean;
   title: string;
+  /** When a choice made here counts ("from your next message"): always said to screen readers. */
   appliesNote: string;
+  /** Written under the menu too: while the agent works, when the choice does not count at once. */
+  noteShown?: boolean;
   slot: string;
+  /** Which end of the chip the menu lines up with. */
+  align?: "start" | "end";
   trigger: ReactNode;
   popoverClassName?: string;
   sheetClassName?: string;
@@ -31,8 +40,8 @@ export interface PickerSurfaceProps {
 }
 
 /**
- * Shared responsive picker container: opens as a `Popover` anchored to the chip
- * on wide windows (>= 720 px) and as a bottom `Sheet` on narrow windows (< 720 px).
+ * Shared responsive picker container: opens as a compact `Popover` anchored to the chip on wide
+ * windows (>= 720 px) and as a bottom `Sheet` on narrow windows (< 720 px).
  */
 export function PickerSurface({
   open,
@@ -41,12 +50,15 @@ export function PickerSurface({
   isNarrow,
   title,
   appliesNote,
+  noteShown = false,
   slot,
+  align = "start",
   trigger,
   popoverClassName,
   sheetClassName,
   children,
 }: PickerSurfaceProps) {
+  const noteId = useId();
   if (isNarrow) {
     return (
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -68,12 +80,14 @@ export function PickerSurface({
             </SheetDescription>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
-          <div
-            data-slot="picker-applies-note"
-            className="shrink-0 border-t border-border px-4 py-2 text-2xs text-muted-foreground"
-          >
-            {appliesNote}
-          </div>
+          {noteShown && (
+            <div
+              data-slot="picker-applies-note"
+              className="shrink-0 border-t border-border px-4 py-2 text-2xs text-muted-foreground"
+            >
+              {appliesNote}
+            </div>
+          )}
         </SheetContent>
       </Sheet>
     );
@@ -86,13 +100,15 @@ export function PickerSurface({
           the note under it stays. */}
       <PopoverContent
         side="top"
-        align="start"
+        align={align}
         sideOffset={6}
         collisionPadding={8}
         onCloseAutoFocus={onCloseAutoFocus}
         aria-label={title}
+        aria-describedby={noteId}
         data-picker={slot}
         data-picker-mode="popover"
+        data-density="compact"
         className={cn(
           "flex max-h-[var(--radix-popover-content-available-height)] flex-col overflow-hidden p-0",
           popoverClassName,
@@ -100,8 +116,12 @@ export function PickerSurface({
       >
         <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
         <div
+          id={noteId}
           data-slot="picker-applies-note"
-          className="shrink-0 border-t border-border px-3 py-2 text-2xs text-muted-foreground"
+          className={cn(
+            "shrink-0 border-t border-border px-3 py-1.5 text-2xs text-muted-foreground",
+            !noteShown && "sr-only",
+          )}
         >
           {appliesNote}
         </div>

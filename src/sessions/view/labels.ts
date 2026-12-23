@@ -87,7 +87,8 @@ export function accessOfferNote(
   offer: AccessOffer,
   t: T,
 ): string {
-  const note = accessModeNote(agent, offer.mode, t);
+  // The note is a whole sentence: before the dot that joins the two, its full stop goes.
+  const note = accessModeNote(agent, offer.mode, t)?.replace(/[.。]$/u, "");
   const enforcer = enforcerNote(offer.by, t);
   return note ? `${note} · ${enforcer}` : enforcer;
 }

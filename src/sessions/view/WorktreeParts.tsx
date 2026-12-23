@@ -1,15 +1,17 @@
-// A session's working copy on the page (R4f): the "Separate working copy" switch of the new
-// session view with where the copy would start, the line that says the copy is being made, the
-// composer's line once the copy was deleted, and the thread header's chip.
+// Where a session works, on the page (R4f): the new session's choice between the project's folder
+// and a separate working copy, with where the copy would start, the line that says the copy is
+// being made, the composer's line once the copy was deleted, and the thread header's chip.
 
-import { GitBranch, Info, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { ChevronDown, Folder, GitBranch, Info, RefreshCw } from "lucide-react";
 import type { ThreadWorktree } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import { formatDisplayPath } from "../lib/paths";
+import { MenuOption, useMenuRows } from "./MenuParts";
+import { PickerSurface, pickerChipClass } from "./PickerSurface";
 import { SessionSpinner } from "./StateMark";
 import type { NewSessionWorktree } from "./useNewSessionWorktree";
 
@@ -20,56 +22,122 @@ export function worktreeFolderText(path: string, homeDir?: string): string {
     .display;
 }
 
-const SWITCH_ID = "sessions-new-worktree";
 const BASE_ID = "sessions-new-worktree-base";
 
 /**
- * "Separate working copy" under the project row: off at first, remembered per project. On, it
- * says where the copy would start (the branch, the short commit and the subject) and where it is
- * made, or the engine's refusal; "Check again" reads it once more.
+ * Where a new session works, small under the composer: in the project's folder (with its branch,
+ * when it has one), or in a separate working copy, remembered per project. For a copy it says
+ * where that would start (the branch, the short commit and the subject) and where it is made, or
+ * the engine's refusal; "Check again" reads it once more.
  */
-export function NewSessionWorktreeChoice({
+export function NewSessionWhere({
   worktree,
   disabled = false,
+  isNarrow,
   homeDir,
 }: {
   worktree: NewSessionWorktree;
   disabled?: boolean;
+  isNarrow: boolean;
   homeDir?: string;
 }) {
   const { t, language } = useI18n();
-  const { on, read } = worktree;
+  const [open, setOpen] = useState(false);
+  const { on, read, branch } = worktree;
   const reading = read?.status === "reading";
+  const places = [
+    { copy: false, label: t("sessions.where.project"), Icon: Folder },
+    { copy: true, label: t("sessions.where.copy"), Icon: GitBranch },
+  ];
+  const here = places[on ? 1 : 0];
+  const keys = useMenuRows(places.length);
   return (
     <div
       data-slot="worktree-choice"
-      className="flex w-full min-w-0 flex-col items-center gap-1.5"
+      data-density={isNarrow ? undefined : "compact"}
+      // As tall as with a copy chosen, so the composer above does not move.
+      className="-mt-2 flex min-h-19 w-full min-w-0 flex-col items-start gap-1 px-1"
     >
-      <div className="flex items-center justify-center gap-2">
-        <Switch
-          id={SWITCH_ID}
-          size="sm"
-          data-slot="worktree-switch"
-          checked={on}
-          disabled={disabled}
-          aria-describedby={on ? BASE_ID : undefined}
-          onCheckedChange={(next) => worktree.setOn(next)}
-        />
-        <label
-          htmlFor={SWITCH_ID}
-          className="text-xs font-medium text-muted-foreground"
+      <div className="flex max-w-full min-w-0 items-center gap-1">
+        <PickerSurface
+          open={open}
+          onOpenChange={setOpen}
+          isNarrow={isNarrow}
+          title={t("sessions.where.title")}
+          appliesNote={t("sessions.where.note")}
+          slot="where-picker"
+          popoverClassName="w-[248px]"
+          trigger={
+            <button
+              type="button"
+              disabled={disabled}
+              data-slot="where-chip"
+              data-where={on ? "copy" : "project"}
+              aria-label={`${t("sessions.where.title")}: ${here.label}`}
+              aria-describedby={on ? BASE_ID : undefined}
+              className={cn(
+                pickerChipClass,
+                "font-normal text-muted-foreground in-data-[density=compact]:text-2xs",
+              )}
+            >
+              <here.Icon aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">{here.label}</span>
+              <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+            </button>
+          }
         >
-          {t("sessions.worktree.switch")}
-        </label>
+          <div
+            role="listbox"
+            aria-label={t("sessions.where.title")}
+            className="p-1"
+          >
+            {places.map(({ copy, label, Icon }, index) => (
+              <MenuOption
+                key={label}
+                ref={keys.ref(index)}
+                label={label}
+                icon={
+                  <Icon
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                }
+                selected={copy === on}
+                roomy={isNarrow}
+                tabIndex={copy === on ? 0 : -1}
+                data-slot="where-option"
+                data-where={copy ? "copy" : "project"}
+                onClick={() => {
+                  worktree.setOn(copy);
+                  setOpen(false);
+                }}
+                onKeyDown={(event) => keys.onKeyDown(event, index)}
+              />
+            ))}
+          </div>
+        </PickerSurface>
+        {!on && branch && (
+          <span
+            data-slot="project-branch"
+            title={`${t("sessions.worktree.branch")}: ${branch}`}
+            className="flex min-w-0 items-center gap-1.5 px-1 text-2xs text-muted-foreground"
+          >
+            <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="sr-only">{t("sessions.worktree.branch")} </span>
+            <span translate="no" className="truncate">
+              {branch}
+            </span>
+          </span>
+        )}
       </div>
       {on && read && (
         <div
           id={BASE_ID}
           data-slot="worktree-base"
           data-status={read.status}
-          className="flex w-full min-w-0 flex-col items-center gap-0.5 text-xs"
+          className="flex w-full min-w-0 flex-col items-start gap-0.5 px-2 text-2xs"
         >
-          <div className="flex w-full min-w-0 items-center justify-center gap-1">
+          <div className="flex w-full min-w-0 items-center gap-1">
             {read.status === "reading" ? (
               <p
                 role="status"
@@ -85,7 +153,7 @@ export function NewSessionWorktreeChoice({
               <p
                 role="alert"
                 data-slot="worktree-refused"
-                className="min-w-0 break-words text-center text-crit"
+                className="min-w-0 break-words text-crit"
               >
                 {engineText(read.message, t, language)}
               </p>
@@ -154,7 +222,7 @@ export function NewSessionWorktreeChoice({
           {read.status === "ready" && (
             <p
               data-slot="worktree-made-in"
-              className="min-w-0 text-center break-words text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+              className="min-w-0 break-words text-2xs text-muted-foreground [overflow-wrap:anywhere]"
             >
               {t("sessions.worktree.madeIn", {
                 folder: worktreeFolderText(read.base.folder, homeDir),

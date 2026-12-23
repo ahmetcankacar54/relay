@@ -554,7 +554,6 @@ export function ThreadView({
         thread={thread}
         agents={agents}
         models={models}
-        accounts={accounts}
         isNarrow={isNarrow}
         running={running}
         hasWaitingApproval={hasWaitingApproval}

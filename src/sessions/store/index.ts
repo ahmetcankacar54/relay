@@ -33,4 +33,9 @@ export {
   type ImageCache,
   type MessageImage,
 } from "./images";
-export { SessionsProvider, useSessions, useSessionsStore } from "./react";
+export {
+  SessionsProvider,
+  useSessions,
+  useSessionsStore,
+  usePlatform,
+} from "./react";

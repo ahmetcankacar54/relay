@@ -687,129 +687,25 @@ for (const viewport of [
   { width: 1280, height: 800 },
   { width: 390, height: 844 },
 ]) {
-  test(`sessions limits: the row at the foot of the list, the popover with four entries and the composer line at 86 % fit at ${viewport.width} px`, async ({
+  test(`sessions limits: the account chip says how full the session's account is, its menu shows the limits, and with the composer line at 86 % all of it fits at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
     await open(page, "#/oturumlar", "Sessions");
     const window = { x: 0, y: 0, ...viewport };
     const narrow = viewport.width < 720;
-    if (narrow) {
-      await page.getByRole("button", { name: "Open sessions list" }).click();
-    }
+    const composer = page.locator('[data-slot="composer"]');
+    const chip = composer.locator('[data-slot="account-chip"]');
+    const surface = page.locator('[data-picker="account-limits"]');
+    const block = surface.locator('[data-slot="limits-block"]');
 
-    // The row: "Limits" and a ring per entry in use, at the foot of the list, nothing cut off.
-    const list = page.locator('[data-slot="thread-list"]');
-    const row = list.locator('[data-slot="limits-row"]');
-    await expect(row).toBeVisible();
-    await expect(row).toContainText("Limits");
-    const rings = row.locator('[data-slot="limits-ring"]');
-    await expect(rings).toHaveCount(4);
-    expect(
-      await rings.evaluateAll((els) =>
-        els.map((el) => el.getAttribute("title")),
-      ),
-    ).toEqual([
-      "Claude · Personal: 5-hour period 86% used",
-      "Claude · Work: Sign-in ended",
-      "Codex · Plus: Weekly period 58% used",
-      "Antigravity: Gemini Pro 72% used · Usage data is out of date",
-    ]);
-    // Read once the list stands still: on a narrow window it is a drawer that slides in.
-    const listBox = await settledBox(list);
-    expect(listBox).not.toBeNull();
-    const rowBox = await settledBox(row);
-    expect(inside(rowBox, listBox!)).toBe(true);
-    expect(inside(rowBox, window)).toBe(true);
-    for (const ring of await rings.all()) {
-      expect(inside(await ring.boundingBox(), rowBox!)).toBe(true);
-    }
-    // The list above it still scrolls: with more than fits, its last line can be reached and the
-    // row stays where it is.
-    const scrolled = await list.evaluate(async (nav) => {
-      const scroller = nav.querySelector<HTMLElement>(".overflow-y-auto")!;
-      const filler = document.createElement("div");
-      filler.style.height = "2000px";
-      const last = document.createElement("div");
-      last.textContent = "last";
-      last.style.height = "20px";
-      scroller.append(filler, last);
-      scroller.scrollTop = scroller.scrollHeight;
-      await new Promise((resolve) =>
-        requestAnimationFrame(() => resolve(null)),
-      );
-      const box = scroller.getBoundingClientRect();
-      const end = last.getBoundingClientRect();
-      const foot = nav
-        .querySelector('[data-slot="limits-foot"]')!
-        .getBoundingClientRect();
-      const result = {
-        scrolls: scroller.scrollHeight > scroller.clientHeight,
-        lastInside: end.top >= box.top - 1 && end.bottom <= box.bottom + 1,
-        footBelow: foot.top >= box.bottom - 1,
-        footInList: foot.bottom <= nav.getBoundingClientRect().bottom + 1,
-      };
-      filler.remove();
-      last.remove();
-      return result;
-    });
-    expect(scrolled).toEqual({
-      scrolls: true,
-      lastInside: true,
-      footBelow: true,
-      footInList: true,
-    });
-
-    // A click opens every entry: a popover beside the list, a bottom sheet below 720 px.
-    await row.click();
-    const surface = page.locator('[data-slot="limits-surface"]');
-    await expect(surface).toBeVisible();
-    await expect(surface).toHaveAttribute(
-      "data-mode",
-      narrow ? "sheet" : "popover",
-    );
-    const blocks = surface.locator('[data-slot="limits-block"]');
-    await expect(blocks).toHaveCount(4);
-    const surfaceBox = await settledBox(surface);
-    expect(inside(surfaceBox, window)).toBe(true);
-    const scroller = surface.locator('[data-slot="limits-scroller"]');
-    await scroller.evaluate(async (el) => {
-      el.scrollTop = el.scrollHeight;
-      await new Promise((resolve) =>
-        requestAnimationFrame(() => resolve(null)),
-      );
-    });
-    expect(await insideScroller(blocks.last(), scroller)).toBe(true);
-    await expect(blocks.last()).toContainText("Antigravity");
-    await expect(blocks.last()).toContainText("Signed in to the CLI");
-    await expect(blocks.last()).toContainText("Usage data is out of date");
-    // Each block's lines stay in their box, a long one truncated rather than spilling sideways.
-    expect(
-      await scroller.evaluate((el) => el.scrollWidth - el.clientWidth),
-    ).toBeLessThanOrEqual(1);
-    await expectNothingCut(surface, "limits popover");
-    const serious = await seriousViolations(page);
-    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
-    await page.keyboard.press("Escape");
-    await expect(surface).toHaveCount(0);
-    await expect(row).toBeFocused();
-    expect(await pageScrollsSideways(page)).toBe(false);
-
-    // The thread on the account near its limit: one slim line above the chips, Send in view.
-    if (narrow) {
-      // The drawer stays open after the sheet closes.
-      await expect(row).toBeVisible();
-    }
-    await page
-      .getByRole("link", { name: /Add sessions client and store/ })
-      .click();
+    // The session on the account near its limit: one slim line above the chips, Send in view.
+    await openThread(page, /Add sessions client and store/);
     const line = page.locator('[data-slot="composer-limit-line"]');
-    await expect(line).toBeVisible();
     await expect(line).toHaveAttribute("data-tone", "warn");
     await expect(line).toContainText(
       /^5-hour period: 86% used · Renews at \d{2}:\d{2}$/,
     );
-    const composer = page.locator('[data-slot="composer"]');
     const composerBox = await composer.boundingBox();
     expect(inside(composerBox, window)).toBe(true);
     const lineBox = await line.boundingBox();
@@ -821,110 +717,103 @@ for (const viewport of [
     const send = page.locator('[data-slot="composer-send"]');
     expect(inside(await send.boundingBox(), window)).toBe(true);
     expect(inside(await send.boundingBox(), composerBox!)).toBe(true);
+
+    // The chip, and the menu it opens: a popover above it, a bottom sheet below 720 px.
+    await expect(chip).toHaveAccessibleName("Account: Personal 86%");
+    await expect(chip).toHaveAttribute(
+      "title",
+      "Claude · Personal: 5-hour period 86% used",
+    );
+    await chip.click();
+    await expect(surface).toHaveAttribute(
+      "data-picker-mode",
+      narrow ? "sheet" : "popover",
+    );
+    await expect(block).toHaveCount(1);
+    await expect(block).toContainText("86%");
+    await expect(surface).toContainText(
+      "A session keeps the account it starts with.",
+    );
+    expect(inside(await settledBox(surface), window)).toBe(true);
+    await expectNothingCut(surface, "account limits");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(surface).toHaveCount(0);
+    await expect(chip).toBeFocused();
     expect(await pageScrollsSideways(page)).toBe(false);
 
-    // The last message hit a limit: the line says so in place of the percentage; Send stays.
-    const textarea = composer.locator("textarea");
-    await textarea.fill("limit hit");
-    await textarea.press("Enter");
+    // The last message hit a limit: the line, the chip and the menu say so; Send stays.
+    await sendMessage(page, "limit hit");
     await expect(line).toHaveAttribute("data-tone", "hit");
     await expect(line).toContainText(
       /^The last message hit a limit · Renews at \d{2}:\d{2}$/,
     );
     expect(inside(await line.boundingBox(), composerBox!)).toBe(true);
     expect(inside(await send.boundingBox(), window)).toBe(true);
-
-    // Twelve more accounts that no session runs on: the popover still lists the four in use, with
-    // one line (and its button) pointing to Accounts for the rest, all reachable.
-    await textarea.fill("limit stress");
-    await textarea.press("Enter");
-    await expect(
-      page
-        .locator('[data-slot="user-message"]')
-        .filter({ hasText: "limit stress" }),
-    ).toHaveCount(1);
-    if (narrow) {
-      await page.getByRole("button", { name: "Open sessions list" }).click();
-    }
-    await expect(rings).toHaveCount(4);
-    await expect(rings.first()).toHaveAttribute("data-state", "full");
-    await row.click();
-    await expect(surface).toBeVisible();
-    await expect(blocks).toHaveCount(4);
-    await expect(blocks.first()).toHaveAttribute("data-hit", "");
-    const others = surface.locator('[data-slot="limits-others"]');
-    await expect(others).toContainText(
-      "The limits of your other accounts are on the Accounts page.",
-    );
-    await scroller.evaluate(async (el) => {
-      el.scrollTop = el.scrollHeight;
-      await new Promise((resolve) =>
-        requestAnimationFrame(() => resolve(null)),
-      );
-    });
-    expect(await insideScroller(others, scroller)).toBe(true);
-    expect(inside(await settledBox(surface), window)).toBe(true);
+    await expect(chip).toHaveAccessibleName("Account: Personal Full");
+    await chip.click();
+    await expect(block).toHaveAttribute("data-hit", "");
     const seriousWithHit = await seriousViolations(page);
     expect(seriousWithHit, JSON.stringify(seriousWithHit, null, 2)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(surface).toHaveCount(0);
+
+    // An agent with its CLI's own sign-in: that account, and an old reading says it is old.
+    await openThread(page, /Choose cache backend/);
+    await expect(chip).toHaveAccessibleName("Account: Plus 58%");
+    await openThread(page, /Scan workspace diagnostics/);
+    // Which of its pools the session draws from is not known: a ring, and no figure.
+    await expect(chip).toHaveAccessibleName("Account: Antigravity");
+    await expect(chip).toHaveAttribute(
+      "title",
+      "Antigravity: Gemini Pro 72% used · Usage data is out of date",
+    );
+    await chip.click();
+    await expect(block).toContainText("Signed in to the CLI");
+    await expect(block).toContainText("Usage data is out of date");
+    expect(inside(await settledBox(surface), window)).toBe(true);
+    await expectNothingCut(surface, "the CLI's limits");
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions limits: an entry the engine says is gone loses its figures in the open popover and the row, and the composer's line goes, at once at ${viewport.width} px`, async ({
+  test(`sessions limits: an entry the engine says is gone loses its figures in the open menu and the chip, and the composer's line goes, at once at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
     await open(page, "#/oturumlar", "Sessions");
     const window = { x: 0, y: 0, ...viewport };
-    const narrow = viewport.width < 720;
     await openThread(page, /Add sessions client and store/);
     const line = page.locator('[data-slot="composer-limit-line"]');
     await expect(line).toBeVisible();
 
-    // The removal comes a little later, while the popover is open.
+    // The removal comes a little later, while the menu is open.
     await sendMessage(page, "pause 1500\nlimit gone");
-    if (narrow) {
-      await page.getByRole("button", { name: "Open sessions list" }).click();
-    }
-    const row = page.locator(
-      '[data-slot="thread-list"] [data-slot="limits-row"]',
-    );
-    const rings = row.locator('[data-slot="limits-ring"]');
-    await expect(rings).toHaveCount(4);
-    await row.click();
-    const surface = page.locator('[data-slot="limits-surface"]');
-    await expect(surface).toBeVisible();
-    const blocks = surface.locator('[data-slot="limits-block"]');
-    await expect(blocks).toHaveCount(4);
-    const personal = blocks.filter({ hasText: "Personal" });
-    await expect(personal).toContainText("86%");
+    const chip = page.locator('[data-slot="account-chip"]');
+    await chip.click();
+    const surface = page.locator('[data-picker="account-limits"]');
+    const block = surface.locator('[data-slot="limits-block"]');
+    await expect(block).toContainText("86%");
 
-    // Gone: in the popover, still open, the account a session runs on keeps its place with no
-    // figures (as any account in use whose entry the engine has not sent); the row says the same.
-    await expect(personal).toContainText(
+    // Gone: in the menu, still open, the account has no figures (as any whose entry the engine has
+    // not sent); the chip says the same.
+    await expect(block).toContainText(
       "Not known yet. It fills in after the first message.",
       { timeout: 10_000 },
     );
-    await expect(personal).not.toContainText("86%");
-    await expect(surface).toBeVisible();
-    await expect(blocks).toHaveCount(4);
-    expect(
-      await rings.evaluateAll((els) =>
-        els.map((el) => el.getAttribute("title")),
-      ),
-    ).toEqual([
-      "Claude · Work: Sign-in ended",
+    await expect(block).not.toContainText("86%");
+    await expect(chip).toHaveAttribute(
+      "title",
       "Claude · Personal: Not known yet",
-      "Codex · Plus: Weekly period 58% used",
-      "Antigravity: Gemini Pro 72% used · Usage data is out of date",
-    ]);
+    );
     expect(inside(await settledBox(surface), window)).toBe(true);
-    await expectNothingCut(surface, "limits popover after a removal");
+    await expectNothingCut(surface, "account limits after a removal");
     await page.keyboard.press("Escape");
     await expect(surface).toHaveCount(0);
+    await expect(chip).toHaveAccessibleName("Account: Personal");
 
     // The entry went with its account, which `accounts.get` no longer names: the thread's composer
     // says the account was removed from Relay instead of figures it can no longer have.
-    if (narrow) await page.keyboard.press("Escape");
     await expect(line).toHaveAttribute("data-tone", "removed");
     await expect(line).toHaveText("This account was removed from Relay.");
     expect(inside(await line.boundingBox(), window)).toBe(true);
@@ -1055,7 +944,7 @@ for (const viewport of [
     expect(await insideScroller(rows.last(), scroller)).toBe(true);
     expect(inside(await field.boundingBox(), window)).toBe(true);
     expect(await field.isVisible()).toBe(true);
-    const foot = list.locator('[data-slot="limits-row"]');
+    const foot = list.getByRole("button", { name: "Session list options" });
     expect(inside(await foot.boundingBox(), window)).toBe(true);
     // Nothing spills sideways: not a snippet of 160 characters without a space, not a long title.
     expect(
@@ -1451,7 +1340,7 @@ async function hasFocus(target: Locator) {
 }
 
 for (const viewport of SIZES) {
-  test(`sessions pickers: each picker's list reaches its end, a long model note is cut with its whole text as a title, axe finds nothing, and focus comes back to the chip at ${viewport.width} px`, async ({
+  test(`sessions pickers: each menu's lists reach their end, a long model note is cut with its whole text as a title, axe finds nothing, and focus comes back to the chip at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -1476,60 +1365,53 @@ for (const viewport of SIZES) {
       await expect.poll(() => hasFocus(chip), picker).toBe(true);
     }
 
-    // A new session: the model picker with its agents, then effort, access and account.
+    // A new session: the model menu with its agents, whose tab is the choice itself.
     await expect(composer).toBeVisible();
     const modelChip = composer.locator('[data-slot="model-chip"]');
     await modelChip.click();
-    const models = page.locator('[data-picker="model-picker"]');
-    await expect(models).toBeVisible();
-    await models
-      .locator('[data-slot="model-picker-agent"][data-agent="codex"]')
-      .click();
+    const models = page.locator('[data-picker="model-menu"]');
+    const agent = (id: string) =>
+      models.locator(`[data-slot="model-menu-agent"][data-agent="${id}"]`);
+    await agent("codex").click();
+    await expect(modelChip).toHaveAttribute("data-agent", "codex");
     const long = models
       .locator('[data-slot="model-row"]')
       .filter({ hasText: "GPT-6.2-Astra" });
-    await expect(long).toHaveCount(1);
-    const note = long.locator('[data-slot="model-row-note"]');
+    await long.hover();
+    const note = models.locator('[data-slot="model-menu-note"]');
     await expect(note).toHaveAttribute(
       "title",
       "The generation before, for complex coding and professional work",
     );
-    const cut = await note.evaluate((el) => {
-      const row = el.closest('[data-slot="model-row"]')!;
-      const view = el.closest('[data-slot="scroll-area-viewport"]')!;
-      return {
-        cut: el.scrollWidth > el.clientWidth,
-        ellipsis: getComputedStyle(el).textOverflow,
-        rowRight: row.getBoundingClientRect().right,
-        viewRight: view.getBoundingClientRect().right,
-      };
-    });
-    // Cut with an ellipsis, inside a row that is no wider than the list's view.
-    expect(cut.cut, JSON.stringify(cut)).toBe(true);
-    expect(cut.ellipsis).toBe("ellipsis");
-    expect(cut.rowRight).toBeLessThanOrEqual(cut.viewRight + 1);
-    // A search that matches nothing: the field controls no list then, and axe finds nothing.
-    await models.locator('[data-slot="model-picker-search"]').fill("zzzz");
+    // The menu keeps its size from one agent to the next: the tabs never move under the pointer.
+    const box = await settledBox(models);
+    await expectNothingCut(models, "Codex's models");
+    await agent("claude").click();
+    expect((await settledBox(models))!.height).toBe(box!.height);
+    // Typing filters; what matches nothing says so, and axe finds nothing.
+    await page.keyboard.type("zzzz");
+    await expect(models.locator('[data-slot="model-menu-filter"]')).toHaveValue(
+      "zzzz",
+    );
     await expect(models.locator('[data-slot="model-row"]')).toHaveCount(0);
     const unmatched = await seriousViolations(page);
     expect(unmatched, JSON.stringify(unmatched, null, 2)).toEqual([]);
     await page.keyboard.press("Escape");
     await expect(models).toHaveCount(0);
 
-    await check(modelChip, "model-picker");
-    await check(composer.locator('[data-slot="effort-chip"]'), "effort-picker");
+    await check(modelChip, "model-menu");
     await check(composer.locator('[data-slot="access-chip"]'), "access-picker");
     await check(
       composer.locator('[data-slot="account-chip"]'),
       "account-picker",
     );
+    await check(page.locator('[data-slot="where-chip"]'), "where-picker");
 
-    // An open thread: axe on the page, then its model, effort and access pickers.
+    // An open thread: axe on the page, then its menus.
     await openThread(page, /Add sessions client and store/);
     const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
-    await check(composer.locator('[data-slot="model-chip"]'), "model-picker");
-    await check(composer.locator('[data-slot="effort-chip"]'), "effort-picker");
+    await check(composer.locator('[data-slot="model-chip"]'), "model-menu");
     await check(composer.locator('[data-slot="access-chip"]'), "access-picker");
     expect(await pageScrollsSideways(page)).toBe(false);
   });
@@ -1739,9 +1621,7 @@ for (const viewport of SIZES) {
     await expect(
       file.locator('[data-slot="line-pick"][tabindex="0"]'),
     ).toHaveCount(1);
-    await file
-      .getByRole("button", { name: "New line 1", exact: true })
-      .click();
+    await file.getByRole("button", { name: "New line 1", exact: true }).click();
     await file
       .getByRole("button", { name: "New line 2", exact: true })
       .click({ modifiers: ["Shift"] });
@@ -1781,7 +1661,9 @@ for (const viewport of SIZES) {
 
     // Its entry opens Changes at the comment.
     await tray.locator('[data-slot="tray-show"]').click();
-    await expect.poll(() => hasFocus(file.locator('[data-slot="diff-comment"]'))).toBe(true);
+    await expect
+      .poll(() => hasFocus(file.locator('[data-slot="diff-comment"]')))
+      .toBe(true);
     await panel.locator('[data-slot="changes-close"]').click();
 
     await sendMessage(page, "Please look at my comment.");
@@ -1813,9 +1695,7 @@ for (const viewport of SIZES) {
     const file = panel
       .locator('[data-slot="changes-file"]')
       .filter({ hasText: "format-time.ts" });
-    await file
-      .getByRole("button", { name: "New line 1", exact: true })
-      .click();
+    await file.getByRole("button", { name: "New line 1", exact: true }).click();
     await panel.locator('[data-slot="comment-start"]').click();
     await panel
       .getByRole("textbox", { name: "Comment on new line 1" })
@@ -1856,9 +1736,7 @@ for (const viewport of SIZES) {
       .locator('[data-slot="changes-row"]')
       .filter({ hasText: "format-time.ts" })
       .click();
-    await file
-      .getByRole("button", { name: "New line 1", exact: true })
-      .click();
+    await file.getByRole("button", { name: "New line 1", exact: true }).click();
     await panel.locator('[data-slot="comment-attach"]').click();
     await expect(detached).toHaveCount(0);
     await expect(file.locator('[data-slot="diff-comment"]')).toContainText(
@@ -2333,25 +2211,47 @@ for (const viewport of SIZES) {
     await expect(empty).toHaveCount(0);
   });
 
-  test(`sessions limits: with no answer to limits.get the list has no Limits row at ${viewport.width} px`, async ({
+  test(`sessions limits: with no answer to limits.get the account chip gives a name and no figure at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
     await open(page, "#/oturumlar", "Sessions", "&sessions=no-limits");
-    if (viewport.width < 720) {
-      await page.getByRole("button", { name: "Open sessions list" }).click();
-    }
-    const list = page.locator('[data-slot="thread-list"]');
-    await expect(
-      list.locator('[data-slot="thread-row"]').first(),
-    ).toBeVisible();
+    await openThread(page, /Add sessions client and store/);
     await page.clock.runFor(1000);
-    await expect(list.locator('[data-slot="limits-row"]')).toHaveCount(0);
-    await expect(list.locator('[data-slot="limits-ring"]')).toHaveCount(0);
+    const chip = page.locator('[data-slot="account-chip"]');
+    await expect(chip).toHaveAccessibleName("Account: Personal");
+    await expect(chip).toHaveAttribute("data-reading", "unknown");
   });
 }
 
-test("sessions chips: in Turkish at 390 px the effort chip draws its value only, a fade marks the edge with more, and Tab brings every chip clear into view", async ({
+test("sessions pickers: a menu that closes fades as it was, with every model of its unfolded list", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await open(page, "#/oturumlar", "Sessions");
+  await page.locator('[data-slot="model-chip"]').click();
+  const models = page.locator('[data-picker="model-menu"]');
+  await models
+    .locator('[data-slot="model-menu-agent"][data-agent="codex"]')
+    .click();
+  await models.locator('[data-slot="model-menu-more"]').click();
+  const shown = await models.locator('[data-slot="model-row"]').count();
+  expect(shown).toBeGreaterThan(7);
+  const closing = await models
+    .locator('[data-slot="effort-option"]')
+    .last()
+    .evaluate(async (option: HTMLElement) => {
+      const menu = option.closest<HTMLElement>("[data-picker]")!;
+      option.click();
+      await new Promise(requestAnimationFrame);
+      const rows = menu.querySelectorAll('[data-slot="model-row"]').length;
+      return { state: menu.dataset.state, rows };
+    });
+  expect(closing).toEqual({ state: "closed", rows: shown });
+  await expect(models).toHaveCount(0);
+});
+
+test("sessions chips: in Turkish at 390 px the model chip names the model and its effort, a fade marks the edge with more, and Tab brings every chip clear into view", async ({
   page,
 }) => {
   await page.addInitScript(() => localStorage.setItem("relay-language", "tr"));
@@ -2363,18 +2263,16 @@ test("sessions chips: in Turkish at 390 px the effort chip draws its value only,
     .click();
   const row = page.locator('[data-slot="composer-chips"]');
   await expect(row).toBeVisible();
-  // Model, effort, access, and the account (a label in an open session, which Tab reaches too).
-  const chips = row.locator('button, [tabindex="0"]');
-  await expect(chips).toHaveCount(4);
+  // The model with its effort, the access, and the account.
+  const chips = row.locator("button");
+  await expect(chips).toHaveCount(3);
 
-  // Too narrow for every chip whole: the effort chip keeps its value and its name.
+  // Too narrow for every chip whole, the effort that was chosen is still written.
   await expect(row).toHaveAttribute("data-compact", "");
-  const effort = row.locator('[data-slot="effort-chip"]');
-  const label = effort.locator('[data-slot="effort-chip-label"]');
-  expect(
-    await label.evaluate((el) => el.getBoundingClientRect().width),
-  ).toBeLessThanOrEqual(1);
-  await expect(effort).toHaveAccessibleName(/^Düşünme düzeyi \S+/);
+  await expect(row.locator('[data-slot="model-chip-effort"]')).toBeVisible();
+  await expect(chips.first()).toHaveAccessibleName(
+    "Model ve düşünme düzeyi: Claude · Opus 5.5 Orta",
+  );
 
   // Still wider than the row: the end that has more fades.
   const state = () =>
@@ -2416,6 +2314,119 @@ test("sessions chips: in Turkish at 390 px the effort chip draws its value only,
   expect(await pageScrollsSideways(page)).toBe(false);
 });
 
+test("sessions keys: ⇧ and the command key open the models, the efforts and the access from the message, the arrows and Enter choose, and the focus goes back to the message", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const message = page.locator('[data-slot="composer"] textarea');
+  const chip = page.locator('[data-slot="model-chip"]');
+  const menu = page.locator('[data-picker="model-menu"]');
+  const focused = (slot: string) => page.locator(`[data-slot="${slot}"]:focus`);
+  await message.fill("Fix the header");
+
+  await page.keyboard.press("Control+Shift+E");
+  await expect(focused("effort-option")).toHaveText("Default");
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveCount(0);
+  await expect(chip).toContainText("High");
+  await expect(message).toBeFocused();
+
+  // From the models: typing finds one, Enter chooses it and goes on to its efforts.
+  await page.keyboard.press("Control+Shift+M");
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.type("son");
+  await expect(menu.locator('[data-slot="model-row"]')).toHaveText(
+    "Sonnet 5.5",
+  );
+  await page.keyboard.press("Enter");
+  await expect(focused("effort-option")).toHaveText("High");
+  await page.keyboard.press("ArrowLeft");
+  await expect(focused("model-row")).toHaveText("Sonnet 5.5");
+  await page.keyboard.press("Escape");
+  await expect(chip).toHaveText("Sonnet 5.5 High");
+  await expect(message).toBeFocused();
+  await expect(message).toHaveValue("Fix the header");
+
+  await page.keyboard.press("Control+Shift+A");
+  await expect(focused("access-option")).toHaveText("Can edit");
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-slot="access-chip"]')).toHaveText(
+    "Read only",
+  );
+  await expect(message).toBeFocused();
+
+  // Over a dialog the page's keys rest.
+  await page.keyboard.press("Control+K");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Control+Shift+M");
+  await expect(menu).toHaveCount(0);
+});
+
+test("sessions keys: one menu gives way to another opened by its key, and each gives the focus back to where it was opened from, animations on", async ({
+  page,
+}) => {
+  // A menu that fades is still there when the next one opens.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await open(page, "#/oturumlar", "Sessions");
+  const message = page.locator('[data-slot="composer"] textarea');
+  const chip = page.locator('[data-slot="model-chip"]');
+  const models = page.locator('[data-picker="model-menu"]');
+  const access = page.locator('[data-picker="access-picker"]');
+  const focused = (slot: string) => page.locator(`[data-slot="${slot}"]:focus`);
+
+  await message.click();
+  await page.keyboard.press("Control+Shift+M");
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Control+Shift+A");
+  await expect(models).toHaveCount(0);
+  await expect(focused("access-option")).toHaveText("Can edit");
+  await page.keyboard.press("Control+Shift+E");
+  await expect(access).toHaveCount(0);
+  await expect(focused("effort-option")).toHaveText("Default");
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+  await expect(message).toBeFocused();
+
+  // Full access asks once more. After it, a menu opened by its chip gives the focus to the chip.
+  await page.keyboard.press("Control+Shift+A");
+  await expect(focused("access-option")).toHaveCount(1);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(focused("full-access-cancel")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(message).toBeFocused();
+  await chip.click();
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+  await expect(chip).toBeFocused();
+
+  // A filter that found nothing, emptied again: the keys are on the list.
+  await chip.click();
+  await page.keyboard.type("zz");
+  await expect(models.locator('[data-slot="model-row"]')).toHaveCount(0);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await expect(focused("model-row")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(models).toHaveCount(0);
+
+  // On a Cyrillic layout the M key types "Ь"; on a French one "Q" stands where our "A" does.
+  const press = (key: string, code: string) =>
+    message.dispatchEvent("keydown", {
+      key,
+      code,
+      ctrlKey: true,
+      shiftKey: true,
+    });
+  await press("Q", "KeyA");
+  await expect(access).toHaveCount(0);
+  await press("Ь", "KeyM");
+  await expect(focused("model-row")).toHaveCount(1);
+});
+
 test("sessions chips: at 1280 px in English the row fits whole, every label drawn and no fade", async ({
   page,
 }) => {
@@ -2427,7 +2438,15 @@ test("sessions chips: at 1280 px in English the row fits whole, every label draw
   await expect(row).toBeVisible();
   await expect(row).not.toHaveAttribute("data-compact", "");
   await expect(row).not.toHaveAttribute("data-more-end", "");
-  await expect(row.locator('[data-slot="effort-chip-label"]')).toBeVisible();
+  await expect(row.locator('[data-slot="model-chip"]')).toHaveText(
+    "Opus 5.5 Medium",
+  );
+  // The account stands at the end of the row, beside Send.
+  const account = await row.locator('[data-slot="account-chip"]').boundingBox();
+  const rowBox = await row.boundingBox();
+  expect(
+    rowBox!.x + rowBox!.width - (account!.x + account!.width),
+  ).toBeLessThan(8);
 });
 
 test("sessions chips: a model its agent does not list any more says so on screen and to screen readers, and axe finds nothing", async ({
@@ -2438,7 +2457,7 @@ test("sessions chips: a model its agent does not list any more says so on screen
   const chip = page.locator('[data-slot="model-chip"]');
   await expect(chip).toHaveText("gpt-5-astra Not in the list");
   await expect(chip).toHaveAccessibleName(
-    "Model: Codex · gpt-5-astra Not in the list",
+    "Model and effort: Codex · gpt-5-astra Not in the list",
   );
   const serious = await seriousViolations(page);
   expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
@@ -4061,18 +4080,27 @@ for (const colorScheme of ["light", "dark"] as const) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A session in a working copy of its own (R4f): the switch of the new session view, the header's
+// A session in a working copy of its own (R4f): the place a new session works in, the header's
 // chip, deleting the copy, and Settings → Sessions. The demo engine makes nothing on disk.
 
-test("sessions working copy: the switch reads where the copy would start, nothing is cut, the subject is whole on focus, and axe finds nothing at 1280 px", async ({
+test("sessions working copy: under the composer the place is chosen, a copy says where it would start, nothing is cut, the subject is whole on focus, and axe finds nothing at 1280 px", async ({
   page,
 }) => {
   await open(page, "#/oturumlar", "Sessions");
   const choice = page.locator('[data-slot="worktree-choice"]');
-  const toggle = page.locator('[data-slot="worktree-switch"]');
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-  await expect(choice).toContainText("Separate working copy");
-  await toggle.click();
+  const place = page.locator('[data-slot="where-chip"]');
+  const inCopy = page.locator('[data-slot="where-option"][data-where="copy"]');
+  // In the project's folder, with the branch it is on.
+  await expect(place).toHaveText("In the project’s folder");
+  await expect(choice.locator('[data-slot="project-branch"]')).toContainText(
+    "main",
+  );
+  const composerBox = await page
+    .locator('[data-slot="composer"]')
+    .boundingBox();
+  await place.click();
+  await inCopy.click();
+  await expect(place).toHaveText("In a separate working copy");
   const base = page.locator('[data-slot="worktree-base"]');
   await expect(base).toHaveAttribute("data-status", "ready");
   await expect(base.locator('[data-slot="worktree-commit"]')).toContainText(
@@ -4085,6 +4113,10 @@ test("sessions working copy: the switch reads where the copy would start, nothin
     "Made in /Users/demo/Relay Worktrees/relay. Ignored files, such as .env, are not copied.",
   );
   await expectNothingCut(choice, "the working copy choice");
+  // What it says takes no room from the message box above it.
+  expect(await page.locator('[data-slot="composer"]').boundingBox()).toEqual(
+    composerBox,
+  );
   // The subject, focused: its whole text under the line, inside the window.
   const subject = base.locator('[data-slot="worktree-subject"]');
   await subject.focus();
@@ -4100,7 +4132,11 @@ test("sessions working copy: the switch reads where the copy would start, nothin
   // Storefront has submodules: the engine's sentence, and Send waits.
   await page.locator('[data-slot="project-select"]').click();
   await page.getByRole("option", { name: "storefront" }).click();
-  await toggle.click();
+  await expect(page.locator('[data-slot="new-session-heading"]')).toHaveText(
+    "What should we do in storefront?",
+  );
+  await place.click();
+  await inCopy.click();
   await expect(base).toHaveAttribute("data-status", "refused");
   await expect(base.locator('[data-slot="worktree-refused"]')).toHaveText(
     "Relay does not make working copies of a repository with submodules.",
@@ -4136,14 +4172,12 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
 
     await header.getByRole("button", { name: "Session actions" }).click();
-    await page
-      .getByRole("menuitem", { name: "Delete working copy…" })
-      .click();
+    await page.getByRole("menuitem", { name: "Delete working copy…" }).click();
     const dialog = page.locator('[data-slot="delete-worktree-dialog"]');
     // The demo's seeded copy: a cut listing, ignored entries and commits on no branch.
-    await expect(dialog.locator('[data-slot="delete-worktree-changes"]')).toContainText(
-      "3 or more uncommitted changes will be lost:",
-    );
+    await expect(
+      dialog.locator('[data-slot="delete-worktree-changes"]'),
+    ).toContainText("3 or more uncommitted changes will be lost:");
     const ignored = dialog.locator('[data-slot="delete-worktree-ignored"]');
     await expect(ignored).toHaveText(
       "3 ignored files or folders, such as .env or node_modules, are deleted too.",
@@ -4187,10 +4221,12 @@ for (const viewport of SIZES) {
     const choose = group.locator('[data-slot="worktree-folder-choose"]');
     await choose.scrollIntoViewIfNeeded();
     await expect(group).toContainText("Folder for working copies");
-    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
-      "/Users/demo/Relay Worktrees",
-    );
-    await expect(group.locator('[data-slot="worktree-folder-default"]')).toHaveCount(0);
+    await expect(
+      group.locator('[data-slot="worktree-folder-path"]'),
+    ).toHaveText("/Users/demo/Relay Worktrees");
+    await expect(
+      group.locator('[data-slot="worktree-folder-default"]'),
+    ).toHaveCount(0);
     await expectNothingCut(group, "sessions group with the folder row");
     const size = await narrowest(group);
     expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
@@ -4200,21 +4236,23 @@ for (const viewport of SIZES) {
     // The preview has no folder dialog: it asks for the path instead.
     page.once("dialog", (prompt) => void prompt.accept("relative/path"));
     await choose.click();
-    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveText(
-      "Choose a full path.",
-    );
+    await expect(
+      group.locator('[data-slot="worktree-folder-refused"]'),
+    ).toHaveText("Choose a full path.");
     page.once("dialog", (prompt) => void prompt.accept("/Volumes/Work/copies"));
     await choose.click();
-    await expect(group.locator('[data-slot="worktree-folder-refused"]')).toHaveCount(0);
-    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
-      "/Volumes/Work/copies",
-    );
+    await expect(
+      group.locator('[data-slot="worktree-folder-refused"]'),
+    ).toHaveCount(0);
+    await expect(
+      group.locator('[data-slot="worktree-folder-path"]'),
+    ).toHaveText("/Volumes/Work/copies");
     const back = group.locator('[data-slot="worktree-folder-default"]');
     await expect(back).toHaveText("Use the default");
     await back.click();
-    await expect(group.locator('[data-slot="worktree-folder-path"]')).toHaveText(
-      "/Users/demo/Relay Worktrees",
-    );
+    await expect(
+      group.locator('[data-slot="worktree-folder-path"]'),
+    ).toHaveText("/Users/demo/Relay Worktrees");
     // The group never needs more width than the page has. (Settings → General as a whole can
     // still scroll sideways at 390 px because of other groups, as the Sessions group's test says.)
     const after = await narrowest(group);
@@ -4222,14 +4260,14 @@ for (const viewport of SIZES) {
   });
 }
 
-test("phone page: a phone is offered no working copy switch and no deleting of a copy", async ({
+test("phone page: a phone is offered no working copy and no deleting of one", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openPhone(page);
   await expect(page.locator('[data-slot="composer"]')).toBeVisible();
   await expect(page.locator('[data-slot="worktree-choice"]')).toHaveCount(0);
-  await expect(page.locator('[data-slot="worktree-switch"]')).toHaveCount(0);
+  await expect(page.locator('[data-slot="where-chip"]')).toHaveCount(0);
   await page.getByRole("button", { name: "Open sessions list" }).click();
   const row = page.locator('[data-slot="thread-row"]').first();
   await row.click();

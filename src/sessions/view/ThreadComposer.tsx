@@ -1,19 +1,14 @@
 import type { ReactNode, RefObject } from "react";
-import type { Agent, AgentInfo, Thread } from "../../../shared/sessions";
+import type { AgentInfo, Thread } from "../../../shared/sessions";
 import { useI18n } from "@/data/i18n";
 import { worktreeDeleted } from "../lib/worktree";
-import {
-  modelsCacheKey,
-  type AccountsCacheEntry,
-  type ModelsCacheEntry,
-} from "../store";
+import { modelsCacheKey, type ModelsCacheEntry } from "../store";
 import { AccessPicker } from "./AccessPicker";
-import { AccountReadOnlyChip } from "./AccountPicker";
+import { AccountUsageChip } from "./AccountChip";
 import { Composer, type ComposerAttach } from "./Composer";
 import { ThreadLimitLine } from "./ComposerLimitLine";
 import { WorktreeDeletedLine } from "./WorktreeParts";
-import { EffortPicker } from "./EffortPicker";
-import { ModelPicker } from "./ModelPicker";
+import { ModelMenu } from "./ModelMenu";
 import type {
   ComposerOptionsState,
   ThreadDraftOptions,
@@ -24,7 +19,6 @@ export interface ThreadComposerProps {
   thread: Thread;
   agents: readonly AgentInfo[];
   models: Readonly<Record<string, ModelsCacheEntry>>;
-  accounts: Readonly<Partial<Record<Agent, AccountsCacheEntry>>>;
   isNarrow: boolean;
   running: boolean;
   hasWaitingApproval: boolean;
@@ -46,7 +40,6 @@ export function ThreadComposer({
   thread,
   agents,
   models,
-  accounts,
   isNarrow,
   running,
   hasWaitingApproval,
@@ -97,6 +90,7 @@ export function ThreadComposer({
           historyKey={activeThreadId}
           error={draftState.composerError}
           attach={attach}
+          compact={!isNarrow}
           limitLine={
             copyDeleted ? (
               <WorktreeDeletedLine />
@@ -106,28 +100,21 @@ export function ThreadComposer({
           }
           chips={
             <>
-              <ModelPicker
+              <ModelMenu
                 agents={agents}
                 selectedAgent={thread.agent}
                 selectedModelId={currentThreadDraft.model}
+                modelState={composerOptions.threadModelState}
                 allowAgentSwitch={false}
                 isNarrow={isNarrow}
+                running={running}
                 modelsEntryFor={(agent) =>
                   models[modelsCacheKey(agent, thread.accountId)]
                 }
-                accountNameFor={() => thread.accountName ?? thread.accountId}
                 onRequestModels={composerOptions.requestOpenThreadModels}
-                onSelect={composerOptions.handleSelectThreadModel}
+                onSelectModel={composerOptions.handleSelectThreadModel}
+                onSelectEffort={composerOptions.handleSelectThreadEffort}
               />
-
-              {composerOptions.threadModelState.showEffortChip && (
-                <EffortPicker
-                  efforts={composerOptions.threadModelState.availableEfforts}
-                  value={composerOptions.threadModelState.effectiveEffort}
-                  isNarrow={isNarrow}
-                  onSelect={composerOptions.handleSelectThreadEffort}
-                />
-              )}
 
               {composerOptions.threadAccessOffers.length > 0 && (
                 <AccessPicker
@@ -136,18 +123,12 @@ export function ThreadComposer({
                   value={currentThreadDraft.access}
                   returnMode={composerOptions.threadReturnMode}
                   isNarrow={isNarrow}
+                  running={running}
                   onSelect={composerOptions.handleSelectThreadAccess}
                 />
               )}
 
-              {(composerOptions.threadSupportsAccounts ||
-                thread.agent === "claude") && (
-                <AccountReadOnlyChip
-                  accountId={thread.accountId}
-                  accountName={thread.accountName}
-                  accounts={accounts[thread.agent]?.accounts}
-                />
-              )}
+              <AccountUsageChip thread={thread} isNarrow={isNarrow} />
             </>
           }
         />

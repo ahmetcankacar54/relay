@@ -19,6 +19,15 @@ export function isImeKey(event: {
 }
 
 /**
+ * The letter a shortcut is pressed with: the one the key types, or, on a layout that types no Latin
+ * letters (Cyrillic), the one that stands at its place on a Latin keyboard.
+ */
+export function shortcutLetter(event: { key: string; code: string }): string {
+  if (/^[a-z]$/i.test(event.key)) return event.key.toUpperCase();
+  return /^Key([A-Z])$/.exec(event.code)?.[1] ?? "";
+}
+
+/**
  * ⌘ on macOS, where Ctrl with a letter belongs to the text field (Ctrl+F, Ctrl+K); elsewhere,
  * and where the platform is not known (a phone page, the preview), ⌘ or Ctrl.
  */

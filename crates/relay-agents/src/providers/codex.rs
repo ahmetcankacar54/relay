@@ -45,6 +45,9 @@ const THREAD_TIMEOUT: Duration = Duration::from_secs(120);
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `model/list` may take per page.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the read of the owner's configuration may keep the model list waiting: it is a local
+/// file, and the list is of use without it.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum pages fetched from `model/list`.
 const MODEL_PAGES: usize = 20;
 /// How long a stop may take on the server: the wait for `turn/completed` after `turn/interrupt`
@@ -1280,6 +1283,25 @@ impl CodexProvider {
         read.ok_or_else(|| unreadable.to_owned())
     }
 
+    /// One read for the model list, on the server turns may be running on: one that is gone is not
+    /// used again, one that is only slow is kept.
+    fn read(
+        &self,
+        server: &Arc<ServerSession>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Option<Value> {
+        match server.inner.rpc.request(method, params, timeout) {
+            Ok(answer) => Some(answer),
+            Err(RpcError::Server { .. } | RpcError::Timeout(_)) => None,
+            Err(_) => {
+                self.reset_server(server);
+                None
+            }
+        }
+    }
+
     fn fail_rpc(&self, server: &Arc<ServerSession>, err: RpcError, fallback: &str) -> TurnEnd {
         match err {
             RpcError::Server { message, data, .. } => {
@@ -1450,18 +1472,8 @@ impl Provider for CodexProvider {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let result = match server
-                .inner
-                .rpc
-                .request("model/list", params, MODELS_TIMEOUT)
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    if !matches!(err, RpcError::Server { .. }) {
-                        self.reset_server(&server);
-                    }
-                    return Vec::new();
-                }
+            let Some(result) = self.read(&server, "model/list", params, MODELS_TIMEOUT) else {
+                return Vec::new();
             };
             for entry in result["data"].as_array().into_iter().flatten() {
                 if let Some(model) = map_model(entry) {
@@ -1477,6 +1489,15 @@ impl Provider for CodexProvider {
             }
         }
 
+        // The list's default is what someone with no configuration gets; the owner's own names the
+        // model Codex really starts on. Nothing else is taken from the answer. Without one (a Codex
+        // that does not know the call, or is slow) the list's own default stands.
+        let config = self.read(&server, "config/read", json!({}), CONFIG_TIMEOUT);
+        if let Some(named) = config.as_ref().and_then(|c| c["config"]["model"].as_str()) {
+            for model in &mut models {
+                model.is_default = model.id == named;
+            }
+        }
         models
     }
 

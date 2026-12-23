@@ -124,7 +124,7 @@ test("the continue command: Claude runs through relay run with the account's pro
         agent: "claude",
         nativeId: "3f2c",
         accountId: ACCOUNT_ID,
-        accountName: "Kişisel 2 · Claude",
+        accountName: "Vertex 2 · Claude",
       } as Parameters<typeof continueCommand>[0],
       { path: "/Users/demo/my docs" },
     ),
@@ -482,6 +482,8 @@ async function mountPage(options: PageOptions = {}) {
           }
           return answer({ thread: updated });
         }
+        case "worktree.base":
+          throw new SessionsError("invalid", "This folder has no git.");
         default:
           return answer({});
       }
