@@ -22,6 +22,7 @@ import {
 } from "../src/phone/pairing";
 import { followVisualViewport } from "../src/phone/viewport";
 import { knownEngineText } from "../src/sessions/lib/engine-text";
+import { arrangeList } from "../src/sessions/lib/threads";
 import { i18nValue } from "./i18n";
 
 const read = (file: string) =>
@@ -456,21 +457,34 @@ test("on the desktop a project open to phones carries a phone mark that says so 
     phone,
     createdAt: 0,
   });
+  const view = {
+    closed: new Set<string>(),
+    setClosed: () => {},
+    unfolded: new Set<string>(),
+    setUnfolded: () => {},
+    filter: {},
+    setFilter: () => {},
+  };
   const render = (desktop: boolean) =>
     renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
         { value: i18nValue("en") },
         createElement(ProjectSections, {
-          grouped: {
-            pinned: [],
-            groups: [
-              { project: project("open", true), threads: [] },
-              { project: project("closed", false), threads: [] },
-            ],
-            orderedIds: [],
-            hasMatches: true,
-          },
+          arranged: arrangeList({
+            projects: [project("open", true), project("closed", false)],
+            threads: [],
+            query: "",
+            untitled: "Untitled",
+            openThreadId: undefined,
+            ...view,
+          }),
+          view,
+          narrowed: false,
+          roomy: false,
+          registerRow: () => {},
+          onWalk: () => {},
+          focusRow: () => {},
           canContinue: false,
           canRemove: desktop,
           showPhoneMark: desktop,
@@ -492,5 +506,5 @@ test("on the desktop a project open to phones carries a phone mark that says so 
   assert.match(desktop, /aria-label="open actions"/);
   const phone = render(false);
   assert.doesNotMatch(phone, /project-phone-mark/);
-  assert.doesNotMatch(phone, /actions"/);
+  assert.doesNotMatch(phone, /aria-label="[^"]* actions"/);
 });

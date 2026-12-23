@@ -1,12 +1,13 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import type { Project, Thread } from "../../../shared/sessions";
+import type { Agent, Project, Thread } from "../../../shared/sessions";
 import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -15,13 +16,19 @@ import { cn } from "@/lib/utils";
 import { threadDraftKey, useDraftKeys } from "../lib/drafts";
 import { engineText } from "../lib/engine-text";
 import { clearLastThreadId } from "../lib/last-thread";
-import { groupThreads } from "../lib/threads";
+import {
+  arrangeList,
+  isFiltering,
+  matchesFilter,
+  NO_FILTER,
+} from "../lib/threads";
 import { liveWorktree } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
 import { ContinueSessionDialog } from "./ContinueSessionDialog";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { EmptyState } from "./EmptyState";
-import { ProjectSections } from "./ProjectSections";
+import { ListFilterLine, ListFilterMenu } from "./ListFilterMenu";
+import { moreRowKey, projectRowKey, ProjectSections } from "./ProjectSections";
 import { RemoveProjectDialog } from "./RemoveProjectDialog";
 import { RemoveThreadDialog } from "./RemoveThreadDialog";
 import { SearchResults, type MessageResult } from "./SearchResults";
@@ -30,14 +37,26 @@ import { ThreadRow } from "./ThreadRow";
 import { ThreadRowMenu } from "./ThreadRowMenu";
 import { ThreadSearchField } from "./ThreadSearchField";
 import { useListSearch } from "./useListSearch";
+import { useListView, type ListView } from "./useListView";
 import { useRowActions } from "./useRowActions";
 
 const RELATIVE_TICK_MS = 30_000;
+const AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
+
+/** The session whose row has the focus, as the page is drawn now. */
+function focusedRowId(): string | undefined {
+  if (typeof document === "undefined") return undefined;
+  const { slot, threadId } =
+    (document.activeElement as HTMLElement | null)?.dataset ?? {};
+  return slot === "thread-row" ? threadId : undefined;
+}
 
 export interface ThreadListProps {
   search?: string;
   onSearchChange?: (query: string) => void;
   searchInputRef?: RefObject<HTMLInputElement | null>;
+  /** What is closed, folded and filtered; the list's own while the page holds none. */
+  view?: ListView;
   onNewSession?: (projectId?: string) => void;
   onSelectThread?: (thread: Thread) => void;
   /** Rename from a row (its menu, or F2): the page opens the thread with its title as a field. */
@@ -50,6 +69,7 @@ export function ThreadList({
   search: controlledSearch,
   onSearchChange,
   searchInputRef,
+  view: pageView,
   onNewSession,
   onSelectThread,
   onRenameThread,
@@ -76,6 +96,8 @@ export function ThreadList({
   const [uncontrolledSearch, setUncontrolledSearch] = useState("");
   const query = controlledSearch ?? uncontrolledSearch;
   const setQuery = onSearchChange ?? setUncontrolledSearch;
+  const ownView = useListView();
+  const view = pageView ?? ownView;
 
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -106,9 +128,9 @@ export function ThreadList({
     : false;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  /** Every row, thread and message alike, by its key (a thread's id, or a message row's key). */
-  const rowRefs = useRef(new Map<string, HTMLAnchorElement>());
-  const registerRow = (key: string, element: HTMLAnchorElement | null) => {
+  /** Every line by its key: a thread's id, a message row's key, a project's or its "n more". */
+  const rowRefs = useRef(new Map<string, HTMLElement>());
+  const registerRow = (key: string, element: HTMLElement | null) => {
     if (element) rowRefs.current.set(key, element);
     else rowRefs.current.delete(key);
   };
@@ -147,7 +169,7 @@ export function ThreadList({
     setQuery,
     inDrawer,
     onFirstRow: () => {
-      const first = rowKeys[0];
+      const first = walkKeys[0];
       if (first) rowRefs.current.get(first)?.focus();
     },
     focusField: () => fieldRef.current?.focus(),
@@ -155,21 +177,75 @@ export function ThreadList({
   const listThreads = found.listThreads;
 
   const untitled = t("sessions.untitled");
-  const grouped = useMemo(
-    () => groupThreads(projects, listThreads, query, untitled),
-    [projects, listThreads, query, untitled],
+  const { closed, unfolded, filter } = view;
+  const filtering = isFiltering(filter);
+  const narrowed = found.searching || filtering;
+  const arranged = useMemo(
+    () =>
+      arrangeList({
+        projects,
+        threads: listThreads,
+        query,
+        untitled,
+        filter,
+        closed,
+        unfolded,
+        openThreadId,
+      }),
+    [
+      projects,
+      listThreads,
+      query,
+      untitled,
+      filter,
+      closed,
+      unfolded,
+      openThreadId,
+    ],
   );
-  /** Up and Down walk the thread rows, then the message rows under them. */
+  const messageRows = useMemo(
+    () => found.messageRows.filter((row) => matchesFilter(row.thread, filter)),
+    [found.messageRows, filter],
+  );
+  const agents = useMemo(
+    () => AGENTS.filter((agent) => allThreads.some((t) => t.agent === agent)),
+    [allThreads],
+  );
+  /** The sessions and messages listed, in order. */
   const rowKeys = useMemo(
-    () => [...grouped.orderedIds, ...found.messageRows.map((row) => row.key)],
-    [grouped.orderedIds, found.messageRows],
+    () => [...arranged.visibleIds, ...messageRows.map((row) => row.key)],
+    [arranged.visibleIds, messageRows],
   );
+  /** What Up and Down walk: those, and each project's line and its "n more" at their places. */
+  const walkKeys = useMemo(() => {
+    if (narrowed) return rowKeys;
+    const ids = (threads: readonly Thread[]) => threads.map((t) => t.id);
+    return [
+      ...ids(arranged.waiting),
+      ...ids(arranged.pinned),
+      ...arranged.groups.flatMap((group) => [
+        projectRowKey(group.project.id),
+        ...ids(group.shown),
+        ...(group.folds && !group.closed ? [moreRowKey(group.project.id)] : []),
+      ]),
+    ];
+  }, [narrowed, rowKeys, arranged]);
   const nothingFound =
-    found.searching &&
-    !grouped.hasMatches &&
-    found.messageRows.length === 0 &&
+    narrowed &&
+    arranged.matches === 0 &&
+    messageRows.length === 0 &&
     !found.waiting &&
     found.search.status !== "error";
+
+  // A session that starts or stops waiting moves to another section, and its row is drawn anew:
+  // the focus it had goes along.
+  const focusedRef = useRef<string>(undefined);
+  focusedRef.current = focusedRowId();
+  useLayoutEffect(() => {
+    const id = focusedRef.current;
+    if (id === undefined || focusedRowId() === id) return;
+    rowRefs.current.get(id)?.focus({ preventScroll: true });
+  }, [arranged]);
 
   // Focus given back to a row after its menu or dialog: to the row itself, or, once it is gone
   // (removed, archived out of the list), to the row that took its place, else the search field.
@@ -277,8 +353,8 @@ export function ThreadList({
     onSelectThread?.(row.thread);
   }
 
-  /** Up, Down, Home and End move between rows; true when the key was one of them. */
-  function moveFocus(event: KeyboardEvent<HTMLAnchorElement>, key: string) {
+  /** Up, Down, Home and End move between the list's lines. */
+  function moveFocus(event: KeyboardEvent<HTMLElement>, key: string) {
     if (
       event.key !== "ArrowDown" &&
       event.key !== "ArrowUp" &&
@@ -287,20 +363,20 @@ export function ThreadList({
     ) {
       return;
     }
-    const index = rowKeys.indexOf(key);
+    const index = walkKeys.indexOf(key);
     if (index < 0) return;
     event.preventDefault();
     let nextIndex = index;
     if (event.key === "ArrowDown") {
-      nextIndex = Math.min(rowKeys.length - 1, index + 1);
+      nextIndex = Math.min(walkKeys.length - 1, index + 1);
     } else if (event.key === "ArrowUp") {
       nextIndex = Math.max(0, index - 1);
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = rowKeys.length - 1;
+      nextIndex = walkKeys.length - 1;
     }
-    rowRefs.current.get(rowKeys[nextIndex])?.focus();
+    rowRefs.current.get(walkKeys[nextIndex])?.focus();
   }
 
   function handleRowKeyDown(
@@ -314,14 +390,28 @@ export function ThreadList({
       openThread(thread);
       return;
     }
+    // Left from a project's session goes to the project, where Left again closes it.
+    const own = arranged.groups.find((group) => group.shown.includes(thread));
+    if (event.key === "ArrowLeft" && own && !narrowed) {
+      event.preventDefault();
+      rowRefs.current.get(projectRowKey(own.project.id))?.focus();
+      return;
+    }
     moveFocus(event, thread.id);
   }
 
-  function renderThreadRow(thread: Thread) {
+  function renderThreadRow(thread: Thread, indented: boolean) {
     return (
       <ThreadRow
         key={thread.id}
         thread={thread}
+        projectName={
+          indented
+            ? undefined
+            : projects.find((project) => project.id === thread.projectId)?.name
+        }
+        indented={indented}
+        roomy={inDrawer}
         openThreadId={openThreadId}
         untitled={untitled}
         hasDraft={draftKeys.has(threadDraftKey(thread.id))}
@@ -342,6 +432,7 @@ export function ThreadList({
     <nav
       aria-label={t("sessions.title")}
       data-slot="thread-list"
+      data-density={inDrawer ? undefined : "compact"}
       className={cn(
         "flex h-full min-h-0 flex-col bg-background",
         !inDrawer && "w-70 shrink-0 border-r border-border",
@@ -350,7 +441,7 @@ export function ThreadList({
     >
       <div
         data-tauri-drag-region="deep"
-        className="flex h-13 shrink-0 items-center gap-2 border-b border-border px-3"
+        className="group/list-top flex h-13 shrink-0 items-center gap-2 border-b border-border px-3"
       >
         <Button
           type="button"
@@ -358,16 +449,29 @@ export function ThreadList({
           size="sm"
           data-tauri-drag-region="false"
           onClick={() => startNewSession()}
-          className="shrink-0 px-2.5 shadow-none"
+          title={t("sessions.newSession")}
+          className="shrink-0 px-2.5 shadow-none group-has-[input:is(:focus,:not(:placeholder-shown))]/list-top:px-1.5 in-data-[density=compact]:text-sm"
         >
           <PlusIcon className="size-3.5" />
-          <span>{t("sessions.newSession")}</span>
+          {/* While something is searched the field has its room. */}
+          <span className="group-has-[input:is(:focus,:not(:placeholder-shown))]/list-top:sr-only">
+            {t("sessions.newSession")}
+          </span>
         </Button>
         <ThreadSearchField
           setFieldRef={setFieldRef}
           query={query}
           setQuery={setQuery}
           fieldProps={found.fieldProps}
+          t={t}
+        />
+        <ListFilterMenu
+          filter={filter}
+          onFilter={view.setFilter}
+          agents={agents}
+          includeArchived={includeArchived}
+          onIncludeArchived={(on) => void store.setIncludeArchived(on)}
+          roomy={inDrawer}
           t={t}
         />
       </div>
@@ -381,6 +485,8 @@ export function ThreadList({
             {engineText(errorBanner, t, language)}
           </div>
         )}
+
+        <ListFilterLine filter={filter} onFilter={view.setFilter} t={t} />
 
         {!ready && loading && (
           <div className="flex flex-col gap-2 px-1 py-1" aria-busy="true">
@@ -413,20 +519,33 @@ export function ThreadList({
                 data-slot="search-clear"
                 className="h-auto px-0"
                 onClick={() => {
-                  setQuery("");
+                  if (found.searching) setQuery("");
+                  else view.setFilter(NO_FILTER);
                   fieldRef.current?.focus();
                 }}
               >
-                {t("sessions.search.clear")}
+                {t(
+                  found.searching
+                    ? "sessions.search.clear"
+                    : "sessions.filter.clear",
+                )}
               </Button>
             }
           >
-            {t("sessions.search.nothingFound", { query: found.words })}
+            {found.searching
+              ? t("sessions.search.nothingFound", { query: found.words })
+              : t("sessions.filter.nothing")}
           </EmptyState>
         )}
 
         <ProjectSections
-          grouped={grouped}
+          arranged={arranged}
+          view={view}
+          narrowed={narrowed}
+          roomy={inDrawer}
+          registerRow={registerRow}
+          onWalk={moveFocus}
+          focusRow={(key) => rowRefs.current.get(key)?.focus()}
           canContinue={canContinue}
           canRemove={store.client.desktop === true}
           showPhoneMark={store.client.desktop === true}
@@ -442,7 +561,7 @@ export function ThreadList({
 
         {found.searching && (
           <SearchResults
-            rows={found.messageRows}
+            rows={messageRows}
             search={found.search}
             nowMs={nowMs}
             t={t}
@@ -452,7 +571,7 @@ export function ThreadList({
               if (found.leaveFromRow(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
-                const row = found.messageRows.find((r) => r.key === key);
+                const row = messageRows.find((r) => r.key === key);
                 if (row) openMessage(row);
                 return;
               }
@@ -463,13 +582,17 @@ export function ThreadList({
       </div>
 
       <ThreadListFooter
-        store={store}
-        projects={projects}
-        canPickFolder={canPickFolder}
         busy={busy}
-        includeArchived={includeArchived}
+        onAddProject={
+          canPickFolder && projects.length > 0
+            ? () => void handleAddProject()
+            : undefined
+        }
+        onOpenSettings={
+          store.client.openPage &&
+          (() => store.client.openPage?.("ayarlar/genel"))
+        }
         t={t}
-        handleAddProject={handleAddProject}
       />
 
       <RemoveProjectDialog

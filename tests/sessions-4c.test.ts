@@ -812,11 +812,12 @@ test("Next session waiting for you opens the next one, and says when nothing wai
   try {
     await page.openThread("t1");
     await page.press("k", { meta: true });
-    await page.run("Next session waiting for you");
-    assert.match(page.header(), /Review the release/);
-    await page.press("k", { meta: true });
+    // In the order of the list, where they stand first.
     await page.run("Next session waiting for you");
     assert.match(page.header(), /Answer the question/);
+    await page.press("k", { meta: true });
+    await page.run("Next session waiting for you");
+    assert.match(page.header(), /Review the release/);
   } finally {
     await page.unmount();
   }

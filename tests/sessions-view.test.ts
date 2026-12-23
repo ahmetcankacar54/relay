@@ -414,24 +414,35 @@ test("each thread state renders its exact mark, tooltip title, and screen-reader
     assert.match(rowFor("t-queued"), /<span class="sr-only">Working<\/span>/);
 
     assert.match(rowFor("t-approval"), /data-state-mark="waiting-approval"/);
-    assert.match(rowFor("t-approval"), /bg-warn/);
+    // A word on screen, its whole name for screen readers.
+    assert.match(
+      rowFor("t-approval"),
+      /text-warn-foreground"><span aria-hidden="true">approval<\/span>/,
+    );
     assert.match(
       rowFor("t-approval"),
       /<span class="sr-only">Needs approval<\/span>/,
     );
 
     assert.match(rowFor("t-input"), /data-state-mark="waiting-input"/);
-    assert.match(rowFor("t-input"), /bg-warn/);
+    assert.match(
+      rowFor("t-input"),
+      /text-warn-foreground"><span aria-hidden="true">answer<\/span>/,
+    );
     assert.match(
       rowFor("t-input"),
       /<span class="sr-only">Needs an answer<\/span>/,
     );
 
     assert.match(rowFor("t-failed"), /data-state-mark="failed"/);
-    assert.match(rowFor("t-failed"), /bg-crit/);
+    assert.match(
+      rowFor("t-failed"),
+      /text-crit"><span aria-hidden="true">error<\/span>/,
+    );
     assert.match(rowFor("t-failed"), /<span class="sr-only">Failed<\/span>/);
 
     assert.match(rowFor("t-interrupted"), /data-state-mark="interrupted"/);
+    assert.match(rowFor("t-interrupted"), />stopped<\/span>/);
     assert.match(
       rowFor("t-interrupted"),
       /<span class="sr-only">Stopped midway<\/span>/,
@@ -469,9 +480,11 @@ test("a project whose folder is gone says so in the list and offers nothing to s
     );
     const at = html.indexOf(`data-project-id="${here.id}"`);
     const [first, second] = [html.slice(0, at), html.slice(at)];
+    assert.match(first, /data-slot="project-folder-gone">folder not found</);
+    // What to do about it is the line's tooltip, in the place of the folder's path.
     assert.match(
       first,
-      /data-slot="project-folder-gone" title="\/tmp\/old-work is not there\. Bring the folder back, or remove the project\."[^>]*>folder not found</,
+      /<h2 title="\/tmp\/old-work is not there\. Bring the folder back, or remove the project\.">/,
     );
     assert.doesNotMatch(first, /New session in old-work/);
     assert.match(first, /No sessions yet\./);

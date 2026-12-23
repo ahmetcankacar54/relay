@@ -884,6 +884,90 @@ for (const viewport of [
   });
 }
 
+test("sessions list: the arrows walk projects and sessions, Right and Left open and close, and the focus follows a session that starts to wait", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const focused = page.locator(":focus");
+  const toggle = page.locator('[data-slot="project-toggle"]').first();
+  await page.locator('[data-slot="thread-search"]').focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(focused).toHaveText(/Choose cache backend/);
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(focused).toHaveText(/Scan workspace diagnostics/);
+  await page.keyboard.press("ArrowLeft");
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("ArrowDown");
+  await expect(focused).toHaveText(/storefront/);
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowRight");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("End");
+  await expect(focused).toHaveText(/Match the login page/);
+
+  // ⌘[ and ⌘] walk what is listed: from the last session to the first.
+  await page.keyboard.press("Enter");
+  const title = page.locator('[data-slot="thread-header"] h2');
+  await expect(title).toHaveText(/Match the login page/);
+  await page.keyboard.press("Control+]");
+  await expect(title).toHaveText("Choose cache backend");
+
+  // The pinned session's row has the focus when its agent asks: it moves up, the focus with it.
+  const pinned = page.getByRole("link", { name: /Add sessions client/ });
+  await pinned.click();
+  const textarea = page.locator('[data-slot="composer"] textarea');
+  await textarea.fill("ask Bash");
+  await textarea.press("Enter");
+  await pinned.focus();
+  await page.clock.runFor(3000);
+  const waiting = page.locator('[data-slot="waiting-section"]');
+  await expect(
+    waiting.getByRole("link", { name: /Add sessions client/ }),
+  ).toBeFocused();
+});
+
+test("sessions list: the filter narrows it to an agent and a state, says so above it, hides no session that waits, and is cleared there", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const list = page.locator('[data-slot="thread-list"]');
+  const button = list.getByRole("button", { name: "Filter sessions" });
+  // Closed, a project still shows what the filter finds in it.
+  await page.locator('[data-slot="project-toggle"]').last().click();
+  await button.click();
+  const menu = page.locator('[data-slot="list-filter-menu"]');
+  await menu.getByRole("menuitemradio", { name: "Codex" }).click();
+  await menu.getByRole("menuitemradio", { name: "Unread" }).click();
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(button).toBeFocused();
+  const line = list.locator('[data-slot="list-filter-line"]');
+  await expect(line).toHaveText("Codex · Unread");
+  const rows = list.locator('[data-slot="thread-row-title"]');
+  await expect(rows).toHaveText([
+    "Choose cache backend",
+    "Run database migration",
+    "Review checkout layout",
+  ]);
+
+  // Nothing matches: it says so, and one press brings the list back.
+  await button.click();
+  await menu.getByRole("menuitemradio", { name: "Antigravity" }).click();
+  await page.keyboard.press("Escape");
+  await expect(rows).toHaveCount(2);
+  const nothing = list.locator('[data-slot="search-nothing"]');
+  await expect(nothing).toContainText("No session matches the filter.");
+  await nothing.getByRole("button", { name: "Clear the filter" }).click();
+  await expect(line).toHaveCount(0);
+  await expect(page.locator('[data-slot="project-toggle"]')).toHaveCount(2);
+});
+
 /**
  * Sends `search stress` in the pinned sample thread: sixty sessions holding "needle" (one pinned,
  * unread and waiting for approval, one with a title of 300 characters, one archived), each with a
@@ -902,12 +986,15 @@ async function searchStress(page: Page, narrow: boolean) {
   if (narrow) {
     await page.getByRole("button", { name: "Open sessions list" }).click();
   }
-  await expect(
-    page
-      .locator('[data-slot="thread-row"]')
-      .filter({ hasText: "Needle search 59" }),
-  ).toHaveCount(1);
+  await expect(moreSessions(page, "relay")).toHaveText(/^\d\d more sessions/);
 }
+
+/** The line under a project's first five sessions: how many more there are, or "Show less". */
+const moreSessions = (page: Page, project: string) =>
+  page
+    .locator('[data-slot="project-group"]')
+    .filter({ has: page.getByRole("heading", { name: project }) })
+    .locator('[data-slot="project-more"]');
 
 for (const viewport of [
   { width: 1280, height: 800 },
@@ -944,7 +1031,7 @@ for (const viewport of [
     expect(await insideScroller(rows.last(), scroller)).toBe(true);
     expect(inside(await field.boundingBox(), window)).toBe(true);
     expect(await field.isVisible()).toBe(true);
-    const foot = list.getByRole("button", { name: "Session list options" });
+    const foot = list.locator('[data-slot="session-settings"]');
     expect(inside(await foot.boundingBox(), window)).toBe(true);
     // Nothing spills sideways: not a snippet of 160 characters without a space, not a long title.
     expect(
@@ -1026,6 +1113,87 @@ for (const viewport of [
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
+  test(`sessions list: with five projects and sixty sessions what waits is seen without scrolling, a closed project says what it hides and stays closed, and axe finds nothing at ${viewport.width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await open(page, "#/oturumlar", "Sessions");
+    const narrow = viewport.width < 720;
+    const openList = async () => {
+      if (narrow)
+        await page.getByRole("button", { name: "Open sessions list" }).click();
+    };
+    await openList();
+    await page.getByRole("link", { name: /Add sessions client/ }).click();
+    const textarea = page.locator('[data-slot="composer"] textarea');
+    await textarea.fill("projects stress");
+    await textarea.press("Enter");
+    await openList();
+    const list = page.locator('[data-slot="thread-list"]');
+    const groups = list.locator('[data-slot="project-group"]');
+    await expect(groups).toHaveCount(5);
+
+    // Both that wait, from two agents, at the top of the window.
+    const waiting = list.locator('[data-slot="waiting-section"]');
+    await expect(waiting.locator('[data-slot="thread-row"]')).toHaveText([
+      /Choose cache backend.*answer/,
+      /Run database migration.*approval/,
+    ]);
+    for (const row of await waiting.locator("a").all())
+      expect(inside(await row.boundingBox(), { x: 0, y: 0, ...viewport })).toBe(
+        true,
+      );
+    // Each open project shows five of its own, and says how many more there are.
+    const group = (name: string) =>
+      groups.filter({ has: page.getByRole("heading", { name }) });
+    await expect(group("api").locator("li")).toHaveCount(5);
+    const more = moreSessions(page, "api");
+    await expect(more).toHaveText(/^4 more sessions.*error/);
+    await more.click();
+    await expect(group("api").locator("li")).toHaveCount(9);
+    await expect(more).toHaveText("Show less");
+    // Every line is as tall as a finger in the drawer, and 28 px beside the page.
+    const tall = await list
+      .locator('a, [data-slot="project-toggle"], [data-slot="project-more"]')
+      .evaluateAll((lines) => lines.map((line) => line.clientHeight));
+    expect(new Set(tall)).toEqual(new Set([narrow ? 44 : 28]));
+
+    // Closed, a project says how many it holds and what is most telling; opened again it is
+    // folded as before.
+    const toggle = group("api").locator('[data-slot="project-toggle"]');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(group("api").locator("li")).toHaveCount(0);
+    await expect(toggle.locator('[data-slot="project-count"]')).toContainText(
+      "9",
+    );
+    await expect(toggle.locator('[data-state-mark="failed"]')).toHaveCount(1);
+    await expectNothingCut(list, "the list with a closed project");
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+    await toggle.click();
+    await expect(group("api").locator("li")).toHaveCount(5);
+
+    // The open session stays under its closed project, and closed projects are remembered.
+    await group("storefront").getByRole("link").first().click();
+    await openList();
+    await group("storefront").locator('[data-slot="project-toggle"]').click();
+    await expect(group("storefront").getByRole("link")).toHaveCount(1);
+    await expect(group("storefront").getByRole("link")).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    await page.goto("about:blank");
+    await open(page, "#/oturumlar", "Sessions");
+    await openList();
+    await expect(
+      group("storefront").locator('[data-slot="project-toggle"]'),
+    ).toHaveAttribute("aria-expanded", "false");
+    await expect(
+      group("relay").locator('[data-slot="project-toggle"]'),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
   test(`sessions row: a row with every mark at once and the archived tag keeps them in the row, and its menu fits above the list's foot at ${viewport.width} px`, async ({
     page,
   }) => {
@@ -1034,6 +1202,7 @@ for (const viewport of [
     const window = { x: 0, y: 0, ...viewport };
     const narrow = viewport.width < 720;
     await searchStress(page, narrow);
+    await moreSessions(page, "relay").click();
     const list = page.locator('[data-slot="thread-list"]');
 
     /** The row's own parts lie inside it and side by side, none over another. */
@@ -1064,9 +1233,9 @@ for (const viewport of [
         };
       });
 
-    // Pinned, unread and waiting for approval: logo, title, dot.
+    // Pinned, unread and waiting for approval: logo, title, word. It stands with what waits.
     const marked = list
-      .locator('[data-slot="pinned-section"] [data-slot="thread-row"]')
+      .locator('[data-slot="waiting-section"] [data-slot="thread-row"]')
       .filter({ hasText: "Needle search 1" });
     await expect(
       marked.locator('[data-state-mark="waiting-approval"]'),
@@ -1091,10 +1260,12 @@ for (const viewport of [
     });
 
     // Archived shown: the tag sits between the title and the time.
-    await list.getByRole("button", { name: "List options" }).click();
-    // Choosing it closes the menu (a further Esc would close the drawer below 720 px).
+    await list.getByRole("button", { name: "Filter sessions" }).click();
+    // The menu stays while things are chosen; Esc closes it, and not the drawer it is over.
     await page.getByRole("menuitemcheckbox", { name: "Show archived" }).click();
+    await page.keyboard.press("Escape");
     await expect(page.getByRole("menuitemcheckbox")).toHaveCount(0);
+    await expect(list).toBeVisible();
     const archived = list
       .locator('[data-slot="thread-row"]')
       .filter({ has: page.locator('[data-slot="archived-tag"]') })
@@ -1151,6 +1322,7 @@ test("sessions address: #/oturumlar/<thread id> opens that thread, from another 
   await open(page, "#/oturumlar", "Sessions");
   // A session the demo engine makes has an id like the engine's: 32 hexadecimal characters.
   await searchStress(page, false);
+  await moreSessions(page, "relay").click();
   const created = page.locator('[data-slot="thread-row"]').filter({
     has: page.locator('[data-slot="thread-row-title"]', {
       hasText: /^Needle search 7$/,
@@ -3453,12 +3625,11 @@ for (const viewport of SIZES) {
   });
 }
 
-test("sessions settings: Session settings… in the list's menu opens Settings → General at its Sessions group", async ({
+test("sessions settings: Session settings… at the list's foot opens Settings → General at its Sessions group", async ({
   page,
 }) => {
   await open(page, "#/oturumlar", "Sessions");
-  await page.getByRole("button", { name: "Session list options" }).click();
-  await page.getByRole("menuitem", { name: "Session settings…" }).click();
+  await page.getByRole("button", { name: "Session settings…" }).click();
   await expect(
     page.getByRole("heading", { level: 1, name: "Settings", exact: true }),
   ).toBeVisible();
@@ -3475,8 +3646,7 @@ test("sessions settings: a new session starts in Can edit as before, and in the 
   // A project with no remembered choice, and the setting as a store from before it reads.
   await expect(chip).toHaveAttribute("data-access-mode", "edit");
   await expect(chip).toContainText("Can edit");
-  await page.getByRole("button", { name: "Session list options" }).click();
-  await page.getByRole("menuitem", { name: "Session settings…" }).click();
+  await page.getByRole("button", { name: "Session settings…" }).click();
   const select = page.locator("#sessions-default-access");
   await expect(select).toHaveText("Can edit");
   await select.click();
@@ -3754,13 +3924,13 @@ test.describe("phone page", () => {
     await expect(
       drawer.locator('[data-slot="project-phone-mark"]'),
     ).toHaveCount(0);
-    await drawer.getByRole("button", { name: "Session list options" }).click();
+    await expect(
+      drawer.getByRole("button", { name: /Session settings/ }),
+    ).toHaveCount(0);
+    await drawer.getByRole("button", { name: "Filter sessions" }).click();
     await expect(
       page.getByRole("menuitemcheckbox", { name: "Show archived" }),
     ).toBeVisible();
-    await expect(
-      page.getByRole("menuitem", { name: /Session settings/ }),
-    ).toHaveCount(0);
   });
 });
 

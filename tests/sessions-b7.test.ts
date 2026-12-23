@@ -36,18 +36,18 @@ import {
 // document present, before anything else loads Radix in this process.
 type Views = {
   ThreadView: typeof import("../src/sessions/view/ThreadView").ThreadView;
-  ThreadListFooter: typeof import("../src/sessions/view/ThreadListFooter").ThreadListFooter;
+  ThreadList: typeof import("../src/sessions/view/ThreadList").ThreadList;
 };
 let viewsPromise: Promise<Views> | undefined;
 function loadViews(): Promise<Views> {
   viewsPromise ??= importWithDocument(() =>
     Promise.all([
       import("../src/sessions/view/ThreadView"),
-      import("../src/sessions/view/ThreadListFooter"),
+      import("../src/sessions/view/ThreadList"),
     ]),
-  ).then(([view, footer]) => ({
+  ).then(([view, list]) => ({
     ThreadView: view.ThreadView,
-    ThreadListFooter: footer.ThreadListFooter,
+    ThreadList: list.ThreadList,
   }));
   return viewsPromise;
 }
@@ -236,8 +236,8 @@ const tick = () =>
     for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0));
   });
 
-test("the list's menu offers Session settings… where the client can open pages, and it opens Settings → General", async () => {
-  const { ThreadListFooter } = await loadViews();
+test("the list's foot has Session settings… where the client can open pages, and it opens Settings → General", async () => {
+  const { ThreadList } = await loadViews();
   for (const withPages of [true, false]) {
     const opened: SessionsPageLink[] = [];
     const script = scriptedClient(
@@ -257,40 +257,21 @@ test("the list's menu offers Session settings… where the client can open pages
             createElement(
               SessionsProvider,
               { store },
-              createElement(ThreadListFooter, {
-                store,
-                projects: [makeProject("p1")],
-                canPickFolder: false,
-                busy: false,
-                includeArchived: false,
-                t: testT("en"),
-                handleAddProject: async () => {},
-              }),
+              createElement(ThreadList),
             ),
           ),
         ),
       );
-      const trigger = find(
+      const settings = find(
         env.rootEl,
-        (n) => attr(n, "aria-label") === "Session list options",
-      )!;
-      await act(async () =>
-        env.dispatch(trigger, "pointerdown", {
-          button: 0,
-          ctrlKey: false,
-          pointerType: "mouse",
-        }),
+        (n) => attr(n, "data-slot") === "session-settings",
       );
-      const items = collect(env.body).filter((n) =>
-        ["menuitem", "menuitemcheckbox"].includes(attr(n, "role") ?? ""),
-      );
-      const labels = items.map((n) => textOf(n).trim());
       if (!withPages) {
-        assert.deepEqual(labels, ["Show archived"]);
+        assert.equal(settings, undefined);
         continue;
       }
-      assert.deepEqual(labels, ["Show archived", "Session settings…"]);
-      await act(async () => env.dispatch(items[1], "click", { detail: 1 }));
+      assert.equal(attr(settings, "aria-label"), "Session settings…");
+      await act(async () => env.dispatch(settings!, "click", { detail: 1 }));
       assert.deepEqual(opened, ["ayarlar/genel"]);
     } finally {
       await act(async () => root.unmount());
