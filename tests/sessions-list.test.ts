@@ -8,6 +8,7 @@ import {
 import {
   arrangeList,
   hiddenMark,
+  listedAgents,
   type ArrangeListInput,
 } from "../src/sessions/lib/threads";
 
@@ -170,6 +171,17 @@ test("words and a filter show every match, whatever is closed or folded, and onl
     filter: { agent: "antigravity", state: "failed" },
   });
   assert.equal(none.matches, 0);
+});
+
+test("the filter offers every agent with a session listed, and the one it is set to", () => {
+  const own = [thread("a", "p1"), thread("b", "p1")];
+  assert.deepEqual(listedAgents(own), ["claude"]);
+  // An archived session a search found, or a message's, may be the only one of its agent.
+  const found = thread("old", "p1", { agent: "codex", archived: true });
+  assert.deepEqual(listedAgents([found, ...own]), ["claude", "codex"]);
+  // Set to an agent that is no longer listed: its row stays, or nothing would say what is chosen.
+  assert.deepEqual(listedAgents(own, "antigravity"), ["claude", "antigravity"]);
+  assert.deepEqual(listedAgents([]), []);
 });
 
 test("what a closed project hides is said by its most telling mark: a failure not seen yet, then unread, then working", () => {

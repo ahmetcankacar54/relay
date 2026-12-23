@@ -16,6 +16,7 @@ import {
 } from "../src/sessions/lib/approval-fields";
 import { isImageOnly } from "../src/sessions/lib/timeline";
 import { ApprovalCard } from "../src/sessions/view/ApprovalCard";
+import { ApprovalContent } from "../src/sessions/view/ApprovalParts";
 import {
   DiffBlock,
   isCutPatch,
@@ -220,8 +221,10 @@ test("the demo's approvals have the shapes real agents send now", () => {
   assert.equal(codexEdit.detail, "");
   assert.match(codexEdit.diffs[0].patch, /^@@ /);
   assert.doesNotMatch(codexEdit.diffs[0].patch, /^(---|\+\+\+) /m);
-  const codexHtml = card(
-    approval(codexEdit.detail, codexEdit.diffs, codexEdit.tool),
+  const codexHtml = render(
+    createElement(ApprovalContent, {
+      item: approval(codexEdit.detail, codexEdit.diffs, codexEdit.tool),
+    }),
   );
   assert.doesNotMatch(codexHtml, /data-slot="approval-detail"/);
   assert.match(codexHtml, /data-slot="approval-diff"/);

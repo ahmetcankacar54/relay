@@ -15,9 +15,6 @@ import type { Locale, T } from "@/data/i18n";
 import { formatPercent, formatUsed, percentUsed } from "@/lib/meter";
 import { formatClock } from "@/lib/time";
 
-/** The composer shows a window's line from this much used. */
-export const COMPOSER_LIMIT_FROM = 80;
-
 /** An account the page shows: the engine's entry when it has one, otherwise only who it is. */
 export interface LimitsSlot {
   agent: Agent;
@@ -42,6 +39,30 @@ export function entryForThread(
       (entry) => entry.agent === thread.agent && entry.source === "cli",
     ) ?? limits.find((entry) => entry.agent === thread.agent)
   );
+}
+
+/** The family of the one model a limit holds for ("opus", also of an "opus_5"), if it is one's. */
+function modelFamily(window: LimitWindow): string | undefined {
+  return window.model && /^[a-z]+/.exec(window.model)?.[0];
+}
+
+/**
+ * A Claude account's entry as a session on `model` meets it: without the limits of other models (a
+ * Fable limit that is used up stops no Opus session). While the model is not known, only what holds
+ * for every one. Another agent's entry as it is.
+ */
+export function entryForModel(
+  entry: Limits | undefined,
+  model: string | undefined,
+): Limits | undefined {
+  if (entry?.agent !== "claude") return entry;
+  const windows = entry.windows.filter((window) => {
+    const family = modelFamily(window);
+    return family === undefined || model?.toLowerCase().includes(family);
+  });
+  return windows.length === entry.windows.length
+    ? entry
+    : { ...entry, windows };
 }
 
 interface HeldAccounts {
@@ -117,6 +138,29 @@ export function fullestWindow(
     if (!best || used > best.used) best = { window, used };
   }
   return best;
+}
+
+/** Whether an entry's windows are pools of models, of which no source says which one a session
+ * draws from (Antigravity's, when it has several). */
+export function poolUnknown(entry: Limits | undefined): boolean {
+  return entry?.agent === "antigravity" && entry.windows.length > 1;
+}
+
+/**
+ * The window that keeps a session of this entry from going on: one that is used up, and of several
+ * the last to renew. None while it is not known which pool the session draws from.
+ */
+export function fullWindow(
+  entry: Limits | undefined,
+  now: number,
+): LimitWindow | undefined {
+  if (!entry || poolUnknown(entry)) return undefined;
+  let last: LimitWindow | undefined;
+  for (const window of entry.windows) {
+    if (windowUsed(window, now) < 100) continue;
+    if (!last || (window.resetsAt ?? 0) > (last.resetsAt ?? 0)) last = window;
+  }
+  return last;
 }
 
 type Kind = "five-hour" | "weekly";
@@ -304,9 +348,18 @@ export function ringText(
     period: periodName(fullest.window, t),
     used: usedText(fullest.used, language, t),
   });
-  const label = entry.stale
-    ? `${say(reading)} · ${t("sessions.limits.outOfDateShort")}`
-    : say(reading);
+  // A limit running low is looked at to know how long it has to last.
+  const renews =
+    fullest.used >= 75 && !entry.stale
+      ? renewText(fullest.window.resetsAt, now, language, t)
+      : undefined;
+  const label = [
+    say(reading),
+    renews,
+    entry.stale && t("sessions.limits.outOfDateShort"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return {
     state: fullest.used >= 100 ? "full" : entry.stale ? "stale" : "fresh",
     used: fullest.used,

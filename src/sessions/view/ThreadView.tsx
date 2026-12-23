@@ -398,6 +398,7 @@ export function ThreadView({
     return (
       <section
         data-slot="thread-column"
+        data-density={isNarrow ? undefined : "reading"}
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
       >
         {sharedOverlays}
@@ -435,6 +436,7 @@ export function ThreadView({
   return (
     <section
       data-slot="thread-column"
+      data-density={isNarrow ? undefined : "reading"}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       {sharedOverlays}
@@ -443,6 +445,7 @@ export function ThreadView({
         thread={thread}
         project={project}
         listButton={listButton}
+        isNarrow={isNarrow}
         rename={rename}
         onTogglePin={() => void actions.handleTogglePin()}
         onToggleArchive={() => void actions.handleToggleArchive()}
@@ -492,8 +495,10 @@ export function ThreadView({
         onRetryPending={(clientMsgId) =>
           void store.retrySend(activeThreadId, clientMsgId)
         }
+        askedApprovalId={waitingApprovals[0]?.id}
         onUndoFrom={onUndoFrom}
         onReversePatch={onReversePatch}
+        isNarrow={isNarrow}
       />
 
       <ComposerDock
@@ -537,6 +542,7 @@ export function ThreadView({
         onRemoveQueued={(messageId) =>
           void actions.handleRemoveQueued(messageId)
         }
+        returnFocusTo={composerElement}
         onResume={resumeConfirm.onContinue}
         onOpenAccounts={
           store.client.openPage

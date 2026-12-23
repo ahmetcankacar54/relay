@@ -5,6 +5,7 @@ import type {
   AgentInfo,
   ApprovalChoice,
   Changes,
+  ChangesSummary,
   CommitPreview,
   CommitResult,
   Cursor,
@@ -108,6 +109,8 @@ export interface SessionsState {
   accounts: Partial<Record<Agent, AccountsCacheEntry>>;
   /** What `changes.get` last answered, per thread. */
   changes: Record<string, ChangesEntry>;
+  /** The branch and the counts of a thread's folder, as its header says them. */
+  summaries: Record<string, ChangesSummary>;
   /** Threads whose Changes panel is open; kept while the page lives, never stored. */
   changesOpen: Record<string, boolean>;
   /** What `limits.get` and `limits-changed` say, one entry per agent and account. */
@@ -171,6 +174,8 @@ export interface SessionsStore {
   loadLater(): Promise<void>;
   /** The window was shown or hidden: the engine is told what is in view (`thread.focus`). */
   setVisible(visible: boolean): void;
+  /** The window came to the front: what the open thread's header says of its folder may be old. */
+  lookedAt(): void;
   /** Marks a thread unread; kept even while it stays in view. */
   markUnread(id: string): Promise<Thread>;
   /** The search field's text changed: titles filter at once, messages are asked for. */
@@ -291,6 +296,7 @@ export function createSessionsStore(
     models: {},
     accounts: {},
     changes: {},
+    summaries: {},
     changesOpen: {},
     limits: [],
     limitsRead: false,
@@ -531,6 +537,7 @@ export function createSessionsStore(
     loadEarlier,
     loadLater,
     setVisible: (visible) => focus.setVisible(visible),
+    lookedAt: () => changes.lookedAt(),
     markUnread: (id) => focus.markUnread(id),
     setSearchQuery: (query) => search.setQuery(query),
     addProject,

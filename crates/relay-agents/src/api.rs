@@ -721,6 +721,7 @@ pub const METHODS: &[&str] = &[
     "thread.import",
     "limits.get",
     "changes.get",
+    "changes.summary",
     "worktree.base",
     "worktree.inspect",
     "worktree.remove",
@@ -732,6 +733,29 @@ pub const METHODS: &[&str] = &[
 ];
 
 impl Engine {
+    /// What `read` finds in the folder of a thread `caller` may see (`changes.get`,
+    /// `changes.summary`).
+    fn read_changes<T>(
+        &self,
+        caller: &Caller,
+        thread_id: &str,
+        read: fn(&Path, &Env) -> T,
+    ) -> Result<T, ApiError> {
+        // The folder is resolved again now and must still lead where it led when the project was
+        // added, clear of Relay's own data folder.
+        let folder = self
+            .changes_folder_for(caller, thread_id)
+            .map_err(map_engine_err)?;
+        // git runs outside the engine's lock: a slow repository must not hold up a turn.
+        let env: Env = std::env::vars().collect();
+        let found = read(&folder, &env);
+        // A device asks again before the answer goes out: one that lost its right, or the thread,
+        // meanwhile gets what it would have got before git ran.
+        self.fence_thread_answer(caller, thread_id)
+            .map_err(map_engine_err)?;
+        Ok(found)
+    }
+
     /// Handles one JSON request on behalf of `caller`, enforcing visibility and policy rules. A
     /// caller that names no subscription is never in focus: its `thread.focus` changes nothing.
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value, ApiError> {
@@ -1095,20 +1119,12 @@ impl Engine {
                 to_json(LimitsGetAnswer { limits })
             }
             "changes.get" => {
-                let p: ChangesGetParams = parse_params(method, params)?;
-                // The folder is resolved again now and must still lead where it led when the
-                // project was added, clear of Relay's own data folder.
-                let folder = self
-                    .changes_folder_for(caller, &p.thread_id)
-                    .map_err(map_engine_err)?;
-                // git runs outside the engine's lock: a slow repository must not hold up a turn.
-                let env: Env = std::env::vars().collect();
-                let changes = crate::changes::read(&folder, &env);
-                // A device asks again before the answer goes out: one that lost its right, or the
-                // thread, meanwhile gets what it would have got before git ran.
-                self.fence_thread_answer(caller, &p.thread_id)
-                    .map_err(map_engine_err)?;
-                to_json(changes)
+                let p: ThreadIdParams = parse_params(method, params)?;
+                to_json(self.read_changes(caller, &p.thread_id, crate::changes::read)?)
+            }
+            "changes.summary" => {
+                let p: ThreadIdParams = parse_params(method, params)?;
+                to_json(self.read_changes(caller, &p.thread_id, crate::changes::read_summary)?)
             }
             "worktree.base" => {
                 // A device is refused before anything else is checked.
@@ -1245,12 +1261,6 @@ impl Engine {
             _ => Err(ApiError::invalid(format!("Unknown method: {method}."))),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ChangesGetParams {
-    thread_id: String,
 }
 
 fn require_desktop(caller: &Caller, message: &str) -> Result<(), ApiError> {

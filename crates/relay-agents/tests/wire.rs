@@ -5,7 +5,7 @@ use relay_agents::api::{
     AttachmentAnswer, AttachmentDataAnswer, ExternalEntry, ExternalListAnswer, LimitsGetAnswer,
     PairAnswer, PairedDevice, SearchAnswer, SearchMessage, ThreadImportAnswer, ThreadOpenAnswer,
 };
-use relay_agents::changes::{ChangeStatus, ChangedFile, Changes};
+use relay_agents::changes::{ChangeStatus, ChangedFile, Changes, ChangesSummary};
 use relay_agents::model::{
     AccessMode, AccessOffer, Agent, AppendField, ApprovalChoice, ApprovalOption, Attachment,
     Capabilities, Cursor, Enforcer, Envelope, Failure, FailureClass, FileDiff, Item, ItemKind,
@@ -57,6 +57,7 @@ struct WireSamples {
     ops: Vec<Op>,
     envelopes: Vec<Envelope>,
     changes: Changes,
+    changes_summary: ChangesSummary,
     attachment_add: AttachmentAnswer,
     attachment_get: AttachmentDataAnswer,
     external_list: ExternalListAnswer,
@@ -67,8 +68,8 @@ struct WireSamples {
     pair: PairAnswer,
 }
 
-/// A `limits.get` answer: a Claude account with both windows and a hit naming its renewal, a
-/// signed-out one, Codex before any turn, and Antigravity's own groups read long ago.
+/// A `limits.get` answer: a Claude account with both windows, one model's own and a hit naming its
+/// renewal, a signed-out one, Codex before any turn, and Antigravity's own groups read long ago.
 fn limits_sample() -> LimitsGetAnswer {
     LimitsGetAnswer {
         limits: vec![
@@ -84,12 +85,21 @@ fn limits_sample() -> LimitsGetAnswer {
                         label: "five_hour".to_string(),
                         used_percent: 62.5,
                         resets_at: Some(1_765_200_000_000),
+                        model: None,
                     },
                     LimitWindow {
                         id: "weekly".to_string(),
                         label: "seven_day".to_string(),
                         used_percent: 0.0,
                         resets_at: None,
+                        model: None,
+                    },
+                    LimitWindow {
+                        id: "seven_day_fable".to_string(),
+                        label: "Fable (weekly)".to_string(),
+                        used_percent: 88.0,
+                        resets_at: None,
+                        model: Some("fable".to_string()),
                     },
                 ],
                 as_of: Some(1_765_190_000_000),
@@ -122,6 +132,7 @@ fn limits_sample() -> LimitsGetAnswer {
                     label: "Gemini Models (weekly)".to_string(),
                     used_percent: 70.0,
                     resets_at: Some(1_765_582_302_000),
+                    model: None,
                 }],
                 as_of: Some(1_765_100_000_000),
                 stale: true,
@@ -654,6 +665,16 @@ fn samples() -> WireSamples {
         ops,
         envelopes,
         changes: changes_sample(),
+        // `changes.summary` of the same folder.
+        changes_summary: ChangesSummary {
+            repository: true,
+            branch: Some("fix/renames".to_string()),
+            files: 4,
+            untracked: 1,
+            added: 5,
+            removed: 5,
+            truncated: false,
+        },
         external_list: ExternalListAnswer {
             sessions: vec![
                 ExternalEntry {
@@ -731,6 +752,7 @@ fn changes_sample() -> Changes {
     Changes {
         repository: true,
         hidden: false,
+        branch: Some("fix/renames".to_string()),
         files: vec![
             ChangedFile {
                 old_path: Some("src/old name.rs".to_string()),

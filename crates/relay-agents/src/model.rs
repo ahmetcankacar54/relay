@@ -567,6 +567,9 @@ pub struct LimitWindow {
     /// Unix ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,
+    /// The one model it holds for (`fable`, `opus`); none for a limit of every model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The last turn on an entry failed because a limit was reached.

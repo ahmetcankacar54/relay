@@ -11,6 +11,7 @@ import {
   ApprovalActions,
   ApprovalContent,
   ApprovalResult,
+  ApprovalTitle,
   hasApprovalContent,
   type ApprovalItem,
 } from "./ApprovalParts";
@@ -29,8 +30,8 @@ export interface ApprovalDialogProps {
 }
 
 /**
- * The same approval, larger: its whole content in one scroller and the same buttons under it.
- * Answering closes it; Esc closes it without answering.
+ * An approval whole: everything the agent sent in one scroller and, while it waits, the buttons
+ * under it. Answering closes it; Esc closes it without answering.
  */
 export function ApprovalDialog({
   item,
@@ -81,14 +82,8 @@ function ApprovalDialogBody({
   return (
     <>
       <DialogHeader className="pr-8">
-        <DialogTitle className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-base">
-          <span>{t("sessions.roleApproval")}</span>
-          <span
-            data-slot="approval-tool"
-            className="min-w-0 break-words font-mono text-sm font-semibold text-foreground"
-          >
-            {item.tool}
-          </span>
+        <DialogTitle className="min-w-0 break-words text-base leading-normal">
+          <ApprovalTitle item={item} />
         </DialogTitle>
       </DialogHeader>
       {hasApprovalContent(item) && (

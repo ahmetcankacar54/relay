@@ -4,6 +4,7 @@ import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type {
   AgentInfo,
+  ChangesSummary,
   Item,
   Limits,
   Message,
@@ -138,6 +139,7 @@ function scriptedClient(
     ) =>
       | SessionsMethods["changes.get"]["result"]
       | Promise<SessionsMethods["changes.get"]["result"]>;
+    summary?: () => ChangesSummary;
   },
   options: { openExternal?: (url: string) => void } = {},
 ) {
@@ -268,6 +270,8 @@ function scriptedClient(
           );
           return {} as SessionsMethods[M]["result"];
         }
+        case "changes.summary":
+          return (initial.summary?.() ?? {}) as SessionsMethods[M]["result"];
         case "changes.get": {
           const p = params as SessionsMethods["changes.get"]["params"];
           if (!initial.changes) {
@@ -837,7 +841,10 @@ test("archiving the open thread while archived threads are hidden keeps the head
     );
     assert.match(html, /data-slot="thread-header"/);
     assert.match(html, /Important refactor/);
-    assert.match(html, /relay · Claude · Personal · Max · Archived/);
+    // Its project and that it is archived; the agent and the account are the composer's to say.
+    const place = /data-slot="thread-place"[^>]*>(.*?)<\/p>/.exec(html)![1];
+    assert.equal(place.replace(/<[^>]+>/g, ""), "relay·Archived");
+    assert.match(html, /aria-label="Account: Personal · Max/);
   } finally {
     store.dispose();
   }
@@ -2079,37 +2086,116 @@ async function changesPanelHtml(
   }
 }
 
-test("Changes button in the thread header shows the number of changed files once known", async () => {
+test("the header says the project, the branch and how much changed, without the panel being opened", async () => {
   const { ThreadView } = await loadViews();
+  const { SUMMARY_DELAY_MS } = await import("../src/sessions/store/summary");
   const p = makeProject("p1", "relay");
+  let summary: ChangesSummary | Error = {
+    repository: true,
+    branch: "feat/header",
+    files: 7,
+    untracked: 1,
+    added: 454,
+    removed: 5,
+    truncated: false,
+  };
   const script = scriptedClient({
     projects: [p],
     threads: [makeThread("t1", p.id)],
-    changes: () => richChanges(),
+    changes: () => ({ ...richChanges(), branch: "feat/header" }),
+    summary: () => {
+      if (summary instanceof Error) throw summary;
+      return summary;
+    },
   });
-  const store = createSessionsStore(script.client);
+  const time = manualClock();
+  const store = createSessionsStore(script.client, { clock: time.clock });
   await store.start();
-  const draw = () =>
-    renderToStaticMarkup(
+  const draw = () => {
+    const html = renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
         { value: i18nValue("en") },
         createElement(SessionsProvider, { store }, createElement(ThreadView)),
       ),
     );
+    const button = /<button[^>]*data-slot="changes-button".*?<\/button>/.exec(
+      html,
+    )![0];
+    const place = /data-slot="thread-place"[^>]*>(.*?)<\/p>/.exec(html)![1];
+    const words = (part: string) => part.replace(/<[^>]+>/g, "");
+    return {
+      place: words(place),
+      button: words(button.replace(/<svg.*?<\/svg>/g, "")),
+      tooltip: /title="([^"]*)"/.exec(button)?.[1],
+      pressed: /aria-pressed="(\w+)"/.exec(button)?.[1],
+    };
+  };
+  /** Reads again, as a turn that ends does. */
+  const read = async (next: ChangesSummary | Error) => {
+    summary = next;
+    time.advance(10_000);
+    store.lookedAt();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return draw();
+  };
   try {
     await store.openThread("t1");
-    const closed = draw();
-    assert.match(closed, /data-slot="changes-button"[^>]*aria-pressed="false"/);
-    assert.match(closed, />Changes</);
-    assert.doesNotMatch(closed, /data-slot="changes-count"/);
+    // Nothing is known at first: neither a branch nor a figure is made up.
+    assert.deepEqual(draw(), {
+      place: "relay",
+      button: "Changes",
+      tooltip: undefined,
+      pressed: "false",
+    });
+    time.advance(SUMMARY_DELAY_MS);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const said = "8 files · Lines: 454 added, 5 removed · 1 new";
+    assert.deepEqual(draw(), {
+      place: "relay·Branch feat/header",
+      // On a wide window, on a narrow one, and for screen readers.
+      button: `Changes+454 −5 · 1 new8${said}`,
+      tooltip: said,
+      pressed: "false",
+    });
+
+    const base: ChangesSummary = {
+      ...summary,
+      files: 0,
+      untracked: 0,
+      added: 0,
+      removed: 0,
+    };
+    // Only new files, only files without lines (an image), nothing at all.
+    assert.match(
+      (await read({ ...base, untracked: 2 })).button,
+      /^Changes2 new2/,
+    );
+    assert.match((await read({ ...base, files: 1 })).button, /^Changes1 file1/);
+    assert.equal((await read(base)).button, "Changes");
+    // A count that was cut is not said as if it were whole; the branch is.
+    const cut = await read({ ...summary, files: 9, added: 1, truncated: true });
+    assert.equal(cut.button, "Changes");
+    assert.equal(cut.place, "relay·Branch feat/header");
+    // No branch checked out, then a folder that cannot be read.
+    assert.equal(
+      (await read({ ...base, files: 1, branch: undefined })).place,
+      "relay",
+    );
+    assert.deepEqual(await read(new Error("gone")), {
+      place: "relay",
+      button: "Changes",
+      tooltip: undefined,
+      pressed: "false",
+    });
 
     store.setChangesOpen("t1", true);
     await new Promise((resolve) => setTimeout(resolve, 0));
     const open = draw();
-    assert.match(open, /data-slot="changes-button"[^>]*aria-pressed="true"/);
-    assert.match(open, /data-slot="changes-count"[^>]*>8<\/span>/);
-    assert.match(open, /<span class="sr-only">8 files<\/span>/);
+    assert.equal(open.pressed, "true");
+    // The panel beside it lists the files: their counts stay for screen readers and the tooltip.
+    assert.match(open.button, /^Changes8 files · /);
+    assert.match(open.tooltip ?? "", /^8 files · Lines: 454 added, 5 removed/);
   } finally {
     store.dispose();
   }
@@ -2149,7 +2235,8 @@ test("once a thread's working copy is deleted, Changes says so instead of the co
     store.setChangesOpen("t1", true);
     await new Promise((resolve) => setTimeout(resolve, 0));
     const before = draw();
-    assert.match(before, /data-slot="changes-count"[^>]*>8<\/span>/);
+    const counted = /data-slot="changes-button"[^>]* title="8 files · /;
+    assert.match(before, counted);
     assert.match(before, /data-slot="changes-file"/);
     assert.doesNotMatch(before, /data-slot="changes-worktree-deleted"/);
 
@@ -2162,7 +2249,7 @@ test("once a thread's working copy is deleted, Changes says so instead of the co
     );
     assert.doesNotMatch(after, /data-slot="changes-file"/);
     assert.doesNotMatch(after, /data-slot="changes-failed"/);
-    assert.doesNotMatch(after, /data-slot="changes-count"/);
+    assert.doesNotMatch(after, counted);
   } finally {
     store.dispose();
   }
@@ -3881,7 +3968,7 @@ test("limits popover: an account's windows, a CLI entry, an old reading, an entr
   assert.doesNotMatch(outOnly, /Renew in Accounts/);
 });
 
-test("limits: the composer line shows from 80 %, amber then red from 90 % with an icon, says when it renews, and says a signed-out account is signed out", async () => {
+test("limits: the composer line shows only once a limit is used up, with when it renews, and says a signed-out account is signed out", async () => {
   await loadViews();
   const { ComposerLimitLine } =
     await import("../src/sessions/view/ComposerLimitLine");
@@ -3905,23 +3992,32 @@ test("limits: the composer line shows from 80 %, amber then red from 90 % with a
       ],
     });
 
-  assert.equal(render(at(79)), "");
-  const warn = render(at(80, NOW + 2 * 3_600_000));
-  assert.match(warn, /data-tone="warn"/);
-  assert.match(warn, /<svg[^>]*aria-hidden="true"/);
-  assert.match(warn, /text-warn-foreground/);
-  assert.match(warn, />5-hour period: 80% used · Renews at \d{2}:\d{2}</);
-  const crit = render(at(95, NOW + 2 * 3_600_000));
-  assert.match(crit, /data-tone="crit"/);
-  assert.match(crit, /text-crit/);
-  assert.match(crit, /5-hour period: 95% used/);
-  // A full window, renewing in days: the weekday.
-  const full = render(at(130, NOW + 3 * 86_400_000));
-  assert.match(full, /5-hour period: Full · Renews [A-Z][a-z]+day</);
+  // Filling up is the account chip's to say, however full.
+  for (const used of [79, 80, 95, 99.6]) {
+    assert.equal(render(at(used, NOW + 2 * 3_600_000)), "", `${used} %`);
+  }
+  // Used up: the period and when it renews, in the critical tone with an icon; days away, the day.
+  const full = render(at(100, NOW + 2 * 3_600_000));
+  assert.match(full, /data-tone="full"/);
+  assert.match(full, /<svg[^>]*aria-hidden="true"/);
+  assert.match(full, /text-crit/);
+  assert.match(full, />5-hour period: Full · Renews at \d{2}:\d{2}</);
+  assert.match(
+    render(at(130, NOW + 3 * 86_400_000)),
+    /5-hour period: Full · Renews [A-Z][a-z]+day</,
+  );
   // A renewal already past: the window is empty again, so no line.
-  assert.equal(render(at(97, NOW - 60_000)), "");
-  // A CLI entry speaks the same way.
-  assert.match(render({ ...CODEX_CLI }), /Weekly period: Full/);
+  assert.equal(render(at(100, NOW - 60_000)), "");
+  // Two used up: the one that keeps the session waiting longest.
+  const both = at(100, NOW + 2 * 3_600_000);
+  both.windows[0] = {
+    ...both.windows[0],
+    usedPercent: 100,
+    resetsAt: NOW + 3 * 86_400_000,
+  };
+  assert.match(render(both), /Weekly period: Full · Renews [A-Z][a-z]+day</);
+  // A CLI entry speaks the same way; without a renewal time, no time is made up.
+  assert.match(render({ ...CODEX_CLI }), />Weekly period: Full</);
 
   // Signed out: the words and the button where pages can be opened, the words alone elsewhere.
   const out = render(WORK_OUT, () => {});
@@ -3929,6 +4025,145 @@ test("limits: the composer line shows from 80 %, amber then red from 90 % with a
   assert.match(out, /Sign-in ended/);
   assert.match(out, /data-slot="composer-limit-renew"[^>]*>Renew in Accounts</);
   assert.doesNotMatch(render(WORK_OUT), /Renew in Accounts/);
+});
+
+test("limits: what the failure banner says is not said again under it; an ended sign-in after another failure is", async () => {
+  await loadViews();
+  const { ComposerLimitLine } =
+    await import("../src/sessions/view/ComposerLimitLine");
+  const line = (
+    entry: Limits,
+    failure?: "signed-out" | "usage-limit" | "provider",
+  ) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("en") },
+        createElement(ComposerLimitLine, { entry, now: NOW, failure }),
+      ),
+    );
+  const hit: Limits = {
+    ...PERSONAL,
+    hit: { at: NOW - 60_000, resetsAt: NOW + 3_600_000 },
+  };
+  assert.equal(line(WORK_OUT, "signed-out"), "");
+  assert.match(line(WORK_OUT, "usage-limit"), /Sign-in ended/);
+  assert.equal(line(hit, "usage-limit"), "");
+  assert.equal(line(CODEX_CLI, "usage-limit"), "");
+  assert.match(line(hit, "provider"), /The last message hit a limit/);
+  assert.match(line(hit), /The last message hit a limit/);
+});
+
+test("limits: a limit of one model says something only to that model's sessions, the agent's default too; the menu lists it for all", async () => {
+  const { ThreadView } = await loadViews();
+  const { entryForModel } = await import("../src/sessions/lib/limits");
+  const entry: Limits = {
+    ...PERSONAL,
+    windows: [
+      { ...PERSONAL.windows[0], usedPercent: 40 },
+      { id: "weekly", label: "weekly", usedPercent: 55 },
+      {
+        id: "seven_day_fable",
+        label: "Fable (weekly)",
+        usedPercent: 100,
+        model: "fable",
+      },
+    ],
+  };
+  const ids = (model?: string) =>
+    entryForModel(entry, model)?.windows.map((w) => w.id);
+  assert.deepEqual(ids("claude-opus-5-6"), ["five-hour", "weekly"]);
+  assert.deepEqual(ids("claude-fable-5-2[1m]"), [
+    "five-hour",
+    "weekly",
+    "seven_day_fable",
+  ]);
+  // The agent's own default, where it does not say which model that is.
+  assert.deepEqual(ids(undefined), ["five-hour", "weekly"]);
+  // A vendor's key that names a kind of client, not a model, holds for every one.
+  const apps = {
+    id: "seven_day_oauth_apps",
+    label: "Oauth Apps (weekly)",
+    usedPercent: 100,
+  };
+  const withApps = { ...entry, windows: [...entry.windows, apps] };
+  assert.deepEqual(
+    entryForModel(withApps, "claude-opus-5-6")?.windows.map((w) => w.id),
+    ["five-hour", "weekly", "seven_day_oauth_apps"],
+  );
+  // One version's limit is met by the family: which id it has is the agent's.
+  const versioned = {
+    ...entry,
+    windows: [{ ...entry.windows[2], model: "opus_5" }],
+  };
+  assert.equal(entryForModel(versioned, "claude-opus-5-6"), versioned);
+  // Nothing of another agent's entry is a guess's to take.
+  const codex = { ...CODEX_CLI, windows: entry.windows };
+  assert.equal(entryForModel(codex, "gpt-6"), codex);
+
+  const p = makeProject("p1", "relay");
+  const draw = async (model: string | undefined, byDefault?: string) => {
+    const script = scriptedClient({
+      projects: [p],
+      threads: [
+        makeThread("t1", p.id, {
+          accountId: "acc-personal",
+          accountName: "Vertex 2",
+          ...(model ? { model } : {}),
+        }),
+      ],
+    });
+    const client = withLimits(script.client, [entry]);
+    const listed: SessionsClient = {
+      ...client,
+      call: (method, params) =>
+        method === "models.get"
+          ? (Promise.resolve({
+              models: ["opus", "fable"].map((id) => ({
+                id,
+                name: id,
+                efforts: [],
+                isDefault: id === byDefault,
+                variants: [],
+              })),
+            }) as ReturnType<typeof client.call<typeof method>>)
+          : client.call(method, params),
+    };
+    const store = createSessionsStore(listed);
+    await store.start();
+    await store.openThread("t1");
+    await store.loadModels("claude", "acc-personal");
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nContext.Provider,
+          { value: i18nValue("en") },
+          createElement(SessionsProvider, { store }, createElement(ThreadView)),
+        ),
+      );
+      return {
+        line: /data-slot="composer-limit-line"[^>]*title="([^"]*)"/.exec(
+          html,
+        )?.[1],
+        chip: /data-slot="account-chip-used"[^>]*>([^<]*)</.exec(html)?.[1],
+      };
+    } finally {
+      store.dispose();
+    }
+  };
+  assert.deepEqual(await draw("claude-opus-5-6"), {
+    line: undefined,
+    chip: "55%",
+  });
+  const full = { line: "Fable (weekly): Full", chip: "Full" };
+  assert.deepEqual(await draw("claude-fable-5-2"), full);
+  // No model chosen: the one the agent marks as its default counts, where it marks one.
+  assert.deepEqual(await draw(undefined, "fable"), full);
+  for (const byDefault of ["opus", undefined])
+    assert.deepEqual(await draw(undefined, byDefault), {
+      line: undefined,
+      chip: "55%",
+    });
 });
 
 test("limits: the composer line follows the open thread's entry, and Send stays enabled when its account is signed out", async () => {
@@ -4073,7 +4308,7 @@ test("limits: the last message hit a limit — its block, its chip and the compo
   );
   assert.match(chip, /stroke-crit/);
 
-  // The composer line takes the place of the percentage line.
+  // The composer line says the same.
   const line = el(
     createElement(ComposerLimitLine, { entry: hitEntry, now: NOW }),
   );

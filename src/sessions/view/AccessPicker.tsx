@@ -310,7 +310,7 @@ export function AccessPicker({
       <span className="truncate">{label}</span>
       <ChevronDown
         aria-hidden="true"
-        className="size-3 shrink-0 text-muted-foreground"
+        className="size-3 shrink-0 text-muted-foreground group-data-[compact]/chips:hidden"
       />
     </button>
   );

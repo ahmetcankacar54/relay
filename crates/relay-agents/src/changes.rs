@@ -27,6 +27,8 @@ pub const MAX_DIFF: usize = 300 * 1024;
 /// How much of the status one answer carries, and how long git may take for the whole answer.
 pub const MAX_STATUS: usize = 64 * 1024;
 pub const GIT_TIME: Duration = Duration::from_secs(15);
+/// How long git may take for [`read_summary`]: a header is not worth waiting longer for.
+pub const SUMMARY_TIME: Duration = Duration::from_secs(5);
 
 /// The most files one answer lists.
 pub const MAX_FILES: usize = 2_000;
@@ -64,10 +66,33 @@ pub struct Changes {
     /// Its own configuration names something git would run, or it could not be checked:
     /// nothing was read.
     pub hidden: bool,
+    /// The branch checked out in the folder, without `refs/heads/`; `None` when `HEAD` is
+    /// detached or nothing was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub files: Vec<ChangedFile>,
     /// Unified diff against `HEAD` (or against the empty tree when there is no commit yet).
     pub diff: String,
     /// A cap or the time limit cut something.
+    pub truncated: bool,
+}
+
+/// How much changed in a folder since its last commit, and on which branch: what a session's
+/// header says. Read as [`Changes`] are, without the patch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesSummary {
+    /// The folder is itself a git repository, and was read.
+    pub repository: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Changed files git tracks.
+    pub files: u32,
+    /// New files git does not track yet. Never opened, so their lines are not counted.
+    pub untracked: u32,
+    pub added: u64,
+    pub removed: u64,
+    /// A cap or the time limit cut something: there is more than this says.
     pub truncated: bool,
 }
 
@@ -536,10 +561,84 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
         Gate::Hidden => return Changes::hidden(),
         Gate::Open(git) => git,
     };
+    let (mut out, base) = match list(&git) {
+        Listed::Whole(out, base) => (out, base),
+        Listed::Ended(out) => return out,
+    };
+    let patch: Vec<&str> = against(&base).collect();
+    match git.run(GUARDS, &patch, MAX_DIFF) {
+        Run::Done(bytes, cut) => {
+            out.diff = String::from_utf8_lossy(&bytes).into_owned();
+            out.truncated |= cut;
+        }
+        Run::Failed => return Changes::hidden(),
+        Run::Late => return late(out),
+    }
+    out
+}
+
+/// The branch and the counts of `folder`, without its patch, within [`SUMMARY_TIME`]. A folder
+/// that is no repository, or one that is not read, answers `repository: false`.
+pub fn read_summary(folder: &Path, env: &Env) -> ChangesSummary {
+    let Gate::Open(git) = open(folder, env, Instant::now() + SUMMARY_TIME) else {
+        return ChangesSummary::default();
+    };
+    let (Listed::Whole(changes, _) | Listed::Ended(changes)) = list(&git);
+    if changes.hidden {
+        return ChangesSummary::default();
+    }
+    let mut out = ChangesSummary {
+        repository: true,
+        branch: changes.branch,
+        truncated: changes.truncated,
+        ..ChangesSummary::default()
+    };
+    for file in &changes.files {
+        if file.status == ChangeStatus::Untracked {
+            out.untracked += 1;
+        } else {
+            out.files += 1;
+            out.added += u64::from(file.added.unwrap_or(0));
+            out.removed += u64::from(file.removed.unwrap_or(0));
+        }
+    }
+    out
+}
+
+/// What [`list`] found.
+enum Listed {
+    /// Everything but the patch, and what the work tree was compared with.
+    Whole(Changes, String),
+    /// The answer as it stands: nothing was read, or the time ran out.
+    Ended(Changes),
+}
+
+/// The arguments of `git diff` against `base`, in the shape every diff here has.
+fn against(base: &str) -> impl Iterator<Item = &str> {
+    ["diff", base]
+        .into_iter()
+        .chain(SHAPE.iter().copied())
+        .chain(["--find-renames"])
+}
+
+/// The branch and the files of an open repository, with their counts.
+fn list(git: &Git) -> Listed {
+    let hidden = || Listed::Ended(Changes::hidden());
     let mut out = Changes {
         repository: true,
         ..Changes::default()
     };
+    // A detached `HEAD` ends it with an error: no branch.
+    match git.run(GUARDS, &["symbolic-ref", "--quiet", "HEAD"], 1024) {
+        Run::Done(bytes, false) => {
+            out.branch = String::from_utf8_lossy(&bytes)
+                .trim()
+                .strip_prefix("refs/heads/")
+                .map(str::to_owned);
+        }
+        Run::Done(..) | Run::Failed => {}
+        Run::Late => return Listed::Ended(late(out)),
+    }
     let has_head = match git.run(
         GUARDS,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
@@ -547,7 +646,7 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
     ) {
         Run::Done(..) => true,
         Run::Failed => false,
-        Run::Late => return late(out),
+        Run::Late => return Listed::Ended(late(out)),
     };
     match git.status(&["--porcelain=v1", "-z"], MAX_LIST) {
         Run::Done(bytes, cut) => {
@@ -555,34 +654,29 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
             out.files = files;
             out.truncated |= cut || more;
         }
-        Run::Failed => return Changes::hidden(),
-        Run::Late => return late(out),
+        Run::Failed => return hidden(),
+        Run::Late => return Listed::Ended(late(out)),
     }
 
     // Without a commit yet, the work tree is compared with the empty tree, so what is staged
     // shows as added, with its patch and counts (a plain `git diff` would compare it with the
     // index and show nothing of it).
-    let empty_tree = if has_head {
-        None
+    let base = if has_head {
+        "HEAD".to_owned()
     } else {
         match git.run(GUARDS, &["hash-object", "-t", "tree", "--stdin"], 256) {
             Run::Done(bytes, false) => {
                 let id = String::from_utf8_lossy(&bytes).trim().to_owned();
                 if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Changes::hidden();
+                    return hidden();
                 }
-                Some(id)
+                id
             }
-            Run::Late => return late(out),
-            _ => return Changes::hidden(),
+            Run::Late => return Listed::Ended(late(out)),
+            _ => return hidden(),
         }
     };
-    let base: Vec<&str> = match &empty_tree {
-        None => vec!["diff", "HEAD"],
-        Some(tree) => vec!["diff", tree.as_str()],
-    };
-    let shape = || base.iter().chain(SHAPE).chain(&["--find-renames"]).copied();
-    let numstat: Vec<&str> = shape().chain(["--numstat", "-z"]).collect();
+    let numstat: Vec<&str> = against(&base).chain(["--numstat", "-z"]).collect();
     match git.run(GUARDS, &numstat, MAX_LIST) {
         Run::Done(bytes, cut) => {
             let counts = parse_numstat(&bytes);
@@ -597,19 +691,10 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
             }
             out.truncated |= cut;
         }
-        Run::Failed => return Changes::hidden(),
-        Run::Late => return late(out),
+        Run::Failed => return hidden(),
+        Run::Late => return Listed::Ended(late(out)),
     }
-    let patch: Vec<&str> = shape().collect();
-    match git.run(GUARDS, &patch, MAX_DIFF) {
-        Run::Done(bytes, cut) => {
-            out.diff = String::from_utf8_lossy(&bytes).into_owned();
-            out.truncated |= cut;
-        }
-        Run::Failed => return Changes::hidden(),
-        Run::Late => return late(out),
-    }
-    out
+    Listed::Whole(out, base)
 }
 
 fn late(mut out: Changes) -> Changes {

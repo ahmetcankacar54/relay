@@ -1,7 +1,6 @@
 //! Helpers for the P4Services ports: polling waits and shell-script CLI stand-ins.
 #![allow(dead_code)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -18,14 +17,30 @@ pub fn until(mut check: impl FnMut() -> bool) {
 }
 
 /// Writes an executable `/bin/sh` script named `name` in `dir`.
+///
+/// On Unix a process of its own writes it. Open for writing in this one, the file would be so in a
+/// process that another test starts at that moment too, until that one runs its own program, and
+/// Linux runs no file that is open for writing ("text file busy").
 pub fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let file = dir.join(name);
-    fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let text = format!("#!/bin/sh\n{body}\n");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(&file)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
     }
+    #[cfg(not(unix))]
+    std::fs::write(&file, text).unwrap();
     file
 }
 

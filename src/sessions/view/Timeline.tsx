@@ -10,7 +10,7 @@ import { MarkdownContent } from "../lib/markdown";
 import {
   groupTimelineItems,
   isImageOnly,
-  reversibleTurnEnds,
+  reversibleTurns,
   type TimelineEntry,
 } from "../lib/timeline";
 import {
@@ -19,12 +19,17 @@ import {
   type OpenThreadState,
   type PendingMessage,
 } from "../store";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalTrace } from "./ApprovalTrace";
 import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
-import { QuestionCard } from "./QuestionCard";
-import { ReversePatchButton, UndoFromHereButton } from "./RestoreParts";
-import { NoticeRow, PendingRow, WorkingRow } from "./TimelineRows";
+import { AnsweredQuestion } from "./QuestionCard";
+import { TurnMenu } from "./RestoreParts";
+import {
+  NoticeRow,
+  PendingRow,
+  WaitingQuestionRow,
+  WorkingRow,
+} from "./TimelineRows";
 import type { ThreadResponsesState } from "./useThreadResponses";
 import { useJumpToItem } from "./useJumpToItem";
 import type { ThreadScrollState } from "./useThreadScroll";
@@ -49,12 +54,15 @@ export interface TimelineProps {
   responses: ThreadResponsesState;
   onOpenLink?: (url: string) => void;
   onRetryPending: (clientMsgId: string) => void;
-  /** "Undo from here…" under each user message: given only on the desktop, for a thread with a
-   * live working copy and no turn running (R4g). */
+  /** The approval the card above the composer asks now. */
+  askedApprovalId?: string;
+  /** "Undo from here…" in each turn's menu: given only on the desktop, for a thread with a live
+   * working copy and no turn running (R4g). */
   onUndoFrom?: (turn: number) => void;
-  /** "Copy reverse patch…" at the end of each finished turn whose edits the agent reported: given
+  /** "Copy reverse patch…" in the menu of each finished turn whose edits the agent reported: given
    * only for a thread without a live working copy (R4g). */
   onReversePatch?: (turn: number) => void;
+  isNarrow: boolean;
 }
 
 export function Timeline({
@@ -69,8 +77,10 @@ export function Timeline({
   responses,
   onOpenLink,
   onRetryPending,
+  askedApprovalId,
   onUndoFrom,
   onReversePatch,
+  isNarrow,
 }: TimelineProps) {
   const { t, language } = useI18n();
   const notPassedOn = useSessions((s) => s.notPassedOn);
@@ -80,19 +90,16 @@ export function Timeline({
     () => groupTimelineItems(items, thread),
     [items, thread],
   );
-  /** Where each finished turn with reported edits ends: its last entry's index. */
+  /** The turns whose menu offers a reverse patch. */
   const reversible = onReversePatch !== undefined;
   const moreAfter =
     openThread?.id === activeThreadId && openThread.moreAfter === true;
-  const turnEnds = useMemo(
+  const reversed = useMemo(
     () =>
       reversible
-        ? reversibleTurnEnds(entries, items, thread, {
-            moreAfter,
-            projectPath,
-          })
-        : new Map<number, number>(),
-    [entries, items, thread, reversible, moreAfter, projectPath],
+        ? reversibleTurns(items, thread, { moreAfter, projectPath })
+        : undefined,
+    [items, thread, reversible, moreAfter, projectPath],
   );
   const mark = useJumpToItem({
     scrollerRef: scroll.scrollerRef,
@@ -122,7 +129,10 @@ export function Timeline({
     }
     const item = entry.item;
     switch (item.type) {
-      case "user-message":
+      case "user-message": {
+        const hasText = !isImageOnly(item, imageOnlyText);
+        const undoes = onUndoFrom !== undefined && item.turn > 0;
+        const reverses = reversed?.has(item.turn) === true;
         return (
           <div
             key={item.id}
@@ -131,20 +141,33 @@ export function Timeline({
             data-mark={markOf(item.id)}
             className={cn("flex flex-col items-end gap-2", JUMP_MARK_CLASS)}
           >
-            {!isImageOnly(item, imageOnlyText) && (
-              <div
-                data-slot="user-message-text"
-                className="max-w-[85%] rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground"
-              >
-                {item.text}
+            {(hasText || undoes || reverses) && (
+              <div className="flex w-full min-w-0 items-center justify-end gap-1">
+                {(undoes || reverses) && (
+                  <TurnMenu
+                    onUndoFrom={
+                      undoes ? () => onUndoFrom?.(item.turn) : undefined
+                    }
+                    onReversePatch={
+                      reverses ? () => onReversePatch?.(item.turn) : undefined
+                    }
+                    roomy={isNarrow}
+                  />
+                )}
+                {hasText && (
+                  <div
+                    data-slot="user-message-text"
+                    className="max-w-[85%] min-w-0 rounded-lg border border-border bg-muted px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground"
+                  >
+                    {item.text}
+                  </div>
+                )}
               </div>
             )}
             <MessageImages ids={item.attachments} />
-            {onUndoFrom && item.turn > 0 && (
-              <UndoFromHereButton onClick={() => onUndoFrom(item.turn)} />
-            )}
           </div>
         );
+      }
 
       case "assistant-message":
         return (
@@ -175,13 +198,14 @@ export function Timeline({
       case "approval": {
         const key = `${activeThreadId}:${item.id}`;
         return (
-          <ApprovalCard
+          <ApprovalTrace
             key={item.id}
             item={item}
-            placement="timeline"
-            primaryAction={false}
+            projectPath={projectPath}
+            homeDir={homeDir}
             locked={Boolean(responses.approvalLockedIds[key])}
             error={responses.approvalErrors[key]}
+            asked={item.id === askedApprovalId}
             notPassedOn={Boolean(
               notPassedOn[notPassedOnKey(activeThreadId, item.id)],
             )}
@@ -193,19 +217,13 @@ export function Timeline({
       }
 
       case "question": {
-        const key = `${activeThreadId}:${item.id}`;
-        return (
-          <QuestionCard
+        return item.status === "in-progress" ? (
+          <WaitingQuestionRow key={item.id} item={item} t={t} />
+        ) : (
+          <AnsweredQuestion
             key={item.id}
             item={item}
-            placement="timeline"
-            draft={responses.questionDrafts[key] ?? ""}
-            onDraftChange={responses.handleQuestionDraftChange}
-            locked={Boolean(responses.questionLockedIds[key])}
-            error={responses.questionErrors[key]}
-            onAnswer={(itemId, answer) =>
-              void responses.handleAnswerQuestion(itemId, answer)
-            }
+            error={responses.questionErrors[`${activeThreadId}:${item.id}`]}
           />
         );
       }
@@ -218,7 +236,7 @@ export function Timeline({
         ref={scroll.scrollerRef}
         data-slot="timeline-scroller"
         onScroll={scroll.handleTimelineScroll}
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="@container/stream min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4 min-[720px]:px-6">
           {openThread?.error && (
@@ -264,19 +282,7 @@ export function Timeline({
             </div>
           )}
 
-          {entries.flatMap((entry, index) => {
-            const node = renderEntry(entry);
-            const turn = turnEnds.get(index);
-            return turn === undefined || !onReversePatch
-              ? [node]
-              : [
-                  node,
-                  <ReversePatchButton
-                    key={`turn-end-${turn}`}
-                    onClick={() => onReversePatch(turn)}
-                  />,
-                ];
-          })}
+          {entries.map(renderEntry)}
 
           {openThread?.moreAfter && items.length > 0 && (
             <div className="flex justify-center">

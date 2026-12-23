@@ -631,6 +631,7 @@ fn rate_window(
         label,
         used_percent: used.clamp(0.0, 100.0),
         resets_at,
+        model: None,
     })
 }
 

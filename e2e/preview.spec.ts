@@ -176,29 +176,30 @@ for (const viewport of [
     }
     await page.getByRole("link", { name: /Run database migration/ }).click();
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .filter({ has: page.locator('[data-slot="approval-diff"]') })
-      .first();
-    await expect(card).toBeVisible();
-    const scroller = card.locator('[data-slot="approval-scroller"]');
-    const inCard = await reachLines(scroller);
-    expect(inCard.blocks).toBeGreaterThan(0);
-    expect(
-      inCard.clipped.every((gap) => gap <= 1),
-      JSON.stringify(inCard),
-    ).toBe(true);
-    expect(inCard.scrolls).toBe(true);
-    expect(inCard.lastInside).toBe(true);
-    expect(
-      await buttonsInView(
-        page,
-        card.locator('[data-slot="approval-actions"]'),
-        scroller,
-      ),
-    ).toEqual({ inViewport: true, inScroller: false });
+    // Two approvals wait. The stream has a line for each and asks nothing; the card above the
+    // composer asks the first one, and allows a change to a file only through Review.
+    const stream = page.locator('[data-slot="timeline-scroller"]');
+    const waiting = stream.locator(
+      '[data-slot="approval-trace"][data-status="in-progress"]',
+    );
+    await expect(waiting).toHaveCount(2);
+    await expect(stream.locator('[data-slot="approval-option"]')).toHaveCount(
+      0,
+    );
+    const bar = page.locator('[data-slot="approval-bar"]');
+    await expect(
+      bar.locator('[data-slot="approval-option"]'),
+      "Deny alone",
+    ).toHaveText(["Deny"]);
+    const id = await bar
+      .locator('[data-slot="approval-bar-card"]')
+      .getAttribute("data-item-id");
+    const line = page.locator(
+      `[data-slot="approval-trace"][data-item-id="${id}"]`,
+    );
+    await expect(line).toHaveAttribute("data-status", "in-progress");
 
-    await card.locator('[data-slot="approval-open-larger"]').click();
+    await bar.locator('[data-slot="approval-review"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
     await expect(dialog).toBeVisible();
     const dialogScroller = dialog.locator(
@@ -222,21 +223,24 @@ for (const viewport of [
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
 
-    // Answered, the diff folds; opened again it keeps its full height.
-    const id = await card.getAttribute("data-item-id");
-    const answered = page.locator(
-      `[data-slot="approval-card"][data-item-id="${id}"]`,
-    );
-    // The page clock is fixed, so let the click guard of the card run out.
+    // Allowed in the dialog, its line says so and opens every line again.
+    await bar.locator('[data-slot="approval-review"]').click();
+    // The page clock is fixed, so let the dialog's click guard run out.
     await page.clock.runFor(1000);
-    await answered
+    await dialog
       .locator('[data-slot="approval-option"][data-choice="allow-once"]')
       .click();
-    await expect(answered).toHaveAttribute("data-status", "completed");
-    await answered.locator('[data-slot="diff-toggle"]').first().click();
-    const reopened = await reachLines(
-      answered.locator('[data-slot="approval-scroller"]'),
+    await expect(dialog).toHaveCount(0);
+    await expect(line).toHaveAttribute("data-status", "completed");
+    await expect(line.locator('[data-slot="approval-result"]')).toHaveText(
+      "Allowed once",
     );
+    await line.locator('[data-slot="approval-show"]').click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-slot="approval-option"]')).toHaveCount(
+      0,
+    );
+    const reopened = await reachLines(dialogScroller);
     expect(
       reopened.clipped.every((gap) => gap <= 1),
       JSON.stringify(reopened),
@@ -244,6 +248,124 @@ for (const viewport of [
     expect(reopened.lastInside).toBe(true);
   });
 }
+
+test("sessions approvals: answered by keyboard, the focus goes to the next card, never onto a button, then to the composer; an Enter held down answers and sends nothing", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("link", { name: /Run database migration/ }).click();
+  const composer = page.locator('[data-slot="composer"] textarea');
+  await composer.fill("A draft that is not finished");
+  const card = page.locator('[data-slot="approval-bar-card"]');
+  const waiting = page.locator(
+    '[data-slot="approval-trace"][data-status="in-progress"]',
+  );
+  await expect(card).toHaveAccessibleName("Change this file? Edit");
+
+  // Review, then allow in the dialog.
+  await card.getByRole("button", { name: "Review" }).press("Enter");
+  const dialog = page.locator('[data-slot="approval-dialog"]');
+  const allowInDialog = dialog.getByRole("button", { name: "Allow once" });
+  await page.clock.runFor(1000);
+  await expect(allowInDialog).toHaveAttribute("data-armed", "true");
+  await allowInDialog.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(card).toHaveAccessibleName("Run this command? bash");
+  await expect(card).toBeFocused();
+  await page.clock.runFor(1000);
+  await page.keyboard.press("Enter");
+  await expect(waiting).toHaveCount(1);
+
+  // Tab reaches its first button.
+  const allow = card.getByRole("button", { name: "Allow once" });
+  await page.keyboard.press("Tab");
+  await expect(allow).toBeFocused();
+  await expect(allow).toHaveAttribute("data-armed", "true");
+  // Held down: the first press answers, and what comes after it goes nowhere.
+  await page.keyboard.down("Enter");
+  await expect(card).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(composer).toHaveValue("A draft that is not finished");
+  await expect(page.locator('[data-slot="user-message"]')).toHaveCount(1);
+});
+
+for (const [width, lines] of [
+  [1280, 1],
+  [720, 2],
+  [390, 2],
+] as const) {
+  test(`sessions approvals: a line of the stream says the file whole, on a second line where there is no room beside its state, at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Run database migration/);
+    const line = page
+      .locator('[data-slot="approval-trace"][data-status="in-progress"]')
+      .first();
+    await expect(line).toContainText("Needs approval");
+    const file = line.locator('[data-slot="approval-subject"]');
+    await expect(file).toHaveText("migrations/004.sql");
+    expect(
+      await file.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      "the file is whole",
+    ).toBe(true);
+    const { height } = (await line.getByRole("button").boundingBox())!;
+    expect(height > 38 ? 2 : 1, `${height} px high`).toBe(lines);
+  });
+}
+
+test("sessions approvals: one answered by keyboard and the next with the mouse, from its line in the stream: the focus is left alone", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  await page.getByRole("link", { name: /Run database migration/ }).click();
+  const card = page.locator('[data-slot="approval-bar-card"]');
+  const dialog = page.locator('[data-slot="approval-dialog"]');
+  await card.getByRole("button", { name: "Review" }).press("Enter");
+  await page.clock.runFor(1000);
+  await dialog.getByRole("button", { name: "Allow once" }).press("Enter");
+  await expect(card).toHaveAccessibleName("Run this command? bash");
+  await expect(card).toBeFocused();
+
+  // The next is not answered on its card, which is what the keyboard's focus went to.
+  await page
+    .locator('[data-slot="approval-trace"][data-status="in-progress"]')
+    .getByRole("button", { name: "Show" })
+    .click();
+  await page.clock.runFor(1000);
+  await dialog.getByRole("button", { name: "Allow once" }).click();
+  await expect(card).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.locator('[data-slot="composer"] textarea'),
+  ).not.toBeFocused();
+});
+
+test("sessions approvals: a Deny that ends the turn leaves the focus in the composer; after the mouse the focus is left alone", async ({
+  page,
+}) => {
+  await open(page, "#/oturumlar", "Sessions");
+  const composer = page.locator('[data-slot="composer"] textarea');
+  const bar = page.locator('[data-slot="approval-bar"]');
+  await page.getByRole("link", { name: /Run database migration/ }).click();
+  await page.clock.runFor(1000);
+  await bar.getByRole("button", { name: "Deny" }).press("Enter");
+  await expect(bar).toHaveCount(0);
+  await expect(composer).toBeFocused();
+
+  // A question, answered with the mouse: a phone would open its keyboard.
+  await page.getByRole("link", { name: /Choose cache backend/ }).click();
+  const question = page.locator('[data-slot="question-bar-card"]');
+  await expect(question).toHaveAccessibleName(
+    "Which cache backend should I use?",
+  );
+  await question.getByRole("button", { name: "SQLite" }).click();
+  await expect(question).toHaveCount(0);
+  await expect(composer).not.toBeFocused();
+});
 
 /** Whether a box lies wholly inside another, to the pixel. */
 function inside(
@@ -687,7 +809,7 @@ for (const viewport of [
   { width: 1280, height: 800 },
   { width: 390, height: 844 },
 ]) {
-  test(`sessions limits: the account chip says how full the session's account is, its menu shows the limits, and with the composer line at 86 % all of it fits at ${viewport.width} px`, async ({
+  test(`sessions limits: the account chip says how full the session's account is, in view where the chips scroll too, its menu shows the limits, and the composer line only a limit that was hit, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -699,21 +821,30 @@ for (const viewport of [
     const surface = page.locator('[data-picker="account-limits"]');
     const block = surface.locator('[data-slot="limits-block"]');
 
-    // The session on the account near its limit: one slim line above the chips, Send in view.
+    // The session on the account near its limit: the chip warns, in the row's view, and no line
+    // takes room for it.
     await openThread(page, /Add sessions client and store/);
     const line = page.locator('[data-slot="composer-limit-line"]');
-    await expect(line).toHaveAttribute("data-tone", "warn");
-    await expect(line).toContainText(
-      /^5-hour period: 86% used · Renews at \d{2}:\d{2}$/,
-    );
+    await expect(line).toHaveCount(0);
     const composerBox = await composer.boundingBox();
     expect(inside(composerBox, window)).toBe(true);
-    const lineBox = await line.boundingBox();
-    expect(inside(lineBox, composerBox!)).toBe(true);
     const chips = page.locator('[data-slot="composer-chips"]');
     const chipsBox = await chips.boundingBox();
     expect(inside(chipsBox, composerBox!)).toBe(true);
-    expect(lineBox!.y + lineBox!.height).toBeLessThanOrEqual(chipsBox!.y + 1);
+    // Beside the chips, which scroll where the composer is not wide: it never goes out of view.
+    const chipBox = await chip.boundingBox();
+    expect(inside(chipBox, composerBox!)).toBe(true);
+    expect(chipBox!.x).toBeGreaterThanOrEqual(
+      chipsBox!.x + chipsBox!.width - 4,
+    );
+    await expect(chip).toHaveText(/^Personal\s86%$/);
+    await expect(
+      chip.locator('[data-slot="account-chip-name"]'),
+      "the name gives way to the figure",
+    ).toBeVisible({ visible: !narrow });
+    await expect(chip.locator('[data-slot="account-chip-used"]')).toHaveClass(
+      /text-warn-foreground/,
+    );
     const send = page.locator('[data-slot="composer-send"]');
     expect(inside(await send.boundingBox(), window)).toBe(true);
     expect(inside(await send.boundingBox(), composerBox!)).toBe(true);
@@ -722,7 +853,7 @@ for (const viewport of [
     await expect(chip).toHaveAccessibleName("Account: Personal 86%");
     await expect(chip).toHaveAttribute(
       "title",
-      "Claude · Personal: 5-hour period 86% used",
+      /^Claude · Personal: 5-hour period 86% used · Renews at \d{2}:\d{2}$/,
     );
     await chip.click();
     await expect(surface).toHaveAttribute(
@@ -749,7 +880,11 @@ for (const viewport of [
     await expect(line).toContainText(
       /^The last message hit a limit · Renews at \d{2}:\d{2}$/,
     );
-    expect(inside(await line.boundingBox(), composerBox!)).toBe(true);
+    const lineBox = await line.boundingBox();
+    expect(inside(lineBox, (await composer.boundingBox())!)).toBe(true);
+    expect(lineBox!.y + lineBox!.height).toBeLessThanOrEqual(
+      (await chips.boundingBox())!.y + 1,
+    );
     expect(inside(await send.boundingBox(), window)).toBe(true);
     await expect(chip).toHaveAccessibleName("Account: Personal Full");
     await chip.click();
@@ -772,12 +907,15 @@ for (const viewport of [
     await chip.click();
     await expect(block).toContainText("Signed in to the CLI");
     await expect(block).toContainText("Usage data is out of date");
+    await expect(block).toContainText(
+      "Which of these a session uses is not known.",
+    );
     expect(inside(await settledBox(surface), window)).toBe(true);
     await expectNothingCut(surface, "the CLI's limits");
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions limits: an entry the engine says is gone loses its figures in the open menu and the chip, and the composer's line goes, at once at ${viewport.width} px`, async ({
+  test(`sessions limits: an entry the engine says is gone loses its figures in the open menu and the chip at once, and the composer says its account was removed, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -785,7 +923,7 @@ for (const viewport of [
     const window = { x: 0, y: 0, ...viewport };
     await openThread(page, /Add sessions client and store/);
     const line = page.locator('[data-slot="composer-limit-line"]');
-    await expect(line).toBeVisible();
+    await expect(line).toHaveCount(0);
 
     // The removal comes a little later, while the menu is open.
     await sendMessage(page, "pause 1500\nlimit gone");
@@ -1634,7 +1772,7 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions approvals: each shape real agents send fits its card and its dialog with every line in reach, the input as labelled lines, and focus comes back at ${viewport.width} px`, async ({
+  test(`sessions approvals: each shape real agents send is asked in a card that fits and shown whole in a dialog with every line in reach, the input as labelled lines, and focus comes back at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -1652,18 +1790,35 @@ for (const viewport of SIZES) {
     await sendMessage(page, shapes.map((shape) => `ask ${shape}`).join("\n"));
 
     for (const shape of shapes) {
-      const asking = page
-        .locator('[data-slot="approval-card"][data-status="in-progress"]')
-        .last();
-      await expect(asking, shape).toBeVisible();
-      // This card, by its item: the next one may ask as soon as it is answered.
-      const id = await asking.getAttribute("data-item-id");
-      const card = page.locator(
-        `[data-slot="approval-card"][data-status="in-progress"][data-item-id="${id}"]`,
+      const card = page.locator('[data-slot="approval-bar-card"]');
+      await expect(card, shape).toBeVisible();
+      const id = await card.getAttribute("data-item-id");
+      const line = page.locator(
+        `[data-slot="approval-trace"][data-item-id="${id}"]`,
       );
-      await card.scrollIntoViewIfNeeded();
-      const scroller = card.locator('[data-slot="approval-scroller"]');
+      // Its line in the stream: one line on a wide window, two on a narrow one, inside the column.
+      await line.scrollIntoViewIfNeeded();
+      const lineBox = await settledBox(line);
+      expect(inside(lineBox, window), shape).toBe(true);
+      expect(lineBox!.height, shape).toBeLessThanOrEqual(
+        viewport.width < 720 ? 52 : 32,
+      );
+      // The card asks: all of it is on screen, and nothing serious for axe.
+      expect(inside(await settledBox(card), window), shape).toBe(true);
       await expectNothingCut(card, `${shape} card`);
+      const waiting = await seriousViolations(page);
+      expect(waiting, `${shape}: ${JSON.stringify(waiting, null, 2)}`).toEqual(
+        [],
+      );
+
+      // Review opens the whole of it: inside the window, every line in reach.
+      const review = card.locator('[data-slot="approval-review"]');
+      await review.click();
+      const dialog = page.locator('[data-slot="approval-dialog"]');
+      await expect(dialog).toBeVisible();
+      expect(inside(await settledBox(dialog), window), shape).toBe(true);
+      await expectNothingCut(dialog, `${shape} dialog`);
+      const scroller = dialog.locator('[data-slot="approval-dialog-scroller"]');
       // Every diff block keeps its lines; the last line of the last one can be reached.
       const lines = await reachLines(scroller);
       expect(lines.blocks, shape).toBeGreaterThan(0);
@@ -1673,7 +1828,7 @@ for (const viewport of SIZES) {
       ).toBe(true);
       if (shape !== "cut") expect(lines.lastInside, shape).toBe(true);
 
-      const detail = card.locator('[data-slot="approval-detail"]');
+      const detail = dialog.locator('[data-slot="approval-detail"]');
       if (shape === "codex-edit" || shape === "cut") {
         // Only diffs: no text box above them.
         await expect(detail).toHaveCount(0);
@@ -1695,23 +1850,27 @@ for (const viewport of SIZES) {
         await expect(
           detail.locator('[data-slot="approval-field"]'),
         ).toHaveCount(1);
-        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+        await expect(dialog.locator("pre").last()).toContainText(
+          "--- /dev/null",
+        );
       } else if (shape === "codex-new") {
         await expect(detail).toContainText("reason: Add the cache settings");
-        await expect(card.locator("pre").last()).toContainText("--- /dev/null");
+        await expect(dialog.locator("pre").last()).toContainText(
+          "--- /dev/null",
+        );
       } else if (shape === "part") {
         // A boolean in it: the input stays as it came.
         await expect(detail).not.toHaveAttribute("data-shape", "fields");
         await expect(detail).toContainText('"replace_all": false');
-        await expect(card).toContainText("\\ Ends with a line break");
+        await expect(dialog).toContainText("\\ Ends with a line break");
       }
       if (shape === "cut") {
-        const cutLines = card.locator('[data-slot="diff-cut"]');
+        const cutLines = dialog.locator('[data-slot="diff-cut"]');
         await expect(cutLines).toHaveCount(2);
         await expect(cutLines.first()).toHaveText(
           "The rest of this change is not shown",
         );
-        // Each is in reach in the card's scroller.
+        // Each is in reach in the dialog's scroller.
         for (const line of await cutLines.all()) {
           await line.scrollIntoViewIfNeeded();
           expect(await insideScroller(line, scroller)).toBe(true);
@@ -1719,7 +1878,7 @@ for (const viewport of SIZES) {
       }
       if (shape === "agy-edit") {
         // The `---` and `+++` lines stay whole: the block scrolls sideways to their end.
-        const pre = card.locator('[data-slot="approval-diff"] pre').first();
+        const pre = dialog.locator('[data-slot="approval-diff"] pre').first();
         const sideways = await pre.evaluate(async (el) => {
           const scrolls = el.scrollWidth > el.clientWidth;
           el.scrollLeft = el.scrollWidth;
@@ -1747,37 +1906,8 @@ for (const viewport of SIZES) {
       expect(
         await buttonsInView(
           page,
-          card.locator('[data-slot="approval-actions"]'),
-          scroller,
-        ),
-        shape,
-      ).toEqual({ inViewport: true, inScroller: false });
-      // Waiting, with the bar above the composer: nothing serious for axe.
-      const waiting = await seriousViolations(page);
-      expect(waiting, `${shape}: ${JSON.stringify(waiting, null, 2)}`).toEqual(
-        [],
-      );
-
-      // The larger dialog: inside the window, all of it reachable, nothing serious for axe.
-      const openLarger = card.locator('[data-slot="approval-open-larger"]');
-      await openLarger.click();
-      const dialog = page.locator('[data-slot="approval-dialog"]');
-      await expect(dialog).toBeVisible();
-      expect(inside(await settledBox(dialog), window), shape).toBe(true);
-      await expectNothingCut(dialog, `${shape} dialog`);
-      const dialogScroller = dialog.locator(
-        '[data-slot="approval-dialog-scroller"]',
-      );
-      const inDialog = await reachLines(dialogScroller);
-      expect(
-        inDialog.clipped.every((gap) => gap <= 1),
-        shape,
-      ).toBe(true);
-      expect(
-        await buttonsInView(
-          page,
           dialog.locator('[data-slot="approval-actions"]'),
-          dialogScroller,
+          scroller,
         ),
         shape,
       ).toEqual({ inViewport: true, inScroller: false });
@@ -1787,14 +1917,15 @@ for (const viewport of SIZES) {
       );
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
-      await expect.poll(() => hasFocus(openLarger), shape).toBe(true);
+      await expect.poll(() => hasFocus(review), shape).toBe(true);
 
       // Allowed, the next one comes.
+      await review.click();
       await page.clock.runFor(1000);
-      await card
+      await dialog
         .locator('[data-slot="approval-option"][data-choice="allow-once"]')
         .click();
-      await expect(card).toHaveCount(0);
+      await expect(line).toHaveAttribute("data-status", "completed");
     }
     expect(await pageScrollsSideways(page)).toBe(false);
   });
@@ -2141,7 +2272,7 @@ for (const viewport of SIZES) {
     ).toContainText("delete the build folder and every cache under it");
   });
 
-  test(`sessions approvals: each path is drawn exactly as the engine sent it and whole, in the card, the bar and the dialog, at ${viewport.width} px`, async ({
+  test(`sessions approvals: each path is drawn exactly as the engine sent it and whole, in the card and the dialog, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -2192,17 +2323,10 @@ for (const viewport of SIZES) {
       expect(paths[1].lead, what).toBeGreaterThan(4);
     };
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .last();
-    await expect(card).toBeVisible();
-    await card.scrollIntoViewIfNeeded();
-    await expectSent(card, "diff-path", "card");
-    await expectNothingCut(card, "paths card");
-
     const bar = page.locator('[data-slot="approval-bar"]');
-    await expectSent(bar, "approval-summary-path", "bar");
-    await expectNothingCut(bar, "paths bar");
+    await expect(bar).toBeVisible();
+    await expectSent(bar, "approval-summary-path", "card");
+    await expectNothingCut(bar, "paths card");
 
     await bar.locator('[data-slot="approval-review"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
@@ -2227,7 +2351,7 @@ for (const viewport of SIZES) {
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
-  test(`sessions approvals: an allow the agent never got says so in the card and its dialog, and the turn's failure says why, at ${viewport.width} px`, async ({
+  test(`sessions approvals: an allow the agent never got says so in its line and its dialog, and the turn's failure says why, at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -2236,13 +2360,11 @@ for (const viewport of SIZES) {
     await openThread(page, /Add sessions client and store/);
     await sendMessage(page, "undelivered deploy");
 
-    const card = page
-      .locator('[data-slot="approval-card"][data-status="in-progress"]')
-      .last();
+    const card = page.locator('[data-slot="approval-bar-card"]');
     await expect(card).toBeVisible();
     const id = await card.getAttribute("data-item-id");
     const answered = page.locator(
-      `[data-slot="approval-card"][data-item-id="${id}"]`,
+      `[data-slot="approval-trace"][data-item-id="${id}"]`,
     );
     // The page clock is fixed, so let the click guard of the card run out.
     await page.clock.runFor(1000);
@@ -2257,7 +2379,7 @@ for (const viewport of SIZES) {
     await expect(result).toHaveText("Not passed on to the agent");
     await result.scrollIntoViewIfNeeded();
     expect(inside(await settledBox(result), window)).toBe(true);
-    await expectNothingCut(answered, "not passed on card");
+    await expectNothingCut(answered, "not passed on line");
 
     // The turn's failure says why, in the page's words, not "The agent stopped unexpectedly."
     const banner = page.locator('[data-slot="failure-banner"]');
@@ -2269,8 +2391,8 @@ for (const viewport of SIZES) {
     expect(inside(await settledBox(banner), window)).toBe(true);
     await expectNothingCut(banner, "not passed on banner");
 
-    // The larger form says the same.
-    await answered.locator('[data-slot="approval-open-larger"]').click();
+    // The whole of it says the same.
+    await answered.locator('[data-slot="approval-show"]').click();
     const dialog = page.locator('[data-slot="approval-dialog"]');
     await expect(dialog).toBeVisible();
     const inDialog = dialog.locator('[data-slot="approval-result"]');
@@ -2469,67 +2591,82 @@ test("sessions pickers: a menu that closes fades as it was, with every model of 
   await expect(models).toHaveCount(0);
 });
 
-test("sessions chips: in Turkish at 390 px the model chip names the model and its effort, a fade marks the edge with more, and Tab brings every chip clear into view", async ({
-  page,
-}) => {
-  await page.addInitScript(() => localStorage.setItem("relay-language", "tr"));
-  await page.setViewportSize({ width: 390, height: 844 });
-  await open(page, "#/oturumlar", "Oturumlar");
-  await page.getByRole("button", { name: "Oturum listesini aç" }).click();
-  await page
-    .getByRole("link", { name: /Add sessions client and store/ })
-    .click();
-  const row = page.locator('[data-slot="composer-chips"]');
-  await expect(row).toBeVisible();
-  // The model with its effort, the access, and the account.
-  const chips = row.locator("button");
-  await expect(chips).toHaveCount(3);
+test.describe("sessions chips on a phone in Turkish", () => {
+  // A phone's page speaks the browser's language.
+  test.use({ locale: "tr-TR", viewport: { width: 390, height: 844 } });
 
-  // Too narrow for every chip whole, the effort that was chosen is still written.
-  await expect(row).toHaveAttribute("data-compact", "");
-  await expect(row.locator('[data-slot="model-chip-effort"]')).toBeVisible();
-  await expect(chips.first()).toHaveAccessibleName(
-    "Model ve düşünme düzeyi: Claude · Opus 5.5 Orta",
-  );
+  test("the model chip names the model and its effort, a fade marks the edge with more, and Tab brings every chip clear into view; the account stays beside them", async ({
+    page,
+  }) => {
+    // The window is never this narrow: only a phone's page is.
+    await openPhone(page);
+    await page.getByRole("button", { name: "Oturum listesini aç" }).click();
+    await page
+      .getByRole("link", { name: /Add sessions client and store/ })
+      .click();
+    const row = page.locator('[data-slot="composer-chips"]');
+    await expect(row).toBeVisible();
+    // The model with its effort, and the access. The account stays in view beside them.
+    const chips = row.locator("button");
+    await expect(chips).toHaveCount(2);
 
-  // Still wider than the row: the end that has more fades.
-  const state = () =>
-    row.evaluate((el) => ({
-      scrolls: el.scrollWidth > el.clientWidth,
-      start: el.hasAttribute("data-more-start"),
-      end: el.hasAttribute("data-more-end"),
-      mask: getComputedStyle(el).maskImage,
-    }));
-  const before = await state();
-  expect(before).toMatchObject({ scrolls: true, start: false, end: true });
-  expect(before.mask).toContain("linear-gradient");
+    // Too narrow for every chip whole, the effort that was chosen is still written.
+    await expect(row).toHaveAttribute("data-compact", "");
+    await expect(row.locator('[data-slot="model-chip-effort"]')).toBeVisible();
+    await expect(chips.first()).toHaveAccessibleName(
+      "Model ve düşünme düzeyi: Claude · Opus 5.5 Orta",
+    );
 
-  // Tab reaches every chip, each brought into view clear of the fades.
-  const count = await chips.count();
-  await chips.first().focus();
-  for (let i = 0; i < count; i++) {
-    const chip = chips.nth(i);
-    if (i > 0) await page.keyboard.press("Tab");
-    await expect(chip).toBeFocused();
-    const placed = await chip.evaluate(async (el) => {
-      await new Promise((resolve) =>
-        requestAnimationFrame(() => resolve(null)),
-      );
-      const holder = el.closest('[data-slot="composer-chips"]')!;
-      const box = holder.getBoundingClientRect();
-      const own = el.getBoundingClientRect();
-      const fade = (side: string) =>
-        holder.hasAttribute(`data-more-${side}`) ? 24 : 0;
-      return {
-        left: own.left >= box.left + fade("start") - 1,
-        right: own.right <= box.right - fade("end") + 1,
-      };
-    });
-    expect(placed, `chip ${i}`).toEqual({ left: true, right: true });
-  }
-  // At the last chip the row is at its end: the fade has moved to the start.
-  expect(await state()).toMatchObject({ start: true, end: false });
-  expect(await pageScrollsSideways(page)).toBe(false);
+    // Still wider than the row: the end that has more fades.
+    const state = () =>
+      row.evaluate((el) => ({
+        scrolls: el.scrollWidth > el.clientWidth,
+        start: el.hasAttribute("data-more-start"),
+        end: el.hasAttribute("data-more-end"),
+        mask: getComputedStyle(el).maskImage,
+      }));
+    const before = await state();
+    expect(before).toMatchObject({ scrolls: true, start: false, end: true });
+    expect(before.mask).toContain("linear-gradient");
+
+    // Tab reaches every chip, each brought into view clear of the fades.
+    const count = await chips.count();
+    await chips.first().focus();
+    for (let i = 0; i < count; i++) {
+      const chip = chips.nth(i);
+      if (i > 0) await page.keyboard.press("Tab");
+      await expect(chip).toBeFocused();
+      const placed = await chip.evaluate(async (el) => {
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => resolve(null)),
+        );
+        const holder = el.closest('[data-slot="composer-chips"]')!;
+        const box = holder.getBoundingClientRect();
+        const own = el.getBoundingClientRect();
+        const fade = (side: string) =>
+          holder.hasAttribute(`data-more-${side}`) ? 24 : 0;
+        return {
+          left: own.left >= box.left + fade("start") - 1,
+          right: own.right <= box.right - fade("end") + 1,
+        };
+      });
+      expect(placed, `chip ${i}`).toEqual({ left: true, right: true });
+    }
+    // At the last chip the row is at its end: the fade has moved to the start.
+    expect(await state()).toMatchObject({ start: true, end: false });
+    // The account near its limit says its figure; a calm one is its ring alone.
+    const account = page.locator('[data-slot="account-chip"]');
+    await expect(
+      account.locator('[data-slot="account-chip-used"]'),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Oturum listesini aç" }).click();
+    await page.getByRole("link", { name: /Choose cache backend/ }).click();
+    await expect(account).toHaveAccessibleName("Hesap: Plus %58");
+    await expect(
+      account.locator('[data-slot="account-chip-used"]'),
+    ).toBeHidden();
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
 });
 
 test("sessions keys: ⇧ and the command key open the models, the efforts and the access from the message, the arrows and Enter choose, and the focus goes back to the message", async ({
@@ -2671,12 +2808,12 @@ test("sessions chips: at 1280 px in English the row fits whole, every label draw
   await expect(row.locator('[data-slot="model-chip"]')).toHaveText(
     "Opus 5.5 Medium",
   );
-  // The account stands at the end of the row, beside Send.
-  const account = await row.locator('[data-slot="account-chip"]').boundingBox();
-  const rowBox = await row.boundingBox();
-  expect(
-    rowBox!.x + rowBox!.width - (account!.x + account!.width),
-  ).toBeLessThan(8);
+  // The account stands beside Send, with its name.
+  const chip = page.locator('[data-slot="account-chip"]');
+  await expect(chip.locator('[data-slot="account-chip-name"]')).toBeVisible();
+  const account = await chip.boundingBox();
+  const send = await page.locator('[data-slot="composer-send"]').boundingBox();
+  expect(send!.x - (account!.x + account!.width)).toBeLessThan(12);
 });
 
 test("sessions chips: a model its agent does not list any more says so on screen and to screen readers, and axe finds nothing", async ({
@@ -4373,6 +4510,80 @@ test("sessions working copy: under the composer the place is chosen, a copy says
   await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
 });
 
+// The header's own room decides, not the window's: the smallest window (720 px) leaves it 307 px
+// between the lists, and one of 880 px 467.
+for (const [width, onOneLine] of [
+  [1280, true],
+  [960, true],
+  [880, true],
+  [720, false],
+  [390, false],
+] as const) {
+  test(`sessions header: the title can be read, the project's name is whole and of two long names the branch gives way, at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "#/oturumlar", "Sessions");
+    const header = page.locator('[data-slot="thread-header"]');
+    const place = header.locator('[data-slot="thread-place"]');
+    /** The title, and each part of the place: what its words need, and what they have. */
+    const measure = () =>
+      header.evaluate((el) => {
+        const part = (box: Element) => {
+          const words = box.lastElementChild ?? box;
+          const text = document.createRange();
+          text.selectNodeContents(words);
+          const needs = text.getBoundingClientRect().width;
+          const { width } = words.getBoundingClientRect();
+          return {
+            // Less than a pixel short is already an ellipsis.
+            cut: needs > width + 0.25,
+            width: Math.round(box.getBoundingClientRect().width),
+          };
+        };
+        const parts = el.querySelector('[data-slot="thread-place"]')!.children;
+        return {
+          title: part(el.querySelector("h2")!),
+          parts: [...parts]
+            .filter((box) => box.getAttribute("aria-hidden") !== "true")
+            .map(part),
+        };
+      });
+    const cuts = async () => {
+      const { title, parts } = await measure();
+      expect(!title.cut || title.width >= 120, JSON.stringify(title)).toBe(
+        true,
+      );
+      return parts.map((part) => part.cut);
+    };
+    // A folder that is no repository: its name alone.
+    await openThread(page, /Summarize release notes/);
+    await expect(place).toHaveText("storefront");
+    expect(await cuts()).toEqual([false]);
+    // Its `HEAD` is on no branch.
+    await openThread(page, /Add sessions client and store/);
+    await page.clock.runFor(1000);
+    await expect(header.locator('[data-slot="changes-count"]')).toBeVisible();
+    await expect(place).toHaveText("relay");
+    // With a branch.
+    await openThread(page, /Clean build caches/);
+    await page.clock.runFor(1000);
+    await expect(place).toHaveText(/^relay·Branch main$/);
+    expect(await cuts()).toEqual([false, false]);
+    const [title, under] = await Promise.all(
+      [header.getByRole("heading"), place].map((part) => part.boundingBox()),
+    );
+    expect(title!.y + title!.height > under!.y + 1, "on the title's line").toBe(
+      onOneLine,
+    );
+    // A working copy's long branch.
+    await openThread(page, /Refactor cart reducer/);
+    expect((await cuts())[0], "the project's name").toBe(false);
+    expect((await measure()).parts[1].width).toBeGreaterThanOrEqual(56);
+    expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
+
 for (const viewport of SIZES) {
   test(`sessions working copy: the header's chip fits beside the title, and the delete dialog with changes fits, axe finds nothing, and the copy reads deleted after, at ${viewport.width} px`, async ({
     page,
@@ -4509,14 +4720,15 @@ test("phone page: a phone is offered no working copy and no deleting of one", as
 // Stage 4g: undoing turns in a working copy, and the reverse patch of a turn in a project's own
 // folder.
 
-/** Opens "Undo from here…" under the user message of `turn` of the open thread. */
+/** Chooses "Undo from here…" in the menu beside the user message of `turn` of the open thread. */
 async function openUndoFrom(page: Page, turn: number) {
-  const action = page
+  const actions = page
     .locator('[data-slot="user-message"]')
     .nth(turn - 1)
-    .getByRole("button", { name: "Undo from here…" });
-  await action.scrollIntoViewIfNeeded();
-  await action.click();
+    .getByRole("button", { name: "Turn actions" });
+  await actions.scrollIntoViewIfNeeded();
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Undo from here…" }).click();
   const dialog = page.locator('[data-slot="restore-dialog"]');
   await expect(dialog.locator('[data-slot="restore-look"]')).toBeVisible();
   return dialog;
@@ -4530,9 +4742,9 @@ test("sessions undo from here: the dialog lists what changes and fits, axe finds
   await open(page, "#/oturumlar", "Sessions");
   const window = { x: 0, y: 0, ...viewport };
   await openThread(page, /Refactor cart reducer/);
-  await expect(
-    page.getByRole("button", { name: "Undo from here…" }),
-  ).toHaveCount(3);
+  await expect(page.getByRole("button", { name: "Turn actions" })).toHaveCount(
+    3,
+  );
   await expect(page.locator('[data-slot="restore-notice"]')).toHaveCount(0);
 
   const dialog = await openUndoFrom(page, 2);
@@ -4626,14 +4838,26 @@ for (const viewport of SIZES) {
     const window = { x: 0, y: 0, ...viewport };
     // A thread with a working copy offers Undo from here instead.
     await openThread(page, /Refactor cart reducer/);
-    await expect(
-      page.locator('[data-slot="reverse-patch-action"]'),
-    ).toHaveCount(0);
+    const actions = page.getByRole("button", { name: "Turn actions" });
+    const rows = page.locator('[data-slot="turn-menu"]').getByRole("menuitem");
+    await actions.first().click();
+    await expect(rows).toHaveText(["Undo from here…"]);
+    await page.keyboard.press("Escape");
+    await expect(actions.first()).toBeFocused();
+
     await openThread(page, /Add sessions client and store/);
-    const action = page.getByRole("button", { name: "Copy reverse patch…" });
+    const action = actions.first();
     await action.scrollIntoViewIfNeeded();
-    await expect(action).toBeVisible();
-    await action.click();
+    expect(inside(await settledBox(action), window)).toBe(true);
+    // By keyboard: the menu opens on its first row, and the dialog takes the focus from it.
+    await action.press("Enter");
+    await expect(rows).toHaveText(["Copy reverse patch…"]);
+    await expect(rows.first()).toBeFocused();
+    const menu = await settledBox(page.locator('[data-slot="turn-menu"]'));
+    expect(inside(menu, window)).toBe(true);
+    const inMenu = await seriousViolations(page);
+    expect(inMenu, JSON.stringify(inMenu, null, 2)).toEqual([]);
+    await page.keyboard.press("Enter");
     const dialog = page.locator('[data-slot="reverse-patch-dialog"]');
     await expect(
       dialog.getByRole("heading", { name: "Reverse patch" }),
@@ -4662,6 +4886,7 @@ for (const viewport of SIZES) {
     );
     await dialog.getByRole("button", { name: "Close" }).first().click();
     await expect(dialog).toHaveCount(0);
+    await expect(action).toBeFocused();
   });
 }
 

@@ -1,14 +1,8 @@
 // The one diff block of the Sessions page: a step's diff in the timeline and each file in the
 // Changes panel. Every line is untrusted text and reaches the screen as a text node only.
 
-import { useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useMemo } from "react";
 import type { FileDiff } from "../../../shared/sessions";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { useI18n } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -155,8 +149,6 @@ export interface DiffBlockProps {
    * `all`: every line is in the block with no height of its own; the scroller around it scrolls.
    */
   lines?: "capped" | "all";
-  /** The block folds to its header line, which opens and closes it; it starts folded. */
-  foldable?: boolean;
   /** Read by screen readers instead of the figures; the minus is then a true minus sign. */
   countsLabel?: string;
   /**
@@ -173,50 +165,43 @@ export function DiffBlock({
   projectPath,
   homeDir,
   lines = "capped",
-  foldable = false,
   countsLabel,
   pathAsSent = false,
   slot = "step-diff",
 }: DiffBlockProps) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
   const formatted = pathAsSent
     ? { display: diff.path, tooltip: diff.path }
     : formatDisplayPath(diff.path, projectPath, homeDir);
   const rows = useMemo(() => patchRows(diff.patch), [diff.patch]);
   const cut = isCutPatch(rows, diff);
-  const header = (
-    <>
-      {foldable && (
-        <ChevronRight
-          aria-hidden="true"
-          className={cn(
-            "size-3 shrink-0 text-muted-foreground motion-safe:transition-transform",
-            open && "rotate-90",
-          )}
-        />
+  return (
+    <div
+      data-slot={slot}
+      className={cn(
+        "overflow-hidden rounded-sm border border-border bg-card",
+        // Inside a scroller every line keeps its room: the block never shrinks to clip them.
+        lines === "all" && "shrink-0",
       )}
-      <span
-        data-slot="diff-path"
-        title={formatted.tooltip ?? formatted.display}
-        className={cn(
-          pathAsSent
-            ? "min-w-0 font-mono whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]"
-            : "min-w-0 truncate font-mono text-foreground",
-          foldable && "flex-1",
-        )}
-      >
-        {formatted.display}
-      </span>
-      <DiffCounts
-        added={diff.added}
-        removed={diff.removed}
-        {...(countsLabel ? { minus: "−", label: countsLabel } : {})}
-      />
-    </>
-  );
-  const body = (
-    <>
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
+        <span
+          data-slot="diff-path"
+          title={formatted.tooltip ?? formatted.display}
+          className={
+            pathAsSent
+              ? "min-w-0 font-mono whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]"
+              : "min-w-0 truncate font-mono text-foreground"
+          }
+        >
+          {formatted.display}
+        </span>
+        <DiffCounts
+          added={diff.added}
+          removed={diff.removed}
+          {...(countsLabel ? { minus: "−", label: countsLabel } : {})}
+        />
+      </div>
       <DiffLines rows={rows} size={lines === "all" ? "whole" : "step"} />
       {cut && (
         <p
@@ -226,46 +211,6 @@ export function DiffBlock({
           {t("sessions.diffCut")}
         </p>
       )}
-    </>
-  );
-
-  if (!foldable) {
-    return (
-      <div
-        data-slot={slot}
-        className={cn(
-          "overflow-hidden rounded-sm border border-border bg-card",
-          // Inside a scroller every line keeps its room: the block never shrinks to clip them.
-          lines === "all" && "shrink-0",
-        )}
-      >
-        <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1 text-2xs">
-          {header}
-        </div>
-        {body}
-      </div>
-    );
-  }
-  return (
-    <Collapsible
-      open={open}
-      onOpenChange={setOpen}
-      data-slot={slot}
-      data-open={open ? "true" : "false"}
-      className="shrink-0 overflow-hidden rounded-sm border border-border bg-card"
-    >
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          data-slot="diff-toggle"
-          className="flex w-full min-w-0 items-center gap-2 bg-muted/60 px-2.5 py-1 text-left text-2xs outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        >
-          {header}
-        </button>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="border-t border-border">
-        {body}
-      </CollapsibleContent>
-    </Collapsible>
+    </div>
   );
 }

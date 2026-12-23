@@ -50,6 +50,7 @@ import { createDemoTurns } from "./demo-turn";
 import { createDemoRestore } from "./demo-restore";
 import { createDemoWorktrees } from "./demo-worktree";
 import { base64ToBytes, bytesToBase64 } from "../lib/images";
+import { summaryOf } from "../store/summary";
 
 export { deriveThreadTitle } from "./demo-engine";
 
@@ -286,6 +287,15 @@ export function createDemoClient(
         // The demo's Changes, less what a commit from the thread took out of them.
         return clone(
           commits.changes(threads.get(p.threadId) ?? thread),
+        ) as SessionsMethods[M]["result"];
+      }
+
+      case "changes.summary": {
+        const p = params as SessionsMethods["changes.summary"]["params"];
+        const thread = threads.get(p.threadId);
+        if (!thread) throw new SessionsError("not-found", "Not found.");
+        return summaryOf(
+          commits.changes(thread),
         ) as SessionsMethods[M]["result"];
       }
 

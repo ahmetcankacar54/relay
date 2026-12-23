@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import { MoreHorizontal, Square, SquareTerminal } from "lucide-react";
 import type { Project, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
@@ -11,16 +11,17 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/data/i18n";
+import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
-import { ChangesButton } from "./ChangesButton";
-import { agentLabel } from "./labels";
-import { WorktreeChip } from "./WorktreeParts";
+import { ChangesButton, useThreadSummary } from "./ChangesButton";
+import { WorktreeChip, worktreeFolderText } from "./WorktreeParts";
 import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
 
 export interface ThreadHeaderProps {
   thread: Thread;
   project?: Project;
   listButton: ReactNode;
+  isNarrow: boolean;
   /** The title as a field while it is being renamed. */
   rename: RenameInPlace;
   onTogglePin: () => void;
@@ -47,8 +48,8 @@ export interface ThreadHeaderProps {
 
 /**
  * "2 commands still running" with Stop, while the thread's last turn left commands running in the
- * background and no turn runs. A narrow window shows the count and Stop's mark alone (the words
- * stay for screen readers and in the tooltip).
+ * background and no turn runs. A header that is not wide shows the count and Stop's mark alone (the
+ * words stay for screen readers and in the tooltip).
  */
 export function BackgroundCommands({
   count,
@@ -70,8 +71,11 @@ export function BackgroundCommands({
       className="flex h-7 min-w-0 shrink-0 items-center gap-1.5 rounded-sm border border-border bg-muted/50 pl-2 text-xs text-muted-foreground"
     >
       <SquareTerminal aria-hidden="true" className="size-3.5 shrink-0" />
-      <span className="truncate max-[719px]:sr-only">{text}</span>
-      <span aria-hidden="true" className="tabular-nums min-[720px]:hidden">
+      <span className="truncate @max-[720px]/header:sr-only">{text}</span>
+      <span
+        aria-hidden="true"
+        className="tabular-nums @min-[720px]/header:hidden"
+      >
         {count}
       </span>
       {onStop && <span aria-hidden="true" className="h-4 w-px bg-border" />}
@@ -88,17 +92,94 @@ export function BackgroundCommands({
           className="h-[26px] gap-1 rounded-s-none px-2"
         >
           <Square aria-hidden="true" className="size-2.5 fill-current" />
-          <span className="max-[719px]:sr-only">{t("sessions.stop")}</span>
+          <span className="@max-[720px]/header:sr-only">
+            {t("sessions.stop")}
+          </span>
         </Button>
       )}
     </div>
   );
 }
 
+/** Of two long names the branch gives way first, and never goes whole: the project's name loses
+ * nothing before the branch is at its least. */
+const BRANCH_CLASS = "min-w-14 shrink-[9999] truncate";
+
+/**
+ * Where the thread works, beside its title (under it where the header is narrow): the project, its
+ * folder in the tooltip, and the branch checked out there or the thread's own working copy. The
+ * agent and the account are the composer's to say.
+ */
+function ThreadPlace({
+  thread,
+  project,
+  homeDir,
+}: {
+  thread: Thread;
+  project?: Project;
+  homeDir?: string;
+}) {
+  const { t } = useI18n();
+  const branch = useThreadSummary(thread)?.branch;
+  const parts: ReactNode[] = [];
+  if (project) {
+    parts.push(
+      <span
+        title={worktreeFolderText(project.path, homeDir)}
+        className="min-w-0 truncate"
+      >
+        {project.name}
+      </span>,
+    );
+  }
+  if (thread.worktree) {
+    parts.push(
+      <WorktreeChip
+        worktree={thread.worktree}
+        homeDir={homeDir}
+        className={BRANCH_CLASS}
+      />,
+    );
+  } else if (branch) {
+    parts.push(
+      <span
+        data-slot="thread-branch"
+        title={`${t("sessions.worktree.branch")}: ${branch}`}
+        className={BRANCH_CLASS}
+      >
+        <span className="sr-only">{t("sessions.worktree.branch")} </span>
+        <span translate="no">{branch}</span>
+      </span>,
+    );
+  }
+  if (thread.archived) {
+    parts.push(<span className="shrink-0">{t("sessions.archived")}</span>);
+  }
+  return (
+    <p
+      data-slot="thread-place"
+      className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground @min-[448px]/header:max-w-1/2 @min-[448px]/header:shrink-0"
+    >
+      {parts.map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 && <span aria-hidden="true">·</span>}
+          {part}
+        </Fragment>
+      ))}
+    </p>
+  );
+}
+
+/**
+ * The open thread's title, where it works and what can be done with it. What fits on its line is
+ * asked of the header's own width (inside its padding), not the window's: the lists beside it leave
+ * it 307 px of the smallest window (720 px).
+ */
 export function ThreadHeader({
   thread,
   project,
   listButton,
+  isNarrow,
   rename,
   onTogglePin,
   onToggleArchive,
@@ -116,14 +197,8 @@ export function ThreadHeader({
   const fieldRef = useRef<HTMLInputElement | null>(null);
   // Choosing Rename hands focus to the field, not back to the menu's button.
   const renamingRef = useRef(false);
-  const headerSubtitle = [
-    project?.name,
-    agentLabel(thread.agent, t),
-    thread.agent === "claude" ? thread.accountName : undefined,
-    thread.archived ? t("sessions.archived") : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const renameError = rename.editing ? rename.error : undefined;
+  const row = isNarrow ? "min-h-11" : "min-h-7 py-0.5";
 
   useEffect(() => {
     if (!rename.editing) return;
@@ -136,11 +211,17 @@ export function ThreadHeader({
     <header
       data-slot="thread-header"
       data-tauri-drag-region="deep"
-      className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border px-4 min-[720px]:px-6"
+      className="@container/header flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border px-4 min-[720px]:px-6"
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {listButton}
-        <div className="min-w-0 flex-1">
+        <div
+          className={cn(
+            "flex min-w-0 flex-1 flex-col",
+            !renameError &&
+              "@min-[448px]/header:flex-row @min-[448px]/header:items-baseline @min-[448px]/header:gap-2",
+          )}
+        >
           {rename.editing ? (
             <Input
               ref={fieldRef}
@@ -150,9 +231,9 @@ export function ThreadHeader({
               maxLength={TITLE_MAX_CHARS}
               disabled={rename.busy}
               aria-label={t("sessions.sessionTitle")}
-              aria-invalid={rename.error ? true : undefined}
+              aria-invalid={renameError ? true : undefined}
               aria-describedby={
-                rename.error ? "sessions-rename-error" : undefined
+                renameError ? "sessions-rename-error" : undefined
               }
               onChange={(event) => rename.change(event.target.value)}
               onKeyDown={(event) => {
@@ -177,7 +258,7 @@ export function ThreadHeader({
               {thread.title || t("sessions.untitled")}
             </h2>
           )}
-          {rename.editing && rename.error ? (
+          {renameError ? (
             <p
               id="sessions-rename-error"
               role="status"
@@ -185,15 +266,10 @@ export function ThreadHeader({
               data-slot="rename-error"
               className="truncate text-xs text-crit"
             >
-              {engineText(rename.error, t, language)}
+              {engineText(renameError, t, language)}
             </p>
           ) : (
-            <p
-              title={headerSubtitle}
-              className="truncate text-xs text-muted-foreground"
-            >
-              {headerSubtitle}
-            </p>
+            <ThreadPlace thread={thread} project={project} homeDir={homeDir} />
           )}
         </div>
       </div>
@@ -209,10 +285,7 @@ export function ThreadHeader({
             onStop={onStopCommands}
           />
         )}
-        {thread.worktree && (
-          <WorktreeChip worktree={thread.worktree} homeDir={homeDir} />
-        )}
-        <ChangesButton threadId={thread.id} />
+        <ChangesButton thread={thread} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -227,6 +300,7 @@ export function ThreadHeader({
           </DropdownMenuTrigger>
           <DropdownMenuContent
             align="end"
+            data-density={isNarrow ? undefined : "compact"}
             onCloseAutoFocus={(event) => {
               if (!renamingRef.current) return;
               renamingRef.current = false;
@@ -234,6 +308,7 @@ export function ThreadHeader({
             }}
           >
             <DropdownMenuItem
+              className={row}
               onSelect={() => {
                 renamingRef.current = true;
                 rename.start(() => actionsRef.current?.focus());
@@ -241,15 +316,15 @@ export function ThreadHeader({
             >
               {t("sessions.rename")}
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={onTogglePin}>
+            <DropdownMenuItem className={row} onSelect={onTogglePin}>
               {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
             </DropdownMenuItem>
             {!thread.unread && (
-              <DropdownMenuItem onSelect={onMarkUnread}>
+              <DropdownMenuItem className={row} onSelect={onMarkUnread}>
                 {t("sessions.markUnread")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onSelect={onToggleArchive}>
+            <DropdownMenuItem className={row} onSelect={onToggleArchive}>
               {thread.archived
                 ? t("sessions.unarchive")
                 : t("sessions.archive")}
@@ -257,6 +332,7 @@ export function ThreadHeader({
             {onTogglePhones && (
               <DropdownMenuItem
                 data-slot="thread-phones"
+                className={row}
                 onSelect={onTogglePhones}
               >
                 <span className="grid">
@@ -278,12 +354,17 @@ export function ThreadHeader({
               <DropdownMenuItem
                 variant="destructive"
                 data-slot="thread-delete-worktree"
+                className={row}
                 onSelect={onDeleteWorktree}
               >
                 {t("sessions.worktree.delete")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem variant="destructive" onSelect={onRemove}>
+            <DropdownMenuItem
+              variant="destructive"
+              className={row}
+              onSelect={onRemove}
+            >
               {t("sessions.remove")}
             </DropdownMenuItem>
           </DropdownMenuContent>

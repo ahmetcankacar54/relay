@@ -279,16 +279,18 @@ export function WorktreeDeletedLine() {
 }
 
 /**
- * The thread header's chip for a thread with a working copy: a branch mark and the branch, the
- * folder in its tooltip and accessible name; "Working copy deleted", muted, once Relay deleted
- * it. Below 720 px only the mark shows. It only shows: it does nothing.
+ * Where a thread with a working copy works, in its header: a branch mark and the branch, the
+ * folder in its tooltip and accessible name; "Working copy deleted" once Relay deleted it. It only
+ * shows: it does nothing.
  */
 export function WorktreeChip({
   worktree,
   homeDir,
+  className,
 }: {
   worktree: ThreadWorktree;
   homeDir?: string;
+  className?: string;
 }) {
   const { t } = useI18n();
   const deleted = worktree.removed === true;
@@ -305,23 +307,10 @@ export function WorktreeChip({
       title={said}
       data-slot="worktree-chip"
       data-removed={deleted ? "true" : undefined}
-      className={cn(
-        "flex h-7 max-w-64 min-w-0 shrink items-center gap-1 rounded-sm border border-border px-2 text-xs max-[719px]:shrink-0 max-[719px]:px-1.5",
-        deleted
-          ? "bg-transparent text-muted-foreground"
-          : "bg-muted/50 text-foreground",
-      )}
+      className={cn("flex min-w-0 items-center gap-1", className)}
     >
-      <GitBranch
-        aria-hidden="true"
-        className="size-3.5 shrink-0 text-muted-foreground"
-      />
-      {/* A narrow window shows the mark alone: the title keeps its place, and the words stay in
-          the chip's name and tooltip. */}
-      <span
-        translate={deleted ? undefined : "no"}
-        className="min-w-0 truncate max-[719px]:hidden"
-      >
+      <GitBranch aria-hidden="true" className="size-3 shrink-0" />
+      <span translate={deleted ? undefined : "no"} className="min-w-0 truncate">
         {deleted ? t("sessions.worktree.deletedChip") : worktree.branch}
       </span>
     </span>

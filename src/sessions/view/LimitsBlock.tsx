@@ -7,6 +7,7 @@ import { formatRelative } from "@/lib/time";
 import {
   activeHit,
   hitText,
+  poolUnknown,
   resetIso,
   windowLabel,
   windowPeriod,
@@ -145,6 +146,14 @@ export function LimitsBlock({
               faded={stale}
             />
           ))}
+          {poolUnknown(entry) && (
+            <p
+              data-slot="limits-block-pools"
+              className="text-xs text-muted-foreground"
+            >
+              {t("sessions.limits.modelPoolUnknown")}
+            </p>
+          )}
         </div>
       ) : (
         !signedOut &&

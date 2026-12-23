@@ -102,6 +102,7 @@ pub fn usage_windows(usage: &AccountUsage) -> Vec<LimitWindow> {
                     label: label.to_owned(),
                     used_percent: window.used_percent,
                     resets_at: unix_ms(window.resets_at.as_deref()),
+                    model: None,
                 });
             }
         }
@@ -116,6 +117,7 @@ pub fn usage_windows(usage: &AccountUsage) -> Vec<LimitWindow> {
             label,
             used_percent: window.used_percent,
             resets_at: unix_ms(window.resets_at.as_deref()),
+            model: window.model.clone(),
         });
     }
     out

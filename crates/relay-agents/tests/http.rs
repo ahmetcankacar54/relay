@@ -896,27 +896,48 @@ fn lagging_stream_receives_resync_and_continues() {
     // on Linux, less on macOS) hold at most several hundred of the 3,072 (48 MiB, under the
     // subscription's byte budget): well over 2,048 stay in the subscription whatever the
     // kernel's buffer sizes are, up to 16 MiB of them.
+    //
+    // The server ends a stream it cannot write to for 30 s, and a slow machine needs longer for the
+    // burst: there the client takes 64 updates (1 MiB, which makes the kernel ask for more) every
+    // 20 s, and as many more are sent. One so slow that they never get ahead fails here.
     let pad = "x".repeat(16 * 1024);
-    for i in 0..(SUBSCRIPTION_QUEUE + 1024) {
+    let mut saw_resync = false;
+    let mut sent = 0;
+    let mut taken = 0;
+    let mut took_at = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !saw_resync && sent < SUBSCRIPTION_QUEUE + 1024 + taken {
+        assert!(
+            Instant::now() < deadline,
+            "the burst did not get ahead of the client: {sent} sent, {taken} taken"
+        );
         srv.engine
             .update_thread(
                 &thread.id,
                 ThreadPatch {
-                    title: Some(format!("Burst {i} {pad}")),
+                    title: Some(format!("Burst {sent} {pad}")),
                     ..Default::default()
                 },
             )
             .unwrap();
+        sent += 1;
+        if took_at.elapsed() > Duration::from_secs(20) {
+            let enough = sent.min(taken + 64);
+            while !saw_resync && taken < enough {
+                match sse.next_event().unwrap() {
+                    Some(SseEvent::Data(batch)) => taken += batch.len(),
+                    Some(SseEvent::Resync) => saw_resync = true,
+                    None => panic!("SSE stream ended during the burst"),
+                }
+            }
+            took_at = Instant::now();
+        }
     }
 
-    let mut saw_resync = false;
     let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
+    while !saw_resync && Instant::now() < deadline {
         match sse.next_event().unwrap() {
-            Some(SseEvent::Resync) => {
-                saw_resync = true;
-                break;
-            }
+            Some(SseEvent::Resync) => saw_resync = true,
             Some(SseEvent::Data(_)) => continue,
             None => panic!("SSE stream ended before resync"),
         }

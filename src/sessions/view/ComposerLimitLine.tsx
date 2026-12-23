@@ -1,35 +1,33 @@
-import { useEffect } from "react";
-import { AlertCircle, AlertTriangle, Info } from "lucide-react";
-import type { Limits, Thread } from "../../../shared/sessions";
+import { useEffect, useMemo } from "react";
+import { AlertCircle, Info } from "lucide-react";
+import type { FailureClass, Limits, Thread } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
-import { meterTone } from "@/lib/meter";
-import { cn } from "@/lib/utils";
 import {
-  COMPOSER_LIMIT_FROM,
   accountNotListed,
   accountRemoved,
   activeHit,
+  entryForModel,
   entryForThread,
+  fullWindow,
   hitText,
   periodName,
   renewText,
-  usedText,
-  windowUsed,
 } from "../lib/limits";
 import { useSessions, useSessionsStore } from "../store";
 
 /**
- * One slim line above the composer's chips when the thread's entry has a window at 80 % or more:
- * "5-hour period: 86% used · Renews at 14:00", in the app's meter tones (amber from 75 %, red from
- * 90 %) with an icon, so it is never colour alone. A signed-out Claude account says so and offers
- * Accounts; Send stays as it is (the engine answers with its own failure).
+ * One slim line above the composer's chips when the thread cannot go on as it is: a limit is used
+ * up ("5-hour period: Full · Renews at 14:00") or the last message hit one, the account's sign-in
+ * ended (with the way to renew it), or the account was removed. A limit that only fills up is the
+ * account chip's to say. Send stays as it is (the engine answers with its own failure).
  */
 export function ComposerLimitLine({
   entry,
   now,
   onOpenAccounts,
   accountRemoved = false,
+  failure,
 }: {
   entry: Limits | undefined;
   now: number;
@@ -37,6 +35,9 @@ export function ComposerLimitLine({
   /** The thread's Claude account is no longer one of Relay's (`accounts.get` does not name it):
    * the line says so in place of figures it can no longer have. */
   accountRemoved?: boolean;
+  /** Why the last turn failed, while the banner above the composer says it: a limit or an ended
+   * sign-in is not said again here. */
+  failure?: FailureClass;
 }) {
   const { t, language } = useI18n();
   if (accountRemoved) {
@@ -56,6 +57,7 @@ export function ComposerLimitLine({
   if (!entry) return null;
 
   if (entry.agent === "claude" && entry.signedIn === false) {
+    if (failure === "signed-out") return null;
     return (
       <div
         data-slot="composer-limit-line"
@@ -93,72 +95,31 @@ export function ComposerLimitLine({
     );
   }
 
-  // The last message hit a limit: said in its place, in the critical tone.
+  // What the last message met comes first; else a window that is used up now.
   const hit = activeHit(entry, now);
-  if (hit) {
-    const said = hitText(hit, now, language, t);
-    return (
-      <div
-        data-slot="composer-limit-line"
-        data-tone="hit"
-        title={said}
-        className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-crit"
-      >
-        <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 break-words">{said}</span>
-      </div>
-    );
-  }
-
-  let fullest: { used: number; index: number } | undefined;
-  for (let index = 0; index < entry.windows.length; index++) {
-    const used = windowUsed(entry.windows[index], now);
-    if (used >= COMPOSER_LIMIT_FROM && (!fullest || used > fullest.used)) {
-      fullest = { used, index };
-    }
-  }
-  if (!fullest) return null;
-  // Antigravity's windows are its model pools, and no source says which pool the session's model
-  // draws from: the line does not guess one. Each pool's figures stay in the Limits popover.
-  if (entry.agent === "antigravity") {
-    const said = t("sessions.limits.modelPoolUnknown");
-    return (
-      <div
-        data-slot="composer-limit-line"
-        data-tone="pool-unknown"
-        title={said}
-        className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-muted-foreground"
-      >
-        <Info aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 break-words">{said}</span>
-      </div>
-    );
-  }
-  const window = entry.windows[fullest.index];
-  const tone = meterTone(Math.min(100, fullest.used));
-  const reading = t("sessions.limits.lineUsed", {
-    period: periodName(window, t),
-    used: usedText(fullest.used, language, t),
-  });
-  const renews = renewText(window.resetsAt, now, language, t);
-  const text = renews ? `${reading} · ${renews}` : reading;
-  const Icon = tone === "crit" ? AlertCircle : AlertTriangle;
+  const full = hit ? undefined : fullWindow(entry, now);
+  if ((!hit && !full) || failure === "usage-limit") return null;
+  const said = hit
+    ? hitText(hit, now, language, t)
+    : [
+        t("sessions.limits.lineUsed", {
+          period: periodName(full!, t),
+          used: t("common.full"),
+        }),
+        renewText(full!.resetsAt, now, language, t),
+      ]
+        .filter(Boolean)
+        .join(" · ");
   return (
     <div
       data-slot="composer-limit-line"
-      data-tone={tone}
-      title={text}
-      className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-muted-foreground"
+      data-tone={hit ? "hit" : "full"}
+      title={said}
+      className="flex min-w-0 items-center gap-1.5 px-3 pb-1 text-2xs text-crit"
     >
-      <Icon
-        aria-hidden="true"
-        className={cn(
-          "size-3.5 shrink-0",
-          tone === "crit" ? "text-crit" : "text-warn-foreground",
-        )}
-      />
+      <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
       {/* A narrow window wraps it rather than cut the renewal time off. */}
-      <span className="min-w-0 break-words">{text}</span>
+      <span className="min-w-0 break-words">{said}</span>
     </div>
   );
 }
@@ -166,11 +127,17 @@ export function ComposerLimitLine({
 /** The open thread's line: its Claude account's entry, or its agent's CLI entry. */
 export function ThreadLimitLine({
   thread,
+  running,
+  model,
 }: {
-  thread: Pick<Thread, "agent" | "accountId">;
+  thread: Pick<Thread, "agent" | "accountId" | "error">;
+  running: boolean;
+  /** The model the next message goes to, when it is known. */
+  model?: string;
 }) {
   const store = useSessionsStore();
-  const entry = useSessions((s) => entryForThread(s.limits, thread));
+  const known = useSessions((s) => entryForThread(s.limits, thread));
+  const entry = useMemo(() => entryForModel(known, model), [known, model]);
   const removed = useSessions((s) => accountRemoved(s.accounts.claude, thread));
   // An account the list held lacks may be newer than the list: it is read again before the line
   // says the account was removed.
@@ -185,6 +152,7 @@ export function ThreadLimitLine({
   return (
     <ComposerLimitLine
       entry={entry}
+      failure={running ? undefined : thread.error?.class}
       accountRemoved={removed}
       now={Date.now()}
       onOpenAccounts={

@@ -490,7 +490,14 @@ function changesOf(state: CommitState, truncated: boolean): Changes {
     });
     diff += entry.whole.diff;
   }
-  return { repository: true, hidden: false, files, diff, truncated };
+  return {
+    repository: true,
+    hidden: false,
+    ...(state.branch !== undefined ? { branch: state.branch } : {}),
+    files,
+    diff,
+    truncated,
+  };
 }
 
 const refuse = (code: "invalid" | "busy" | "forbidden", id: CommitSentenceId) =>
@@ -522,11 +529,16 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
     });
   }
 
+  /** The branch the thread's folder is on; none where its head is detached. */
+  function branchOf(thread: Thread): { branch?: string } {
+    if (thread.worktree) return { branch: thread.worktree.branch };
+    return thread.id === DEMO_DETACHED_THREAD ? {} : { branch: "main" };
+  }
+
   function newState(thread: Thread, base: Changes | undefined): CommitState {
     const copy = liveWorktree(thread);
     const seeded = thread.id === DEMO_COMMIT_THREAD;
     const blocks = diffBlocks(base?.diff ?? "");
-    const detached = thread.id === DEMO_DETACHED_THREAD;
     return {
       entries: seeded
         ? seededEntries()
@@ -544,8 +556,8 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
             short: DEMO_BASE_COMMIT.slice(0, 7),
             subject: HEAD_SUBJECT,
           },
-      ...(copy ? { branch: copy.branch } : detached ? {} : { branch: "main" }),
-      defaultBranch: !copy && !detached,
+      ...branchOf(thread),
+      defaultBranch: branchOf(thread).branch === "main",
       hooks: seeded ? ["pre-commit", "commit-msg"] : [],
       committed: new Set(),
       version: 0,
@@ -591,7 +603,8 @@ export function createDemoCommits(s: DemoState, refusal?: DemoCommitRefusal) {
       return changesOf(stateOf(thread), false);
     }
     const base = baseChanges(thread);
-    if (!states.has(thread.id) || !base.repository || base.hidden) return base;
+    if (!base.repository || base.hidden) return base;
+    if (!states.has(thread.id)) return { ...base, ...branchOf(thread) };
     return changesOf(stateOf(thread), base.truncated);
   }
 

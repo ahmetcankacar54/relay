@@ -1,56 +1,79 @@
-// Undoing turns on the page (R4g): "Undo from here…" under a user message, the notice at the top
-// of a thread whose working copy was put back, and "Copy reverse patch…" at the end of a turn of
-// a thread in its project's own folder.
+// Undoing turns on the page (R4g): a turn's menu with "Undo from here…", or "Copy reverse patch…" in
+// a thread in its project's own folder, and the notice at the top of a thread whose working copy was
+// put back.
 
-import { FileDiff, History, Undo2 } from "lucide-react";
+import { FileDiff, History, MoreHorizontal, Undo2 } from "lucide-react";
 import type { ThreadRestore } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/data/i18n";
-import { cn } from "@/lib/utils";
 
-/** A message's or a turn's own small action: always shown, reached by Tab and by touch. */
-const ACTION_CLASS =
-  "h-6 gap-1 px-1.5 text-2xs font-normal text-muted-foreground hover:text-foreground";
-
-/** "Undo from here…" under a user message: the working copy as it was before its turn. */
-export function UndoFromHereButton({ onClick }: { onClick: () => void }) {
+/**
+ * A turn's own menu, beside the message that began it: what is rarely wanted of a turn, out of the
+ * way of what is read. "Undo from here…" puts the working copy back as it was before the turn;
+ * "Copy reverse patch…" is for a turn whose edits the agent reported. Shown only with one of them.
+ */
+export function TurnMenu({
+  onUndoFrom,
+  onReversePatch,
+  roomy,
+}: {
+  onUndoFrom?: () => void;
+  onReversePatch?: () => void;
+  /** On a narrow window: rows as tall as a finger. */
+  roomy: boolean;
+}) {
   const { t } = useI18n();
+  const row = roomy ? "min-h-11" : "h-7 py-0";
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="xs"
-      data-slot="undo-from-here"
-      onClick={onClick}
-      // Its words line up with the message's edge, not with its own padding.
-      className={cn(ACTION_CLASS, "-mr-1.5")}
-    >
-      <Undo2 aria-hidden="true" className="size-3" />
-      <span>{t("sessions.restore.undoFrom")}</span>
-    </Button>
-  );
-}
-
-/** "Copy reverse patch…" at the end of a turn whose edits the agent reported. */
-export function ReversePatchButton({ onClick }: { onClick: () => void }) {
-  const { t } = useI18n();
-  return (
-    <div
-      data-slot="turn-actions"
-      className="-ml-1.5 flex min-w-0 justify-start"
-    >
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        data-slot="reverse-patch-action"
-        onClick={onClick}
-        className={ACTION_CLASS}
+    // Not modal: the turn it is about is not hidden from assistive tech while it is open.
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          data-slot="turn-actions"
+          aria-label={t("sessions.turnActions")}
+          title={t("sessions.turnActions")}
+          className="shrink-0 text-muted-foreground"
+        >
+          <MoreHorizontal aria-hidden="true" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        // A narrow window has its room on the message's side.
+        align={roomy ? "start" : "end"}
+        data-slot="turn-menu"
+        data-density={roomy ? undefined : "compact"}
       >
-        <FileDiff aria-hidden="true" className="size-3" />
-        <span>{t("sessions.reversePatch.action")}</span>
-      </Button>
-    </div>
+        {onUndoFrom && (
+          <DropdownMenuItem
+            data-slot="undo-from-here"
+            onSelect={onUndoFrom}
+            className={row}
+          >
+            <Undo2 aria-hidden="true" />
+            {t("sessions.restore.undoFrom")}
+          </DropdownMenuItem>
+        )}
+        {onReversePatch && (
+          <DropdownMenuItem
+            data-slot="reverse-patch-action"
+            onSelect={onReversePatch}
+            className={row}
+          >
+            <FileDiff aria-hidden="true" />
+            {t("sessions.reversePatch.action")}
+          </DropdownMenuItem>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 

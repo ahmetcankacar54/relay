@@ -1,12 +1,20 @@
-// The Changes panel's side of the store: what `changes.get` last answered for each thread, and
-// when to ask again. Nothing is fetched for a thread whose panel is not open in view. A restore of
-// a thread's working copy makes its last answer stale: read again when the panel is in view, and
-// never shown as current.
+// What changed in the open thread's folder: what `changes.get` last answered for the Changes panel,
+// and when to ask again. No diff is fetched for a thread whose panel is not open in view; its header
+// is told the branch and the counts instead (./summary). A restore of a thread's working copy makes
+// its last answer stale: read again when the panel is in view, and never shown as current.
 
-import type { Changes, Envelope, Item, Thread } from "../../../shared/sessions";
+import type {
+  Changes,
+  ChangesSummary,
+  Envelope,
+  Item,
+  Thread,
+} from "../../../shared/sessions";
 import type { SessionsClient } from "../client/types";
 import { reanchorThreadComments } from "../lib/comment-store";
 import { isActiveThreadState } from "../lib/threads";
+import { worktreeDeleted } from "../lib/worktree";
+import { createSummaryReader } from "./summary";
 
 export type ChangesStatus = "idle" | "loading" | "ready" | "failed";
 
@@ -47,6 +55,8 @@ export interface ChangesSlice {
   openThread?: { id: string; thread?: Thread; items: Item[] };
   changes: Record<string, ChangesEntry>;
   changesOpen: Record<string, boolean>;
+  /** The branch and the counts of a thread's folder, as last read. */
+  summaries: Record<string, ChangesSummary>;
 }
 
 export interface ChangesController {
@@ -54,8 +64,10 @@ export interface ChangesController {
   load(threadId: string): Promise<Changes>;
   /** Opens or closes a thread's panel; opening it in view fetches. */
   setOpen(threadId: string, open: boolean): void;
-  /** The open thread changed: fetch when its panel was left open. */
+  /** The open thread changed: fetch when its panel was left open, or what its header says. */
   threadOpened(threadId: string): void;
+  /** The window is looked at again: what the open thread's header says may have changed outside. */
+  lookedAt(): void;
   /** Notes an envelope about to be applied, with the state before it; acts on `flush`. */
   observe(env: Envelope, before: ChangesSlice): void;
   /** Runs what `observe` noted. Call once the batch's state is set. */
@@ -129,6 +141,42 @@ export function createChangesController<S extends ChangesSlice>({
     setState({ ...state, changes: { ...state.changes, [threadId]: entry } });
   }
 
+  function putSummary(threadId: string, summary?: ChangesSummary): void {
+    const state = getState();
+    if (summary) {
+      setState({
+        ...state,
+        summaries: { ...state.summaries, [threadId]: summary },
+      });
+    } else if (threadId in state.summaries) {
+      const summaries = { ...state.summaries };
+      delete summaries[threadId];
+      setState({ ...state, summaries });
+    }
+  }
+
+  const summary = createSummaryReader({
+    client,
+    clock,
+    wanted(threadId) {
+      const state = getState();
+      return (
+        live() &&
+        state.openThreadId === threadId &&
+        state.changesOpen[threadId] !== true &&
+        !worktreeDeleted(threadBefore(state, threadId))
+      );
+    },
+    put(threadId, found) {
+      if (!live()) return;
+      // Nothing is kept for a thread that went while its folder was being read. The open one is
+      // there, also before the engine has answered it (an archived one that a search found).
+      const state = getState();
+      if (state.openThreadId === threadId || threadBefore(state, threadId))
+        putSummary(threadId, found);
+    },
+  });
+
   function cancelTimer(threadId: string): void {
     const timer = timers.get(threadId);
     if (timer === undefined) return;
@@ -142,6 +190,7 @@ export function createChangesController<S extends ChangesSlice>({
     const generation = generations.get(threadId) ?? 0;
     const startedIn = epoch;
     lastStart.set(threadId, clock.now());
+    const tellHeader = summary.whole(threadId);
     const previous = getState().changes[threadId];
     putEntry(threadId, {
       ...(previous?.result
@@ -165,6 +214,7 @@ export function createChangesController<S extends ChangesSlice>({
             result,
             fetchedAt: clock.now(),
           });
+          tellHeader(result);
           followUp(threadId);
         }
         return result;
@@ -201,7 +251,11 @@ export function createChangesController<S extends ChangesSlice>({
 
   /** A fetch now unless one started less than `CHANGES_REFRESH_MS` ago; then one when it is due. */
   function paced(threadId: string): void {
-    if (!live() || !inView(threadId)) return;
+    if (!live()) return;
+    if (!inView(threadId)) {
+      summary.ask(threadId, "paced");
+      return;
+    }
     if (inflight.has(threadId)) {
       again.add(threadId);
       return;
@@ -225,7 +279,11 @@ export function createChangesController<S extends ChangesSlice>({
 
   /** A turn ended: a fetch now, whatever the pace. */
   function promptly(threadId: string): void {
-    if (!live() || !inView(threadId)) return;
+    if (!live()) return;
+    if (!inView(threadId)) {
+      summary.ask(threadId, "now");
+      return;
+    }
     cancelTimer(threadId);
     if (inflight.has(threadId)) {
       again.add(threadId);
@@ -247,12 +305,19 @@ export function createChangesController<S extends ChangesSlice>({
     } else {
       cancelTimer(threadId);
       again.delete(threadId);
+      summary.ask(threadId, "paced");
     }
   }
 
   function threadOpened(threadId: string): void {
     for (const id of [...timers.keys()]) if (id !== threadId) cancelTimer(id);
     if (live() && inView(threadId)) quietLoad(threadId);
+    else summary.ask(threadId, "soon");
+  }
+
+  function lookedAt(): void {
+    const { openThreadId } = getState();
+    if (openThreadId !== undefined) summary.ask(openThreadId, "paced");
   }
 
   function observe(env: Envelope, before: ChangesSlice): void {
@@ -313,16 +378,36 @@ export function createChangesController<S extends ChangesSlice>({
         status: entry.status === "loading" ? "idle" : entry.status,
       });
     }
+    // The branch stays said; the counts of before do not.
+    summary.drop(threadId);
+    const known = getState().summaries[threadId];
+    if (known) {
+      putSummary(threadId, {
+        ...known,
+        files: 0,
+        untracked: 0,
+        added: 0,
+        removed: 0,
+      });
+    }
     if (live() && inView(threadId)) quietLoad(threadId);
+    else summary.ask(threadId, "now");
   }
 
   function resynced(before: ChangesSlice): void {
     const state = getState();
-    for (const threadId of Object.keys(state.changes)) {
+    const known = new Set([
+      ...Object.keys(state.changes),
+      ...Object.keys(state.summaries),
+    ]);
+    // Of the open thread the first answer may still be on its way.
+    if (state.openThreadId !== undefined) known.add(state.openThreadId);
+    for (const threadId of known) {
       const prior = threadBefore(before, threadId);
       const now = threadBefore(state, threadId);
       if (prior && now && restoreMoved(prior, now)) invalidate(threadId);
     }
+    lookedAt();
   }
 
   function forget(threadId: string): void {
@@ -331,10 +416,12 @@ export function createChangesController<S extends ChangesSlice>({
     again.delete(threadId);
     inflight.delete(threadId);
     lastStart.delete(threadId);
+    summary.drop(threadId);
   }
 
   function dispose(): void {
     epoch += 1;
+    summary.dispose();
     for (const id of [...timers.keys()]) cancelTimer(id);
     again.clear();
     inflight.clear();
@@ -345,6 +432,7 @@ export function createChangesController<S extends ChangesSlice>({
     load,
     setOpen,
     threadOpened,
+    lookedAt,
     observe,
     flush,
     invalidate,
@@ -359,12 +447,18 @@ export function withoutThreadChanges<S extends ChangesSlice>(
   state: S,
   threadId: string,
 ): S {
-  if (!(threadId in state.changes) && !(threadId in state.changesOpen)) {
+  if (
+    !(threadId in state.changes) &&
+    !(threadId in state.changesOpen) &&
+    !(threadId in state.summaries)
+  ) {
     return state;
   }
   const changes = { ...state.changes };
   delete changes[threadId];
   const changesOpen = { ...state.changesOpen };
   delete changesOpen[threadId];
-  return { ...state, changes, changesOpen };
+  const summaries = { ...state.summaries };
+  delete summaries[threadId];
+  return { ...state, changes, changesOpen, summaries };
 }

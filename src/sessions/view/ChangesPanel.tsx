@@ -302,9 +302,11 @@ function SkeletonRows() {
 
 export function ChangesPanel({
   threadId,
+  isNarrow = false,
   onClose,
 }: {
   threadId: string;
+  isNarrow?: boolean;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -413,6 +415,7 @@ export function ChangesPanel({
     <section
       ref={panelRef}
       data-slot="changes-panel"
+      data-density={isNarrow ? undefined : "reading"}
       aria-label={t("sessions.changes.title")}
       aria-busy={loading || undefined}
       className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background"

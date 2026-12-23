@@ -13,6 +13,7 @@ import type {
   Capabilities,
   ChangedFile,
   Changes,
+  ChangesSummary,
   ChangeStatus,
   Cursor,
   Enforcer,
@@ -425,6 +426,7 @@ const limitWindowSchema = z.strictObject({
   label: z.string(),
   usedPercent: z.number(),
   resetsAt: z.number().int().optional(),
+  model: z.string().optional(),
 });
 const limitsSchema = z.strictObject({
   agent: agentSchema,
@@ -569,8 +571,18 @@ const changedFileSchema = z.strictObject({
 const changesSchema = z.strictObject({
   repository: z.boolean(),
   hidden: z.boolean(),
+  branch: z.string().optional(),
   files: z.array(changedFileSchema),
   diff: z.string(),
+  truncated: z.boolean(),
+});
+const changesSummarySchema = z.strictObject({
+  repository: z.boolean(),
+  branch: z.string().optional(),
+  files: z.number(),
+  untracked: z.number(),
+  added: z.number(),
+  removed: z.number(),
   truncated: z.boolean(),
 });
 
@@ -659,6 +671,7 @@ const wireSamplesSchema = z.strictObject({
   ops: z.array(opSchema),
   envelopes: z.array(envelopeSchema),
   changes: changesSchema,
+  changesSummary: changesSummarySchema,
   attachmentAdd: attachmentAddResultSchema,
   attachmentGet: attachmentGetResultSchema,
   externalList: externalListResultSchema,
@@ -715,6 +728,7 @@ const typeParityChecks: [
   MutuallyAssignable<z.infer<typeof changeStatusSchema>, ChangeStatus>,
   MutuallyAssignable<z.infer<typeof changedFileSchema>, ChangedFile>,
   MutuallyAssignable<z.infer<typeof changesSchema>, Changes>,
+  MutuallyAssignable<z.infer<typeof changesSummarySchema>, ChangesSummary>,
   MutuallyAssignable<z.infer<typeof limitSourceSchema>, LimitSource>,
   MutuallyAssignable<z.infer<typeof limitWindowSchema>, LimitWindow>,
   MutuallyAssignable<z.infer<typeof limitsSchema>, Limits>,
@@ -768,6 +782,7 @@ const typeParityChecks: [
     SessionsMethods["thread.import"]["result"]
   >,
 ] = [
+  true,
   true,
   true,
   true,
@@ -1036,6 +1051,12 @@ test("limits.get and the limits-changed operation match the shapes B5a gives", (
         resetsAt: 1_765_200_000_000,
       },
       { id: "weekly", label: "Weekly", usedPercent: 0 },
+      {
+        id: "seven_day_fable",
+        label: "Fable",
+        usedPercent: 88,
+        model: "fable",
+      },
     ],
     asOf: 1_765_190_000_000,
     stale: false,

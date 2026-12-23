@@ -1,55 +1,147 @@
-// The parts an approval is drawn from, shared by its card in the timeline, its bar above the
-// composer and its larger dialog. `tool`, `detail` and every diff are text an agent sent: they
-// reach the screen as text nodes only, and all of it is drawn (nothing shortened or folded) while
-// a button that allows the action is on screen.
+// The parts an approval is drawn from, shared by its card above the composer, its dialog and its
+// line in the stream. `tool`, `detail` and every diff are text an agent sent: they reach the screen
+// as text nodes only, and all of it is drawn (nothing shortened or folded) beside a button that
+// allows the action.
 
 import { useMemo, type ReactNode } from "react";
-import { AlertTriangle, Check, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ShieldAlert,
+  ShieldOff,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import type { ApprovalChoice, FileDiff, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
-import { useI18n } from "@/data/i18n";
+import { useI18n, type T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { approvalFields } from "../lib/approval-fields";
+import { approvalKind } from "../lib/approval-subject";
 import { SCROLL_FOCUS_CLASS, useScrollFocus } from "../lib/use-scroll-focus";
 import { DiffBlock, DiffCounts } from "./DiffBlock";
 import { approvalChoiceLabel, approvalDecisionLabel } from "./labels";
 
 export type ApprovalItem = Extract<Item, { type: "approval" }>;
 
-/** The diffs an approval carries (empty when the action changes no file's text). */
-export function approvalDiffs(item: ApprovalItem): readonly FileDiff[] {
-  return item.diffs;
+/** Whether there is anything to draw of what the agent sent, beside the tool's name. */
+export function hasApprovalContent(item: ApprovalItem): boolean {
+  return item.detail.length > 0 || item.diffs.length > 0;
 }
 
-/** Whether there is anything to draw in the approval's scroller. */
-export function hasApprovalContent(item: ApprovalItem): boolean {
-  return item.detail.length > 0 || approvalDiffs(item).length > 0;
+/** Lines added and removed by all of an approval's diffs. */
+export function diffTotals(diffs: readonly FileDiff[]): {
+  added: number;
+  removed: number;
+} {
+  return {
+    added: diffs.reduce((sum, diff) => sum + diff.added, 0),
+    removed: diffs.reduce((sum, diff) => sum + diff.removed, 0),
+  };
+}
+
+/** What became of an approval: a mark and its words. Only what went wrong, or waits, has a tone. */
+export interface ApprovalOutcome {
+  state: ApprovalChoice | "waiting" | "not-passed-on" | "cancelled" | "failed";
+  words: string;
+  Icon: LucideIcon;
+  tone?: string;
 }
 
 /**
- * The approval's text, then each diff with every line. While it waits nothing folds; once it is
- * answered each diff folds to its header line and can be opened again. Each diff's path is the
- * one the engine sent, as it sent it.
+ * `notPassedOn`: the owner answered, the agent never got the answer and the engine took it back,
+ * so nothing was decided.
+ */
+export function approvalOutcome(
+  item: ApprovalItem,
+  notPassedOn: boolean,
+  t: T,
+): ApprovalOutcome {
+  if (item.decision) {
+    return {
+      state: item.decision,
+      words: approvalDecisionLabel(item.decision, t),
+      Icon: item.decision === "deny" ? X : Check,
+    };
+  }
+  switch (item.status) {
+    case "in-progress":
+      return {
+        state: "waiting",
+        words: t("sessions.stateWaitingApproval"),
+        Icon: ShieldAlert,
+        tone: "text-warn-foreground",
+      };
+    case "failed":
+      return {
+        state: "failed",
+        words: t("sessions.itemStatusFailed"),
+        Icon: AlertTriangle,
+        tone: "text-crit",
+      };
+    default:
+      return notPassedOn
+        ? {
+            state: "not-passed-on",
+            words: t("sessions.approvalNotPassedOn"),
+            Icon: AlertTriangle,
+            tone: "text-warn-foreground",
+          }
+        : {
+            state: "cancelled",
+            words: t("sessions.noLongerNeeded"),
+            Icon: ShieldOff,
+          };
+  }
+}
+
+/**
+ * What an approval is called where it is asked and where it is shown whole: the question while it
+ * waits, "Approval" after; then the tool's name, as the agent gives it.
+ */
+export function ApprovalTitle({ item }: { item: ApprovalItem }) {
+  const { t } = useI18n();
+  const kind = approvalKind(item);
+  const files = new Set(item.diffs.map((diff) => diff.path)).size;
+  return (
+    <>
+      <span data-slot="approval-title" className="font-semibold">
+        {item.status !== "in-progress"
+          ? t("sessions.roleApproval")
+          : kind === "files"
+            ? t("sessions.approvalAskFiles", { count: files })
+            : kind === "command"
+              ? t("sessions.approvalAskCommand")
+              : t("sessions.approvalAskOther")}
+      </span>{" "}
+      <span
+        data-slot="approval-tool"
+        className="min-w-0 break-words font-mono text-2xs font-normal text-muted-foreground"
+      >
+        {item.tool}
+      </span>
+    </>
+  );
+}
+
+/**
+ * The approval's text, then each diff with every line; nothing folds. Each diff's path is the one
+ * the engine sent, as it sent it.
  */
 export function ApprovalContent({ item }: { item: ApprovalItem }) {
   const { t } = useI18n();
-  const waiting = item.status === "in-progress";
   return (
     <>
       {item.detail.length > 0 && (
-        <ApprovalDetail
-          detail={item.detail}
-          className={cn("shrink-0", waiting ? "bg-card" : "bg-muted")}
-        />
+        <ApprovalDetail detail={item.detail} className="shrink-0 bg-card" />
       )}
-      {approvalDiffs(item).map((diff, index) => (
+      {item.diffs.map((diff, index) => (
         <DiffBlock
           key={`${index}:${diff.path}`}
           slot="approval-diff"
           diff={diff}
           pathAsSent
           lines="all"
-          foldable={!waiting}
           countsLabel={t("sessions.changes.lineCounts", {
             added: diff.added,
             removed: diff.removed,
@@ -129,13 +221,12 @@ export function ApprovalDetail({
 }
 
 /**
- * The bar's short form of an approval with diffs: the paths and the summed counts. Each path is
- * the one the engine sent, whole and as it sent it (a long one wraps).
+ * The short form of an approval with diffs, for a card that only opens it: the paths and the
+ * summed counts. Each path is the one the engine sent, whole and as it sent it (a long one wraps).
  */
 export function ApprovalDiffSummary({ diffs }: { diffs: readonly FileDiff[] }) {
   const { t } = useI18n();
-  const added = diffs.reduce((sum, diff) => sum + diff.added, 0);
-  const removed = diffs.reduce((sum, diff) => sum + diff.removed, 0);
+  const totals = diffTotals(diffs);
   return (
     <div
       data-slot="approval-diff-summary"
@@ -155,10 +246,9 @@ export function ApprovalDiffSummary({ diffs }: { diffs: readonly FileDiff[] }) {
       </ul>
       <span data-slot="approval-summary-counts">
         <DiffCounts
-          added={added}
-          removed={removed}
+          {...totals}
           minus="−"
-          label={t("sessions.changes.lineCounts", { added, removed })}
+          label={t("sessions.changes.lineCounts", totals)}
         />
       </span>
     </div>
@@ -167,7 +257,7 @@ export function ApprovalDiffSummary({ diffs }: { diffs: readonly FileDiff[] }) {
 
 /**
  * The answer buttons of a waiting approval: only the options the agent offered, and of those only
- * the `only` choices when given. `children` come first in the row.
+ * the `only` choices when given. `children` come first in the row; Deny stands apart at its end.
  */
 export function ApprovalActions({
   item,
@@ -211,6 +301,7 @@ export function ApprovalActions({
           data-choice={option.choice}
           data-armed={armed ? "true" : "false"}
           onClick={() => onChoose(option.choice)}
+          className={option.choice === "deny" ? "ms-auto" : undefined}
         >
           {approvalChoiceLabel(option.choice, t)}
         </Button>
@@ -219,10 +310,7 @@ export function ApprovalActions({
   );
 }
 
-/**
- * What became of an approval that no longer waits. `notPassedOn`: the owner answered, the agent
- * never got the answer and the engine took it back, so nothing was decided.
- */
+/** What became of an approval that no longer waits, under the whole of it. */
 export function ApprovalResult({
   item,
   notPassedOn = false,
@@ -231,58 +319,19 @@ export function ApprovalResult({
   notPassedOn?: boolean;
 }) {
   const { t } = useI18n();
-  if (item.decision) {
-    return (
-      <p
-        data-slot="approval-result"
-        data-decision={item.decision}
-        className="flex items-center gap-1.5 text-xs text-muted-foreground"
-      >
-        {item.decision === "deny" ? (
-          <X aria-hidden="true" className="size-3.5 shrink-0 text-crit" />
-        ) : (
-          <Check
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-ok-foreground"
-          />
-        )}
-        <span>{approvalDecisionLabel(item.decision, t)}</span>
-      </p>
-    );
-  }
-  if (item.status === "cancelled" && notPassedOn) {
-    return (
-      <p
-        data-slot="approval-result"
-        data-decision="not-passed-on"
-        className="flex items-center gap-1.5 text-xs text-warn-foreground"
-      >
-        <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" />
-        <span>{t("sessions.approvalNotPassedOn")}</span>
-      </p>
-    );
-  }
-  if (item.status === "cancelled") {
-    return (
-      <p
-        data-slot="approval-result"
-        data-decision="cancelled"
-        className="text-xs text-muted-foreground"
-      >
-        {t("sessions.noLongerNeeded")}
-      </p>
-    );
-  }
-  if (item.status === "failed") {
-    return (
-      <p
-        data-slot="approval-result"
-        data-decision="failed"
-        className="text-xs text-crit"
-      >
-        {t("sessions.itemStatusFailed")}
-      </p>
-    );
-  }
-  return null;
+  const { state, words, Icon, tone } = approvalOutcome(item, notPassedOn, t);
+  if (state === "waiting") return null;
+  return (
+    <p
+      data-slot="approval-result"
+      data-decision={state}
+      className={cn(
+        "flex items-center gap-1.5 text-xs",
+        tone ?? "text-muted-foreground",
+      )}
+    >
+      <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+      <span>{words}</span>
+    </p>
+  );
 }

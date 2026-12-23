@@ -3889,18 +3889,21 @@ fn rate_limit_notifications_of_the_app_server_become_the_cli_entry() {
                 label: "5h".to_owned(),
                 used_percent: 50.0,
                 resets_at: Some(1_800_000_100_000),
+                model: None,
             },
             LimitWindow {
                 id: "weekly".to_owned(),
                 label: "weekly".to_owned(),
                 used_percent: 7.5,
                 resets_at: Some(1_800_500_000_000),
+                model: None,
             },
             LimitWindow {
                 id: "codex_other-five-hour".to_owned(),
                 label: "Other models (5h)".to_owned(),
                 used_percent: 3.0,
                 resets_at: None,
+                model: None,
             },
         ]
     );
