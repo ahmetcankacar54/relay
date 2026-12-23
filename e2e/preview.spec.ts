@@ -2389,13 +2389,25 @@ test("sessions keys: one menu gives way to another opened by its key, and each g
   await expect(models).toHaveCount(0);
   await expect(message).toBeFocused();
 
-  // Full access asks once more. After it, a menu opened by its chip gives the focus to the chip.
+  // Full access asks once more, over a menu that on a slow machine still fades when the answer
+  // comes. After it, a menu opened by its chip gives the focus to the chip.
+  await page.addStyleTag({
+    content:
+      '[data-picker="access-picker"] { animation-duration: 2s !important; }',
+  });
   await page.keyboard.press("Control+Shift+A");
   await expect(focused("access-option")).toHaveCount(1);
   await page.keyboard.press("End");
   await page.keyboard.press("Enter");
   await expect(focused("full-access-cancel")).toHaveCount(1);
-  await page.keyboard.press("Escape");
+  // The dialog hears Esc a moment after it has the focus.
+  await expect(async () => {
+    await page.keyboard.press("Escape");
+    await expect(page.locator('[data-slot="full-access-dialog"]')).toHaveCount(
+      0,
+      { timeout: 500 },
+    );
+  }).toPass();
   await expect(message).toBeFocused();
   await chip.click();
   await expect(focused("model-row")).toHaveCount(1);

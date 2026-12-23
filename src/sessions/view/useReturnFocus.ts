@@ -52,7 +52,7 @@ export function useReturnFocus(
       lastRef.current = [];
       const opener = [...kept]
         .reverse()
-        .find((el) => el.isConnected && !isDisabled(el));
+        .find((el) => el.isConnected && !isDisabled(el) && !isFading(el));
       const target = opener ?? fallback?.();
       if (!target || target.isConnected === false) return;
       event.preventDefault();
@@ -61,6 +61,15 @@ export function useReturnFocus(
     [fallback],
   );
   return { restore };
+}
+
+/** In a menu or dialog that is closed and only still drawn while it fades: gone in a moment. */
+function isFading(el: HTMLElement): boolean {
+  return Boolean(
+    el.parentElement?.closest?.(
+      '[data-state="closed"]:is([role="dialog"], [role="menu"])',
+    ),
+  );
 }
 
 function isDisabled(el: HTMLElement): boolean {
