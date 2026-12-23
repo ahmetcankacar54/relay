@@ -774,6 +774,12 @@
             "id": "weekly",
             "label": "seven_day",
             "usedPercent": 0.0
+          },
+          {
+            "id": "seven_day_fable",
+            "label": "Fable (weekly)",
+            "usedPercent": 88.0,
+            "model": "fable"
           }
         ],
         "asOf": 1765190000000,
@@ -972,6 +978,12 @@
             "id": "weekly",
             "label": "seven_day",
             "usedPercent": 0.0
+          },
+          {
+            "id": "seven_day_fable",
+            "label": "Fable (weekly)",
+            "usedPercent": 88.0,
+            "model": "fable"
           }
         ],
         "asOf": 1765190000000,
@@ -1156,6 +1168,12 @@
             "id": "weekly",
             "label": "seven_day",
             "usedPercent": 0.0
+          },
+          {
+            "id": "seven_day_fable",
+            "label": "Fable (weekly)",
+            "usedPercent": 88.0,
+            "model": "fable"
           }
         ],
         "asOf": 1765190000000,

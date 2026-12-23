@@ -45,6 +45,7 @@ fn window(id: &str, used: f64) -> LimitWindow {
         label: id.to_owned(),
         used_percent: used,
         resets_at: None,
+        model: None,
     }
 }
 

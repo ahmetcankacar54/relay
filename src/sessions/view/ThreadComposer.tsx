@@ -68,6 +68,10 @@ export function ThreadComposer({
           ? composerOptions.fallbackThreadNonFullAccess
           : thread.access,
     };
+  // What the next message goes to; for "Default" the model the agent says that is, if it does.
+  const nextModel =
+    currentThreadDraft.model ??
+    composerOptions.threadModelState.defaultModel?.id;
 
   return (
     <div className="shrink-0 bg-background px-4 pt-2 pb-4 min-[720px]:px-6">
@@ -98,7 +102,7 @@ export function ThreadComposer({
               <ThreadLimitLine
                 thread={thread}
                 running={running}
-                model={currentThreadDraft.model}
+                model={nextModel}
               />
             )
           }
@@ -136,7 +140,7 @@ export function ThreadComposer({
           account={
             <AccountUsageChip
               thread={thread}
-              model={currentThreadDraft.model}
+              model={nextModel}
               pinned
               isNarrow={isNarrow}
             />

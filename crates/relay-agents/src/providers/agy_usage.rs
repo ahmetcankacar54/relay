@@ -237,6 +237,7 @@ pub(crate) fn usage_windows(rows: &[AgyUsageRow]) -> Vec<LimitWindow> {
             label,
             used_percent: (100.0 - left).clamp(0.0, 100.0),
             resets_at,
+            model: None,
         });
     }
     out
@@ -262,18 +263,21 @@ mod tests {
                     label: "Gemini Models (weekly)".to_owned(),
                     used_percent: 70.0,
                     resets_at: Some(1_797_118_302_000),
+                    model: None,
                 },
                 LimitWindow {
                     id: "agy-gemini-models-five-hour".to_owned(),
                     label: "Gemini Models (5h)".to_owned(),
                     used_percent: 21.0,
                     resets_at: Some(1_796_801_562_000),
+                    model: None,
                 },
                 LimitWindow {
                     id: "agy-claude-and-gpt-models-weekly".to_owned(),
                     label: "Claude and GPT models (weekly)".to_owned(),
                     used_percent: 100.0,
                     resets_at: Some(1_796_968_595_000),
+                    model: None,
                 },
             ]
         );
@@ -284,6 +288,7 @@ mod tests {
                 label: "Pool: Daily Quota".to_owned(),
                 used_percent: 87.5,
                 resets_at: None,
+                model: None,
             }]
         );
     }

@@ -4054,7 +4054,7 @@ test("limits: what the failure banner says is not said again under it; an ended 
   assert.match(line(hit), /The last message hit a limit/);
 });
 
-test("limits: a limit of one model says something only to that model's sessions; the menu lists it for all", async () => {
+test("limits: a limit of one model says something only to that model's sessions, the agent's default too; the menu lists it for all", async () => {
   const { ThreadView } = await loadViews();
   const { entryForModel } = await import("../src/sessions/lib/limits");
   const entry: Limits = {
@@ -4062,7 +4062,12 @@ test("limits: a limit of one model says something only to that model's sessions;
     windows: [
       { ...PERSONAL.windows[0], usedPercent: 40 },
       { id: "weekly", label: "weekly", usedPercent: 55 },
-      { id: "seven_day_fable", label: "Fable (weekly)", usedPercent: 100 },
+      {
+        id: "seven_day_fable",
+        label: "Fable (weekly)",
+        usedPercent: 100,
+        model: "fable",
+      },
     ],
   };
   const ids = (model?: string) =>
@@ -4073,27 +4078,61 @@ test("limits: a limit of one model says something only to that model's sessions;
     "weekly",
     "seven_day_fable",
   ]);
-  // The agent's own default: which model that is, is not known here.
+  // The agent's own default, where it does not say which model that is.
   assert.deepEqual(ids(undefined), ["five-hour", "weekly"]);
+  // A vendor's key that names a kind of client, not a model, holds for every one.
+  const apps = {
+    id: "seven_day_oauth_apps",
+    label: "Oauth Apps (weekly)",
+    usedPercent: 100,
+  };
+  const withApps = { ...entry, windows: [...entry.windows, apps] };
+  assert.deepEqual(
+    entryForModel(withApps, "claude-opus-5-6")?.windows.map((w) => w.id),
+    ["five-hour", "weekly", "seven_day_oauth_apps"],
+  );
+  // One version's limit is met by the family: which id it has is the agent's.
+  const versioned = {
+    ...entry,
+    windows: [{ ...entry.windows[2], model: "opus_5" }],
+  };
+  assert.equal(entryForModel(versioned, "claude-opus-5-6"), versioned);
   // Nothing of another agent's entry is a guess's to take.
   const codex = { ...CODEX_CLI, windows: entry.windows };
   assert.equal(entryForModel(codex, "gpt-6"), codex);
 
   const p = makeProject("p1", "relay");
-  const draw = async (model: string) => {
+  const draw = async (model: string | undefined, byDefault?: string) => {
     const script = scriptedClient({
       projects: [p],
       threads: [
         makeThread("t1", p.id, {
           accountId: "acc-personal",
           accountName: "Vertex 2",
-          model,
+          ...(model ? { model } : {}),
         }),
       ],
     });
-    const store = createSessionsStore(withLimits(script.client, [entry]));
+    const client = withLimits(script.client, [entry]);
+    const listed: SessionsClient = {
+      ...client,
+      call: (method, params) =>
+        method === "models.get"
+          ? (Promise.resolve({
+              models: ["opus", "fable"].map((id) => ({
+                id,
+                name: id,
+                efforts: [],
+                isDefault: id === byDefault,
+                variants: [],
+              })),
+            }) as ReturnType<typeof client.call<typeof method>>)
+          : client.call(method, params),
+    };
+    const store = createSessionsStore(listed);
     await store.start();
     await store.openThread("t1");
+    await store.loadModels("claude", "acc-personal");
     try {
       const html = renderToStaticMarkup(
         createElement(
@@ -4116,10 +4155,15 @@ test("limits: a limit of one model says something only to that model's sessions;
     line: undefined,
     chip: "55%",
   });
-  assert.deepEqual(await draw("claude-fable-5-2"), {
-    line: "Fable (weekly): Full",
-    chip: "Full",
-  });
+  const full = { line: "Fable (weekly): Full", chip: "Full" };
+  assert.deepEqual(await draw("claude-fable-5-2"), full);
+  // No model chosen: the one the agent marks as its default counts, where it marks one.
+  assert.deepEqual(await draw(undefined, "fable"), full);
+  for (const byDefault of ["opus", undefined])
+    assert.deepEqual(await draw(undefined, byDefault), {
+      line: undefined,
+      chip: "55%",
+    });
 });
 
 test("limits: the composer line follows the open thread's entry, and Send stays enabled when its account is signed out", async () => {

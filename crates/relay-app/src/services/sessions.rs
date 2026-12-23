@@ -1691,12 +1691,22 @@ mod tests {
         let mut kept = AccountUsage::new(&primary.id, UsageStatus::Ready);
         kept.five_hour = Some(UsageWindow::new(86.0, Some("2026-12-09T14:00:00.000Z")));
         kept.seven_day = Some(UsageWindow::new(41.5, None));
-        kept.model_windows = Some(vec![ModelWindow {
-            key: "seven_day_opus".to_owned(),
-            label: "Opus".to_owned(),
-            used_percent: 12.0,
-            ..ModelWindow::default()
-        }]);
+        kept.model_windows = Some(vec![
+            ModelWindow {
+                key: "seven_day_opus".to_owned(),
+                label: "Opus".to_owned(),
+                model: Some("opus".to_owned()),
+                used_percent: 12.0,
+                ..ModelWindow::default()
+            },
+            // A kind of client's, not a model's.
+            ModelWindow {
+                key: "seven_day_oauth_apps".to_owned(),
+                label: "Oauth Apps".to_owned(),
+                used_percent: 3.0,
+                ..ModelWindow::default()
+            },
+        ]);
         kept.checked_at = Some("2026-12-09T12:00:00.000Z".to_owned());
         let mut pools = AccountUsage::new(&google.id, UsageStatus::Ready);
         // The roomiest pool's window, which the Accounts page does not list for Antigravity.
@@ -1742,6 +1752,7 @@ mod tests {
             label: label.to_owned(),
             used_percent: used,
             resets_at,
+            model: None,
         };
         let mut expected = Limits::empty(
             Agent::Claude,
@@ -1753,7 +1764,11 @@ mod tests {
         expected.windows = vec![
             window("five-hour", "five_hour", 86.0, Some(1_796_824_800_000)),
             window("weekly", "seven_day", 41.5, None),
-            window("seven_day_opus", "Opus (weekly)", 12.0, None),
+            LimitWindow {
+                model: Some("opus".to_owned()),
+                ..window("seven_day_opus", "Opus (weekly)", 12.0, None)
+            },
+            window("seven_day_oauth_apps", "Oauth Apps (weekly)", 3.0, None),
         ];
         expected.as_of = Some(1_796_817_600_000);
         assert_eq!(

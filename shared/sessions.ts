@@ -439,6 +439,8 @@ export interface LimitWindow {
   usedPercent: number;
   /** Unix ms. */
   resetsAt?: number;
+  /** The one model it holds for ("fable", "opus"); absent for a limit of every model's. */
+  model?: string;
 }
 
 /** How much of each limit one account (or CLI sign-in) has used, and whether it is signed in. */

@@ -426,6 +426,7 @@ const limitWindowSchema = z.strictObject({
   label: z.string(),
   usedPercent: z.number(),
   resetsAt: z.number().int().optional(),
+  model: z.string().optional(),
 });
 const limitsSchema = z.strictObject({
   agent: agentSchema,
@@ -1050,6 +1051,12 @@ test("limits.get and the limits-changed operation match the shapes B5a gives", (
         resetsAt: 1_765_200_000_000,
       },
       { id: "weekly", label: "Weekly", usedPercent: 0 },
+      {
+        id: "seven_day_fable",
+        label: "Fable",
+        usedPercent: 88,
+        model: "fable",
+      },
     ],
     asOf: 1_765_190_000_000,
     stale: false,

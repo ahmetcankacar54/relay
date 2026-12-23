@@ -41,9 +41,9 @@ export function entryForThread(
   );
 }
 
-/** The family a limit of one model is for (`seven_day_opus`, `seven_day_fable`), if it is one. */
+/** The family of the one model a limit holds for ("opus", also of an "opus_5"), if it is one's. */
 function modelFamily(window: LimitWindow): string | undefined {
-  return /^(?:five_hour|seven_day)_([a-z]+)/.exec(window.id)?.[1];
+  return window.model && /^[a-z]+/.exec(window.model)?.[0];
 }
 
 /**
