@@ -291,6 +291,32 @@ test("sessions approvals: answered by keyboard, the focus goes to the next card,
   await expect(page.locator('[data-slot="user-message"]')).toHaveCount(1);
 });
 
+for (const [width, lines] of [
+  [1280, 1],
+  [720, 2],
+  [390, 2],
+] as const) {
+  test(`sessions approvals: a line of the stream says the file whole, on a second line where there is no room beside its state, at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Run database migration/);
+    const line = page
+      .locator('[data-slot="approval-trace"][data-status="in-progress"]')
+      .first();
+    await expect(line).toContainText("Needs approval");
+    const file = line.locator('[data-slot="approval-subject"]');
+    await expect(file).toHaveText("migrations/004.sql");
+    expect(
+      await file.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      "the file is whole",
+    ).toBe(true);
+    const { height } = (await line.getByRole("button").boundingBox())!;
+    expect(height > 38 ? 2 : 1, `${height} px high`).toBe(lines);
+  });
+}
+
 test("sessions approvals: a Deny that ends the turn leaves the focus in the composer; after the mouse the focus is left alone", async ({
   page,
 }) => {
@@ -4457,53 +4483,81 @@ test("sessions working copy: under the composer the place is chosen, a copy says
   await expect(page.locator('[data-slot="composer-send"]')).toBeDisabled();
 });
 
-for (const viewport of SIZES) {
-  test(`sessions header: the project's name is whole beside a short branch and alone, a long branch gives way first, and the title keeps its place at ${viewport.width} px`, async ({
+// The header's own room decides, not the window's: the smallest window (720 px) leaves it 307 px
+// between the lists, and one of 880 px 467.
+for (const [width, onOneLine] of [
+  [1280, true],
+  [960, true],
+  [880, true],
+  [720, false],
+  [390, false],
+] as const) {
+  test(`sessions header: the title can be read, the project's name is whole and of two long names the branch gives way, at ${width} px`, async ({
     page,
   }) => {
-    await page.setViewportSize(viewport);
+    await page.setViewportSize({ width, height: 844 });
     await open(page, "#/oturumlar", "Sessions");
     const header = page.locator('[data-slot="thread-header"]');
     const place = header.locator('[data-slot="thread-place"]');
-    /** The words of the place that end in "…", and how wide each part is. */
-    const parts = () =>
-      place.evaluate((el) =>
-        [...el.children]
-          .filter((part) => part.getAttribute("aria-hidden") !== "true")
-          .map((part) => {
-            const words = part.lastElementChild ?? part;
-            return {
-              cut:
-                part.scrollWidth > part.clientWidth + 1 ||
-                words.scrollWidth > words.clientWidth + 1,
-              width: Math.round(part.getBoundingClientRect().width),
-            };
-          }),
+    /** The title, and each part of the place: what its words need, and what they have. */
+    const measure = () =>
+      header.evaluate((el) => {
+        const part = (box: Element) => {
+          const words = box.lastElementChild ?? box;
+          const text = document.createRange();
+          text.selectNodeContents(words);
+          const needs = text.getBoundingClientRect().width;
+          const { width } = words.getBoundingClientRect();
+          return {
+            // Less than a pixel short is already an ellipsis.
+            cut: needs > width + 0.25,
+            width: Math.round(box.getBoundingClientRect().width),
+          };
+        };
+        const parts = el.querySelector('[data-slot="thread-place"]')!.children;
+        return {
+          title: part(el.querySelector("h2")!),
+          parts: [...parts]
+            .filter((box) => box.getAttribute("aria-hidden") !== "true")
+            .map(part),
+        };
+      });
+    const cuts = async () => {
+      const { title, parts } = await measure();
+      expect(!title.cut || title.width >= 120, JSON.stringify(title)).toBe(
+        true,
       );
+      return parts.map((part) => part.cut);
+    };
     // A folder that is no repository: its name alone.
     await openThread(page, /Summarize release notes/);
     await expect(place).toHaveText("storefront");
-    expect((await parts()).map((part) => part.cut)).toEqual([false]);
-    // With a branch.
+    expect(await cuts()).toEqual([false]);
+    // Its `HEAD` is on no branch.
     await openThread(page, /Add sessions client and store/);
     await page.clock.runFor(1000);
-    await expect(place).toHaveText(/relay·Branch main/);
-    expect((await parts()).map((part) => part.cut)).toEqual([false, false]);
-    // On a wide window all of it is on one line with the title.
-    const line = await Promise.all(
+    await expect(header.locator('[data-slot="changes-count"]')).toBeVisible();
+    await expect(place).toHaveText("relay");
+    // With a branch.
+    await openThread(page, /Clean build caches/);
+    await page.clock.runFor(1000);
+    await expect(place).toHaveText(/^relay·Branch main$/);
+    expect(await cuts()).toEqual([false, false]);
+    const [title, under] = await Promise.all(
       [header.getByRole("heading"), place].map((part) => part.boundingBox()),
     );
-    const above = line[0]!.y + line[0]!.height <= line[1]!.y + 1;
-    expect(above, "under the title").toBe(viewport.width < 720);
+    expect(title!.y + title!.height > under!.y + 1, "on the title's line").toBe(
+      onOneLine,
+    );
     // A working copy's long branch.
     await openThread(page, /Refactor cart reducer/);
-    const [project, copy] = await parts();
-    expect(project.cut).toBe(false);
-    expect(copy.cut).toBe(viewport.width < 720);
-    expect(copy.width).toBeGreaterThanOrEqual(56);
+    expect((await cuts())[0], "the project's name").toBe(false);
+    expect((await measure()).parts[1].width).toBeGreaterThanOrEqual(56);
     expect(await pageScrollsSideways(page)).toBe(false);
   });
+}
 
+for (const viewport of SIZES) {
   test(`sessions working copy: the header's chip fits beside the title, and the delete dialog with changes fits, axe finds nothing, and the copy reads deleted after, at ${viewport.width} px`, async ({
     page,
   }) => {

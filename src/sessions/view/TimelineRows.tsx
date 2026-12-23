@@ -13,17 +13,17 @@ import { SessionSpinner } from "./StateMark";
  * reaches past its words, which stay in line and in step with the text around it.
  */
 export const TRACE_CLASS =
-  "-mx-2 -my-1 flex min-h-7 w-[calc(100%+1rem)] min-[720px]:w-fit min-[720px]:max-w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground";
+  "-mx-2 -my-1 flex min-h-7 w-[calc(100%+1rem)] @min-[480px]/stream:w-fit @min-[480px]/stream:max-w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground";
 
-/** The words of such a line: what it is about and its state beside it, or under it where a narrow
- * window has no room for both. */
+/** The words of such a line: what it is about and its state beside it, or under it where the stream
+ * (a phone's, or the smallest window's between the lists) has no room for both. */
 export const TRACE_TEXT_CLASS =
-  "flex min-w-0 flex-1 flex-col min-[720px]:flex-row min-[720px]:items-baseline min-[720px]:gap-x-1.5";
+  "flex min-w-0 flex-1 flex-col @min-[480px]/stream:flex-row @min-[480px]/stream:items-baseline @min-[480px]/stream:gap-x-1.5";
 
 /** Between the two while they share a line. */
 export function TraceDot() {
   return (
-    <span aria-hidden="true" className="max-[719px]:hidden">
+    <span aria-hidden="true" className="@max-[480px]/stream:hidden">
       ·
     </span>
   );

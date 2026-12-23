@@ -48,8 +48,8 @@ export interface ThreadHeaderProps {
 
 /**
  * "2 commands still running" with Stop, while the thread's last turn left commands running in the
- * background and no turn runs. A narrow window shows the count and Stop's mark alone (the words
- * stay for screen readers and in the tooltip).
+ * background and no turn runs. A header that is not wide shows the count and Stop's mark alone (the
+ * words stay for screen readers and in the tooltip).
  */
 export function BackgroundCommands({
   count,
@@ -71,8 +71,11 @@ export function BackgroundCommands({
       className="flex h-7 min-w-0 shrink-0 items-center gap-1.5 rounded-sm border border-border bg-muted/50 pl-2 text-xs text-muted-foreground"
     >
       <SquareTerminal aria-hidden="true" className="size-3.5 shrink-0" />
-      <span className="truncate max-[719px]:sr-only">{text}</span>
-      <span aria-hidden="true" className="tabular-nums min-[720px]:hidden">
+      <span className="truncate @max-[720px]/header:sr-only">{text}</span>
+      <span
+        aria-hidden="true"
+        className="tabular-nums @min-[720px]/header:hidden"
+      >
         {count}
       </span>
       {onStop && <span aria-hidden="true" className="h-4 w-px bg-border" />}
@@ -89,20 +92,23 @@ export function BackgroundCommands({
           className="h-[26px] gap-1 rounded-s-none px-2"
         >
           <Square aria-hidden="true" className="size-2.5 fill-current" />
-          <span className="max-[719px]:sr-only">{t("sessions.stop")}</span>
+          <span className="@max-[720px]/header:sr-only">
+            {t("sessions.stop")}
+          </span>
         </Button>
       )}
     </div>
   );
 }
 
-/** Of two long names the branch gives way first, and never goes whole. */
-const BRANCH_CLASS = "min-w-14 shrink-[20] truncate";
+/** Of two long names the branch gives way first, and never goes whole: the project's name loses
+ * nothing before the branch is at its least. */
+const BRANCH_CLASS = "min-w-14 shrink-[9999] truncate";
 
 /**
- * Where the thread works, beside its title (under it on a narrow window): the project, its folder
- * in the tooltip, and the branch checked out there or the thread's own working copy. The agent and
- * the account are the composer's to say.
+ * Where the thread works, beside its title (under it where the header is narrow): the project, its
+ * folder in the tooltip, and the branch checked out there or the thread's own working copy. The
+ * agent and the account are the composer's to say.
  */
 function ThreadPlace({
   thread,
@@ -152,7 +158,7 @@ function ThreadPlace({
   return (
     <p
       data-slot="thread-place"
-      className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground min-[720px]:max-w-1/2 min-[720px]:shrink-0"
+      className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground @min-[448px]/header:max-w-1/2 @min-[448px]/header:shrink-0"
     >
       {parts.map((part, index) => (
         <Fragment key={index}>
@@ -164,6 +170,11 @@ function ThreadPlace({
   );
 }
 
+/**
+ * The open thread's title, where it works and what can be done with it. What fits on its line is
+ * asked of the header's own width (inside its padding), not the window's: the lists beside it leave
+ * it 307 px of the smallest window (720 px).
+ */
 export function ThreadHeader({
   thread,
   project,
@@ -200,7 +211,7 @@ export function ThreadHeader({
     <header
       data-slot="thread-header"
       data-tauri-drag-region="deep"
-      className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border px-4 min-[720px]:px-6"
+      className="@container/header flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border px-4 min-[720px]:px-6"
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {listButton}
@@ -208,7 +219,7 @@ export function ThreadHeader({
           className={cn(
             "flex min-w-0 flex-1 flex-col",
             !renameError &&
-              "min-[720px]:flex-row min-[720px]:items-baseline min-[720px]:gap-2",
+              "@min-[448px]/header:flex-row @min-[448px]/header:items-baseline @min-[448px]/header:gap-2",
           )}
         >
           {rename.editing ? (

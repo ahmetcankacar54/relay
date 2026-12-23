@@ -30,7 +30,8 @@ function figures(summary: ChangesSummary | undefined, t: T): string {
 }
 
 /** The thread header's "Changes" button: opens and closes the thread's Changes panel, and says how
- * much changed since the last commit. */
+ * much changed since the last commit. A header that is not wide keeps the room for the title: the
+ * figures become the number of files, then the word goes too (it stays for screen readers). */
 export function ChangesButton({
   thread,
 }: {
@@ -70,8 +71,9 @@ export function ChangesButton({
       className={open ? "bg-accent" : undefined}
     >
       <FileDiff aria-hidden="true" />
-      {/* A narrow header keeps room for the title: the word stays for screen readers. */}
-      <span className="max-[719px]:sr-only">{t("sessions.changes.title")}</span>
+      <span className="@max-[448px]/header:sr-only">
+        {t("sessions.changes.title")}
+      </span>
       {/* An open panel lists the files with their counts beside it. */}
       {said && !open && (
         <span
@@ -79,8 +81,8 @@ export function ChangesButton({
           data-slot="changes-count"
           className="text-2xs font-normal text-muted-foreground tabular-nums"
         >
-          <span className="max-[719px]:hidden">{shown}</span>
-          <span className="min-[720px]:hidden">{files}</span>
+          <span className="@max-[528px]/header:hidden">{shown}</span>
+          <span className="@min-[528px]/header:hidden">{files}</span>
         </span>
       )}
       {said && <span className="sr-only">{said}</span>}

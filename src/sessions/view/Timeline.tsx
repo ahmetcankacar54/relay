@@ -236,7 +236,7 @@ export function Timeline({
         ref={scroll.scrollerRef}
         data-slot="timeline-scroller"
         onScroll={scroll.handleTimelineScroll}
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="@container/stream min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4 min-[720px]:px-6">
           {openThread?.error && (
