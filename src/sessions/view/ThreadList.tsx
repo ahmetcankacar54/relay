@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import type { Agent, Project, Thread } from "../../../shared/sessions";
+import type { Project, Thread } from "../../../shared/sessions";
 import { PlusIcon } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -19,6 +19,7 @@ import { clearLastThreadId } from "../lib/last-thread";
 import {
   arrangeList,
   isFiltering,
+  listedAgents,
   matchesFilter,
   NO_FILTER,
 } from "../lib/threads";
@@ -41,7 +42,6 @@ import { useListView, type ListView } from "./useListView";
 import { useRowActions } from "./useRowActions";
 
 const RELATIVE_TICK_MS = 30_000;
-const AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
 
 /** Whether nothing on the page has the focus: what had it is gone. */
 function focusIsLost(): boolean {
@@ -216,8 +216,12 @@ export function ThreadList({
     [found.messageRows, filter],
   );
   const agents = useMemo(
-    () => AGENTS.filter((agent) => allThreads.some((t) => t.agent === agent)),
-    [allThreads],
+    () =>
+      listedAgents(
+        [...listThreads, ...found.messageRows.map((row) => row.thread)],
+        filter.agent,
+      ),
+    [listThreads, found.messageRows, filter.agent],
   );
   /** The sessions and messages listed, in order. */
   const rowKeys = useMemo(

@@ -89,6 +89,20 @@ export function matchesFilter(thread: Thread, filter: ListFilter): boolean {
   }
 }
 
+/** The agents, in the order the page names them. */
+const AGENTS: readonly Agent[] = ["claude", "codex", "antigravity"];
+
+/** What the filter's agent rows are: the agents of `threads` (every session listed, the ones only
+ * a search found too), and the one it is set to. */
+export function listedAgents(
+  threads: readonly Pick<Thread, "agent">[],
+  chosen?: Agent,
+): Agent[] {
+  const found = new Set(threads.map((thread) => thread.agent));
+  if (chosen) found.add(chosen);
+  return AGENTS.filter((agent) => found.has(agent));
+}
+
 /** How many of its sessions an open project shows at first. */
 export const PROJECT_FIRST = 5;
 
