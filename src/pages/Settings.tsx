@@ -295,6 +295,9 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
         value={tab}
         onValueChange={(v) => setTab(v as SettingsTab)}
         orientation="vertical"
+        // A name that only gets the focus (a dialog gives it back) opens nothing: its address may
+        // have led to another section since.
+        activationMode="manual"
         data-density="reading"
         // Beside each other wherever the window can be: only a phone's width has the list on top.
         className="grid items-start gap-x-6 gap-y-5 @[34rem]:grid-cols-[8.5rem_minmax(0,46rem)] @4xl:grid-cols-[11rem_minmax(0,46rem)] @4xl:gap-x-8"
@@ -305,7 +308,7 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
           className="flex-row flex-wrap @[34rem]:sticky @[34rem]:top-16 @[34rem]:-ms-2.5 @[34rem]:flex-col @[34rem]:flex-nowrap"
         >
           {SETTINGS_TABS.map((id) => (
-            <TabsTrigger key={id} value={id} variant="list">
+            <TabsTrigger key={id} value={id} variant="list" onClick={() => setTab(id)}>
               {settingsTabTitle(id, t)}
             </TabsTrigger>
           ))}

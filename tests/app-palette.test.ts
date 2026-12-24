@@ -223,6 +223,17 @@ async function mount(answer: () => Promise<unknown>) {
     calls,
     settle,
     open: () => slots("command-palette").length > 0,
+    active: () =>
+      textOf(
+        slots("command-palette-item").find(
+          (n) => attr(n, "data-active") === "true",
+        ),
+      ).trim(),
+    async key(key: string) {
+      await act(async () => {
+        env.dispatch(slots("command-palette-input")[0], "keydown", { key });
+      });
+    },
     items: () =>
       slots("command-palette-item").map((n) => [
         textOf(n).trim(),
@@ -267,11 +278,15 @@ async function mount(answer: () => Promise<unknown>) {
 }
 
 test("⌘K opens the palette on any page: the sessions are read then, and open on their page", async () => {
-  // The engine's first answer waits until the test lets it come.
+  // The engine's answer waits until the test lets it come.
   let answer = () => {};
-  const first = new Promise<void>((resolve) => (answer = resolve));
+  let reading = Promise.resolve();
+  const hold = () => {
+    reading = new Promise<void>((resolve) => (answer = resolve));
+  };
+  hold();
   const p = await mount(async () => {
-    await first;
+    await reading;
     return {
       projects: [PROJECT],
       threads: [
@@ -309,12 +324,48 @@ test("⌘K opens the palette on any page: the sessions are read then, and open o
       ["Search the sessions for “guide”", ""],
     ]);
     assert.match(await p.run("search"), /#\/oturumlar\?ara=guide$/);
-    // Each opening starts over, with the sessions read again.
+    // Each opening starts over, with the sessions read again: what waited before may be answered.
+    hold();
     await p.press("k", { meta: true });
+    assert.deepEqual(p.items().slice(0, 2), [
+      ["New session", ""],
+      ["Next session waiting for you", "inert"],
+    ]);
+    answer();
     await p.settle();
-    assert.deepEqual(p.items()[0], ["New session", ""]);
+    assert.deepEqual(p.items()[1], ["Next session waiting for you", ""]);
     assert.equal(p.calls.length, 3);
     assert.match(await p.run("new"), /#\/oturumlar\?yeni$/);
+  } finally {
+    await p.done();
+  }
+});
+
+test("sessions that arrive late do not put another item under the one chosen", async () => {
+  let answer = () => {};
+  const read = new Promise<void>((resolve) => (answer = resolve));
+  const p = await mount(async () => {
+    await read;
+    return {
+      projects: [PROJECT],
+      threads: [thread("t1", "Alto's notes")],
+      cursor: { epoch: "e", seq: 1 },
+    };
+  });
+  try {
+    await p.press("k", { meta: true });
+    await p.type("alto");
+    assert.equal(p.active(), "Switch to Alto");
+    // Up from the first is the last: the search, under which the sessions will come.
+    await p.key("ArrowUp");
+    assert.equal(p.active(), "Search the sessions for “alto”");
+    answer();
+    await p.settle();
+    assert.ok(p.items().some(([label]) => label === "Alto's notes · docs"));
+    assert.equal(p.active(), "Search the sessions for “alto”");
+    // More typed words start at the first again.
+    await p.type("alto'");
+    assert.equal(p.active(), "Alto's notes · docs");
   } finally {
     await p.done();
   }

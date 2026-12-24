@@ -212,7 +212,7 @@ test("Paylaşma says history is not shared, and never that it is", () => {
   assert.match(english("off"), /Your Code conversations stay separate in each account\./);
 });
 
-test("re-typing drafts is offered among the experimental settings, off unless turned on", () => {
+test("re-typing drafts is offered, off unless turned on", () => {
   const control = (html: string) =>
     /<button[^>]*id="draft-retype"[^>]*>/.exec(html)?.[0] ?? "";
   const off = render(relayFor());

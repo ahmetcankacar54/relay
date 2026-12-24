@@ -154,6 +154,18 @@ test("Settings lists its sections by their own names, one open at a time; switch
   assert.deepEqual(groups("kisayollar"), ["(settings-shortcuts)"]);
   assert.deepEqual(groups("araclar"), ["(settings-meters)"]);
   assert.deepEqual(groups("gelismis"), ["settings-system", "settings-troubleshooting", "settings-backup", "settings-reset", "settings-experimental"]);
+  // Re-typing drafts is one of the experimental settings, and nowhere else.
+  const page = (child: ReturnType<typeof createElement>) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(RelayContext.Provider, { value: relayFor() }, child),
+      ),
+    );
+  const advanced = page(createElement(Settings, { tab: "gelismis" }));
+  assert.ok(advanced.indexOf('id="draft-retype"') > advanced.indexOf('id="settings-experimental"'));
+  assert.doesNotMatch(page(createElement(SwitchingPage)), /id="draft-retype"/);
   for (const re of [
     /Tema/, /Sistem/, /Açık/, /Koyu/,
     // The language is a select labelled "Arayüz dili", showing the chosen language by its own name.

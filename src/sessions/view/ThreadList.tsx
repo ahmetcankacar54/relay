@@ -613,6 +613,7 @@ export function ThreadList({
         target={rows.target}
         canRename={Boolean(onRenameThread)}
         canDeleteWorktree={store.client.desktop === true}
+        roomy={inDrawer}
         onAction={rows.run}
         onClose={rows.closeMenu}
       />

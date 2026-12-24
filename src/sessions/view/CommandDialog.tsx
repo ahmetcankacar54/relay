@@ -119,12 +119,13 @@ export function useCommandPalette(
     run: (item) => {
       if (item.inert || !item.run) return;
       movedRef.current = item.movesFocus === true;
+      if (movedRef.current) focus.forget();
       setOpen(false);
       item.run();
     },
     returnFocus: (event) => {
       if (movedRef.current) {
-        // The command put the focus where it belongs (the composer, the search field).
+        // The command put the focus where it belongs (the composer, the search field), or led away.
         event.preventDefault();
         return;
       }
@@ -163,19 +164,21 @@ export function CommandDialog({
 }) {
   const { t } = useI18n();
   const { open, query } = palette;
-  const [active, setActive] = useState(0);
+  /** The item chosen with the arrows or the pointer; the first until then, and again once more is typed. */
+  const [chosen, setChosen] = useState<string>();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef(new Map<number, HTMLElement>());
   const listboxId = useId();
 
   // Each opening starts at the first item.
   useEffect(() => {
-    if (open) setActive(0);
+    if (open) setChosen(undefined);
   }, [open]);
 
   const flat = COMMAND_GROUPS.flatMap((group) => groups[group] ?? []);
-  const activeIndex =
-    flat.length === 0 ? -1 : Math.min(active, flat.length - 1);
+  // By its key, not its place: items that arrive later (the sessions) do not put another under it.
+  const chosenAt = flat.findIndex((item) => item.key === chosen);
+  const activeIndex = flat.length === 0 ? -1 : Math.max(chosenAt, 0);
 
   // Keep the active row in view inside the list's own scroller.
   useEffect(() => {
@@ -188,7 +191,7 @@ export function CommandDialog({
       event.preventDefault();
       if (flat.length === 0) return;
       const step = event.key === "ArrowDown" ? 1 : -1;
-      setActive((activeIndex + step + flat.length) % flat.length);
+      setChosen(flat[(activeIndex + step + flat.length) % flat.length]?.key);
       return;
     }
     if (event.key === "Enter") {
@@ -251,7 +254,7 @@ export function CommandDialog({
             value={query}
             onChange={(event) => {
               palette.setQuery(event.target.value);
-              setActive(0);
+              setChosen(undefined);
             }}
             onKeyDown={handleKeyDown}
             data-slot="command-palette-input"
@@ -315,7 +318,7 @@ export function CommandDialog({
                         if (event.movementX === 0 && event.movementY === 0) {
                           return;
                         }
-                        if (at !== activeIndex) setActive(at);
+                        if (at !== activeIndex) setChosen(item.key);
                       }}
                       onPointerDown={(event) => {
                         // The field keeps the focus.

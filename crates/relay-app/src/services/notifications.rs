@@ -71,7 +71,7 @@ pub fn observe_limits(account: &Account, usage: &relay_core::shared::types::Acco
     lock(&LIMIT_NOTICES).observe(account, usage);
 }
 
-/// The remote notifications (Settings → General → Notifications): the same events, posted to the
+/// The remote notifications (Settings → Notifications): the same events, posted to the
 /// saved ntfy topic or webhook. A failed post is recorded redacted, without the URL.
 static REMOTE_NOTIFIER: LazyLock<RemoteNotifier> = LazyLock::new(|| {
     let mut deps = RemoteDeps::new(|| {
@@ -141,7 +141,7 @@ pub fn meters_snapshot() -> Vec<MeterReading> {
     METERS.snapshot()
 }
 
-/// A notification type of Settings → General → Notifications.
+/// A notification type of Settings → Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyKind {
     Switches,
@@ -150,7 +150,7 @@ pub enum NotifyKind {
     Updates,
 }
 
-/// Whether a notification type is on in Settings → General → Notifications.
+/// Whether a notification type is on in Settings → Notifications.
 pub fn notifies(kind: NotifyKind) -> bool {
     let choices = notification_settings(STATE.settings().notifications.as_ref());
     match kind {

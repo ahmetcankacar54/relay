@@ -12,6 +12,7 @@ import { accountHash } from "@/pages/accounts/AccountDetail";
 import { rowActions } from "@/features/AccountActions";
 import { macWording, usePlatform } from "@/data/platform";
 import type { CommandGroups } from "@/sessions/lib/commands";
+import { isDialogOpen } from "@/sessions/view/CommandDialog";
 import { ProxyPage } from "@/pages/Proxy";
 import { cn } from "@/lib/utils";
 import { Overview } from "@/pages/Overview";
@@ -88,10 +89,7 @@ export function Shell() {
   }, [page]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      const target = shortcutPage(
-        e,
-        !!document.querySelector('[role="dialog"]'),
-      );
+      const target = shortcutPage(e, isDialogOpen());
       if (target) {
         e.preventDefault();
         go(target);

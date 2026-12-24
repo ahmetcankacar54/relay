@@ -25,7 +25,8 @@ interface Sessions {
   threads: Thread[];
 }
 
-/** The sessions, read each time the palette opens; "failed" where they cannot be. */
+/** The sessions, read each time the palette opens and forgotten when it closes: what waited then may
+ * be answered by now. "failed" where they cannot be read. */
 function useSessionsRead(api: RelayAPI, open: boolean) {
   const [sessions, setSessions] = useState<Sessions | "failed">();
   useEffect(() => {
@@ -39,6 +40,7 @@ function useSessionsRead(api: RelayAPI, open: boolean) {
       );
     return () => {
       live = false;
+      setSessions(undefined);
     };
   }, [api, open]);
   return sessions;

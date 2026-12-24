@@ -95,7 +95,7 @@ pub struct AppState {
     pub menu_bar_title: OnceLock<Mutex<MenuBarTitle>>,
     /// The menu bar's last snapshot, so Settings can show what it shows.
     pub last_tray_snapshot: Mutex<Option<TraySnapshot>>,
-    /// The global shortcuts (Settings → General), registered once the tray exists.
+    /// The global shortcuts (Settings → Keyboard shortcuts), registered once the tray exists.
     pub global_shortcuts: OnceLock<Mutex<GlobalShortcuts>>,
     pub usage_history: OnceLock<Mutex<UsageHistory>>,
     pub active_timeline: OnceLock<Mutex<ActiveAccountTimeline>>,

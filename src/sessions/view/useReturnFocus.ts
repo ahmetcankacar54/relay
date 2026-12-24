@@ -15,7 +15,8 @@ const KEPT = 16;
  * `onCloseAutoFocus`) gives the focus to the latest of them still on the page: by the time a
  * dialog has closed, everything in it, and in the menu or popover it was opened through, is gone,
  * so that is the control it was opened from. With none, `fallback` (the composer, when Continue
- * ran and went away).
+ * ran and went away). `forget` drops them all: what was done led elsewhere, and none of them is
+ * where a later dialog is opened from.
  */
 export function useReturnFocus(
   fallback?: () => HTMLElement | null | undefined,
@@ -60,7 +61,10 @@ export function useReturnFocus(
     },
     [fallback],
   );
-  return { restore };
+  const forget = useCallback(() => {
+    lastRef.current = [];
+  }, []);
+  return { restore, forget };
 }
 
 /** In a menu or dialog that is closed and only still drawn while it fades: gone in a moment. */

@@ -281,7 +281,7 @@ for (const width of [720, 1000, 1451, 1920])
   }) => {
     await page.setViewportSize({ width, height: 900 });
     await open(page, "#/genel", "Overview");
-    const places: Record<string, string> = {};
+    const places: Record<string, string[]> = {};
     for (const hash of FRAMED) {
       await page.evaluate((to) => {
         location.hash = `#/${to}`;
@@ -308,14 +308,14 @@ for (const width of [720, 1000, 1451, 1920])
           ...(banner ? [[left, right].map(Math.round).join("–")] : []),
         ];
         if (main.scrollWidth > main.clientWidth + 1) found.push("sideways");
-        return [...new Set(found)].join(", ");
+        return [...new Set(found)];
       });
     }
-    // One start and one end for all of them; a page that scrolls may lose a scroll bar's width.
-    expect(
-      [...new Set(Object.values(places))],
-      JSON.stringify(places),
-    ).toHaveLength(1);
+    // On each page one start and one end for all three, and the same on every page.
+    const [first] = Object.values(places);
+    expect(first, JSON.stringify(places)).toHaveLength(1);
+    for (const [hash, found] of Object.entries(places))
+      expect(found, hash).toEqual(first);
   });
 
 test("every menu: 28 px rows of 13 px text, whatever page it is on, and it stays inside the window", async ({
@@ -413,6 +413,11 @@ test("the command palette opens on ⌘K on any page and does the same there: a p
   expect(hash()).toBe("#/ayarlar/oturumlar");
   await ask("other tools");
   await page.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+  // Nor when the palette is opened again and closed, which gives the focus back to the last control.
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Escape");
   await expect(palette).toHaveCount(0);
   await page.waitForTimeout(300);
   expect(hash()).toBe("#/ayarlar/araclar");
@@ -3831,8 +3836,15 @@ for (const { width, colorScheme } of [
             .evaluate((el) => el.scrollWidth > el.clientWidth + 1),
         ).toBe(false);
       }
-      // Up and Down go through the list, and its address opens a section from anywhere.
+      // Up and Down go through the list, Enter opens; an address opens a section from anywhere.
       await page.keyboard.press("ArrowUp");
+      await expect(
+        list.getByRole("tab", { name: "Other tools" }),
+      ).toBeFocused();
+      await expect(list.getByRole("tab", { selected: true })).toHaveText(
+        "Advanced",
+      );
+      await page.keyboard.press("Enter");
       await expect(list.getByRole("tab", { selected: true })).toHaveText(
         "Other tools",
       );
@@ -5155,8 +5167,7 @@ for (const viewport of SIZES) {
     await expect(
       group.locator('[data-slot="worktree-folder-path"]'),
     ).toHaveText("/Users/demo/Relay Worktrees");
-    // The group never needs more width than the page has. (Settings → General as a whole can
-    // still scroll sideways at 390 px because of other groups, as the Sessions group's test says.)
+    // The group never needs more width than the page has.
     const after = await narrowest(group);
     expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
   });
