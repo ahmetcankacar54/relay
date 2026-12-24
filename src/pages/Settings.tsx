@@ -20,7 +20,7 @@ import type {
   RelaySettings,
 } from "../../shared/types";
 import { MenuBarTitleRows } from "./settings/MenuBarItems";
-import { NotificationGroup } from "./settings/NotificationSettings";
+import { NotificationGroups } from "./settings/NotificationSettings";
 import { DataGroups } from "./settings/DataSettings";
 import { ShortcutGroup } from "./settings/ShortcutSettings";
 import { MeterGroup } from "./settings/MeterSettings";
@@ -215,10 +215,15 @@ export function UpdatesGroup({
   );
 }
 
-/** Settings' tab names, in the tabs' order. */
+/** Settings' section names, in the list's order: each is its group's own name. */
 export function settingsTabTitle(tab: SettingsTab, t: ReturnType<typeof useI18n>["t"]) {
   return {
     genel: t("settings.general"),
+    oturumlar: t("settings.sessions.title"),
+    telefon: t("settings.phone.title"),
+    bildirimler: t("notificationSettings.notifications"),
+    kisayollar: t("shortcutSettings.keyboardShortcuts"),
+    araclar: t("meters.otherTools"),
     gelismis: t("settings.advanced"),
   }[tab];
 }
@@ -258,15 +263,23 @@ export function PlanningPage() {
   return <PlanningScreen />;
 }
 
+/** A section's groups, one under another; its first line stands beside the list's first name. */
+const SECTION = "min-w-0 gap-9 @[34rem]:-mt-1";
+
 /**
- * The remaining settings in two tabs: General, and Advanced for everything technical or
- * experimental. Switching and Planning are pages of their own.
+ * Settings: the list of its sections on the left, the open one's rows beside it. General holds what
+ * belongs to no other section, Advanced everything technical or experimental. Switching and Planning
+ * are pages of their own.
  */
 export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
   const relay = useRelay();
   const { api, data, desktop, settings, busy, version, action, active } = relay;
   const { t, language, pref, setLanguage } = useI18n();
   const [tab, setTab] = useSettingsTab(initialTab);
+  // A section opens at its top; <main> is the scroller and outlives the one before.
+  useEffect(() => {
+    if (typeof document !== "undefined") document.querySelector?.("main")?.scrollTo?.(0, 0);
+  }, [tab]);
   const [privacyBlur, setPrivacyBlur] = usePrivacyBlur();
   const disabled = !!busy || !!desktop?.busy;
   const update = (patch: Partial<RelaySettings>) =>
@@ -277,253 +290,273 @@ export function Settings({ tab: initialTab }: { tab?: SettingsTab }) {
       automationInline
       title={t("common.settings")}
     >
-      <PageBody>
-      <Tabs value={tab} onValueChange={(v) => setTab(v as SettingsTab)} className="grid gap-4">
-        <TabsList aria-label={t("settings.settingsSections")} className="h-auto w-fit flex-wrap justify-start">
+      <PageBody className="pt-3 pb-12">
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setTab(v as SettingsTab)}
+        orientation="vertical"
+        data-density="reading"
+        // Beside each other wherever the window can be: only a phone's width has the list on top.
+        className="grid items-start gap-x-6 gap-y-5 @[34rem]:grid-cols-[8.5rem_minmax(0,46rem)] @4xl:grid-cols-[11rem_minmax(0,46rem)] @4xl:gap-x-8"
+      >
+        <TabsList
+          variant="list"
+          aria-label={t("settings.settingsSections")}
+          className="flex-row flex-wrap @[34rem]:sticky @[34rem]:top-16 @[34rem]:-ms-2.5 @[34rem]:flex-col @[34rem]:flex-nowrap"
+        >
           {SETTINGS_TABS.map((id) => (
-            <TabsTrigger key={id} value={id}>
+            <TabsTrigger key={id} value={id} variant="list">
               {settingsTabTitle(id, t)}
             </TabsTrigger>
           ))}
         </TabsList>
-        <TabsContent value="genel">
-          <div className="grid max-w-2xl gap-4">
-            <SettingGroup id="settings-general" title={t("settings.general")}>
-              <SettingRow label={t("settings.interfaceLanguage")} htmlFor="language">
-                <OptionSelect<LanguagePref>
-                  id="language"
-                  value={pref}
-                  onChange={setLanguage}
-                  options={[
-                    { value: "system", label: t("settings.systemLanguage", { language: LOCALE_NAMES[systemLocale()] }) },
-                    ...LOCALES.map((locale) => ({ value: locale, label: LOCALE_NAMES[locale] })),
-                  ]}
-                />
-              </SettingRow>
-              <SettingRow
-                label={<span id="appearance-label">{t("settings.theme")}</span>}
+        <TabsContent value="genel" className={SECTION}>
+          <SettingGroup id="settings-general" title={t("settings.general")} nameless>
+            <SettingRow label={t("settings.interfaceLanguage")} htmlFor="language">
+              <OptionSelect<LanguagePref>
+                id="language"
+                value={pref}
+                onChange={setLanguage}
+                options={[
+                  { value: "system", label: t("settings.systemLanguage", { language: LOCALE_NAMES[systemLocale()] }) },
+                  ...LOCALES.map((locale) => ({ value: locale, label: LOCALE_NAMES[locale] })),
+                ]}
+              />
+            </SettingRow>
+            <SettingRow
+              label={<span id="appearance-label">{t("settings.theme")}</span>}
+            >
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                aria-labelledby="appearance-label"
+                value={settings.appearance}
+                disabled={disabled}
+                onValueChange={(v) =>
+                  v && update({ appearance: v as RelaySettings["appearance"] })
+                }
               >
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  size="sm"
-                  aria-labelledby="appearance-label"
-                  value={settings.appearance}
-                  disabled={disabled}
-                  onValueChange={(v) =>
-                    v && update({ appearance: v as RelaySettings["appearance"] })
+                <ToggleGroupItem value="system">
+                  {t("settings.system")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="light">
+                  {t("settings.light")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="dark">
+                  {t("settings.dark")}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </SettingRow>
+            <SettingRow
+              label={t("settings.blurAccountDetails")}
+              htmlFor="privacy-blur"
+              description={t("settings.eMailsAndOrganizationsStayBlurred")}
+            >
+              <Switch id="privacy-blur" checked={privacyBlur} onCheckedChange={setPrivacyBlur} />
+            </SettingRow>
+            <SettingRow
+              label={t("settings.openAtLogin")}
+              htmlFor="launch-at-login"
+              description={t("settings.relayStartsHiddenWhenYouLog")}
+            >
+              <Switch
+                id="launch-at-login"
+                checked={settings.launchAtLogin === true}
+                disabled={disabled}
+                onCheckedChange={(launchAtLogin) => update({ launchAtLogin })}
+              />
+            </SettingRow>
+            <RefreshIntervalRow />
+          </SettingGroup>
+          {/* The menu bar title and the switch window are macOS-only; other platforms keep the R icon. */}
+          {data?.diagnostics.platform === "darwin" && (
+            <SettingGroup
+              id="settings-menu-bar"
+              title={t("settings.menuBar")}
+              info={t("menuBarItems.percentagesAndTimeAreForThe")}
+            >
+              <MenuBarTitleRows
+                data={data}
+                api={api}
+                action={action}
+                name={active?.name}
+                t={t}
+                language={language}
+              />
+            </SettingGroup>
+          )}
+          <SettingGroup id="settings-panda" title={t("settings.fun")}>
+            <SettingRow
+              label={
+                <span id="panda-pranks-label">
+                  {t("settings.pandaPranks")}
+                </span>
+              }
+              description={t("settings.canHideTheCursorForA")}
+            >
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                aria-labelledby="panda-pranks-label"
+                value={settings.pranks ?? "off"}
+                disabled={disabled}
+                onValueChange={(v) => v && update({ pranks: v as PrankLevel })}
+              >
+                <ToggleGroupItem value="sometimes">
+                  {t("settings.sometimes")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="rarely">
+                  {t("settings.rarely")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="off">{t("common.off")}</ToggleGroupItem>
+              </ToggleGroup>
+            </SettingRow>
+            {data?.diagnostics.platform === "darwin" && (
+              <>
+                <SettingRow
+                  label={
+                    <span id="menu-bar-animation-label">
+                      {t("settings.pandaAnimations")}
+                    </span>
+                  }
+                  description={t("settings.inTheMenuBarWhenOff")}
+                >
+                  <Switch
+                    aria-labelledby="menu-bar-animation-label"
+                    checked={settings.menuBarAnimation !== false}
+                    disabled={disabled}
+                    onCheckedChange={(checked) => update({ menuBarAnimation: checked })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label={
+                    <span id="switch-window-label">
+                      {t("settings.showThePandaWindowDuringA")}
+                    </span>
                   }
                 >
-                  <ToggleGroupItem value="system">
-                    {t("settings.system")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="light">
-                    {t("settings.light")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="dark">
-                    {t("settings.dark")}
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              </SettingRow>
-              <SettingRow
-                label={t("settings.blurAccountDetails")}
-                htmlFor="privacy-blur"
-                description={t("settings.eMailsAndOrganizationsStayBlurred")}
-              >
-                <Switch id="privacy-blur" checked={privacyBlur} onCheckedChange={setPrivacyBlur} />
-              </SettingRow>
-              <SettingRow
-                label={t("settings.openAtLogin")}
-                htmlFor="launch-at-login"
-                description={t("settings.relayStartsHiddenWhenYouLog")}
-              >
-                <Switch
-                  id="launch-at-login"
-                  checked={settings.launchAtLogin === true}
-                  disabled={disabled}
-                  onCheckedChange={(launchAtLogin) => update({ launchAtLogin })}
-                />
-              </SettingRow>
-              <RefreshIntervalRow />
-            </SettingGroup>
-            <SessionsGroup />
-            <PhoneGroup />
-            <NotificationGroup />
-            <ShortcutGroup />
-            <MeterGroup />
-            {/* The menu bar title and the switch window are macOS-only; other platforms keep the R icon. */}
-            {data?.diagnostics.platform === "darwin" && (
-              <SettingGroup id="settings-menu-bar" title={t("settings.menuBar")}>
-                <MenuBarTitleRows
-                  data={data}
-                  api={api}
-                  action={action}
-                  name={active?.name}
-                  t={t}
-                  language={language}
-                />
-              </SettingGroup>
+                  <Switch
+                    aria-labelledby="switch-window-label"
+                    checked={settings.switchWindow !== false}
+                    disabled={disabled}
+                    onCheckedChange={(checked) => update({ switchWindow: checked })}
+                  />
+                </SettingRow>
+              </>
             )}
-            <SettingGroup id="settings-panda" title={t("settings.fun")}>
-              <SettingRow
-                label={
-                  <span id="panda-pranks-label">
-                    {t("settings.pandaPranks")}
-                  </span>
-                }
-                description={t("settings.canHideTheCursorForA")}
-              >
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  size="sm"
-                  aria-labelledby="panda-pranks-label"
-                  value={settings.pranks ?? "off"}
-                  disabled={disabled}
-                  onValueChange={(v) => v && update({ pranks: v as PrankLevel })}
-                >
-                  <ToggleGroupItem value="sometimes">
-                    {t("settings.sometimes")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="rarely">
-                    {t("settings.rarely")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="off">{t("common.off")}</ToggleGroupItem>
-                </ToggleGroup>
-              </SettingRow>
-              {data?.diagnostics.platform === "darwin" && (
-                <>
-                  <SettingRow
-                    label={
-                      <span id="menu-bar-animation-label">
-                        {t("settings.pandaAnimations")}
-                      </span>
-                    }
-                    description={t("settings.inTheMenuBarWhenOff")}
-                  >
-                    <Switch
-                      aria-labelledby="menu-bar-animation-label"
-                      checked={settings.menuBarAnimation !== false}
-                      disabled={disabled}
-                      onCheckedChange={(checked) => update({ menuBarAnimation: checked })}
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    label={
-                      <span id="switch-window-label">
-                        {t("settings.showThePandaWindowDuringA")}
-                      </span>
-                    }
-                  >
-                    <Switch
-                      aria-labelledby="switch-window-label"
-                      checked={settings.switchWindow !== false}
-                      disabled={disabled}
-                      onCheckedChange={(checked) => update({ switchWindow: checked })}
-                    />
-                  </SettingRow>
-                </>
-              )}
-            </SettingGroup>
-            <UpdatesGroup api={api} action={action} data={data} busy={busy} t={t} language={language} />
-          </div>
+          </SettingGroup>
+          <UpdatesGroup api={api} action={action} data={data} busy={busy} t={t} language={language} />
         </TabsContent>
-        <TabsContent value="gelismis">
-          <div className="grid max-w-2xl gap-4">
-            <p className="text-sm text-muted-foreground">
-              {t("settings.mostPeopleNeverNeedToChange")}
-            </p>
-            <SettingGroup id="settings-system" title={t("settings.system")}>
-              {/* An install Relay does not look for (every Linux build) is chosen here: Konumu seç. */}
-              <SettingRow label="Claude Desktop">
-                <span className="flex items-center gap-3">
-                  <Status ok={!!desktop?.available}>
-                    {desktop?.available
-                      ? t("settings.found")
-                      : t("common.notFound")}
-                  </Status>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!!busy}
-                    onClick={() => chooseClaudeApp({ api, action })}
-                  >
-                    {t("settings.chooseLocation")}
-                  </Button>
-                </span>
-              </SettingRow>
-              {/* The missing-CLI error names this path: Ayarlar → Gelişmiş → Claude Code CLI → Dosyayı seç. */}
-              <SettingRow
-                label="Claude Code CLI"
-                description={
-                  data?.diagnostics.source === "claude-app"
-                    ? t("settings.usesTheCopyThatTheClaude")
-                    : undefined
-                }
-              >
-                <span className="flex items-center gap-3">
-                  <Status ok={!!data?.diagnostics.version}>
-                    {data?.diagnostics.version ?? t("common.notFound")}
-                  </Status>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!!busy}
-                    onClick={() => chooseCliFile({ api, action })}
-                  >
-                    {t("settings.chooseFile")}
-                  </Button>
-                </span>
-              </SettingRow>
-              {/* Where the Codex and Antigravity CLIs are has its one home here, after Claude Code's. */}
-              <SessionCliRows api={api} action={action} busy={busy} t={t} />
-              <ClaudeStatuslineRow api={api} action={action} t={t} />
-              <SettingRow
-                label={t("settings.diagnosticsFiles")}
-                description={t("settings.sendOnlyDraftEventsJsonAnd")}
-              >
+        <TabsContent value="oturumlar" className={SECTION}>
+          <SessionsGroup />
+        </TabsContent>
+        <TabsContent value="telefon" className={SECTION}>
+          <PhoneGroup />
+        </TabsContent>
+        <TabsContent value="bildirimler" className={SECTION}>
+          <NotificationGroups />
+        </TabsContent>
+        <TabsContent value="kisayollar" className={SECTION}>
+          <ShortcutGroup />
+        </TabsContent>
+        <TabsContent value="araclar" className={SECTION}>
+          <MeterGroup />
+        </TabsContent>
+        <TabsContent value="gelismis" className={SECTION}>
+          <Note className="mt-2 -mb-3">{t("settings.mostPeopleNeverNeedToChange")}</Note>
+          <SettingGroup id="settings-system" title={t("settings.system")}>
+            {/* An install Relay does not look for (every Linux build) is chosen here: Konumu seç. */}
+            <SettingRow label="Claude Desktop">
+              <span className="flex items-center gap-3">
+                <Status ok={!!desktop?.available}>
+                  {desktop?.available
+                    ? t("settings.found")
+                    : t("common.notFound")}
+                </Status>
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => void showDiagnostics({ api, action })}
+                  disabled={!!busy}
+                  onClick={() => chooseClaudeApp({ api, action })}
                 >
-                  {mac ? t("settings.showInFinder") : t("settings.showInFolder")}
+                  {t("settings.chooseLocation")}
                 </Button>
-              </SettingRow>
-              <SettingRow
-                label={t("settings.diagnosticsForABugReport")}
-                description={t("settings.oneZipOfRelaysLogsEmail")}
-              >
+              </span>
+            </SettingRow>
+            {/* The missing-CLI error names this path: Ayarlar → Gelişmiş → Claude Code CLI → Dosyayı seç. */}
+            <SettingRow
+              label="Claude Code CLI"
+              description={
+                data?.diagnostics.source === "claude-app"
+                  ? t("settings.usesTheCopyThatTheClaude")
+                  : undefined
+              }
+            >
+              <span className="flex items-center gap-3">
+                <Status ok={!!data?.diagnostics.version}>
+                  {data?.diagnostics.version ?? t("common.notFound")}
+                </Status>
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => void exportDiagnostics({ api, action })}
+                  disabled={!!busy}
+                  onClick={() => chooseCliFile({ api, action })}
                 >
-                  {t("settings.export")}
+                  {t("settings.chooseFile")}
                 </Button>
-              </SettingRow>
-            </SettingGroup>
-            <SettingGroup id="settings-troubleshooting" title={t("settings.troubleshooting")}>
-              <ClaudeLaunchRow api={api} action={action} data={data} t={t} />
-              <ClaudeAppAccessRow api={api} t={t} />
-            </SettingGroup>
-            <DataGroups />
-            <SettingGroup id="settings-experimental" title={t("settings.experimental")}>
-              <p className="py-2 text-xs text-muted-foreground">
-                {t("settings.experimentalFeaturesCanBreakWithAn")}
-              </p>
-              <SeparateWindowsRow api={api} action={action} data={data} t={t} />
-              <ExperimentalSwitchRows />
-            </SettingGroup>
-            <div id="settings-privacy" className="px-1">
-              <Disclosure title={t("settings.privacyAndSecurity")}>
-                <PrivacyNotes t={t} />
-              </Disclosure>
-            </div>
-            <p className="px-1 text-center text-xs text-muted-foreground">
-              {t("settings.storedLocallyIndependentTool", { version })}
-            </p>
+              </span>
+            </SettingRow>
+            {/* Where the Codex and Antigravity CLIs are has its one home here, after Claude Code's. */}
+            <SessionCliRows api={api} action={action} busy={busy} t={t} />
+            <ClaudeStatuslineRow api={api} action={action} t={t} />
+            <SettingRow
+              label={t("settings.diagnosticsFiles")}
+              description={t("settings.sendOnlyDraftEventsJsonAnd")}
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void showDiagnostics({ api, action })}
+              >
+                {mac ? t("settings.showInFinder") : t("settings.showInFolder")}
+              </Button>
+            </SettingRow>
+            <SettingRow
+              label={t("settings.diagnosticsForABugReport")}
+              description={t("settings.oneZipOfRelaysLogsEmail")}
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void exportDiagnostics({ api, action })}
+              >
+                {t("settings.export")}
+              </Button>
+            </SettingRow>
+          </SettingGroup>
+          <SettingGroup id="settings-troubleshooting" title={t("settings.troubleshooting")}>
+            <ClaudeLaunchRow api={api} action={action} data={data} t={t} />
+            <ClaudeAppAccessRow api={api} t={t} />
+          </SettingGroup>
+          <DataGroups />
+          <SettingGroup
+            id="settings-experimental"
+            title={t("settings.experimental")}
+            note={t("settings.experimentalFeaturesCanBreakWithAn")}
+          >
+            <SeparateWindowsRow api={api} action={action} data={data} t={t} />
+            <ExperimentalSwitchRows />
+          </SettingGroup>
+          <div id="settings-privacy">
+            <Disclosure title={t("settings.privacyAndSecurity")}>
+              <PrivacyNotes t={t} />
+            </Disclosure>
           </div>
+          <p className="text-xs text-muted-foreground">
+            {t("settings.storedLocallyIndependentTool", { version })}
+          </p>
         </TabsContent>
       </Tabs>
       </PageBody>

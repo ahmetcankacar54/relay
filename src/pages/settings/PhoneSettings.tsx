@@ -153,7 +153,7 @@ const when = (ms: number, language: Locale) =>
     timeStyle: "short",
   });
 
-/** A part of the group under its own small heading; its rows keep the group's hairlines. */
+/** A part of the section under its own heading, set apart as a group of its own. */
 function Part({
   id,
   title,
@@ -166,17 +166,16 @@ function Part({
   children: ReactNode;
 }) {
   return (
-    <div
-      role="group"
-      aria-labelledby={id}
-      data-slot={id}
-      className="border-t pt-3 pb-1"
-    >
-      <h4 id={id} className="text-xs font-semibold text-muted-foreground">
+    <div role="group" aria-labelledby={id} data-slot={id} className="pt-9">
+      <h3 id={id} className="text-sm font-semibold">
         {title}
-      </h4>
-      {note && <Note className="mt-0.5">{note}</Note>}
-      <div className="mt-1">{children}</div>
+      </h3>
+      {note && (
+        <p id={`${id}-note`} className="mt-1 text-xs text-muted-foreground">
+          {note}
+        </p>
+      )}
+      <div className="mt-2">{children}</div>
     </div>
   );
 }
@@ -221,7 +220,7 @@ function CopyValue({
 }
 
 /**
- * Settings → General → Phone access: the switch, Tailscale and the address a phone opens,
+ * Settings → Phone access: the switch, Tailscale and the address a phone opens,
  * pairing a device, the paired devices, and what is open to phones (projects, Claude accounts,
  * the CLIs' limits), then the port; once, what Relay did about the CLI's old phone server.
  * Tailscale is read when the group is shown and when the owner presses "Check again", never on
@@ -438,7 +437,11 @@ export function PhoneGroup() {
     !!status.tailscale.name;
 
   return (
-    <SettingGroup id="settings-phone" title={t("settings.phone.title")}>
+    <SettingGroup
+      id="settings-phone"
+      title={t("settings.phone.title")}
+      nameless
+    >
       <SettingRow
         label={t("settings.phone.enable")}
         htmlFor="phone-enabled"
@@ -455,7 +458,7 @@ export function PhoneGroup() {
         <p
           role="alert"
           data-slot="phone-problem"
-          className="pb-2 text-xs text-destructive"
+          className="pb-2 text-xs text-crit"
         >
           {phoneProblemText(problem, status.port, t)}
         </p>
@@ -659,7 +662,15 @@ export function PhoneGroup() {
         </>
       )}
 
-      <Part id="phone-devices" title={t("settings.phone.devices")}>
+      <Part
+        id="phone-devices"
+        title={t("settings.phone.devices")}
+        note={
+          devices?.length
+            ? t("settings.phone.fullAccessDescription")
+            : undefined
+        }
+      >
         {devicesFailed ? (
           <Note className="py-2">{t("settings.phone.devicesFailed")}</Note>
         ) : devices && devices.length === 0 ? (
@@ -672,26 +683,45 @@ export function PhoneGroup() {
               <div
                 key={device.id}
                 data-slot="phone-device"
-                className="grid gap-2 border-t py-2 first:border-t-0"
+                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t py-2 first:border-t-0"
               >
-                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-                  <div className="min-w-0 flex-1 basis-48">
-                    <p id={nameId} className="text-sm break-words">
-                      {device.name}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {[
-                        t("settings.phone.pairedAt", {
-                          date: when(device.pairedAt, language),
-                        }),
-                        device.lastSeen === null
-                          ? t("settings.phone.lastSeenNever")
-                          : t("settings.phone.lastSeen", {
-                              date: when(device.lastSeen, language),
-                            }),
-                      ].join(" · ")}
-                    </p>
-                  </div>
+                <div className="min-w-0 flex-1 basis-48">
+                  <p id={nameId} className="text-sm break-words">
+                    {device.name}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {[
+                      t("settings.phone.pairedAt", {
+                        date: when(device.pairedAt, language),
+                      }),
+                      device.lastSeen === null
+                        ? t("settings.phone.lastSeenNever")
+                        : t("settings.phone.lastSeen", {
+                            date: when(device.lastSeen, language),
+                          }),
+                    ].join(" · ")}
+                  </p>
+                </div>
+                {/* What Full access lets a phone do is said once, under the heading. */}
+                <span className="ms-auto flex shrink-0 flex-wrap items-center justify-end gap-x-4 gap-y-2">
+                  <span className="flex items-center gap-2">
+                    <label
+                      id={`${fullId}-label`}
+                      htmlFor={fullId}
+                      className="text-xs text-muted-foreground"
+                    >
+                      {t("settings.phone.fullAccess")}
+                    </label>
+                    <Switch
+                      id={fullId}
+                      data-slot="phone-full-access"
+                      aria-labelledby={`${fullId}-label ${nameId}`}
+                      aria-describedby="phone-devices-note"
+                      checked={device.fullAccess}
+                      disabled={disabled}
+                      onCheckedChange={(on) => setFullAccess(device, on)}
+                    />
+                  </span>
                   <Button
                     variant="outline"
                     size="sm"
@@ -704,34 +734,7 @@ export function PhoneGroup() {
                   >
                     {t("settings.phone.remove")}
                   </Button>
-                </div>
-                <div className="flex items-start gap-3">
-                  <Switch
-                    id={fullId}
-                    data-slot="phone-full-access"
-                    className="mt-0.5"
-                    aria-labelledby={`${fullId}-label ${nameId}`}
-                    aria-describedby={`${fullId}-note`}
-                    checked={device.fullAccess}
-                    disabled={disabled}
-                    onCheckedChange={(on) => setFullAccess(device, on)}
-                  />
-                  <div className="min-w-0">
-                    <label
-                      id={`${fullId}-label`}
-                      htmlFor={fullId}
-                      className="text-sm"
-                    >
-                      {t("settings.phone.fullAccess")}
-                    </label>
-                    <p
-                      id={`${fullId}-note`}
-                      className="text-xs text-muted-foreground"
-                    >
-                      {t("settings.phone.fullAccessDescription")}
-                    </p>
-                  </div>
-                </div>
+                </span>
               </div>
             );
           })
@@ -775,7 +778,7 @@ export function PhoneGroup() {
                 <p
                   role="alert"
                   data-slot="phone-project-refused"
-                  className="pb-2 text-xs text-destructive"
+                  className="pb-2 text-xs text-crit"
                 >
                   {projectRefused.text}
                 </p>
@@ -832,7 +835,7 @@ export function PhoneGroup() {
         </div>
       </Part>
 
-      <div className="border-t">
+      <div className="pt-7">
         <SettingRow
           label={t("settings.phone.port")}
           htmlFor="phone-port"
@@ -861,7 +864,7 @@ export function PhoneGroup() {
           <p
             id="phone-port-invalid"
             role="alert"
-            className="pb-2 text-xs text-destructive"
+            className="pb-2 text-xs text-crit"
           >
             {t("settings.phone.portInvalid", {
               min: MIN_PHONE_PORT,
@@ -947,7 +950,10 @@ export function PhoneGroup() {
   );
 }
 
-/** A project or an account with its "Open to phones" switch; the switch is named after it. */
+/**
+ * A project or an account with its "Open to phones" switch, named after both. The words are the
+ * switch's name alone: the heading's note says what the column of switches is.
+ */
 function OpenRow({
   id,
   name,
@@ -976,11 +982,7 @@ function OpenRow({
         )}
       </div>
       <span className="ms-auto flex shrink-0 items-center gap-2">
-        <label
-          id={`${id}-open`}
-          htmlFor={id}
-          className="text-xs text-muted-foreground"
-        >
+        <label id={`${id}-open`} htmlFor={id} className="sr-only">
           {t("settings.phone.openToPhones")}
         </label>
         <Switch

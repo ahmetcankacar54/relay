@@ -8,8 +8,8 @@ import type { SessionAccess, SessionFolderApp } from "../../../shared/types";
 
 export type Batch = Envelope[] | { resync: true };
 
-/** The app's pages the Sessions page can open: Accounts, and Settings → General (its Sessions group). */
-export type SessionsPageLink = "hesaplar" | "ayarlar/genel";
+/** The app's pages the Sessions page can open: Accounts, and Settings → Sessions. */
+export type SessionsPageLink = "hesaplar" | "ayarlar/oturumlar";
 
 /** An image chosen on the page: its name is only a label, its bytes are what is checked. */
 export interface AttachmentFile {

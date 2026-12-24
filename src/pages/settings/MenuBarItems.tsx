@@ -10,11 +10,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Panda } from "@/components/Panda";
+import { SettingRow } from "@/components/SettingRow";
 import { cn } from "@/lib/utils";
 import type { useI18n, Language, MessageId } from "@/data/i18n";
 import type { useRelay } from "@/data/relay-context";
 import type { MenuBarItem, MenuBarNow } from "../../../shared/types";
-import { Disclosure } from "@/components/Disclosure";
 import {
   DEFAULT_MENU_BAR_ITEMS,
   MENU_BAR_ITEMS,
@@ -196,23 +196,13 @@ export function MenuBarTitleRows({
   };
   const others = MENU_BAR_ITEMS.filter((item) => !chosen.includes(item));
   return (
-    <div className="border-t border-border py-3 first:border-t-0">
-      <span id="menu-bar-title-label" className="text-sm font-medium">
-        {t("menuBarItems.showInTheMenuBar")}
-      </span>
-      <div className="mt-1">
-        <Disclosure title={t("menuBarItems.howDoesItWork")}>
-          <p className="text-sm text-muted-foreground">
-            {t("menuBarItems.percentagesAndTimeAreForThe")}
-          </p>
-        </Disclosure>
-      </div>
+    <div>
       {/* The menu bar as it reads now, or as these items would read on sample figures. */}
-      <div className="mt-3 flex h-9 items-center gap-3 rounded-lg border bg-muted/40 px-3">
-        <span className="text-xs text-muted-foreground">
-          {now ? t("menuBarItems.now") : t("menuBarItems.preview")}
-        </span>
-        <span className="ml-auto flex min-w-0 items-center gap-1.5 rounded-md bg-background/70 px-2 py-0.5 shadow-xs">
+      <SettingRow
+        label={t("menuBarItems.showInTheMenuBar")}
+        description={now ? t("menuBarItems.now") : t("menuBarItems.preview")}
+      >
+        <span className="flex h-7 min-w-0 items-center gap-1.5 rounded-sm bg-foreground/5 px-2">
           <Panda scene="lookout" size={16} />
           {items && (
             <span
@@ -226,20 +216,18 @@ export function MenuBarTitleRows({
             </span>
           )}
         </span>
-      </div>
-      <div className="mt-3 flex items-baseline justify-between text-xs text-muted-foreground">
-        <span id="menu-bar-shown-label">
-          {t("menuBarItems.inTheMenuBar")} · {chosen.length}/{MENU_BAR_MAX_ITEMS}
-        </span>
-      </div>
+      </SettingRow>
+      <span id="menu-bar-shown-label" className="sr-only">
+        {t("menuBarItems.inTheMenuBar")} · {chosen.length}/{MENU_BAR_MAX_ITEMS}
+      </span>
       {items && chosen.length === 0 ? (
-        <p className="mt-1 rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
+        <p className="border-t py-2 text-xs text-muted-foreground">
           {t("menuBarItems.noValuesSelected")}
         </p>
       ) : (
         <ol
           aria-labelledby="menu-bar-shown-label"
-          className={cn("mt-1 rounded-lg border", drag && "select-none")}
+          className={cn(drag && "select-none")}
         >
           {chosen.map((item, index) => {
             const dragged = drag?.from === index;
@@ -253,9 +241,9 @@ export function MenuBarTitleRows({
                 }}
                 style={drag ? { transform: `translateY(${shift(index)}px)` } : undefined}
                 className={cn(
-                  "relative flex h-10 items-center gap-2 border-t bg-card pr-1 pl-1 first:rounded-t-lg first:border-t-0 last:rounded-b-lg",
+                  "relative flex h-10 items-center gap-2 border-t",
                   drag && !dragged && "transition-transform duration-150 ease-out",
-                  dragged && "z-10 rounded-lg shadow-lg ring-1 ring-border",
+                  dragged && "z-10 rounded-md border-transparent bg-background shadow-lg ring-1 ring-border",
                 )}
               >
                 <Button
@@ -330,13 +318,13 @@ export function MenuBarTitleRows({
         </ol>
       )}
       {others.length > 0 && (
-        <div className="mt-3">
+        <div className="border-t pt-3 pb-1">
           <div id="menu-bar-more-label" className="text-xs text-muted-foreground">
             {full
               ? t("menuBarItems.maximumValuesRemoveOneToAdd", { MENU_BAR_MAX_ITEMS })
               : t("menuBarItems.moreToAdd")}
           </div>
-          <ul aria-labelledby="menu-bar-more-label" className="mt-1 flex flex-wrap gap-1.5">
+          <ul aria-labelledby="menu-bar-more-label" className="mt-2 flex flex-wrap gap-1.5">
             {others.map((item) => (
               <li key={item} data-item={item}>
                 <Button

@@ -3,9 +3,9 @@ import { Button } from "@/components/ui/button";
 import type { T } from "@/data/i18n";
 
 /**
- * The foot of the list: Add project, and the session settings (Settings → General, whose Sessions
- * group holds the default access, the notifications and keeping the Mac awake). A client that can
- * do neither, a phone, has none.
+ * The foot of the list: Add project, and the session settings (Settings → Sessions: the default
+ * access, the folder of working copies and keeping the Mac awake). A client that can do neither, a
+ * phone, has none.
  */
 export function ThreadListFooter({
   busy,

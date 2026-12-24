@@ -36,7 +36,7 @@ const MODIFIER_KEYS: Record<string, true> = {
 };
 
 /**
- * Settings → General → Keyboard shortcuts: Relay's global shortcuts, each recorded by pressing
+ * Settings → Keyboard shortcuts: Relay's global shortcuts, each recorded by pressing
  * it (Escape cancels) and turned off with Clear. A key another app holds is said under its field;
  * main reports that (Snapshot.shortcuts), since only registering tells.
  */
@@ -106,6 +106,7 @@ export function ShortcutGroup() {
     <SettingGroup
       id="settings-shortcuts"
       title={t("shortcutSettings.keyboardShortcuts")}
+      nameless
     >
       {SHORTCUT_ACTIONS.map((which) => {
         const accelerator = shortcutFor(settings.shortcuts, which);
@@ -113,6 +114,11 @@ export function ShortcutGroup() {
         const taken = !!accelerator && data?.shortcuts?.[which] === "taken";
         const listening = recording === which;
         const [label, description] = TEXT[which];
+        const shown = listening
+          ? t("shortcutSettings.pressKeys")
+          : accelerator
+            ? formatAccelerator(accelerator, platform)
+            : t("common.off");
         return (
           <SettingRow
             key={which}
@@ -122,12 +128,12 @@ export function ShortcutGroup() {
               <>
                 {t(description)}
                 {listening && rejected === which && (
-                  <span role="alert" className="block text-destructive">
+                  <span role="alert" className="block text-crit">
                     {t("shortcutSettings.needsModifier")}
                   </span>
                 )}
                 {!listening && taken && (
-                  <span role="alert" className="block text-destructive">
+                  <span role="alert" className="block text-crit">
                     {t("shortcutSettings.taken")}
                   </span>
                 )}
@@ -141,7 +147,9 @@ export function ShortcutGroup() {
                 size="sm"
                 className="min-w-28 font-mono"
                 disabled={disabled}
-                aria-label={`${t(label)}: ${t("shortcutSettings.change")}`}
+                // Its name holds the keys it shows, so it can be pressed by saying them.
+                aria-label={`${t(label)}: ${shown}`}
+                title={t("shortcutSettings.change")}
                 aria-pressed={listening}
                 onClick={() => {
                   setRejected(undefined);
@@ -152,11 +160,7 @@ export function ShortcutGroup() {
                 }
                 onBlur={() => listening && setRecording(undefined)}
               >
-                {listening
-                  ? t("shortcutSettings.pressKeys")
-                  : accelerator
-                    ? formatAccelerator(accelerator, platform)
-                    : t("common.off")}
+                {shown}
               </Button>
               <Button
                 variant="ghost"

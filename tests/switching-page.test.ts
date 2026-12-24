@@ -212,12 +212,11 @@ test("Paylaşma says history is not shared, and never that it is", () => {
   assert.match(english("off"), /Your Code conversations stay separate in each account\./);
 });
 
-test("Switching offers draft re-typing, off unless turned on, marked experimental", () => {
+test("re-typing drafts is offered among the experimental settings, off unless turned on", () => {
   const control = (html: string) =>
     /<button[^>]*id="draft-retype"[^>]*>/.exec(html)?.[0] ?? "";
   const off = render(relayFor());
   assert.match(off, /for="draft-retype"[^>]*>[\s\S]*Taslakları Claude uygulamasına yeniden yaz/);
-  assert.match(off, />Deneysel</);
   assert.match(off, /Geçişten sonra taslağı mesaj kutusuna yazar, göndermez\. Erişilebilirlik izni ister\./);
   assert.match(control(off), /role="switch"/);
   assert.match(control(off), /aria-checked="false"/);
@@ -235,7 +234,6 @@ test("Switching offers draft re-typing, off unless turned on, marked experimenta
     ),
   );
   assert.match(en, /Re-type drafts into the Claude app/);
-  assert.match(en, />Experimental</);
   assert.match(en, /After a switch, types the draft into the message box but does not send it\. Needs Accessibility permission\./);
 });
 

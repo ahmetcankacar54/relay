@@ -529,7 +529,7 @@ test("Switching shows the extension, terminal and draft steps on macOS only", ()
   assert.match(mac, /id="gecis-eklenti"/);
   assert.match(mac, /id="gecis-terminal"/);
   assert.match(mac, /id="gecis-taslak"/);
-  assert.match(mac, /Kurtarılan taslaklar/);
+  assert.match(mac, /Taslakları Claude uygulamasına yeniden yaz/);
   assert.match(mac, /id="draft-retype"/);
   const windows = render(
     relayFor({ fleet: otherWork, usage: fullUsage, diagnostics: { platform: "win32" } } as never),

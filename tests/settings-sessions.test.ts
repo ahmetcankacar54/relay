@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { act, createElement, type ReactElement } from "react";
+import { act, createElement, Fragment, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { RelayContext, type Relay } from "../src/data/relay-context";
@@ -22,6 +22,7 @@ import { attr, collect, importWithDocument, mountRadixDom } from "./radix-dom";
 type Views = {
   Settings: typeof import("../src/pages/Settings").Settings;
   SessionsGroup: typeof import("../src/pages/settings/SessionSettings").SessionsGroup;
+  SessionNotificationGroup: typeof import("../src/pages/settings/SessionSettings").SessionNotificationGroup;
   SessionCliRows: typeof import("../src/pages/settings/SessionSettings").SessionCliRows;
 };
 let viewsPromise: Promise<Views> | undefined;
@@ -34,6 +35,7 @@ function loadViews(): Promise<Views> {
   ).then(([page, sessions]) => ({
     Settings: page.Settings,
     SessionsGroup: sessions.SessionsGroup,
+    SessionNotificationGroup: sessions.SessionNotificationGroup,
     SessionCliRows: sessions.SessionCliRows,
   }));
   return viewsPromise;
@@ -101,66 +103,105 @@ const STORED: RelaySettings = {
   },
 };
 
-test("General has a Sessions group after General, before Notifications and the menu bar", async () => {
+/** A switch's state in static markup, whichever way round its attributes are. */
+const checkedIn = (html: string) => (id: string) =>
+  new RegExp(
+    `id="${id}"[^>]*aria-checked="(true|false)"|aria-checked="(true|false)"[^>]*id="${id}"`,
+  )
+    .exec(html)
+    ?.slice(1)
+    .find(Boolean);
+
+test("Settings has a Sessions section: the default access with what it does, the working copies' folder, keeping the Mac awake, and which events notify in one line", async () => {
   const { Settings } = await loadViews();
-  const html = renderToStaticMarkup(
-    wrap(
-      createElement(Settings, { tab: "genel" }),
-      relayFor(DEFAULT_SETTINGS),
-      "en",
-    ),
-  );
-  const at = (id: string) => html.indexOf(`id="${id}"`);
-  assert.ok(
-    at("settings-general") >= 0 &&
-      at("settings-sessions") > at("settings-general"),
-  );
-  assert.ok(at("settings-notifications") > at("settings-sessions"));
-  assert.ok(at("settings-menu-bar") > at("settings-sessions"));
-  // The group ends where Phone access, the next group, starts.
-  const group = html.slice(at("settings-sessions"), at("settings-phone"));
+  const section = (tab: "oturumlar" | "genel", settings = DEFAULT_SETTINGS) =>
+    renderToStaticMarkup(
+      wrap(createElement(Settings, { tab }), relayFor(settings), "en"),
+    );
+  assert.doesNotMatch(section("genel"), /id="settings-sessions"/);
+  const html = section("oturumlar");
+  const group = html.slice(html.indexOf('id="settings-sessions"'));
   for (const re of [
     />Sessions</,
     /for="sessions-default-access"[^>]*>Default access for new sessions</,
     // The default for a store from before the settings: Can edit, as a new session started then.
     /id="sessions-default-access"[\s\S]*?>Can edit</,
     // The note of the chosen mode, in the access picker's words, for each agent.
-    /Claude<\/span>: Edits files and runs common file commands; asks before other commands\./,
-    /Codex<\/span>: Edits and runs commands inside the project and temporary folders; asks before reaching outside\./,
-    /Antigravity<\/span>: Edits files without asking; asks before commands, which start in its sandbox\./,
+    />Claude<\/dt><dd>Edits files and runs common file commands; asks before other commands\./,
+    />Codex<\/dt><dd>Edits and runs commands inside the project and temporary folders; asks before reaching outside\./,
+    />Antigravity<\/dt><dd>Edits files without asking; asks before commands, which start in its sandbox\./,
     /A project you already used keeps the access you chose there\./,
+    />Folder for working copies</,
+    />Keep this Mac awake while an agent works<[\s\S]*The display may still sleep\./,
+    // Which events notify has its home with the other notifications: one line here, and the way there.
+    />Notifications<[\s\S]*data-slot="sessions-notifying">Approvals, Questions,? and Failed turns<[\s\S]*href="#\/ayarlar\/bildirimler"/,
+  ])
+    assert.match(group, re);
+  assert.equal(checkedIn(group)("sessions-keep-awake"), "true");
+  assert.doesNotMatch(group, /sessions-notify-|sessions-notification-titles/);
+  // Where each CLI is has its home in Advanced only.
+  assert.doesNotMatch(group, /Codex CLI|Antigravity CLI|Choose file/);
+  const silent = section("oturumlar", {
+    ...DEFAULT_SETTINGS,
+    sessions: {
+      notify: {
+        approval: false,
+        answer: false,
+        failure: false,
+        finished: false,
+      },
+    },
+  });
+  assert.match(silent, /data-slot="sessions-notifying">Off</);
+});
+
+test("the sessions' events are among the notifications, each with when it fires, and so is the title a notification shows", async () => {
+  const { Settings } = await loadViews();
+  const html = renderToStaticMarkup(
+    wrap(
+      createElement(Settings, { tab: "bildirimler" }),
+      relayFor(DEFAULT_SETTINGS),
+      "en",
+    ),
+  );
+  const at = (id: string) => html.indexOf(`id="${id}"`);
+  // After the accounts' events and before where the same events are posted.
+  assert.ok(
+    at("settings-session-notifications") > at("settings-notifications"),
+  );
+  assert.ok(
+    at("settings-remote-notify") > at("settings-session-notifications"),
+  );
+  const group = html.slice(
+    at("settings-session-notifications"),
+    at("settings-remote-notify"),
+  );
+  for (const re of [
+    />Sessions</,
     />Approvals<[\s\S]*Notifies you when an agent needs your approval\./,
     />Questions<[\s\S]*Notifies you when an agent asks you a question\./,
     />Failed turns<[\s\S]*Notifies you when a turn fails\./,
     />Finished turns<[\s\S]*Notifies you when a turn finishes\./,
     />Show session titles in notifications<[\s\S]*A title can be the first words of your message, and a notification may show on the lock screen\. Off, it names the agent instead\./,
-    />Keep this Mac awake while an agent works<[\s\S]*The display may still sleep\./,
   ])
     assert.match(group, re);
-  // The switches read their defaults: every event but a finished turn, and the Mac kept awake.
-  const checked = (id: string) =>
-    new RegExp(
-      `id="${id}"[^>]*aria-checked="(true|false)"|aria-checked="(true|false)"[^>]*id="${id}"`,
-    )
-      .exec(group)
-      ?.slice(1)
-      .find(Boolean);
+  // The switches read their defaults: every event but a finished turn.
+  const checked = checkedIn(group);
   assert.equal(checked("sessions-notify-approval"), "true");
   assert.equal(checked("sessions-notify-answer"), "true");
   assert.equal(checked("sessions-notify-failure"), "true");
   assert.equal(checked("sessions-notify-finished"), "false");
   // Titles in notifications are on by default: what a notification said before the setting.
   assert.equal(checked("sessions-notification-titles"), "true");
-  assert.equal(checked("sessions-keep-awake"), "true");
-  // Where each CLI is has its home in Advanced only.
-  assert.doesNotMatch(group, /Codex CLI|Antigravity CLI|Choose file/);
 });
 
-test("the Sessions group in Turkish uses the glossary's words and shows the stored choices", async () => {
-  const { SessionsGroup } = await loadViews();
-  const html = renderToStaticMarkup(
-    wrap(createElement(SessionsGroup), relayFor(STORED), "tr"),
-  );
+test("the Sessions groups in Turkish use the glossary's words and show the stored choices", async () => {
+  const { SessionsGroup, SessionNotificationGroup } = await loadViews();
+  const html = [SessionsGroup, SessionNotificationGroup]
+    .map((group) =>
+      renderToStaticMarkup(wrap(createElement(group), relayFor(STORED), "tr")),
+    )
+    .join("");
   for (const re of [
     />Oturumlar</,
     />Yeni oturumların erişimi</,
@@ -208,12 +249,12 @@ test("keeping the Mac awake is offered on macOS only", async () => {
       /sessions-keep-awake|Keep this Mac awake/,
       platform,
     );
-    assert.match(html(platform), /sessions-notify-finished/, platform);
+    assert.match(html(platform), /sessions-default-access/, platform);
   }
 });
 
-test("each control of the Sessions group writes its setting and keeps the others as stored", async () => {
-  const { SessionsGroup } = await loadViews();
+test("each control of the Sessions groups writes its setting and keeps the others as stored", async () => {
+  const { SessionsGroup, SessionNotificationGroup } = await loadViews();
   const env = mountRadixDom();
   const updates: SettingsPatch[] = [];
   const { createRoot } = await import("react-dom/client");
@@ -222,7 +263,12 @@ test("each control of the Sessions group writes its setting and keeps the others
     await act(async () =>
       root.render(
         wrap(
-          createElement(SessionsGroup),
+          createElement(
+            Fragment,
+            null,
+            createElement(SessionsGroup),
+            createElement(SessionNotificationGroup),
+          ),
           relayFor(STORED, "darwin", updates),
           "en",
         ),
@@ -311,7 +357,7 @@ test("the note under the select follows the chosen mode", async () => {
       ),
     );
     return (
-      /data-slot="default-access-notes"[^>]*>([\s\S]*?)<\/ul>/.exec(
+      /data-slot="default-access-notes"[^>]*>([\s\S]*?)<\/dl>/.exec(
         html,
       )?.[1] ?? ""
     );

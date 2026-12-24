@@ -595,7 +595,7 @@ export function ThreadList({
         }
         onOpenSettings={
           store.client.openPage &&
-          (() => store.client.openPage?.("ayarlar/genel"))
+          (() => store.client.openPage?.("ayarlar/oturumlar"))
         }
         t={t}
       />
