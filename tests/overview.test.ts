@@ -712,21 +712,24 @@ test("a full account's row says when its limit opens and leads to its page, and 
 
 test("the other accounts show one figure each: an old one faded, a full one by when it opens, an unread one in words", () => {
   const active = acct("active", "Kişisel · Max", "max5");
-  const accounts = [active, ...["Fresh", "Old", "None", "Full"].map((name) => acct(name.toLowerCase(), name, "pro"))];
+  const accounts = [active, ...["Fresh", "Old", "None", "Full", "Spent"].map((name) => acct(name.toLowerCase(), name, "pro"))];
   const usage = {
     active: use("active", 10, 10),
     fresh: use("fresh", 20, 30),
     old: { ...use("old", 20, 30), checkedAt: iso(NOW - 2 * 3_600_000) },
     full: use("full", 100, 30, NOW + 3_600_000),
+    spent: { ...use("spent", 100, 30, NOW + 3_600_000), checkedAt: iso(NOW - 2 * 3_600_000) },
   };
   const html = render(relayFor(active, accounts, usage));
   const line = (name: string) => lineOf(html, name);
   assert.deepEqual([line("Fresh").figure, line("Fresh").faded], ["%30", false]);
   assert.deepEqual([line("Old").figure, line("Old").faded], ["%30", true]);
   assert.match(line("Full").figure, /açılır$/);
+  // Too old to say when it opens: that it was used up, faded, not how old the reading is alone.
+  assert.deepEqual([line("Spent").figure, line("Spent").figureTone, line("Spent").faded], ["Dolu", "crit", true]);
   assert.equal(line("None").figure, "Okunmadı");
   // The one to switch to first, then the rest as they are kept.
-  assert.deepEqual(drawnLines(html).map((l) => l.name), ["Fresh", "Old", "None", "Full"]);
+  assert.deepEqual(drawnLines(html).map((l) => l.name), ["Fresh", "Old", "None", "Full", "Spent"]);
 });
 
 test("the account in use says when Claude is closed, and when its limit is used up", () => {

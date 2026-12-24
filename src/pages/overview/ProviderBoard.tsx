@@ -89,7 +89,7 @@ function Figure({ limit, old }: { limit: ShownLimit; old: boolean }) {
         </span>
       ) : (
         <>
-          <span className="text-[3.125rem] leading-none font-medium tracking-[-0.045em] tabular-nums">
+          <span className="shrink-0 text-[3.125rem] leading-none font-medium tracking-[-0.045em] tabular-nums">
             {percentParts(limit.usedPercent, language).map((part) =>
               part.digits ? (
                 part.text
@@ -103,7 +103,7 @@ function Figure({ limit, old }: { limit: ShownLimit; old: boolean }) {
               ),
             )}
           </span>
-          <span className="pb-1 text-sm text-muted-foreground">
+          <span className="min-w-0 truncate pb-1 text-sm text-muted-foreground">
             {usedWord(language)}
           </span>
         </>
@@ -232,15 +232,16 @@ function Another({ line, now }: { line: AccountLine; now: number }) {
   const { t, language } = useI18n();
   const { shown } = line.limits;
   const card = useDetailsCard(hasLimits(line.usage));
-  const full = !!shown && isFull(shown);
-  // Its share, or for a used-up limit when it opens; without a reading, or with something wrong, why, unless its step says so.
+  // A used-up limit is said by when it opens, unless the reading is too old to tell.
+  const opens = !!shown && isFull(shown) && !line.old && !!line.words;
   const share =
-    shown && !line.said
-      ? full
-        ? (line.words ?? t("common.full"))
+    shown && !line.said && !opens
+      ? isFull(shown)
+        ? t("common.full")
         : formatPercent(shown.usedPercent, language)
       : undefined;
-  const figure = share ?? (line.asks ? undefined : line.words);
+  // Without a share, why: unless the step beside it says so.
+  const figure = share ?? (opens || !line.asks ? line.words : undefined);
   return (
     <div
       data-slot="list-row"
@@ -249,7 +250,8 @@ function Another({ line, now }: { line: AccountLine; now: number }) {
       onClick={() => open(line.account.id)}
       className="group/row relative flex min-h-9.5 cursor-pointer items-center gap-3 before:pointer-events-none before:absolute before:-inset-x-3 before:inset-y-px before:rounded-md hover:before:bg-foreground/4"
     >
-      <span className="relative flex min-w-0 flex-1">
+      {/* The name keeps room to be read: a long step ends in "…" before it does. */}
+      <span className="relative flex min-w-18 flex-1">
         <Name line={line} className="text-sm" {...card.name} />
       </span>
       {line.step && (
@@ -258,7 +260,7 @@ function Another({ line, now }: { line: AccountLine; now: number }) {
           data-waits={line.waits || undefined}
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            "relative flex max-w-32 shrink-0 @[17rem]/column:max-w-42",
+            "relative flex max-w-32 min-w-0 @[17rem]/column:max-w-42",
             // Until it is wanted it takes no room from the name, though a screen reader finds it.
             line.waits &&
               "sr-only group-hover/row:not-sr-only focus-within:not-sr-only [@media(hover:none)]:not-sr-only",
@@ -273,7 +275,7 @@ function Another({ line, now }: { line: AccountLine; now: number }) {
           title={line.words}
           className={cn(
             "relative shrink-0 text-end whitespace-nowrap tabular-nums",
-            shown && share && !full
+            shown && share
               ? cn(
                   "text-sm",
                   TONES[meterTone(shown.usedPercent)],
@@ -281,8 +283,12 @@ function Another({ line, now }: { line: AccountLine; now: number }) {
                 )
               : "text-xs text-muted-foreground",
             line.tone && TONES[line.tone],
-            // In a narrow column the step alone: it has to be taken before the time matters.
-            line.asks && "@max-[17rem]/column:hidden",
+            // In a narrow column the step alone: it has to be taken before the rest matters. A time
+            // takes more room than a share.
+            line.asks &&
+              (share
+                ? "@max-[17rem]/column:hidden"
+                : "@max-[21rem]/column:hidden"),
           )}
         >
           {figure}

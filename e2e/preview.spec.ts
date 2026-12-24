@@ -100,7 +100,7 @@ const accountDetails = (page: Page) =>
 
 /**
  * What of the account pages is drawn wrong: a line's cell that runs into the next or out of the line,
- * a page wider than its window, words that spill out of the account in use.
+ * a name left no room to be read, a page wider than its window, words that spill out of the account in use.
  */
 const misdrawn = (page: Page) =>
   page.evaluate(() => {
@@ -130,6 +130,9 @@ const misdrawn = (page: Page) =>
           wrong.push(`${line.textContent}: ${cell.textContent}`);
         end = right;
       }
+      const name = line.querySelector("[data-list-nav]")!;
+      if (name.scrollWidth > name.clientWidth && name.clientWidth < 60)
+        wrong.push(`${name.textContent} has ${name.clientWidth} px`);
     }
     for (const part of document.querySelectorAll<HTMLElement>(
       '[data-slot="account-in-use"] *',
@@ -146,33 +149,36 @@ const misdrawn = (page: Page) =>
     return wrong;
   });
 
-test.describe("account lists in German", () => {
-  // The longest words of the fifteen languages beside the shortest room for them.
-  test.use({ locale: "de-DE" });
-  for (const width of [720, 1000, 1451])
-    test(`account lists: at ${width} px every line keeps its cells apart and inside, on each page that shows accounts`, async ({
-      page,
-    }) => {
-      await page.addInitScript(() =>
-        localStorage.setItem("relay-language", "de"),
-      );
-      await page.setViewportSize({ width, height: 900 });
-      await load(page, "#/hesaplar", "&scenario=proxy-waiting");
-      await page.locator('[data-slot="risk-accept"]').click();
-      for (const [hash, slot] of [
-        ["#/hesaplar", "accounts-list"],
-        ["#/genel", "provider-board"],
-        ["#/proxy", "pool-accounts"],
-      ]) {
-        await page.evaluate((to) => {
-          location.hash = to;
-        }, hash);
-        await expect(page.locator(`[data-slot="${slot}"]`)).toBeVisible();
-        await expect(accountLines(page).first()).toBeVisible();
-        expect(await misdrawn(page), hash).toEqual([]);
-      }
-    });
-});
+// Two of the longest of the fifteen languages, beside the least room each page has for them.
+for (const language of ["de", "fr"])
+  test.describe(`account lists in ${language}`, () => {
+    test.use({ locale: language });
+    for (const width of [720, 1000, 1280, 1451])
+      test(`account lists: in ${language} at ${width} px every line keeps its cells apart and inside and its name readable, on each page that shows accounts`, async ({
+        page,
+      }) => {
+        await page.addInitScript(
+          (to) => localStorage.setItem("relay-language", to),
+          language,
+        );
+        await page.setViewportSize({ width, height: 900 });
+        await load(page, "#/hesaplar", "&scenario=proxy-waiting");
+        await page.locator('[data-slot="risk-accept"]').click();
+        await page.mouse.move(0, 0);
+        for (const [hash, slot] of [
+          ["#/hesaplar", "accounts-list"],
+          ["#/genel", "provider-board"],
+          ["#/proxy", "pool-accounts"],
+        ]) {
+          await page.evaluate((to) => {
+            location.hash = to;
+          }, hash);
+          await expect(page.locator(`[data-slot="${slot}"]`)).toBeVisible();
+          await expect(accountLines(page).first()).toBeVisible();
+          expect(await misdrawn(page), hash).toEqual([]);
+        }
+      });
+  });
 
 test("account lists: a rest of the pointer or the keyboard's focus opens an account's details, Escape and leaving close them, and axe finds nothing", async ({
   page,
