@@ -90,12 +90,13 @@ function Figure({ limit, old }: { limit: ShownLimit; old: boolean }) {
       ) : (
         <>
           <span className="shrink-0 text-[3.125rem] leading-none font-medium tracking-[-0.045em] tabular-nums">
-            {percentParts(limit.usedPercent, language).map((part) =>
+            {percentParts(limit.usedPercent, language).map((part, at) =>
               part.digits ? (
                 part.text
               ) : (
+                // By its place: German has a space and a sign.
                 <span
-                  key="sign"
+                  key={at}
                   className="text-[0.7em] font-light tracking-normal text-muted-foreground"
                 >
                   {part.text}

@@ -926,6 +926,37 @@ test("the inline switch and refresh run the ⋯ menu's own actions, without open
   }
 });
 
+test("accounts that change places are moved, not drawn anew, so the focus and an open card stay", async () => {
+  const dom = fakeDom();
+  dom.install();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(dom.container as unknown as Element);
+    const show = (active: Account) =>
+      act(async () =>
+        root.render(
+          createElement(
+            I18nContext.Provider,
+            { value: i18nValue("tr") },
+            createElement(RelayContext.Provider, { value: relayOf({ active }) }, createElement(AccountsTable, { accounts: [a, c], open() {}, link() {} })),
+          ),
+        ),
+      );
+    const lines = () => drawn(dom.container as unknown as FakeNode).filter((n) => n.attributes?.get("data-slot") === "list-row");
+    await show(a);
+    const before = lines();
+    assert.deepEqual(before.map((n) => n.attributes.get("data-account")), ["a", "c"]);
+    // The account in use leads its group: after a switch the two change places.
+    await show(c);
+    const after = lines();
+    assert.deepEqual(after.map((n) => n.attributes.get("data-account")), ["c", "a"]);
+    assert.ok(after[0] === before[1] && after[1] === before[0], "the same elements, in the other order");
+    await act(async () => root.unmount());
+  } finally {
+    dom.uninstall();
+  }
+});
+
 test("what mends an account comes before the switch to it, and without a step the words say what is wrong", () => {
   const [, critical] = rowsOf(suggestedTable({}, { c: { accountId: "c", status: "error", issue: "expired", stale: true } }));
   assert.deepEqual([critical.words, critical.step?.words], ["Giriş gerekli", "Bağla"]);

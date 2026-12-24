@@ -7,10 +7,10 @@ import { Sidebar } from "../src/app/Sidebar";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
-import { drawnGroups, drawnLines } from "./account-lines";
+import { drawnGroups, drawnLines, lineOf } from "./account-lines";
 import { i18nValue, testT } from "./i18n";
 import { antigravitySnippet, claudeCodeSnippet, codexSnippet, gatewayUrl, proxyCurlSnippet, quotaTone, resetLabel } from "../src/lib/proxy-ui";
-import { DEFAULT_SETTINGS, type Account, type ProxyStatus, type Snapshot } from "../shared/types";
+import { DEFAULT_SETTINGS, type Account, type AccountUsage, type ProxyAccountStatus, type ProxyStatus, type Snapshot } from "../shared/types";
 import { FEATURE_RISK_IDS, acknowledgeRisks } from "../shared/feature-risk";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 
@@ -167,6 +167,31 @@ test("the Live tab lists the pool in order with the limit that counts, and the l
   // the other providers carry no such note.
   assert.match(html, /data-provider="antigravity"[\s\S]*?data-slot="antigravity-risk">Google&#x27;ın Antigravity SSS&#x27;si[\s\S]*?href="https:\/\/antigravity\.google\/docs\/faq"/);
   assert.equal(html.match(/data-slot="antigravity-risk"/g)?.length, 1);
+});
+
+test("the pool counts an account's limits from Relay's own reading, as its details do, and from the gateway's status until there is one", () => {
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+  const accounts = status().accounts.map((a, i) => (i === 0 ? { ...a, inPool: true, fiveHourPercent: 60, fiveHourResetMinutes: 120, weeklyPercent: 10 } : a));
+  const line = (usage?: AccountUsage, extra: Partial<ProxyAccountStatus> = {}) => {
+    const relay = relayFor(status({ accounts: accounts.map((a, i) => (i === 0 ? { ...a, ...extra } : a)) }));
+    if (usage) relay.data = { ...relay.data!, usage: { c1: usage } };
+    return lineOf(tab(relay, "canli"), "Claude Max");
+  };
+  assert.deepEqual([line().figure, line().words], ["%60", "2 sa sonra yenilenir"]);
+  const read = (five: number, week: number, fiveResets = 90): AccountUsage => ({
+    accountId: "c1", status: "ready", stale: false, checkedAt: at(-1),
+    fiveHour: { usedPercent: five, resetsAt: at(fiveResets) },
+    sevenDay: { usedPercent: week, resetsAt: at(3 * 1440 + 1) },
+  });
+  assert.equal(line(read(40, 10)).figure, "%40");
+  // A window whose reset has passed is empty, whatever the gateway still says of it.
+  assert.equal(line(read(100, 10, -5), { fiveHourPercent: 100, fiveHourResetMinutes: undefined }).figure, "%10");
+  // At this pace the five hours are used up soon: said in place of the reset, unless the account is used up already.
+  const soon = { fullAt: Date.now() + 40 * 60_000 };
+  assert.match(line(read(40, 10), soon).words ?? "", /gibi dolar$/);
+  assert.equal(line(read(40, 10), soon).wordsTone, "warn");
+  const spent = line(read(60, 100), soon);
+  assert.deepEqual([spent.figure, spent.words, spent.wordsTone], ["Dolu", "3 gün sonra açılır", undefined]);
 });
 
 test("without Antigravity accounts the pool shows no Antigravity note", () => {

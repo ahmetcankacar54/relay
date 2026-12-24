@@ -39,7 +39,8 @@ const NARROW =
 
 const stop = (e: MouseEvent | KeyboardEvent) => e.stopPropagation();
 
-const LabelledContext = createContext(false);
+/** Whether the heading above a line names its provider, so that the line needs no mark of it. */
+const ProviderNamedContext = createContext(false);
 
 /** The elements the arrow keys move between: the owners' names, where they close, and the accounts'. */
 const NAV = "[data-list-nav]";
@@ -117,9 +118,7 @@ export function AccountRows({
           LISTS[labelled ? "labelled" : "plain"],
         )}
       >
-        <LabelledContext.Provider value={labelled}>
-          {children}
-        </LabelledContext.Provider>
+        {children}
       </div>
     </div>
   );
@@ -197,7 +196,9 @@ export function AccountGroup({
         className="col-span-full grid grid-cols-subgrid @4xl:col-start-2 @4xl:row-start-1"
       >
         {open ? (
-          children
+          <ProviderNamedContext.Provider value={!!provider}>
+            {children}
+          </ProviderNamedContext.Provider>
         ) : (
           <p className="col-span-full flex h-9.5 items-center text-xs text-muted-foreground">
             {t("accounts.accounts", { accountsLength: count })}
@@ -235,7 +236,7 @@ export function AccountRow({
   data,
 }: {
   name: string;
-  /** Its provider's mark before the name, where the list does not group by provider. */
+  /** Its mark stands before the name where no heading names the provider. */
   provider?: AccountProvider;
   /** Right after the name: that it is open in a window of its own. */
   tags?: ReactNode;
@@ -265,7 +266,7 @@ export function AccountRow({
 }) {
   const { t, language } = useI18n();
   const id = useId();
-  const labelled = useContext(LabelledContext);
+  const providerNamed = useContext(ProviderNamedContext);
   const card = useDetailsCard(!!details);
   const full = !!limit && isFull(limit);
   const percent = limit && formatPercent(limit.usedPercent, language);
@@ -291,7 +292,7 @@ export function AccountRow({
           quiet && "opacity-60",
         )}
       >
-        {provider && !labelled && <ProviderLogo provider={provider} />}
+        {provider && !providerNamed && <ProviderLogo provider={provider} />}
         {onOpen ? (
           <button
             type="button"

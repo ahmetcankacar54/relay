@@ -6,8 +6,8 @@ import { RiskNote } from "@/components/RiskConsent";
 import { PageSection } from "@/components/PageSection";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { AccountDetails } from "@/features/AccountDetails";
-import { accountLimits, limitWhen, limitWords } from "@/lib/account-limits";
+import { AccountDetails, hasLimits } from "@/features/AccountDetails";
+import { accountLimits, isFull, limitWhen, limitWords } from "@/lib/account-limits";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/data/i18n";
 import { FORMAT_LOCALE, type Locale } from "../../../shared/i18n/locales";
@@ -15,7 +15,6 @@ import { macWording, usePlatform } from "@/data/platform";
 import { useRelay } from "@/data/relay-context";
 import { compactCount, moveWithinProvider, pickReasonLabel, quotaAtRisk, resetLabel, usd } from "@/lib/proxy-ui";
 import type { AccountUsage, ProxyAccountStatus, ProxyStatus } from "../../../shared/types";
-import { modelOnlyUsage } from "../../../shared/quota-windows";
 import { accountHash } from "../accounts/AccountDetail";
 import type { Patch } from "./shared";
 import type { T } from "../../../shared/i18n/translate";
@@ -115,10 +114,13 @@ const POOL_PROVIDER_NAMES: Record<(typeof POOL_PROVIDERS)[number], string> = {
 const resetAt = (minutes: number | undefined, now: number) =>
   minutes === undefined ? undefined : new Date(now + minutes * 60_000).toISOString();
 
-/** The gateway's own figures as a reading, so the pool counts limits by the rule every list has. */
-const reading = (account: ProxyAccountStatus, usage: AccountUsage | undefined, now: number): AccountUsage | undefined =>
-  // An Antigravity account's limits are its pools, which the gateway does not report.
-  modelOnlyUsage(usage)
+/**
+ * An account's limits, for its line and its details alike. The gateway routes by Relay's own readings
+ * and its answers' limits go into them, so they come first, with their source, their age and the moment
+ * they reset. The figures in its status stand in until the first snapshot is here.
+ */
+const reading = (account: ProxyAccountStatus, usage: AccountUsage | undefined, now: number): AccountUsage =>
+  usage && hasLimits(usage)
     ? usage
     : {
         accountId: account.id,
@@ -186,8 +188,8 @@ export function PoolCard({
                 )}
                 {own.map((account, index) => {
                   const known = relay.accounts.find((a) => a.id === account.id);
-                  const usage = relay.data?.usage[account.id];
-                  const { shown } = accountLimits(reading(account, usage, now), now);
+                  const usage = reading(account, relay.data?.usage[account.id], now);
+                  const { shown } = accountLimits(usage, now);
                   const note = poolNote(account, mac, t, language);
                   const cache = account.tokens?.cacheRead;
                   const served = [
@@ -195,7 +197,8 @@ export function PoolCard({
                     cache ? t("poolCard.cache", { compactCount: compactCount(cache, locale) }) : undefined,
                     account.percentCost ? t("poolCard.n1", { usd: usd(account.percentCost.dollars, locale) }) : undefined,
                   ].filter(Boolean);
-                  const fullBy = account.fullAt
+                  // At this pace the five hours are used up before they reset; said while nothing is yet.
+                  const fullBy = account.fullAt && !(shown && isFull(shown))
                     ? t("poolCard.fullBy", {
                         clock: new Date(account.fullAt).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
                       })
@@ -214,7 +217,6 @@ export function PoolCard({
                       quiet={!account.inPool}
                       state={note && <Note note={note} />}
                       limit={shown}
-                      // At this pace the limit is used up before it resets: that comes first.
                       words={fullBy ?? words}
                       wordsTitle={
                         fullBy

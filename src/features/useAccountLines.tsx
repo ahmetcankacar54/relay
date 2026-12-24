@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { AccountNotice, AccountRow } from "@/components/AccountRow";
 import { StepButton } from "@/components/StepButton";
@@ -251,48 +251,50 @@ export function useAccountLines({
     const l = line(a);
     const asked = prompt(a);
     const { shown } = l.limits;
-    return [
-      <AccountRow
-        key={a.id}
-        name={a.name}
-        provider={accountProvider(a)}
-        tags={inWindows.has(a.id) && <WindowBadge t={t} compact />}
-        onOpen={() => open(a.id)}
-        state={l.inUse ? t("accountStatus.inUse") : undefined}
-        step={l.step}
-        waits={l.waits}
-        limit={shown}
-        words={
-          shown && !l.old && !l.said ? limitWords(shown, l.words) : l.words
-        }
-        tone={l.tone}
-        faded={l.old}
-        details={
-          hasLimits(l.usage) && (
-            <AccountDetails account={a} usage={l.usage} now={now} />
-          )
-        }
-        data={{ "data-account": a.id }}
-        end={
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
-                aria-label={t("accountsTable.actions", { aName: a.name })}
-              >
-                <MoreHorizontal />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" data-density="compact">
-              <RowActionItems actions={l.actions} prank={prank} />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        }
-      />,
-      asked && <AccountNotice key={`${a.id}-ask`}>{asked}</AccountNotice>,
-    ];
+    return (
+      // One key for the line and its question: accounts that change places keep the focus and an open card.
+      <Fragment key={a.id}>
+        <AccountRow
+          name={a.name}
+          provider={accountProvider(a)}
+          tags={inWindows.has(a.id) && <WindowBadge t={t} compact />}
+          onOpen={() => open(a.id)}
+          state={l.inUse ? t("accountStatus.inUse") : undefined}
+          step={l.step}
+          waits={l.waits}
+          limit={shown}
+          words={
+            shown && !l.old && !l.said ? limitWords(shown, l.words) : l.words
+          }
+          tone={l.tone}
+          faded={l.old}
+          details={
+            hasLimits(l.usage) && (
+              <AccountDetails account={a} usage={l.usage} now={now} />
+            )
+          }
+          data={{ "data-account": a.id }}
+          end={
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
+                  aria-label={t("accountsTable.actions", { aName: a.name })}
+                >
+                  <MoreHorizontal />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" data-density="compact">
+                <RowActionItems actions={l.actions} prank={prank} />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          }
+        />
+        {asked && <AccountNotice>{asked}</AccountNotice>}
+      </Fragment>
+    );
   };
 
   return { views, inUse, line, row, prompt, locked };

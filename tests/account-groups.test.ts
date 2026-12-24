@@ -166,11 +166,15 @@ test("a line opens through its name, the one keyboard stop, and no work group is
   assert.deepEqual(drawnGroups(render(list, { groupBy: "workGroup" })).map((g) => [g.name, g.names]), [["a", ["c1"]], ["b", ["c2"]]]);
 });
 
-test("without provider groups each row carries its provider's mark", () => {
-  const list = [of("codex", "x1", "work:a")];
-  const html = render(list, { groupBy: "none" });
-  assert.doesNotMatch(html, /data-slot="list-group"/);
-  assert.match(html, /data-slot="list-row"[\s\S]*?data-slot="provider-logo" data-provider="codex"/);
+test("a line carries its provider's mark wherever no heading names the provider", () => {
+  const list = [of("codex", "x1", "work:a"), of("claude", "c1", "work:a")];
+  const marks = (groupBy: "provider" | "workGroup" | "none") =>
+    drawnLines(render(list, { groupBy, toggle() {} })).map((l) => [l.name, /data-slot="provider-logo" data-provider="(\w+)"/.exec(l.html)?.[1]]);
+  // A work group may hold accounts of several providers, and its heading names none.
+  assert.deepEqual(marks("workGroup"), [["x1", "codex"], ["c1", "claude"]]);
+  assert.deepEqual(marks("none"), [["x1", "codex"], ["c1", "claude"]]);
+  assert.deepEqual(marks("provider"), [["c1", undefined], ["x1", undefined]]);
+  assert.doesNotMatch(render(list, { groupBy: "none" }), /data-slot="list-group"/);
 });
 
 test("a chosen order runs across a provider's work groups, since no heading separates them", () => {

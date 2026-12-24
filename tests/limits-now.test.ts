@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createElement } from "react";
+import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { boardOrder, limitStanding } from "../src/lib/limit-standing";
 import { ProviderBoard } from "../src/pages/overview/ProviderBoard";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
 import { columnOf, drawnInUse, drawnLines } from "./account-lines";
+import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
 import { DEFAULT_SETTINGS, type Account, type AccountUsage, type Snapshot } from "../shared/types";
 
@@ -118,4 +119,34 @@ test("the Overview lists at most five other accounts of a provider, and says how
   // One more fits in the line that would say so.
   assert.deepEqual(many(6), [6, undefined]);
   assert.deepEqual(many(9), [5, "4 hesap daha"]);
+});
+
+test("the large figure is drawn the same after a change of language, and its parts have a key each", async () => {
+  const accounts = [account("a0", { name: "A0" })];
+  const relay = { accounts, active: accounts[0], settings: DEFAULT_SETTINGS, usageBusy: new Set<string>(), desktop: { running: true }, data: { accounts, usage: { a0: ready("a0", 45, 10, 100, { checkedAt: at(0) }) }, authFlows: [] } } as unknown as Relay;
+  const dom = fakeDom();
+  dom.install();
+  readableText();
+  const said: string[] = [];
+  const error = console.error;
+  console.error = (...words: unknown[]) => void said.push(String(words[0]));
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(dom.container as unknown as Element);
+    const figure = async (language: "de" | "tr") => {
+      await act(async () => root.render(createElement(I18nContext.Provider, { value: i18nValue(language) }, createElement(RelayContext.Provider, { value: relay }, createElement(ProviderBoard, { now: NOW })))));
+      const found = find(dom.container as unknown as Fake, (n) => (n as { attributes?: Map<string, string> }).attributes?.get?.("data-slot") === "hero-figure")!;
+      return textOf(found.childNodes[0]);
+    };
+    // German has a space before its sign; Turkish puts the sign first, and no space is left over.
+    assert.equal(await figure("de"), "45 %");
+    assert.equal(await figure("tr"), "%45");
+    assert.equal(await figure("de"), "45 %");
+    assert.equal(await figure("tr"), "%45");
+    assert.deepEqual(said.filter((words) => /key/.test(words)), []);
+    await act(async () => root.unmount());
+  } finally {
+    console.error = error;
+    dom.uninstall();
+  }
 });
