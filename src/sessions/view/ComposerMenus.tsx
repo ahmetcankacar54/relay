@@ -13,7 +13,7 @@ import {
 } from "react";
 import { hasCommandKey, isImeKey, shortcutLetter } from "../lib/keys";
 import { usePlatform } from "../store";
-import { isDialogOpen } from "./CommandPalette";
+import { isDialogOpen } from "./CommandDialog";
 
 export type ComposerMenu = "model" | "effort" | "access";
 

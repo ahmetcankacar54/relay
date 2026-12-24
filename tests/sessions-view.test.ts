@@ -19,6 +19,7 @@ import {
   type Batch,
   type SessionsClient,
 } from "../src/sessions/client/types";
+import type { SessionsRequest } from "../src/sessions/view/SessionsPage";
 import { threadHistory } from "../src/sessions/lib/history";
 import { sortThreads } from "../src/sessions/lib/threads";
 import { SessionsProvider, createSessionsStore } from "../src/sessions/store";
@@ -4676,7 +4677,7 @@ async function b6Harness(
     ? undefined
     : createSessionsStore(client, { clock: time.clock });
   if (store) await store.start();
-  const render = (threadRequest?: { id: string; key: number }) =>
+  const render = (request?: SessionsRequest) =>
     act(async () => {
       root.render(
         createElement(
@@ -4693,7 +4694,7 @@ async function b6Harness(
                   {},
                 ),
               )
-            : createElement(SessionsPage, { client, threadRequest }),
+            : createElement(SessionsPage, { client, request }),
         ),
       );
     });
@@ -4726,8 +4727,8 @@ async function b6Harness(
     key,
     settle,
     push,
-    async request(threadRequest: { id: string; key: number }) {
-      await render(threadRequest);
+    async request(request: SessionsRequest) {
+      await render(request);
       await settle();
     },
     header: () => {

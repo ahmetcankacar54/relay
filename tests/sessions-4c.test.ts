@@ -28,6 +28,8 @@ import {
   type SessionsClient,
 } from "../src/sessions/client/types";
 import { createTauriClient } from "../src/sessions/client/tauri";
+import type { CommandGroups } from "../src/sessions/lib/commands";
+import type { SessionsRequest } from "../src/sessions/view/SessionsPage";
 import { engineText } from "../src/sessions/lib/engine-text";
 import { tFor } from "../shared/i18n/translate";
 import "../shared/i18n/catalogs/all";
@@ -382,6 +384,8 @@ interface PageOptions {
   codexPath?: string;
   openFolder?: (projectId: string, how: SessionFolderApp) => Promise<void>;
   threads?: Thread[];
+  /** What the app lists on every page. */
+  appCommands?: (query: string) => CommandGroups;
 }
 
 const PROJECTS = [makeProject("p1", "docs"), makeProject("p2", "site")];
@@ -506,13 +510,17 @@ async function mountPage(options: PageOptions = {}) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     });
-  const render = (threadRequest?: { id: string; key: number }) =>
+  const render = (request?: SessionsRequest) =>
     act(async () => {
       root.render(
         createElement(
           I18nContext.Provider,
           { value: i18nValue("en") },
-          createElement(SessionsPage, { client, threadRequest }),
+          createElement(SessionsPage, {
+            client,
+            request,
+            appCommands: options.appCommands,
+          }),
         ),
       );
     });
@@ -563,9 +571,9 @@ async function mountPage(options: PageOptions = {}) {
     labels,
     activeLabel,
     press,
-    /** Opens a thread as a notification's click does. */
-    async requestThread(id: string) {
-      await render({ id, key: 1 });
+    /** Asks the page as an address does: a notification's click, another page's palette. */
+    async request(request: SessionsRequest) {
+      await render(request);
       await settle();
     },
     async openThread(id: string) {
@@ -743,6 +751,60 @@ test("Search the sessions for “…” puts the words into the list's search an
       "guide",
     );
     assert.equal(page.env.activeElement(), field);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("the page's palette also has what the app lists on every page: its commands after the page's own, then its pages", async () => {
+  const went: string[] = [];
+  const item = (key: string) => ({
+    key,
+    label: key,
+    words: [key],
+    run: () => went.push(key),
+  });
+  const asked: string[] = [];
+  const page = await mountPage({
+    appCommands: (query) => {
+      asked.push(query);
+      return { commands: [item("Add account")], pages: [item("Usage")] };
+    },
+  });
+  try {
+    await page.openThread("t1");
+    await page.press("k", { meta: true });
+    const labels = page.labels();
+    assert.equal(labels[0], "New session⌘N");
+    assert.ok(labels.indexOf("Archive this session") > 0);
+    assert.deepEqual(labels.slice(-2), ["Add account", "Usage"]);
+    await page.type("review");
+    assert.equal(asked.at(-1), "review", "the app is asked for the words");
+    await page.run("Usage");
+    assert.deepEqual(went, ["Usage"]);
+    assert.equal(page.palette(), undefined);
+  } finally {
+    await page.unmount();
+  }
+});
+
+test("another page can ask for a new session, or for words to search the list for", async () => {
+  const page = await mountPage();
+  try {
+    await page.openThread("t1");
+    assert.match(page.header(), /Write the guide/);
+    await page.request({ search: "release", key: 1 });
+    const field = page.slot("thread-search")!;
+    assert.equal((field as { value?: string }).value, "release");
+    assert.equal(page.env.activeElement(), field);
+    assert.match(page.header(), /Write the guide/, "the open one stays open");
+    await page.request({ start: true, key: 2 });
+    assert.equal(page.slot("thread-header"), undefined);
+    assert.ok(page.slot("composer"), "a new session's composer");
+    // The same key is the same request: it is not asked again.
+    await page.openThread("t3");
+    await page.request({ start: true, key: 2 });
+    assert.match(page.header(), /Review the release/);
   } finally {
     await page.unmount();
   }
@@ -942,7 +1004,7 @@ test("the palette closes when another thread opens behind it, so no command acts
       page.labels().includes("Archive this session"),
       `${page.labels()}`,
     );
-    await page.requestThread("t4");
+    await page.request({ id: "t4", key: 1 });
     assert.match(page.header(), /Tidy the header/);
     assert.ok(!page.palette(), "it closed");
     assert.equal(page.updates.length, 0);

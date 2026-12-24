@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/sheet";
 import { useI18n } from "@/data/i18n";
 import type { SessionsClient } from "../client/types";
+import type { CommandGroups } from "../lib/commands";
 import { hasCommandKey, isImeKey } from "../lib/keys";
 import {
   clearLastThreadId,
@@ -23,7 +24,8 @@ import {
   type SessionsStore,
 } from "../store";
 import { ChangesPanel } from "./ChangesPanel";
-import { CommandPalette, isDialogOpen } from "./CommandPalette";
+import { isDialogOpen } from "./CommandDialog";
+import { CommandPalette } from "./CommandPalette";
 import { ConnectionLine } from "./ConnectionLine";
 import { ThreadList } from "./ThreadList";
 import { ThreadView, type RenameRequest } from "./ThreadView";
@@ -63,14 +65,19 @@ function focusChangesButton(): void {
   button?.focus();
 }
 
-/** A thread the page is asked to open (a notification's click: `#/oturumlar/<thread id>`); a new
- * `key` asks again for the same thread. */
-export interface ThreadRequest {
-  id: string;
-  key: number;
-}
+/** What the page is asked to do when it opens or while it is shown: open a thread (a notification's
+ * click), start a new session, or search its list. A new `key` asks the same again. */
+export type SessionsRequest = { key: number } & (
+  { id: string } | { start: true } | { search: string }
+);
 
-function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
+function SessionsLayout({
+  request,
+  appCommands,
+}: {
+  request?: SessionsRequest;
+  appCommands?: (query: string) => CommandGroups;
+}) {
   const { t } = useI18n();
   const store = useSessionsStore();
   const ready = useSessions((s) => s.ready);
@@ -150,23 +157,32 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
   }, [openThreadId]);
 
   // On mount, restore the last open thread once state loads (removing the stored entry if that
-  // thread no longer exists), unless a thread was asked for.
+  // thread no longer exists), unless a thread or a new session was asked for.
   useEffect(() => {
     if (mountChoiceHandledRef.current || !ready) return;
     mountChoiceHandledRef.current = true;
-    if (store.getSnapshot().openThreadId || threadRequest) return;
+    if (store.getSnapshot().openThreadId) return;
+    if (request && !("search" in request)) return;
     restoreLastThread(store);
-  }, [ready, threadRequest, store]);
+  }, [ready, request, store]);
 
-  // A thread asked for (on mount, or later while the page is shown) opens; one that no longer
-  // exists leaves the page as it was, or as it opens without one.
+  // What is asked for, on mount or later while the page is shown. A thread opens; one that no
+  // longer exists leaves the page as it was, or as it opens without one.
   useEffect(() => {
-    if (!ready || !threadRequest) return;
-    if (handledRequestRef.current === threadRequest.key) return;
-    handledRequestRef.current = threadRequest.key;
+    if (!ready || !request) return;
+    if (handledRequestRef.current === request.key) return;
+    handledRequestRef.current = request.key;
+    if ("search" in request) {
+      keyActionsRef.current.focusSearch(request.search);
+      return;
+    }
+    if ("start" in request) {
+      keyActionsRef.current.startNewSession();
+      return;
+    }
     mountChoiceHandledRef.current = true;
     setDrawerOpen(false);
-    const { id } = threadRequest;
+    const { id } = request;
     const before = store.getSnapshot().openThreadId;
     if (before === id) return;
     void store.openThread(id).then(() => {
@@ -175,7 +191,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
       if (before) void store.openThread(before);
       else restoreLastThread(store);
     });
-  }, [ready, threadRequest, store]);
+  }, [ready, request, store]);
 
   // Archiving the open thread while archived threads are hidden moves the page to the next thread
   // in the list (the one before it when it was last), or to a new session when none is left.
@@ -396,6 +412,7 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
             void store.openThread(id);
             setDrawerOpen(false);
           }}
+          appCommands={appCommands}
         />
       )}
 
@@ -445,19 +462,22 @@ function SessionsLayout({ threadRequest }: { threadRequest?: ThreadRequest }) {
 export const SessionsPage = memo(function SessionsPage({
   client,
   initialThreadId,
-  threadRequest,
+  request: asked,
+  appCommands,
 }: {
   client: SessionsClient;
-  /** A thread to open on mount (the same as a first `threadRequest`). */
+  /** A thread to open on mount (the same as a first `request`). */
   initialThreadId?: string;
-  /** A thread to open now: on mount or while the page is shown (a notification's click). */
-  threadRequest?: ThreadRequest;
+  /** What to do now: on mount or while the page is shown. */
+  request?: SessionsRequest;
+  /** What the app's command palette lists on every page, for the page's own. The same function each
+   * time, or the page draws again with the app around it. */
+  appCommands?: (query: string) => CommandGroups;
 }) {
   const request = useMemo(
     () =>
-      threadRequest ??
-      (initialThreadId ? { id: initialThreadId, key: 0 } : undefined),
-    [threadRequest, initialThreadId],
+      asked ?? (initialThreadId ? { id: initialThreadId, key: 0 } : undefined),
+    [asked, initialThreadId],
   );
   return (
     <SessionsProvider client={client}>
@@ -468,10 +488,10 @@ export const SessionsPage = memo(function SessionsPage({
           className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
         >
           <ConnectionLine connection={client.connection} />
-          <SessionsLayout threadRequest={request} />
+          <SessionsLayout request={request} appCommands={appCommands} />
         </div>
       ) : (
-        <SessionsLayout threadRequest={request} />
+        <SessionsLayout request={request} appCommands={appCommands} />
       )}
     </SessionsProvider>
   );

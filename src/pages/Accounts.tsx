@@ -33,6 +33,8 @@ import {
 } from "./accounts/accountGroups";
 import { AccountsFilterLine, AccountsViewMenu } from "./accounts/AccountsViewMenu";
 import { blockReason, type Block } from "@/lib/onboarding";
+import { hasCommandKey } from "@/sessions/lib/keys";
+import { isDialogOpen } from "@/sessions/view/CommandDialog";
 
 type IntentGuards = {
   busy: boolean;
@@ -120,7 +122,8 @@ export function Accounts() {
   };
   const toggleSection = (key: string) =>
     setView("collapsed", view.collapsed.includes(key) ? view.collapsed.filter((k) => k !== key) : [...view.collapsed, key]);
-  const mac = macWording(usePlatform());
+  const platform = usePlatform();
+  const mac = macWording(platform);
   const [adding, setAdding] = useState(false);
   const [addProvider, setAddProvider] = useState<AddProvider>();
   const [linking, setLinking] = useState(false);
@@ -156,17 +159,18 @@ export function Accounts() {
     forgetSetupOnLeave(() => setSetupIdRef.current),
   );
   useEffect(forgetSetup, [forgetSetup]);
-  // ⌘K focuses the account search while this page is open.
+  // ⌘F focuses the search while the list is open, as on the Sessions page; ⌘K is the palette's.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        search.current?.focus();
-      }
+      if (e.key.toLowerCase() !== "f" || e.altKey || e.shiftKey || !hasCommandKey(e, platform)) return;
+      if (!search.current || isDialogOpen()) return;
+      e.preventDefault();
+      search.current.focus();
+      search.current.select();
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, []);
+  }, [platform]);
   // `#/hesaplar?ekle` and `#/hesaplar?eslestir` (Overview onboarding) open a dialog.
   useEffect(() => {
     const read = () => {
@@ -267,7 +271,7 @@ export function Accounts() {
               <SearchField
                 ref={search}
                 label={t("accounts.searchAccounts")}
-                keys={mac ? "⌘K" : "Ctrl+K"}
+                keys={mac ? "⌘F" : "Ctrl+F"}
                 openWidth="has-[input:is(:focus,:not(:placeholder-shown))]:w-52"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}

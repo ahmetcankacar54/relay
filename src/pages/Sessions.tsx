@@ -1,5 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { routeHash, sessionsThread, type Destination } from "@/app/routes";
+import { routeHash, sessionsAsk, type Destination } from "@/app/routes";
 import { RelayContext } from "@/data/relay-context";
 import { inTauri } from "@/data/tauri-bridge";
 import { api } from "@/data/useRelay";
@@ -8,29 +8,34 @@ import {
   createTauriClient,
   homeDirFromDiagnostics,
 } from "@/sessions/client/tauri";
-import { SessionsPage, type ThreadRequest } from "@/sessions/view/SessionsPage";
+import type { CommandGroups } from "@/sessions/lib/commands";
+import {
+  SessionsPage,
+  type SessionsRequest,
+} from "@/sessions/view/SessionsPage";
 import { sessionSettings } from "../../shared/session-settings";
 
 /**
- * The thread `#/oturumlar/<thread id>` names (a notification's click), handed to the page once:
- * the address goes back to the page's own, so the same notification clicked again opens it again.
+ * What the address asks of the page (a notification's click names a thread, the command palette a
+ * new session or words to search for), handed to it once: the address goes back to the page's own,
+ * so the same notification clicked again opens it again.
  */
-function useThreadAddress(): ThreadRequest | undefined {
-  const [request, setRequest] = useState<ThreadRequest | undefined>(() => {
-    const id = sessionsThread(window.location.hash);
-    return id ? { id, key: 1 } : undefined;
+function useAddressRequest(): SessionsRequest | undefined {
+  const [request, setRequest] = useState<SessionsRequest | undefined>(() => {
+    const ask = sessionsAsk(window.location.hash);
+    return ask && { ...ask, key: 1 };
   });
   useEffect(() => {
     let key = 1;
     const settle = () => {
-      if (sessionsThread(window.location.hash))
+      if (sessionsAsk(window.location.hash))
         history.replaceState(history.state, "", routeHash("oturumlar"));
     };
     const read = () => {
-      const id = sessionsThread(window.location.hash);
-      if (!id) return;
+      const ask = sessionsAsk(window.location.hash);
+      if (!ask) return;
       key += 1;
-      setRequest({ id, key });
+      setRequest({ ...ask, key });
       settle();
     };
     settle();
@@ -40,12 +45,19 @@ function useThreadAddress(): ThreadRequest | undefined {
   return request;
 }
 
-export function Sessions({ go }: { go: (page: Destination) => void }) {
+export function Sessions({
+  go,
+  commands,
+}: {
+  go: (page: Destination) => void;
+  /** What the app's command palette lists on every page; the page's own has it too. */
+  commands?: (query: string) => CommandGroups;
+}) {
   const relay = useContext(RelayContext);
   const homeDir = homeDirFromDiagnostics(relay?.data?.diagnostics);
   const homeDirRef = useRef(homeDir);
   homeDirRef.current = homeDir;
-  // The owner's default access for new sessions (Settings → General → Sessions), handed to the
+  // The owner's default access for new sessions (Settings → Sessions), handed to the
   // page through its client: nothing under src/sessions reads the app's settings itself.
   const defaultAccess = relay
     ? sessionSettings(relay.settings).defaultAccess
@@ -61,7 +73,7 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
     : undefined;
   const codexPathRef = useRef(codexPath);
   codexPathRef.current = codexPath;
-  const threadRequest = useThreadAddress();
+  const request = useAddressRequest();
 
   const client = useMemo(() => {
     if (
@@ -80,5 +92,7 @@ export function Sessions({ go }: { go: (page: Destination) => void }) {
       codexPath: () => codexPathRef.current,
     });
   }, [go]);
-  return <SessionsPage client={client} threadRequest={threadRequest} />;
+  return (
+    <SessionsPage client={client} request={request} appCommands={commands} />
+  );
 }
