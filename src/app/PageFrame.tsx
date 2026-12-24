@@ -1,15 +1,16 @@
-import { createContext, useContext, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "./PageHeader";
 import { Banners } from "./Banners";
 import { ConnectionPanels } from "./ConnectionPanels";
 
 /*
- * A page read down a list has wider gutters where there is room, and ends at one width with its
- * header and banners: past it a name and its figures drift apart.
+ * Every page has the same width: its title and actions, its banners and its content start and end at
+ * the same place, in the middle of a wide window. Wider, a name and its figures would drift apart, and
+ * a page with an edge of its own would move everything at each change of page.
  */
-const LIST_WIDTH = "max-w-[76rem]";
-const LIST_GUTTER = "lg:px-8";
+const PAGE_WIDTH = "mx-auto w-full max-w-page";
+const PAGE_GUTTER = "px-5 lg:px-8";
 
 /** Shared page chrome: header, global banners and in-progress connection panels above the content. */
 export function PageFrame({
@@ -22,11 +23,8 @@ export function PageFrame({
   leading,
   badge,
   account,
-  list,
   children,
 }: {
-  /** A page of accounts: roomier, and its header, banners and content end at one width. */
-  list?: boolean;
   /** The account this page is about: its sign-in warning stays on the page, not in a banner. */
   account?: string;
   title: string;
@@ -50,24 +48,23 @@ export function PageFrame({
         back={back}
         leading={leading}
         badge={badge}
-        className={list ? cn(LIST_WIDTH, LIST_GUTTER) : undefined}
+        className={cn(PAGE_WIDTH, PAGE_GUTTER)}
       />
-      <div className={cn("flex flex-1 flex-col", list && LIST_WIDTH)}>
-        {/* The banners have the usual gutter of their own; the difference is made up around them. */}
-        <div className={cn("empty:hidden", list && "lg:px-3")}>
-          <Banners automation={!automationInline} exceptAccount={account} />
-          <ConnectionPanels cliFlow={!cliFlowInline} />
-        </div>
-        <ListPageContext.Provider value={!!list}>{children}</ListPageContext.Provider>
+      {/* The banners have the narrow gutter of their own; the difference is made up around them. */}
+      <div className={cn("empty:hidden lg:px-3", PAGE_WIDTH)}>
+        <Banners automation={!automationInline} exceptAccount={account} />
+        <ConnectionPanels cliFlow={!cliFlowInline} />
       </div>
+      {children}
     </>
   );
 }
 
-const ListPageContext = createContext(false);
-
-/** A page's content under its frame: one column with the app's gutter, a container for its breakpoints. */
+/** A page's content under its frame: one column with the app's width and gutter, a container for its breakpoints. */
 export function PageBody({ className, children }: { className?: string; children: ReactNode }) {
-  const list = useContext(ListPageContext);
-  return <div className={cn("@container grid gap-4 px-5 pb-6", list && LIST_GUTTER, className)}>{children}</div>;
+  return (
+    <div data-slot="page-body" className={cn("@container grid gap-4 pb-6", PAGE_WIDTH, PAGE_GUTTER, className)}>
+      {children}
+    </div>
+  );
 }

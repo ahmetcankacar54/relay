@@ -26,7 +26,6 @@ export function SwitchThresholdCard({ account }: { account: Account }) {
       >
         <OptionSelect<string>
           id={id}
-          className="min-w-32"
           value={
             account.switchAtPercent === undefined
               ? "default"

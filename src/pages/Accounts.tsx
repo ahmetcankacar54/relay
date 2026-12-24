@@ -260,7 +260,6 @@ export function Accounts() {
   return (
     <PageFrame
       title={t("common.accounts")}
-      list
       actions={
         <>
           {accounts.length > 0 && (
@@ -324,7 +323,7 @@ export function Accounts() {
         </>
       }
     >
-      <PageBody className="max-w-[66rem] pt-3">
+      <PageBody className="pt-3">
         <AccountsFilterLine
           provider={provider}
           filter={filter}

@@ -198,7 +198,7 @@ export function ThreadHeader({
   // Choosing Rename hands focus to the field, not back to the menu's button.
   const renamingRef = useRef(false);
   const renameError = rename.editing ? rename.error : undefined;
-  const row = isNarrow ? "min-h-11" : "min-h-7 py-0.5";
+  const row = isNarrow ? "min-h-11" : undefined;
 
   useEffect(() => {
     if (!rename.editing) return;

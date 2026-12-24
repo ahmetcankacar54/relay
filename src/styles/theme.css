@@ -136,6 +136,8 @@
  * inline), so the utilities read these variables and a small surface can swap them below.
  */
 @theme {
+  /* One width for every page (src/app/PageFrame.tsx), its gutters included. */
+  --container-page: 76rem;
   --text-2xs: 0.75rem;
   --text-2xs--line-height: 1rem;
   --text-xs: 0.875rem;

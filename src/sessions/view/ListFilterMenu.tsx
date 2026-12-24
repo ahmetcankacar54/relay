@@ -55,7 +55,7 @@ export function ListFilterMenu({
 }) {
   const active = isFiltering(filter);
   const stay = (event: Event) => event.preventDefault();
-  const row = roomy ? "min-h-11" : "h-7 py-0";
+  const row = roomy ? "min-h-11" : undefined;
   return (
     // Not modal: the list it narrows is not hidden from assistive tech while it is open.
     <DropdownMenu modal={false}>

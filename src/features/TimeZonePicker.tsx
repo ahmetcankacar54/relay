@@ -166,7 +166,8 @@ export function TimeZonePicker({
             type="button"
             id={id}
             variant="outline"
-            className="h-auto min-h-11 w-full justify-start gap-2.5 px-3 py-1.5 text-left font-normal"
+            data-density="compact"
+            className="w-full justify-start gap-2 px-2.5 text-left font-normal"
             disabled={disabled}
             aria-labelledby={`${id}-label ${id}-value`}
             onKeyDown={(event) => {
@@ -177,8 +178,11 @@ export function TimeZonePicker({
             }}
           >
             <Globe2 className="text-muted-foreground" aria-hidden="true" />
-            <span className="grid min-w-0 flex-1" id={`${id}-value`}>
-              <strong className="truncate text-sm font-semibold">
+            <span
+              className="flex min-w-0 flex-1 items-baseline gap-2"
+              id={`${id}-value`}
+            >
+              <strong className="shrink-0 text-sm font-medium">
                 {currentCity}
               </strong>
               <small className="truncate text-xs text-muted-foreground">
@@ -196,6 +200,7 @@ export function TimeZonePicker({
           align="start"
           collisionPadding={12}
           aria-label={t("timeZonePicker.selectATimeZone")}
+          data-density="compact"
           className="flex max-h-[min(420px,var(--radix-popover-content-available-height))] w-[min(max(var(--radix-popover-trigger-width),360px),calc(100vw-24px))] flex-col gap-0 p-0"
           onOpenAutoFocus={(event) => {
             event.preventDefault();
@@ -240,7 +245,7 @@ export function TimeZonePicker({
               ref={search}
               type="text"
               role="combobox"
-              className="h-10 w-full min-w-0 rounded-none border-0 bg-transparent px-0 py-0 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:outline-none"
+              className="h-9 w-full min-w-0 rounded-none border-0 bg-transparent px-0 py-0 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:outline-none"
               aria-label={t("timeZonePicker.searchCityTimeZoneOrUtc")}
               aria-autocomplete="list"
               aria-expanded="true"
@@ -272,15 +277,15 @@ export function TimeZonePicker({
                 role="option"
                 aria-selected={option.zone === value}
                 className={cn(
-                  "flex cursor-pointer items-center gap-3 rounded-md px-2.5 py-1.5",
+                  "flex min-h-7 cursor-default items-center gap-3 rounded-sm px-2.5 pointer-coarse:min-h-11",
                   index === active && "bg-accent text-accent-foreground",
                 )}
                 onPointerMove={() => setActive(index)}
                 onPointerDown={(event) => event.preventDefault()}
                 onClick={() => select(option.zone)}
               >
-                <span className="grid min-w-0 flex-1">
-                  <strong className="truncate text-sm font-medium">
+                <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                  <strong className="shrink-0 text-sm font-normal">
                     {option.city}
                   </strong>
                   <small className="truncate text-xs text-muted-foreground">
@@ -290,9 +295,9 @@ export function TimeZonePicker({
                 <span className="text-xs text-muted-foreground tabular-nums">
                   {option.offset}
                 </span>
-                <span className="flex size-4 shrink-0 text-primary">
+                <span className="flex size-3.5 shrink-0">
                   {option.zone === value && (
-                    <Check className="size-4" aria-hidden="true" />
+                    <Check className="size-3.5" aria-hidden="true" />
                   )}
                 </span>
               </div>

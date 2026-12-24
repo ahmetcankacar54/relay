@@ -286,7 +286,7 @@ export function useAccountLines({
                   <MoreHorizontal />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" data-density="compact">
+              <DropdownMenuContent align="end">
                 <RowActionItems actions={l.actions} prank={prank} />
               </DropdownMenuContent>
             </DropdownMenu>

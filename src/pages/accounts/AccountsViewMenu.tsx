@@ -44,24 +44,20 @@ function Choose<V extends string>({
   const chosen = choices.find((c) => c.value === value) ?? choices[0];
   return (
     <DropdownMenuSub>
-      <DropdownMenuSubTrigger className="h-7 gap-3 py-0 [&>svg:last-child]:ml-0 [&>svg:last-child]:size-3.5">
+      <DropdownMenuSubTrigger className="gap-3 [&>svg:last-child]:ml-0">
         <span className="grow">{name}</span>
         <span className="max-w-40 truncate text-muted-foreground">
           {chosen?.label}
         </span>
       </DropdownMenuSubTrigger>
-      <DropdownMenuSubContent data-density="compact" className="min-w-44">
+      <DropdownMenuSubContent className="min-w-44">
         <DropdownMenuRadioGroup
           aria-label={name}
           value={value}
           onValueChange={(v) => onChange(v as V)}
         >
           {choices.map((c) => (
-            <DropdownMenuRadioItem
-              key={c.value}
-              value={c.value}
-              className="h-7 py-0"
-            >
+            <DropdownMenuRadioItem key={c.value} value={c.value}>
               {c.provider && <ProviderLogo provider={c.provider} />}
               <span className="grow">{c.label}</span>
               {c.count !== undefined && (
@@ -137,11 +133,7 @@ export function AccountsViewMenu({
           <ListFilter />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent
-        align="end"
-        data-density="compact"
-        className="min-w-60"
-      >
+      <DropdownMenuContent align="end" className="min-w-60">
         {/* A list of one provider's accounts has nothing to choose between. */}
         {providers.length > 1 && (
           <Choose

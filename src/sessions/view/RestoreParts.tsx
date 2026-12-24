@@ -29,7 +29,7 @@ export function TurnMenu({
   roomy: boolean;
 }) {
   const { t } = useI18n();
-  const row = roomy ? "min-h-11" : "h-7 py-0";
+  const row = roomy ? "min-h-11" : undefined;
   return (
     // Not modal: the turn it is about is not hidden from assistive tech while it is open.
     <DropdownMenu modal={false}>

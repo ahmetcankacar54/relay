@@ -144,12 +144,11 @@ export function ExtensionPreference({
             id="extension-mode"
             value={setting.mode}
             options={modeOptions(t)}
-            className="w-52"
             disabled={disabled}
             onChange={(mode) => update({ ...setting, mode })}
           />
           {follows && (
-            <Button variant="outline" disabled={checking} onClick={() => void check()}>
+            <Button variant="outline" size="sm" disabled={checking} onClick={() => void check()}>
               {t("common.check")}
             </Button>
           )}
