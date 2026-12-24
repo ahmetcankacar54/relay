@@ -260,6 +260,215 @@ test("account lists: a switch nothing asks for shows under the pointer and to th
   expect(new URL(page.url()).hash).toBe("#/genel");
 });
 
+// --- What every page shares ----------------------------------------------------------------------
+
+/** Every page with the app's header, and Settings' sections: all but Sessions, which fills its window. */
+const FRAMED = [
+  "genel",
+  "hesaplar",
+  "gecis",
+  "planlama",
+  "kullanim",
+  "tokenlar",
+  "rozetler",
+  "proxy",
+  "ayarlar/genel",
+];
+
+for (const width of [720, 1000, 1451, 1920])
+  test(`every page: the title, the banners and the content start and end at the same place on every page at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "#/genel", "Overview");
+    const places: Record<string, string> = {};
+    for (const hash of FRAMED) {
+      await page.evaluate((to) => {
+        location.hash = `#/${to}`;
+      }, hash);
+      await expect(page.locator('main [data-slot="page-body"]')).toBeVisible();
+      places[hash] = await page.evaluate(() => {
+        const main = document.querySelector("main")!;
+        /** Where what is in `el` may start and end. */
+        const inside = (el: Element) => {
+          const { left, right } = el.getBoundingClientRect();
+          const { paddingLeft, paddingRight } = getComputedStyle(el);
+          return [
+            left + parseFloat(paddingLeft),
+            right - parseFloat(paddingRight),
+          ]
+            .map(Math.round)
+            .join("–");
+        };
+        const banner = main.querySelector('[data-slot="banners"] > *');
+        const { left, right } = (banner ?? main).getBoundingClientRect();
+        const found = [
+          inside(main.querySelector('[data-slot="toolbar"] > div')!),
+          inside(main.querySelector('[data-slot="page-body"]')!),
+          ...(banner ? [[left, right].map(Math.round).join("–")] : []),
+        ];
+        if (main.scrollWidth > main.clientWidth + 1) found.push("sideways");
+        return [...new Set(found)].join(", ");
+      });
+    }
+    // One start and one end for all of them; a page that scrolls may lose a scroll bar's width.
+    expect(
+      [...new Set(Object.values(places))],
+      JSON.stringify(places),
+    ).toHaveLength(1);
+  });
+
+test("every menu: 28 px rows of 13 px text, whatever page it is on, and it stays inside the window", async ({
+  page,
+}) => {
+  await open(page, "#/hesaplar", "Accounts", "&scenario=macos");
+  const menus: [string, string][] = [
+    ["hesaplar", '[data-slot="accounts-view"]'],
+    ["hesaplar", '[data-slot="list-row"] button[aria-haspopup="menu"]'],
+    ["kullanim", "#usage-account"],
+    ["gecis", "#history-transfer"],
+    ["gecis", "#switch-strategy"],
+    ["ayarlar/genel", "#language"],
+    ["ayarlar/genel", "ol button[aria-haspopup=menu]"],
+    ["ayarlar/oturumlar", "#sessions-default-access"],
+    ["ayarlar/bildirimler", "#notification-ready"],
+    ["ayarlar/bildirimler", "#remote-notify-kind"],
+  ];
+  for (const [hash, trigger] of menus) {
+    await page.evaluate((to) => {
+      location.hash = `#/${to}`;
+    }, hash);
+    await page.locator(trigger).first().click();
+    const menu = page.locator('[role="menu"], [role="listbox"]').last();
+    await expect(menu).toBeVisible();
+    expect(
+      inside(await settledBox(menu), { x: 0, y: 0, width: 1280, height: 800 }),
+      `${hash} ${trigger}`,
+    ).toBe(true);
+    const rows = await menu
+      .locator('[role^="menuitem"], [role="option"]')
+      .evaluateAll((items) =>
+        items.map((item) => ({
+          words: item.textContent,
+          height: Math.round(item.getBoundingClientRect().height),
+          font: getComputedStyle(item).fontSize,
+          // What an item says under its words (why it cannot be chosen) gives it a second line.
+          lines: item.querySelector(".grid") ? 2 : 1,
+        })),
+      );
+    expect(rows.length, `${hash} ${trigger}`).toBeGreaterThan(1);
+    for (const row of rows) {
+      expect(row.font, JSON.stringify(row)).toBe("13px");
+      if (row.lines === 1) expect(row.height, JSON.stringify(row)).toBe(28);
+    }
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+  }
+});
+
+test("the command palette opens on ⌘K on any page and does the same there: a page, a section of Settings, an account, a switch that asks first, a session", async ({
+  page,
+}) => {
+  // The few accounts of the sample, one of them linked and not in use.
+  await page.clock.setFixedTime(NOW);
+  await page.goto("/#/hesaplar");
+  await page.locator('[data-slot="risk-accept"]').click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const palette = page.locator('[data-slot="command-palette"]');
+  const input = page.locator('[data-slot="command-palette-input"]');
+  const items = palette.locator('[data-slot="command-palette-item"]');
+  const ask = async (words: string) => {
+    await page.keyboard.press("ControlOrMeta+k");
+    await expect(input).toBeFocused();
+    await input.fill(words);
+  };
+  const hash = () => new URL(page.url()).hash;
+
+  // ⌘F is the accounts' search, as it is the sessions' on their page.
+  await page.keyboard.press("ControlOrMeta+f");
+  const search = page.getByRole("searchbox", { name: "Search accounts" });
+  await expect(search).toBeFocused();
+  await ask("");
+  await expect(items.first()).toHaveText("New session");
+  await expect(palette.getByRole("option", { name: "Planning" })).toBeVisible();
+  await expectNothingCut(palette, "the palette on Accounts");
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+  // Esc gives the focus back to where it was.
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await expect(search).toBeFocused();
+
+  await ask("limit history");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Limit history" }),
+  ).toBeVisible();
+  await ask("phone");
+  await expect(items.first()).toHaveText("Phone access · Settings");
+  await page.keyboard.press("Enter");
+  expect(hash()).toBe("#/ayarlar/telefon");
+  // From a section to another: the name that had the focus does not open its section again.
+  await page.getByRole("tab", { name: "Sessions" }).click();
+  expect(hash()).toBe("#/ayarlar/oturumlar");
+  await ask("other tools");
+  await page.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(hash()).toBe("#/ayarlar/araclar");
+  await expect(page.getByRole("tab", { selected: true })).toHaveText(
+    "Other tools",
+  );
+
+  // An account opens its page; the switch to one asks first, with the focus in the question.
+  await ask("personal · backup");
+  const account = palette.locator('[data-command^="account:"]').first();
+  await expect(account).toHaveText("Personal · Backup");
+  await account.click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Personal · Backup" }),
+  ).toBeVisible();
+  await ask("switch to personal · backup");
+  await expect(items.first()).toHaveText("Switch to Personal · Backup");
+  await page.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+  const question = page.getByRole("dialog");
+  await expect(question).toContainText("Personal · Backup");
+  expect(
+    await question.evaluate((el) => el.contains(document.activeElement)),
+  ).toBe(true);
+  // ⌘K does nothing over a question.
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(palette).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(question).toHaveCount(0);
+
+  // A session opens on its page, and words are searched for in its list.
+  await ask("clean build");
+  await expect(items.first()).toHaveText("Clean build caches · relay");
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-slot="thread-header"]')).toContainText(
+    "Clean build caches",
+  );
+  expect(hash()).toBe("#/oturumlar");
+  await page.keyboard.press("ControlOrMeta+1");
+  await ask("release notes");
+  await items.last().click();
+  await expect(page.locator('[data-slot="thread-search"]')).toBeFocused();
+  await expect(page.locator('[data-slot="thread-search"]')).toHaveValue(
+    "release notes",
+  );
+  // There the page's own palette has the same pages, after its own commands.
+  await ask("");
+  await expect(palette.getByRole("option", { name: "Planning" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("ControlOrMeta+4");
+  await ask("new session");
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-slot="composer"] textarea')).toBeFocused();
+  await expect(page.locator('[data-slot="thread-header"]')).toHaveCount(0);
+});
+
 test("the risk consent dialog has no serious accessibility violations", async ({
   page,
 }) => {
@@ -3562,8 +3771,84 @@ test("sessions idle: with a session open and nothing running, the page draws no 
 });
 
 // ---------------------------------------------------------------------------------------------
-// Settings for sessions (B7): the Sessions group in General, the Codex and Antigravity rows in
-// Advanced → System, and the way there from the Sessions page.
+// Settings: its sections, one at a time beside their list. Those for sessions (B7) are Settings →
+// Sessions, the Codex and Antigravity rows in Advanced → System, and the way there from the Sessions page.
+
+/** Settings' sections: each one's name in the list, its address and the group it starts with. */
+const SECTIONS = [
+  ["General", "genel", "settings-general"],
+  ["Sessions", "oturumlar", "settings-sessions"],
+  ["Phone access", "telefon", "settings-phone"],
+  ["Notifications", "bildirimler", "settings-notifications"],
+  ["Keyboard shortcuts", "kisayollar", "settings-shortcuts"],
+  ["Other tools", "araclar", "settings-meters"],
+  ["Advanced", "gelismis", "settings-system"],
+] as const;
+
+for (const { width, colorScheme } of [
+  { width: 1280, colorScheme: "light" },
+  { width: 720, colorScheme: "dark" },
+] as const)
+  test.describe(`settings sections at ${width} px (${colorScheme})`, () => {
+    test.use({ viewport: { width, height: 800 }, colorScheme });
+
+    test(`settings sections: the list opens each on its own, by the pointer, the keys and its address, with nothing cut and nothing axe finds, at ${width} px`, async ({
+      page,
+    }) => {
+      await open(page, "#/ayarlar/genel", "Settings", "&scenario=macos");
+      const list = page.getByRole("tablist", { name: "Settings sections" });
+      await expect(list.getByRole("tab")).toHaveText(
+        SECTIONS.map(([name]) => name),
+      );
+      const panel = page.getByRole("tabpanel");
+      for (const [name, tab, group] of SECTIONS) {
+        await list.getByRole("tab", { name }).click();
+        expect(new URL(page.url()).hash).toBe(`#/ayarlar/${tab}`);
+        await expect(panel).toHaveCount(1);
+        // At its top, wherever the one before was scrolled to.
+        await expect
+          .poll(() => page.locator("main").evaluate((el) => el.scrollTop))
+          .toBe(0);
+        await expect(
+          panel.locator(`section[aria-labelledby="${group}"]`),
+        ).toBeVisible();
+        // The list stands beside the section, wherever that is scrolled to.
+        const [names, rows] = [
+          (await list.boundingBox())!,
+          (await panel.boundingBox())!,
+        ];
+        expect(names.x + names.width).toBeLessThanOrEqual(rows.x);
+        await page.locator("main").evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        await expect(list).toBeInViewport({ ratio: 1 });
+        await expectNothingCut(panel, name);
+        const serious = await seriousViolations(page);
+        expect(serious, `${name}: ${JSON.stringify(serious)}`).toEqual([]);
+        expect(
+          await page
+            .locator("main")
+            .evaluate((el) => el.scrollWidth > el.clientWidth + 1),
+        ).toBe(false);
+      }
+      // Up and Down go through the list, and its address opens a section from anywhere.
+      await page.keyboard.press("ArrowUp");
+      await expect(list.getByRole("tab", { selected: true })).toHaveText(
+        "Other tools",
+      );
+      expect(new URL(page.url()).hash).toBe("#/ayarlar/araclar");
+      await page.evaluate(() => {
+        location.hash = "#/ayarlar/bildirimler";
+      });
+      await expect(list.getByRole("tab", { selected: true })).toHaveText(
+        "Notifications",
+      );
+      await page.goBack();
+      await expect(list.getByRole("tab", { selected: true })).toHaveText(
+        "Other tools",
+      );
+    });
+  });
 
 /** Whether the page's own scroller (`<main>`) can be scrolled sideways. */
 async function mainScrollsSideways(page: Page) {
@@ -3588,30 +3873,24 @@ async function narrowest(target: Locator) {
 }
 
 for (const viewport of SIZES) {
-  test(`settings sessions: the Sessions group fits with nothing cut, its select's list fits in the window, and axe finds nothing at ${viewport.width} px`, async ({
+  test(`settings sessions: the section fits with nothing cut, its select's list fits in the window, and axe finds nothing at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
     // macOS, where keeping the Mac awake is offered.
-    await open(page, "#/ayarlar/genel", "Settings", "&scenario=macos");
+    await open(page, "#/ayarlar/oturumlar", "Settings", "&scenario=macos");
     const window = { x: 0, y: 0, ...viewport };
     const group = page.locator('section[aria-labelledby="settings-sessions"]');
-    await group.scrollIntoViewIfNeeded();
     await expect(group).toBeVisible();
     await expect(
       group.getByText("Keep this Mac awake while an agent works"),
     ).toBeVisible();
-    // Titles in notifications: on by default, as notifications were before the setting.
-    await expect(
-      group.getByText("Show session titles in notifications"),
-    ).toBeVisible();
-    await expect(page.locator("#sessions-notification-titles")).toHaveAttribute(
-      "aria-checked",
-      "true",
+    // Which events notify is chosen with every other notification; one line here says which do.
+    await expect(group.locator('[data-slot="sessions-notifying"]')).toHaveText(
+      "Approvals, Questions and Failed turns",
     );
     await expectNothingCut(group, "sessions group");
-    // The group never needs more width than the page has. (Settings → General as a whole can
-    // still scroll sideways at 390 px because of other groups: see the report.)
+    // The group never needs more width than the page has.
     const size = await narrowest(group);
     expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
     const serious = await seriousViolations(page);
@@ -3652,13 +3931,33 @@ for (const viewport of SIZES) {
     await expect(notes).toContainText(
       "Asks before every command and edit, reading included.",
     );
-    // A switch keeps the choice made in the select.
-    await page.locator("#sessions-notify-finished").click();
-    await expect(page.locator("#sessions-notify-finished")).toHaveAttribute(
+    // A switch keeps the choice made in the select, here and where the notifications are.
+    await page.locator("#sessions-keep-awake").click();
+    await expect(page.locator("#sessions-keep-awake")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(select).toHaveText("Ask first");
+    await group.getByRole("link", { name: "Notifications" }).click();
+    expect(new URL(page.url()).hash).toBe("#/ayarlar/bildirimler");
+    const events = page.locator(
+      'section[aria-labelledby="settings-session-notifications"]',
+    );
+    // Titles in notifications: on by default, as notifications were before the setting.
+    await expect(
+      events.locator("#sessions-notification-titles"),
+    ).toHaveAttribute("aria-checked", "true");
+    await events.locator("#sessions-notify-finished").click();
+    await expect(events.locator("#sessions-notify-finished")).toHaveAttribute(
       "aria-checked",
       "true",
     );
+    await expectNothingCut(events, "the sessions' notifications");
+    await page.getByRole("tab", { name: "Sessions" }).click();
     await expect(select).toHaveText("Ask first");
+    await expect(group.locator('[data-slot="sessions-notifying"]')).toHaveText(
+      "Approvals, Questions, Failed turns and Finished turns",
+    );
     expect(await pageScrollsSideways(page)).toBe(false);
   });
 
@@ -3786,13 +4085,12 @@ async function qrDrawn(qr: Locator) {
 }
 
 for (const viewport of SIZES) {
-  test(`settings phone: the Phone access group fits with nothing cut, its QR codes are drawn, every control is reached by Tab, and axe finds nothing at ${viewport.width} px`, async ({
+  test(`settings phone: the Phone access section fits with nothing cut, its QR codes are drawn, every control is reached by Tab, and axe finds nothing at ${viewport.width} px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
-    await open(page, "#/ayarlar/genel", "Settings");
+    await open(page, "#/ayarlar/telefon", "Settings");
     const group = page.locator('section[aria-labelledby="settings-phone"]');
-    await group.scrollIntoViewIfNeeded();
     await expect(group).toBeVisible();
     // Tailscale is read when the group is shown: checking, then the sample's ready name.
     await expect(group.locator('[data-slot="phone-checking"]')).toHaveCount(0);
@@ -3889,8 +4187,7 @@ for (const viewport of SIZES) {
     await remove.getByRole("button", { name: "Cancel" }).click();
     await expect(remove).toHaveCount(0);
     await expect(group.locator('[data-slot="phone-device"]')).toHaveCount(2);
-    // The group never needs more width than the page has (Settings → General as a whole is 2 px
-    // too wide at 390 px without this group too: see the report).
+    // The group never needs more width than the page has.
     expect(await pageScrollsSideways(page)).toBe(false);
     const after = await narrowest(group);
     expect(after.width, JSON.stringify(after)).toBeLessThanOrEqual(after.main);
@@ -3900,9 +4197,9 @@ for (const viewport of SIZES) {
     page,
   }) => {
     await page.setViewportSize(viewport);
-    await open(page, "#/ayarlar/genel", "Settings");
+    await open(page, "#/ayarlar/bildirimler", "Settings");
     const group = page.locator(
-      'section[aria-labelledby="settings-notifications"]',
+      'section[aria-labelledby="settings-remote-notify"]',
     );
     const sessions = group.locator('[data-slot="remote-notify-sessions"]');
     const titles = group.locator('[data-slot="remote-notify-titles"]');
@@ -3962,18 +4259,7 @@ for (const viewport of SIZES) {
     await expectNothingCut(group, "notifications group");
     const size = await narrowest(group);
     expect(size.width, JSON.stringify(size)).toBeLessThanOrEqual(size.main);
-    // The group itself. (Scrolled here, the Shortcuts group below it is in view, and axe then
-    // finds its two shortcut buttons, whose names do not hold the keys they show: see the report.)
-    const { violations } = await new AxeBuilder({ page })
-      .include('section[aria-labelledby="settings-notifications"]')
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
-      .analyze();
-    const serious = violations
-      .filter((v) => v.impact === "serious" || v.impact === "critical")
-      .map((v) => ({
-        rule: v.id,
-        targets: v.nodes.map((n) => n.target.join(" ")),
-      }));
+    const serious = await seriousViolations(page);
     expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
     // Every session event off again: the list goes.
     await approval.uncheck();
@@ -3981,7 +4267,7 @@ for (const viewport of SIZES) {
   });
 }
 
-test("sessions settings: Session settings… at the list's foot opens Settings → General at its Sessions group", async ({
+test("sessions settings: Session settings… at the list's foot opens Settings → Sessions", async ({
   page,
 }) => {
   await open(page, "#/oturumlar", "Sessions");
@@ -3989,9 +4275,13 @@ test("sessions settings: Session settings… at the list's foot opens Settings �
   await expect(
     page.getByRole("heading", { level: 1, name: "Settings", exact: true }),
   ).toBeVisible();
-  expect(new URL(page.url()).hash).toBe("#/ayarlar/genel");
-  const group = page.locator('section[aria-labelledby="settings-sessions"]');
-  await expect(group).toBeInViewport();
+  expect(new URL(page.url()).hash).toBe("#/ayarlar/oturumlar");
+  await expect(
+    page.locator('section[aria-labelledby="settings-sessions"]'),
+  ).toBeInViewport();
+  await expect(page.getByRole("tab", { selected: true })).toHaveText(
+    "Sessions",
+  );
 });
 
 test("sessions settings: a new session starts in Can edit as before, and in the mode chosen in Settings once one is", async ({
@@ -4828,7 +5118,7 @@ for (const viewport of SIZES) {
     page,
   }) => {
     await page.setViewportSize(viewport);
-    await open(page, "#/ayarlar/genel", "Settings");
+    await open(page, "#/ayarlar/oturumlar", "Settings");
     const group = page.locator('section[aria-labelledby="settings-sessions"]');
     const choose = group.locator('[data-slot="worktree-folder-choose"]');
     await choose.scrollIntoViewIfNeeded();
