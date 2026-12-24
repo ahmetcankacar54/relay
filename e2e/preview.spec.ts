@@ -4559,6 +4559,34 @@ test.describe("phone page", () => {
     await expectPhoneSurface(page, root, "a scheduled continuation");
   });
 
+  test("phone page: a session row's menu, opened with a long press, keeps the page's type and fits a finger", async ({
+    page,
+  }) => {
+    await openPhone(page);
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+    const drawer = page.locator(
+      '[data-slot="sheet-content"][data-side="left"]',
+    );
+    // Chrome on a phone sends `contextmenu` for a long press.
+    await drawer
+      .locator('[data-slot="thread-row"]')
+      .first()
+      .dispatchEvent("contextmenu", { clientX: 120, clientY: 200 });
+    const menu = page.locator('[data-slot="thread-row-menu"]');
+    await expect(menu).toBeVisible();
+    const { width, height } = PHONE_SIZES[0];
+    expect(inside(await settledBox(menu), { x: 0, y: 0, width, height })).toBe(
+      true,
+    );
+    await expectPhoneSurface(page, menu, "a row's menu");
+    const type = await menu
+      .getByRole("menuitem")
+      .evaluateAll((items) => [
+        ...new Set(items.map((item) => getComputedStyle(item).fontSize)),
+      ]);
+    expect(type).toEqual(["16px"]);
+  });
+
   test("phone page: a phone gets no adding or removing of projects, no folder picker, no continuing a session started elsewhere and no settings", async ({
     page,
   }) => {
