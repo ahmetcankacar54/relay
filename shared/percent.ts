@@ -8,16 +8,28 @@ import { tFor } from "./i18n/translate";
  */
 
 const percentFormats = new Map<Locale, Intl.NumberFormat>();
-/** A rounded percentage in the language's style: `%45` in Turkish, `45%` in English, `45 %` in German; `—` when unknown. */
-export function formatPercent(value: number | undefined, language: Locale) {
-  if (value === undefined || !Number.isFinite(value)) return "—";
+function percentFormat(language: Locale) {
   let f = percentFormats.get(language);
   if (!f) {
     f = new Intl.NumberFormat(FORMAT_LOCALE[language], { style: "percent", maximumFractionDigits: 0, useGrouping: false });
     percentFormats.set(language, f);
   }
-  return f.format(Math.round(value) / 100);
+  return f;
 }
+/** A rounded percentage in the language's style: `%45` in Turkish, `45%` in English, `45 %` in German; `—` when unknown. */
+export function formatPercent(value: number | undefined, language: Locale) {
+  if (value === undefined || !Number.isFinite(value)) return "—";
+  return percentFormat(language).format(Math.round(value) / 100);
+}
+
+/**
+ * `formatPercent` in the language's order, its digits apart from its sign, for a figure drawn large
+ * with a quieter sign.
+ */
+export const percentParts = (value: number, language: Locale): { digits: boolean; text: string }[] =>
+  percentFormat(language)
+    .formatToParts(Math.round(value) / 100)
+    .map((part) => ({ digits: part.type === "integer", text: part.value }));
 
 /**
  * The percent used of a window for display: rounded down so only a full window reads 100 (99.9 shows

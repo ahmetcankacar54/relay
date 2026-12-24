@@ -1533,7 +1533,8 @@ export const previewApi: RelayAPI = {
   disarmAutoCapture: async () => {},
   chooseAutoCaptureOrg: desktopOnly,
   recoverDesktop: desktopOnly,
-  panelSnapshot: async () => structuredClone(state),
+  // The meters come with it, as the app's does (crates/relay-app/src/ipc/snapshots.rs).
+  panelSnapshot: async () => structuredClone({ ...state, meters: previewMeters(state.settings) }),
   usageStatistics: async ({ range, accountId }) =>
     buildStatisticsView({
       rollups: foldSamples(previewSamples(), Date.now()),

@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fullestByPeriod, limitHeadline, modelOnlyUsage } from "../shared/quota-windows";
+import { fullestByPeriod, limitHeadline, modelOnlyUsage, poolHeadlines } from "../shared/quota-windows";
 import { overviewAccounts, usageRowLabel, usageWindowRows } from "../src/data/selectors";
 import { panelRowLine, panelRowState, ringState } from "../src/lib/account-row";
-import type { Account, AccountUsage } from "../shared/types";
+import type { Account, AccountUsage, UsageWindow } from "../shared/types";
 import { testT } from "./i18n";
 
 const NOW = Date.parse("2026-11-19T15:00:00Z");
@@ -52,6 +52,32 @@ test("a Claude account's figure is the fuller of its five hours and its week, a 
   assert.equal(limitHeadline({ ...claude, sevenDay: { usedPercent: 31, resetsAt: at(3 * 1440) } }, NOW)?.key, "five_hour");
   assert.equal(limitHeadline({ ...claude, sevenDay: { usedPercent: 99, resetsAt: at(-5) } }, NOW)?.key, "five_hour");
   assert.equal(limitHeadline(undefined, NOW), undefined);
+});
+
+test("two used-up windows show the one that opens last, since nothing goes through before it", () => {
+  const key = (fiveHour: UsageWindow, sevenDay: UsageWindow) => limitHeadline({ ...claude, fiveHour, sevenDay }, NOW)?.key;
+  const full = (resetsAt?: string): UsageWindow => ({ usedPercent: 100, ...(resetsAt ? { resetsAt } : {}) });
+  const [soon, late] = [at(60), at(3 * 1440)];
+  assert.equal(key(full(soon), full(late)), "seven_day");
+  // The week about to reset, the five hours later: the five hours then.
+  assert.equal(key(full(at(240)), full(soon)), "five_hour");
+  // One that does not say when it opens cannot be counted on to open first.
+  assert.equal(key(full(soon), full()), "seven_day");
+  assert.equal(key(full(), full()), "five_hour");
+  // One of the two used up: that one, however soon it opens.
+  assert.equal(key(full(soon), { usedPercent: 99, resetsAt: late }), "five_hour");
+});
+
+test("a pool's figure is its own window that counts, and the fullest pool leads", () => {
+  const pool = (label: string, period: "five_hour" | "seven_day", usedPercent: number, minutes: number) => ({ key: `antigravity_${label}_${period}`, label, period, usedPercent, resetsAt: at(minutes) });
+  const heads = (...modelWindows: ReturnType<typeof pool>[]) => poolHeadlines({ modelWindows }, NOW).map((h) => h.key);
+  // Gemini is spent twice over: its week decides, not the five hours that open sooner.
+  const both = [pool("Gemini", "five_hour", 100, 30), pool("Gemini", "seven_day", 100, 2000), pool("Other", "five_hour", 40, 100)];
+  assert.deepEqual(heads(...both), ["antigravity_Gemini_seven_day", "antigravity_Other_five_hour"]);
+  assert.equal(limitHeadline({ modelWindows: both }, NOW)?.key, "antigravity_Gemini_seven_day");
+  // Two spent pools: the one that opens first, since either lets work go on.
+  assert.deepEqual(heads(pool("Gemini", "seven_day", 100, 2000), pool("Other", "five_hour", 100, 100)), ["antigravity_Other_five_hour", "antigravity_Gemini_seven_day"]);
+  assert.deepEqual(poolHeadlines(undefined, NOW), []);
 });
 
 test("Antigravity's limits list its models only, and it has no five-hour period to be open", () => {

@@ -1,5 +1,6 @@
 import { cva } from "class-variance-authority";
 import type { ReactNode } from "react";
+import { StepButton } from "@/components/StepButton";
 import { Button } from "@/components/ui/button";
 import { Private } from "@/components/Private";
 import { Trans, useI18n, type MessageId, type T } from "@/data/i18n";
@@ -37,11 +38,14 @@ export function AntigravityAction({
   account,
   onAsk,
   primary,
+  quiet = "outline",
 }: {
   account: Account;
   onAsk: (ask: AntigravityAsk) => void;
   /** The suggested move (the account in use is full): the filled button. */
   primary?: boolean;
+  /** How the button looks otherwise (`StepButton`): `soft` on a page without cards. */
+  quiet?: "soft" | "outline";
 }) {
   const relay = useRelay();
   const { t } = useI18n();
@@ -49,32 +53,25 @@ export function AntigravityAction({
   const state = antigravityAccountState(app, account.id);
   if (state !== "saved" && state !== "unsaved") return null;
   const busy = !!app?.busy || !!relay.busy;
-  // A list column is narrower than a long label in some languages: as a block the button truncates its
-  // label with an ellipsis, and the title says it whole.
   return state === "saved" ? (
-    <Button
-      size="xs"
-      className="block min-w-0 max-w-full truncate leading-6"
+    <StepButton
+      words={t("common.switch")}
+      name={t("antigravityAccount.moveAntigravityTo", { accountName: account.name })}
       title={t("common.switch")}
-      variant={primary ? "default" : "outline"}
+      strong={primary}
+      quiet={quiet}
       disabled={busy}
-      aria-label={t("antigravityAccount.moveAntigravityTo", { accountName: account.name })}
       onClick={() => onAsk({ accountId: account.id, step: "switch" })}
-    >
-      {t("common.switch")}
-    </Button>
+    />
   ) : (
-    <Button
-      size="xs"
-      className="block min-w-0 max-w-full truncate leading-6"
+    <StepButton
+      words={t("common.saveSignIn")}
+      name={t("antigravityAccount.saveSAntigravitySignIn", { accountName: account.name })}
       title={t("common.saveSignIn")}
-      variant="outline"
+      quiet={quiet}
       disabled={busy}
-      aria-label={t("antigravityAccount.saveSAntigravitySignIn", { accountName: account.name })}
       onClick={() => onAsk({ accountId: account.id, step: "save" })}
-    >
-      {t("common.saveSignIn")}
-    </Button>
+    />
   );
 }
 

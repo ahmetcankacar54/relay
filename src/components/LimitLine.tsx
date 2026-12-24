@@ -137,22 +137,6 @@ export function LimitLine({
   );
 }
 
-/**
- * A list cell for a limit with no reading: a dash where the percentage goes and an empty track, so the
- * row lines up with the rows that have one.
- */
-export function NoLimitLine({ label, size = "sm", title }: { label?: string; size?: "sm" | "md"; title?: string }) {
-  return (
-    <div data-slot="limit-line" data-empty="" className="grid min-w-0 gap-1" title={title}>
-      <div className={head({ size })}>
-        {label && <span className="min-w-0 truncate text-muted-foreground">{label}</span>}
-        <span className="ms-auto text-muted-foreground">—</span>
-      </div>
-      <div className={cn(track({ size }), "bg-track/50")} aria-hidden="true" />
-    </div>
-  );
-}
-
 /** A bare bar for a row (no label): the account's binding limit at a glance. */
 export function MiniMeter({ usedPercent, label, title }: { usedPercent: number | undefined; label: string; title?: string }) {
   const used = usedPercent === undefined ? 0 : Math.min(100, Math.max(0, usedPercent));

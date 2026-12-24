@@ -524,7 +524,7 @@
 {"fn":"formatRich","args":["en","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["en","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["en","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["en","accountsTable.save",{}]}
+{"fn":"formatRich","args":["en","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["en","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["en","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["en","add.conversationS",{"count":2}]}
@@ -885,7 +885,7 @@
 {"fn":"formatRich","args":["tr","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["tr","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["tr","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["tr","accountsTable.save",{}]}
+{"fn":"formatRich","args":["tr","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["tr","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["tr","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["tr","add.conversationS",{"count":2}]}
@@ -1246,7 +1246,7 @@
 {"fn":"formatRich","args":["de","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["de","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["de","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["de","accountsTable.save",{}]}
+{"fn":"formatRich","args":["de","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["de","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["de","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["de","add.conversationS",{"count":2}]}
@@ -1607,7 +1607,7 @@
 {"fn":"formatRich","args":["fr","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["fr","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["fr","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["fr","accountsTable.save",{}]}
+{"fn":"formatRich","args":["fr","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["fr","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["fr","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["fr","add.conversationS",{"count":2}]}
@@ -1968,7 +1968,7 @@
 {"fn":"formatRich","args":["es","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["es","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["es","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["es","accountsTable.save",{}]}
+{"fn":"formatRich","args":["es","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["es","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["es","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["es","add.conversationS",{"count":2}]}
@@ -2329,7 +2329,7 @@
 {"fn":"formatRich","args":["pt-BR","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["pt-BR","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["pt-BR","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["pt-BR","accountsTable.save",{}]}
+{"fn":"formatRich","args":["pt-BR","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["pt-BR","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["pt-BR","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["pt-BR","add.conversationS",{"count":2}]}
@@ -2690,7 +2690,7 @@
 {"fn":"formatRich","args":["it","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["it","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["it","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["it","accountsTable.save",{}]}
+{"fn":"formatRich","args":["it","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["it","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["it","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["it","add.conversationS",{"count":2}]}
@@ -3051,7 +3051,7 @@
 {"fn":"formatRich","args":["ja","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["ja","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["ja","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["ja","accountsTable.save",{}]}
+{"fn":"formatRich","args":["ja","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["ja","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["ja","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["ja","add.conversationS",{"count":2}]}
@@ -3412,7 +3412,7 @@
 {"fn":"formatRich","args":["ko","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["ko","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["ko","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["ko","accountsTable.save",{}]}
+{"fn":"formatRich","args":["ko","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["ko","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["ko","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["ko","add.conversationS",{"count":2}]}
@@ -3773,7 +3773,7 @@
 {"fn":"formatRich","args":["zh-Hans","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["zh-Hans","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["zh-Hans","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["zh-Hans","accountsTable.save",{}]}
+{"fn":"formatRich","args":["zh-Hans","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["zh-Hans","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["zh-Hans","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["zh-Hans","add.conversationS",{"count":2}]}
@@ -4134,7 +4134,7 @@
 {"fn":"formatRich","args":["zh-Hant","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["zh-Hant","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["zh-Hant","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["zh-Hant","accountsTable.save",{}]}
+{"fn":"formatRich","args":["zh-Hant","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["zh-Hant","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["zh-Hant","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["zh-Hant","add.conversationS",{"count":2}]}
@@ -4495,7 +4495,7 @@
 {"fn":"formatRich","args":["ru","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["ru","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["ru","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["ru","accountsTable.save",{}]}
+{"fn":"formatRich","args":["ru","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["ru","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["ru","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["ru","add.conversationS",{"count":2}]}
@@ -4856,7 +4856,7 @@
 {"fn":"formatRich","args":["uk","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["uk","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["uk","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["uk","accountsTable.save",{}]}
+{"fn":"formatRich","args":["uk","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["uk","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["uk","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["uk","add.conversationS",{"count":2}]}
@@ -5217,7 +5217,7 @@
 {"fn":"formatRich","args":["pl","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["pl","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["pl","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["pl","accountsTable.save",{}]}
+{"fn":"formatRich","args":["pl","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["pl","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["pl","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["pl","add.conversationS",{"count":2}]}
@@ -5578,7 +5578,7 @@
 {"fn":"formatRich","args":["nl","accounts.accounts",{"accountsLength":1}]}
 {"fn":"formatRich","args":["nl","accounts.accounts",{"accountsLength":2}]}
 {"fn":"formatRich","args":["nl","accounts.noAccountsAreSavedYetAdd",{}]}
-{"fn":"formatRich","args":["nl","accountsTable.save",{}]}
+{"fn":"formatRich","args":["nl","accountsTable.renew",{}]}
 {"fn":"formatRich","args":["nl","add.conversationS",{"count":0}]}
 {"fn":"formatRich","args":["nl","add.conversationS",{"count":1}]}
 {"fn":"formatRich","args":["nl","add.conversationS",{"count":2}]}

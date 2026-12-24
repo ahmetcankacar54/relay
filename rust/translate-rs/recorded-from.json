@@ -3,97 +3,97 @@
   "files": 1,
   "fingerprint": "17e261e5dd74c5c4",
   "coverage": {
-    "lines": 41576,
-    "reached": 41542,
+    "lines": 52571,
+    "reached": 52537,
     "files": [
       {
         "file": "shared/i18n/catalogs/de.ts",
-        "lines": 2762,
-        "reached": 2762,
+        "lines": 3495,
+        "reached": 3495,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/en.ts",
-        "lines": 2759,
-        "reached": 2759,
+        "lines": 3492,
+        "reached": 3492,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/es.ts",
-        "lines": 2760,
-        "reached": 2760,
+        "lines": 3493,
+        "reached": 3493,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/fr.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/it.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/ja.ts",
-        "lines": 2759,
-        "reached": 2759,
+        "lines": 3492,
+        "reached": 3492,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/ko.ts",
-        "lines": 2758,
-        "reached": 2758,
+        "lines": 3491,
+        "reached": 3491,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/nl.ts",
-        "lines": 2760,
-        "reached": 2760,
+        "lines": 3493,
+        "reached": 3493,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/pl.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/pt-BR.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/ru.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/tr.ts",
-        "lines": 2754,
-        "reached": 2754,
+        "lines": 3487,
+        "reached": 3487,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/uk.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/zh-Hans.ts",
-        "lines": 2760,
-        "reached": 2760,
+        "lines": 3493,
+        "reached": 3493,
         "missed": ""
       },
       {
         "file": "shared/i18n/catalogs/zh-Hant.ts",
-        "lines": 2761,
-        "reached": 2761,
+        "lines": 3494,
+        "reached": 3494,
         "missed": ""
       },
       {

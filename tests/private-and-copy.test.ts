@@ -71,11 +71,11 @@ test("turned off in Settings, details show plainly", async () => {
 
 test("the places that show an account's e-mail blur it", () => {
   const read = (path: string) => fs.readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
-  // The accounts list and the Overview's card show no e-mail any more; the account page does.
+  // The account lists show no e-mail at rest; an account's details and its page do.
   for (const [path, pattern] of [
     ["pages/accounts/account-detail/Body.tsx", /<Private>\{a\.desktop\?\.email \?\? a\.auth\?\.email\}<\/Private>/],
     ["pages/accounts/account-detail/Body.tsx", /<Private>\{a\.auth\.orgName\}<\/Private>/],
-    ["pages/proxy/PoolCard.tsx", /<Private>\{account\.email\}<\/Private>/],
+    ["features/AccountDetails.tsx", /<Private>\{identity\}<\/Private>/],
     ["app/ConnectionPanels.tsx", /<Private>\{flowAccount\.auth\.email\}<\/Private>/],
   ] as const)
     assert.match(read(path), pattern, path);

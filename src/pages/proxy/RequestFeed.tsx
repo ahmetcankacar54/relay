@@ -2,7 +2,6 @@ import { ArrowRight } from "lucide-react";
 import { PageSection } from "@/components/PageSection";
 import { Note } from "@/components/SettingRow";
 import { StatusDot } from "@/components/StatusDot";
-import { Card } from "@/components/ui/card";
 import { useI18n, type T } from "@/data/i18n";
 import { agoLabel, classShareLine, pickLine, requestDetail } from "@/lib/proxy-ui";
 import type { ProxyRequestLog, ProxyStatus } from "../../../shared/types";
@@ -35,16 +34,16 @@ export function RequestFeed({ status }: { status: ProxyStatus }) {
       title={t("requestFeed.recentRequests")}
       info={t("requestFeed.whenALimitIsHitThe")}
     >
-      <Card padded>
-        <dl className="grid grid-cols-3 gap-2 pb-2">
+      <div data-density="reading">
+        <dl className="grid grid-cols-3 gap-4 pt-1 pb-3">
           {[
             [t("requestFeed.requests"), status.stats.totalRequests.toLocaleString(locale)],
             [t("requestFeed.now"), status.stats.activeRequests.toLocaleString(locale)],
             [t("common.cache"), t("requestFeed.msg", { ratio })],
           ].map(([label, value]) => (
-            <div key={label} className="grid gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5">
-              <dt className="text-2xs text-muted-foreground">{label}</dt>
-              <dd className="font-display text-sm font-semibold tabular-nums">{value}</dd>
+            <div key={label} className="grid">
+              <dt className="text-xs text-muted-foreground">{label}</dt>
+              <dd className="order-first text-xl font-medium tracking-[-0.02em] tabular-nums">{value}</dd>
             </div>
           ))}
         </dl>
@@ -125,7 +124,7 @@ export function RequestFeed({ status }: { status: ProxyStatus }) {
               : t("requestFeed.theGatewayIsOffRequestsShow")}
           </Note>
         )}
-      </Card>
+      </div>
     </PageSection>
   );
 }

@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Accounts } from "../src/pages/Accounts";
-import { AccountsTable, rowActions } from "../src/pages/accounts/AccountsTable";
+import { AccountsTable } from "../src/pages/accounts/AccountsTable";
+import { AccountsFilterLine } from "../src/pages/accounts/AccountsViewMenu";
+import { rowActions } from "../src/features/AccountActions";
 import { AccountDetailBody } from "../src/pages/accounts/account-detail/Body";
 import { AddAccountFlow } from "../src/pages/accounts/AddAccountDialog";
 import { suggestAccountName } from "../src/pages/accounts/AddAccountProviders";
@@ -19,6 +21,7 @@ import { accountHealth, usageSignInStatus } from "../src/lib/account-health";
 import { overviewAccounts } from "../src/data/selectors";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
+import { drawnGroups, drawnLines, lineOf } from "./account-lines";
 import { i18nValue, testT } from "./i18n";
 import { DEFAULT_SETTINGS, type Account, type AccountUsage, type DetectedProviderSession, type Snapshot } from "../shared/types";
 import { acknowledgeRisks } from "../shared/feature-risk";
@@ -158,37 +161,30 @@ test("only Claude accounts are switched to in the Claude app; the others have no
   assert.ok(keys({ ...claude, id: "c2" }).includes("switch"));
 });
 
-/** A status label's tone, title and words. */
-const statusOf = (html: string) =>
-  /data-slot="status-label" data-tone="(\w+)" title="([^"]*)"[^>]*><span[^>]*><\/span><span[^>]*>([^<]*)<\/span>/.exec(html)?.slice(1);
-/** The list's rows, in order. */
-const listRows = (html: string) => html.split('data-slot="list-row"').slice(1);
-
-test("the list groups every account under its provider and shows Codex and Antigravity as gateway accounts", () => {
+test("the list says whose accounts they are once, and asks nothing of Codex or Antigravity for the Claude app", () => {
   const html = render(relayFor(), createElement(AccountsTable, { accounts, open() {}, link() {} }));
-  // Each provider's rows sit under its logo, short name and count; the legacy account has no provider field and reads as Claude.
-  const groups = [...html.matchAll(/data-slot="list-group" data-provider="(\w+)"[^>]*><svg[^>]*data-provider="(\w+)"[\s\S]*?<\/svg>(\w+)<span[^>]*>(\d+)<\/span>/g)].map((m) => m.slice(1));
-  assert.deepEqual(groups, [
-    ["claude", "claude", "Claude", "2"],
-    ["codex", "codex", "Codex", "1"],
-    ["antigravity", "antigravity", "Antigravity", "1"],
-  ]);
-  assert.match(
-    html,
-    /data-slot="list-group" data-provider="claude"[\s\S]*?data-account="cl"[\s\S]*?data-account="lg"[\s\S]*?data-slot="list-group" data-provider="codex"[\s\S]*?data-account="cx"[\s\S]*?data-slot="list-group" data-provider="antigravity"[\s\S]*?data-account="ag"/,
+  // The legacy account has no provider field and reads as Claude.
+  assert.deepEqual(
+    drawnGroups(html).map((g) => [g.provider, g.name, g.names]),
+    [
+      ["claude", "Claude", ["Kişisel · Max", "Eski hesap"]],
+      ["codex", "Codex", ["OpenAI · Codex"]],
+      ["antigravity", "Antigravity", ["Google · Antigravity"]],
+    ],
   );
-  // Not one non-Claude row asks for the Claude app; the legacy Claude profile does.
-  const rows = listRows(html);
-  for (const row of rows.filter((r) => /OpenAI · Codex|Google · Antigravity/.test(r)))
-    assert.doesNotMatch(row, /Uygulama girişi yok|Claude uygulaması girişi/);
-  assert.match(rows.find((r) => r.includes('data-account="lg"')) ?? "", />Uygulama girişi yok<\/span>/);
+  for (const provider of ["claude", "codex", "antigravity"])
+    assert.match(html, new RegExp(`data-slot="list-group" data-provider="${provider}"[^>]*><svg[^>]*data-provider="${provider}"`));
+  // Not one non-Claude line asks for the Claude app; the legacy Claude profile does.
+  for (const name of ["OpenAI · Codex", "Google · Antigravity"]) assert.doesNotMatch(lineOf(html, name).html, /Uygulama girişi yok|Claude uygulaması/);
+  assert.equal(lineOf(html, "Eski hesap").words, "Uygulama girişi yok");
   // A gateway account without a sign-in says so, quietly; the gateway cannot use it.
   const signed = render(relayFor({}, [signedOut]), createElement(AccountsTable, { accounts: [signedOut], open() {}, link() {} }));
-  assert.deepEqual(statusOf(signed), ["off", "Giriş yok", "Giriş yok"]);
+  const [line] = drawnLines(signed);
+  assert.deepEqual([line.words, line.wordsTone, line.step], ["Giriş yok", undefined, undefined]);
   assert.doesNotMatch(signed, /Claude uygulaması/);
 });
 
-test("an account the gateway is serving says so in its status", () => {
+test("an account the gateway is serving says it is in use", () => {
   const fresh = (id: string): AccountUsage => ({ ...ready(id), checkedAt: new Date(Date.now() - 60_000).toISOString() });
   const relay = relayFor({
     desktop: {
@@ -197,34 +193,29 @@ test("an account the gateway is serving says so in its status", () => {
     } as never,
     data: { settings: DEFAULT_SETTINGS, usage: { cx: fresh("cx"), ag: fresh("ag") }, accounts, authFlows: [], diagnostics: { platform: "linux" } } as unknown as Snapshot,
   });
-  const [served, pooled] = listRows(render(relay, createElement(AccountsTable, { accounts: [codex, antigravity], open() {}, link() {} }), "en"));
-  assert.deepEqual(statusOf(served), ["ok", "In use", "In use"]);
-  assert.deepEqual(statusOf(pooled), ["ok", "Ready", "Ready"]);
+  const [served, pooled] = drawnLines(render(relay, createElement(AccountsTable, { accounts: [codex, antigravity], open() {}, link() {} }), "en"));
+  assert.equal(served.state, "In use");
+  assert.equal(pooled.state, undefined);
 });
 
-test("the Accounts page offers a provider filter with counts once more than one provider is used", () => {
+test("the Accounts page keeps its search and its View menu in the header, once there are accounts", () => {
   const html = render(relayFor(), createElement(Accounts));
-  const group = /data-slot="provider-filter"[\s\S]*?<\/div>/.exec(html)?.[0] ?? "";
-  const items = [...group.matchAll(/<button[^>]*data-state="(on|off)"[^>]*>([\s\S]*?)<\/button>/g)].map(
-    (m) => [m[1], m[2].replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, " ").trim().replace(/\s+/g, " ")],
-  );
-  // The short names, each with its logo and its count.
-  assert.deepEqual(items, [
-    ["on", "Tümü 4"],
-    ["off", "Claude 2"],
-    ["off", "Codex 1"],
-    ["off", "Antigravity 1"],
-  ]);
-  for (const provider of ["claude", "codex", "antigravity"])
-    assert.match(group, new RegExp(`<svg[^>]*data-provider="${provider}"`));
-  assert.match(html, /aria-label="Sağlayıcıya göre filtrele"/);
-  // A list of Claude accounts only has nothing to filter by provider.
-  const claudeOnly = render(relayFor({}, [claude]), createElement(Accounts));
-  assert.doesNotMatch(claudeOnly, /data-slot="provider-filter"/);
-  // Every account shows with its provider while All is chosen.
-  for (const name of ["Kişisel · Max", "Eski hesap", "OpenAI · Codex", "Google · Antigravity"]) assert.match(html, new RegExp(name));
-  const english = render(relayFor(), createElement(Accounts), "en");
-  assert.match(english, />All<span[^>]*>4<\/span>/);
+  assert.match(html, /<button[^>]*data-slot="accounts-view"[^>]*aria-label="Görünüm"/);
+  // Not narrowed: no line above the list, and the button is not marked.
+  assert.doesNotMatch(html, /data-slot="accounts-filter-line"|data-slot="accounts-view"[^>]*data-active/);
+  // Every account shows.
+  assert.deepEqual(drawnLines(html).map((l) => l.name), ["Kişisel · Max", "Eski hesap", "OpenAI · Codex", "Google · Antigravity"]);
+  const none = render(relayFor({}, []), createElement(Accounts));
+  assert.doesNotMatch(none, /data-slot="accounts-view"|type="search"/);
+});
+
+test("a narrowed list says to what above it, by the names the menu uses", () => {
+  const line = (provider: "all" | "codex", filter: "all" | "work", language: "tr" | "en" = "tr") =>
+    render(relayFor(), createElement(AccountsFilterLine, { provider, filter, onClear() {} }), language);
+  assert.equal(line("all", "all"), "");
+  assert.match(line("codex", "all"), /<span[^>]*>Codex<\/span>/);
+  assert.match(line("codex", "work"), /<span[^>]*>Codex · Şirket<\/span>/);
+  assert.match(line("all", "work", "en"), /<span[^>]*>Work<\/span><button[^>]*aria-label="[^"]+"/);
 });
 
 test("a Codex account's page shows its provider, its sign-in and the gateway, not the Claude app", () => {

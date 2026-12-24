@@ -1,10 +1,12 @@
 import { LimitLine, countdown } from "@/components/LimitLine";
+import { DetailsCard, useDetailsCard } from "@/components/DetailsCard";
 import { MeterLogo } from "@/components/MeterLogo";
-import { PageSection } from "@/components/PageSection";
+import { QuietSection } from "@/components/QuietSection";
 import { useI18n, type T } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
-import { formatPercent } from "@/lib/meter";
+import { formatPercent, meterTone } from "@/lib/meter";
 import { formatRelative } from "@/lib/time";
+import { cn } from "@/lib/utils";
 import { FORMAT_LOCALE, type Locale } from "../../../shared/i18n/locales";
 import {
   METER_NAMES,
@@ -93,80 +95,85 @@ export function meterOriginText(
     : t("limitLine.source", { source });
 }
 
-function MeterRow({ reading, now }: { reading: MeterReading; now: number }) {
+/** Every limit of a tool with its amount and reset, and where the figures came from. */
+export function MeterDetails({ reading, now }: { reading: MeterReading; now: number }) {
   const { t, language } = useI18n();
   const origin = meterOriginText(reading, now, t, language);
-  const issue = meterIssueText(reading, t);
   const windows = reading.windows.filter((w) => w.usedPercent !== undefined);
   return (
-    <div
-      data-slot="meter-row"
-      data-meter={reading.provider}
-      className="grid gap-2 px-4 py-3"
-    >
-      <div className="flex min-w-0 items-center gap-1.5 text-sm" title={origin}>
+    <div data-slot="meter-details" className="grid gap-3 text-xs">
+      <p className="flex min-w-0 items-center gap-1.5 font-semibold">
         <MeterLogo provider={reading.provider} />
-        <span className="font-medium">{METER_NAMES[reading.provider]}</span>
-        {reading.label && (
-          <span className="truncate text-muted-foreground">
-            · {reading.label}
-          </span>
-        )}
-      </div>
-      {issue && (
-        <p
-          data-slot="meter-issue"
-          data-issue={reading.error?.issue}
-          className="text-xs text-warn-foreground"
-        >
-          {issue}
-        </p>
-      )}
-      {windows.length > 0 ? (
-        <div className="grid gap-x-6 gap-y-2 @lg:grid-cols-2 @3xl:grid-cols-3">
-          {windows.map((w) => {
-            const label = t(WINDOW_NAMES[w.name]);
-            const used = amount(w, t, language);
-            const reset = countdown(w.resetsAt, now, t);
-            const figure = [
-              label,
-              used,
-              reset
-                ? `${formatPercent(w.usedPercent, language)} · ${reset}`
-                : formatPercent(w.usedPercent, language),
-            ]
-              .filter(Boolean)
-              .join(" ");
-            return (
-              <LimitLine
-                key={w.name}
-                label={label}
-                usedPercent={w.usedPercent!}
-                resetsAt={w.resetsAt}
-                now={now}
-                t={t}
-                // Read before the last attempt failed: still shown, but quieter.
-                faded={!!issue}
-                title={`${figure}\n${origin}`}
-              />
-            );
-          })}
-        </div>
-      ) : (
-        !issue && (
-          <p className="text-xs text-muted-foreground">
-            {t(reading.readAt ? "meters.noLimits" : "meters.notReadYet")}
-          </p>
-        )
-      )}
+        {METER_NAMES[reading.provider]}
+        {reading.label && <span className="ms-auto truncate font-normal text-muted-foreground">{reading.label}</span>}
+      </p>
+      {windows.map((w) => {
+        const label = t(WINDOW_NAMES[w.name]);
+        const used = amount(w, t, language);
+        const reset = countdown(w.resetsAt, now, t);
+        const figure = [label, used, reset ? `${formatPercent(w.usedPercent, language)} · ${reset}` : formatPercent(w.usedPercent, language)]
+          .filter(Boolean)
+          .join(" ");
+        return (
+          <LimitLine
+            key={w.name}
+            label={used ? `${label} · ${used}` : label}
+            usedPercent={w.usedPercent!}
+            resetsAt={w.resetsAt}
+            now={now}
+            t={t}
+            // Read before the last attempt failed: still shown, but quieter.
+            faded={!!reading.error}
+            title={`${figure}\n${origin}`}
+          />
+        );
+      })}
+      <p className="text-2xs text-muted-foreground">{origin}</p>
     </div>
   );
 }
 
+/** A tool and its fullest limit; the rest opens over it, by the pointer, the focus or a press. */
+function Meter({ reading, now }: { reading: MeterReading; now: number }) {
+  const { t, language } = useI18n();
+  const used = reading.windows.map((w) => w.usedPercent).filter((p): p is number => p !== undefined);
+  const card = useDetailsCard(used.length > 0);
+  const fullest = used.length ? Math.max(...used) : undefined;
+  const tone = meterTone(fullest);
+  return (
+    <span className="relative" onPointerEnter={card.line.onPointerEnter} onPointerLeave={card.line.onPointerLeave}>
+      <button
+        type="button"
+        data-slot="meter-row"
+        data-meter={reading.provider}
+        aria-expanded={used.length ? card.open : undefined}
+        onClick={() => used.length > 0 && card.setOpen(true)}
+        {...card.name}
+        className="flex h-7 items-center gap-2 rounded-xs text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      >
+        <MeterLogo provider={reading.provider} />
+        {METER_NAMES[reading.provider]}
+        <span
+          className={cn(
+            "text-muted-foreground tabular-nums",
+            tone === "warn" && "text-warn-foreground",
+            tone === "crit" && "text-crit",
+            reading.error && "opacity-60",
+          )}
+        >
+          {fullest !== undefined
+            ? formatPercent(fullest, language)
+            : !reading.error && t(reading.readAt ? "meters.noLimits" : "meters.notReadYet")}
+        </span>
+      </button>
+      <DetailsCard card={card}>{used.length > 0 && <MeterDetails reading={reading} now={now} />}</DetailsCard>
+    </span>
+  );
+}
+
 /**
- * The other tools' usage on the Overview: one row per meter turned on in Settings → Other tools,
- * its plan, a bar per limit with its own reset, and why the last read failed when it did. Hidden
- * while no meter is on.
+ * The other tools' usage on the Overview: each meter turned on in Settings → Other tools with its
+ * fullest limit, on one line, and why a read failed when one did. Hidden while no meter is on.
  */
 export function MetersCard({ now }: { now: number }) {
   const { data } = useRelay();
@@ -174,12 +181,22 @@ export function MetersCard({ now }: { now: number }) {
   const readings = data?.meters ?? [];
   if (!readings.length) return null;
   return (
-    <PageSection title={t("meters.otherTools")} slot="meters">
-      <div className="@container divide-y overflow-hidden rounded-lg border bg-card">
+    <QuietSection title={t("meters.otherTools")} slot="meters">
+      <div className="flex flex-wrap gap-x-9 gap-y-1">
         {readings.map((reading) => (
-          <MeterRow key={reading.provider} reading={reading} now={now} />
+          <Meter key={reading.provider} reading={reading} now={now} />
         ))}
       </div>
-    </PageSection>
+      {readings.map((reading) => {
+        const issue = meterIssueText(reading, t);
+        return (
+          issue && (
+            <p key={reading.provider} data-slot="meter-issue" data-issue={reading.error?.issue} className="text-xs text-warn-foreground">
+              {METER_NAMES[reading.provider]}: {issue}
+            </p>
+          )
+        );
+      })}
+    </QuietSection>
   );
 }

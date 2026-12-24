@@ -201,7 +201,8 @@ const via = (view: ProviderView, t: T) =>
           ? t("providers.ownSignIn")
           : undefined;
 
-const noCurrent = (view: ProviderView, t: T) =>
+/** What a provider says while none of its accounts is known to be in use. */
+export const noCurrent = (view: ProviderView, t: T) =>
   view.foreign
     ? t("providers.antigravityUsesAnAccountRelayDoes")
     : view.id === "antigravity"

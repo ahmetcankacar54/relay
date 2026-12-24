@@ -97,11 +97,12 @@ export function ProxyPage({ initialTab }: { initialTab?: ProxyTab }) {
   const billed = (status?.accounts ?? []).filter((a) => a.extraUsage?.kind === "billed");
   return (
     <PageFrame
+      list
       automationInline
       title={t("proxy.proxyGateway")}
       description={t("proxy.oneAddressEachRequestGoesTo")}
       actions={
-        <Button asChild variant="outline" size="sm">
+        <Button asChild variant="soft">
           <a href={intentHash("hesaplar", "ekle")}>
             <Plus />
             {t("common.addAccount")}
@@ -109,7 +110,7 @@ export function ProxyPage({ initialTab }: { initialTab?: ProxyTab }) {
         </Button>
       }
     >
-      <PageBody className="max-w-5xl">
+      <PageBody className="pt-1">
         <GatewayHeader
           status={status}
           disabled={disabled}
@@ -206,9 +207,9 @@ export function ProxyPage({ initialTab }: { initialTab?: ProxyTab }) {
           {status && (
             <>
               <TabsContent value="canli">
-                <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
+                <div className="grid gap-x-12 gap-y-8 @4xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
                   <PoolCard status={status} disabled={disabled} onConfigure={configure} />
-                  <div className="grid content-start gap-4">
+                  <div className="grid content-start gap-8">
                     <RequestFeed status={status} />
                     {status.sessions?.length ? <SessionsCard status={status} /> : null}
                   </div>

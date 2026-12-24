@@ -7,11 +7,14 @@ import { Accounts, AccountsEmpty } from "../src/pages/Accounts";
 import { AccountDetail, accountFromHash, accountHash } from "../src/pages/accounts/AccountDetail";
 import { AccountDetailBody, historyLine } from "../src/pages/accounts/account-detail/Body";
 import { AddAccountSteps } from "../src/pages/accounts/AddAccountDialog";
-import { AccountsTable, rowActions } from "../src/pages/accounts/AccountsTable";
+import { AccountsTable } from "../src/pages/accounts/AccountsTable";
+import { rowActions } from "../src/features/AccountActions";
+import { AccountDetails, hasLimits } from "../src/features/AccountDetails";
 import { RemoveAccountBody, removedNotice } from "../src/pages/accounts/RemoveAccountDialog";
 import { accountPlan, filterAccounts, groupName, planLabel } from "../src/pages/accounts/accountLabels";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
+import { drawnGroups, drawnLines, lineOf } from "./account-lines";
 import { i18nValue, testT } from "./i18n";
 import { fakeDom } from "./fake-dom";
 import { DEFAULT_SETTINGS, type Account, type AccountUsage, type AuthFlow, type ExtensionStatus, type Snapshot, type UsageIssue } from "../shared/types";
@@ -84,39 +87,28 @@ test("planLabel and groupName describe an account", () => {
   assert.equal(groupName({ ...w, group: "work:w" }, t), "Ayrı çalışma alanı");
 });
 
-/** The list's rows, in order: each starts at its `data-slot="list-row"`. */
-const listRows = (html: string) => html.split('data-slot="list-row"').slice(1);
 /** A reading taken a minute ago, so the account reads as fresh against the clock the list uses. */
 const readNow = (value: AccountUsage): AccountUsage => ({ ...value, checkedAt: new Date(Date.now() - 60_000).toISOString() });
 
-test("the accounts page lists accounts with their status and limits", () => {
+test("the accounts page lists every account by name with the limit that counts, and says nothing twice", () => {
   const html = wrap(relayFor({ data: { settings: DEFAULT_SETTINGS, usage: { ...usage, a: readNow(usage.a) }, accounts, authFlows: [] } as unknown as Snapshot }), createElement(Accounts));
   assert.match(html, /<h1[^>]*>Hesaplar/);
-  // The description is the count alone; which accounts are linked is each row's status.
-  assert.match(html, /<p[^>]*>3 hesap<\/p>/);
-  assert.doesNotMatch(html, /hesapta Claude uygulaması girişi kayıtlı/);
   assert.match(html, /Hesap ekle/);
-  assert.match(html, /placeholder="Ara…"/);
-  for (const name of ["Kişisel · Max", "Studio", "Şirket"]) assert.match(html, new RegExp(name));
-  assert.match(html, /Max 5×/);
-  // Two lines per account, no column header: the status under the name, each limit labelled.
-  assert.doesNotMatch(html, /data-slot="list-head"/);
-  for (const row of listRows(html)) assert.match(row, /data-slot="row-limits"[^>]*>.*>5 saat<.*>Hafta</);
-  const [active, studio, work] = listRows(html);
-  assert.match(active, /data-slot="status-label" data-tone="ok"[^>]*>.*>Kullanımda<\/span>/);
-  assert.match(studio, /data-slot="status-label" data-tone="off" title="Claude uygulaması girişi yok"[^>]*>.*>Uygulama girişi yok<\/span>/);
-  assert.match(work, />Uygulama girişi yok<\/span>/);
-  assert.doesNotMatch(html, /Bağlı değil|Süresi doldu/);
-  // Each limit is a percent with a short bar under it.
-  assert.match(active, />%38<.*role="meter" aria-label="5 saat %38"/);
-  assert.match(active, />%78<.*role="meter" aria-label="Hafta %78"/);
-  // The connections and the e-mails are on the account's page, not in the list.
-  assert.doesNotMatch(html, /Bağlantılar|aria-label="Claude uygulaması: kayıtlı"|aria-label="Limit okuma girişi: Bağlı"|data-slot="connection-legend"/);
-  assert.doesNotMatch(html, /a@example\.com|deniz\.kaya@vertex\.com/);
+  assert.match(html, /<input[^>]*type="search"[^>]*aria-label="Hesap ara"/);
+  // Whose accounts they are is said once, before them.
+  assert.deepEqual(drawnGroups(html), [{ provider: "claude", name: "Claude", open: true, names: ["Kişisel · Max", "Studio", "Şirket"] }]);
+  const [active, studio, work] = drawnLines(html);
+  // One limit, the fuller of the two, as a bar and a figure.
+  assert.deepEqual([active.state, active.meter, active.figure], ["Kullanımda", "Hafta %78", "%78"]);
+  assert.equal(active.html.match(/role="meter"/g)?.length, 1);
+  // An account that cannot be used says why, and its step says what to do.
+  for (const line of [studio, work]) assert.deepEqual([line.words, line.step?.words, line.figure], ["Uygulama girişi yok", "Girişi kaydet", ""]);
+  // Its plan, its other limit, its connections and its e-mail are in its details and on its page.
+  assert.doesNotMatch(html, /Max 5×|%38|Bağlantılar|a@example\.com|deniz\.kaya@vertex\.com|data-slot="badge"/);
   assert.match(html, /aria-label="Studio işlemleri"/);
 });
 
-test("the accounts list has one Durum column with a fix button only where something is wrong", () => {
+test("an account that needs something offers that one step, in a word or two, named in full for assistive technology", () => {
   const critical: Account = { ...a, id: "k", name: "Yenilenecek" };
   const table = (list: Account[], language: "tr" | "en" = "tr", relay: Partial<Relay> = {}) =>
     renderToStaticMarkup(
@@ -141,30 +133,29 @@ test("the accounts list has one Durum column with a fix button only where someth
       ),
     );
   const html = table([a, critical, b]);
-  assert.doesNotMatch(html, /data-slot="list-head"/);
-  assert.match(listRows(table([a], "en"))[0], /data-slot="row-limits"[^>]*>.*>5 hours<.*>Week</);
-  const [okRow, critRow, offRow] = listRows(html);
-  // An ok row shows its status and no inline button; only the ⋯ menu button is there.
-  assert.match(okRow, />Kullanımda<\/span>/);
-  assert.doesNotMatch(okRow, /data-size="xs"/);
-  // A crit row says it in a few words, the full reason in the title, and offers the fix in one word.
-  assert.match(critRow, /data-slot="status-label" data-tone="crit" title="Limit okuma girişi gerekli"[^>]*>.*>Giriş gerekli<\/span>/);
-  // The button's name is the menu item's label and says which account it is for.
-  assert.match(
-    critRow,
-    /<button[^>]*data-variant="outline"[^>]*data-size="xs"[^>]*aria-label="Limit okuma girişini yenile · Yenilenecek" title="Limit okuma girişini yenile">Bağla<\/button>/,
-  );
-  // An off row offers to save the Claude app sign-in.
-  assert.match(offRow, />Uygulama girişi yok<\/span>/);
-  assert.match(offRow, /<button[^>]*data-size="xs"[^>]*aria-label="Claude uygulaması girişini kaydet · Studio"[^>]*>Kaydet<\/button>/);
-  // At most one visible step per row.
-  for (const row of [critRow, offRow]) assert.equal(row.match(/data-size="xs"/g)?.length, 1);
-  // The inline button takes the row action's disabled state.
-  const locked = table([critical], "tr", { busy: "x" });
-  assert.match(locked, /<button[^>]*disabled=""[^>]*data-size="xs"|<button[^>]*data-size="xs"[^>]*disabled=""/);
+  // Nothing wrong: its state, and no button but the ⋯ menu's.
+  assert.equal(lineOf(html, "Kişisel · Max").step, undefined);
+  assert.equal(lineOf(html, "Kişisel · Max").state, "Kullanımda");
+  // A sign-in to renew: why in red where the figure's time would be, and the step.
+  const crit = lineOf(html, "Yenilenecek");
+  assert.deepEqual([crit.words, crit.wordsTone, crit.figure], ["Giriş gerekli", "crit", ""]);
+  assert.deepEqual(crit.step, {
+    words: "Bağla",
+    label: "Bağla: Limit okuma girişini yenile · Yenilenecek",
+    title: "Limit okuma girişini yenile",
+    strong: false,
+    disabled: false,
+  });
+  // No Claude app sign-in: said quietly, with the step that saves one.
+  const off = lineOf(html, "Studio");
+  assert.deepEqual([off.words, off.wordsTone, off.step?.words, off.step?.label], ["Uygulama girişi yok", undefined, "Girişi kaydet", "Girişi kaydet: Claude uygulaması girişini kaydet · Studio"]);
+  // Both are asked for, so both show without the pointer.
+  for (const line of [crit, off]) assert.equal(line.waits, false);
+  // The step takes the menu item's disabled state.
+  assert.equal(lineOf(table([critical], "tr", { busy: "x" }), "Yenilenecek").step?.disabled, true);
   // The words follow the language.
-  assert.match(table([critical], "en"), /title="Usage sign-in needed"[^>]*>.*>Sign-in needed<\/span>/);
-  assert.match(table([critical], "en"), /data-size="xs"[^>]*aria-label="Renew usage sign-in · Yenilenecek"[^>]*>Connect<\/button>/);
+  const en = lineOf(table([critical], "en"), "Yenilenecek");
+  assert.deepEqual([en.words, en.step?.words, en.step?.label], ["Sign-in needed", "Connect", "Connect: Renew usage sign-in · Yenilenecek"]);
 });
 
 /** An account's usage, as the relay's snapshot reports it. */
@@ -213,30 +204,30 @@ test("the menu offers a prompting renewal only while the Keychain or the connect
   }
 });
 
-test("a row with a locked Keychain or a connection to renew offers that renewal inline, by account name", () => {
+test("a locked Keychain or a connection to renew is offered on the line, by account name", () => {
   const row = (value: AccountUsage, language: "tr" | "en" = "tr") =>
-    renderToStaticMarkup(
-      createElement(
-        I18nContext.Provider,
-        { value: i18nValue(language) },
+    drawnLines(
+      renderToStaticMarkup(
         createElement(
-          RelayContext.Provider,
-          { value: relayWithUsage("a", value) },
-          createElement(AccountsTable, { accounts: [a], open() {}, link() {} }),
+          I18nContext.Provider,
+          { value: i18nValue(language) },
+          createElement(
+            RelayContext.Provider,
+            { value: relayWithUsage("a", value) },
+            createElement(AccountsTable, { accounts: [a], open() {}, link() {} }),
+          ),
         ),
       ),
-    );
-  // The status is short, its reason the title; the button is one word, named in full for assistive technology.
+    )[0];
   const keychain = row(usageOf("a", "keychain-locked"));
-  assert.match(keychain, /data-slot="status-label"[^>]*title="Anahtarlık izni gerekli"[^>]*>.*>Anahtarlık izni<\/span>/);
-  assert.match(
-    keychain,
-    /<button[^>]*data-size="xs"[^>]*aria-label="Anahtarlık erişimine izin ver · Kişisel · Max" title="Anahtarlık erişimine izin ver">Yenile<\/button>/,
-  );
+  assert.deepEqual([keychain.words, keychain.wordsTone], ["Anahtarlık izni", "warn"]);
+  assert.deepEqual([keychain.step?.words, keychain.step?.label], ["Yenile", "Yenile: Anahtarlık erişimine izin ver · Kişisel · Max"]);
   const renewing = row(usageOf("a", "renewal-required"));
-  assert.match(renewing, /title="Bağlantı yenilenmeli"[^>]*>.*>Yenilenmeli<\/span>/);
-  assert.match(renewing, /aria-label="Yenilemeye izin ver · Kişisel · Max"[^>]*>Yenile<\/button>/);
-  assert.match(row(usageOf("a", undefined, { connectionRenewalRequired: true }), "en"), /aria-label="Allow renewal · Kişisel · Max"[^>]*>Renew<\/button>/);
+  assert.deepEqual([renewing.words, renewing.step?.words, renewing.step?.label], ["Yenilenmeli", "Yenile", "Yenilemeye izin ver · Kişisel · Max"]);
+  const flagged = row(usageOf("a", undefined, { connectionRenewalRequired: true }), "en");
+  assert.deepEqual([flagged.step?.words, flagged.step?.label], ["Renew", "Allow renewal · Kişisel · Max"]);
+  // It is in use and has a step: both are said.
+  assert.match(keychain.html, />Kullanımda</);
 });
 
 /** The drawn tree, read from the fake DOM. */
@@ -280,7 +271,7 @@ test("the inline fix button runs its action and does not also open the sheet", a
     const all = drawn(dom.container as unknown as FakeNode);
     const fix = all.find((n) => n.tagName === "button" && n.attributes.get("data-size") === "xs");
     assert.ok(fix, "the inline fix button is drawn");
-    assert.equal(fix.attributes.get("aria-label"), "Limit okuma girişini yenile · Yenilenecek");
+    assert.equal(fix.attributes.get("aria-label"), "Bağla: Limit okuma girişini yenile · Yenilenecek");
     await act(async () => dom.dispatch(fix, "click", { detail: 1 }));
     assert.deepEqual(started, ["k"], "it runs the row action");
     assert.deepEqual(opened, [], "and the click stops at the button");
@@ -319,10 +310,10 @@ test("while a search shows every match, the section headers are labels and leave
     );
     const headers = () => drawn(dom.container as unknown as FakeNode).filter((n) => n.attributes?.get("data-slot") === "list-group");
     const rows = () => drawn(dom.container as unknown as FakeNode).filter((n) => n.attributes?.get("data-slot") === "list-row");
-    // Closed and not searching: the provider's header is a button and its rows are not drawn.
+    // Closed and not searching: the provider's name is a button and its accounts are not drawn.
     assert.equal(headers()[0]?.tagName, "button");
     assert.equal(rows().length, 0);
-    const input = drawn(dom.container as unknown as FakeNode).find((n) => n.tagName === "input" && n.attributes.get("placeholder") === "Ara…");
+    const input = drawn(dom.container as unknown as FakeNode).find((n) => n.tagName === "input" && n.attributes.get("aria-label") === "Hesap ara");
     assert.ok(input, "the search field is drawn");
     await act(async () => {
       // React reads a text field's `type` property, which the fake keeps only as an attribute.
@@ -365,34 +356,27 @@ test("accountPlan names a Claude account's tier, else its subscription, else not
   assert.equal(accountPlan({ ...a, planning: undefined, auth: undefined }), undefined);
 });
 
-test("an account without a plan shows its subscription beside its name, saying so, or nothing", () => {
-  const noPlan: Account = { ...b, planning: undefined };
-  const subscribed: Account = { ...w, id: "s", planning: undefined, auth: { ...w.auth!, subscription: "team" } };
-  const html = (language: "tr" | "en") =>
+test("an account's details say its plan, else its subscription, else its provider, with its work group and every limit", () => {
+  const read = readNow({ ...usage.a, modelWindows: [{ key: "seven_day_fable", label: "Fable", model: "fable", usedPercent: 100 }] } as AccountUsage);
+  const details = (account: Account, language: "tr" | "en" = "tr", value: AccountUsage | undefined = read) =>
     renderToStaticMarkup(
-      createElement(
-        I18nContext.Provider,
-        { value: i18nValue(language) },
-        createElement(
-          RelayContext.Provider,
-          { value: relayFor() },
-          createElement(AccountsTable, { accounts: [noPlan, subscribed, a], open() {}, link() {} }),
-        ),
-      ),
+      createElement(I18nContext.Provider, { value: i18nValue(language) }, createElement(AccountDetails, { account, usage: value, now: Date.now() })),
     );
-  const tr = html("tr");
-  assert.doesNotMatch(tr, /Plan yok|No plan/);
-  // The short plan sits beside the name, its source in the title; an account with neither shows none.
-  // Claude's accounts span two work groups, so the personal ones come first, then the team's.
-  const [none, chosen, team] = listRows(tr);
-  // No plan tag; the only thing beside the name is its work group.
-  assert.match(none, /title="Studio">Studio<\/button>/);
-  assert.doesNotMatch(none, /rounded-sm bg-secondary px-1\.5 py-px/);
-  assert.match(team, /title="Şirket">Şirket<\/button><span[^>]*title="Abonelik · planlama için plan seçilmedi">Team<\/span>/);
-  assert.doesNotMatch(tr, /Plan seç/);
-  assert.match(html("en"), /title="Subscription · no plan selected for planning">Team<\/span>/);
-  // A chosen plan says so.
-  assert.match(chosen, /<span[^>]*title="Planlama için seçildi">Max 5×<\/span>/);
+  const head = (html: string) => [...html.matchAll(/<p class="[^"]*justify-between[^"]*"><span[^>]*>([^<]*)<\/span><span[^>]*>([^<]*)<\/span>/g)].flatMap((m) => m.slice(1));
+  assert.deepEqual(head(details(a)), ["Max 5×", "Kişisel"]);
+  assert.deepEqual(head(details({ ...w, planning: undefined, auth: { ...w.auth!, subscription: "team" } })), ["Team", "Ekip"]);
+  assert.deepEqual(head(details({ ...b, planning: undefined })), ["Claude", "Kişisel"]);
+  // Its sign-in, which tells two accounts with like names apart: blurred in Private mode.
+  assert.match(details(a), /data-private="hidden"[^>]*>[\s\S]*?>a@example\.com</);
+  assert.match(details(w), /deniz\.kaya@vertex\.com · Vertex/);
+  // Every limit by name, a model's own too, the used-up one in red.
+  const limits = (html: string) => [...html.matchAll(/data-slot="limit-detail"[^>]*><span[^>]*>([^<]*)<\/span><span[^>]*>[^<]*<\/span><span class="([^"]*)">([^<]*)<\/span>/g)].map((m) => [m[1], m[3], /text-crit/.test(m[2])]);
+  assert.deepEqual(limits(details(a)), [["5 saat", "%38", false], ["Hafta", "%78", false], ["Fable · haftalık", "Dolu", true]]);
+  assert.deepEqual(limits(details(a, "en")).map((l) => l.slice(0, 2)), [["5 hours", "38%"], ["Week", "78%"], ["Fable · weekly", "Full"]]);
+  // Without a reading there is nothing to open: no line has details then.
+  assert.equal(hasLimits(undefined), false);
+  assert.equal(hasLimits({ accountId: "a", status: "error", stale: true, issue: "expired" }), false);
+  assert.equal(hasLimits(read), true);
 });
 
 test("the accounts page shows the empty state", () => {
@@ -520,9 +504,9 @@ test("the page header shows the status and one primary action, with the rest in 
   const active = headerOf(a, {}, { a: readNow(usage.a) });
   assert.deepEqual(statusOf(active), ["ok", "Kullanımda", "Kullanımda"]);
   assert.equal(primaryButtons(active).length, 0);
-  // The same status the list shows for the account.
-  const listed = wrap(relayOf({}, expiredC), createElement(AccountsTable, { accounts: [c], open() {}, link() {} }));
-  assert.deepEqual(statusOf(listed), ["crit", "Limit okuma girişi gerekli", "Giriş gerekli"]);
+  // The list says the same in fewer words.
+  const listed = lineOf(wrap(relayOf({}, expiredC), createElement(AccountsTable, { accounts: [c], open() {}, link() {} })), "Üçüncü");
+  assert.deepEqual([listed.words, listed.wordsTone], ["Giriş gerekli", "crit"]);
 });
 
 test("a problem is said by the header's status; the usage row agrees with it, and there is no strip", () => {
@@ -584,14 +568,17 @@ test("sign-ins of two different accounts are said on the page and fixed from its
   assert.match(primaryButtons(head)[0], />Limit okuma girişi yap<\/button>$/);
 });
 
-test("a table row whose sign-ins belong to different accounts needs the usage sign-in", () => {
+test("an account whose sign-ins belong to different accounts asks for the usage sign-in in the list", () => {
   const mismatched: Account = { ...c, auth: { loggedIn: true, email: "c@example.com", accountUuid: "other", checkedAt: iso(NOW) } };
-  const html = wrap(
-    relayFor({ accounts: [mismatched], data: { settings: DEFAULT_SETTINGS, usage: { c: { ...usage.a, accountId: "c" } }, accounts: [mismatched], authFlows: [] } as unknown as Snapshot }),
-    createElement(AccountsTable, { accounts: [mismatched], open() {}, link() {} }),
+  const line = lineOf(
+    wrap(
+      relayFor({ accounts: [mismatched], data: { settings: DEFAULT_SETTINGS, usage: { c: readNow({ ...usage.a, accountId: "c" }) }, accounts: [mismatched], authFlows: [] } as unknown as Snapshot }),
+      createElement(AccountsTable, { accounts: [mismatched], open() {}, link() {} }),
+    ),
+    "Üçüncü",
   );
-  assert.deepEqual(statusOf(html), ["crit", "Limit okuma girişi gerekli", "Giriş gerekli"]);
-  assert.match(html, /aria-label="Limit okuma girişini yenile · Üçüncü"[^>]*>Bağla<\/button>/);
+  // Its last figures stay; the step says what they rest on has to change.
+  assert.deepEqual([line.figure, line.step?.words, line.step?.label], ["%78", "Bağla", "Bağla: Limit okuma girişini yenile · Üçüncü"]);
 });
 
 test("row actions follow the Desktop link state and the switch lock", () => {
@@ -841,38 +828,52 @@ const suggestedTable = (extra: Partial<Relay> = {}, usageFor: Record<string, Acc
       ),
     ),
   );
-const rowsOf = listRows;
+const rowsOf = drawnLines;
 
-test("the suggested account's row offers its switch inline, filled", () => {
-  const [activeRow, suggestedRow, otherRow] = rowsOf(suggestedTable());
-  // The filled Geç is the mark: there is no "önerilen" chip any more.
-  assert.match(suggestedRow, /<button[^>]*data-variant="default"[^>]*data-size="xs"[^>]*aria-label="Geç · Üçüncü"[^>]*>Geç<\/button>/);
-  assert.match(suggestedRow, />Hazır<\/span>/);
-  assert.doesNotMatch(suggestedTable(), /önerilen/);
-  for (const row of [activeRow, otherRow]) assert.doesNotMatch(row, />Geç<\/button>/);
-  // No suggestion, no inline switch.
-  const plain = suggestedTable({ suggestion: undefined });
-  assert.doesNotMatch(plain, />Geç<\/button>/);
-  // It takes the switch lock.
-  assert.match(rowsOf(suggestedTable({ desktopBusy: true }))[1], /<button[^>]*disabled=""[^>]*>Geç<\/button>/);
-  assert.match(rowsOf(suggestedTable({}, {}, "en"))[1], /aria-label="Switch · Üçüncü"[^>]*>Switch<\/button>/);
+test("the suggested account's switch is the filled one; the next account's shows quietly and any other's waits for the pointer", () => {
+  const [active, suggested, unlinked] = rowsOf(suggestedTable());
+  assert.deepEqual([active, suggested, unlinked].map((l) => l.step?.words), [undefined, "Geç", "Girişi kaydet"]);
+  assert.deepEqual([suggested.step?.strong, suggested.waits, suggested.step?.label], [true, false, "Üçüncü hesabına geç"]);
+  // Not suggested yet, but the one automatic switching would choose: its switch shows, not filled.
+  const next = rowsOf(suggestedTable({ suggestion: undefined }))[1];
+  assert.deepEqual([next.step?.words, next.step?.strong, next.waits], ["Geç", false, false]);
+  // Another account that could be switched to: nothing asks for it, so its button waits for the pointer or the focus.
+  const fuller: Account = { ...c, id: "f", name: "Alto" };
+  const relay = relayOf({}, { a: readNow(usage.a), c: readNow({ ...usage.a, accountId: "c", sevenDay: { usedPercent: 10 } }), f: readNow({ ...usage.a, accountId: "f" }) });
+  const lines = rowsOf(wrap({ ...relay, accounts: [...relay.accounts, fuller] }, createElement(AccountsTable, { accounts: [a, c, fuller], open() {}, link() {} })));
+  assert.deepEqual(lines.map((l) => [l.name, l.step?.words, l.waits]), [["Kişisel · Max", undefined, false], ["Üçüncü", "Geç", false], ["Alto", "Geç", true]]);
+  // It takes the switch lock, and says why.
+  const locked = rowsOf(suggestedTable({ desktopBusy: true }))[1].step;
+  assert.deepEqual([locked?.disabled, locked?.title], [true, "Claude uygulamasında bir işlem sürüyor."]);
+  const en = rowsOf(suggestedTable({}, {}, "en"))[1].step;
+  assert.deepEqual([en?.words, en?.label], ["Switch", "Switch to Üçüncü"]);
 });
 
-test("a stale row says its reading is old, fades its limits and offers a Refresh button", () => {
+test("an old reading is quieter, says how old it is, and offers to read again", () => {
   const checkedAt = new Date(Date.now() - 2 * 3_600_000 - 60_000).toISOString();
   const stale = { c: { accountId: "c", status: "ready", stale: true, checkedAt, fiveHour: { usedPercent: 20 } } as AccountUsage };
-  const row = rowsOf(suggestedTable({ suggestion: undefined }, stale))[1];
-  // A quiet status, the longer reason on hover; the age chip is gone from the list.
-  assert.deepEqual(statusOf(row), ["off", "Limit verisi eski", "Eski okuma"]);
-  assert.doesNotMatch(row, /data-slot="data-age"/);
-  assert.match(row, /data-slot="limit-line" class="[^"]*opacity-60/);
-  assert.match(row, /<button[^>]*data-variant="outline"[^>]*data-size="xs"[^>]*aria-label="Limitleri yenile · Üçüncü" title="Limitleri yenile">Yenile<\/button>/);
-  assert.match(rowsOf(suggestedTable({ suggestion: undefined }, stale, "en"))[1], />Old reading<\/span>.*aria-label="Refresh limits · Üçüncü"[^>]*>Refresh<\/button>/);
-  // A fresh row has neither.
+  const old = rowsOf(suggestedTable({ suggestion: undefined }, stale))[1];
+  assert.deepEqual([old.figure, old.faded, old.words, old.wordsTone], ["%20", true, "2 sa önce okundu", undefined]);
+  assert.deepEqual(old.step, { words: "Yenile", label: "Limitleri yenile · Üçüncü", title: "Limitleri yenile", strong: false, disabled: false });
+  const en = rowsOf(suggestedTable({ suggestion: undefined }, stale, "en"))[1];
+  assert.deepEqual([en.words, en.step?.words, en.step?.label], ["Read 2 h ago", "Refresh", "Refresh limits · Üçüncü"]);
+  // A fresh reading has neither.
   const fresh = rowsOf(suggestedTable({ suggestion: undefined }))[1];
-  assert.doesNotMatch(fresh, /Eski okuma|opacity-60|>Yenile<\/button>/);
+  assert.deepEqual([fresh.faded, fresh.step?.words], [false, "Geç"]);
   // It takes Refresh limits' busy state.
-  assert.match(rowsOf(suggestedTable({ suggestion: undefined, usageBusy: new Set(["c"]) }, stale))[1], /<button[^>]*disabled=""[^>]*>Yenile<\/button>/);
+  assert.equal(rowsOf(suggestedTable({ suggestion: undefined, usageBusy: new Set(["c"]) }, stale))[1].step?.disabled, true);
+});
+
+test("a read that failed with no limits kept says so, quietly, and never as an old reading or an empty bar", () => {
+  const failed = { c: { accountId: "c", status: "error", stale: true, issue: "unavailable" } as AccountUsage };
+  const line = rowsOf(suggestedTable({ suggestion: undefined }, failed))[1];
+  assert.deepEqual([line.figure, line.meter, line.words, line.wordsTone, line.step?.words], ["", undefined, "Okunamadı", undefined, "Yenile"]);
+  assert.doesNotMatch(line.html, /bg-track/);
+  assert.equal(rowsOf(suggestedTable({ suggestion: undefined }, failed, "en"))[1].words, "Could not be read");
+  // Its page says it in full; with limits kept they are old there too.
+  assert.deepEqual(statusOf(headerOf(c, {}, failed))?.slice(1), ["Limitler okunamadı", "Limitler okunamadı"]);
+  const kept = { c: { ...failed.c, checkedAt: new Date(Date.now() - 7_200_000).toISOString(), fiveHour: { usedPercent: 5 } } as AccountUsage };
+  assert.deepEqual(statusOf(headerOf(c, {}, kept))?.slice(1), ["Limit verisi eski", "Limit verisi eski"]);
 });
 
 test("the inline switch and refresh run the ⋯ menu's own actions, without opening the account", async () => {
@@ -911,7 +912,7 @@ test("the inline switch and refresh run the ⋯ menu's own actions, without open
       (n) => n.tagName === "button" && n.attributes.get("data-size") === "xs",
     );
     const by = (label: string) => buttons.find((n) => n.attributes.get("aria-label") === label);
-    const go = by("Geç · Üçüncü");
+    const go = by("Üçüncü hesabına geç");
     const refresh = by("Limitleri yenile · Studio");
     assert.ok(go && refresh, "both inline buttons are drawn");
     await act(async () => dom.dispatch(go, "click", { detail: 1 }));
@@ -925,24 +926,61 @@ test("the inline switch and refresh run the ⋯ menu's own actions, without open
   }
 });
 
-test("a row that needs a step says so in its status and offers that step; the connection icons and their key are gone", () => {
-  const html = suggestedTable();
-  const [activeRow, , unlinkedRow] = rowsOf(html);
-  // `b` has no Claude app sign-in: a quiet status and the one step that fixes it.
-  assert.deepEqual(statusOf(unlinkedRow), ["off", "Claude uygulaması girişi yok", "Uygulama girişi yok"]);
-  assert.match(unlinkedRow, /aria-label="Claude uygulaması girişini kaydet · Studio"[^>]*>Kaydet<\/button>/);
-  assert.doesNotMatch(activeRow, /data-size="xs"/);
-  // A sign-in to renew is a step too, in red, with its own button.
-  const critical = rowsOf(suggestedTable({}, { c: { accountId: "c", status: "error", issue: "expired", stale: true } }))[1];
-  assert.deepEqual(statusOf(critical), ["crit", "Limit okuma girişi gerekli", "Giriş gerekli"]);
-  assert.match(critical, /aria-label="Limit okuma girişini yenile · Üçüncü"[^>]*>Bağla<\/button>/);
-  // The fix wins over the suggested switch: one visible action per row.
-  assert.doesNotMatch(critical, />Geç<\/button>/);
-  // The icons and their key live on the account's page now.
-  assert.doesNotMatch(html, /data-slot="connection-legend"|data-step=|role="img"/);
-  const en = suggestedTable({}, {}, "en");
-  assert.match(rowsOf(en)[2], />No app sign-in<\/span>.*>Save<\/button>/);
-  assert.doesNotMatch(en, /data-slot="connection-legend"/);
+test("accounts that change places are moved, not drawn anew, so the focus and an open card stay", async () => {
+  const dom = fakeDom();
+  dom.install();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(dom.container as unknown as Element);
+    const show = (active: Account) =>
+      act(async () =>
+        root.render(
+          createElement(
+            I18nContext.Provider,
+            { value: i18nValue("tr") },
+            createElement(RelayContext.Provider, { value: relayOf({ active }) }, createElement(AccountsTable, { accounts: [a, c], open() {}, link() {} })),
+          ),
+        ),
+      );
+    const lines = () => drawn(dom.container as unknown as FakeNode).filter((n) => n.attributes?.get("data-slot") === "list-row");
+    await show(a);
+    const before = lines();
+    assert.deepEqual(before.map((n) => n.attributes.get("data-account")), ["a", "c"]);
+    // The account in use leads its group: after a switch the two change places.
+    await show(c);
+    const after = lines();
+    assert.deepEqual(after.map((n) => n.attributes.get("data-account")), ["c", "a"]);
+    assert.ok(after[0] === before[1] && after[1] === before[0], "the same elements, in the other order");
+    await act(async () => root.unmount());
+  } finally {
+    dom.uninstall();
+  }
+});
+
+test("what mends an account comes before the switch to it, and without a step the words say what is wrong", () => {
+  const [, critical] = rowsOf(suggestedTable({}, { c: { accountId: "c", status: "error", issue: "expired", stale: true } }));
+  assert.deepEqual([critical.words, critical.step?.words], ["Giriş gerekli", "Bağla"]);
+  // One visible step a line, whatever is suggested.
+  assert.equal(critical.html.match(/data-size="xs"/g)?.length, 1);
+  // A browser approval in progress has no step here: the words say it, before the limit's own time.
+  const relay = relayOf({}, { c: readNow({ ...usage.a, accountId: "c", sevenDay: { usedPercent: 78, resetsAt: new Date(Date.now() + 86_400_000).toISOString() } }) }, [{ id: "f", accountId: "c", status: "waiting" }]);
+  const waiting = lineOf(wrap(relay, createElement(AccountsTable, { accounts: [a, c], open() {}, link() {} })), "Üçüncü");
+  assert.deepEqual([waiting.figure, waiting.words, waiting.wordsTone], ["%78", "Tarayıcıda onayla", "warn"]);
+});
+
+test("a limit's words say when it resets, and once it is used up when it opens", () => {
+  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const HOUR = 3_600_000;
+  const line = (value: Partial<AccountUsage>, language: "tr" | "en" = "tr") => rowsOf(suggestedTable({ suggestion: undefined }, { c: readNow({ accountId: "c", status: "ready", stale: false, ...value } as AccountUsage) }, language))[1];
+  assert.equal(line({ fiveHour: { usedPercent: 40, resetsAt: at(2 * HOUR) }, sevenDay: { usedPercent: 10, resetsAt: at(48 * HOUR) } }).words, "2 sa sonra yenilenir");
+  // Both used up: the account works again only when the later one opens, so that is the one shown.
+  const both = line({ fiveHour: { usedPercent: 100, resetsAt: at(2 * HOUR) }, sevenDay: { usedPercent: 100, resetsAt: at(72 * HOUR + 60_000) } });
+  assert.deepEqual([both.figure, both.figureTone, both.meter, both.words], ["Dolu", "crit", "Hafta Dolu", "3 gün sonra açılır"]);
+  // Within a day by the clock.
+  assert.match(line({ fiveHour: { usedPercent: 100, resetsAt: at(2 * HOUR) }, sevenDay: { usedPercent: 40 } }).words ?? "", /^\d\d:\d\d’[a-z]+ açılır$/);
+  assert.equal(line({ fiveHour: { usedPercent: 100, resetsAt: at(2 * HOUR) }, sevenDay: { usedPercent: 100, resetsAt: at(72 * HOUR + 60_000) } }, "en").words, "Opens in 3 d");
+  // A colour from three quarters on, and none below.
+  assert.deepEqual([40, 75, 90].map((usedPercent) => line({ fiveHour: { usedPercent } }).figureTone), [undefined, "warn", "crit"]);
 });
 
 test("a search that matches nothing is named and can be cleared", () => {

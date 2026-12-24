@@ -8,7 +8,7 @@ import { displayedIssue as sharedDisplayedIssue } from "../shared/account-state"
 import { Disclosure } from "../src/components/Disclosure";
 import { reconnectIssues } from "../src/app/Banners";
 import { UsageCard } from "../src/features/UsageCard";
-import { rowActions } from "../src/pages/accounts/AccountsTable";
+import { rowActions } from "../src/features/AccountActions";
 import type { Relay } from "../src/data/relay-context";
 import type { AccountFix } from "../src/lib/account-health";
 import { DEFAULT_SETTINGS, type Account, type AccountUsage, type UsageIssue } from "../shared/types";
@@ -146,9 +146,7 @@ test("a failed or old usage read is out of date, not ready, wherever the account
     studio,
     { ...studio, issue: "unavailable" as const },
     // Old limits the service marks stale on its own.
-    { ...ready, stale: true, checkedAt: iso(NOW - 3_600_000) },
-    // A failed read with nothing kept.
-    { accountId: "a", status: "error" as const, issue: "unavailable" as const, stale: false },
+    { ...ready, stale: true, checkedAt: iso(NOW - 3_600_000), fiveHour: { usedPercent: 40 } },
   ]) {
     const h = health(base, usage);
     assert.deepEqual([h.tone, h.label, h.fix], ["warn", "Limit verisi eski", undefined], usage.issue ?? "stale");
@@ -157,6 +155,11 @@ test("a failed or old usage read is out of date, not ready, wherever the account
     const row = { account: base, usage, state: "unknown" as const, recommended: false };
     assert.equal(accountRowSubtitle(row, tr("tr"), "tr", "UTC", NOW), "Limit verisi eski");
   }
+  // A failed read with nothing kept has no old limits to speak of: it could not be read.
+  const lost: AccountUsage = { accountId: "a", status: "error", issue: "unavailable", stale: false };
+  assert.deepEqual([health(base, lost).tone, health(base, lost).label, health(base, lost).short], ["warn", "Limitler okunamadı", "Okunamadı"]);
+  assert.equal(health(base, lost, {}, "en").label, "Could not read the limits");
+  assert.equal(accountRowSubtitle({ account: base, usage: lost, state: "unknown", recommended: false }, tr("tr"), "tr", "UTC", NOW), "Limitler okunamadı");
   // The active account with Claude open is not "Çalışıyor" on old limits either.
   assert.equal(health(base, studio, { active: true, desktopRunning: true }).label, "Limit verisi eski");
   // A sign-in problem still outranks it.
@@ -292,7 +295,7 @@ test("a connection flag left over from before does not ask for a renewal while t
     assert.equal(renewalIssue(usage), undefined, value);
     // Renewing cannot run then, so the status falls through to the next rows: the failed read.
     const h = health(base, usage);
-    assert.deepEqual([h.tone, h.label, h.fix], ["warn", "Limit verisi eski", undefined], value);
+    assert.deepEqual([h.tone, h.label, h.fix], ["warn", "Limitler okunamadı", undefined], value);
     assert.equal(h.detail, "Claude uygulaması girişi: Kayıtlı · Limit okuma girişi: Bağlı", value);
     assert.equal(health(noAuth, usage).label, "Limit okuma girişi yok", value);
     assert.deepEqual(usageSignInStatus(base, usage, false, tr("tr")), { tone: "ok", label: "Bağlı" }, value);

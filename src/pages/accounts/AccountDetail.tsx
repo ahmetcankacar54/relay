@@ -20,7 +20,7 @@ import { PageFrame } from "@/app/PageFrame";
 import { routeHash } from "@/app/routes";
 import { accountHealth } from "@/lib/account-health";
 import { offerAfter, usePrank } from "@/pranks/PrankStage";
-import { RowActionItems, rowActions, WindowBadge } from "./AccountsTable";
+import { RowActionItems, rowActions, WindowBadge } from "../../features/AccountActions";
 import { accountPlan, planTitle } from "./accountLabels";
 import { AccountDetailBody } from "./account-detail/Body";
 

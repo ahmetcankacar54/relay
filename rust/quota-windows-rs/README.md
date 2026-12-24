@@ -13,10 +13,10 @@ the caller's own window objects; `usedPercent` crosses as a JS number (NaN inclu
 - `spentModelWindows` (`shared/quota-windows.ts:24`)
 - `modelOnlyUsage` (`shared/quota-windows.ts:38`)
 - `usedAt` (`shared/quota-windows.ts:44`)
-- `limitHeadline` (`shared/quota-windows.ts:76`)
-- `fullestByPeriod` (`shared/quota-windows.ts:97`)
-- `limitColumns` (`shared/quota-windows.ts:126`)
-- `limitOrigin` (`shared/quota-windows.ts:151`)
+- `limitHeadline` (`shared/quota-windows.ts:95`)
+- `fullestByPeriod` (`shared/quota-windows.ts:123`)
+- `limitColumns` (`shared/quota-windows.ts:152`)
+- `limitOrigin` (`shared/quota-windows.ts:177`)
 
 ## Loop
 
@@ -24,7 +24,7 @@ Cases come from `inputs.jsonl` (five-hour × weekly windows incl. NaN/±Infinity
 unparsable resets, model-only pools in both period orders, `Pick` shapes) plus the calls the tests
 make; generated inputs are off (`--count 0`) because they are not usage readings.
 
-Known representational difference (31 cases): the TS `limitHeadline` literal always has a
+Known representational difference (33 cases): the TS `limitHeadline` literal always has a
 `resetsAt` key, `undefined` when the window has none; relay-core's struct omits it. The two are
 the same JSON; the diff tells them apart.
 

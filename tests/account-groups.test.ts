@@ -6,6 +6,7 @@ import { AccountsTable } from "../src/pages/accounts/AccountsTable";
 import { groupAccounts, readAccountsView, workGroupKey, type AccountSort } from "../src/pages/accounts/accountGroups";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext } from "../src/data/i18n";
+import { drawnGroups, drawnLines, slotOf } from "./account-lines";
 import { i18nValue, testT } from "./i18n";
 import { DEFAULT_SETTINGS, type Account, type AccountProvider, type AccountUsage, type Snapshot } from "../shared/types";
 
@@ -26,19 +27,25 @@ const of = (provider: AccountProvider, id: string, group: string, extra: Partial
 const sections = (accounts: Account[], o: { by?: "provider" | "workGroup" | "none"; sort?: AccountSort; usage?: Record<string, AccountUsage>; language?: string } = {}) =>
   groupAccounts(accounts, { by: o.by ?? "provider", sort: o.sort ?? "default", usage: o.usage ?? {}, now: NOW, language: o.language ?? "en", t: en });
 
-test("by provider: a provider whose accounts span two work groups lists them as children, named groups in order", () => {
+test("by provider: accounts of one work group stay together, the groups in their own order, under one name", () => {
   const list = [of("claude", "c1", "work:b"), of("claude", "c2", "work:a"), of("codex", "x1", "work:a"), of("claude", "c3", "work:a")];
-  const result = sections(list);
-  assert.deepEqual(result.map((s) => s.key), ["provider:claude", "provider:codex"]);
-  const [claude, codex] = result;
-  assert.equal(claude.label, "Claude");
-  assert.deepEqual(claude.accounts, []);
-  assert.deepEqual(claude.children.map((c) => [c.key, c.level, c.label, c.accounts.map((a) => a.id)]), [
-    ["provider:claude/group:work:a", 1, "a", ["c2", "c3"]],
-    ["provider:claude/group:work:b", 1, "b", ["c1"]],
-  ]);
-  assert.deepEqual(codex.children, []);
-  assert.deepEqual(codex.accounts.map((a) => a.id), ["x1"]);
+  assert.deepEqual(
+    sections(list).map((s) => [s.key, s.label, s.provider, s.accounts.map((a) => a.id)]),
+    [
+      ["provider:claude", "Claude", "claude", ["c2", "c3", "c1"]],
+      ["provider:codex", "Codex", "codex", ["x1"]],
+    ],
+  );
+  // An account saved before providers existed is Claude's.
+  assert.equal(sections([account("old")])[0].key, "provider:claude");
+});
+
+test("the accounts in use lead their group in its own order, and stay in place in a chosen one", () => {
+  const list = [of("claude", "b", "work:a"), of("claude", "c", "work:a"), of("claude", "a", "work:a")];
+  const order = (sort: AccountSort) =>
+    groupAccounts(list, { by: "provider", sort, usage: {}, now: NOW, language: "en", t: en, inUse: new Set(["c"]) })[0].accounts.map((a) => a.id);
+  assert.deepEqual(order("default"), ["c", "b", "a"]);
+  assert.deepEqual(order("name"), ["a", "b", "c"]);
 });
 
 test("an account in its own workspace is 'separate' and its group comes last, after personal and the named ones", () => {
@@ -52,9 +59,8 @@ test("an account in its own workspace is 'separate' and its group comes last, af
     ["group:work:team", "team"],
     ["group:separate", "Separate workspaces"],
   ]);
-  // Below a provider the same order holds.
-  const nested = sections([own, account("n", { group: "work:team" })]);
-  assert.deepEqual(nested[0].children.map((c) => c.key), ["provider:claude/group:work:team", "provider:claude/group:separate"]);
+  // Under a provider the same order holds, without the names.
+  assert.deepEqual(sections([own, account("n", { group: "work:team" })])[0].accounts.map((a) => a.id), ["n", "solo"]);
 });
 
 test("sort by name follows the language's collation", () => {
@@ -132,35 +138,43 @@ const render = (accounts: Account[], props: Partial<Parameters<typeof AccountsTa
     ),
   );
 
-test("a collapsed section's header says so and its rows are not drawn; the others stay open", () => {
-  const list = [of("claude", "c1", "work:a"), of("codex", "x1", "work:a")];
+test("a closed group's name says so and how many it holds, and its accounts are not drawn; the others stay open", () => {
+  const list = [of("claude", "c1", "work:a"), of("codex", "x1", "work:a"), of("codex", "x2", "work:a")];
   const html = render(list, { collapsed: ["provider:codex"], toggle() {} });
-  assert.match(html, /data-slot="list-group" data-provider="codex"[^>]*aria-expanded="false" aria-controls="accounts-provider:codex"/);
-  assert.match(html, /data-slot="list-group" data-provider="claude"[^>]*aria-expanded="true"/);
-  assert.match(html, /data-account="c1"/);
-  assert.doesNotMatch(html, /data-account="x1"/);
-  assert.match(html, /id="accounts-provider:codex" role="group" aria-label="Codex" hidden=""/);
+  assert.deepEqual(
+    drawnGroups(html).map((g) => [g.name, g.open, g.names]),
+    [
+      ["Claude", true, ["c1"]],
+      ["Codex", false, []],
+    ],
+  );
+  // The name points at what it opens, which is there closed too.
+  const id = /data-provider="codex"[^>]*aria-controls="([^"]+)"/.exec(html)?.[1];
+  assert.match(html, new RegExp(`<div id="${id}" role="group" aria-label="Codex"[^>]*><p[^>]*>2 accounts</p></div>`));
+  // Without a way to close them the names are not buttons.
+  assert.equal(slotOf(render(list, {}), "list-group")?.tag.startsWith("<div"), true);
 });
 
-test("cards open through their name, the one keyboard stop, and name their work group", () => {
+test("a line opens through its name, the one keyboard stop, and no work group is said twice", () => {
   const list = [of("claude", "c1", "work:a"), of("claude", "c2", "work:b")];
   const html = render(list, { toggle() {} });
-  const row = html.slice(html.indexOf('data-slot="list-row"'));
-  assert.doesNotMatch(row.slice(0, row.indexOf(">")), /role="button"|tabindex/);
-  assert.match(row, /<button type="button" data-list-nav="" class="[^"]*" title="c1">c1<\/button>/);
-  // The provider's section, then its cards side by side: no work-group sub-section, no step in;
-  // each card names its work group instead.
-  assert.match(html, /data-slot="list-section" id="accounts-provider:claude"/);
-  assert.doesNotMatch(html, /id="accounts-provider:claude\/group:/);
-  assert.doesNotMatch(html, /data-slot="list-row"[^>]*class="[^"]*ps-1[04]/);
-  assert.match(row, /title="c1">c1<\/button>[\s\S]*?title="[^"]+"><svg[\s\S]*?<\/svg><span class="truncate">[^<]+<\/span>/);
+  assert.doesNotMatch(slotOf(html, "list-row")!.tag, /role="button"|tabindex/);
+  const [first] = drawnLines(html);
+  assert.match(first.html, /<button type="button" data-list-nav="" title="c1" aria-describedby="[^"]+"[^>]*>c1<\/button>/);
+  // One owner above them all: the work group is in an account's details, or groups the list when chosen.
+  assert.deepEqual(drawnGroups(html).map((g) => g.name), ["Claude"]);
+  assert.deepEqual(drawnGroups(render(list, { groupBy: "workGroup" })).map((g) => [g.name, g.names]), [["a", ["c1"]], ["b", ["c2"]]]);
 });
 
-test("without provider groups each row carries its provider's mark", () => {
-  const list = [of("codex", "x1", "work:a")];
-  const html = render(list, { groupBy: "none" });
-  assert.doesNotMatch(html, /data-slot="list-group"/);
-  assert.match(html, /data-slot="list-row"[\s\S]*?data-slot="provider-logo" data-provider="codex"/);
+test("a line carries its provider's mark wherever no heading names the provider", () => {
+  const list = [of("codex", "x1", "work:a"), of("claude", "c1", "work:a")];
+  const marks = (groupBy: "provider" | "workGroup" | "none") =>
+    drawnLines(render(list, { groupBy, toggle() {} })).map((l) => [l.name, /data-slot="provider-logo" data-provider="(\w+)"/.exec(l.html)?.[1]]);
+  // A work group may hold accounts of several providers, and its heading names none.
+  assert.deepEqual(marks("workGroup"), [["x1", "codex"], ["c1", "claude"]]);
+  assert.deepEqual(marks("none"), [["x1", "codex"], ["c1", "claude"]]);
+  assert.deepEqual(marks("provider"), [["c1", undefined], ["x1", undefined]]);
+  assert.doesNotMatch(render(list, { groupBy: "none" }), /data-slot="list-group"/);
 });
 
 test("a chosen order runs across a provider's work groups, since no heading separates them", () => {

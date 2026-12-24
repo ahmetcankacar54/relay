@@ -16,6 +16,9 @@ const buttonVariants = cva(
           "border border-input bg-control shadow-xs hover:bg-accent active:bg-secondary dark:shadow-none dark:hover:bg-accent dark:active:bg-secondary",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-accent active:bg-secondary/70",
+        // A step on the page itself, with no card behind it: a raised face, its edge drawn in light only.
+        soft:
+          "border border-border bg-control text-foreground shadow-xs hover:bg-accent active:bg-secondary dark:border-transparent dark:shadow-none dark:hover:bg-input dark:active:bg-secondary",
         ghost:
           "hover:bg-foreground/5 active:bg-foreground/10",
         link: "text-primary underline-offset-4 hover:underline",
