@@ -474,6 +474,21 @@ test("the command palette opens on ⌘K on any page and does the same there: a p
   await expect(page.locator('[data-slot="thread-header"]')).toHaveCount(0);
 });
 
+test("the command palette: where no account can be added, Add account says why and leads nowhere", async ({
+  page,
+}) => {
+  // The sample's 50 accounts are the most there can be.
+  await open(page, "#/genel", "Overview");
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.locator('[data-slot="command-palette-input"]').fill("add acc");
+  const add = page.locator('[data-slot="command-palette-item"]').first();
+  await expect(add).toHaveText("Add account · You can add up to 50 accounts.");
+  await expect(add).toHaveAttribute("aria-disabled", "true");
+  await page.keyboard.press("Enter");
+  await expect(add).toBeVisible();
+  expect(new URL(page.url()).hash).toBe("#/genel");
+});
+
 test("the risk consent dialog has no serious accessibility violations", async ({
   page,
 }) => {
@@ -3845,9 +3860,9 @@ for (const { width, colorScheme } of [
         "Advanced",
       );
       await page.keyboard.press("Enter");
-      await expect(list.getByRole("tab", { selected: true })).toHaveText(
-        "Other tools",
-      );
+      const opened = list.getByRole("tab", { selected: true });
+      await expect(opened).toHaveText("Other tools");
+      await expect(opened).toBeFocused();
       expect(new URL(page.url()).hash).toBe("#/ayarlar/araclar");
       await page.evaluate(() => {
         location.hash = "#/ayarlar/bildirimler";
@@ -3861,6 +3876,32 @@ for (const { width, colorScheme } of [
       );
     });
   });
+
+test("settings: what was typed into a field is saved when another section, or a page's key, takes the field away", async ({
+  page,
+}) => {
+  await open(page, "#/ayarlar/telefon", "Settings");
+  const section = (name: string) =>
+    page.getByRole("tab", { name, exact: true }).click();
+  const port = page.locator("#phone-port");
+  const address = page.locator("#remote-notify-url");
+  // The names are pressed with the focus still in the field.
+  await port.fill("45999");
+  await section("Notifications");
+  await address.fill("https://ntfy.sh/relay-demo");
+  await section("Phone access");
+  await expect(port).toHaveValue("45999");
+  await port.fill("46000");
+  await page.keyboard.press("ControlOrMeta+3");
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Accounts" }),
+  ).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+,");
+  await section("Notifications");
+  await expect(address).toHaveValue("https://ntfy.sh/relay-demo");
+  await section("Phone access");
+  await expect(port).toHaveValue("46000");
+});
 
 /** Whether the page's own scroller (`<main>`) can be scrolled sideways. */
 async function mainScrollsSideways(page: Page) {

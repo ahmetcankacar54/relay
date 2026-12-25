@@ -28,6 +28,7 @@ import { SessionCliRows, SessionsGroup } from "./settings/SessionSettings";
 import { PhoneGroup } from "./settings/PhoneSettings";
 import { Disclosure } from "@/components/Disclosure";
 import { localizeError } from "../../shared/error-text";
+import { leaveField } from "@/lib/leave-field";
 import { updateShown, updateTitle } from "@/lib/update-text";
 import { chooseCliFile } from "../features/CliSetup";
 import { chooseClaudeApp } from "../features/ClaudeAppSetup";
@@ -240,6 +241,8 @@ function useSettingsTab(initial?: SettingsTab): [SettingsTab, (tab: SettingsTab)
     return () => window.removeEventListener("hashchange", changed);
   }, [initial]);
   const choose = (next: SettingsTab) => {
+    // A name is chosen as it is pressed, before the press takes the focus out of a field.
+    leaveField();
     setTab(next);
     if (typeof window !== "undefined") window.location.hash = routeHash(`ayarlar/${next}`);
   };

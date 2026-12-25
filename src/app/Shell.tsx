@@ -7,13 +7,14 @@ import { sidebarStatus } from "@/data/selectors";
 import { linkedSwitchAccount } from "../../shared/relay-link";
 import { Usage } from "@/pages/Usage";
 import { PlanningPage, Settings, settingsTabTitle, SwitchingPage } from "@/pages/Settings";
-import { Accounts } from "@/pages/Accounts";
+import { Accounts, intentBlock, intentGuards } from "@/pages/Accounts";
 import { accountHash } from "@/pages/accounts/AccountDetail";
 import { rowActions } from "@/features/AccountActions";
 import { macWording, usePlatform } from "@/data/platform";
 import type { CommandGroups } from "@/sessions/lib/commands";
 import { isDialogOpen } from "@/sessions/view/CommandDialog";
 import { ProxyPage } from "@/pages/Proxy";
+import { blockReason } from "@/lib/onboarding";
 import { cn } from "@/lib/utils";
 import { Overview } from "@/pages/Overview";
 import { Sessions } from "@/pages/Sessions";
@@ -76,6 +77,7 @@ export function Shell() {
       sectionName: (tab) => settingsTabTitle(tab, t),
       go,
       onAccount: (id) => (window.location.hash = accountHash(id)),
+      addBlocked: blockReason(intentBlock("ekle", intentGuards(relay)), t),
       onAddAccount: () => (window.location.hash = intentHash("hesaplar", "ekle")),
       onRefresh: refreshLimits,
       onSwitch: (a) => relay.requestDesktop(a, "switch"),

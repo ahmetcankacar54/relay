@@ -5,7 +5,7 @@ import { Panda } from "@/components/Panda";
 import { SearchField } from "@/components/SearchField";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
-import { useRelay } from "@/data/relay-context";
+import { useRelay, type Relay } from "@/data/relay-context";
 import { macWording, usePlatform } from "@/data/platform";
 import { ListSkeleton } from "@/components/ListCard";
 import { PageBody, PageFrame } from "@/app/PageFrame";
@@ -44,6 +44,17 @@ type IntentGuards = {
   unclaimed: boolean;
   unlinked: boolean;
 };
+/** What of the app's state can hold back adding or linking an account. */
+export function intentGuards(relay: Relay): IntentGuards {
+  return {
+    busy: relay.desktopBusy,
+    pending: !!relay.pendingDesktop,
+    recovery: !!relay.desktop?.recoveryRequired,
+    count: relay.accounts.length,
+    unclaimed: relay.hasUnclaimedDesktop,
+    unlinked: relay.accounts.some((a) => !a.desktop),
+  };
+}
 /** Why the add / link header button is disabled; undefined while it is enabled. */
 export function intentBlock(
   intent: "ekle" | "eslestir",
@@ -89,21 +100,10 @@ export function Accounts() {
   const { t, language } = useI18n();
   const {
     accounts,
-    desktop,
-    desktopBusy,
-    pendingDesktop,
     setupId,
     setSetupId,
   } = relay;
-  const unlinked = accounts.some((a) => !a.desktop);
-  const guards: IntentGuards = {
-    busy: desktopBusy,
-    pending: !!pendingDesktop,
-    recovery: !!desktop?.recoveryRequired,
-    count: accounts.length,
-    unclaimed: relay.hasUnclaimedDesktop,
-    unlinked,
-  };
+  const guards = intentGuards(relay);
   const addBlock = intentBlock("ekle", guards);
   const linkBlock = intentBlock("eslestir", guards);
   const guardsRef = useRef(guards);

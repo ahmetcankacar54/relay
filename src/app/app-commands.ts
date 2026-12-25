@@ -34,6 +34,8 @@ export interface AppCommandsInput {
   sectionName: (tab: SettingsTab) => string;
   go: (page: Destination) => void;
   onAccount: (id: string) => void;
+  /** Why no account can be added now; the command then says so and does nothing. */
+  addBlocked?: string;
   onAddAccount: () => void;
   onRefresh: () => void;
   /** Asks first, as every other Switch does. */
@@ -57,6 +59,7 @@ export function appCommands({
   sectionName,
   go,
   onAccount,
+  addBlocked,
   onAddAccount,
   onRefresh,
   onSwitch,
@@ -69,6 +72,8 @@ export function appCommands({
       key: "add-account",
       label: add,
       words: [add],
+      detail: addBlocked,
+      inert: addBlocked !== undefined,
       movesFocus: true,
       run: onAddAccount,
     },

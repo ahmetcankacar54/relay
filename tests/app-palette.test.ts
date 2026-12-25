@@ -99,6 +99,15 @@ test("with nothing typed the app lists its commands and every page, each with th
   });
 });
 
+test("while no account can be added, Add account says why and does nothing", () => {
+  const add = (more?: Partial<AppCommandsInput>) =>
+    list("add", more).groups.commands!.map((c) => [c.label, c.detail, c.inert]);
+  assert.deepEqual(add(), [["Add account", undefined, false]]);
+  assert.deepEqual(add({ addBlocked: "Restore the backup first." }), [
+    ["Add account", "Restore the backup first.", true],
+  ]);
+});
+
 test("typed words find a section of Settings by its name or as Settings, and open it", () => {
   const { groups, did } = list("telefon");
   assert.deepEqual(groups.commands, []);
