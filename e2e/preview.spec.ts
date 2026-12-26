@@ -785,9 +785,11 @@ function inside(
 
 /**
  * The box of a popover, menu, dialog or drawer once it has been placed: it is measured frame by
- * frame until it is inside the window and has stopped moving (at most about half a second). Right
- * after it appears, a floating surface (or a drawer sliding in) may still be at its first position. What is returned is the
- * last box, settled or not, so a surface that really ends up outside the window still fails.
+ * frame until it is inside the window and has stopped moving (for five seconds at most). Right
+ * after it appears, a floating surface (or a drawer sliding in) may still be at its first position,
+ * and stay there for many frames where drawing is slow (a Mac of the CI has no graphics card). What
+ * is returned is the last box, settled or not, so a surface that really ends up outside the window
+ * still fails.
  */
 async function settledBox(target: Locator) {
   const page = target.page();
@@ -798,8 +800,9 @@ async function settledBox(target: Locator) {
     );
   const viewport = page.viewportSize();
   const window = { x: 0, y: 0, width: 0, height: 0, ...viewport };
+  const until = Date.now() + 5_000;
   let previous = await target.boundingBox();
-  for (let i = 0; i < 30; i += 1) {
+  while (Date.now() < until) {
     await frame();
     const box = await target.boundingBox();
     const still =
@@ -1701,7 +1704,7 @@ for (const viewport of [
       /Run database migration.*approval/,
     ]);
     for (const row of await waiting.locator("a").all())
-      expect(inside(await row.boundingBox(), { x: 0, y: 0, ...viewport })).toBe(
+      expect(inside(await settledBox(row), { x: 0, y: 0, ...viewport })).toBe(
         true,
       );
     // Each open project shows five of its own, and says how many more there are.
