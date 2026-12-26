@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use relay_gateway::proxy_router::CooldownReason;
+use relay_gateway::proxy_server::MAX_BODY_BYTES;
 use relay_gateway::{
     AccountAuth, AntigravityRoute, Provider, ProxyRunStatus, RoutingStrategy, ServerOptions,
     Upstreams, alias_codex_path,
@@ -143,6 +144,175 @@ async fn proxy_server_never_lets_a_request_target_steer_the_token_to_another_hos
     assert_eq!(upstream.count(), 0);
     gateway.stop().await;
     upstream.close().await;
+}
+
+/// Reads one answer, whole by its `content-length`; the connection may stay open.
+async fn one_answer(client: &mut TcpStream) -> Answer {
+    let mut raw = Vec::new();
+    loop {
+        let read = client.read_buf(&mut raw).await.unwrap();
+        let answer = parse_answer(&raw);
+        if answer.header("content-length") == Some(&answer.body.len().to_string()) {
+            return answer;
+        }
+        assert_ne!(read, 0, "the answer ended early: {answer:?}");
+    }
+}
+
+/// Sends a request's head only, which says that `length` bytes follow, and reads the answer.
+async fn refused_by_its_head(port: u16, path: &str, length: usize) -> (TcpStream, Answer) {
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {length}\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let answer = one_answer(&mut client).await;
+    (client, answer)
+}
+
+/// A gateway that gives a request's body only this long.
+async fn start_with_body_time(limit: Duration) -> Gateway {
+    Gateway::start_with(
+        config(),
+        Hooks::new(vec![named("a", "A")]).token("tok"),
+        anthropic("http://127.0.0.1:9"),
+        ServerOptions {
+            body_read_timeout: Some(limit),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Closing on a client that is still sending resets its connection, and it sees that instead of
+/// the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_refused_while_it_sends_a_long_body_still_reads_why() {
+    let gateway = start_pool(
+        anthropic("http://127.0.0.1:9"),
+        vec![named("a", "A")],
+        |c| c.api_key = Some("client-key".into()),
+        |h| h,
+    )
+    .await;
+    let key = ("x-api-key", "client-key");
+    // More than a connection usually holds on its way: the client is still sending.
+    let long = 8 * 1024 * 1024;
+    for (path, extra, length, status) in [
+        ("//evil.example/v1/messages", vec![key], long, 400),
+        (
+            "/v1/messages",
+            vec![key, ("host", "evil.example")],
+            long,
+            403,
+        ),
+        ("/v1/messages", vec![], long, 401),
+        ("/v1/messages/count_tokens", vec![key], long, 404),
+        ("/v1/messages", vec![key], MAX_BODY_BYTES + long, 413),
+    ] {
+        let res = gateway.post(path, &extra, &"x".repeat(length)).await;
+        assert_eq!(res.status, status, "{path}");
+        assert_eq!(res.header("connection"), Some("close"), "{path}");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_comes_after_its_refusal_does_not_reset_the_connection() {
+    let gateway = start_with_body_time(Duration::from_secs(2)).await;
+    // Refused by its head, and because its body took too long.
+    for (path, status) in [("/v1/other", 404), ("/v1/messages", 408)] {
+        let (mut client, answer) = refused_by_its_head(gateway.port, path, 4).await;
+        assert_eq!(answer.status, status, "{path}");
+        // On a closed connection the first part would bring a reset, and the second would fail.
+        for part in ["{ ", " }"] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.write_all(part.as_bytes()).await.unwrap();
+        }
+        let end = client.read(&mut [0; 16]).await;
+        assert_eq!(end.unwrap(), 0, "{path}: closed once the body was in");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_goes_on_after_an_answer_that_came_before_the_body() {
+    let gateway = start_proxy(anthropic("http://127.0.0.1:9"), |h| h, None).await;
+    let mut client = TcpStream::connect(("127.0.0.1", gateway.port))
+        .await
+        .unwrap();
+    let health = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    let first = format!("{health}Content-Length: 4\r\n\r\n");
+    client.write_all(first.as_bytes()).await.unwrap();
+    assert_eq!(one_answer(&mut client).await.status, 200);
+    // The first one's body, and the next request right behind it.
+    let next = format!("{{  }}{health}\r\n");
+    client.write_all(next.as_bytes()).await.unwrap();
+    assert_eq!(one_answer(&mut client).await.status, 200);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_asks_first_is_refused_without_being_told_to_send_its_body() {
+    let gateway = start_proxy(anthropic("http://127.0.0.1:9"), |h| h, None).await;
+    // Two tasks meet here, so more than once.
+    for _ in 0..20 {
+        let mut client = TcpStream::connect(("127.0.0.1", gateway.port))
+            .await
+            .unwrap();
+        let head = "POST /v1/other HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n";
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut first = [0; 13];
+        client.read_exact(&mut first).await.unwrap();
+        assert_eq!(std::str::from_utf8(&first), Ok("HTTP/1.1 404 "));
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rest_of_a_refused_body_is_read_no_further_than_a_wanted_one() {
+    let gateway = start_proxy(anthropic("http://127.0.0.1:9"), |h| h, None).await;
+    let (mut client, _) = refused_by_its_head(gateway.port, "/v1/other", usize::MAX >> 1).await;
+    let part = vec![b'x'; 1024 * 1024];
+    let mut sent = 0;
+    while client.write_all(&part).await.is_ok() {
+        sent += part.len();
+        assert!(sent < 4 * MAX_BODY_BYTES, "a body without an end is cut");
+    }
+    assert!(sent >= MAX_BODY_BYTES, "cut after {sent} bytes");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_stops_in_the_middle_of_its_body_is_let_go() {
+    let gateway = start_with_body_time(Duration::from_millis(300)).await;
+    // Refused at once, or only when its body did not come: both connections end.
+    for (path, status) in [("/v1/other", 404), ("/v1/messages", 408)] {
+        let at = std::time::Instant::now();
+        let (mut client, answer) = refused_by_its_head(gateway.port, path, 10).await;
+        assert_eq!(answer.status, status, "{path}");
+        let end = tokio::time::timeout(Duration::from_secs(10), client.read(&mut [0; 16])).await;
+        assert!(matches!(end, Ok(Ok(0) | Err(_))), "{path}: {end:?}");
+        assert!(at.elapsed() >= Duration::from_millis(300), "{path}");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_request_whose_body_is_still_coming_is_not_under_way_and_a_stop_ends_it() {
+    let gateway = start_proxy(anthropic("http://127.0.0.1:9"), |h| h, None).await;
+    let (mut client, _) = refused_by_its_head(gateway.port, "/v1/other", 10).await;
+    gateway.idle().await;
+    assert_eq!(gateway.server.metrics().active_requests, 0);
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, gateway.stop())
+        .await
+        .expect("stop returns");
+    let end = tokio::time::timeout(limit, client.read(&mut [0; 16])).await;
+    assert!(
+        matches!(end, Ok(Ok(0) | Err(_))),
+        "the connection went too: {end:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

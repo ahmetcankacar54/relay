@@ -41,7 +41,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use http::request::Parts;
 use http::{HeaderMap, Request, Response};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// The largest request body the gateway buffers: Anthropic itself caps requests at 32 MB.
@@ -276,6 +276,8 @@ pub struct ServerOptions {
     pub now: Option<Clock>,
     /// The cap on request body bytes held at once.
     pub max_buffered_bytes: Option<u64>,
+    /// How long a request's body may take.
+    pub body_read_timeout: Option<Duration>,
     /// Sends the usage dashboards' provider requests.
     pub hub_fetch: Option<Arc<dyn HubFetch>>,
     /// The upstream connection pool.
@@ -338,6 +340,7 @@ struct Inner {
     /// Request body bytes held now, across requests.
     buffered: AtomicU64,
     max_buffered: u64,
+    body_read_timeout: Duration,
     in_flight: AtomicUsize,
     /// Each session's last main-conversation prompt id, to tell a new turn.
     last_main_prompt: Mutex<IndexMap<String, String>>,
@@ -476,6 +479,7 @@ impl ProxyServer {
                 starting: tokio::sync::Mutex::new(()),
                 buffered: AtomicU64::new(0),
                 max_buffered: options.max_buffered_bytes.unwrap_or(MAX_BUFFERED_BYTES),
+                body_read_timeout: options.body_read_timeout.unwrap_or(BODY_READ_TIMEOUT),
                 in_flight: AtomicUsize::new(0),
                 last_main_prompt: Mutex::new(IndexMap::new()),
                 resolving: Mutex::new(HashMap::new()),
@@ -738,23 +742,47 @@ async fn handle(
     mut signal: watch::Receiver<bool>,
 ) -> Result<Response<ResponseBody>, std::io::Error> {
     let (mut res, head) = ClientRes::new();
+    let (answering, answered) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let upgrade = is_upgrade(request.headers());
-        if !upgrade {
-            inner.stats.lock().unwrap().request_started();
+        if is_upgrade(request.headers()) {
+            tokio::select! {
+                response = inner.websocket_upgrade(request) => match response {
+                    Some(response) => res.send(response),
+                    None => res.destroy(),
+                },
+                _ = signal.changed() => {}
+            }
+            return;
         }
+        let (parts, mut body) = request.into_parts();
+        inner.stats.lock().unwrap().request_started();
         tokio::select! {
-            () = process(&inner, request, &mut res, upgrade) => {}
+            () = process(&inner, &parts, &mut body, &mut res) => {}
             _ = signal.changed() => {}
         }
-        if !upgrade {
-            inner.stats.lock().unwrap().request_ended();
-        }
+        inner.stats.lock().unwrap().request_ended();
         // Dropping the response ends a streamed answer cleanly.
         drop(res);
+        // Not before hyper has the answer: reading sooner would tell a client that asks first
+        // (`Expect: 100-continue`) to send what was just refused.
+        let _ = answered.await;
+        discard(body, inner.body_read_timeout).await;
     });
-    head.await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "no answer"))
+    let response = head.await;
+    drop(answering);
+    response.map_err(|_| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "no answer"))
+}
+
+/// Takes in and drops what the client still sends of a request that has its answer. To close on it
+/// would reset the connection, and the client would see that instead of the answer. After the
+/// answer it takes no more, and for no longer, than of a body the gateway wants; the end of the
+/// connection, the client's or `stop`'s, ends it too.
+async fn discard(body: Incoming, limit: Duration) {
+    let mut rest = Limited::new(body, MAX_BODY_BYTES);
+    let _ = tokio::time::timeout(limit, async {
+        while let Some(Ok(_)) = rest.frame().await {}
+    })
+    .await;
 }
 
 /// A request Node would hand to the `upgrade` event.
@@ -782,22 +810,9 @@ fn raw_url(request: &Parts) -> String {
     }
 }
 
-async fn process(
-    inner: &Arc<Inner>,
-    request: Request<Incoming>,
-    res: &mut ClientRes,
-    upgrade: bool,
-) {
-    if upgrade {
-        let response = inner.websocket_upgrade(request).await;
-        match response {
-            Some(response) => res.send(response),
-            None => res.destroy(),
-        }
-        return;
-    }
-    let (parts, body) = request.into_parts();
-    let url = alias_codex_path(&raw_url(&parts));
+/// Answers a request. What it leaves of the body, `handle` takes in after it.
+async fn process(inner: &Arc<Inner>, parts: &Parts, body: &mut Incoming, res: &mut ClientRes) {
+    let url = alias_codex_path(&raw_url(parts));
     let Ok(target) = parse_request_url(Some(&url)) else {
         send_json_error(
             res,
@@ -917,9 +932,7 @@ async fn process(
     }
     inner.in_flight.fetch_add(1, Ordering::AcqRel);
     let _in_flight = InFlight(&inner.in_flight);
-    inner
-        .proxy_request(&parts, &url, body, res, &pathname)
-        .await;
+    inner.proxy_request(parts, &url, body, res, &pathname).await;
 }
 
 struct HubBridge<'a> {
@@ -1057,7 +1070,7 @@ impl Inner {
     /// body stays counted while the returned guard lives.
     async fn read_body(
         self: &Arc<Self>,
-        mut body: Incoming,
+        body: &mut Incoming,
         res: &mut ClientRes,
     ) -> Option<(Bytes, Buffered)> {
         let mut held = Buffered {
@@ -1065,7 +1078,7 @@ impl Inner {
             held: 0,
         };
         let mut chunks = BytesMut::new();
-        let deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.body_read_timeout;
         loop {
             match tokio::time::timeout_at(deadline, body.frame()).await {
                 Err(_) => {
@@ -1131,7 +1144,7 @@ impl Inner {
         self: &Arc<Self>,
         parts: &Parts,
         url: &str,
-        body: Incoming,
+        body: &mut Incoming,
         res: &mut ClientRes,
         pathname: &str,
     ) {
