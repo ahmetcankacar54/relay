@@ -129,3 +129,47 @@ fn tokens_reads_the_version_3_ledger_relay_app_writes_and_shows_its_api_value() 
     assert_eq!(f.run(&["tokens"]), 0);
     assert!(f.out().contains("API value $12.50"));
 }
+
+#[test]
+fn tokens_adds_what_codex_and_antigravity_used() {
+    let f = cli_fixture(Options::default());
+    let (a, _) = f.saved("A", None);
+    let zone = f.store().state().settings.planning.time_zone;
+    let today = local_date(now(), &zone);
+    let ledger = |who: &str, model: &str, input: u64| {
+        let mut cell = counts(input, 0);
+        cell["cost"] = json!(1.5);
+        json!({ today.as_str(): { who: { model: cell } } })
+    };
+    let claude = json!({ "version": 3, "zone": zone, "complete": true, "pricedAt": 1, "files": {},
+        "days": ledger(&format!("acct:{}", a.id), "claude-opus-5-5", 1000), "slots": {}, "seen": {} });
+    write_private(&f.home.join("token-ledger.json"), &claude.to_string());
+    let agents = |complete: bool| {
+        json!({ "version": 1, "zone": zone, "complete": complete,
+            "days": ledger("codex:someone", "gpt-6.3-astra", 300), "slots": {}, "seen": {} })
+    };
+    let file = f.home.join("agent-token-ledger.json");
+    write_private(&file, &agents(true).to_string());
+    assert_eq!(f.run(&["tokens", "--json"]), 0);
+    let view: Value = serde_json::from_str(&f.out()).unwrap();
+    assert_eq!(view["totals"]["input"], 1300);
+    assert_eq!(view["totals"]["cost"], 3);
+    assert_eq!(view["rows"][1]["agent"], "codex");
+    assert_eq!(view["progress"]["complete"], true);
+    f.clear();
+    assert_eq!(f.run(&["tokens"]), 0);
+    let out = f.out();
+    assert!(out.contains("Other Codex accounts"), "{out}");
+    assert!(out.contains("Anthropic, OpenAI and Google APIs"), "{out}");
+    // Still being read, it says so; one it cannot read is left out.
+    write_private(&file, &agents(false).to_string());
+    f.clear();
+    assert_eq!(f.run(&["tokens", "--json"]), 0);
+    let view: Value = serde_json::from_str(&f.out()).unwrap();
+    assert_eq!(view["progress"]["complete"], false);
+    write_private(&file, "{}");
+    f.clear();
+    assert_eq!(f.run(&["tokens", "--json"]), 0);
+    let view: Value = serde_json::from_str(&f.out()).unwrap();
+    assert_eq!(view["totals"]["input"], 1000);
+}

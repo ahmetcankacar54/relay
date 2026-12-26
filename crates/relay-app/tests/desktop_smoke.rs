@@ -333,6 +333,14 @@ fn desktop_integration() {
     assert_eq!(statistics["range"], 30);
     assert!(["available", "empty"].contains(&statistics["status"].as_str().unwrap()));
     assert_eq!(statistics["heatmap"].as_array().unwrap().len(), 7);
+    assert!(statistics["weekly"]["from"].is_string());
+    assert_eq!(statistics["weekly"]["accounts"], json!([]));
+    let codex = json!({ "range": 30, "agent": "codex" });
+    assert_eq!(ok("usage-statistics", vec![codex])["status"], "empty");
+    rejects(
+        "token-usage",
+        vec![json!({ "range": 30, "agent": "gemini" })],
+    );
     rejects("usage-statistics", vec![json!({ "range": 14 })]);
     rejects(
         "usage-statistics",

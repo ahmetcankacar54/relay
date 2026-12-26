@@ -5,13 +5,11 @@ import { act, createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Usage, UsageStatisticsSection, WarningThreshold } from "../src/pages/Usage";
 import { SummaryTiles } from "../src/pages/usage/SummaryTiles";
-import { AccountBalance } from "../src/pages/usage/AccountBalance";
-import { costSummary } from "../src/pages/usage/cost-summary";
-import type { TokenUsageView } from "../shared/token-usage-view";
-import { costGuides, DailyChart, guideLabel } from "../src/pages/usage/DailyChart";
+import { DailyChart } from "../src/pages/usage/DailyChart";
 import { UsageHeatmap } from "../src/pages/usage/UsageHeatmap";
 import { LimitHits } from "../src/pages/usage/LimitHits";
 import { StatisticsHeader } from "../src/pages/usage/StatisticsHeader";
+import { WeeklyLimits, weekTicks } from "../src/pages/usage/WeeklyLimits";
 import {
   StatisticsRequests,
   STATISTICS_THROTTLE_MS,
@@ -22,7 +20,7 @@ import { errorMessage } from "../src/data/error-message";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
 import { DEFAULT_SETTINGS, type Account, type Snapshot } from "../shared/types";
-import type { UsageStatisticsView } from "../shared/usage-statistics-view";
+import type { UsageStatisticsView, WeeklyHistory } from "../shared/usage-statistics-view";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { fakeDom, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue } from "./i18n";
@@ -122,30 +120,23 @@ const tree = (child: ReactElement, language: Language = "tr") =>
 const render = (child: ReactElement, language: Language = "tr") => renderToStaticMarkup(tree(child, language));
 const text = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "’");
 
-/** Token cells: `n` input tokens and their API value. */
-const tokenCell = (n: number, cost: number, estimated = false) => ({
-  input: n, output: 0, cacheWrite: 0, cacheRead: 0, responses: 1, cost, estimated,
-});
-const zeroCounts = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, responses: 0 };
-// The same 30 days from the token ledger: the 14th $160 (a, b and the terminal), the 9th $30 for a, estimated.
-const tokenView = {
-  range: 30,
-  days: dates.map((date) => ({
-    date,
-    byRow:
-      date === "2026-10-14"
-        ? { a: tokenCell(1_500_000, 120), b: tokenCell(600_000, 39.5), terminal: tokenCell(100_000, 0.5) }
-        : date === "2026-10-09"
-          ? { a: tokenCell(300_000, 30, true) }
-          : {},
-  })),
-  rows: [
-    { key: "a", kind: "account", accountId: "a", name: "Kişisel · Max", estimated: true, totals: { ...zeroCounts, input: 1_800_000, cost: 150 } },
-    { key: "b", kind: "account", accountId: "b", name: "Vertex", estimated: false, totals: { ...zeroCounts, input: 600_000, cost: 39.5 } },
-    { key: "terminal", kind: "terminal", estimated: false, totals: { ...zeroCounts, input: 100_000, cost: 0.5 } },
+/** Thirty days of weeks up to `NOW`: a full one and one going on, an agent's, and one of two pools. */
+const weekly: WeeklyHistory = {
+  from: "2026-09-14T21:00:00.000Z",
+  accounts: [
+    {
+      accountId: "a", name: "Kişisel · Max", average: 84,
+      weeks: [
+        { from: "2026-09-27T07:00:00.000Z", to: "2026-10-04T07:00:00.000Z", percent: 68 },
+        { from: "2026-10-04T07:00:00.000Z", to: "2026-10-11T07:00:00.000Z", percent: 100, fullAt: "2026-10-09T09:30:00.000Z" },
+        { from: "2026-10-11T07:00:00.000Z", to: "2026-10-18T07:00:00.000Z", percent: 31, open: true },
+      ],
+    },
+    { accountId: "g", agent: "antigravity", name: "Google", pool: "Gemini", weeks: [{ from: "2026-10-10T00:00:00.000Z", to: "2026-10-17T00:00:00.000Z", percent: 4, open: true }] },
+    { accountId: "o", agent: "codex", name: "OpenAI", average: 24, weeks: [{ from: "2026-10-05T00:00:00.000Z", to: "2026-10-06T08:00:00.000Z", percent: 24 }] },
   ],
-  totals: { ...zeroCounts, input: 2_500_000_000, cost: 190 },
-} as unknown as TokenUsageView;
+};
+
 test("summary tiles speak only of limits: full periods, periods started, hits and the busiest hours", () => {
   const html = text(render(createElement(SummaryTiles, { view })));
   assert.match(html, /Kullanılan18 dolu dönem/);
@@ -156,7 +147,7 @@ test("summary tiles speak only of limits: full periods, periods started, hits an
   assert.doesNotMatch(html, /Pro birimi|API karşılığı|token/);
   // How much of the range Relay could read, and what the numbers count, is behind the section's ⓘ, not on the page.
   const markup = render(createElement(SummaryTiles, { view }));
-  assert.match(markup, /data-slot="summary-tiles"[\s\S]*?<h2[^>]*>Özet<\/h2>[\s\S]*?aria-label="Nasıl çalışır"/);
+  assert.match(markup, /data-slot="summary-tiles"[\s\S]*?<h2[^>]*>Claude’un 5 saatlik limitleri<\/h2>[\s\S]*?aria-label="Nasıl çalışır"/);
   assert.doesNotMatch(html, /Bu aralığın %83 kadarında/);
   // The unit stays on one line in smaller type beside the large number.
   assert.match(render(createElement(SummaryTiles, { view })), /18 <span class="[^"]*whitespace-nowrap[^"]*">dolu dönem<\/span>/);
@@ -179,24 +170,53 @@ test("summary tiles explain a missing previous period and a range without one", 
   assert.match(text(render(createElement(SummaryTiles, { view: lower }), "en")), /−8% vs the previous/);
 });
 
-test("account balance is a table: share, average fill and idle days under their headers, then the insight", () => {
-  const html = render(createElement(AccountBalance, { view, accounts }));
-  const plain = text(html);
-  assert.match(plain, /Hesap dengesiHesapPayOrt\. doluluk/);
-  assert.match(html, /data-slot="badge"[^>]*>Max 5×</);
-  assert.match(html, /data-slot="badge"[^>]*>Team · 8</);
-  assert.match(plain, /Kişisel · MaxMax 5×%58%712 gün/);
-  assert.match(plain, /Eski hesap%15—1 gün/);
+test("each account's line has its periods, share, average fill and idle days under their names, then the insight", () => {
+  const html = render(createElement(DailyChart, { view, accounts, zone: ZONE }));
+  const plain = text(html.replace(/<style[\s\S]*?<\/style>/g, ""));
+  assert.match(plain, /KullanılanPayOrt\. dolulukBoşta/);
+  assert.match(plain, /Kişisel · Max · Max 5×320%58%712 gün/);
+  // A Team plan says the weight it counts with; a former account has no plan and no fill.
+  assert.match(plain, /Vertex · Team · 840%27%446 gün/);
+  assert.match(plain, /Eski hesap20%15—1 gün/);
   assert.match(plain, /Vertex \(Team\) dönemlerinin ortalama yalnızca %9 kadarını dolduruyor\./);
-  assert.doesNotMatch(plain, / · doluluk|boşta \d/);
-  // Share bars take each account's own colour, as its dot (both fixture accounts are olive); a former account is grey.
-  assert.match(html, /bg-account-olive[^"]*" style="width:58%"/);
-  assert.match(html, /bg-account-olive[^"]*" style="width:27%"/);
-  assert.match(html, /bg-account-none[^"]*" style="width:15%"/);
-  const en = text(render(createElement(AccountBalance, { view, accounts }), "en"));
+  const en = text(render(createElement(DailyChart, { view, accounts, zone: ZONE }), "en"));
   assert.match(en, /Former account/);
   assert.match(en, /2 days/);
   assert.match(en, /1 day(?!s)/);
+});
+
+test("every account's weeks stand under its agent, in words too, with how full the finished ones got", () => {
+  const html = render(createElement(WeeklyLimits, { history: weekly, range: 30, zone: ZONE, now: NOW }));
+  const plain = text(html);
+  assert.match(html, /data-slot="weekly-limits"[\s\S]*?<h2[^>]*>Haftalık limitler<\/h2>[\s\S]*?aria-label="Nasıl çalışır"/);
+  // Claude's, Codex's, Antigravity's, whatever order they came in; a pool goes with its account.
+  assert.match(plain, /OrtalamaClaudeKişisel · Max%84.*CodexOpenAI%24.*AntigravityGoogle · Gemini—/);
+  assert.match(plain, /27 Eyl – 4 Eki: %68 doldu4 Eki – 11 Eki: %100 doldu · dolduğu an 9 Eki 12:3011 Eki – 18 Eki: %31 doldu · sürüyor/);
+  // Each week is as long as it lasted and filled as far as it was used; one used up is marked.
+  const weeks = [...html.matchAll(/data-slot="limit-week"( data-full="true")?[^>]*style="inset-inline-start:([\d.]+)%;width:([\d.]+)%"[\s\S]*?class="block[^"]*?(bg-crit|bg-meter)" style="width:(\d+)%"/g)]
+    .map(([, full, start, width, tone, used]) => [!!full, Math.round(+start), Math.round(+width), tone, +used]);
+  assert.deepEqual(weeks, [
+    [false, 42, 24, "bg-meter", 68],
+    [true, 66, 24, "bg-crit", 100],
+    // The one going on ends today.
+    [false, 89, 11, "bg-meter", 31],
+    // Codex began a new one early.
+    [false, 68, 5, "bg-meter", 24],
+    [false, 85, 15, "bg-meter", 4],
+  ]);
+  assert.match(plain, /7 EkiBugün$/);
+  const en = text(render(createElement(WeeklyLimits, { history: weekly, range: 30, zone: ZONE, now: NOW }), "en"));
+  assert.match(en, /4 Oct – 11 Oct: filled to 100% · full on 9 Oct, 12:30/);
+  const none = text(render(createElement(WeeklyLimits, { history: { ...weekly, accounts: [] }, range: 30, zone: ZONE, now: NOW })));
+  assert.match(none, /Bu aralıkta haftalık limit okunmadı\./);
+});
+
+test("the dates under the weeks count back from today and keep clear of the start", () => {
+  const day = 86_400_000;
+  const back = (range: number) => weekTicks(NOW - range * day, NOW, range).map((tick) => Math.round((NOW - tick.time) / day));
+  assert.deepEqual(back(7), [6, 5, 4, 3, 2, 1]);
+  assert.deepEqual(back(30), [21, 14, 7]);
+  assert.deepEqual(back(90), [63, 42, 21]);
 });
 
 /** The daily chart's days as its screen-reader list ("Günlük değerler", "Daily values") says them, one line each. */
@@ -205,13 +225,12 @@ const dayLines = (html: string) => {
   return [...list.slice(0, list.indexOf("</ul>")).matchAll(/<li>([^<]*)<\/li>/g)].map((m) => m[1]);
 };
 
-test("the daily chart's series are the accounts in their own colours, and each day says its total and a limit hit", () => {
-  // Recharts draws the bars and the pointer's day detail in the browser only; the page's markup carries the
-  // series' colours and, for screen readers and as the chart's table, every day with its total and its hit.
+test("the daily chart's curves are one quiet grey, and each day says its total and a limit hit", () => {
+  // Recharts draws the curves and the pointer's day detail in the browser only; the page's markup carries
+  // the series' colour and, for screen readers and as the chart's table, every day with its total and its hit.
   const html = render(createElement(DailyChart, { view, accounts, zone: ZONE }));
-  assert.match(html, /--color-a: var\(--account-olive\)/);
-  assert.match(html, /--color-b: var\(--account-olive\)/);
-  assert.match(html, /--color-former: var\(--account-none\)/);
+  for (const key of ["a", "b", "former"]) assert.match(html, new RegExp(`--color-${key}: var\\(--meter\\)`));
+  assert.doesNotMatch(html, /--account-/);
   const days = dayLines(html);
   assert.equal(days.at(-1), "14 Ekim Çarşamba: 120 dolu dönem, limite takıldı");
   assert.equal(days[0], "15 Eylül Salı: 0 dolu dönem");
@@ -230,37 +249,14 @@ test("the daily chart draws one labelled bar group per day, in full periods, and
     "12 Ekim Pazartesi",
     "14 Ekim Çarşamba",
   ]);
+  // Another agent's hit, on the 13th, is no day of these accounts'.
+  const others = { ...view, hits: [...view.hits, { accountId: "g", name: "Google", kind: "weekly" as const, at: "2026-10-13T08:05:00.000Z" }] };
+  assert.deepEqual(dayLines(render(createElement(DailyChart, { view: others, accounts, zone: ZONE }))), days);
   assert.match(html, /<section data-slot="daily-chart"[^>]*>[\s\S]*?<h2[^>]*>Günlük<\/h2>/);
   assert.doesNotMatch(html, /<title>/);
-  // On the Limits tab the chart has no unit switch.
   assert.doesNotMatch(html, /data-slot="toggle-group"/);
-  const plain = text(html);
-  assert.match(plain, /30 günde [\d.,]+ dolu dönem\. En yoğun gün 9 Eki: 240\./);
   const en = dayLines(render(createElement(DailyChart, { view, accounts, zone: ZONE }), "en"));
   assert.ok(en.includes("Wednesday 14 October: 120 full periods, limit hit"), en.join("\n"));
-});
-
-test("the daily chart's $ guides sit at round values from the data's scale", () => {
-  assert.deepEqual(costGuides(160), [75, 150]);
-  assert.deepEqual(costGuides(300), [150, 300]);
-  assert.deepEqual(costGuides(99), [40, 80]);
-  assert.deepEqual(costGuides(1.2), [0.5, 1]);
-  assert.equal(costGuides(0.05), undefined);
-  assert.equal(costGuides(0), undefined);
-  // Their labels drop the cents a round value does not need.
-  assert.equal(guideLabel(75, "tr"), "$75");
-  assert.equal(guideLabel(2.5, "tr"), "$2,5");
-  assert.equal(guideLabel(1500, "en"), "$1,500");
-});
-
-test("given a token view the daily chart still switches to tokens and the API value", () => {
-  const html = render(createElement(DailyChart, { view, tokens: tokenView, accounts, zone: ZONE }));
-  // The measure switch sits beside the section's title, the API value named for screen readers.
-  const toggle = /<h2[^>]*>Günlük<\/h2>[\s\S]*?(<div[^>]*data-slot="toggle-group"[^>]*>)/.exec(html)?.[1] ?? "";
-  assert.match(toggle, /aria-label="Ölçü"/);
-  assert.match(html, /aria-label="API karşılığı"/);
-  // It starts on the limits, in full periods.
-  assert.equal(dayLines(html).at(-1), "14 Ekim Çarşamba: 120 dolu dönem, limite takıldı");
 });
 
 test("the heatmap has 7 × 24 cells in five even steps, day and hour totals, and the busiest hours", () => {
@@ -290,6 +286,8 @@ test("limit hits are a table, newest first, with how long each stayed full", () 
   assert.match(html, /Eski hesaphaftalıksürüyor/);
   const en = text(render(createElement(LimitHits, { view, zone: ZONE }), "en"));
   assert.match(en, /Former accountweeklyongoing/);
+  const pool = { accountId: "g", name: "Google", pool: "Gemini", kind: "weekly" as const, at: "2026-10-13T08:05:00.000Z", until: "2026-10-14T08:05:00.000Z" };
+  assert.match(text(render(createElement(LimitHits, { view: { ...view, hits: [pool] }, zone: ZONE }))), /Google · Geminihaftalık1 gün/);
   const quiet = text(render(createElement(LimitHits, { view: { ...view, hits: [] }, zone: ZONE })));
   assert.match(quiet, /Bu aralıkta limite takılma yok/);
 });
@@ -298,18 +296,28 @@ test("the statistics section is limits only, in its order, with the explanation 
   const html = render(
     createElement(UsageStatisticsSection, { state: { view, loading: false }, accounts, zone: ZONE }),
   );
-  // The summary, the days, the balance beside the hits, then the working hours: each a titled section.
-  const titles = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((m) => m[1]);
-  assert.deepEqual(titles, ["Özet", "Günlük", "Hesap dengesi", "Limite takılmalar", "Çalışma saatleri"]);
+  // The summary, the days, the hits, then the working hours: each a titled section.
+  const titlesOf = (html: string) => [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((m) => m[1]);
+  const fiveHour = ["Claude’un 5 saatlik limitleri", "Günlük"];
+  assert.deepEqual(titlesOf(html), [...fiveHour, "Limite takılmalar", "Çalışma saatleri"]);
   assert.match(text(html), /Kullanılan/);
   // How the numbers are made is the summary's ⓘ, not a disclosure at the bottom.
   assert.match(html, /data-slot="summary-tiles"[\s\S]*?aria-label="Nasıl çalışır"/);
   assert.doesNotMatch(html, /<details|Bu sayılar nasıl hesaplanıyor/);
-  // Tokens and the API value live on their own tab, even when a token view is given.
-  const withTokens = render(
-    createElement(UsageStatisticsSection, { state: { view, loading: false }, accounts, zone: ZONE, tokens: tokenView }),
-  );
-  assert.doesNotMatch(withTokens, /data-slot="toggle-group"|range-tokens|API karşılığı \$/);
+  // With every agent's weeks, those and the hits come first.
+  const section = (more: Partial<Parameters<typeof UsageStatisticsSection>[0]>) =>
+    render(createElement(UsageStatisticsSection, { state: { view: { ...view, weekly }, loading: false }, accounts, zone: ZONE, ...more }));
+  const all = ["Haftalık limitler", "Limite takılmalar", ...fiveHour, "Çalışma saatleri"];
+  assert.deepEqual(titlesOf(section({})), all);
+  assert.deepEqual(titlesOf(section({ agent: "claude" })), all);
+  // Another agent's have no five-hour periods of Claude's under them, nor an empty notice of them.
+  const codex: Account = { ...c, id: "o", name: "OpenAI", provider: "codex" };
+  for (const only of [{ agent: "codex" as const }, { accountId: "o", accounts: [...accounts, codex] }]) {
+    const html = section({ ...only, state: { view: { ...emptyView("empty"), weekly }, loading: false } });
+    assert.deepEqual(titlesOf(html), ["Haftalık limitler", "Limite takılmalar"]);
+    assert.doesNotMatch(text(html), /Henüz veri yok|Bu hesap için kullanım kaydı yok/);
+  }
+  assert.doesNotMatch(html, /API karşılığı \$/);
 });
 
 test("the statistics section shows the empty, unavailable, no-identity, loading and error states", () => {
@@ -334,10 +342,10 @@ test("the statistics section shows the empty, unavailable, no-identity, loading 
   // A failed refresh keeps the last view under a short alert.
   const stale = render(createElement(UsageStatisticsSection, { state: { view, loading: false, error: "boom" }, accounts, zone: ZONE }));
   assert.match(stale, /role="alert"[^>]*>.*İstatistikler yenilenemedi\..*boom/);
-  assert.match(text(stale), /Hesap dengesi/);
+  assert.match(text(stale), /Çalışma saatleri/);
   assert.doesNotMatch(text(stale), /İstatistikler alınamadı/);
   for (const html of [section({ view: emptyView("empty"), loading: false }), section({ loading: true })])
-    assert.doesNotMatch(html, /Hesap dengesi|Limite takılmalar/);
+    assert.doesNotMatch(html, /Çalışma saatleri|Limite takılmalar/);
 
   const en = (state: Parameters<typeof UsageStatisticsSection>[0]["state"], accountId?: string) =>
     text(render(createElement(UsageStatisticsSection, { state, accounts, zone: ZONE, accountId }), "en"));
@@ -348,16 +356,20 @@ test("the statistics section shows the empty, unavailable, no-identity, loading 
 
 test("the header offers 7/30/90 days and an account filter", () => {
   const html = render(
-    createElement(StatisticsHeader, { range: 30, onRange() {}, accountId: undefined, onAccount() {}, accounts }),
+    createElement(StatisticsHeader, { range: 30, onRange() {}, filter: {}, onFilter() {}, accounts }),
   );
   const plain = text(html);
   for (const label of ["7 gün", "30 gün", "90 gün", "Tüm hesaplar"]) assert.match(plain, new RegExp(label));
   assert.match(html, /aria-checked="true"[^>]*>30 gün|data-state="on"[^>]*>30 gün/);
   const filtered = text(
-    render(createElement(StatisticsHeader, { range: 7, onRange() {}, accountId: "b", onAccount() {}, accounts }), "en"),
+    render(createElement(StatisticsHeader, { range: 7, onRange() {}, filter: { accountId: "b" }, onFilter() {}, accounts }), "en"),
   );
   assert.match(filtered, /Vertex/);
   assert.match(filtered, /7 days/);
+  // An agent stands for all of its accounts.
+  const codex: Account = { ...c, id: "o", name: "OpenAI", provider: "codex" };
+  const header = createElement(StatisticsHeader, { range: 7, onRange() {}, filter: { agent: "codex" }, onFilter() {}, accounts: [...accounts, codex] });
+  assert.match(text(render(header)), /Codex/);
 });
 
 test("Usage's limits page has the range and account filter, and no tabs", () => {
@@ -497,7 +509,6 @@ test("the daily chart writes five-digit days in full, with the thousands separat
   // The y labels are Recharts' (drawn in the browser) and use the same number format as these lines.
   const html = render(createElement(DailyChart, { view: ninety, accounts, zone: ZONE }));
   assert.ok(dayLines(html).includes("5 Ekim Pazartesi: 12.265 dolu dönem"), dayLines(html).slice(78, 82).join("\n"));
-  assert.match(text(html), /En yoğun gün 5 Eki: 12\.265\./);
 });
 
 test("statistics cards reuse their number and date formatters", (t) => {
@@ -534,28 +545,7 @@ test("every statistics message panda is playful: a click on it plays a trick", (
   assert.doesNotMatch(html({ view, loading: false }), /data-playful/);
 });
 
-test("the Limits tab's tiles and balance never show tokens or the API value", () => {
+test("the Limits tab's tiles and days never show tokens or the API value", () => {
   assert.doesNotMatch(text(render(createElement(SummaryTiles, { view }))), /API karşılığı|token/);
-  assert.doesNotMatch(text(render(createElement(AccountBalance, { view, accounts }))), /\$/);
-});
-
-test("the cost summary takes the range's total, its daily average and the account rows", () => {
-  const priced = costSummary({
-    range: 7,
-    days: Array.from({ length: 7 }, (_, i) => ({ date: `2026-10-1${i}`, byRow: {} })),
-    rows: [
-      { key: "a", kind: "account", accountId: "a", estimated: false, totals: { input: 1, output: 1, cacheWrite: 0, cacheRead: 0, responses: 1, cost: 60 } },
-      { key: "b", kind: "account", accountId: "b", estimated: true, totals: { input: 1, output: 1, cacheWrite: 0, cacheRead: 0, responses: 1, cost: 10 } },
-      { key: "terminal", kind: "terminal", estimated: false, totals: { input: 1, output: 1, cacheWrite: 0, cacheRead: 0, responses: 1, cost: 0.5 } },
-    ],
-    totals: { input: 3, output: 3, cacheWrite: 0, cacheRead: 0, responses: 3, cost: 70.5 },
-  } as unknown as TokenUsageView);
-  assert.deepEqual(priced, {
-    total: 70.5,
-    estimated: false,
-    perDay: 70.5 / 7,
-    byAccount: { a: { cost: 60, estimated: false }, b: { cost: 10, estimated: true } },
-  });
-  assert.equal(costSummary(undefined), undefined);
-  assert.equal(costSummary({ range: 7, days: [], rows: [], totals: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, responses: 0 } } as unknown as TokenUsageView), undefined);
+  assert.doesNotMatch(text(render(createElement(DailyChart, { view, accounts, zone: ZONE }))), /\$/);
 });

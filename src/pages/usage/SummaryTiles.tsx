@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import type { UsageStatisticsView } from "../../../shared/usage-statistics-view";
-import { Card } from "@/components/ui/card";
 import { PageSection } from "@/components/PageSection";
 import { useI18n, type Language } from "@/data/i18n";
 import { formatPercent } from "@/lib/meter";
@@ -59,7 +58,7 @@ export function SummaryTiles({ view }: { view: UsageStatisticsView }) {
   const window = totals.busiestWindow;
   return (
     <PageSection
-      title={t("summaryTiles.summary")}
+      title={t("summaryTiles.claudesFiveHourLimits")}
       slot="summary-tiles"
       info={
         <>
@@ -67,7 +66,6 @@ export function SummaryTiles({ view }: { view: UsageStatisticsView }) {
         </>
       }
     >
-    <Card className="gap-3 px-4 py-3.5">
       <div className="grid grid-cols-2 gap-4 @2xl:grid-cols-4">
         <Tile
           label={t("summaryTiles.used")}
@@ -101,7 +99,6 @@ export function SummaryTiles({ view }: { view: UsageStatisticsView }) {
           }
         />
       </div>
-    </Card>
     </PageSection>
   );
 }

@@ -2,8 +2,8 @@ import { DEFAULT_SETTINGS } from "../shared/types";
 import { intentHash, sessionsThreadHash } from "./app/routes";
 import { usageSample, type UsageSample } from "../shared/usage-statistics";
 import { foldSamples } from "../shared/usage-rollups";
-import { buildStatisticsView } from "../shared/usage-statistics-view";
-import { buildTokenUsageView } from "../shared/token-usage-view";
+import { buildStatisticsView, type WeeklyHistory } from "../shared/usage-statistics-view";
+import { buildTokenUsageView, type TokenAgent } from "../shared/token-usage-view";
 import { estimateCost } from "../shared/model-prices";
 import { addDays, lostFoundCollection, mondayOf } from "../shared/lost-found";
 import type { LedgerSnapshot, TokenCounts } from "../shared/token-usage-view";
@@ -138,6 +138,8 @@ const otherIds = {
   ag1: "a9a9a9a9-4a1b-4c2d-8e3f-000000000002",
   ag2: "a9a9a9a9-4a1b-4c2d-8e3f-000000000003",
 };
+/** The ChatGPT account of the sample's Codex sign-in, which Codex's own logs name. */
+const CODEX_ACCOUNT = "c0de0000-4a1b-4c2d-8e3f-000000000009";
 const signedIn = (email: string, subscription: string) => ({
   loggedIn: true,
   checkedAt: new Date().toISOString(),
@@ -145,7 +147,7 @@ const signedIn = (email: string, subscription: string) => ({
   subscription,
 });
 accounts.push(
-  { id: otherIds.codex, name: "OpenAI · Codex", kind: "personal", group: "personal", color: "olive", provider: "codex", createdAt: new Date().toISOString(), auth: signedIn("codex@example.test", "plus") },
+  { id: otherIds.codex, name: "OpenAI · Codex", kind: "personal", group: "personal", color: "olive", provider: "codex", createdAt: new Date().toISOString(), auth: { ...signedIn("codex@example.test", "plus"), accountUuid: CODEX_ACCOUNT } },
   { id: otherIds.ag1, name: "Google · Antigravity", kind: "personal", group: "personal", color: "blue", provider: "antigravity", createdAt: new Date().toISOString(), auth: signedIn("google1@example.test", "pro") },
   { id: otherIds.ag2, name: "Google · Antigravity 2", kind: "personal", group: "personal", color: "plum", provider: "antigravity", createdAt: new Date().toISOString(), auth: signedIn("google2@example.test", "ultra") },
 );
@@ -321,6 +323,23 @@ function previewTokenLedger(): LedgerSnapshot {
       byWho.terminal = {
         "claude-opus-4-7": priced("claude-opus-4-7", counts(1 + (ago % 4), 0.5)),
       };
+    // The other agents: GPT most working days, Antigravity now and then, some of it from before
+    // Relay knew whose it was.
+    const other = (model: string, weight: number, perMillion: number) => {
+      const c = counts(weight, 0.4);
+      const tokens = c.input + c.output + c.cacheWrite + c.cacheRead;
+      return { [model]: { ...c, cost: (tokens / 1e6) * perMillion, unpriced: 0 } };
+    };
+    if (ago % 7 < 5)
+      byWho[ago > 24 ? "codex:former" : `codex:${CODEX_ACCOUNT}`] = {
+        ...other("gpt-6.3-astra", 1 + ((ago * 5) % 7), 0.9),
+        ...(ago % 3 === 0 ? other("gpt-6.2-sol", 1 + (ago % 3), 0.25) : {}),
+      };
+    if (ago % 4 !== 1)
+      byWho[ago > 17 ? "antigravity" : `antigravity:${ago % 5 === 0 ? otherIds.ag2 : otherIds.ag1}`] = {
+        ...other("gemini-4-neon", 1 + ((ago * 3) % 5), 0.35),
+        ...(ago % 5 === 2 ? other("gemini-4-hydrogen", 2, 0.18) : {}),
+      };
     if (ago % 6 === 2)
       byWho.unknown = {
         "claude-sonnet-4-6": priced("claude-sonnet-4-6", counts(1 + (ago % 3), 0.3)),
@@ -349,6 +368,51 @@ function previewTokenLedger(): LedgerSnapshot {
     slots,
     slotsSince: today - 10 * day,
     progress: { scannedBytes: 1, totalBytes: 1, complete: true },
+  };
+}
+/** Every account's weeks: how full each got, back from the one going on. */
+const PREVIEW_WEEKS: { id: string; pool?: string; agent?: "codex" | "antigravity"; resetsIn: number; percents: number[] }[] = [
+  { id: ids[0], resetsIn: 3.2, percents: [48, 92, 100, 71, 84, 63, 100, 77, 58, 90, 81, 66, 74, 52] },
+  { id: ids[1], resetsIn: 5.4, percents: [22, 64, 57, 100, 43, 71, 38, 55, 80, 49, 61, 70, 33, 45] },
+  { id: ids[2], resetsIn: 1.6, percents: [83, 78, 69, 88, 74, 91, 66, 85, 79, 94, 72, 60, 81, 77] },
+  { id: otherIds.codex, agent: "codex", resetsIn: 6.1, percents: [4, 37, 88, 100, 54, 32, 46, 65, 19, 28] },
+  { id: otherIds.ag1, agent: "antigravity", pool: "Gemini", resetsIn: 4.3, percents: [31, 44, 12, 67] },
+  { id: otherIds.ag1, agent: "antigravity", pool: "Claude & GPT", resetsIn: 4.3, percents: [9, 0, 21, 14] },
+];
+
+function previewWeekly(range: number, accountId?: string, agent?: TokenAgent): WeeklyHistory {
+  const now = Date.now();
+  const day = 86_400_000;
+  const from = Date.parse(`${localDate(now - (range - 1) * day, state.settings.planning.timeZone)}T00:00:00Z`);
+  const iso = (time: number) => new Date(time).toISOString();
+  return {
+    from: iso(from),
+    accounts: PREVIEW_WEEKS.flatMap((row) => {
+      const account = accounts.find((a) => a.id === row.id);
+      if (!account || (accountId && accountId !== row.id) || (agent && agent !== (row.agent ?? "claude"))) return [];
+      const weeks = row.percents
+        .map((percent, ago) => {
+          const to = now + (row.resetsIn - ago * 7) * day;
+          return { from: iso(to - 7 * day), to: iso(to), percent, ago, ends: to };
+        })
+        .filter((week) => week.ends > from && week.percent > 0)
+        .reverse();
+      const done = weeks.filter((week) => week.ago > 0).map((week) => week.percent);
+      return [
+        {
+          accountId: row.id,
+          ...(row.agent ? { agent: row.agent } : {}),
+          name: account.name,
+          ...(row.pool ? { pool: row.pool } : {}),
+          weeks: weeks.map(({ ago, ends, ...week }) => ({
+            ...week,
+            ...(week.percent >= 100 ? { fullAt: iso(ends - 2.4 * day) } : {}),
+            ...(ago === 0 ? { open: true as const } : {}),
+          })),
+          ...(done.length ? { average: Math.round(done.reduce((a, b) => a + b, 0) / done.length) } : {}),
+        },
+      ];
+    }),
   };
 }
 /**
@@ -1535,23 +1599,38 @@ export const previewApi: RelayAPI = {
   recoverDesktop: desktopOnly,
   // The meters come with it, as the app's does (crates/relay-app/src/ipc/snapshots.rs).
   panelSnapshot: async () => structuredClone({ ...state, meters: previewMeters(state.settings) }),
-  usageStatistics: async ({ range, accountId }) =>
-    buildStatisticsView({
-      rollups: foldSamples(previewSamples(), Date.now()),
+  usageStatistics: async ({ range, accountId, agent }) => {
+    const claude = agent === undefined || agent === "claude";
+    const weekly = previewWeekly(range, accountId, agent);
+    const view = buildStatisticsView({
+      ...(claude ? { rollups: foldSamples(previewSamples(), Date.now()) } : {}),
       available: true,
-      accounts,
+      accounts: claude ? accounts : [],
       range,
       ...(accountId ? { accountId } : {}),
       zone: state.settings.planning.timeZone,
       hours: { weekday: state.settings.planning.weekday, weekend: state.settings.planning.weekend },
       now: Date.now(),
-    }),
-  tokenUsage: async ({ range, accountId }) =>
+    });
+    // When a limit of the other agents' was full, among Claude's.
+    const hits = weekly.accounts.flatMap(({ accountId, name, pool, agent, weeks }) =>
+      agent === undefined
+        ? []
+        : weeks.flatMap(({ fullAt, to, open }) =>
+            fullAt === undefined
+              ? []
+              : [{ accountId, name, ...(pool ? { pool } : {}), kind: "weekly" as const, at: fullAt, ...(open ? {} : { until: to }) }],
+          ),
+    );
+    return { ...view, hits: [...view.hits, ...hits], weekly };
+  },
+  tokenUsage: async ({ range, accountId, agent }) =>
     buildTokenUsageView({
       ledger: previewTokenLedger(),
       accounts,
       range,
       ...(accountId ? { accountId } : {}),
+      ...(agent ? { agent } : {}),
       zone: state.settings.planning.timeZone,
       now: Date.now(),
       exactSince: Date.now() - 12 * 86_400_000,

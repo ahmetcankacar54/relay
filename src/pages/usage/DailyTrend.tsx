@@ -4,16 +4,22 @@ import type { CategoricalChartFunc } from "recharts/types/chart/types";
 import { ChartContainer, ChartTooltip, type ChartConfig } from "@/components/ui/chart";
 import { cn } from "@/lib/utils";
 
-/** One line under the total: an account (or a row that is no account), its colour and its period total. */
+/** One line under the total: an account (or a row that is no account) and its period total. */
 export interface TrendSeries {
   key: string;
   name: string;
-  /** A CSS colour: the account's token, or a grey for rows that are no account. */
-  color: string;
   /** The period's total, written as the page writes values. */
   total: string;
-  /** A dot before the name (the page's own, so it matches its legends). */
-  dot?: ReactNode;
+  /** What stands after it, one for each of `columns`. */
+  cells?: ReactNode[];
+}
+
+/** Lines that belong together under a name of their own, with what they add up to. */
+export interface TrendGroup {
+  key: string;
+  name: ReactNode;
+  total: string;
+  series: TrendSeries[];
 }
 
 export interface TrendDay {
@@ -25,15 +31,19 @@ export interface TrendDay {
   values: Record<string, number>;
 }
 
+/** What the small curves are drawn in: one grey, as each has its name beside it. */
+const CURVE = "var(--meter)";
+
 /**
  * A daily trend in two parts: the day's total as one calm curve (a red dot on a day with a limit
- * hit), then one small curve per account in its own colour with its period total. Pointing at a day
- * marks it on every curve (the charts share a sync id) and the tooltip says the breakdown. Shared by
- * the Limit history and the Tokens page, so both read alike.
+ * hit), then one small curve per account with its period total, under their agents' names when
+ * `groups` are given. Pointing at a day marks it on every curve (the charts share a sync id) and the
+ * tooltip says the breakdown. Shared by the Limit history and the Tokens page, so both read alike.
  */
 export function DailyTrend({
   days,
-  series,
+  groups,
+  columns = [],
   totalLabel,
   tickDay,
   tickValue,
@@ -45,7 +55,10 @@ export function DailyTrend({
   slot,
 }: {
   days: TrendDay[];
-  series: TrendSeries[];
+  /** The lines under the total; with one group its name is left out. */
+  groups: TrendGroup[];
+  /** Names over the lines' figures, the total's first; a narrow page then drops the curves. */
+  columns?: string[];
   /** The total's name in the tooltip config ("Dolu dönem", "Token"). */
   totalLabel: string;
   tickDay: (date: string) => string;
@@ -68,8 +81,12 @@ export function DailyTrend({
     date: day.date,
     total: day.total,
     hit: day.hit,
-    ...Object.fromEntries(series.map((s) => [s.key, day.values[s.key] ?? 0])),
+    ...Object.fromEntries(
+      groups.flatMap((group) => group.series).map((s) => [s.key, day.values[s.key] ?? 0]),
+    ),
   }));
+  const named = groups.length > 1;
+  const wide = columns.length > 0;
   const totalConfig: ChartConfig = { total: { label: totalLabel, color: "var(--meter)" } };
   const click: CategoricalChartFunc | undefined = onPick
     ? (state) => {
@@ -99,11 +116,11 @@ export function DailyTrend({
             strokeWidth={2}
             fill={`url(#${id}-total)`}
             isAnimationActive={false}
-            activeDot={{ r: 4, fill: "var(--color-total)", stroke: "var(--card)", strokeWidth: 2 }}
-            // A day with a limit hit: a red dot on the curve, ringed by the card so it stands off it.
+            activeDot={{ r: 4, fill: "var(--color-total)", stroke: "var(--background)", strokeWidth: 2 }}
+            // A day with a limit hit: a red dot on the curve, ringed by the page so it stands off it.
             dot={(props: { cx?: number; cy?: number; index?: number; payload?: { hit?: boolean } }) =>
               props.payload?.hit && props.cx !== undefined && props.cy !== undefined ? (
-                <circle key={props.index} cx={props.cx} cy={props.cy} r={3.5} fill="var(--crit)" stroke="var(--card)" strokeWidth={2} />
+                <circle key={props.index} cx={props.cx} cy={props.cy} r={3.5} fill="var(--crit)" stroke="var(--background)" strokeWidth={2} />
               ) : (
                 <g key={props.index} />
               )
@@ -112,40 +129,59 @@ export function DailyTrend({
           {children}
         </AreaChart>
       </ChartContainer>
-      {series.length > 0 && (
-        <ul data-slot="trend-series" className="grid gap-1.5 border-t pt-3">
-          {series.map((s) => (
-            <li key={s.key} className="grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)_auto] items-center gap-3 text-xs">
-              <span className="flex min-w-0 items-center gap-1.5">
-                {s.dot ?? <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ background: s.color }} />}
-                <span className="truncate text-muted-foreground">{s.name}</span>
-              </span>
-              <ChartContainer config={{ [s.key]: { label: s.name, color: s.color } }} className="aspect-auto h-7 w-full">
-                <AreaChart data={data} margin={{ top: 3, right: 6, bottom: 3, left: 0 }} syncId={id}>
-                  <defs>
-                    <linearGradient id={`${id}-${s.key}`} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={`var(--color-${s.key})`} stopOpacity={0.4} />
-                      <stop offset="100%" stopColor={`var(--color-${s.key})`} stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
-                  <YAxis hide domain={[0, "dataMax"]} />
-                  {/* The cursor follows the total's; the breakdown is in the total's tooltip. */}
-                  <ChartTooltip cursor={{ stroke: "var(--border)" }} content={() => null} />
-                  <Area
-                    dataKey={s.key}
-                    type="monotone"
-                    stroke={`var(--color-${s.key})`}
-                    strokeWidth={1.5}
-                    fill={`url(#${id}-${s.key})`}
-                    isAnimationActive={false}
-                    activeDot={{ r: 2.5, fill: `var(--color-${s.key})`, stroke: "var(--card)", strokeWidth: 1.5 }}
-                  />
-                </AreaChart>
-              </ChartContainer>
-              <b className={cn("text-right font-medium tabular-nums")}>{s.total}</b>
-            </li>
+      {data.length > 0 && groups.some((group) => group.series.length > 0) && (
+        // One grid for every line, so the curves start and end together whatever their figures.
+        <div
+          data-slot="trend-series"
+          className={cn("grid items-center gap-x-4 text-sm", !wide && "border-t pt-2 grid-cols-[minmax(0,10rem)_minmax(0,1fr)_auto] @2xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto]")}
+          style={wide ? { gridTemplateColumns: `minmax(0,14rem) minmax(0,1fr) repeat(${columns.length}, auto)` } : undefined}
+        >
+          {wide && (
+            <div className="col-span-full grid grid-cols-subgrid pb-1 text-xs text-muted-foreground">
+              {columns.map((column, i) => (
+                <span key={column} className={cn("text-end", i === 0 && "col-start-3")}>{column}</span>
+              ))}
+            </div>
+          )}
+          {groups.map((group) => (
+            <div key={group.key} role="group" data-slot="trend-group" className="col-span-full grid grid-cols-subgrid items-center not-first:mt-2 not-first:border-t not-first:pt-2">
+              {named && (
+                <div className="col-span-full grid min-h-8 grid-cols-subgrid items-center">
+                  <span className="col-span-2 min-w-0 truncate font-medium">{group.name}</span>
+                  <b className="text-end font-semibold tabular-nums">{group.total}</b>
+                </div>
+              )}
+              <ul className="contents">
+                {group.series.map((s) => (
+                  <li key={s.key} className="col-span-full grid min-h-8 grid-cols-subgrid items-center">
+                    <span className={cn("min-w-0 truncate text-muted-foreground", named && "ps-6")} title={s.name}>{s.name}</span>
+                    <ChartContainer config={{ [s.key]: { label: s.name, color: CURVE } }} className={cn("aspect-auto h-6 w-full", wide && "invisible @2xl:visible")}>
+                      <AreaChart data={data} margin={{ top: 3, right: 6, bottom: 2, left: 0 }} syncId={id}>
+                        <YAxis hide domain={[0, "dataMax"]} />
+                        {/* The cursor follows the total's; the breakdown is in the total's tooltip. */}
+                        <ChartTooltip cursor={{ stroke: "var(--border)" }} content={() => null} />
+                        <Area
+                          dataKey={s.key}
+                          type="monotone"
+                          stroke={`var(--color-${s.key})`}
+                          strokeWidth={1.25}
+                          fill={`var(--color-${s.key})`}
+                          fillOpacity={0.08}
+                          isAnimationActive={false}
+                          activeDot={{ r: 2.5, fill: `var(--color-${s.key})`, stroke: "var(--background)", strokeWidth: 1.5 }}
+                        />
+                      </AreaChart>
+                    </ChartContainer>
+                    <span className="text-end text-muted-foreground tabular-nums">{s.total}</span>
+                    {s.cells?.map((cell, i) => (
+                      <span key={columns[i + 1]} className="text-end text-muted-foreground tabular-nums">{cell}</span>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            </div>
           ))}
-        </ul>
+        </div>
       )}
     </div>
   );

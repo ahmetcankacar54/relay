@@ -6,7 +6,7 @@ use relay_core::shared::number_format::{format_cost, format_tokens};
 use relay_core::shared::token_usage_view::{
     LedgerSnapshot, TokenCounts, TokenUsageInput, build_token_usage_view, token_row_label,
 };
-use relay_core::token_ledger::LedgerProgress;
+use relay_core::token_ledger::{LedgerProgress, read_agent_ledger};
 use relay_i18n::Args;
 use serde_json::Value;
 
@@ -116,6 +116,11 @@ pub fn tokens(run: &CommandRun<'_>) -> CliResult<i32> {
         io.out(&t.t("tokens.thereIsNoTokenLedgerYet"));
         return Ok(exit::OK);
     };
+    // Codex's and Antigravity's tokens are in a ledger of their own.
+    let ledger = match read_agent_ledger(&ctx.paths.data.join("agent-token-ledger.json")) {
+        Some(agents) => ledger.with(agents),
+        None => ledger,
+    };
     let registry = ctx.store.state();
     let accounts = &registry.accounts;
     let account = match run.parsed.flags.str("account").filter(|a| !a.is_empty()) {
@@ -128,6 +133,7 @@ pub fn tokens(run: &CommandRun<'_>) -> CliResult<i32> {
         accounts,
         range: days as u32,
         account_id: account.map(|a| a.id.as_str()),
+        agent: None,
         zone: &zone,
         now: io.now() as f64,
         exact_since: exact_since(&ctx.paths.data.join("active-account-timeline.json")),
@@ -202,7 +208,7 @@ pub fn tokens(run: &CommandRun<'_>) -> CliResult<i32> {
             .collect();
         let mut headers = vec![t.t("tokens.day")];
         for row in &view.rows {
-            headers.push(match token_row_label(row.kind) {
+            headers.push(match token_row_label(row.kind, row.agent) {
                 Some(id) => t.t(id),
                 None => row.name.clone().unwrap_or_default(),
             });

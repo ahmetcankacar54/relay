@@ -11,7 +11,7 @@ import { formatTokens } from "../src/pages/usage/format";
 import { RelayContext, type Relay } from "../src/data/relay-context";
 import { I18nContext, type Language } from "../src/data/i18n";
 import { DEFAULT_SETTINGS, type Account, type RelayAPI, type Snapshot } from "../shared/types";
-import { TOKEN_ROW_LABELS, type TokenCounts, type TokenRow, type TokenUsageView } from "../shared/token-usage-view";
+import { tokenRowLabel, type TokenCounts, type TokenRow, type TokenUsageView } from "../shared/token-usage-view";
 import { fakeDom, find, readableText, textOf, type Fake } from "./fake-dom";
 import { i18nValue, testT } from "./i18n";
 
@@ -103,11 +103,11 @@ const plainSpaces = (html: string) => html.replace(/\u00a0/g, " ");
 const render = (child: ReactElement, language: Language = "tr") => plainSpaces(renderToStaticMarkup(tree(child, language)));
 const text = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "’");
 const card = (state: Parameters<typeof TokenUsageCard>[0]["state"], language: Language = "tr") =>
-  render(createElement(TokenUsageCard, { state, accounts }), language);
+  render(createElement(TokenUsageCard, { state }), language);
 const shown = (language: Language = "tr") => card({ view, loading: false }, language);
 /** The day table on its own: the card folds it under "Gün gün tablo". */
 const dayTable = (language: Language = "tr") =>
-  render(createElement(DayTable, { view, columns: tokenColumns(view, accounts, testT(language)), metric: "total" }), language);
+  render(createElement(DayTable, { view, columns: tokenColumns(view, testT(language)), metric: "total" }), language);
 /** Markup as seen on screen: without the text only screen readers hear. */
 const visible = (html: string) => text(html.replace(/<span class="sr-only">[^<]*<\/span>/g, ""));
 
@@ -156,36 +156,66 @@ test("the metric toggle offers total, input, output, cache and the API value, to
   );
 });
 
-test("the chart stacks one part per row and day with tokens, each in its account's own colour", () => {
-  const columns = tokenColumns(view, accounts, testT("tr"));
+/** The words of the lines under the total: the small curves' own <style> blocks carry none. */
+const legendOf = (html: string) => {
+  const at = html.indexOf('data-slot="trend-series"');
+  return text(html.slice(at, html.indexOf('data-slot="token-days"', at)).replace(/<style[\s\S]*?<\/style>/g, ""));
+};
+
+test("the chart adds one part per row and day with tokens, and names every row under the total", () => {
+  const columns = tokenColumns(view, testT("tr"));
   const days = chartDays(view, columns, "total" as never);
   // 14th: a and b; 13th: a; 12th: unknown and terminal; 11th: former.
   assert.equal(days.reduce((sum, day) => sum + day.parts.length, 0), 6);
   assert.deepEqual(days.at(-1)!.parts.map((p) => p.column.key), ["a", "b"]);
-  // Colour follows the account (both fixture accounts are olive), never its place in the list.
-  assert.deepEqual(
-    columns.map((c) => [c.key, c.color]),
-    [
-      ["a", "var(--account-olive)"],
-      ["b", "var(--account-olive)"],
-      ["former", "var(--account-none)"],
-      ["unknown", "var(--muted-foreground)"],
-      ["terminal", "var(--account-none)"],
-    ],
-  );
   // The days are also a list for screen readers, one item each.
   const html = shown();
   const list = html.slice(html.indexOf('data-slot="token-days"'));
   assert.equal((list.slice(0, list.indexOf("</ul>")).match(/<li>/g) ?? []).length, 7);
-  // The rows under the total name every row (each with its own small curve).
-  // The small curves' own <style> blocks carry no words.
-  const legend = text(html.slice(html.indexOf('data-slot="trend-series"'), html.indexOf("</ul>", html.indexOf('data-slot="trend-series"'))).replace(/<style[\s\S]*?<\/style>/g, ""));
   for (const name of ["Kişisel · Max", "Vertex", "Eski hesap", "Hesabı bilinmeyen", "Relay dışı terminal"])
-    assert.match(legend, new RegExp(name));
+    assert.match(legendOf(html), new RegExp(name));
+  // One quiet grey for every curve: the name beside it says whose it is.
+  assert.match(html, /--color-a: var\(--meter\)/);
+  assert.doesNotMatch(html, /--account-/);
+});
+
+test("with tokens of more than one agent the rows stand under their agents, the largest first", () => {
+  const agents: TokenUsageView = {
+    ...view,
+    days: view.days.map((day) =>
+      day.date === "2026-10-14"
+        ? { ...day, byRow: { ...day.byRow, g: cell(counts(9_000_000)), codex: cell(counts(1_000_000)), antigravity: cell(counts(60_000), true) } }
+        : day,
+    ),
+    rows: [
+      ...rows,
+      row("g", "account", counts(9_000_000), { accountId: "g", name: "OpenAI", agent: "codex" }),
+      row("codex", "former", counts(1_000_000), { agent: "codex" }),
+      row("antigravity", "unknown", counts(60_000), { agent: "antigravity", estimated: true }),
+    ],
+  };
+  const legend = (language: Language) => legendOf(card({ view: agents, loading: false }, language));
+  assert.match(
+    legend("tr"),
+    /^[^>]*>Codex10 MnOpenAI9 MnDiğer Codex hesapları1 MnClaude≈3,2 MnKişisel · Max.*Relay dışı terminal3 BAntigravity≈60 BHesabı bilinmeyen≈60 B/,
+  );
+  assert.match(legend("en"), /Other Codex accounts1m.*Antigravity≈60KUnknown account≈60K/i);
+  // Elsewhere the agent's name goes with it.
+  const table = text(render(createElement(DayTable, { view: agents, columns: tokenColumns(agents, testT("tr")), metric: "total" })));
+  assert.match(table, /OpenAIDiğer Codex hesaplarıAntigravity, hesabı bilinmeyenToplam/);
+  // One agent alone needs no name over its rows.
+  assert.doesNotMatch(legendOf(shown()), /Claude/);
+});
+
+test("answers of Antigravity's that Relay could not read are said, not counted", () => {
+  const unread = { ...view, unreadAnswers: 1 };
+  assert.match(text(card({ view: unread, loading: false })), /Relay bu aralıktaki 1 Antigravity yanıtının token’larını okuyamadı/);
+  assert.match(text(card({ view: { ...view, unreadAnswers: 12 }, loading: false }, "en")), /could not read the tokens of 12 Antigravity answers in this range/);
+  assert.doesNotMatch(text(shown()), /okuyamadı/);
 });
 
 test("each day adds up its rows; the busiest day sets the chart's top", () => {
-  const days = chartDays(view, tokenColumns(view, accounts, testT("tr")), "total" as never);
+  const days = chartDays(view, tokenColumns(view, testT("tr")), "total" as never);
   const total = (date: string) => days.find((d) => d.date === date)!.total;
   // The 14th is the busiest day (2.175 million): a holds 2.05 of it, b 0.125.
   assert.equal(total("2026-10-14"), 2_175_000);
@@ -197,9 +227,7 @@ test("each day adds up its rows; the busiest day sets the chart's top", () => {
 });
 
 test("each row under the total sums it over the range, ≈ when any of its days was estimated", () => {
-  const html = shown();
-  const at = html.indexOf('data-slot="trend-series"');
-  const legend = text(html.slice(at, html.indexOf("</ul>", at)).replace(/<style[\s\S]*?<\/style>/g, ""));
+  const legend = legendOf(shown());
   assert.match(legend, /Kişisel · Max≈3,1 Mn/);
   assert.match(legend, /Vertex125 B/);
   assert.match(legend, /Hesabı bilinmeyen45 B/);
@@ -209,8 +237,8 @@ test("each row under the total sums it over the range, ≈ when any of its days 
 test("the range's model mix and the price list are behind the chart's ⓘ, and the day table is folded", () => {
   const tr = testT("tr");
   const en = testT("en");
-  assert.match(tokenNotes(view, "total" as never, tr, "tr").join(" "), /Aralıktaki modeller: claude-opus-4 %80 · claude-sonnet-4 %20/);
-  assert.match(tokenNotes(view, "total" as never, en, "en").join(" "), /Models in this range: claude-opus-4 80% · claude-sonnet-4 20%/);
+  assert.match(tokenNotes(view, "total" as never, tr, "tr").join(" "), /Aralıktaki modeller: Opus 4 %80 · Sonnet 4 %20/);
+  assert.match(tokenNotes(view, "total" as never, en, "en").join(" "), /Models in this range: Opus 4 80% · Sonnet 4 20%/);
   const plain = text(shown());
   assert.doesNotMatch(plain, /Aralıktaki modeller/);
   assert.match(shown(), /data-slot="token-chart"[\s\S]*?aria-label="Nasıl çalışır"/);
@@ -243,17 +271,17 @@ test("the table lists days newest first with the rows from the view, then the to
 
 test("only estimated cells carry the ≈ tooltip", () => {
   const html = dayTable();
-  const tooltip = "Limit ölçümlerinden tahmin edildi";
-  const estimated = [...html.matchAll(/<td[^>]*title="Limit ölçümlerinden tahmin edildi"[^>]*>(.*?)<\/td>/g)];
+  const tooltip = "Hesabı tahmini";
+  const estimated = [...html.matchAll(/<td[^>]*title="Hesabı tahmini"[^>]*>(.*?)<\/td>/g)];
   // The 13th's account cell and its total.
   assert.deepEqual(estimated.map((c) => visible(c[1])), ["≈1 Mn", "≈1 Mn"]);
   assert.equal(html.split(tooltip).length - 1, 2);
-  assert.match(dayTable("en"), /title="Estimated from limit samples"/);
+  assert.match(dayTable("en"), /title="Account estimated"/);
 });
 
 test("estimated cells and chart days tell screen readers they are estimated, not only the tooltip", () => {
   const html = dayTable();
-  const cells = [...html.matchAll(/<td[^>]*title="Limit ölçümlerinden tahmin edildi"[^>]*>(.*?)<\/td>/g)].map((m) => m[1]);
+  const cells = [...html.matchAll(/<td[^>]*title="Hesabı tahmini"[^>]*>(.*?)<\/td>/g)].map((m) => m[1]);
   assert.equal(cells.length, 2);
   // The ≈ is hidden from screen readers, which hear "tahmini" instead.
   for (const cell of cells) assert.equal(cell, '<span aria-hidden="true">≈</span><span class="sr-only">tahmini </span>1 Mn');
@@ -273,12 +301,12 @@ test("the coverage note says since when accounts match exactly, in both language
   const en = testT("en");
   assert.match(
     tokenNotes(view, "total" as never, tr, "tr").join(" "),
-    /Hesap eşleşmesi 12 Eki tarihinden beri kesin\. Önceki günler limit ölçümlerinden tahmin edildi\./,
+    /Claude hesapları 12 Eki tarihinden beri kesin eşleşiyor\. Önceki günler limit ölçümlerinden tahmin edildi\./,
   );
   const english = tokenNotes(view, "total" as never, en, "en").join(" ");
   assert.doesNotMatch(english, /Relay's/);
-  assert.match(english, /Account matches are exact from 12 Oct\. Earlier days are estimated from limit samples\./);
-  assert.doesNotMatch(tokenNotes({ ...view, exactSince: undefined }, "total" as never, tr, "tr").join(" "), /Hesap eşleşmesi/);
+  assert.match(english, /Claude’s accounts are matched exactly from 12 Oct\. Earlier days are estimated from limit samples\./);
+  assert.doesNotMatch(tokenNotes({ ...view, exactSince: undefined }, "total" as never, tr, "tr").join(" "), /kesin eşleşiyor/);
 });
 
 test("the progress note shows while the scan is incomplete, and only then", () => {
@@ -308,7 +336,7 @@ test("while the scan runs, an empty range shows only the scanning note", () => {
   const tr = text(card({ view: empty, loading: false }));
   assert.match(tr, /Konuşma kayıtları taranıyor… %5/);
   assert.doesNotMatch(tr, /Bu aralıkta token kaydı yok/);
-  assert.doesNotMatch(tr, /Hesap eşleşmesi/);
+  assert.doesNotMatch(tr, /kesin eşleşiyor/);
   const en = text(card({ view: empty, loading: false }, "en"));
   assert.match(en, /Relay scans the conversation logs… 5%/);
   assert.doesNotMatch(en, /No token records/);
@@ -341,7 +369,10 @@ test("the card shows loading and failure states, and keeps the last view under a
 });
 
 test("rows that are not accounts take their labels from the shared label table", () => {
-  const label = (kind: keyof typeof TOKEN_ROW_LABELS) => testT("en")(TOKEN_ROW_LABELS[kind]);
+  const label = (kind: TokenRow["kind"], agent?: TokenRow["agent"]) => testT("en")(tokenRowLabel({ kind, agent })!);
+  assert.equal(tokenRowLabel({ kind: "account", agent: "codex" }), undefined);
+  assert.equal(label("former", "codex"), "Other Codex accounts");
+  assert.equal(label("unknown", "antigravity"), "Antigravity, account unknown");
   assert.equal(label("terminal"), "Terminal outside Relay");
   const en = text(shown("en"));
   for (const kind of ["former", "terminal", "unknown"] as const) assert.match(en, new RegExp(label(kind)));
@@ -446,7 +477,7 @@ test("choosing a metric redraws the chart and the table for it; cache is write p
   try {
     const { createRoot } = await import("react-dom/client");
     const root = createRoot(dom.container as unknown as Element);
-    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false }, accounts }))));
+    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false } }))));
     const click = (label: string) => {
       const item = find(dom.container as unknown as Fake, (n) => n.tagName === "button" && textOf(n) === label);
       assert.ok(item, label);
@@ -469,13 +500,13 @@ test("choosing a metric redraws the chart and the table for it; cache is write p
 });
 
 test("a day's detail names each row with its value and share; an estimated day and an empty day say so", () => {
-  const columns = tokenColumns(view, accounts, testT("tr"));
+  const columns = tokenColumns(view, testT("tr"));
   const days = chartDays(view, columns, "total" as never);
   const detail = (date: string, language: Language = "tr") =>
     text(render(createElement(DayDetail, { day: days.find((d) => d.date === date)!, metric: "total" as never, metricLabel: testT(language)("common.total") }), language));
   // The 14th (a Wednesday): the total, then each row with its share of the day.
   assert.equal(detail("2026-10-14"), "14 Ekim ÇarşambaToplam2,2 MnKişisel · Max2,1 Mn%94Vertex125 B%6");
-  assert.equal(detail("2026-10-13"), "13 Ekim SalıToplam≈1 MnKişisel · Max≈1 Mn%100≈ Limit ölçümlerinden tahmin edildi");
+  assert.equal(detail("2026-10-13"), "13 Ekim SalıToplam≈1 MnKişisel · Max≈1 Mn%100≈ Hesabı tahmini");
   assert.equal(detail("2026-10-08"), "8 Ekim PerşembeToplam0Bu gün token yok.");
   assert.match(detail("2026-10-14", "en"), /^Wednesday 14 OctoberTotal2\.2m/);
 });
@@ -487,7 +518,7 @@ test("Escape on the chart only puts the panda's day back; one a menu already han
   try {
     const { createRoot } = await import("react-dom/client");
     const root = createRoot(dom.container as unknown as Element);
-    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false }, accounts }))));
+    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false } }))));
     const container = dom.container as unknown as Fake;
     const attr = (n: Fake, name: string) => (n as { attributes?: Map<string, string> }).attributes?.get?.(name);
     const slot = (name: string) => find(container, (n) => attr(n, "data-slot") === name);
@@ -525,7 +556,7 @@ test("the panda takes the busiest day apart: its parts and its lines one by one,
   try {
     const { createRoot } = await import("react-dom/client");
     const root = createRoot(dom.container as unknown as Element);
-    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false }, accounts }))));
+    await act(async () => root.render(tree(createElement(TokenUsageCard, { state: { view, loading: false } }))));
     const container = dom.container as unknown as Fake;
     const attr = (n: Fake, name: string) => (n as { attributes?: Map<string, string> }).attributes?.get?.(name);
     const slot = (name: string) => find(container, (n) => attr(n, "data-slot") === name);
@@ -573,7 +604,7 @@ test("the panda takes the busiest day apart: its parts and its lines one by one,
 });
 
 test("asked about an empty day, the panda only dozes, with nothing more to say", () => {
-  const columns = tokenColumns(view, accounts, testT("tr"));
+  const columns = tokenColumns(view, testT("tr"));
   // The 8th has no tokens: its detail says so, and the panda's lines for it are the one doze.
   const empty = chartDays(view, columns, "total" as never).find((d) => d.date === "2026-10-08")!;
   assert.equal(empty.total, 0);
@@ -619,7 +650,7 @@ test("the API value metric shows dollars in the legend and table, and the price 
     loading: false,
   });
   const plain = text(html);
-  assert.match(tokenNotes(view, "cost" as never, testT("tr"), "tr").join(" "), /Fiyatlar: Anthropic API liste fiyatları, 22 Eki 2026\./);
+  assert.match(tokenNotes(view, "cost" as never, testT("tr"), "tr").join(" "), /Fiyatlar: Anthropic, OpenAI ve Google API’lerinin liste fiyatları, 22 Eki 2026\./);
   assert.match(plain, /1,5 B token, fiyatı bilinmeyen modellerden geldi; tutara katılmadı \(mystery\)\./);
   assert.match(
     text(card({ view: { ...view, unpricedModels: ["mystery"], totals: { ...view.totals, unpriced: 1500 } }, loading: false }, "en")),
@@ -631,7 +662,7 @@ test("the API value metric shows dollars in the legend and table, and the price 
         ...view,
         days: [{ date: "2026-10-14", byRow: { a: { ...cell(counts(1)), cost: 2.5, costEstimated: true as const } } }],
       },
-      columns: tokenColumns(view, accounts, testT("tr")),
+      columns: tokenColumns(view, testT("tr")),
       metric: "cost" as never,
     }),
   );
@@ -651,19 +682,19 @@ test("the cost card splits the API value by account and by model, largest first,
       { model: "claude-opus-4", totals: { ...view.models[0].totals, cost: 75 } },
     ],
   };
-  const plain = text(render(createElement(CostBreakdown, { view: priced, accounts })));
+  const plain = text(render(createElement(CostBreakdown, { view: priced })));
   assert.match(plain, /^API karşılığıBu token’ların API liste fiyatıyla tutarı\./);
   assert.match(plain, /Aboneliğinin ücreti değildir/);
   assert.match(plain, /Hesaba göre.*Kişisel · Max%90≈\$90,00.*Vertex%10\$10,00/);
-  assert.match(plain, /Modele göre.*claude-opus-4%75\$75,00.*claude-sonnet-4%25\$25,00/);
+  assert.match(plain, /Modele göre.*Opus 4%75\$75,00.*Sonnet 4%25\$25,00/);
   // The total and its daily average are the summary's tile, not repeated here.
   assert.doesNotMatch(plain, /günde \$/);
   assert.doesNotMatch(plain, /son 7 gün/);
-  const english = text(render(createElement(CostBreakdown, { view: priced, accounts }), "en"));
+  const english = text(render(createElement(CostBreakdown, { view: priced }), "en"));
   assert.match(english, /API value.*By account.*By model/);
   assert.match(english, /It is not your subscription price\./);
 });
 
 test("the cost card stays out when nothing in the range was priced", () => {
-  assert.equal(render(createElement(CostBreakdown, { view: { ...view, totals: { ...view.totals, cost: 0 } }, accounts })), "");
+  assert.equal(render(createElement(CostBreakdown, { view: { ...view, totals: { ...view.totals, cost: 0 } } })), "");
 });

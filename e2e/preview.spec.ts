@@ -318,6 +318,51 @@ for (const width of [720, 1000, 1451, 1920])
       expect(found, hash).toEqual(first);
   });
 
+test("tokens and limits: every agent's accounts under its name, and the filter narrows both pages to one agent", async ({
+  page,
+}) => {
+  await open(page, "#/tokenlar", "Tokens and cost");
+  const groups = page.locator('[data-slot="trend-group"]');
+  await expect(groups).toHaveCount(3);
+  await expect(groups.nth(0)).toContainText("Claude");
+  await expect(groups.nth(1)).toContainText("Codex");
+  await expect(groups.nth(2)).toContainText("Antigravity");
+  const serious = await seriousViolations(page);
+  expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+  // The agents stand over their accounts, and can be chosen too.
+  await page.locator("#usage-account").click();
+  await page.getByRole("option", { name: "Codex", exact: true }).click();
+  await expect(groups).toHaveCount(1);
+  await expect(page.locator('[data-slot="trend-series"]')).toContainText(
+    "OpenAI · Codex",
+  );
+  await expect(page.locator('[data-slot="trend-series"]')).not.toContainText(
+    "Personal · Max",
+  );
+
+  // The limits keep the choice: that agent's weeks alone, and nothing of Claude's five hours.
+  await page.evaluate(() => {
+    location.hash = "#/kullanim";
+  });
+  const weeks = page.locator('[data-slot="weekly-limits-row"]');
+  await expect(weeks).toHaveCount(1);
+  await expect(weeks).toContainText("OpenAI · Codex");
+  await expect(page.locator('[data-slot="five-hour-statistics"]')).toHaveCount(
+    0,
+  );
+  await page.locator("#usage-account").click();
+  await page.getByRole("option", { name: "All accounts" }).click();
+  await expect(weeks).toHaveCount(6);
+  await expect(page.locator('[data-slot="five-hour-statistics"]')).toHaveCount(
+    1,
+  );
+  // On a narrow window the meters keep their place and nothing runs off the page.
+  await page.setViewportSize({ width: 720, height: 800 });
+  await expect(weeks.first()).toBeVisible();
+  expect(await pageScrollsSideways(page)).toBe(false);
+});
+
 test("every menu: 28 px rows of 13 px text, whatever page it is on, and it stays inside the window", async ({
   page,
 }) => {

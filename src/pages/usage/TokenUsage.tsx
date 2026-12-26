@@ -9,9 +9,10 @@ import {
   useChartWidth,
   usePlotArea,
 } from "recharts";
-import type { Account } from "../../../shared/types";
 import {
-  TOKEN_ROW_LABELS,
+  TOKEN_AGENTS,
+  tokenRowLabel,
+  type TokenAgent,
   type TokenCounts,
   type TokenRow,
   type TokenToday,
@@ -19,14 +20,13 @@ import {
 } from "../../../shared/token-usage-view";
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
 import type { StatisticsRange } from "../../../shared/usage-statistics-view";
-import { AccountDot, accountColor } from "@/components/AccountDot";
 import { Banner } from "@/components/Banner";
 import { Disclosure } from "@/components/Disclosure";
 import { PageSection } from "@/components/PageSection";
 import { Note } from "@/components/SettingRow";
 import { PandaRig } from "@/components/Panda";
+import { ProviderLogo } from "@/components/ProviderLogo";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { ChartContainer, ChartTooltip, type ChartConfig } from "@/components/ui/chart";
 import {
   Table,
@@ -38,8 +38,9 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useI18n, type Language, type T } from "@/data/i18n";
-import { useRelay } from "@/data/relay-context";
+import { AGENT_NAMES } from "@/lib/agents";
 import { formatPercent } from "@/lib/meter";
+import { modelName } from "@/lib/model-name";
 import { CostBreakdown } from "./CostBreakdown";
 import { PandaBench } from "./PandaBench";
 import { DailyTrend } from "./DailyTrend";
@@ -51,7 +52,6 @@ import {
   formatDayLong,
   formatNumber,
   formatTokens,
-  toneIndex,
 } from "./format";
 import { useTokenUsage, type TokenUsageState } from "./useTokenUsage";
 
@@ -88,16 +88,10 @@ const isEstimated = (
   cell?.estimated === true ||
   (metric === "cost" && cell?.costEstimated === true);
 
-/** A named row: the account's own name, or the label of its kind in the page's language. */
-const rowLabel = (row: TokenRow, t: T) =>
-  row.kind === "account"
-    ? (row.name ?? "")
-    : t(TOKEN_ROW_LABELS[row.kind]);
-
-/** Terminal and unknown tokens belong to no account: they take the muted tone, the unknown one fainter. */
-const MUTED_OPACITY: Partial<Record<TokenRow["kind"], string>> = {
-  terminal: "opacity-60",
-  unknown: "opacity-35",
+/** A named row: the account's own name, or what the row is in the page's language. */
+const rowLabel = (row: TokenRow, t: T) => {
+  const label = tokenRowLabel(row);
+  return label ? t(label) : (row.name ?? "");
 };
 
 /** The model mix names at most this many models. */
@@ -108,50 +102,20 @@ const AXIS_WIDTH = 56;
 export interface Column {
   key: string;
   name: string;
-  /** Colour slot of an account or the former row; undefined for the muted rows. */
-  tone?: number;
-  muted?: string;
-  /** The row's own colour as a CSS value: its account's (the dot's), grey for the rows that are no account. */
-  color: string;
-  /** The account's colour name, for its dot; undefined for the rows that are no account. */
-  dot?: string;
+  agent: TokenAgent;
   kind: TokenRow["kind"];
 }
 
-/** The view's rows as the chart, legend and table draw them: named, and coloured by account. */
-export const tokenColumns = (
-  view: TokenUsageView,
-  accounts: Account[],
-  t: T,
-): Column[] =>
-  view.rows.map((row) => {
-    const account = row.accountId ? accounts.find((a) => a.id === row.accountId) : undefined;
-    return {
-      key: row.key,
-      name: rowLabel(row, t),
-      kind: row.kind,
-      ...(MUTED_OPACITY[row.kind] !== undefined
-        ? { muted: MUTED_OPACITY[row.kind] }
-        : { tone: toneIndex(row, accounts) }),
-      color: account
-        ? accountColor(account.color)
-        : row.kind === "unknown"
-          ? "var(--muted-foreground)"
-          : "var(--account-none)",
-      ...(account ? { dot: account.color } : {}),
-    };
-  });
+/** The view's rows as the chart, the table and the lists name them. */
+export const tokenColumns = (view: TokenUsageView, t: T): Column[] =>
+  view.rows.map((row) => ({
+    key: row.key,
+    name: rowLabel(row, t),
+    agent: row.agent ?? "claude",
+    kind: row.kind,
+  }));
 
-/** A row's dot: its account's colour, or grey; the unknown row fainter, as in the chart. */
-function RowDot({ column }: { column: Column }) {
-  return (
-    <span aria-hidden className={column.kind === "unknown" ? "flex shrink-0 opacity-50" : "flex shrink-0"}>
-      <AccountDot color={column.dot} />
-    </span>
-  );
-}
-
-/** The model mix of the range under `metric`: "claude-opus-4 %75 · claude-sonnet-4 %25". */
+/** The model mix of the range under `metric`: "Opus 5.5 %75 · GPT-6.3 Astra %25". */
 function modelMix(view: TokenUsageView, metric: Metric, language: Language) {
   const models = view.models
     .map((m) => ({ model: m.model, value: metricValue(m.totals, metric) }))
@@ -159,7 +123,7 @@ function modelMix(view: TokenUsageView, metric: Metric, language: Language) {
   const all = models.reduce((sum, m) => sum + m.value, 0);
   return models
     .slice(0, MIX_MODELS)
-    .map((m) => `${m.model} ${formatPercent((m.value / all) * 100, language)}`)
+    .map((m) => `${modelName(m.model)} ${formatPercent((m.value / all) * 100, language)}`)
     .join(" · ");
 }
 
@@ -180,7 +144,7 @@ function Tile({
   children?: ReactNode;
 }) {
   return (
-    <div data-slot="token-tile" className="grid min-w-0 content-start gap-0.5 px-4 py-3.5">
+    <div data-slot="token-tile" className="grid min-w-0 content-start gap-0.5">
       <div className="text-xs text-muted-foreground">{label}</div>
       <div data-slot={slot} title={exact} className="font-display text-2xl font-bold tracking-tight tabular-nums">
         {value}
@@ -226,7 +190,7 @@ function TodayTile({ today }: { today: TokenToday }) {
       : new Intl.DateTimeFormat(FORMAT_LOCALE[language], { hour: "2-digit", minute: "2-digit" }).format(today.slotsSince);
   const config: ChartConfig = { value: { label: t("common.apiValue"), color: "var(--meter)" } };
   return (
-    <section data-slot="token-today" aria-label={t("common.today")} className="grid min-w-0">
+    <section data-slot="token-today" aria-label={t("common.today")} className="grid min-w-0 py-3 @lg:py-0 @lg:pe-5">
       <Tile
         label={t("common.today")}
         value={formatTokens(total, language)}
@@ -297,20 +261,24 @@ function Tiles({ view }: { view: TokenUsageView }) {
   const total = totalOf(totals);
   const days = view.days.length || view.range;
   return (
-    <Card data-slot="token-tiles" className="grid gap-0 divide-y p-0 @lg:grid-cols-3 @lg:divide-x @lg:divide-y-0">
+    <div data-slot="token-tiles" className="grid divide-y @lg:grid-cols-3 @lg:divide-x @lg:divide-y-0 @lg:border-b @lg:pb-4">
       <TodayTile today={view.today} />
-      <Tile
-        label={t("tokenUsage.totalDays", { viewRange: view.range })}
-        value={formatTokens(total, language)}
-        exact={formatNumber(total, language)}
-        detail={kindsLine(totals, t, language)}
-      />
-      <Tile
-        label={t("common.apiValue")}
-        value={`${totals.costEstimated ? "≈" : ""}${formatCost(cost, language)}`}
-        detail={t("tokenUsage.perDay", { cost: formatCost(cost / days, language) })}
-      />
-    </Card>
+      <div className="min-w-0 py-3 @lg:px-5 @lg:py-0">
+        <Tile
+          label={t("tokenUsage.totalDays", { viewRange: view.range })}
+          value={formatTokens(total, language)}
+          exact={formatNumber(total, language)}
+          detail={kindsLine(totals, t, language)}
+        />
+      </div>
+      <div className="min-w-0 py-3 @lg:ps-5 @lg:py-0">
+        <Tile
+          label={t("common.apiValue")}
+          value={`${totals.costEstimated ? "≈" : ""}${formatCost(cost, language)}`}
+          detail={t("tokenUsage.perDay", { cost: formatCost(cost / days, language) })}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -371,7 +339,6 @@ export function DayDetail({ day, metric, metricLabel }: { day: ChartDay; metric:
         <ul className="grid gap-1">
           {day.parts.map((part) => (
             <li key={part.column.key} className="flex items-center gap-2">
-              <RowDot column={part.column} />
               <span className="min-w-0 flex-1 truncate text-muted-foreground">{part.column.name}</span>
               <span className="tabular-nums">
                 {part.estimated ? "≈" : ""}
@@ -416,8 +383,8 @@ function ChartWatch({ onGeometry, onActive }: { onGeometry: (g: Geometry) => voi
 }
 
 /**
- * Stacked tokens per local day, one part per row in its account's colour (the same chart as the
- * Limits page's). Pointing at a day details it; clicking it, or Enter on the focused chart, has the
+ * Tokens per local day: the total, then a curve for each account under its agent's name (the same
+ * chart as the Limits page's). Pointing at a day details it; clicking it, or Enter on the focused chart, has the
  * panda explain it, with the other days dimmed; Escape puts it back. The days are also a list for
  * screen readers.
  */
@@ -472,27 +439,43 @@ function TokenChart({
     }
   };
   const dayOf = (label: unknown) => days.find((day) => day.date === String(label));
+  /** What some rows add up to over the range, ≈ where any of it was estimated. */
+  const sumOf = (keep: (column: Column) => boolean) => {
+    const parts = days.flatMap((day) => day.parts.filter((part) => keep(part.column)));
+    const value = parts.reduce((sum, part) => sum + part.value, 0);
+    return { value, text: `${parts.some((part) => part.estimated) ? "≈" : ""}${formatValue(value, metric, language)}` };
+  };
+  const groups = TOKEN_AGENTS.map((agent) => ({
+    agent,
+    series: columns
+      .filter((column) => column.agent === agent)
+      .map(({ key, name, kind }) => ({
+        key,
+        // Under the agent's own name its unknown account needs that name no more.
+        name: kind === "unknown" ? t("tokenUsageView.unknownAccount") : name,
+        total: sumOf((column) => column.key === key).text,
+      })),
+    ...sumOf((column) => column.agent === agent),
+  }))
+    .filter((group) => group.series.length > 0)
+    .sort((a, b) => b.value - a.value)
+    .map(({ agent, series, text }) => ({
+      key: agent,
+      name: (
+        <span className="flex items-center gap-2">
+          <ProviderLogo provider={agent} />
+          {AGENT_NAMES[agent]}
+        </span>
+      ),
+      total: text,
+      series,
+    }));
   return (
     <div ref={box} data-slot="token-chart-box" data-taken={takenAt >= 0 ? explained?.date : undefined} className="@container relative min-w-0" onKeyDown={onKeyDown}>
       <DailyTrend
         slot="token-trend"
         days={days.map((day) => ({ date: day.date, total: day.total, values: Object.fromEntries(day.parts.map((p) => [p.column.key, p.value])) }))}
-        series={columns.map((column) => {
-          let value = 0;
-          let estimated = false;
-          for (const day of days) {
-            const part = day.parts.find((p) => p.column.key === column.key);
-            value += part?.value ?? 0;
-            estimated ||= !!part?.estimated;
-          }
-          return {
-            key: column.key,
-            name: column.name,
-            color: column.color,
-            total: `${estimated ? "≈" : ""}${formatValue(value, metric, language)}`,
-            dot: <RowDot column={column} />,
-          };
-        })}
+        groups={groups}
         totalLabel={metricLabel}
         tickDay={(d) => formatDay(d, language)}
         tickValue={(v) => formatValue(v, metric, language)}
@@ -648,11 +631,9 @@ export function DayTable({
 
 function Content({
   view,
-  accounts,
   filterKey,
 }: {
   view: TokenUsageView;
-  accounts: Account[];
   /** What the view was asked for beyond its range: the account filter. */
   filterKey: string;
 }) {
@@ -702,7 +683,7 @@ function Content({
     setExplained(undefined);
     setSaid("");
   }, [explained]);
-  const columns = tokenColumns(view, accounts, t);
+  const columns = tokenColumns(view, t);
   const labels: Record<Metric, string> = {
     total: t("common.total"),
     input: t("tokenUsage.input"),
@@ -769,7 +750,7 @@ function Content({
               </>
             }
           >
-            <Card className="gap-3 px-4 py-3.5">
+            <div className="grid min-w-0 gap-3">
               <TokenChart
                 view={view}
                 columns={columns}
@@ -788,13 +769,18 @@ function Content({
               <Disclosure title={t("tokenUsage.dayByDayTable")}>
                 <DayTable view={view} columns={columns} metric={metric} />
               </Disclosure>
-            </Card>
+            </div>
           </PageSection>
         </>
       )}
       {view.unpricedModels.length > 0 && !empty && (
         <Note className="text-xs">
-          {t("tokenUsage.tokensAreFromModelsWithNo", { tokens: formatTokens(view.totals.unpriced ?? 0, language), models: view.unpricedModels.join(", ") })}
+          {t("tokenUsage.tokensAreFromModelsWithNo", { tokens: formatTokens(view.totals.unpriced ?? 0, language), models: view.unpricedModels.map(modelName).join(", ") })}
+        </Note>
+      )}
+      {view.unreadAnswers !== undefined && (
+        <Note className="text-xs">
+          {t("tokenUsage.answersOfAntigravityUnread", { count: view.unreadAnswers })}
         </Note>
       )}
       {scanning && (
@@ -814,11 +800,9 @@ function Content({
 /** The page's token part for a loaded state: summary, daily chart and notes; `TokenUsage` fetches it. */
 export function TokenUsageCard({
   state,
-  accounts,
   filterKey = "",
 }: {
   state: TokenUsageState;
-  accounts: Account[];
   /** The account filter the view was asked for; a new one closes the panda's workbench. */
   filterKey?: string;
 }) {
@@ -843,7 +827,7 @@ export function TokenUsageCard({
         </Banner>
       )}
       {view ? (
-        <Content view={view} accounts={accounts} filterKey={filterKey} />
+        <Content view={view} filterKey={filterKey} />
       ) : error ? (
         <p className="text-sm text-muted-foreground">
           <b>
@@ -860,24 +844,24 @@ export function TokenUsageCard({
   );
 }
 
-/** Tokens per account and day for the page's range and account filter. */
+/** Tokens per account and day for the page's range and its filter: one account, or one agent. */
 export function TokenUsage({
   range,
   accountId,
+  agent,
 }: {
   range: StatisticsRange;
   accountId?: string;
+  agent?: TokenAgent;
 }) {
-  const { accounts } = useRelay();
-  const state = useTokenUsage(range, accountId);
+  const state = useTokenUsage(range, accountId, agent);
   return (
     <div className="grid gap-5">
       <TokenUsageCard
         state={state}
-        accounts={accounts}
-        filterKey={accountId ?? ""}
+        filterKey={accountId ?? agent ?? ""}
       />
-      {state.view && <CostBreakdown view={state.view} accounts={accounts} />}
+      {state.view && <CostBreakdown view={state.view} />}
     </div>
   );
 }

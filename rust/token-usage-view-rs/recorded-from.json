@@ -1,16 +1,16 @@
 {
   "unit": "shared/token-usage-view.ts",
   "files": 1,
-  "fingerprint": "9ed1b4b19b2e143c",
+  "fingerprint": "a31de2a85b5b6a7c",
   "coverage": {
-    "lines": 2737,
-    "reached": 2119,
+    "lines": 3212,
+    "reached": 2594,
     "files": [
       {
         "file": "shared/model-prices.ts",
-        "lines": 164,
-        "reached": 110,
-        "missed": "110-115, 117-126, 130-153, 161-174"
+        "lines": 169,
+        "reached": 115,
+        "missed": "115-120, 122-131, 135-158, 166-179"
       },
       {
         "file": "shared/planning.ts",
@@ -32,21 +32,21 @@
       },
       {
         "file": "shared/token-usage-view.ts",
-        "lines": 300,
-        "reached": 300,
+        "lines": 392,
+        "reached": 392,
         "missed": ""
       },
       {
         "file": "shared/types.ts",
-        "lines": 1218,
-        "reached": 1218,
+        "lines": 1563,
+        "reached": 1563,
         "missed": ""
       },
       {
         "file": "shared/usage-statistics-view.ts",
-        "lines": 434,
-        "reached": 109,
-        "missed": "77-78, 82-94, 115-119, 121-123, 126-137, 143-154, 163-178, 186-193, 195-199, 201-242, 244-260, 262-298, 300-316, 318-336, 338-356, 358-365, 367-392, 394-397, 399-408, 410-459"
+        "lines": 467,
+        "reached": 142,
+        "missed": "113-114, 118-130, 151-155, 157-159, 162-173, 179-190, 199-214, 222-229, 231-235, 237-278, 280-296, 298-334, 336-352, 354-372, 374-392, 394-401, 403-428, 430-433, 435-444, 446-495"
       },
       {
         "file": "shared/usage-statistics.ts",

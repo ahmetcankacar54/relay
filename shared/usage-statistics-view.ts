@@ -2,6 +2,7 @@ import type { Account, PlanningHours } from "./types";
 import type { MessageId } from "./i18n/translate";
 import { localDate, planCapacity, wallTime } from "./planning";
 import { historyIdentity, identityOwners } from "./usage-statistics";
+import type { TokenAgent } from "./token-usage-view";
 import type { UsageRollups } from "./usage-rollups";
 
 export type StatisticsRange = 7 | 30 | 90;
@@ -53,12 +54,47 @@ export interface UsageStatisticsView {
     accountId?: string;
     former?: true;
     name: string;
+    /** The pool of Antigravity's it was. */
+    pool?: string;
     kind: "five-hour" | "weekly";
     at: string;
     until?: string;
   }[];
   /** One suggestion about the accounts' balance, as a message for the reader's language. */
   insight?: { id: MessageId; params: Record<string, string | number> };
+  /** Every account's weeks, of every agent; what is above is of Claude's five-hour periods. */
+  weekly?: WeeklyHistory;
+}
+
+/** How full every account's weekly limit got (crates/relay-core limit_windows). */
+export interface WeeklyHistory {
+  /** When the range begins, an ISO time. */
+  from: string;
+  accounts: WeeklyLimits[];
+}
+
+/** An account's weeks in the range, oldest first. */
+export interface WeeklyLimits {
+  accountId: string;
+  /** Absent for Claude's. */
+  agent?: Exclude<TokenAgent, "claude">;
+  name: string;
+  /** Antigravity counts its models in pools, each with a limit of its own. */
+  pool?: string;
+  weeks: LimitWeek[];
+  /** How full the finished ones got on average, of those Relay watched fill up. */
+  average?: number;
+}
+
+export interface LimitWeek {
+  /** ISO times; a week cut short by the provider ends when the next one began. */
+  from: string;
+  to: string;
+  /** The most of it seen used, 0–100. */
+  percent: number;
+  fullAt?: string;
+  /** It goes on. */
+  open?: true;
 }
 
 export interface StatisticsInput {

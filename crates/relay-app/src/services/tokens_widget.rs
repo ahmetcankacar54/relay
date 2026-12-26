@@ -1,5 +1,5 @@
-//! The token ledger's scan, and the widget and menu bar figures written from it (port of
-//! electron/main/tokens-widget.ts).
+//! The scan of the two token ledgers, Claude Code's and the other agents', and the widget and
+//! menu bar figures written from them (port of electron/main/tokens-widget.ts).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 use relay_core::desktop_windows::SessionOwner;
+use relay_core::provider_credentials::{codex_auth_files, read_codex_cli_session};
 use relay_core::shared::limit_calibration::{
     CalibrationInput, CostSlots, LimitCalibration, SlotCost, calibrate_limits,
 };
@@ -15,8 +16,8 @@ use relay_core::shared::planning::{local_date, wall_time};
 use relay_core::shared::tempo::tempo_at;
 use relay_core::shared::token_usage_view::{TokenUsageInput, build_token_usage_view};
 use relay_core::shared::tray::TrayToday;
-use relay_core::shared::types::Account;
 use relay_core::shared::types::js::{JsMap, date_parse, iso};
+use relay_core::shared::types::{Account, AccountProvider};
 use relay_core::shared::usage_statistics::UsageSample;
 use relay_core::shared::usage_statistics_view::{
     StatisticsInput, StatisticsStatus, build_statistics_view,
@@ -28,8 +29,8 @@ use relay_core::token_attribution::{
     AttributionDeps, SampleIndexCache, TimelineAccount, attribute,
 };
 use relay_core::token_ledger::{
-    LastTick, LedgerSnapshot, TickResult, TokenLedger, TokenLedgerOptions, TokenRoot,
-    token_tick_delay,
+    AgentTokenLedger, AgentTokenLedgerOptions, AntigravityNow, LastTick, LedgerSnapshot,
+    SignedInNow, TickResult, TokenLedger, TokenLedgerOptions, TokenRoot, token_tick_delay,
 };
 use relay_core::widget_file::{WidgetFile, WidgetReload};
 
@@ -63,6 +64,13 @@ static INPUTS: LazyLock<Mutex<AttributionInputs>> =
     LazyLock::new(|| Mutex::new(AttributionInputs::default()));
 
 static LEDGER: Mutex<Option<TokenLedger>> = Mutex::new(None);
+/// Codex's and Antigravity's tokens, in a ledger of their own.
+static AGENTS: Mutex<Option<AgentTokenLedger>> = Mutex::new(None);
+/// Its last tick failed: what it has counted stands, and nobody waits for the rest.
+static AGENTS_FAILED: AtomicBool = AtomicBool::new(false);
+/// Who the agents are signed in with, and when Relay last looked.
+static SIGNED_IN: Mutex<Option<(f64, SignedInNow)>> = Mutex::new(None);
+const SIGNED_IN_REFRESH_MS: f64 = 60_000.0;
 /// The macOS widget's file, rewritten after every tick and at local midnight.
 static WIDGET_FILE: Mutex<Option<WidgetFile>> = Mutex::new(None);
 
@@ -102,9 +110,30 @@ pub fn has_ledger() -> bool {
     lock(&LEDGER).is_some()
 }
 
-/// `tokenLedger?.snapshot()`.
-pub fn ledger_snapshot() -> Option<LedgerSnapshot> {
+/// `tokenLedger?.snapshot()`: Claude Code's tokens alone, by which Claude's limits are gauged and
+/// the panda's pins are found.
+pub fn claude_ledger_snapshot() -> Option<LedgerSnapshot> {
     lock(&LEDGER).as_ref().map(TokenLedger::snapshot)
+}
+
+/// Every agent's tokens.
+pub fn ledger_snapshot() -> Option<LedgerSnapshot> {
+    let claude = claude_ledger_snapshot()?;
+    let Some(mut agents) = lock(&AGENTS).as_ref().map(AgentTokenLedger::snapshot) else {
+        return Some(claude);
+    };
+    if AGENTS_FAILED.load(Ordering::Relaxed) {
+        agents.progress.complete = true;
+        agents.progress.error = Some(true);
+    }
+    Some(claude.with(agents))
+}
+
+/// Answers of Antigravity's since `date` whose numbers Relay could not make out.
+pub fn unread_answers_since(date: &str) -> u64 {
+    lock(&AGENTS)
+        .as_ref()
+        .map_or(0, |agents| agents.unread_since(date))
 }
 
 /// `tokenLastTick`.
@@ -128,7 +157,7 @@ pub fn limit_calibrations() -> JsMap<LimitCalibration> {
     let mut value = JsMap::new();
     // Not now: the next status asks again in ten minutes.
     if let (Some(slots), Some(history), Some(service)) = (
-        ledger_snapshot().and_then(|ledger| ledger.slots),
+        claude_ledger_snapshot().and_then(|ledger| ledger.slots),
         STATE.usage_history.get(),
         STATE.service.get(),
     ) {
@@ -256,8 +285,13 @@ fn token_tick_once() {
         lock(&INPUTS).owners = Arc::new(owners);
     }
     let ticked = lock(&LEDGER).as_mut().map(TokenLedger::tick);
+    let agents = tick_agents();
     let last = match ticked {
         Some(Ok(result)) => {
+            // The figures are whole once both have read what there is.
+            let result = TickResult {
+                complete: result.complete && agents,
+            };
             lock(&LAST_TICK).0 = LastTick::Ticked(result);
             write_widget();
             LastTick::Ticked(result)
@@ -267,6 +301,70 @@ fn token_tick_once() {
         Some(Err(_)) | None => LastTick::Failed,
     };
     *lock(&LAST_TICK) = (last, now());
+}
+
+/// Codex's folder, which it can be told to keep elsewhere.
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
+        .map_or_else(|| user_home().join(".codex"), PathBuf::from)
+}
+
+/// Who Codex and Antigravity are signed in with, looked at once a minute: their logs do not say
+/// whose tokens an answer used.
+fn signed_in_now() -> SignedInNow {
+    let now = now();
+    if let Some((at, signed_in)) = lock(&SIGNED_IN).as_ref()
+        && (0.0..SIGNED_IN_REFRESH_MS).contains(&(now - at))
+    {
+        return signed_in.clone();
+    }
+    let mut files = vec![codex_home().join("auth.json")];
+    files.extend(codex_auth_files(None));
+    let accounts = STATE.accounts();
+    let google = accounts
+        .iter()
+        .filter(|account| account.provider == Some(AccountProvider::Antigravity));
+    let only = google.count() == 1;
+    let signed_in = SignedInNow {
+        codex: read_codex_cli_session(&files).and_then(|session| session.account_id),
+        antigravity: match crate::services::antigravity::antigravity_app() {
+            Some(app) => match (app.account_id, app.other_sign_in) {
+                (Some(id), _) => AntigravityNow::Account { id, only },
+                (None, Some(true)) => AntigravityNow::Another,
+                _ => AntigravityNow::Unknown,
+            },
+            None => AntigravityNow::Unknown,
+        },
+    };
+    *lock(&SIGNED_IN) = Some((now, signed_in.clone()));
+    signed_in
+}
+
+/// Reads the agents' logs on; whether everything there was is read. One that fails is tried
+/// again at the slow pace and never holds back Claude's figures.
+fn tick_agents() -> bool {
+    let signed_in = signed_in_now();
+    let (ticked, readings) = {
+        let mut agents = lock(&AGENTS);
+        let Some(agents) = agents.as_mut() else {
+            return true;
+        };
+        (agents.tick(&signed_in), agents.take_limits())
+    };
+    AGENTS_FAILED.store(ticked.is_err(), Ordering::Relaxed);
+    let complete = ticked.map_or(true, |result| result.complete);
+    if let Some(windows) = STATE.limit_windows.get() {
+        let mut windows = lock(windows);
+        windows.take_readings(&readings);
+        // The ledger never reads a log twice, so what it found there is kept once it is done.
+        if complete && !readings.is_empty() {
+            windows.save();
+        } else {
+            windows.save_when_due();
+        }
+    }
+    complete
 }
 
 /// `tokenTick`: one tick at a time; a caller during a tick shares it instead of starting another.
@@ -353,6 +451,7 @@ fn write_widget_with(force: bool) {
         accounts: &accounts,
         range: 7,
         account_id: None,
+        agent: None,
         zone: &zone,
         now,
         exact_since: None,
@@ -534,6 +633,14 @@ pub fn start_token_scan() {
         profile_account_id: None,
     }];
     *lock(&LEDGER) = Some(TokenLedger::new(ledger_options(roots)));
+    *lock(&AGENTS) = Some(AgentTokenLedger::new(AgentTokenLedgerOptions {
+        file: STATE.paths().data_dir().join("agent-token-ledger.json"),
+        codex: Some(codex_home()),
+        antigravity: Some(user_home().join(".gemini")),
+        zone: Box::new(|| STATE.settings().planning.time_zone),
+        now: None,
+        budget_ms: None,
+    }));
     *lock(&WIDGET_FILE) = Some(WidgetFile::new(
         STATE.paths().data_dir().join("widget"),
         widget_reload(),
@@ -547,4 +654,7 @@ pub fn start_token_scan() {
 /// `stopTokenScan`: Relay is quitting; no tick or midnight rewrite is armed again.
 pub fn stop_token_scan() {
     SCAN_STOPPED.store(true, Ordering::SeqCst);
+    if let Some(windows) = STATE.limit_windows.get() {
+        lock(windows).save();
+    }
 }

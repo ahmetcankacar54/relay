@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { planCapacity } from "../../../shared/planning";
+import type { TokenAgent } from "../../../shared/token-usage-view";
 import type {
   StatisticsRange,
   UsageStatisticsView,
@@ -55,7 +56,7 @@ export class StatisticsRequests {
 }
 
 /**
- * Fetches the statistics view on mount and whenever the range or account
+ * Fetches the statistics view on mount and whenever the range or the filter
  * changes. Relay changes refetch it, throttled: `relay:changed`, and new
  * usage checks or plan edits seen in the snapshot (recording a sample does
  * not broadcast `relay:changed`). A new range or account starts from an empty
@@ -65,6 +66,7 @@ export class StatisticsRequests {
 export function useUsageStatistics(
   range: StatisticsRange,
   accountId?: string,
+  agent?: TokenAgent,
 ): UsageStatisticsState {
   const { api, data, accounts } = useRelay();
   const [state, setState] = useState<UsageStatisticsState>({ loading: true });
@@ -77,7 +79,7 @@ export function useUsageStatistics(
       pending.current = undefined;
       const id = requests.start(Date.now());
       setState(fresh ? { loading: true } : statisticsLoading);
-      api.usageStatistics({ range, ...(accountId ? { accountId } : {}) }).then(
+      api.usageStatistics({ range, ...(accountId ? { accountId } : {}), ...(agent ? { agent } : {}) }).then(
         (view) => {
           if (requests.current(id)) setState({ view, loading: false });
         },
@@ -86,7 +88,7 @@ export function useUsageStatistics(
         },
       );
     },
-    [api, range, accountId, requests],
+    [api, range, accountId, agent, requests],
   );
   // A trailing timer must load the current range, not the one it was set for.
   const latestLoad = useRef(load);
