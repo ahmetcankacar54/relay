@@ -226,10 +226,10 @@ prompt for it.
 
 ## Releasing
 
-A release has signed macOS DMGs for Apple silicon and Intel, a Windows installer,
-a Linux AppImage, and a `SHA256SUMS.txt` with its Ed25519 signature
-`SHA256SUMS.txt.sig`. The DMGs need the local certificate, so they are built on
-the Mac; GitHub Actions builds the rest.
+A release has a signed macOS DMG for Apple silicon, a Windows installer, a Linux
+AppImage, and a `SHA256SUMS.txt` with its Ed25519 signature `SHA256SUMS.txt.sig`.
+The DMG needs the local certificate, so it is built on the Mac; GitHub Actions
+builds the rest. There is no DMG for Intel Macs: Relay was never tried on one.
 
 One-time setup:
 
@@ -251,14 +251,14 @@ Each version:
    `latest.yml`) and `Relay-<version>-x86_64.AppImage` (with
    `latest-linux.yml`), and attaches them, `INSTALL.txt` and the sums to a
    **draft** release. It never changes a published release.
-3. When it is done, on the Mac: `npm run release`. It builds and verifies both
-   DMGs, merges their lines into the draft's `SHA256SUMS.txt` (the workflow's
-   lines are kept when their signature verifies, otherwise their files are
-   downloaded and hashed), signs the result, uploads, checks every listed file
-   is attached and publishes the release. It refuses to publish while
-   `latest.yml` or `latest-linux.yml` is missing; `--force` publishes without
-   them, `--draft` leaves the release a draft, `--skip-build` reuses DMGs in
-   `release/share/<version>`.
+3. When it is done, on the Mac: `npm run release`. It builds and verifies the
+   DMG, merges its line into the draft's `SHA256SUMS.txt` (the workflow's lines
+   are kept when their signature verifies, otherwise their files are downloaded
+   and hashed), signs the result, uploads, checks every listed file is attached
+   and publishes the release. It refuses to publish while `latest.yml` or
+   `latest-linux.yml` is missing, or with an Intel DMG in the folder or on the
+   draft; `--force` publishes without the updater files, `--draft` leaves the
+   release a draft, `--skip-build` reuses the DMG in `release/share/<version>`.
 4. Homebrew: copy `release/homebrew/Casks/relay.rb` into the tap repository
    (see [packaging/homebrew/README.md](../packaging/homebrew/README.md)).
 

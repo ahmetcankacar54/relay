@@ -3,7 +3,7 @@ name: Release
 # A version tag builds the Windows and Linux installers of the Tauri app (crates/relay-app,
 # scripts/tauri-build.mjs) and the relay CLI archives for those platforms
 # (scripts/build-cli-packages.mjs), and attaches them, with their SHA256SUMS.txt (signed when the
-# RELAY_UPDATE_SIGNING_KEY secret is set), to a DRAFT release. The signed macOS DMGs and CLI
+# RELAY_UPDATE_SIGNING_KEY secret is set), to a DRAFT release. The signed macOS DMG and the CLI
 # archives need the local certificate, so they are added from the Mac with `npm run release`,
 # which re-signs the combined checksums and publishes. See docs/development.md, "Releasing".
 # A beta tag (vX.Y.Z-beta.N, scripts/release-channel.mjs) makes a pre-release draft, and its

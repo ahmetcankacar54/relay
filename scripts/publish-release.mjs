@@ -6,7 +6,7 @@
  *
  * Enforces the industry best practice:
  * 1. Pre-flight checks: clean git tree, on main branch, typecheck and test verification.
- * 2. Builds local release artifacts: the signed macOS DMGs for Apple silicon and Intel
+ * 2. Builds local release artifacts: the signed macOS DMG for Apple silicon
  *    (scripts/stable-signing.mjs; the version is crates/relay-app/tauri.conf.json's), the relay
  *    CLI's macOS archives (scripts/build-cli-packages.mjs: cli/npm/dist/relay-<cli version>-
  *    <target>.tar.gz) and the install notes.
@@ -33,6 +33,13 @@ import { releaseChannel } from "./release-channel.mjs";
 import { CLI_TARGET_DIR, tauriVersion } from "./tauri-build.mjs";
 
 const root = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+
+/**
+ * The Mac build a release carries. An Intel DMG can be built (stable-signing.mjs --arch x64), but
+ * Relay was never tried on an Intel Mac, so none is published; INSTALL.txt, the README and the
+ * site say Apple silicon only.
+ */
+const MAC_ARCH = "arm64";
 
 /** The relay CLI's macOS targets; build-cli-packages.mjs archives each as relay-<v>-<target>.tar.gz. */
 const CLI_MAC_TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
@@ -128,15 +135,15 @@ if (!skipTests) {
 const shareDir = path.join(root, "release/share", version);
 fs.mkdirSync(shareDir, { recursive: true });
 
-const dmgPaths = ["arm64", "x64"].map((arch) => path.join(shareDir, dmgName(version, arch)));
+const dmgPath = path.join(shareDir, dmgName(version, MAC_ARCH));
 
 if (!skipBuild && process.platform === "darwin") {
-  console.log(`\n📦 Step 3: Building signed macOS DMGs (Apple silicon and Intel)...`);
+  console.log(`\n📦 Step 3: Building the signed macOS DMG (Apple silicon)...`);
   run("node", [
     path.join(root, "scripts/stable-signing.mjs"),
     "--dmg",
     "--arch",
-    "both",
+    MAC_ARCH,
     "--output",
     shareDir,
   ]);
@@ -150,15 +157,14 @@ if (!skipBuild && process.platform === "darwin") {
     ],
     { env: { ...process.env, CARGO_TARGET_DIR: path.join(root, CLI_TARGET_DIR) } },
   );
-} else if (dmgPaths.every((file) => fs.existsSync(file))) {
-  console.log(`\n📦 Step 3: Using existing DMGs in ${shareDir}`);
+} else if (fs.existsSync(dmgPath)) {
+  console.log(`\n📦 Step 3: Using the existing DMG in ${shareDir}`);
 } else {
-  const missing = dmgPaths.filter((file) => !fs.existsSync(file));
-  console.error(`❌ Missing ${missing.join(", ")}; build them on a Mac without --skip-build.`);
+  console.error(`❌ Missing ${dmgPath}; build it on a Mac without --skip-build.`);
   process.exit(1);
 }
 
-// The relay CLI's macOS archives beside the DMGs; the Release workflow attaches the Windows and
+// The relay CLI's macOS archives beside the DMG; the Release workflow attaches the Windows and
 // Linux ones. Optional: a release without them still publishes.
 for (const name of cliArchiveNames()) {
   const archive = path.join(root, "cli/npm/dist", name);
@@ -184,6 +190,16 @@ try {
   sums = writeReleaseSums(shareDir, { tag: tagName, requireKey: true });
 } catch (error) {
   console.error(`❌ ${error.message}`);
+  process.exit(1);
+}
+
+// Everything in the folder and on the draft is published: an Intel DMG left there by another build
+// would go out too.
+const intelDmg = dmgName(version, "x64");
+if (sums.sums.has(intelDmg)) {
+  console.error(
+    `❌ ${intelDmg} is in ${shareDir} or on the draft release, but Relay is published for Apple silicon only. Remove it, then run again with --skip-build.`,
+  );
   process.exit(1);
 }
 
