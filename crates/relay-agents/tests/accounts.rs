@@ -871,6 +871,7 @@ fn models_get_enforces_phone_account_policy_even_when_cached() {
                 default_effort: None,
                 is_default: false,
                 variants: Vec::new(),
+                ..Model::default()
             }]
         }
         fn run_turn(&self, _request: &TurnRequest, _sink: &dyn Sink, _stop: &Stop) -> TurnEnd {

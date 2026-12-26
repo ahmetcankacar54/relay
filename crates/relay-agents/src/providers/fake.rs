@@ -107,6 +107,7 @@ impl Provider for FakeProvider {
                 default_effort: Some("medium".to_owned()),
                 is_default: true,
                 variants: vec![],
+                ..Model::default()
             },
             Model {
                 id: "fake-fast".to_owned(),
@@ -116,6 +117,7 @@ impl Provider for FakeProvider {
                 default_effort: None,
                 is_default: false,
                 variants: vec![],
+                ..Model::default()
             },
         ]
     }

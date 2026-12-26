@@ -2149,6 +2149,17 @@ for (const viewport of SIZES) {
     await expectNothingCut(models, "Codex's models");
     await agent("claude").click();
     expect((await settledBox(models))!.height).toBe(box!.height);
+    // Claude's earlier versions stand under their own heading: at once where the list scrolls, on
+    // request on a phone, whose sheet would grow by them.
+    const older = models.locator('[data-slot="model-menu-older"]');
+    const more = models.locator('[data-slot="model-menu-more"]');
+    if (viewport.width < 768) {
+      await expect(older).toHaveCount(0);
+      await more.click();
+    }
+    await expect(more).toHaveCount(0);
+    await expect(older).toHaveText("Earlier versions");
+    await expectNothingCut(models, "Claude's models");
     // Typing filters; what matches nothing says so, and axe finds nothing.
     await page.keyboard.type("zzzz");
     await expect(models.locator('[data-slot="model-menu-filter"]')).toHaveValue(
@@ -3096,9 +3107,10 @@ test("sessions keys: ⇧ and the command key open the models, the efforts and th
   await page.keyboard.press("Control+Shift+M");
   await expect(focused("model-row")).toHaveCount(1);
   await page.keyboard.type("son");
-  await expect(menu.locator('[data-slot="model-row"]')).toHaveText(
+  await expect(menu.locator('[data-slot="model-row"]')).toHaveText([
     "Sonnet 5.5",
-  );
+    "Sonnet 5",
+  ]);
   await page.keyboard.press("Enter");
   await expect(focused("effort-option")).toHaveText("High");
   await page.keyboard.press("ArrowLeft");

@@ -1,7 +1,13 @@
 // The composer's one menu for what answers: the agent (in a new session), its model and the model's
 // effort, side by side, so both are chosen in one opening.
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { ChevronDown, SearchIcon } from "lucide-react";
 import type { Agent, AgentInfo, Model } from "../../../shared/sessions";
 import { ProviderLogo } from "@/components/ProviderLogo";
@@ -36,6 +42,10 @@ interface ModelRow {
   label: string;
   note?: string;
   isDefault?: boolean;
+  /** An earlier version: listed under its own heading, after the current ones. */
+  older?: boolean;
+  /** The CLI here is too old for it: it is read, not chosen. */
+  blocked?: boolean;
   selected: boolean;
 }
 
@@ -82,8 +92,12 @@ export function modelMenuRows({
       kind: "model",
       modelId: model.id,
       label: model.name,
-      note: model.note,
+      note: model.needsVersion
+        ? t("sessions.modelNeedsVersion", { version: model.needsVersion })
+        : model.note,
       isDefault: model.isDefault,
+      older: model.older,
+      blocked: model.needsVersion !== undefined,
       selected:
         selectedModelId === undefined ? model.isDefault : model === listed,
     });
@@ -162,18 +176,30 @@ export function ModelMenuContent({
   const found = needle
     ? new Set(filterModels(models, needle).map((model) => model.id))
     : undefined;
+  // A list that says which versions are earlier ones shows them under their own heading: at once
+  // where it scrolls, on request in a sheet, which would grow by them.
+  const firstOlder = found ? -1 : all.findIndex((row) => row.older);
+  const foldAt =
+    firstOlder >= 0
+      ? isNarrow
+        ? firstOlder
+        : all.length
+      : all.length > FOLD_OVER
+        ? FIRST_SHOWN
+        : all.length;
   const folded =
     !found &&
     !unfolded &&
-    all.length > FOLD_OVER &&
-    !all.slice(FIRST_SHOWN).some((row) => row.selected);
+    foldAt < all.length &&
+    !all.slice(foldAt).some((row) => row.selected);
   const rows = found
     ? all.filter((row) => row.kind === "model" && found.has(row.key))
     : folded
-      ? all.slice(0, FIRST_SHOWN)
+      ? all.slice(0, foldAt)
       : all;
-  const rest = folded ? all.length - FIRST_SHOWN : 0;
-  const filterShown = filter !== undefined || models.length > FILTER_OVER;
+  const rest = folded ? all.length - foldAt : 0;
+  const filterShown =
+    filter !== undefined || (firstOlder < 0 && models.length > FILTER_OVER);
 
   const efforts = ready ? modelState.availableEfforts : [];
   const recommended = modelState.activeModel?.defaultEffort;
@@ -217,6 +243,7 @@ export function ModelMenuContent({
   }
 
   function chooseModel(row: ModelRow, byKey: boolean) {
+    if (row.blocked) return;
     onSelectModel(selectedAgent, row.modelId);
     setFilter(undefined);
     // With an effort to choose next the menu stays; else there is nothing more to choose here.
@@ -362,7 +389,8 @@ export function ModelMenuContent({
                       modelKeys.focus(0);
                     } else if (event.key === "Enter") {
                       event.preventDefault();
-                      chooseModel(rows[0], true);
+                      const first = rows.find((row) => !row.blocked);
+                      if (first) chooseModel(first, true);
                     }
                   }}
                   className={cn(
@@ -420,43 +448,59 @@ export function ModelMenuContent({
                     onMouseLeave={() => setInView(undefined)}
                   >
                     {rows.map((row, index) => (
-                      <MenuOption
-                        key={row.key}
-                        ref={modelKeys.ref(index)}
-                        label={row.label}
-                        title={
-                          row.note ? `${row.label} · ${row.note}` : undefined
-                        }
-                        selected={row.selected}
-                        roomy={isNarrow}
-                        tabIndex={index === selectedRow ? 0 : -1}
-                        mark={
-                          row.kind === "missing" ? (
-                            <Badge variant="warn" className="h-4 px-1 text-2xs">
-                              {t("sessions.modelNotInList")}
-                            </Badge>
-                          ) : (
-                            row.isDefault &&
-                            !row.selected &&
-                            t("sessions.modelIsDefault")
-                          )
-                        }
-                        data-slot="model-row"
-                        data-model-id={row.modelId ?? "__default__"}
-                        data-model-kind={row.kind}
-                        onFocus={() => setInView(row.key)}
-                        onMouseEnter={() => setInView(row.key)}
-                        onClick={(event) =>
-                          chooseModel(row, event.detail === 0)
-                        }
-                        onKeyDown={(event) => {
-                          if (modelKeys.onKeyDown(event, index)) return;
-                          if (event.key === "ArrowRight" && hasLevels) {
-                            event.preventDefault();
-                            effortKeys.focus(selectedLevel);
+                      <Fragment key={row.key}>
+                        {index === firstOlder && (
+                          <MenuHeading
+                            role="presentation"
+                            data-slot="model-menu-older"
+                          >
+                            {t("sessions.olderModels")}
+                          </MenuHeading>
+                        )}
+                        <MenuOption
+                          ref={modelKeys.ref(index)}
+                          label={row.label}
+                          title={
+                            row.note ? `${row.label} · ${row.note}` : undefined
                           }
-                        }}
-                      />
+                          selected={row.selected}
+                          roomy={isNarrow}
+                          tabIndex={index === selectedRow ? 0 : -1}
+                          aria-disabled={row.blocked || undefined}
+                          className={cn(row.blocked && "text-muted-foreground")}
+                          mark={
+                            row.kind === "missing" ? (
+                              <Badge
+                                variant="warn"
+                                className="h-4 px-1 text-2xs"
+                              >
+                                {t("sessions.modelNotInList")}
+                              </Badge>
+                            ) : row.blocked ? (
+                              t("sessions.modelNeedsUpdate")
+                            ) : (
+                              row.isDefault &&
+                              !row.selected &&
+                              t("sessions.modelIsDefault")
+                            )
+                          }
+                          data-slot="model-row"
+                          data-model-id={row.modelId ?? "__default__"}
+                          data-model-kind={row.kind}
+                          onFocus={() => setInView(row.key)}
+                          onMouseEnter={() => setInView(row.key)}
+                          onClick={(event) =>
+                            chooseModel(row, event.detail === 0)
+                          }
+                          onKeyDown={(event) => {
+                            if (modelKeys.onKeyDown(event, index)) return;
+                            if (event.key === "ArrowRight" && hasLevels) {
+                              event.preventDefault();
+                              effortKeys.focus(selectedLevel);
+                            }
+                          }}
+                        />
+                      </Fragment>
                     ))}
                   </div>
                   {rest > 0 && (
@@ -468,7 +512,7 @@ export function ModelMenuContent({
                       onClick={() => {
                         setUnfolded(true);
                         requestAnimationFrame(() =>
-                          startRef.current.modelKeys.focus(FIRST_SHOWN),
+                          startRef.current.modelKeys.focus(foldAt),
                         );
                       }}
                       onKeyDown={(event) =>

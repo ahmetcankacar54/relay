@@ -268,6 +268,9 @@ pub fn accounts_changed(agent: Agent, account_id: Option<&str>) {
                 let Some(engine) = engine() else {
                     continue;
                 };
+                // The limits are read every few minutes: often enough for a phone, whose turns do
+                // not come through the page's calls.
+                find_claude_again();
                 for (agent, account_id) in next {
                     engine.accounts_changed(agent, account_id.as_deref());
                 }
@@ -940,6 +943,12 @@ fn refresh_running(agents: &[Agent]) {
     for agent in agents {
         refresh_provider(&engine, source.as_ref(), *agent, &choices);
     }
+}
+
+/// Looks for Claude Code again: it was updated, or the copy the Claude app keeps was replaced by a
+/// later one, which removes the old one. A few file checks when nothing changed.
+pub fn find_claude_again() {
+    refresh_running(&[Agent::Claude]);
 }
 
 /// Claude Code's chosen file changed (Settings, "Choose…"): its provider is built again from

@@ -2448,6 +2448,7 @@ fn model_cache_skips_empty_answers_and_refreshes_after_ttl() {
         default_effort: None,
         is_default: true,
         variants: vec![],
+        ..Model::default()
     };
 
     let calls = Arc::new(AtomicI64::new(0));
@@ -2551,6 +2552,7 @@ impl Provider for BusyAccountProvider {
             default_effort: None,
             is_default: false,
             variants: vec![],
+            ..Model::default()
         }]
     }
 
@@ -2606,6 +2608,7 @@ impl Provider for OwnModelProvider {
             default_effort: None,
             is_default: false,
             variants,
+            ..Model::default()
         };
         let level = |effort: &str| ModelVariant {
             effort: effort.to_owned(),

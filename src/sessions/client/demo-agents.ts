@@ -89,31 +89,42 @@ const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 /**
  * Lists shaped as the real agents answer them, so the pickers are seen as their users see them.
- * Claude Code marks no default, and names the versions once an account is chosen; Codex marks one
+ * Claude lists every version, the earlier ones after the current, and marks no default; Codex marks one
  * and has a note and six efforts for each; Antigravity's effort is part of a model's id.
  */
-export function modelsFor(agent: Agent, accountId?: string): Model[] {
+export function modelsFor(agent: Agent): Model[] {
   const plain = { isDefault: false, variants: [] };
   if (agent === "claude") {
-    const short = (id: string, name: string, version: string) => ({
-      id,
-      name: accountId ? `${name} ${version}` : name,
-      efforts: id === "haiku" ? [] : EFFORTS,
+    const version = (
+      kind: string,
+      number: string,
+      more: Partial<Model> = {},
+    ): Model => ({
+      id: `claude-${kind.toLowerCase()}-${number.replace(".", "-")}`,
+      name: `${kind} ${number}`,
+      efforts: EFFORTS,
+      defaultEffort: "medium",
       ...plain,
+      ...more,
     });
+    const older = { older: true };
     return clone([
-      short("opus", "Opus", "5.5"),
-      short("sonnet", "Sonnet", "5.5"),
-      short("haiku", "Haiku", "5.5"),
-      accountId
-        ? {
-            id: "claude-fable-5-2",
-            name: "Fable 5.2",
-            note: "For your hardest and longest-running tasks",
-            efforts: EFFORTS,
-            ...plain,
-          }
-        : short("fable", "Fable", "5.2"),
+      version("Opus", "5.5"),
+      version("Fable", "5.2", {
+        note: "For your hardest and longest-running tasks",
+      }),
+      version("Sonnet", "5.5"),
+      version("Haiku", "5.5"),
+      version("Opus", "5", older),
+      version("Sonnet", "5", older),
+      version("Fable", "5.1", older),
+      version("Haiku", "4.5", {
+        ...older,
+        efforts: [],
+        defaultEffort: undefined,
+      }),
+      version("Opus", "4.8", older),
+      version("Opus", "4.7", older),
     ]);
   }
   if (agent === "codex") {

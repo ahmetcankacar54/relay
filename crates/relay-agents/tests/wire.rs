@@ -452,6 +452,7 @@ fn samples() -> WireSamples {
         default_effort: Some("high".to_string()),
         is_default: true,
         variants: vec![model_variant.clone()],
+        ..Model::default()
     };
     let model_minimal = Model {
         id: "agy-fast".to_string(),
@@ -461,6 +462,7 @@ fn samples() -> WireSamples {
         default_effort: None,
         is_default: false,
         variants: vec![],
+        ..Model::default()
     };
     let cursor = Cursor {
         epoch: "ep000000000000000000000000000001".to_string(),

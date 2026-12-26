@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -52,6 +52,9 @@ import sys
 import time
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print(os.environ.get("STANDIN_TEST_VERSION", "2.1.353") + " (Claude Code)")
+    sys.exit(0)
 log_path = os.environ["STANDIN_TEST_LOG"]
 
 prompt = ""
@@ -1024,7 +1027,7 @@ fn capabilities_models_and_installed_discovery_match_spec() {
         vec![
             ("opus", "Opus", 5),
             ("sonnet", "Sonnet", 5),
-            ("haiku", "Haiku", 0),
+            ("haiku", "Haiku", 5),
             ("fable", "Fable", 5),
         ]
     );
@@ -1047,11 +1050,11 @@ fn capabilities_models_and_installed_discovery_match_spec() {
         ]
     );
     assert_eq!(models[3].note.as_deref(), Some("Fable 5.2 · Most capable"));
-    assert!(models[2].efforts.is_empty());
     assert_eq!(
         models[0].efforts,
         vec!["low", "medium", "high", "xhigh", "max"]
     );
+    assert_eq!(models[2].efforts, models[0].efforts);
     assert!(
         h.accounts.guards().iter().all(|g| g.load(Ordering::SeqCst)),
         "account guard must be dropped immediately after reading models"
@@ -1103,6 +1106,140 @@ fn capabilities_models_and_installed_discovery_match_spec() {
     );
     let path_parts: Vec<PathBuf> = std::env::split_paths(built_env.get("PATH").unwrap()).collect();
     assert_eq!(path_parts[0], custom_dir);
+}
+
+/// A list as Claude Code saves it: the current versions, then the earlier ones.
+fn catalog(fetched_at: i64, main: &[(&str, &str)], older: &[(&str, &str)]) -> String {
+    let row = |section: &str, (id, name): &(&str, &str)| {
+        json!({
+            "id": id, "name": name, "section": section,
+            "runtime": { "effort_levels": ["low", "high"], "default_effort": "high" },
+        })
+    };
+    let models: Vec<Value> = main
+        .iter()
+        .map(|model| row("main", model))
+        .chain(older.iter().map(|model| row("overflow", model)))
+        .collect();
+    json!({
+        "version": 2, "fetchedAt": fetched_at,
+        "catalog": { "config": { "models": models } },
+    })
+    .to_string()
+}
+
+#[test]
+fn an_account_is_offered_every_version_claude_lists_for_it() {
+    let h = Harness::new();
+    let save = |config: &Path, name: &str, list: String| {
+        let folder = config.join("cache/model-catalog");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), list).unwrap();
+    };
+    let work = h.accounts.profile("acct-work");
+    let app = h.root.join(".claude");
+    let old = [("claude-opus-5-5", "Opus 5.5")];
+    save(&work, "org-1-aaaa-cc.json", catalog(10, &old, &[]));
+    save(
+        &app,
+        "org-1-aaaa-ccd.json",
+        catalog(
+            30,
+            &[
+                ("claude-opus-5-6", "Opus 5.6"),
+                ("claude-haiku-5-5", "Haiku 5.5"),
+            ],
+            &[("claude-opus-5-5", "Opus 5.5"), ("claude-opus-5", "Opus 5")],
+        ),
+    );
+    let config = |organization: &str, disabled: bool| {
+        json!({
+            "oauthAccount": { "organizationUuid": organization },
+            "additionalModelOptionsCache": disabled.then(|| json!([{
+                "value": "cc-update-required-1", "label": "Opus 5.6 (disabled)",
+                "description": "Update to 2.1.354+ to use Opus 5.6", "disabled": true,
+            }])),
+        })
+        .to_string()
+    };
+    std::fs::write(work.join(".claude.json"), config("org-1", true)).unwrap();
+    std::fs::write(work.join("settings.json"), r#"{ "model": "opus" }"#).unwrap();
+
+    let provider_at = |version: &str| {
+        let mut env = h.env();
+        env.insert("STANDIN_TEST_VERSION".to_owned(), version.to_owned());
+        ClaudeProvider::new(
+            h.exe.clone(),
+            env,
+            Some(h.approver.clone()),
+            Arc::clone(&h.accounts) as Arc<dyn Accounts>,
+        )
+    };
+    let shown = |models: Vec<Model>| -> Vec<String> {
+        models
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}{}{}{}",
+                    m.id,
+                    if m.older { " older" } else { "" },
+                    if m.is_default { " default" } else { "" },
+                    m.needs_version
+                        .as_ref()
+                        .map(|needs| format!(" needs {needs}"))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+
+    // The app's list for the same organization is newer than the profile's own. This Claude Code
+    // is too old for its first model, so "opus" means the newest one that it runs.
+    let before = provider_at("2.1.353");
+    let too_old = [
+        "claude-opus-5-6 needs 2.1.354",
+        "claude-haiku-5-5",
+        "claude-opus-5-5 older default",
+        "claude-opus-5 older",
+    ];
+    assert_eq!(shown(before.models(Some("acct-work"))), too_old);
+    // Updated, it runs them all.
+    let after = provider_at("2.1.354").models(Some("acct-work"));
+    assert_eq!(after[0].efforts, ["low", "high"]);
+    assert_eq!(after[0].default_effort.as_deref(), Some("high"));
+    assert_eq!(
+        shown(after),
+        [
+            "claude-opus-5-6 default",
+            "claude-haiku-5-5",
+            "claude-opus-5-5 older",
+            "claude-opus-5 older",
+        ]
+    );
+
+    // No account yet, or one that has no list: the newest there is. What another account was told
+    // about this Claude Code holds here too, and no default is known.
+    let undecided = [
+        "claude-opus-5-6 needs 2.1.354",
+        "claude-haiku-5-5",
+        "claude-opus-5-5 older",
+        "claude-opus-5 older",
+    ];
+    assert_eq!(shown(before.models(None)), undecided);
+    assert_eq!(shown(before.models(Some("acct-empty"))), undecided);
+
+    // An organization with a list of its own is not given another one's, however new.
+    let fresh = h.accounts.profile("acct-empty");
+    std::fs::write(fresh.join(".claude.json"), config("org-2", false)).unwrap();
+    save(&fresh, "org-2-bbbb-cc.json", catalog(5, &old, &[]));
+    assert_eq!(
+        shown(before.models(Some("acct-empty"))),
+        ["claude-opus-5-5"]
+    );
+    assert!(
+        h.logs().is_empty(),
+        "listing models starts no turn of Claude Code"
+    );
 }
 
 #[test]

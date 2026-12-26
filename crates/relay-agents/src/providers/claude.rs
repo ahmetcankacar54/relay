@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use relay_core::sessions::{IndexedSession, assert_contained, scan_sessions};
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ use crate::provider::{
     AccountInfo, Accounts, ApprovalAnswer, ExternalMessage, ExternalSession, Provider,
     ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
+use crate::providers::claude_catalog::{self, Catalog, words};
+use crate::providers::cli::{VERSION_WAIT, cli_version};
 use crate::providers::diff::{
     REPLACES_FILE, TextKind, build_file_diff, exact_file_diff, may_replace_file, whole_file_diff,
 };
@@ -142,6 +144,16 @@ pub struct ClaudeProvider {
     approver: Option<PathBuf>,
     accounts: Arc<dyn Accounts>,
     shutting_down: AtomicBool,
+    /// What `exe` calls its version, with the time its file was last changed.
+    version: Mutex<Option<(Option<SystemTime>, String)>>,
+}
+
+/// What one account's profile says about models.
+struct ProfileModels {
+    config: Option<Value>,
+    /// The model its settings name.
+    named: Option<String>,
+    catalog: Option<Catalog>,
 }
 
 impl ClaudeProvider {
@@ -157,7 +169,41 @@ impl ClaudeProvider {
             approver,
             accounts,
             shutting_down: AtomicBool::new(false),
+            version: Mutex::new(None),
         }
+    }
+
+    /// What this Claude Code calls its version, read again when its file changed.
+    fn version(&self) -> Option<String> {
+        let changed = std::fs::metadata(&self.exe)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let mut known = self
+            .version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, version)) = &*known
+            && *at == changed
+        {
+            return Some(version.clone());
+        }
+        let mut env = self.env.clone();
+        crate::providers::apply_cli_path(&mut env, &self.env, &self.exe);
+        let version = cli_version(&self.exe, &env, VERSION_WAIT)?;
+        *known = Some((changed, version.clone()));
+        Some(version)
+    }
+
+    /// What `account_id`'s profile says about models, read while it is open; `None` when it cannot
+    /// be opened.
+    fn profile_models(&self, account_id: &str) -> Option<ProfileModels> {
+        let opened = self.accounts.open(Agent::Claude, account_id).ok()?;
+        let profile = &opened.profile;
+        Some(ProfileModels {
+            config: read_json(&profile.join(".claude.json")),
+            named: named_model(&profile.join("settings.json")),
+            catalog: claude_catalog::newest([(profile.as_path(), None)]),
+        })
     }
 
     /// The account `account_id` names, when the seam lists it.
@@ -322,21 +368,64 @@ impl Provider for ClaudeProvider {
         messages
     }
 
-    /// Without an account (a new session whose account is not chosen yet) the short names, which
-    /// every account takes, so the model and its effort can be chosen first. With one, its own list,
-    /// the default marked where its `settings.json` names a model.
+    /// The models Claude itself lists for the account, every version of them: the list Claude Code
+    /// keeps in its profile, or the one the Claude app keeps for the same organization, whichever
+    /// is newer. The default is marked where its `settings.json` names a model.
+    ///
+    /// Without an account (a new session whose account is not chosen yet), and for one with no
+    /// list of its own, the newest list there is, so the model and its effort can be chosen first;
+    /// with none at all, the short names, which every account takes.
     fn models(&self, account_id: Option<&str>) -> Vec<Model> {
-        let Some(account_id) = account_id.filter(|id| !id.is_empty()) else {
-            return claude_models(&[]);
+        let account_id = account_id.filter(|id| !id.is_empty());
+        let mut own = None;
+        if let Some(account_id) = account_id {
+            match self.profile_models(account_id) {
+                Some(read) => own = Some(read),
+                None => return Vec::new(),
+            }
+        }
+        let others: Vec<ProfileModels> = self
+            .accounts
+            .list(Agent::Claude)
+            .iter()
+            .filter(|account| Some(account.id.as_str()) != account_id)
+            .filter_map(|account| self.profile_models(&account.id))
+            .collect();
+        // They all run on this Claude Code: what one of them was told it is too old for holds for
+        // every one.
+        let updates: Vec<(String, String)> = own
+            .iter()
+            .chain(&others)
+            .filter_map(|read| read.config.as_ref())
+            .flat_map(claude_catalog::updates)
+            .collect();
+        let (config, named, listed) = own.map_or((None, None, None), |read| {
+            (read.config, read.named, read.catalog)
+        });
+        let app = crate::env::env_get(&self.env, "HOME")
+            .or_else(|| crate::env::env_get(&self.env, "USERPROFILE"))
+            .filter(|home| !home.is_empty())
+            .map(|home| Path::new(home).join(".claude"));
+        let app_list =
+            |organization: Option<&str>| claude_catalog::newest([(app.as_deref()?, organization)]);
+        let organization = config
+            .as_ref()
+            .and_then(|config| config["oauthAccount"]["organizationUuid"].as_str())
+            .filter(|id| !id.is_empty());
+        let catalog =
+            claude_catalog::later_of([listed, organization.and_then(|id| app_list(Some(id)))])
+                .or_else(|| {
+                    claude_catalog::later_of(
+                        others
+                            .into_iter()
+                            .map(|read| read.catalog)
+                            .chain([app_list(None)]),
+                    )
+                });
+        let mut models = match catalog {
+            Some(catalog) => catalog.models(&updates, || self.version()),
+            None => claude_models(config.as_slice()),
         };
-        let Ok(opened) = self.accounts.open(Agent::Claude, account_id) else {
-            return Vec::new();
-        };
-        let config = read_json(&opened.profile.join(".claude.json"));
-        let named = named_model(&opened.profile.join("settings.json"));
-        // Release the opened account and its profile lock immediately.
-        drop(opened);
-        let mut models = claude_models(config.as_slice());
         if let Some(named) = named {
             mark_claude_default(&mut models, &named);
         }
@@ -2818,27 +2907,19 @@ fn normalize_unix_ms(raw: i64) -> Option<i64> {
     }
 }
 
-/// The models Claude Code offers, as its `/model` menu does: the newest of each kind by its short
-/// name, then the ones Claude Code was told of for the account (kept in the profile's
+/// The models Claude Code offers where it keeps no list ([`claude_catalog`]): the newest of each
+/// kind by its short name, then the ones it was told of for the account (kept in the profile's
 /// `.claude.json`), in the vendor's own words.
 pub fn claude_models(configs: &[Value]) -> Vec<Model> {
     let efforts: Vec<String> = CLAUDE_EFFORTS.iter().map(|e| (*e).to_owned()).collect();
-    let words = |value: &Value, most: usize| -> String {
-        let text = value.as_str().unwrap_or_default();
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(most)
-            .collect()
-    };
-
     let mut offered: Vec<Model> = Vec::new();
     for config in configs {
         for option in config["additionalModelOptionsCache"]
             .as_array()
             .into_iter()
             .flatten()
+            // One that needs a newer Claude Code is no model's name to run.
+            .filter(|option| option["disabled"] != true)
         {
             let Some(id) = option["value"].as_str().filter(|id| is_model(id)) else {
                 continue;
@@ -2853,9 +2934,7 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
                 name: if name.is_empty() { id.to_owned() } else { name },
                 note: (!note.is_empty()).then_some(note),
                 efforts: efforts.clone(),
-                default_effort: None,
-                is_default: false,
-                variants: Vec::new(),
+                ..Model::default()
             });
         }
     }
@@ -2885,16 +2964,8 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
         models.push(Model {
             id: kind.to_owned(),
             name: claude_label(kind, newest(kind).map(Vec::as_slice).unwrap_or_default()),
-            note: None,
-            // Haiku takes no effort.
-            efforts: if kind == "haiku" {
-                Vec::new()
-            } else {
-                efforts.clone()
-            },
-            default_effort: None,
-            is_default: false,
-            variants: Vec::new(),
+            efforts: efforts.clone(),
+            ..Model::default()
         });
     }
     models.extend(offered);
@@ -2927,9 +2998,10 @@ fn claude_label(kind: &str, version: &[u32]) -> String {
     label
 }
 
-/// Marks the model Claude Code calls `name` as the default. A short name stands for the version
-/// its label says and no other. A model the list does not hold (an older version, `opusplan`)
-/// joins it: `--model` takes its name as well.
+/// Marks the model Claude Code calls `name` as the default. In a list of short names one stands
+/// for the version its label says and no other; in a list of full ones, for the newest of its kind
+/// that this Claude Code runs. A model the list does not hold (an older version, `opusplan`) joins
+/// it: `--model` takes its name as well.
 fn mark_claude_default(models: &mut Vec<Model>, name: &str) {
     // `[1m]` asks for the wide context, which the versions the short names stand for have anyway.
     let plain = |id: &str| id.strip_suffix("[1m]").unwrap_or(id).to_owned();
@@ -2943,23 +3015,30 @@ fn mark_claude_default(models: &mut Vec<Model>, name: &str) {
             .iter()
             .position(|m| m.id == *kind && Some(&m.name) == label.as_ref())
     };
-    if let Some(at) = listed.or_else(short) {
+    let newest_here = || {
+        models.iter().position(|m| {
+            m.needs_version.is_none()
+                && kind_and_version(&plain(&m.id)).is_some_and(|(kind, _)| kind == wanted)
+        })
+    };
+    if let Some(at) = listed.or_else(short).or_else(newest_here) {
         models[at].is_default = true;
         return;
     }
-    let takes_effort = full.as_ref().is_none_or(|(kind, _)| *kind != "haiku");
+    // Haiku took no effort before 5.5.
+    let takes_effort = full
+        .as_ref()
+        .is_none_or(|(kind, version)| *kind != "haiku" || *version.as_slice() >= [5, 5][..]);
     models.push(Model {
         id: name.to_owned(),
         name: label.unwrap_or_else(|| name.to_owned()),
-        note: None,
         efforts: CLAUDE_EFFORTS
             .iter()
             .filter(|_| takes_effort)
             .map(|effort| (*effort).to_owned())
             .collect(),
-        default_effort: None,
         is_default: true,
-        variants: Vec::new(),
+        ..Model::default()
     });
 }
 

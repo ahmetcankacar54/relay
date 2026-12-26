@@ -148,7 +148,10 @@ export function findModelById(
       return { model, listed: model, matchedVariant: variant };
     }
   }
-  const listed = models.find((candidate) => isOtherClaudeName(candidate, id));
+  // A short name runs the newest version that this Claude Code can, not one it is too old for.
+  const listed = models.find(
+    (candidate) => !candidate.needsVersion && isOtherClaudeName(candidate, id),
+  );
   if (!listed) return undefined;
   const version = claudeFullName(id)?.version;
   const name =
