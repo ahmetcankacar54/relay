@@ -261,6 +261,16 @@ Each version:
    `release/share/<version>`.
 4. Homebrew: copy `release/homebrew/Casks/relay.rb` into the tap repository
    (see [packaging/homebrew/README.md](../packaging/homebrew/README.md)).
+5. The CLI, when it has changed since its last version: raise the number in
+   `cli/package.json`, `crates/relay-cli` (`Cargo.toml`, `src/lib.rs`) and
+   `Cargo.lock` beforehand, and push `cli-v<version>` right after the app is out.
+   Not before: a newer CLI does not change the account list of an older Relay.
+   `.github/workflows/cli-release.yml` then publishes the npm packages and a GitHub
+   release that never becomes the latest one, where Relay looks for its updates.
+   npm accepts the workflow as the trusted publisher of a package that exists
+   (`npm trust github <package> --file cli-release.yml --repo ahmetcankacar54/relay
+   --allow-publish`, once for each), or else needs the repository secret
+   `NPM_TOKEN`; npm means to end the latter on 28 February 2027.
 
 A beta is versioned `X.Y.Z-beta.N` (tag `vX.Y.Z-beta.N`; other pre-release tags
 are refused, because Relay 0.x's updater follows only the `alpha` and `beta`

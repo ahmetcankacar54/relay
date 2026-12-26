@@ -66,3 +66,11 @@ test("the release tools follow the channel instead of naming latest*.yml", () =>
     /releaseChannel\(tag\.slice\(1\)\)/,
   );
 });
+
+test("the CLI's release never becomes the latest one, where Relay's updater and the site look for the app", () => {
+  const created =
+    read(".github/workflows/cli-release.yml").match(/gh release create .*/g) ??
+    [];
+  assert.equal(created.length, 1);
+  assert.match(created[0], / --latest=false /);
+});

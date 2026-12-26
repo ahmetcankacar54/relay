@@ -91,7 +91,7 @@ fn js_index(text: &str, needle: &str) -> usize {
 fn version_help_and_an_unknown_command() {
     let f = cli_fixture(Options::default());
     assert_eq!(f.run(&["--version"]), 0);
-    assert!(f.out().starts_with("0.2.0"));
+    assert!(f.out().starts_with("0.3.0"));
     f.clear();
     assert_eq!(f.run(&["help"]), 0);
     assert!(f.out().contains("relay switch <name>"));

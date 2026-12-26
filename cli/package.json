@@ -1,6 +1,6 @@
 {
   "name": "@ahmetcankacar/relay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Switch the Claude desktop app between saved accounts from the terminal. Unofficial; not affiliated with Anthropic.",
   "license": "MIT",
   "author": "Ahmet Can Kacar",
@@ -23,11 +23,11 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@ahmetcankacar/relay-darwin-arm64": "0.2.0",
-    "@ahmetcankacar/relay-darwin-x64": "0.2.0",
-    "@ahmetcankacar/relay-linux-x64": "0.2.0",
-    "@ahmetcankacar/relay-linux-arm64": "0.2.0",
-    "@ahmetcankacar/relay-win32-x64": "0.2.0"
+    "@ahmetcankacar/relay-darwin-arm64": "0.3.0",
+    "@ahmetcankacar/relay-darwin-x64": "0.3.0",
+    "@ahmetcankacar/relay-linux-x64": "0.3.0",
+    "@ahmetcankacar/relay-linux-arm64": "0.3.0",
+    "@ahmetcankacar/relay-win32-x64": "0.3.0"
   },
   "keywords": [
     "claude",
