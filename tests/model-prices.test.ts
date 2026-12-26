@@ -33,6 +33,8 @@ test("each kind of token at its own rate", () => {
   near(responseCost("claude-fable-5-2", { ...zero, cacheRead: M }), 0.2);
   near(responseCost("claude-fable-5-2", { ...zero, output: M }), 40);
   near(responseCost("claude-fable-5", { ...zero, cacheRead: M }), 1);
+  near(responseCost("claude-opus-5-6", { ...zero, cacheRead: M }), 0.2);
+  near(responseCost("claude-sonnet-5-6", { ...zero, output: M }), 10);
 });
 
 test("cache writes are 5-minute unless the row says 1-hour", () => {

@@ -4,7 +4,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-pub const PRICES_CHECKED: &str = "2026-11-11";
+pub const PRICES_CHECKED: &str = "2026-12-27";
 pub const PRICES_SOURCE: &str = "https://platform.claude.com/docs/en/about-claude/pricing";
 
 /// USD per million tokens.
@@ -57,6 +57,7 @@ const OPUS_5_5: ModelPrice = ModelPrice {
     fast: Some((8.0, 40.0)),
     ..price(rates(4.0, 5.0, 8.0, 0.2, 20.0), true)
 };
+const OPUS_5_6: ModelPrice = price(rates(4.0, 5.0, 8.0, 0.2, 20.0), true);
 const OPUS_5: ModelPrice = ModelPrice {
     fast: Some((10.0, 50.0)),
     ..price(rates(5.0, 6.25, 10.0, 0.5, 25.0), true)
@@ -82,6 +83,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-mythos-5-1", FABLE_5_1),
     ("claude-fable-5", FABLE_5),
     ("claude-mythos-5", FABLE_5),
+    ("claude-opus-5-6", OPUS_5_6),
     ("claude-opus-5-5", OPUS_5_5),
     ("claude-opus-5", OPUS_5),
     ("claude-opus-4-8", OPUS_5),
@@ -90,6 +92,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-opus-4-5", OPUS_4_5),
     ("claude-opus-4-1", OPUS_4),
     ("claude-opus-4", OPUS_4),
+    ("claude-sonnet-5-6", SONNET_5_5),
     ("claude-sonnet-5-5", SONNET_5_5),
     ("claude-sonnet-5", SONNET_5),
     ("claude-sonnet-4-6", SONNET_4_6),

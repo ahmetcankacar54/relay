@@ -329,6 +329,28 @@ fn price_old_bucket(model: &str, counts: &mut TokenCounts) {
     counts.cost_estimated = Some(true);
 }
 
+/// Give the tokens counted while their model had no price an estimated cost, now that it has one:
+/// their share of what the whole bucket would cost.
+fn price_unpriced(model: &str, counts: &mut TokenCounts) {
+    let unpriced = counts.unpriced.unwrap_or(0.0);
+    let all = tokens_of(&counts_usage(counts));
+    if unpriced <= 0.0 || all <= 0.0 {
+        return;
+    }
+    let sums = model_prices::TokenCounts {
+        input: counts.input,
+        output: counts.output,
+        cache_write: counts.cache_write,
+        cache_read: counts.cache_read,
+    };
+    if let Some(estimate) = estimate_cost(model, &sums) {
+        let share = (unpriced / all).min(1.0);
+        counts.cost = Some(counts.cost.unwrap_or(0.0) + estimate * share);
+        counts.unpriced = Some(0.0);
+        counts.cost_estimated = Some(true);
+    }
+}
+
 fn usage_of(usage: &Map<String, Value>) -> Usage {
     Usage([
         amount(usage.get("input_tokens")),
@@ -1930,6 +1952,8 @@ impl TokenLedger {
                         }
                         if priced.is_none() {
                             price_old_bucket(model, counts);
+                        } else {
+                            price_unpriced(model, counts);
                         }
                     }
                 }

@@ -1,6 +1,12 @@
-//! Port of `shared/model-prices.ts`: Anthropic API list prices, hand-maintained.
+//! Port of `shared/model-prices.ts`: Anthropic API list prices, hand-maintained, and for a model
+//! that has no row yet the prices Claude Code keeps on this computer ([`learn`]).
 
-pub const PRICES_CHECKED: &str = "2026-11-11";
+use std::collections::BTreeMap;
+use std::sync::{PoisonError, RwLock};
+
+use serde_json::Value;
+
+pub const PRICES_CHECKED: &str = "2026-12-27";
 pub const PRICES_SOURCE: &str = "https://platform.claude.com/docs/en/about-claude/pricing";
 
 /// USD per million tokens.
@@ -53,6 +59,7 @@ const OPUS_5_5: ModelPrice = ModelPrice {
     fast: Some((8.0, 40.0)),
     ..price(rates(4.0, 5.0, 8.0, 0.2, 20.0), true)
 };
+const OPUS_5_6: ModelPrice = price(rates(4.0, 5.0, 8.0, 0.2, 20.0), true);
 const OPUS_5: ModelPrice = ModelPrice {
     fast: Some((10.0, 50.0)),
     ..price(rates(5.0, 6.25, 10.0, 0.5, 25.0), true)
@@ -78,6 +85,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-mythos-5-1", FABLE_5_1),
     ("claude-fable-5", FABLE_5),
     ("claude-mythos-5", FABLE_5),
+    ("claude-opus-5-6", OPUS_5_6),
     ("claude-opus-5-5", OPUS_5_5),
     ("claude-opus-5", OPUS_5),
     ("claude-opus-4-8", OPUS_5),
@@ -86,6 +94,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-opus-4-5", OPUS_4_5),
     ("claude-opus-4-1", OPUS_4),
     ("claude-opus-4", OPUS_4),
+    ("claude-sonnet-5-6", SONNET_5_5),
     ("claude-sonnet-5-5", SONNET_5_5),
     ("claude-sonnet-5", SONNET_5),
     ("claude-sonnet-4-6", SONNET_4_6),
@@ -96,8 +105,70 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-3-5-haiku", HAIKU_3_5),
 ];
 
-fn lookup(key: &str) -> Option<&'static ModelPrice> {
-    PRICES.iter().find(|(k, _)| *k == key).map(|(_, p)| p)
+/// The prices of models the table has no row for, by [`price_key`]'s name.
+static LEARNED: RwLock<BTreeMap<String, ModelPrice>> = RwLock::new(BTreeMap::new());
+const MAX_LEARNED: usize = 200;
+
+fn lookup(key: &str) -> Option<ModelPrice> {
+    PRICES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, p)| *p)
+        .or_else(|| {
+            LEARNED
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+                .copied()
+        })
+}
+
+/// Takes the prices of the models the table has no row for from `config`, a Claude Code
+/// `.claude.json`: it keeps what Anthropic says a model costs, a new one's too, in
+/// `additionalModelCostsCache`.
+pub fn learn(config: &Value) {
+    let Some(costs) = config["additionalModelCostsCache"].as_object() else {
+        return;
+    };
+    let mut learned = LEARNED.write().unwrap_or_else(PoisonError::into_inner);
+    for (model, cost) in costs {
+        let key = js_trim(strip_date_suffix(strip_bracket_suffix(model)));
+        if !key.starts_with("claude-")
+            || key.len() > 64
+            || PRICES.iter().any(|(known, _)| *known == key)
+            || (learned.len() >= MAX_LEARNED && !learned.contains_key(key))
+        {
+            continue;
+        }
+        if let Some(price) = learned_price(cost) {
+            learned.insert(key.to_string(), price);
+        }
+    }
+}
+
+fn learned_price(cost: &Value) -> Option<ModelPrice> {
+    // USD per million tokens: a number that cannot be one is not taken.
+    let amount = |of: &Value, name: &str| {
+        of[name]
+            .as_f64()
+            .filter(|usd| (0.0..=10_000.0).contains(usd))
+    };
+    let rates_of = |of: &Value| {
+        Some(rates(
+            amount(of, "inputTokens").filter(|usd| *usd > 0.0)?,
+            amount(of, "promptCacheWriteTokens")?,
+            amount(of, "promptCacheWrite1hTokens")?,
+            amount(of, "promptCacheReadTokens")?,
+            amount(of, "outputTokens")?,
+        ))
+    };
+    Some(ModelPrice {
+        fast: rates_of(&cost["fast"]).map(|fast| (fast.input, fast.output)),
+        long_prompt: cost["longPrompt"]["abovePromptTokens"]
+            .as_f64()
+            .zip(rates_of(&cost["longPrompt"])),
+        ..price(rates_of(cost)?, true)
+    })
 }
 
 /// One response's usage, as its transcript row reports it.

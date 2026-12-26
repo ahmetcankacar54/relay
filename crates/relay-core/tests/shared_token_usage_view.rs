@@ -508,7 +508,7 @@ fn costs_and_unpriced_tokens_add_up_across_rows_days_and_models_and_estimated_co
         None
     );
     assert_eq!(view.unpriced_models, ["mystery"]);
-    assert_eq!(view.prices_checked, "2026-11-11");
+    assert_eq!(view.prices_checked, "2026-12-27");
 }
 
 #[test]

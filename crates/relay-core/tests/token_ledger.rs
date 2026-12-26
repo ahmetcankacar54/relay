@@ -1937,6 +1937,51 @@ fn buckets_counted_before_costs_were_kept_are_estimated_once_and_saved_costs_sur
 }
 
 #[test]
+fn tokens_counted_before_their_model_had_a_price_get_one_at_the_next_start() {
+    let dir = temp_dir();
+    let dir = dir.path();
+    let root = dir.join("projects");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        dir.join("token-ledger.json"),
+        serde_json::to_string(&json!({
+            "version": 3, "zone": ZONE, "complete": true, "files": {}, "seen": {},
+            "pricedAt": 1, "slotsSince": 1, "slots": {},
+            "days": { "2026-10-17": { "acct:a1": {
+                // None of it had a price.
+                "claude-opus-5-6": { "input": 1_000_000, "output": 1_000_000, "cacheWrite": 0,
+                    "cacheRead": 0, "responses": 2, "cost": 0, "unpriced": 2_000_000 },
+                // Half of it was counted after it got one.
+                "claude-sonnet-5-6": { "input": 2_000_000, "output": 0, "cacheWrite": 0,
+                    "cacheRead": 0, "responses": 2, "cost": 2, "unpriced": 1_000_000 },
+                // Still without one.
+                "mystery-model": { "input": 5, "output": 0, "cacheWrite": 0, "cacheRead": 0,
+                    "responses": 1, "cost": 0, "unpriced": 5 },
+                "claude-opus-5-5": { "input": 1_000_000, "output": 0, "cacheWrite": 0,
+                    "cacheRead": 0, "responses": 1, "cost": 4, "unpriced": 0 },
+            } } },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ledger = plain(dir, &root);
+    let counts = |model: &str| counts_at(&ledger, "2026-10-17", "acct:a1", model);
+    let opus = counts("claude-opus-5-6");
+    near(opus.cost, 4.0 + 20.0);
+    assert_eq!(
+        (opus.unpriced, opus.cost_estimated),
+        (Some(0.0), Some(true))
+    );
+    let sonnet = counts("claude-sonnet-5-6");
+    near(sonnet.cost, 2.0 + 2.0);
+    assert_eq!(sonnet.unpriced, Some(0.0));
+    assert_eq!(counts("mystery-model").unpriced, Some(5.0));
+    let known = counts("claude-opus-5-5");
+    near(known.cost, 4.0);
+    assert_eq!(known.cost_estimated, None);
+}
+
+#[test]
 fn slots_are_saved_restored_and_emptied_with_everything_on_a_zone_change() {
     let dir = temp_dir();
     let dir = dir.path();
