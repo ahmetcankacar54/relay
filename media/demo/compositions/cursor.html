@@ -46,7 +46,7 @@
     tl.set("#cu-pointer", at(1180, 1010), 9.9);
     tl.to("#cu-pointer", { opacity: 1, duration: 0.15, ease: "none" }, 10.0);
     tl.to("#cu-pointer", { x: 722 - 7, duration: 0.85, ease: "power3.out" }, 10.0);
-    tl.to("#cu-pointer", { y: 321 - 5, duration: 0.85, ease: "power2.out" }, 10.0);
+    tl.to("#cu-pointer", { y: 354 - 5, duration: 0.85, ease: "power2.out" }, 10.0);
     press(11.4);
     tl.to("#cu-pointer", { opacity: 0, duration: 0.2, ease: "power1.in" }, 11.65);
 
@@ -54,11 +54,11 @@
     tl.set("#cu-pointer", at(1010, 780), 15.9);
     tl.to("#cu-pointer", { opacity: 1, duration: 0.15, ease: "none" }, 16.0);
     tl.to("#cu-pointer", { x: 784 - 7, duration: 0.6, ease: "power3.out" }, 16.0);
-    tl.to("#cu-pointer", { y: 507 - 5, duration: 0.6, ease: "power2.out" }, 16.0);
+    tl.to("#cu-pointer", { y: 540 - 5, duration: 0.6, ease: "power2.out" }, 16.0);
     press(16.8);
 
     // 4 · The gateway switch, travelling with the camera (film 19.5 s), click at 19.8 s.
-    tl.to("#cu-pointer", { ...at(107, 272), duration: 0.7, ease: "power2.inOut" }, 16.9);
+    tl.to("#cu-pointer", { ...at(129, 317), duration: 0.7, ease: "power2.inOut" }, 16.9);
     press(17.9);
     tl.to("#cu-pointer", { opacity: 0, duration: 0.2, ease: "power1.in" }, 18.1);
     window.__timelines["cursor"] = tl;

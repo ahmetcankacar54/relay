@@ -23,8 +23,9 @@ OBJECTS: - the menu-bar panel (panel.html, scenario film / film-before): Persona
          - the switch window (switch.html, SwitchStage): the red panda walks through the orange door,
            "Relay switches to Personal · Backup", comes back in a fedora and moustache, tosses them, bows:
            "You are on Personal · Backup". Rendered frame by frame from the real CSS animations.
-         - the main window: Overview (Personal · Backup In use, all 7 accounts), Planning (Today chart),
-           Proxy & Gateway (off, then running with Recent requests).
+         - the main window: Overview (Personal · Backup at 35 %, the Codex and Antigravity accounts in use
+           beside it, the other accounts under them), Planning (Today chart), Proxy & Gateway (off, then
+           running with Recent requests).
          - the macOS pointer: black arrow, 2 px white edge, 58 px tall (5.4 % of the frame).
          - the app icon (assets/icons/app-1024.png), 200 px, never redrawn.
 
@@ -42,8 +43,8 @@ SHOTS:   (frames at 30 fps)
   2 · 99-252 (3.3-8.4 s) Switch. Card appears at the panel's top (real position: the switch window
       opens where the panel was) at 2x, camera pushes to 4x centred f101-122. Real story plays 4.2 s:
       "Relay switches to Personal · Backup" (f99-150), "You are on Personal · Backup" (f150-225).
-      Hands off: the card shrinks into the Overview's account card f230-243 (carry across).
-  3 · 236-399 (7.85-13.3 s) Overview. Window settles at 1.7x on the account in use f236-254, hold to
+      Hands off: the card shrinks onto the Overview's account in use f230-243 (carry across).
+  3 · 236-399 (7.85-13.3 s) Overview. Window settles at 1.7x on the accounts in use f236-254, hold to
       f291. Pull back to the home stage (0.96x, window right) f291-309. "Every limit, every account" +
       "Claude, Codex and Antigravity" left f312-330, hold to f392. Cursor to sidebar Planning f357-384,
       click f399. Hands off: click = page swap in the same frame.
@@ -52,9 +53,9 @@ SHOTS:   (frames at 30 fps)
       Push to the chart 1.65x f477-495 ("No gaps · 2 switches" 26 px), hold to f525, pull back f525-543.
       Cursor to sidebar Proxy & Gateway f537-555, click f561. Hands off: page swap.
   5 · 561-702 (18.7-23.4 s) Gateway. Push to 1.7x on the page's own line ("One address; each request
-      goes to the account with room") and the switch f564-582; click f594, Gateway running. Glide to
-      the pool beside Recent requests 1.8x f606-624; rows arrive f616-636; hold to f680. Hands off: the
-      window drops back and blurs out f680-693 as the icon falls in.
+      goes to the account with room"), the switch and its risk note f564-582; click f594, Gateway
+      running. Glide to the pool beside Recent requests 1.8x f606-624; rows arrive f616-631; hold to
+      f680. Hands off: the window drops back and blurs out f680-693 as the icon falls in.
   6 · 684-858 (22.8-28.6 s) End card. Icon lands f693-718; "Relay" wipes in beside it f714-728;
       "Every Claude account, one menu-bar app." f726; CTA "Download for macOS" and
       "github.com/ahmetcankacar54/relay" f747; hold to the end (3.7 s).
@@ -71,6 +72,6 @@ BANNED:  dark void; glow, bloom, particles, lens flares; purple/blue gradients, 
 
 QA:      f0 thumbnail (panel + 4:46 PM, never empty) · f24 "Full" on screen · f90 click on Switch ·
          f132 panda at the door, line readable · f190 disguise + "You are on Personal · Backup" ·
-         f270 "In use" readable at 1.7x · f327 home stage with title, nothing clipped · f440 windows
-         drawing · f507 "No gaps · 2 switches" >= 26 px · f600 "Gateway running" · f645 request rows ·
-         f810 end card lockup 15-30 % of the width, CTA held.
+         f270 "Personal · Backup, 35 % used" readable at 1.7x · f327 home stage with title, nothing
+         clipped · f440 windows drawing · f507 "No gaps · 2 switches" >= 26 px · f600 "Gateway running" ·
+         f645 request rows · f810 end card lockup 15-30 % of the width, CTA held.

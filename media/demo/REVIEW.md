@@ -1,5 +1,24 @@
 # REVIEW · Relay · "The 4:47 PM limit"
 
+## The 1.0.0 refresh (27 December 2026)
+- Same storyline, titles, timing and length. All eight pictures were taken again with capture/jobs.json.
+  Overview, Planning and Proxy & Gateway show the 1.0.0 interface; the panel looks as it did, and the
+  switch window (assets/switch-stage.mp4) is the first film's, because the app's has not changed.
+- jobs.json now answers the risk question Relay 1.0 asks once, hides the finished "Set up Relay" list
+  and shows the panel without sessions. The film has no scene for the Sessions page.
+- Measured again for the new layout: where the switch window's card lands, the Overview's and the
+  chart's punch-ins, the chart's rows, the gateway's request rows and the four pointer targets. The
+  request row the window's edge would cut stays covered.
+- Fixed: the panel's empty shell stayed behind the moving switch card for seven frames (f104-110).
+- Rendered without the HyperFrames CLI, which was not at hand: the same files, sought frame by frame in
+  Chromium (GSAP 3.14.2, the package's own Inter), encoded with ffmpeg. The same renderer, given the
+  first film's files, matched the first film in 31 sampled frames (SSIM 0.992 or better). `check` and
+  `snapshot --review` were not run on this version; every seam and the QA frames were looked at.
+- The file: 858 frames, 28.6 s, H.264 High, yuv420p, bt709, 5.8 MB, silent. Played on the site in Chrome
+  at 1440 and 390 px.
+
+What follows is the review of the first film (November 2026).
+
 ## Creative calls
 - Built storyline A (picked). B "All at once" and C "A day in 5-hour windows" are in STORYLINES.md.
 - Everything that claims to be Relay is Relay: every state was captured from the browser preview

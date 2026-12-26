@@ -138,6 +138,8 @@
       { clipPath: "inset(0px 120px 844px 120px round 32px)", backgroundColor: "#fefefe", duration: 0.3, ease: "power3.inOut" },
       3.08,
     );
+    // f103: the switch window's card covers the empty shell and is about to move off it.
+    tl.set("#pn-panel", { opacity: 0 }, 3.42);
     window.__timelines["panel"] = tl;
   </script>
 </template>
