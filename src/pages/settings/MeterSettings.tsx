@@ -1,7 +1,7 @@
 import { ExternalLink } from "@/components/ExternalLink";
 import { MeterLogo } from "@/components/MeterLogo";
 import { useRiskConsent } from "@/components/RiskConsent";
-import { Note, SettingGroup, SettingRow } from "@/components/SettingRow";
+import { SettingGroup, SettingRow } from "@/components/SettingRow";
 import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
@@ -24,7 +24,7 @@ const DESCRIPTION = {
 } as const satisfies Record<MeterProvider, string>;
 
 /**
- * Settings → General → Other tools: the read-only usage meters, each off until turned on here. Each
+ * Settings → Other tools: the read-only usage meters, each off until turned on here. Each
  * reads an endpoint the tool's maker has not published, so turning one on asks about its risk first
  * (main refuses without the answer); the row links the maker's terms.
  */
@@ -42,8 +42,12 @@ export function MeterGroup() {
     void action("settings", () => api.updateSettings({ meters }));
   };
   return (
-    <SettingGroup id="settings-meters" title={t("meters.otherTools")}>
-      <Note className="pt-2.5">{t("meters.settingsIntro")}</Note>
+    <SettingGroup
+      id="settings-meters"
+      title={t("meters.otherTools")}
+      nameless
+      note={t("meters.settingsIntro")}
+    >
       {METER_PROVIDERS.map((provider) => {
         const id = `meter-${provider}`;
         const link = POLICY_LINKS[FEATURE_RISKS[meterRisk(provider)].links[0]];

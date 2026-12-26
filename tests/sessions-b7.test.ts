@@ -245,7 +245,7 @@ const tick = () =>
     for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0));
   });
 
-test("the list's foot has Session settings… where the client can open pages, and it opens Settings → General", async () => {
+test("the list's foot has Session settings… where the client can open pages, and it opens Settings → Sessions", async () => {
   const { ThreadList } = await loadViews();
   for (const withPages of [true, false]) {
     const opened: SessionsPageLink[] = [];
@@ -281,7 +281,7 @@ test("the list's foot has Session settings… where the client can open pages, a
       }
       assert.equal(attr(settings, "aria-label"), "Session settings…");
       await act(async () => env.dispatch(settings!, "click", { detail: 1 }));
-      assert.deepEqual(opened, ["ayarlar/genel"]);
+      assert.deepEqual(opened, ["ayarlar/oturumlar"]);
     } finally {
       await act(async () => root.unmount());
       env.uninstall();
@@ -290,7 +290,7 @@ test("the list's foot has Session settings… where the client can open pages, a
   }
 });
 
-test("the Tauri client opens Settings → General through the shell and reads the default access on each use", () => {
+test("the Tauri client opens Settings → Sessions through the shell and reads the default access on each use", () => {
   const went: string[] = [];
   let access: SessionAccess | undefined = "read";
   const api = {
@@ -305,8 +305,8 @@ test("the Tauri client opens Settings → General through the shell and reads th
   const client = createTauriClient(api, (page) => went.push(page), {
     defaultAccess: () => access,
   });
-  client.openPage?.("ayarlar/genel");
-  assert.deepEqual(went, ["ayarlar/genel"]);
+  client.openPage?.("ayarlar/oturumlar");
+  assert.deepEqual(went, ["ayarlar/oturumlar"]);
   assert.equal(client.defaultAccess, "read");
   // A change of the setting is seen without building the client again.
   access = "auto";

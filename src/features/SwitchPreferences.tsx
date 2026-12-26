@@ -8,7 +8,6 @@ import { Switch } from "@/components/ui/switch";
 import {
   Note,
   OptionSelect,
-  SectionHeading,
   SettingRow,
 } from "@/components/SettingRow";
 import { StatusDot } from "@/components/StatusDot";
@@ -144,28 +143,18 @@ export function DraftRetypePreference({
   t,
 }: Pick<Props, "value" | "update" | "disabled" | "t">) {
   return (
-    <div className="grid gap-1">
-      <SectionHeading title={t("common.rescuedDrafts")} />
-      <SettingRow
-        label={
-          <span className="inline-flex items-center gap-2">
-            {t("switchPreferences.reTypeDraftsIntoTheClaude")}
-            <Badge variant="outline" className="text-muted-foreground">
-              {t("switchPreferences.experimental")}
-            </Badge>
-          </span>
-        }
-        htmlFor="draft-retype"
-        description={t("switchPreferences.afterASwitchTypesTheDraft")}
-      >
-        <Switch
-          id="draft-retype"
-          checked={value.draftRetype === true}
-          disabled={disabled}
-          onCheckedChange={(draftRetype) => update({ draftRetype })}
-        />
-      </SettingRow>
-    </div>
+    <SettingRow
+      label={t("switchPreferences.reTypeDraftsIntoTheClaude")}
+      htmlFor="draft-retype"
+      description={t("switchPreferences.afterASwitchTypesTheDraft")}
+    >
+      <Switch
+        id="draft-retype"
+        checked={value.draftRetype === true}
+        disabled={disabled}
+        onCheckedChange={(draftRetype) => update({ draftRetype })}
+      />
+    </SettingRow>
   );
 }
 
@@ -255,6 +244,7 @@ export function SharedHistoryPreferences({
           <Button
             type="button"
             variant="outline"
+            size="sm"
             title={merge}
             disabled={syncDisabled || disabled || !active || !sources.length}
             onClick={sync}

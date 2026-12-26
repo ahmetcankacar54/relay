@@ -1,12 +1,12 @@
 //! System notifications for the sessions, raised by the app from the engine's stream (the page
 //! raises none), so they come while the main window is closed: a thread started waiting for an
 //! approval or an answer, failed, or finished a turn. Each kind has its switch in Settings →
-//! Sessions, read when a notification is about to be raised.
+//! Notifications, read when a notification is about to be raised.
 //!
 //! A notification says only the thread's title (cut to [`MAX_TITLE_CHARS`], hidden characters
 //! written out by [`approval::visible`]) and the kind of event: never a tool's name, a question's
 //! text or an error's text, since the system shows it on the lock screen. A title can be the
-//! first words of a prompt: with "Show session titles in notifications" (Settings → Sessions) off,
+//! first words of a prompt: with "Show session titles in notifications" (in the same place) off,
 //! the agent's name stands in its place, and nothing of the thread is said. None is raised for a
 //! thread the main window has in view while it is the front window, more than one per thread and
 //! kind every [`RAISE_EVERY`], or for a thread that was removed. A click shows the main window on
@@ -16,7 +16,7 @@
 //! they last saw, and from a fresh snapshot raise what the difference calls for (a thread now
 //! waiting that was not, one that failed). "Finished" is never raised from a snapshot alone.
 //!
-//! The same moment is also posted to the owner's ntfy topic or webhook (Settings → General →
+//! The same moment is also posted to the owner's ntfy topic or webhook (Settings →
 //! Notifications), when a URL is saved and that event's own switch there is on. Such a post
 //! leaves this Mac, so it says only the kind of event ("A session needs your approval"), in the
 //! app's language; the thread's title, cleaned as above, is added only for a project the owner

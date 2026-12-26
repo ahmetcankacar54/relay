@@ -27,6 +27,7 @@ export function StatisticsHeader({
       <ToggleGroup
         type="single"
         variant="outline"
+        size="sm"
         aria-label={t("statisticsHeader.range")}
         value={String(range)}
         onValueChange={(v) => v && onRange(Number(v) as StatisticsRange)}

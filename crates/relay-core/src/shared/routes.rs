@@ -23,7 +23,15 @@ literal_enum!(
 
 literal_enum!(
     /// Settings' tabs, in order (`SETTINGS_TABS`).
-    SettingsTab { Genel = "genel", Gelismis = "gelismis" }
+    SettingsTab {
+        Genel = "genel",
+        Oturumlar = "oturumlar",
+        Telefon = "telefon",
+        Bildirimler = "bildirimler",
+        Kisayollar = "kisayollar",
+        Araclar = "araclar",
+        Gelismis = "gelismis",
+    }
 );
 
 literal_enum!(
@@ -46,7 +54,15 @@ pub const PAGES: [PageId; 10] = [
 ];
 
 /// `SETTINGS_TABS`, in their order.
-pub const SETTINGS_TABS: [SettingsTab; 2] = [SettingsTab::Genel, SettingsTab::Gelismis];
+pub const SETTINGS_TABS: [SettingsTab; 7] = [
+    SettingsTab::Genel,
+    SettingsTab::Oturumlar,
+    SettingsTab::Telefon,
+    SettingsTab::Bildirimler,
+    SettingsTab::Kisayollar,
+    SettingsTab::Araclar,
+    SettingsTab::Gelismis,
+];
 
 /// A sessions thread's id, as the engine makes it: 32 lowercase hexadecimal characters (the
 /// `THREAD_ID` pattern of `routes.ts`).
@@ -196,6 +212,28 @@ mod tests {
             Destination::parse("ayarlar/gelismis"),
             Some(Destination::Settings(SettingsTab::Gelismis))
         );
+        // Every Settings tab the page has (`SETTINGS_TABS` in routes.ts), and none it has not.
+        let tabs: Vec<&str> = SETTINGS_TABS.iter().map(|tab| tab.as_str()).collect();
+        assert_eq!(
+            tabs,
+            vec![
+                "genel",
+                "oturumlar",
+                "telefon",
+                "bildirimler",
+                "kisayollar",
+                "araclar",
+                "gelismis",
+            ]
+        );
+        for tab in SETTINGS_TABS {
+            let address = format!("ayarlar/{}", tab.as_str());
+            assert_eq!(
+                Destination::parse(&address),
+                Some(Destination::Settings(tab))
+            );
+        }
+        assert_eq!(Destination::parse("ayarlar/yok"), None);
         assert_eq!(Destination::parse("yok"), None);
 
         let json = serde_json::to_string(&Destination::Page(PageId::Oturumlar)).unwrap();

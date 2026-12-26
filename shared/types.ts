@@ -999,7 +999,7 @@ export interface RelaySettings {
   claudeExtension?: ExtensionSetting;
   /** What Relay does with the terminal's Claude Code sign-in at a switch; missing means "follow". */
   terminalCli?: TerminalMode;
-  /** Which notifications Relay shows (Settings → General → Notifications); missing keys mean DEFAULT_NOTIFICATIONS. */
+  /** Which notifications Relay shows (Settings → Notifications); missing keys mean DEFAULT_NOTIFICATIONS. */
   notifications?: NotificationSettings;
   /** Start Relay hidden at login (Settings → General); missing means off. */
   launchAtLogin?: boolean;

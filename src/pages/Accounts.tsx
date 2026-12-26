@@ -5,7 +5,7 @@ import { Panda } from "@/components/Panda";
 import { SearchField } from "@/components/SearchField";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/data/i18n";
-import { useRelay } from "@/data/relay-context";
+import { useRelay, type Relay } from "@/data/relay-context";
 import { macWording, usePlatform } from "@/data/platform";
 import { ListSkeleton } from "@/components/ListCard";
 import { PageBody, PageFrame } from "@/app/PageFrame";
@@ -33,6 +33,8 @@ import {
 } from "./accounts/accountGroups";
 import { AccountsFilterLine, AccountsViewMenu } from "./accounts/AccountsViewMenu";
 import { blockReason, type Block } from "@/lib/onboarding";
+import { hasCommandKey } from "@/sessions/lib/keys";
+import { isDialogOpen } from "@/sessions/view/CommandDialog";
 
 type IntentGuards = {
   busy: boolean;
@@ -42,6 +44,17 @@ type IntentGuards = {
   unclaimed: boolean;
   unlinked: boolean;
 };
+/** What of the app's state can hold back adding or linking an account. */
+export function intentGuards(relay: Relay): IntentGuards {
+  return {
+    busy: relay.desktopBusy,
+    pending: !!relay.pendingDesktop,
+    recovery: !!relay.desktop?.recoveryRequired,
+    count: relay.accounts.length,
+    unclaimed: relay.hasUnclaimedDesktop,
+    unlinked: relay.accounts.some((a) => !a.desktop),
+  };
+}
 /** Why the add / link header button is disabled; undefined while it is enabled. */
 export function intentBlock(
   intent: "ekle" | "eslestir",
@@ -87,21 +100,10 @@ export function Accounts() {
   const { t, language } = useI18n();
   const {
     accounts,
-    desktop,
-    desktopBusy,
-    pendingDesktop,
     setupId,
     setSetupId,
   } = relay;
-  const unlinked = accounts.some((a) => !a.desktop);
-  const guards: IntentGuards = {
-    busy: desktopBusy,
-    pending: !!pendingDesktop,
-    recovery: !!desktop?.recoveryRequired,
-    count: accounts.length,
-    unclaimed: relay.hasUnclaimedDesktop,
-    unlinked,
-  };
+  const guards = intentGuards(relay);
   const addBlock = intentBlock("ekle", guards);
   const linkBlock = intentBlock("eslestir", guards);
   const guardsRef = useRef(guards);
@@ -120,7 +122,8 @@ export function Accounts() {
   };
   const toggleSection = (key: string) =>
     setView("collapsed", view.collapsed.includes(key) ? view.collapsed.filter((k) => k !== key) : [...view.collapsed, key]);
-  const mac = macWording(usePlatform());
+  const platform = usePlatform();
+  const mac = macWording(platform);
   const [adding, setAdding] = useState(false);
   const [addProvider, setAddProvider] = useState<AddProvider>();
   const [linking, setLinking] = useState(false);
@@ -156,17 +159,18 @@ export function Accounts() {
     forgetSetupOnLeave(() => setSetupIdRef.current),
   );
   useEffect(forgetSetup, [forgetSetup]);
-  // ⌘K focuses the account search while this page is open.
+  // ⌘F focuses the search while the list is open, as on the Sessions page; ⌘K is the palette's.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        search.current?.focus();
-      }
+      if (e.key.toLowerCase() !== "f" || e.altKey || e.shiftKey || !hasCommandKey(e, platform)) return;
+      if (!search.current || isDialogOpen()) return;
+      e.preventDefault();
+      search.current.focus();
+      search.current.select();
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, []);
+  }, [platform]);
   // `#/hesaplar?ekle` and `#/hesaplar?eslestir` (Overview onboarding) open a dialog.
   useEffect(() => {
     const read = () => {
@@ -260,7 +264,6 @@ export function Accounts() {
   return (
     <PageFrame
       title={t("common.accounts")}
-      list
       actions={
         <>
           {accounts.length > 0 && (
@@ -268,7 +271,7 @@ export function Accounts() {
               <SearchField
                 ref={search}
                 label={t("accounts.searchAccounts")}
-                keys={mac ? "⌘K" : "Ctrl+K"}
+                keys={mac ? "⌘F" : "Ctrl+F"}
                 openWidth="has-[input:is(:focus,:not(:placeholder-shown))]:w-52"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -324,7 +327,7 @@ export function Accounts() {
         </>
       }
     >
-      <PageBody className="max-w-[66rem] pt-3">
+      <PageBody className="pt-3">
         <AccountsFilterLine
           provider={provider}
           filter={filter}

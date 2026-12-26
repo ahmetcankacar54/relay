@@ -13,7 +13,7 @@ test("hashes map to the sidebar's pages; former Settings tabs open their pages, 
   assert.equal(parseRoute("#/planlama?x=1"), "planlama");
   assert.equal(parseRoute("#/gecis"), "gecis");
   // Links from older builds and notices to the former Settings tabs land on the pages.
-  for (const tab of ["gecis", "otomasyon", "tasinanlar", "bildirimler"])
+  for (const tab of ["gecis", "otomasyon", "tasinanlar"])
     assert.equal(parseRoute(`#/ayarlar/${tab}`), "gecis", tab);
   assert.equal(parseRoute("#/ayarlar/planlama"), "planlama");
   assert.equal(parseRoute("#/ayarlar/gelismis"), "ayarlar");
@@ -32,7 +32,14 @@ test("the gateway is a top-level page; the old Settings link and tab hash land o
 });
 
 test("Settings' tab comes from the hash, a former tab's new tab, or the first", () => {
-  assert.deepEqual(SETTINGS_TABS, ["genel", "gelismis"]);
+  assert.deepEqual(SETTINGS_TABS, ["genel", "oturumlar", "telefon", "bildirimler", "kisayollar", "araclar", "gelismis"]);
+  // Each has an address of its own, inside Settings: a tab named as a page is no page.
+  for (const tab of SETTINGS_TABS) {
+    assert.equal(settingsTab(routeHash(`ayarlar/${tab}`)), tab);
+    assert.equal(parseRoute(routeHash(`ayarlar/${tab}`)), "ayarlar", tab);
+  }
+  // The address everything but Advanced had while it was one tab.
+  assert.equal(settingsTab("#/ayarlar/genel"), "genel");
   assert.equal(settingsTab("#/ayarlar/gelismis"), "gelismis");
   assert.equal(settingsTab("#/ayarlar"), "genel");
   assert.equal(settingsTab("#/ayarlar/yok"), "genel");
@@ -83,4 +90,19 @@ test("a thread's address is the Sessions page's with the thread id after it; any
   // Another page with an id after it is not a thread's address.
   assert.equal(sessionsThread(`#/hesaplar/${id}`), undefined);
   assert.equal(sessionsThread(`#/ayarlar/${id}`), undefined);
+});
+
+test("an address can ask the Sessions page for a thread, a new session or a search, and anything else asks for nothing", async () => {
+  const { newSessionHash, sessionsAsk, sessionsOpenHash, sessionsSearchHash, sessionsThreadHash } = await import("../src/app/routes");
+  const id = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+  assert.deepEqual(sessionsAsk(sessionsThreadHash(id)), { id });
+  assert.deepEqual(sessionsAsk(sessionsOpenHash("demo-thread-idle")), { id: "demo-thread-idle" });
+  assert.deepEqual(sessionsAsk(newSessionHash()), { start: true });
+  // Words come back as they were typed, whatever an address makes of them.
+  for (const words of ["checkout", "a=b&c?d#e/f", "çalışma kopyası 100%", "“ön bellek”"])
+    assert.deepEqual(sessionsAsk(sessionsSearchHash(words)), { search: words }, words);
+  for (const hash of [newSessionHash(), sessionsSearchHash("a?b"), sessionsOpenHash(id)])
+    assert.equal(parseRoute(hash), "oturumlar", hash);
+  for (const hash of ["", "#/oturumlar", "#/oturumlar?", "#/oturumlar?ara", "#/oturumlar?ara=", "#/oturumlar?ac=", "#/oturumlar?ara=%E0%A4%A", "#/oturumlar?x=1", "#/hesaplar?yeni", "#/hesaplar?ekle"])
+    assert.equal(sessionsAsk(hash), undefined, hash);
 });

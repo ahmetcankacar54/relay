@@ -37,6 +37,7 @@ import { RelayContext } from "@/data/relay-context";
 import { macWording } from "@/data/platform";
 import { type sidebarStatus } from "@/data/selectors";
 import type { PageId } from "./routes";
+import { PAGE_NAMES } from "./page-names";
 import { SidebarUpdate } from "./SidebarUpdate";
 import { SIDEBAR, dragSidebar, keySidebar, type SidebarSize } from "./useSidebarSize";
 
@@ -232,26 +233,26 @@ export function Sidebar({
   const activeUsage = relay?.active ? relay.data?.usage[relay.active.id] : undefined;
   const origin = limitOriginText(limitOrigin(activeUsage?.fiveHour, activeUsage, Date.now()), Date.now(), t, language);
   const items: Item[] = [
-    { id: "genel", icon: OverviewIcon, label: t("sidebar.overview") },
-    { id: "oturumlar", icon: SessionsIcon, label: t("sidebar.sessions") },
+    { id: "genel", icon: OverviewIcon, label: t(PAGE_NAMES.genel) },
+    { id: "oturumlar", icon: SessionsIcon, label: t(PAGE_NAMES.oturumlar) },
     {
       id: "hesaplar",
       icon: AccountsIcon,
-      label: t("common.accounts"),
+      label: t(PAGE_NAMES.hesaplar),
       tail: status.accounts,
     },
     // A green dot says the page's automation runs by itself.
     {
       id: "gecis",
       icon: SwitchingIcon,
-      label: t("common.switching"),
+      label: t(PAGE_NAMES.gecis),
       on: status.switching,
       onLabel: t("sidebar.automaticSwitchingOn"),
     },
     {
       id: "planlama",
       icon: PlanningIcon,
-      label: t("sidebar.planning"),
+      label: t(PAGE_NAMES.planlama),
       on: status.planning,
       onLabel: t("sidebar.earlyStartOn"),
     },
@@ -260,7 +261,7 @@ export function Sidebar({
   const proxy: Item = {
     id: "proxy",
     icon: ProxyIcon,
-    label: t("sidebar.proxyGateway"),
+    label: t(PAGE_NAMES.proxy),
     on: status.proxyRunning,
     onLabel: status.proxyAddress
       ? t("sidebar.gatewayRunning", { statusProxyAddress: status.proxyAddress })
@@ -268,14 +269,14 @@ export function Sidebar({
   };
   // Usage is three pages, grouped under one heading.
   const usage: Item[] = [
-    { id: "kullanim", icon: UsageIcon, label: t("sidebar.limitHistory") },
-    { id: "tokenlar", icon: TokensIcon, label: t("sidebar.tokensAndCost") },
-    { id: "rozetler", icon: PinsIcon, label: t("sidebar.pins") },
+    { id: "kullanim", icon: UsageIcon, label: t(PAGE_NAMES.kullanim) },
+    { id: "tokenlar", icon: TokensIcon, label: t(PAGE_NAMES.tokenlar) },
+    { id: "rozetler", icon: PinsIcon, label: t(PAGE_NAMES.rozetler) },
   ];
   const settings: Item = {
     id: "ayarlar",
     icon: SettingsIcon,
-    label: t("common.settings"),
+    label: t(PAGE_NAMES.ayarlar),
   };
 
   const toggleLabel = compact

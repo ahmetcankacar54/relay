@@ -72,11 +72,14 @@ test("a registry without the group reads every notification as on, ready again f
   assert.equal(DEFAULT_NOTIFICATIONS.limitReset, "in-use");
 });
 
-test("every notification type sits in one Notifications group in Settings → General", () => {
-  const page = render(createElement(Settings, { tab: "genel" }));
+test("every notification type sits in one group, first in Settings → Notifications", () => {
+  const page = render(createElement(Settings, { tab: "bildirimler" }));
   const start = page.indexOf('id="settings-notifications"');
   assert.ok(start > 0);
-  const group = page.slice(start);
+  const group = page.slice(
+    start,
+    page.indexOf('id="settings-session-notifications"'),
+  );
   for (const label of [
     "5-hour limit",
     "Weekly limit",

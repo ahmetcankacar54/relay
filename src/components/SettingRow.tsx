@@ -7,6 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { InfoTip } from "@/components/PageSection";
 import { cn } from "@/lib/utils";
 
 /** Card heading with a one-line description. */
@@ -45,26 +46,36 @@ export function SectionHeading({
 }
 
 /**
- * A titled group of setting rows (direction A): a small heading above one bordered box, the rows
- * inside it divided by hairlines, as in the macOS settings.
+ * Rows of settings under their name, a hairline between them and no box around them. A section's
+ * first group has the name the list of sections shows beside it: `nameless` leaves that name to
+ * screen readers. A `note` says once what is true of every row; `info` explains behind an ⓘ.
  */
 export function SettingGroup({
   title,
   id,
-  className,
+  nameless,
+  note,
+  info,
   children,
 }: {
   title: ReactNode;
   id: string;
-  className?: string;
+  nameless?: boolean;
+  note?: ReactNode;
+  info?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <section aria-labelledby={id} data-slot="setting-group" className="grid gap-1.5">
-      <h3 id={id} className="text-xs font-semibold text-muted-foreground">
-        {title}
-      </h3>
-      <div className={cn("rounded-lg border bg-card px-3", className)}>{children}</div>
+    // One column that may be narrower than what is in it: a path is cut there, the page never widens.
+    <section aria-labelledby={id} data-slot="setting-group" className="grid grid-cols-[minmax(0,1fr)] gap-1">
+      <div className={nameless ? "contents" : "flex items-center gap-1.5"}>
+        <h2 id={id} className={nameless ? "sr-only" : "text-sm font-semibold"}>
+          {title}
+        </h2>
+        {info && <InfoTip>{info}</InfoTip>}
+      </div>
+      {note && <Note className={cn("mb-1", nameless && "mt-2")}>{note}</Note>}
+      <div>{children}</div>
     </section>
   );
 }
@@ -134,13 +145,17 @@ export function Note({
   );
 }
 
-/** Shadcn select that always shows the current label (also in static markup). */
+/**
+ * Shadcn select that always shows the current label (also in static markup), as wide as that label;
+ * it stands at the end of its row, so its choices end where it ends.
+ */
 export function OptionSelect<V extends string>({
   id,
   value,
   options,
   onChange,
   disabled,
+  size = "sm",
   className,
 }: {
   id?: string;
@@ -148,6 +163,8 @@ export function OptionSelect<V extends string>({
   options: { value: V; label: string; disabled?: boolean }[];
   onChange: (value: V) => void;
   disabled?: boolean;
+  /** "default" beside a form's fields, which are as tall. */
+  size?: "sm" | "default";
   className?: string;
 }) {
   const current = options.find((o) => o.value === value);
@@ -157,10 +174,10 @@ export function OptionSelect<V extends string>({
       disabled={disabled}
       onValueChange={(v) => onChange(v as V)}
     >
-      <SelectTrigger id={id} className={cn("min-w-44 max-w-full", className)}>
+      <SelectTrigger id={id} size={size} className={cn("max-w-full", className)}>
         <SelectValue>{current?.label}</SelectValue>
       </SelectTrigger>
-      <SelectContent>
+      <SelectContent align="end">
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}

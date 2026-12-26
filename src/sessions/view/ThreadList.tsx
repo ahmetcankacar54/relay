@@ -595,7 +595,7 @@ export function ThreadList({
         }
         onOpenSettings={
           store.client.openPage &&
-          (() => store.client.openPage?.("ayarlar/genel"))
+          (() => store.client.openPage?.("ayarlar/oturumlar"))
         }
         t={t}
       />
@@ -613,6 +613,7 @@ export function ThreadList({
         target={rows.target}
         canRename={Boolean(onRenameThread)}
         canDeleteWorktree={store.client.desktop === true}
+        roomy={inDrawer}
         onAction={rows.run}
         onClose={rows.closeMenu}
       />

@@ -27,17 +27,25 @@ export const NAV_PAGES = [
 ] as const;
 export type NavPage = (typeof NAV_PAGES)[number];
 /**
- * Settings' tabs, in order: general, and one Advanced for everything technical or experimental.
- * Switching, Planning and the Proxy Gateway have their own pages.
+ * Settings' sections, in order: general, one for each thing with settings of its own, and one
+ * Advanced for everything technical or experimental. Switching, Planning and the Proxy Gateway have
+ * their own pages. Each is a tab: `#/ayarlar/<tab>`.
  */
-export const SETTINGS_TABS = ["genel", "gelismis"] as const;
+export const SETTINGS_TABS = [
+  "genel",
+  "oturumlar",
+  "telefon",
+  "bildirimler",
+  "kisayollar",
+  "araclar",
+  "gelismis",
+] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
 /** Former Settings tabs that are pages now, so links from older builds and notices still land. */
 const FORMER_TAB_PAGE: Record<string, NavPage> = {
   gecis: "gecis",
   otomasyon: "gecis",
   tasinanlar: "gecis",
-  bildirimler: "gecis",
   planlama: "planlama",
 };
 /** Former Settings tabs folded into another tab. */
@@ -74,6 +82,29 @@ export function sessionsThread(hash: string): string | undefined {
 }
 /** `#/oturumlar/<thread id>`: the Sessions page with that thread open. */
 export const sessionsThreadHash = (threadId: string) => `${routeHash("oturumlar")}/${threadId}`;
+/** `#/oturumlar?yeni`: the Sessions page at a new session. */
+export const newSessionHash = () => `${routeHash("oturumlar")}?yeni`;
+/** `#/oturumlar?ara=<words>`: the Sessions page with those words searched in its list. */
+export const sessionsSearchHash = (words: string) => `${routeHash("oturumlar")}?ara=${encodeURIComponent(words)}`;
+/** `#/oturumlar?ac=<id>`: a thread of the list the app itself just read, whatever its id looks like. */
+export const sessionsOpenHash = (threadId: string) => `${routeHash("oturumlar")}?ac=${encodeURIComponent(threadId)}`;
+/** What a Sessions address asks of the page: a thread, a new session, or words to search for. */
+export type SessionsAsk = { id: string } | { start: true } | { search: string };
+export function sessionsAsk(hash: string): SessionsAsk | undefined {
+  const id = sessionsThread(hash);
+  if (id) return { id };
+  if (parts(hash)[0] !== "oturumlar") return;
+  const [ask, value] = routeQuery(hash).split("=");
+  if (ask === "yeni") return { start: true };
+  if (!value) return;
+  // A hand-typed address can hold a malformed escape; that asks for nothing.
+  try {
+    if (ask === "ac") return { id: decodeURIComponent(value) };
+    if (ask === "ara") return { search: decodeURIComponent(value) };
+  } catch {
+    return;
+  }
+}
 /**
  * ⌘1–⌘9 open the sidebar's pages in order; ⌘, opens settings. None while a dialog or sheet is
  * open, so a confirmation can’t be navigated away from.

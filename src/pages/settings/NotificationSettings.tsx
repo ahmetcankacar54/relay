@@ -13,6 +13,7 @@ import type {
   NotificationSettings,
 } from "../../../shared/types";
 import { RemoteNotifyRows } from "./RemoteNotifySettings";
+import { SessionNotificationGroup } from "./SessionSettings";
 
 /** The two limit windows, each with its warning and its "ready again". */
 const LIMITS = [
@@ -48,10 +49,31 @@ const TOGGLES = [
 ] as const;
 
 /**
- * Settings → General → Notifications: every notification Relay shows, one switch per type. The
- * limit warnings keep the threshold of "Mark accounts near their limit" on the Switching page,
- * and need it on; "ready again" uses the same threshold but not the marks. A change saves the
- * whole group, so the stored object always holds every choice.
+ * Settings → Notifications: what this computer notifies about, the accounts' events and then the
+ * sessions', and where the same events are posted besides (a phone through ntfy, a webhook).
+ */
+export function NotificationGroups() {
+  const { t } = useI18n();
+  return (
+    <>
+      <NotificationGroup />
+      <SessionNotificationGroup />
+      <SettingGroup
+        id="settings-remote-notify"
+        title={t("remoteNotifySettings.remoteNotifications")}
+        note={t("remoteNotifySettings.remoteDescription")}
+      >
+        <RemoteNotifyRows />
+      </SettingGroup>
+    </>
+  );
+}
+
+/**
+ * The accounts' notifications, one switch per type. The limit warnings keep the threshold of "Mark
+ * accounts near their limit" on the Switching page, and need it on; "ready again" uses the same
+ * threshold but not the marks. A change saves the whole group, so the stored object always holds
+ * every choice.
  */
 export function NotificationGroup() {
   const { api, settings, busy, desktop, action } = useRelay();
@@ -66,6 +88,7 @@ export function NotificationGroup() {
     <SettingGroup
       id="settings-notifications"
       title={t("notificationSettings.notifications")}
+      nameless
     >
       {LIMITS.map(([key, id, label]) => (
         <SettingRow
@@ -119,7 +142,6 @@ export function NotificationGroup() {
           />
         </SettingRow>
       ))}
-      <RemoteNotifyRows />
     </SettingGroup>
   );
 }

@@ -37,6 +37,10 @@ export function ThreadSearchField({
         data-slot="thread-search"
         value={query}
         maxLength={SEARCH_MAX_CHARS}
+        // Titles are searched for as they are typed: macOS would offer a word for them instead.
+        autoComplete="off"
+        autoCorrect="off"
+        spellCheck={false}
         onChange={(event) => setQuery(event.target.value)}
         {...fieldProps}
         placeholder={t("sessions.searchPlaceholder")}

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
@@ -6,15 +6,23 @@ import { api } from "@/data/useRelay";
 import { sidebarStatus } from "@/data/selectors";
 import { linkedSwitchAccount } from "../../shared/relay-link";
 import { Usage } from "@/pages/Usage";
-import { PlanningPage, Settings, SwitchingPage } from "@/pages/Settings";
-import { Accounts } from "@/pages/Accounts";
+import { PlanningPage, Settings, settingsTabTitle, SwitchingPage } from "@/pages/Settings";
+import { Accounts, intentBlock, intentGuards } from "@/pages/Accounts";
+import { accountHash } from "@/pages/accounts/AccountDetail";
+import { rowActions } from "@/features/AccountActions";
+import { macWording, usePlatform } from "@/data/platform";
+import type { CommandGroups } from "@/sessions/lib/commands";
+import { isDialogOpen } from "@/sessions/view/CommandDialog";
 import { ProxyPage } from "@/pages/Proxy";
+import { blockReason } from "@/lib/onboarding";
 import { cn } from "@/lib/utils";
 import { Overview } from "@/pages/Overview";
 import { Sessions } from "@/pages/Sessions";
 import { MainWindowPranks } from "@/pranks/useMainWindowPranks";
 import { RelayPrankStage } from "@/pranks/RelayPrankStage";
 import { cardState, cardYields, desktopWorking } from "@/mascot/card-panda";
+import { appCommands } from "./app-commands";
+import { AppPalette } from "./AppPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { Sidebar } from "./Sidebar";
 import { CardPanda, useCardPanda } from "./CardPanda";
@@ -51,16 +59,39 @@ export function Shell() {
   useEffect(() => {
     relayRef.current = relay;
   });
+  const refreshLimits = () => {
+    const current = relayRef.current;
+    for (const a of current.accounts) void current.refreshUsage(a);
+  };
+  // What ⌘K lists on every page. One function for good, reading what the app has now: the Sessions
+  // page takes it as a prop, and draws again only when a prop changes.
+  const platform = usePlatform();
+  const listCommands = (query: string) =>
+    appCommands({
+      query,
+      t,
+      language,
+      mac: macWording(platform),
+      accounts: relay.accounts,
+      canSwitchTo: (a) => rowActions(a, relay, t, language).some((x) => x.key === "switch" && !x.disabled),
+      sectionName: (tab) => settingsTabTitle(tab, t),
+      go,
+      onAccount: (id) => (window.location.hash = accountHash(id)),
+      addBlocked: blockReason(intentBlock("ekle", intentGuards(relay)), t),
+      onAddAccount: () => (window.location.hash = intentHash("hesaplar", "ekle")),
+      onRefresh: refreshLimits,
+      onSwitch: (a) => relay.requestDesktop(a, "switch"),
+    });
+  const listCommandsRef = useRef(listCommands);
+  listCommandsRef.current = listCommands;
+  const commands = useCallback((query: string): CommandGroups => listCommandsRef.current(query), []);
   // <main> is the scroller and outlives the page, so without this a page opens where the last one was left.
   useLayoutEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [page]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      const target = shortcutPage(
-        e,
-        !!document.querySelector('[role="dialog"]'),
-      );
+      const target = shortcutPage(e, isDialogOpen());
       if (target) {
         e.preventDefault();
         go(target);
@@ -70,9 +101,7 @@ export function Shell() {
         if (!e.repeat) toggleSidebar();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r") {
         e.preventDefault();
-        if (e.repeat) return;
-        const current = relayRef.current;
-        for (const a of current.accounts) void current.refreshUsage(a);
+        if (!e.repeat) refreshLimits();
       }
     };
     window.addEventListener("keydown", key);
@@ -163,7 +192,7 @@ export function Shell() {
               {/* Keyed by the page: a page that fails to render clears when another opens. */}
               <ErrorBoundary key={page}>
                 {page === "genel" && <Overview go={go} />}
-                {page === "oturumlar" && <Sessions go={go} />}
+                {page === "oturumlar" && <Sessions go={go} commands={commands} />}
                 {page === "hesaplar" && <Accounts />}
                 {page === "proxy" && <ProxyPage />}
                 {page === "gecis" && <SwitchingPage />}
@@ -176,6 +205,8 @@ export function Shell() {
             </div>
           </main>
         </div>
+        {/* The Sessions page has its own, with the open session's commands. */}
+        {!sessions && <AppPalette api={api} platform={platform} commands={commands} />}
         {/* Features on from before Relay asked about their risks: asked once here, on any page. */}
         <ExistingRiskConsent />
         <DesktopActionDialog />

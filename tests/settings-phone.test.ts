@@ -326,19 +326,13 @@ async function mountGroup(
   };
 }
 
-test("General has a Phone access group right after Sessions, closed by default", async () => {
+test("Settings has a Phone access section, closed by default", async () => {
   const views = await loadViews();
   const { relay } = relayFor({ settings: DEFAULT_SETTINGS });
   const html = renderToStaticMarkup(
-    wrap(views, createElement(views.Settings, { tab: "genel" }), relay, "en"),
+    wrap(views, createElement(views.Settings, { tab: "telefon" }), relay, "en"),
   );
-  const at = (id: string) => html.indexOf(`id="${id}"`);
-  assert.ok(
-    at("settings-sessions") >= 0 &&
-      at("settings-phone") > at("settings-sessions"),
-  );
-  assert.ok(at("settings-notifications") > at("settings-phone"));
-  const group = html.slice(at("settings-phone"), at("settings-notifications"));
+  const group = html.slice(html.indexOf('id="settings-phone"'));
   for (const re of [
     />Phone access</,
     /for="phone-enabled"[^>]*>Let paired phones use Sessions</,
@@ -728,11 +722,15 @@ test("devices: name, paired, last seen; Full access per device; Remove asks firs
       textOf(rows[1]),
       /iPad.*Paired .*2026.* · Last seen: not since Relay started/,
     );
-    assert.match(
-      textOf(rows[0]),
-      /May use Full access.*Lets this phone send a message with Full access, where the agent acts on this Mac without asking\./,
-    );
-    const [full] = g.slot("phone-full-access");
+    // What Full access lets a phone do is said once for every device, and is each switch's description.
+    const [full, second] = g.slot("phone-full-access");
+    assert.match(textOf(rows[0]), /May use Full access/);
+    assert.equal(g.text().match(/With Full access a phone can/g)?.length, 1);
+    for (const control of [full, second])
+      assert.equal(
+        textOf(g.byId(attr(control, "aria-describedby")!)),
+        "With Full access a phone can send a message where the agent acts on this Mac without asking.",
+      );
     assert.equal(attr(full, "aria-checked"), "false");
     await g.click(full);
     assert.deepEqual(g.calls.at(-1), ["fullAccess", DEVICES[0].id, true]);
@@ -768,10 +766,11 @@ test("devices: name, paired, last seen; Full access per device; Remove asks firs
   }
 });
 
-test("no paired device is said", async () => {
+test("no paired device is said, and nothing of what one could do", async () => {
   const g = await mountGroup({ devices: [] });
   try {
     assert.match(g.text(), /No device is paired\./);
+    assert.doesNotMatch(g.text(), /Full access/);
   } finally {
     await g.done();
   }

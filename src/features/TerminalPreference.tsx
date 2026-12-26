@@ -119,12 +119,11 @@ export function TerminalPreference({
               { value: "follow", label: t("terminalPreference.followTheAccount") },
               { value: "off", label: t("terminalPreference.doNotChange") },
             ]}
-            className="w-52"
             disabled={disabled}
             onChange={update}
           />
           {mode !== "off" && (
-            <Button variant="outline" disabled={checking} onClick={() => void check()}>
+            <Button variant="outline" size="sm" disabled={checking} onClick={() => void check()}>
               {t("common.check")}
             </Button>
           )}

@@ -5,6 +5,7 @@ import {
   sidebarGapLine,
   sidebarRecipeHint,
 } from "@/lib/sidebar-recipe";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { PageSection } from "@/components/PageSection";
@@ -36,8 +37,8 @@ const STRATEGY_TEXT: Record<AutoSwitchStrategy, { label: MessageId; description:
 
 /** A row of the "what switches along" card: the card draws the line between rows. */
 const partClass = "border-t py-2 first:border-t-0 first:pt-0 last:pb-0";
-/** A part inside Advanced → Experimental's group, divided from the one above it. */
-const rowClass = "border-t py-3 first:border-t-0";
+/** A row inside Advanced → Experimental's group, divided from the one above it. */
+const rowClass = "border-t first:border-t-0";
 
 /** What the tabs below need from Relay, read once per tab. */
 function useSwitching() {
@@ -71,7 +72,7 @@ export function SwitchingTab() {
     (continuation.observationReason === "accessibility-permission-required" ||
       continuation.reason === "accessibility-permission-required");
   return (
-    <div className="grid max-w-3xl gap-4">
+    <div className="grid gap-4">
         <AutomationSettings />
         {/* A single-conversation watch from earlier versions stays visible until it is off. */}
         {(continuation?.enabled ||
@@ -258,9 +259,9 @@ function SidebarSections() {
   const gap = relay.data?.sidebar;
   return (
     <div id="gecis-kenar" className={rowClass}>
-      <SectionHeading title={t("switchingTabs.sidebarSections")} />
       <SettingRow
-        label={
+        label={t("switchingTabs.sidebarSections")}
+        description={
           gap
             ? `${sidebarGapLine(gap, t)}. ${sidebarRecipeHint(gap, copiedId === gap.id, t)}`
             : t("switchingTabs.theOpenAccountHasAllSections")
@@ -294,7 +295,7 @@ function RescuedDrafts() {
     (d) => d.state === "pending" || d.state === "needs-copy",
   );
   return (
-    <div id="gecis-taslak" className={rowClass}>
+    <div id="gecis-taslak" className={cn(rowClass, "py-2")}>
       <SectionHeading
         title={t("common.rescuedDrafts")}
         description={t("switchingTabs.atASwitchWhileTheClaude")}

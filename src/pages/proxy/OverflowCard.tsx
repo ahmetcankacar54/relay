@@ -176,6 +176,8 @@ function UpstreamForm({
           t("common.provider"),
           <OptionSelect
             id="overflow-preset"
+            size="default"
+            className="w-full"
             value={draft.preset}
             disabled={disabled || !isNew}
             options={OVERFLOW_PRESET_IDS.map((preset) => ({
@@ -217,6 +219,8 @@ function UpstreamForm({
           t("apiOverflow.keyHeader"),
           <OptionSelect
             id="overflow-auth"
+            size="default"
+            className="w-full"
             value={draft.authStyle}
             disabled={disabled}
             options={[

@@ -28,6 +28,7 @@ export function ThreadRowMenu({
   target,
   canRename,
   canDeleteWorktree = false,
+  roomy = false,
   onAction,
   onClose,
 }: {
@@ -36,11 +37,14 @@ export function ThreadRowMenu({
   canRename: boolean;
   /** The desktop's page: a thread's working copy can be deleted there, never on a device. */
   canDeleteWorktree?: boolean;
+  /** On a narrow window (a phone): the page's type and rows as tall as a finger, as its other menus. */
+  roomy?: boolean;
   onAction: (action: RowMenuAction, thread: Thread) => void;
   /** `refocus`: give focus back to the row (not when the action took it elsewhere). */
   onClose: (refocus: boolean) => void;
 }) {
   const { t } = useI18n();
+  const row = roomy ? "min-h-11" : undefined;
   const movedFocusRef = useRef(false);
   // The menu keeps what it showed while it fades out.
   const [shown, setShown] = useState(target);
@@ -82,6 +86,7 @@ export function ThreadRowMenu({
       <DropdownMenuContent
         align="start"
         data-slot="thread-row-menu"
+        data-density={roomy ? undefined : "compact"}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           const moved = movedFocusRef.current;
@@ -92,19 +97,19 @@ export function ThreadRowMenu({
         {thread && (
           <>
             {canRename && (
-              <DropdownMenuItem onSelect={choose("rename")}>
+              <DropdownMenuItem className={row} onSelect={choose("rename")}>
                 {t("sessions.rename")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onSelect={choose("pin")}>
+            <DropdownMenuItem className={row} onSelect={choose("pin")}>
               {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
             </DropdownMenuItem>
             {!thread.unread && (
-              <DropdownMenuItem onSelect={choose("unread")}>
+              <DropdownMenuItem className={row} onSelect={choose("unread")}>
                 {t("sessions.markUnread")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onSelect={choose("archive")}>
+            <DropdownMenuItem className={row} onSelect={choose("archive")}>
               {thread.archived
                 ? t("sessions.unarchive")
                 : t("sessions.archive")}
@@ -114,12 +119,17 @@ export function ThreadRowMenu({
               <DropdownMenuItem
                 variant="destructive"
                 data-slot="thread-row-delete-worktree"
+                className={row}
                 onSelect={choose("delete-worktree")}
               >
                 {t("sessions.worktree.delete")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem variant="destructive" onSelect={choose("remove")}>
+            <DropdownMenuItem
+              variant="destructive"
+              className={row}
+              onSelect={choose("remove")}
+            >
               {t("sessions.remove")}
             </DropdownMenuItem>
           </>

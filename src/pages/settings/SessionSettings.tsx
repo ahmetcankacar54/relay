@@ -1,9 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { LoaderCircle, RefreshCw } from "lucide-react";
+import { ChevronRight, LoaderCircle, RefreshCw } from "lucide-react";
+import { routeHash } from "@/app/routes";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
-  Note,
   OptionSelect,
   SettingGroup,
   SettingRow,
@@ -33,6 +33,7 @@ import type {
   SessionWorktreeFolderAnswer,
   SessionWorktreeFolderRefusal,
 } from "../../../shared/types";
+import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
 
 type T = ReturnType<typeof useI18n>["t"];
 
@@ -94,29 +95,46 @@ export function sessionsPatch(
   };
 }
 
+/** The sessions' choices as stored, and how a change of them is saved. */
+function useSessionChoices() {
+  const { api, settings, busy, desktop, action } = useRelay();
+  const current = sessionSettings(settings);
+  return {
+    current,
+    disabled: !!busy || !!desktop?.busy,
+    save: (change: Parameters<typeof sessionsPatch>[1]) =>
+      void action("settings", () =>
+        api.updateSettings({ sessions: sessionsPatch(current, change) }),
+      ),
+  };
+}
+
 /**
- * Settings → General → Sessions: the access a new session starts with, which session events
- * notify and whether a notification shows the thread's title, (macOS) keeping the Mac awake
- * while an agent works, and the folder working copies are made in.
+ * Settings → Sessions: the access a new session starts with, the folder working copies are made
+ * in, and (macOS) keeping the Mac awake while an agent works. Which session events notify is
+ * chosen with every other notification (`SessionNotificationGroup`); one line here says which do.
  */
 export function SessionsGroup() {
-  const { api, settings, busy, desktop, action, data } = useRelay();
-  const { t } = useI18n();
-  const disabled = !!busy || !!desktop?.busy;
-  const current = sessionSettings(settings);
-  const save = (change: Parameters<typeof sessionsPatch>[1]) =>
-    void action("settings", () =>
-      api.updateSettings({ sessions: sessionsPatch(current, change) }),
-    );
+  const { api, busy, action, data } = useRelay();
+  const { t, language } = useI18n();
+  const { current, disabled, save } = useSessionChoices();
   const notes = AGENTS.flatMap((agent) => {
     const note = accessModeNote(agent, current.defaultAccess, t);
     return note ? [{ agent, note }] : [];
   });
+  const notifying = NOTIFY.filter(([key]) => current.notify[key]).map(
+    ([, label]) => t(label),
+  );
   return (
-    <SettingGroup id="settings-sessions" title={t("settings.sessions.title")}>
+    <SettingGroup
+      id="settings-sessions"
+      title={t("settings.sessions.title")}
+      nameless
+    >
       <SettingRow
         label={t("settings.sessions.defaultAccess")}
         htmlFor="sessions-default-access"
+        description={t("settings.sessions.defaultAccessKept")}
       >
         <OptionSelect<SessionAccess>
           id="sessions-default-access"
@@ -131,22 +149,73 @@ export function SessionsGroup() {
       </SettingRow>
       {/* What the chosen mode does, in the access picker's words: one line per agent, since each
           agent enforces a mode its own way. */}
-      <ul
+      <dl
         data-slot="default-access-notes"
         aria-label={accessModeLabel(current.defaultAccess, t)}
-        className="grid gap-0.5 pb-1 text-xs text-muted-foreground"
+        className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-0.5 pb-3 text-xs text-muted-foreground"
       >
         {notes.map(({ agent, note }) => (
-          <li key={agent}>
-            <span className="font-medium text-foreground">
-              {agentLabel(agent, t)}
-            </span>
-            {": "}
-            {note}
-          </li>
+          <Fragment key={agent}>
+            <dt className="text-foreground">{agentLabel(agent, t)}</dt>
+            <dd>{note}</dd>
+          </Fragment>
         ))}
-      </ul>
-      <Note className="pb-2">{t("settings.sessions.defaultAccessKept")}</Note>
+      </dl>
+      <WorktreeFolderRow api={api} action={action} busy={busy} t={t} />
+      {data?.diagnostics.platform === "darwin" && (
+        <SettingRow
+          label={t("settings.sessions.keepAwake")}
+          htmlFor="sessions-keep-awake"
+          description={t("settings.sessions.keepAwakeDescription")}
+        >
+          <Switch
+            id="sessions-keep-awake"
+            checked={current.keepAwake}
+            disabled={disabled}
+            onCheckedChange={(keepAwake) => save({ keepAwake })}
+          />
+        </SettingRow>
+      )}
+      <SettingRow
+        label={
+          <span id="sessions-notifications-label">
+            {t("notificationSettings.notifications")}
+          </span>
+        }
+        description={
+          <span data-slot="sessions-notifying">
+            {notifying.length
+              ? new Intl.ListFormat(FORMAT_LOCALE[language]).format(notifying)
+              : t("common.off")}
+          </span>
+        }
+      >
+        <Button asChild variant="ghost" size="icon-sm" className="-me-1.5">
+          <a
+            href={routeHash("ayarlar/bildirimler")}
+            aria-labelledby="sessions-notifications-label"
+            title={t("notificationSettings.notifications")}
+          >
+            <ChevronRight aria-hidden="true" className="size-4" />
+          </a>
+        </Button>
+      </SettingRow>
+    </SettingGroup>
+  );
+}
+
+/**
+ * Settings → Notifications → Sessions: which session events notify, and whether a notification
+ * shows the thread's title.
+ */
+export function SessionNotificationGroup() {
+  const { t } = useI18n();
+  const { current, disabled, save } = useSessionChoices();
+  return (
+    <SettingGroup
+      id="settings-session-notifications"
+      title={t("settings.sessions.title")}
+    >
       {NOTIFY.map(([key, label, description]) => (
         <SettingRow
           key={key}
@@ -178,21 +247,6 @@ export function SessionsGroup() {
           onCheckedChange={(notificationTitles) => save({ notificationTitles })}
         />
       </SettingRow>
-      {data?.diagnostics.platform === "darwin" && (
-        <SettingRow
-          label={t("settings.sessions.keepAwake")}
-          htmlFor="sessions-keep-awake"
-          description={t("settings.sessions.keepAwakeDescription")}
-        >
-          <Switch
-            id="sessions-keep-awake"
-            checked={current.keepAwake}
-            disabled={disabled}
-            onCheckedChange={(keepAwake) => save({ keepAwake })}
-          />
-        </SettingRow>
-      )}
-      <WorktreeFolderRow api={api} action={action} busy={busy} t={t} />
     </SettingGroup>
   );
 }
@@ -321,7 +375,7 @@ export function WorktreeFolderRow({
         <p
           role="alert"
           data-slot="worktree-folder-refused"
-          className="pb-2 text-xs text-destructive"
+          className="pb-2 text-xs text-crit"
         >
           {worktreeFolderRefusalText(refused, t)}
         </p>
@@ -546,7 +600,7 @@ export function SessionCliRows({
               <p
                 role="alert"
                 data-slot="cli-refused"
-                className="pb-2 text-xs text-destructive"
+                className="pb-2 text-xs text-crit"
               >
                 {cliRefusalText(refusal, t)}
               </p>

@@ -104,13 +104,12 @@ export function NewSessionHeading({
             >
               <SelectValue placeholder={t("sessions.chooseProject")} />
             </SelectTrigger>
-            <SelectContent position="popper" data-density="compact">
+            <SelectContent>
               {projects.map((project) => (
                 <SelectItem
                   key={project.id}
                   value={project.id}
                   disabled={project.missing}
-                  className="h-7"
                 >
                   {project.name}
                   {project.missing && (
@@ -123,7 +122,7 @@ export function NewSessionHeading({
               {canPickFolder && (
                 <>
                   <SelectSeparator />
-                  <SelectItem value={ADD_PROJECT_VALUE} className="h-7">
+                  <SelectItem value={ADD_PROJECT_VALUE}>
                     {t("sessions.addProjectOption")}
                   </SelectItem>
                 </>

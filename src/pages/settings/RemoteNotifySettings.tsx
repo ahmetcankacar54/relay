@@ -3,7 +3,7 @@ import { LoaderCircle, Send } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { Note, OptionSelect, SettingRow } from "@/components/SettingRow";
+import { Note, OptionSelect } from "@/components/SettingRow";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
 import { createTauriClient } from "@/sessions/client/tauri";
@@ -32,7 +32,7 @@ const EVENTS: [keyof RemoteNotifyEvents, MessageId][] = [
   ["signIn", "remoteNotifySettings.eventSignIn"],
 ];
 
-/** The sessions' events, in the order of Settings → Sessions. */
+/** The sessions' events, in the order of the local ones above them. */
 const SESSION_EVENT_LABELS: Record<
   (typeof REMOTE_SESSION_EVENTS)[number],
   MessageId
@@ -73,8 +73,8 @@ function EventBox({
 }
 
 /**
- * The Notifications group's remote part: where the same events are posted (an ntfy topic or a
- * webhook), which of them, and a sample post to try the URL before or after saving it. The URL
+ * Settings → Notifications → Phone and webhook: where the same events are posted (an ntfy topic or
+ * a webhook), which of them, and a sample post to try the URL before or after saving it. The URL
  * saves when it is left, and only when the main process would accept it. The sessions' four
  * events are off until turned on here, and say only the kind of event; the projects whose posts
  * also carry the session's title are listed while one of them is on, read through the page's
@@ -166,27 +166,26 @@ export function RemoteNotifyRows() {
 
   return (
     <>
-      <SettingRow
-        label={t("remoteNotifySettings.remoteNotifications")}
-        htmlFor="remote-notify-kind"
-        description={t("remoteNotifySettings.remoteDescription")}
-      >
-        <OptionSelect<RemoteNotifyKind>
-          id="remote-notify-kind"
-          value={current.kind}
-          disabled={disabled}
-          onChange={(kind) => save({ kind })}
-          options={[
-            { value: "ntfy", label: t("remoteNotifySettings.ntfy") },
-            { value: "webhook", label: t("remoteNotifySettings.webhook") },
-          ]}
-        />
-      </SettingRow>
-      <div className="grid gap-2 border-t py-2">
+      <div className="grid gap-2 py-2">
         <label htmlFor="remote-notify-url" className="text-sm">
           {t("remoteNotifySettings.url")}
         </label>
         <div className="flex flex-wrap gap-2">
+          {/* What the address is for, before it. */}
+          <label htmlFor="remote-notify-kind" className="sr-only">
+            {t("remoteNotifySettings.remoteNotifications")}
+          </label>
+          <OptionSelect<RemoteNotifyKind>
+            id="remote-notify-kind"
+            size="default"
+            value={current.kind}
+            disabled={disabled}
+            onChange={(kind) => save({ kind })}
+            options={[
+              { value: "ntfy", label: t("remoteNotifySettings.ntfy") },
+              { value: "webhook", label: t("remoteNotifySettings.webhook") },
+            ]}
+          />
           <Input
             id="remote-notify-url"
             type="url"
@@ -260,7 +259,7 @@ export function RemoteNotifyRows() {
       {/* The border sits on the wrapper: a fieldset's own border would run through its legend. */}
       <div className="border-t py-2" data-slot="remote-notify-sessions">
         <fieldset className="grid gap-2" disabled={disabled || !current.url}>
-          <legend className="text-xs font-semibold text-muted-foreground">
+          <legend className="mb-2 text-xs text-muted-foreground">
             {t("remoteNotifySettings.sessionEvents")}
           </legend>
           <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -298,12 +297,9 @@ export function RemoteNotifyRows() {
           data-slot="remote-notify-titles"
           className="border-t pt-3 pb-1"
         >
-          <h4
-            id="remote-notify-titles"
-            className="text-xs font-semibold text-muted-foreground"
-          >
+          <h3 id="remote-notify-titles" className="text-sm">
             {t("remoteNotifySettings.includeTitle")}
-          </h4>
+          </h3>
           <Note className="mt-0.5">
             {t("remoteNotifySettings.includeTitleNote")}
           </Note>

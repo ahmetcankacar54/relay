@@ -97,7 +97,6 @@ export function ProxyPage({ initialTab }: { initialTab?: ProxyTab }) {
   const billed = (status?.accounts ?? []).filter((a) => a.extraUsage?.kind === "billed");
   return (
     <PageFrame
-      list
       automationInline
       title={t("proxy.proxyGateway")}
       description={t("proxy.oneAddressEachRequestGoesTo")}

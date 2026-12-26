@@ -46,7 +46,6 @@ export function Overview({
   const cards = overviewCards(accounts);
   return (
     <PageFrame
-      list
       title={t("overview.overview")}
       actions={
         <>

@@ -221,7 +221,7 @@ export function Banners({
     );
   };
   return (
-    <div className="flex flex-col gap-2 px-5 pb-3 empty:hidden">
+    <div data-slot="banners" className="flex flex-col gap-2 px-5 pb-3 empty:hidden">
       {/* `?screenshot` (development only) leaves it out of the README's screenshots. */}
       {relay.preview && !(import.meta.env?.DEV && new URLSearchParams(location.search).has("screenshot")) && (
         <Banner tone="info">

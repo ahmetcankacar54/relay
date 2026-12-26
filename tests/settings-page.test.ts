@@ -121,7 +121,7 @@ test("General offers Open at login, off until turned on", () => {
   assert.match(row(render(true)), /aria-checked="true"/);
 });
 
-test("Settings has two tabs, general and advanced; switching, planning and the gateway are pages", () => {
+test("Settings lists its sections by their own names, one open at a time; switching, planning and the gateway are pages", () => {
   const html = renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
@@ -132,8 +132,40 @@ test("Settings has two tabs, general and advanced; switching, planning and the g
   const tabs = /<div[^>]*role="tablist"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1] ?? "";
   assert.deepEqual(
     [...tabs.matchAll(/<button[^>]*role="tab"[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]),
-    ["Genel", "Gelişmiş"],
+    ["Genel", "Oturumlar", "Telefon erişimi", "Bildirimler", "Klavye kısayolları", "Diğer araçlar", "Gelişmiş"],
   );
+  // Up and Down go through a list that stands on the left.
+  assert.match(html, /role="tablist"[^>]*aria-orientation="vertical"|aria-orientation="vertical"[^>]*role="tablist"/);
+  // Each section shows its own groups and no other's; a section's first group leaves its name to the list.
+  const groups = (tab: (typeof SETTINGS_TABS)[number]) => {
+    const section = renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(RelayContext.Provider, { value: relayFor() }, createElement(Settings, { tab })),
+      ),
+    );
+    return [...section.matchAll(/<h2 id="(settings-[a-z-]+)" class="([^"]*)"/g)].map(([, id, look]) => (look === "sr-only" ? `(${id})` : id));
+  };
+  assert.deepEqual(groups("genel"), ["(settings-general)", "settings-menu-bar", "settings-panda"]);
+  assert.deepEqual(groups("oturumlar"), ["(settings-sessions)"]);
+  assert.deepEqual(groups("telefon"), ["(settings-phone)"]);
+  assert.deepEqual(groups("bildirimler"), ["(settings-notifications)", "settings-session-notifications", "settings-remote-notify"]);
+  assert.deepEqual(groups("kisayollar"), ["(settings-shortcuts)"]);
+  assert.deepEqual(groups("araclar"), ["(settings-meters)"]);
+  assert.deepEqual(groups("gelismis"), ["settings-system", "settings-troubleshooting", "settings-backup", "settings-reset", "settings-experimental"]);
+  // Re-typing drafts is one of the experimental settings, and nowhere else.
+  const page = (child: ReturnType<typeof createElement>) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        { value: i18nValue("tr") },
+        createElement(RelayContext.Provider, { value: relayFor() }, child),
+      ),
+    );
+  const advanced = page(createElement(Settings, { tab: "gelismis" }));
+  assert.ok(advanced.indexOf('id="draft-retype"') > advanced.indexOf('id="settings-experimental"'));
+  assert.doesNotMatch(page(createElement(SwitchingPage)), /id="draft-retype"/);
   for (const re of [
     /Tema/, /Sistem/, /Açık/, /Koyu/,
     // The language is a select labelled "Arayüz dili", showing the chosen language by its own name.

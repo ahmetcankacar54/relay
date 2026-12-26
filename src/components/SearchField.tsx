@@ -38,6 +38,10 @@ export function SearchField({
       <Input
         ref={ref}
         type="search"
+        // Names are searched for as they are typed: macOS would offer a word for them instead.
+        autoComplete="off"
+        autoCorrect="off"
+        spellCheck={false}
         aria-label={label}
         placeholder={label}
         title={keys ? `${label} (${keys})` : label}
