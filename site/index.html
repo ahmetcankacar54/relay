@@ -43,8 +43,8 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "Relay",
-    "description": "A menu-bar app that switches Claude Desktop between accounts, keeps your Claude Code history on all of them, shows every 5-hour and weekly limit for Claude, Codex and Antigravity accounts, and runs a local gateway for Claude Code, Codex CLI and omp.",
-    "operatingSystem": "macOS 13+, Windows 10/11, Linux",
+    "description": "A menu-bar app that switches Claude Desktop between accounts, keeps your Claude Code history on all of them, shows every 5-hour and weekly limit for Claude, Codex and Antigravity accounts, runs Claude Code, Codex and Antigravity sessions in your projects, and has a local gateway for Claude Code, Codex CLI and omp.",
+    "operatingSystem": "macOS 14+, Windows 10/11, Linux",
     "applicationCategory": "UtilitiesApplication",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
     "license": "https://opensource.org/licenses/MIT",
@@ -82,7 +82,7 @@
         <p class="hero__meta">
           <span>Free and open source</span>
           <a class="tag" href="https://github.com/ahmetcankacar54/relay/releases/latest" data-release-link>
-            <span class="visually-hidden">Latest release: </span><span data-version>v0.26.0</span>
+            <span class="visually-hidden">Latest release: </span><span data-version>v1.0.0</span>
           </a>
         </p>
         <h1 id="hero-title" class="hero__title">Every Claude account, one menu&#8209;bar app.</h1>
@@ -96,7 +96,7 @@
             <a class="button button--quiet" href="https://github.com/ahmetcankacar54/relay">View on GitHub</a>
           </div>
           <p class="cta__note">
-            <span>Apple silicon, macOS 13 or later.</span>
+            <span>Apple silicon, macOS 14 or later.</span>
             <span>Also for
               <a href="https://github.com/ahmetcankacar54/relay/releases/latest" data-download="win" aria-label="Download for Windows">Windows</a> ·
               <a href="https://github.com/ahmetcankacar54/relay/releases/latest" data-download="linux" aria-label="Download for Linux">Linux</a> ·
@@ -147,15 +147,40 @@
               <ul class="points">
                 <li><strong>Switch from anywhere:</strong> the menu bar, the window, the widget or the CLI. It is a clean restart of the Claude app, after an encrypted backup of the files it changes.</li>
                 <li><strong>Shared Code history.</strong> Conversations and local projects of the accounts you pick are merged at every switch, so the same conversation is there after every switch, with its permission mode. Deleted conversations stay deleted; the Bypass permission mode never travels.</li>
-                <li><strong>Automatic switching</strong> (optional): when you quit the Claude app, Relay picks the account with the most usable room and switches once.</li>
+                <li><strong>Automatic switching</strong> (optional): when you quit the Claude app, Relay picks the next account by your rule (best, weekly reset first, or use up first) and switches once.</li>
               </ul>
             </div>
             <div class="split__media">
               <picture>
                 <source media="(prefers-color-scheme: dark)" srcset="assets/img/accounts-dark-1080.webp 1080w, assets/img/accounts-dark.webp 1920w" sizes="(min-width: 1100px) 720px, 92vw">
-                <img class="shot" src="assets/img/accounts-light.webp" srcset="assets/img/accounts-light-1080.webp 1080w, assets/img/accounts-light.webp 1920w" sizes="(min-width: 1100px) 720px, 92vw" width="1920" height="1200" loading="lazy" decoding="async" alt="The Accounts page grouped by provider and work group, with each account’s status, 5-hour and weekly use and its next action">
+                <img class="shot" src="assets/img/accounts-light.webp" srcset="assets/img/accounts-light-1080.webp 1080w, assets/img/accounts-light.webp 1920w" sizes="(min-width: 1100px) 720px, 92vw" width="1920" height="1200" loading="lazy" decoding="async" alt="The Accounts page grouped by provider, a line for each account: its name, its next step, and the limit that counts with the time it changes">
               </picture>
-              <p class="aside">Claude, OpenAI Codex and Google Antigravity accounts in one list, grouped by provider and work group. One status per account and at most one action: switch, refresh or reconnect.</p>
+              <p class="aside">Claude, OpenAI Codex and Google Antigravity accounts in one list, a line for each: its name, the one step it needs, and the limit that counts with the time it changes.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Sessions -->
+      <section class="feature feature--sessions" id="sessions" aria-labelledby="sessions-title">
+        <div class="wrap">
+          <p class="kicker"><span>Sessions</span></p>
+          <div class="split split--media-first">
+            <div class="split__media">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="assets/img/sessions-dark-1080.webp 1080w, assets/img/sessions-dark.webp 1920w" sizes="(min-width: 1100px) 720px, 92vw">
+                <img class="shot" src="assets/img/sessions-light.webp" srcset="assets/img/sessions-light-1080.webp 1080w, assets/img/sessions-light.webp 1920w" sizes="(min-width: 1100px) 720px, 92vw" width="1920" height="1200" loading="lazy" decoding="async" alt="The Sessions page: sessions that wait for an approval or an answer on top, the projects with their sessions below, an open session, and the project’s changes beside it">
+              </picture>
+              <p class="aside">Model, effort and account are beside the message box, with how much of the account’s limit is used. When a limit stops a session, it can go on by itself once the limit renews.</p>
+            </div>
+            <div class="split__text">
+              <h2 id="sessions-title">Your agents in one&nbsp;window.</h2>
+              <p class="lede">Claude Code, Codex and Antigravity work in your projects, each through its own command-line tool. What waits for you stands on top.</p>
+              <ul class="points">
+                <li><strong>You see what you allow.</strong> An approval shows the whole command or change. You choose how much an agent may do without asking, from “Read only” to “Full access”.</li>
+                <li><strong>Changes</strong> shows the project’s diff: comment on its lines, and commit on your computer. A session can also work in its own copy of the project, where a turn can be undone. Relay never pushes.</li>
+                <li><strong>On your phone</strong> (optional): the same page on your own phone, through <a href="https://tailscale.com">Tailscale</a>. You pair each phone and choose which projects and Claude accounts phones may see.</li>
+              </ul>
             </div>
           </div>
         </div>
@@ -238,7 +263,7 @@
           <div class="menubar__panel">
             <picture>
               <source media="(prefers-color-scheme: dark)" srcset="assets/img/panel-dark.webp">
-              <img class="shot shot--panel" src="assets/img/panel-light.webp" width="720" height="1224" loading="lazy" decoding="async" alt="Relay’s menu-bar panel: the account in use with its limits, accounts near the limit with a suggested switch, and automation status">
+              <img class="shot shot--panel" src="assets/img/panel-light.webp" width="720" height="1470" loading="lazy" decoding="async" alt="Relay’s menu-bar panel: the sessions that need you, the account in use with its limits, accounts near the limit with a suggested switch, and automation status">
             </picture>
           </div>
           <div class="menubar__text">
@@ -247,7 +272,7 @@
             <div class="menubar__items">
               <div>
                 <h3>Menu-bar panel</h3>
-                <p>The account in use, its limits, the suggested next account and a one-click switch. Choose what the menu-bar title shows: 5-hour use, time left, tokens or API value today.</p>
+                <p>The account in use, its limits, the suggested next account with a one-click switch, and the sessions that need you. Choose what the menu-bar title shows: 5-hour use, time left, tokens or API value today.</p>
               </div>
               <div>
                 <h3>Desktop widgets <span class="muted">macOS</span></h3>
@@ -255,7 +280,7 @@
               </div>
               <div class="menubar__cli" id="cli">
                 <h3>The <code>relay</code> CLI</h3>
-                <p>Status, switching, usage and the gateway from a terminal. <code>--json</code> for scripts.</p>
+                <p>Status, switching, usage and the gateway from a terminal. <code>relay mcp</code> gives a coding agent your limits. <code>--json</code> for scripts.</p>
                 <pre class="term" tabindex="0" translate="no"><code><span class="term__c">relay status</span>
 <span class="term__c">relay switch work</span>
 <span class="term__c">relay usage</span>
@@ -264,7 +289,7 @@
 <span class="term__c">relay proxy start</span></code></pre>
               </div>
             </div>
-            <p class="keys">Keyboard friendly: <kbd>⌘1</kbd>–<kbd>⌘8</kbd> for pages, <kbd>⌘K</kbd> to search accounts, arrow keys through lists.</p>
+            <p class="keys">Keyboard friendly: <kbd>⌘1</kbd>–<kbd>⌘9</kbd> for pages, <kbd>⌘K</kbd> for commands, pages, settings sections, accounts and sessions, <kbd>⌘F</kbd> to search a list, arrow keys through lists.</p>
           </div>
         </div>
       </section>
@@ -302,7 +327,7 @@
       <div class="wrap">
         <div class="install__head">
           <h2 id="install-title">Install</h2>
-          <p class="lede">Latest release <a href="https://github.com/ahmetcankacar54/relay/releases/latest" data-release-link><span data-version>v0.26.0</span></a>. Every release carries a <code>SHA256SUMS.txt</code> and updates itself from GitHub Releases.</p>
+          <p class="lede">Latest release <a href="https://github.com/ahmetcankacar54/relay/releases/latest" data-release-link><span data-version>v1.0.0</span></a>. Every release carries a <code>SHA256SUMS.txt</code> and updates itself from GitHub Releases.</p>
         </div>
 
         <div class="table-scroll" role="region" aria-labelledby="dl-caption" tabindex="0">
@@ -313,26 +338,26 @@
             </thead>
             <tbody>
               <tr>
-                <th scope="row">macOS 13+ <span class="muted">Apple silicon</span></th>
+                <th scope="row">macOS 14+ <span class="muted">Apple silicon</span></th>
                 <td><a class="file" href="https://github.com/ahmetcankacar54/relay/releases/latest" data-download="mac" data-filename>Relay-&lt;version&gt;-arm64.dmg</a></td>
                 <td>The main platform: menu-bar panel, widget, automatic switching.</td>
               </tr>
               <tr>
                 <th scope="row">Windows 10/11 <span class="muted">x64</span></th>
                 <td><a class="file" href="https://github.com/ahmetcankacar54/relay/releases/latest" data-download="win" data-filename>Relay-Setup-&lt;version&gt;-x64.exe</a></td>
-                <td>Switching by hand, limits, accounts, gateway. Not tested on a real machine yet; reports are welcome.</td>
+                <td>Switching by hand, limits, accounts, gateway. Needs WebView2, which is part of Windows 11. Not tested on a real machine yet; reports are welcome.</td>
               </tr>
               <tr>
                 <th scope="row">Linux <span class="muted">x64</span></th>
                 <td><a class="file" href="https://github.com/ahmetcankacar54/relay/releases/latest" data-download="linux" data-filename>Relay-&lt;version&gt;-x86_64.AppImage</a></td>
-                <td>Works with the official Claude Desktop for Linux.</td>
+                <td>Works with the official Claude Desktop for Linux. Needs Ubuntu 22.04 or later (glibc 2.35).</td>
               </tr>
               <tr id="install-cli">
-                <th scope="row">CLI <span class="muted">macOS</span></th>
+                <th scope="row">CLI <span class="muted">macOS, Linux, Windows</span></th>
                 <td>
                   <span class="cmd" translate="no"><code id="npm-cmd" tabindex="0">npm i -g @ahmetcankacar/relay</code><button class="copy" type="button" data-copy="npm-cmd" translate="yes">Copy<span class="visually-hidden"> the install command</span></button></span>
                 </td>
-                <td><code>relay switch</code>, <code>relay usage</code>, <code>relay run</code> … see the <a href="https://github.com/ahmetcankacar54/relay/blob/main/cli/README.md">CLI guide</a>.</td>
+                <td><code>relay usage</code>, <code>relay run</code>, <code>relay switch</code> (macOS) … see the <a href="https://github.com/ahmetcankacar54/relay/blob/main/cli/README.md">CLI guide</a>.</td>
               </tr>
             </tbody>
           </table>
@@ -368,12 +393,14 @@
                 <tr><th scope="row">Switch the Claude app between accounts</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Shared Claude Code history</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Limits, history, tokens and cost</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
+                <tr><th scope="row">Sessions with Claude Code, Codex and Antigravity</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Gateway for Claude Code / Codex CLI / omp</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Planner</th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Early start of 5-hour windows</th><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Automatic switch when you quit the Claude app</th><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="yes">Yes</span></td></tr>
                 <tr><th scope="row">Switch and continue at the limit (experimental)</th><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="no">No</span></td></tr>
-                <tr><th scope="row">Menu-bar panel, widget, <code>relay</code> CLI</th><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="no">No</span></td></tr>
+                <tr><th scope="row"><code>relay</code> CLI <span class="muted">switching from it: macOS</span></th><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td><td><span class="yes">Yes</span></td></tr>
+                <tr><th scope="row">Menu-bar panel, widget</th><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="no">No</span></td></tr>
               </tbody>
             </table>
           </div>
@@ -400,7 +427,9 @@
                 <li><code>chatgpt.com</code> / <code>api.openai.com</code> <span class="muted">Codex</span></li>
                 <li><code>cloudcode-pa.googleapis.com</code> <span class="muted">Antigravity</span></li>
                 <li><code>api.github.com</code> <span class="muted">updates</span></li>
+                <li><code>github.com</code> <span class="muted">a helper for Antigravity accounts, checked by its SHA-256</span></li>
               </ul>
+              <p>Only if you set them up: your ntfy server or webhook, the providers of your overflow keys, and GitHub, Cursor or Google for the Copilot, Cursor and Gemini CLI limits.</p>
             </dd>
           </div>
           <div>
@@ -408,12 +437,16 @@
             <dd>Never reach the UI. Saved Claude app sign-ins are encrypted with a key kept in the macOS Keychain (Secret Service or KWallet on Linux). Files that hold the gateway key are readable by you only.</dd>
           </div>
           <div>
+            <dt>Sessions</dt>
+            <dd>Each starts the vendor’s own command-line tool with the sign-in it already has; for Claude, that of the account you choose. Phone access is off until you turn it on, and Relay listens for phones on this computer only.</dd>
+          </div>
+          <div>
             <dt>The Claude app’s files</dt>
             <dd>Changed only while it is closed, after an encrypted backup and a write journal.</dd>
           </div>
           <div>
             <dt>Hardened app</dt>
-            <dd>Sandboxed renderer windows, no developer tools in releases, only Relay’s own pages can call into the app, and a strict content security policy.</dd>
+            <dd>No developer tools in releases, only Relay’s own pages can call into the app, and a strict content security policy.</dd>
           </div>
           <div>
             <dt>Found a problem?</dt>
