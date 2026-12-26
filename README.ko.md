@@ -26,7 +26,7 @@ Claude Desktop을 계정 사이에서 전환하고, 모든 계정에서 Claude C
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
-  <img src="docs/images/overview-light.webp" width="900" alt="Relay 개요: 사용 중인 계정과 그 계정의 5시간·주간·모델 한도, 다음에 전환할 계정, 그리고 모든 Claude, Codex, Antigravity 계정과 각 계정의 한도">
+  <img src="docs/images/overview-light.webp" width="900" alt="Relay 개요: Claude, Codex, Antigravity마다 사용 중인 계정, 지금 적용되는 한도와 그 한도가 바뀌는 시각, 그 아래에 나머지 계정">
 </picture>
 
 </div>
@@ -40,6 +40,7 @@ Relay는 메뉴 막대에서 이 문제를 해결합니다.
 - **클릭 한 번으로 전환.** Relay가 Claude 앱을 종료하고, 다른 계정의 저장된 로그인을 되돌려 놓은 뒤 다시 엽니다. 다시 입력할 것도, 브라우저를 오갈 일도 없습니다.
 - **Code 기록이 함께 따라옵니다.** 선택한 계정들의 Claude Code 대화와 프로젝트가 병합되므로, 전환할 때마다 같은 대화가 권한 모드와 함께 그대로 남아 있습니다.
 - **모든 계정의 모든 한도.** Claude, OpenAI Codex, Google Antigravity 계정의 5시간 한도, 주간 한도, 모델별(Opus, Fable) 한도를 초기화 시각과 함께 보여 주며, 백그라운드에서 새로고침합니다.
+- **에이전트를 한 창에서.** Claude Code, Codex, Antigravity가 프로젝트에서 작업하고, 확인이 필요한 것이 맨 위에 오며, 원하면 본인의 휴대폰에서도 참여할 수 있습니다.
 - **하루를 위한 계획.** Relay는 각 계정의 5시간 주기를 업무 시간에 걸쳐 엇갈리게 배치해, 현재 계정이 소진되기 전에 다음 계정이 준비되도록 합니다.
 - **알맞은 계정을 쓰는 게이트웨이.** Claude Code, Codex CLI 또는 omp가 하나의 로컬 주소를 가리키게 하면, 각 요청은 여유가 있는 계정으로 가고 세션과 캐시는 각자의 계정에 머뭅니다. 기본값은 꺼짐이며, 켜기 전에 [약관과 위험](#약관과-위험)을 읽어 주세요.
 
@@ -51,8 +52,8 @@ Relay는 무료 오픈 소스(MIT)이며, 전적으로 사용자의 Mac에서 �
 | --- | --- | --- |
 | **macOS 14+** (Apple silicon) | [`Relay-<version>-arm64.dmg`](https://github.com/ahmetcankacar54/relay/releases/latest) | 주요 플랫폼: 메뉴 막대 패널, 위젯, 자동 전환. |
 | **Windows 10/11** (x64) | [`Relay-Setup-<version>-x64.exe`](https://github.com/ahmetcankacar54/relay/releases/latest) | 수동 전환, 한도, 계정, 게이트웨이. WebView2가 필요합니다(Windows 11에는 기본 포함). 실험적: 아직 실제 컴퓨터에서 테스트되지 않았습니다. |
-| **Linux** (x64) | [`Relay-<version>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Linux용 공식 Claude Desktop과 함께 작동합니다. webkit2gtk-4.1이 필요합니다(Ubuntu 22.04 이상). |
-| **CLI** (macOS) | `npm i -g @ahmetcankacar/relay` | `relay switch`, `relay usage`, `relay run` … [CLI 가이드](cli/README.md)를 참고하세요. |
+| **Linux** (x64) | [`Relay-<version>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Linux용 공식 Claude Desktop과 함께 작동합니다. Ubuntu 22.04 이상이 필요합니다(glibc 2.35). |
+| **CLI** (macOS, Linux, Windows) | `npm i -g @ahmetcankacar/relay` | `relay usage`, `relay run`, `relay switch`(macOS) … [CLI 가이드](cli/README.md)를 참고하세요. |
 
 모든 릴리스에는 `SHA256SUMS.txt`가 포함되며, Relay는 GitHub Releases에서 스스로 업데이트합니다.
 
@@ -73,6 +74,7 @@ Relay 1.0은 Tauri로 만든 네이티브 앱입니다. 같은 React 화면 아�
 | 한 계정으로 로그인된 Claude 앱 | **계정 → 계정 추가**. Relay가 그 로그인을 저장하고, 이 Mac에 있는 Codex CLI 로그인도 찾아냅니다. |
 | 다른 Claude 계정 | **계정 추가 → 다른 Claude 계정으로 로그인**. Claude 앱이 로그인 화면으로 열립니다. 로그인한 뒤 Code를 한 번 열면 Relay가 알아서 저장합니다. |
 | 계정을 추가한 뒤 | 메뉴 막대나 개요에서 계정 옆의 **전환**을 클릭합니다. |
+| 에이전트에게 맡길 프로젝트 | **세션 → 프로젝트 추가** 후 에이전트를 고르고 할 일을 적습니다. |
 | 여러 계정과 하루 업무 | **계획** → 계정과 업무 시간을 선택합니다. |
 | 터미널의 Claude Code 또는 Codex CLI | **프록시 및 게이트웨이 → 도구 → 연결**로 클릭 한 번에 게이트웨이를 가리키게 합니다(되돌리기도 가능). |
 
@@ -82,19 +84,32 @@ Relay 1.0은 Tauri로 만든 네이티브 앱입니다. 같은 React 화면 아�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp">
-  <img src="docs/images/accounts-light.webp" width="900" alt="제공업체와 업무 그룹별로 묶인 계정 페이지. 각 계정의 상태, 5시간·주간 사용량, 다음 작업을 보여 줍니다">
+  <img src="docs/images/accounts-light.webp" width="900" alt="제공업체별로 묶인 계정 페이지. 계정마다 한 줄에 이름, 다음 단계, 지금 적용되는 한도와 그 한도가 바뀌는 시각을 보여 줍니다">
 </picture>
 
-- Claude, OpenAI Codex, Google Antigravity 계정을 하나의 목록에서 제공업체와 업무 그룹별로 묶고, 이름, 5시간 사용량 또는 다음 초기화 순으로 정렬합니다. 접어 둔 그룹은 기억됩니다.
-- 계정마다 하나의 상태(준비됨, 사용 중, 거의 소진, 사용량 데이터가 오래됨…)와 최대 하나의 작업(전환, 새로고침 또는 다시 연결)만 표시합니다.
+- Claude, OpenAI Codex, Google Antigravity 계정을 하나의 목록에서 제공업체 또는 업무 그룹별로 묶고, 이름, 5시간 사용량 또는 다음 초기화 순으로 정렬합니다. 접어 둔 그룹은 기억됩니다.
+- 계정마다 한 줄입니다. 이름, 필요한 단계 하나(전환, 새로고침, 로그인 저장), 지금 적용되는 한도와 그 한도가 바뀌는 시각을 보여 줍니다. 요금제, 주소, 나머지 한도는 포인터를 올리면 나타납니다.
 - 각 계정의 연결을 한곳에서 봅니다: Claude 앱 로그인, 사용량 로그인, Claude 브라우저 확장 프로그램, 터미널의 `claude`.
 
 ### 작업을 지키는 전환
 
 - 메뉴 막대, 창, 위젯 또는 CLI에서 **전환**합니다. 전환은 Claude 앱이 변경하는 파일을 암호화해 백업한 뒤 Claude 앱을 깨끗하게 다시 시작하는 방식이며, 중단된 전환은 복원할 수 있습니다.
 - **공유 Code 기록**: 선택한 계정들(회사가 달라도 됩니다)의 대화와 로컬 프로젝트가 전환할 때마다 병합됩니다. 삭제한 대화는 삭제된 상태로 유지되며, Bypass 권한 모드는 절대 옮겨지지 않습니다.
-- **자동 전환**(선택 사항): Claude 앱을 종료할 때, 또는 활성 계정이 한도에 도달할 때(실험적 기능, macOS) Relay가 사용할 수 있는 여유가 가장 많은 계정을 골라 한 번 전환하고, 멈춘 각 대화에 이어 가기 메시지를 하나씩 보냅니다.
+- **자동 전환**(선택 사항): Claude 앱을 종료할 때, 또는 활성 계정이 한도에 도달할 때(실험적 기능, macOS) Relay가 정해 둔 규칙(최적, 주간 초기화 우선, 먼저 소진)에 따라 다음 계정을 골라 한 번 전환하고, 멈춘 각 대화에 이어 가기 메시지를 하나씩 보냅니다.
 - Claude 앱에서 보내지 않고 남겨 둔 초안은 전환 시 저장되어 다시 복사할 수 있습니다(macOS에서는 Relay가 대신 다시 입력해 줄 수도 있습니다 — 실험적 기능).
+
+### 세션: 에이전트를 한 창에서
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sessions-dark.webp">
+  <img src="docs/images/sessions-light.webp" width="900" alt="세션 페이지: 맨 위에 승인이나 답변을 기다리는 세션, 그 아래에 프로젝트와 각 세션, 열려 있는 세션, 그 옆에 프로젝트의 변경 사항">
+</picture>
+
+- Claude Code, Codex, Antigravity가 각자의 명령줄 도구로 프로젝트에서 작업합니다. 승인이나 답변이 필요한 세션은 목록 맨 위에 표시됩니다.
+- 승인 요청은 허용하기 전에 명령이나 변경 전체를 보여 줍니다. 에이전트가 묻지 않고 할 수 있는 범위는 “읽기 전용”부터 “전체 접근”까지 직접 고르며, 새 세션은 “편집 가능”으로 시작합니다.
+- 모델, 사고 수준, 계정은 메시지 상자 옆에 있고, 그 계정의 한도를 얼마나 썼는지도 함께 보입니다. 한도 때문에 세션이 멈추면, 한도가 갱신된 뒤 자동으로 이어 갈 수 있습니다.
+- **변경 사항**은 프로젝트의 diff를 보여 줍니다. 줄에 댓글을 달고 이 컴퓨터에서 커밋할 수 있습니다. Relay는 절대 푸시하지 않습니다. 세션은 프로젝트의 별도 사본(git worktree)에서 작업할 수도 있으며, 그곳에서는 턴을 되돌릴 수 있습니다.
+- **휴대폰에서**(선택 사항): 같은 페이지를 [Tailscale](https://tailscale.com)을 통해 본인의 휴대폰에서 엽니다. 휴대폰마다 일회용 코드로 페어링하고, 휴대폰에 보여 줄 프로젝트와 Claude 계정을 고릅니다. 휴대폰용으로 Relay는 이 컴퓨터에서만 수신합니다.
 
 ### 한도, 기록, 비용
 
@@ -128,17 +143,18 @@ Relay 1.0은 Tauri로 만든 네이티브 앱입니다. 같은 React 화면 아�
 - Claude Code, Codex CLI, omp를 위한 키로 보호되는 로컬 엔드포인트입니다. 요청은 주간 주기가 가장 먼저 끝나면서 아직 여유가 있는 계정으로 가며, 여유는 실제 용량으로 비교합니다(85% 사용한 Max 20×가 새로 시작한 Pro보다 여유가 더 많습니다).
 - 세션은 자신의 계정과 그 프롬프트 캐시에 머물고, 바빠진 계정은 프롬프트 도중이 아니라 프롬프트가 시작될 때 비워집니다.
 - 이 Mac에서만, 또는 원하면 Tailscale 네트워크에서만 수신합니다.
-- **API 키로 오버플로.** 모든 구독 계정이 한도에 도달하면 Claude 요청이 실패하는 대신 API 키로 갈 수 있습니다. Anthropic API, OpenRouter, DeepSeek, Kimi, GLM 또는 Anthropic 호환 URL을 정한 순서대로 사용합니다. 요청마다 비용이 기록에 표시되고, 달러 기준 일일 한도에 도달하면 그날 남은 시간 동안 오버플로가 멈춥니다. 키는 로그인 정보처럼 암호화해 저장하며 전체가 표시되지 않습니다. API 키는 토큰 단위로 과금되고 이런 용도를 위한 것이므로 오버플로에는 구독 계정의 위험이 없습니다. Codex 요청은 오버플로되지 않습니다.
+- **API 키로 오버플로.** 모든 구독 계정이 한도에 도달하면 Claude 요청이 실패하는 대신 API 키로 갈 수 있습니다. Anthropic API, OpenRouter, DeepSeek, Kimi, GLM 또는 Anthropic 호환 URL을 정한 순서대로 사용합니다. 요청마다 비용이 기록에 표시되고, 달러 기준 일일 한도에 도달하면 그날 남은 시간 동안 오버플로가 멈춥니다. Kimi, GLM 및 다른 URL은 먼저 가격을 입력하세요. 입력하지 않으면 그 비용은 일일 한도에 포함되지 않습니다. 키는 로그인 정보처럼 암호화해 저장하며 전체가 표시되지 않습니다. API 키는 토큰 단위로 과금되고 이런 용도를 위한 것이므로 오버플로에는 구독 계정의 위험이 없습니다. Codex 요청은 오버플로되지 않습니다.
 - 직접 켜기 전까지는 꺼져 있습니다. Relay에서 일반적인 사용과 가장 거리가 먼 부분이므로 [약관과 위험](#약관과-위험)을 참고하세요.
 
 ### 메뉴 막대, 위젯, CLI
 
-<img src="docs/images/panel-dark.webp" width="300" align="right" alt="Relay 메뉴 막대 패널: 사용 중인 계정과 그 한도, 한도에 가까운 계정과 추천 전환, 자동화 상태">
+<img src="docs/images/panel-dark.webp" width="300" align="right" alt="Relay 메뉴 막대 패널: 확인이 필요한 세션, 사용 중인 계정과 그 한도, 한도에 가까운 계정과 추천 전환, 자동화 상태">
 
-- **메뉴 막대 패널**: 사용 중인 계정, 그 계정의 한도, 추천하는 다음 계정, 클릭 한 번으로 전환. 메뉴 막대 제목에 표시할 내용(5시간 사용량, 남은 시간, 오늘의 토큰 또는 API 환산액)을 고를 수 있습니다.
+- **메뉴 막대 패널**: 사용 중인 계정, 그 계정의 한도, 클릭 한 번으로 전환하는 추천 계정, 확인이 필요한 세션. 메뉴 막대 제목에 표시할 내용(5시간 사용량, 남은 시간, 오늘의 토큰 또는 API 환산액)을 고를 수 있습니다.
 - **데스크톱 위젯**(macOS): 내 계정, 모든 계정, 오늘, 최근 7일.
-- **`relay` CLI**: `relay status`, `relay switch work`, `relay usage`, `relay run work`(해당 계정으로 Claude Code 실행), `relay tokens`, `relay proxy start`. 스크립트용 `--json`.
-- 모든 기능을 키보드로 쓸 수 있습니다: 페이지는 ⌘1–⌘8, 계정 검색은 ⌘K, 목록 이동은 화살표 키.
+- **알림**은 하나씩 고를 수 있고, [ntfy](https://ntfy.sh)로 휴대폰에 또는 웹훅으로도 보낼 수 있습니다. 단축키로 어느 앱에서든 Relay를 열거나, 확인을 거쳐 추천 계정으로 전환합니다.
+- **`relay` CLI**: `relay status`, `relay switch work`, `relay usage`, `relay run work`(해당 계정으로 Claude Code 실행), `relay tokens`, `relay proxy start`. `relay mcp`를 쓰면 코딩 에이전트가 한도를 읽고 Codex나 Antigravity에 작업을 맡길 수 있습니다. 스크립트용 `--json`.
+- 모든 기능을 키보드로 쓸 수 있습니다: 페이지는 ⌘1–⌘9, 명령·페이지·설정 섹션·계정·세션은 ⌘K, 목록 검색은 ⌘F, 목록 이동은 화살표 키.
 
 <br clear="right">
 
@@ -155,21 +171,26 @@ English, Türkçe, Deutsch, Français, Español, Português (Brasil), Italiano, 
 | 계정 사이에서 Claude 앱 전환 | ✅ | ✅ | ✅ |
 | 공유 Claude Code 기록 | ✅ | ✅ | ✅ |
 | 한도, 기록, 토큰과 비용 | ✅ | ✅ | ✅ |
+| Claude Code, Codex, Antigravity 세션 | ✅ | ✅ | ✅ |
 | Claude Code / Codex CLI / omp용 게이트웨이 | ✅ | ✅ | ✅ |
 | 플래너 | ✅ | ✅ | ✅ |
 | 5시간 주기 미리 시작 | ✅ | — | ✅ |
 | Claude 앱 종료 시 자동 전환 | ✅ | — | ✅ |
 | 한도 도달 시 전환 후 이어 가기(실험적 기능) | ✅ | — | — |
-| 메뉴 막대 패널, 위젯, `relay` CLI | ✅ | — | — |
+| `relay` CLI | ✅ | ✅ ¹ | ✅ ¹ |
+| 메뉴 막대 패널, 위젯 | ✅ | — | — |
 
-주요 플랫폼은 macOS입니다. Windows 빌드는 아직 실제 컴퓨터에서 테스트하지 않았습니다. 사용 후기를 환영합니다.
+¹ CLI에서 Claude 앱 계정을 저장하고 전환하는 기능은 macOS에서만 작동합니다.
+
+주요 플랫폼은 macOS입니다. Windows 빌드는 아직 실제 컴퓨터에서 테스트하지 않았고, 세션은 macOS에서만 사용해 보았습니다. 사용 후기를 환영합니다.
 
 **리소스 사용량:** 메뉴 막대에서 대기 중일 때 Relay는 모든 프로세스를 합쳐 CPU 1% 미만, 메모리 250MB 미만으로 유지되며, 키체인 권한 요청 창을 띄우지 않습니다([측정 방법](docs/development.md#resource-use)).
 
 ## 개인정보 보호 및 보안
 
 - **로컬 전용.** Relay에는 계정도, 서버도, **원격 측정(telemetry)이나 분석도 없습니다**. 데이터는 `~/Library/Application Support/Relay`(macOS) 또는 `~/.config/Relay`(Linux)에 저장됩니다.
-- **통신 대상:** 계정이 이미 사용하는 서비스 — `claude.ai`, `api.anthropic.com`(사용량과 프로필), `chatgpt.com` / `api.openai.com`(Codex), `cloudcode-pa.googleapis.com`(Antigravity) —, 자체 업데이트를 위한 `api.github.com`, 그리고 버전이 고정되고 SHA-256으로 검증되는 보조 도구(CLIProxyAPI)를 Antigravity 계정에 처음 필요할 때와 업데이트가 새 버전을 고정할 때 내려받기 위한 `github.com`.
+- **통신 대상:** 계정이 이미 사용하는 서비스 — `claude.ai`, `api.anthropic.com`(사용량과 프로필), `chatgpt.com` / `api.openai.com`(Codex), `cloudcode-pa.googleapis.com`(Antigravity) —, 자체 업데이트를 위한 `api.github.com`, 그리고 버전이 고정되고 SHA-256으로 검증되는 보조 도구(CLIProxyAPI)를 Antigravity 계정에 처음 필요할 때와 업데이트가 새 버전을 고정할 때 내려받기 위한 `github.com`. 직접 설정한 경우에만 연결하는 곳: ntfy 서버 또는 웹훅, 오버플로 키의 제공업체, 그리고 Copilot, Cursor, Gemini CLI 한도를 위한 GitHub, Cursor 또는 Google.
+- **세션**은 각 제공업체의 명령줄 도구를 그 도구에 이미 있는 로그인으로 시작하며, Claude는 선택한 계정의 로그인을 씁니다. 휴대폰 접근은 켜기 전까지 꺼져 있고, 휴대폰용으로 Relay는 이 컴퓨터에서만 수신합니다.
 - **자격 증명**은 UI에 전달되지 않습니다. 저장된 Claude 앱 로그인은 macOS 키체인(Linux에서는 Secret Service 또는 KWallet)에 보관된 키로 암호화됩니다. 게이트웨이 키가 들어 있는 파일은 본인만 읽을 수 있도록 기록됩니다.
 - **Claude 앱의 파일**은 앱이 닫혀 있을 때만, 암호화된 백업과 쓰기 저널을 남긴 뒤에 변경합니다.
 - **강화된 앱:** 릴리스에는 개발자 도구 없음, Relay 자체 페이지만 앱 내부를 호출 가능, 엄격한 콘텐츠 보안 정책.
@@ -182,7 +203,7 @@ Relay는 비공식 도구이며, Relay가 하는 일 중 일부는 Anthropic이 
 
 - **Anthropic 약관의 내용.** [Claude Code 법률 및 규정 준수 페이지](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)에 따르면 구독 로그인(Free, Pro, Max, Ultra)은 Claude Code와 Anthropic 자체 앱의 일반적인 사용을 위한 것이고, 서드파티 도구는 이러한 로그인을 저장하거나 라우팅하거나 중개해서는 안 되며, 공지된 한도는 일반적인 개인 사용을 전제로 합니다. Anthropic은 사전 통지 없이 이를 시행할 수 있다고 밝히고 있습니다.
 - **Anthropic 사용 정책(2026년 11월 12일부터 시행).** [사용 정책](https://www.anthropic.com/legal/aup)은 다음을 금지합니다. "Resell, proxy, or otherwise provide access to Claude through unauthorized means, including services that route requests through consumer subscriptions or misrepresent the product or client being used." (Claude를 재판매하거나, 프록시하거나, 승인되지 않은 방법으로 접근을 제공하는 것. 소비자 구독을 통해 요청을 중계하거나 사용 중인 제품이나 클라이언트를 속이는 서비스도 포함됩니다.) Relay의 두 기능이 이 조항에 해당합니다. Claude 구독 계정을 쓰는 게이트웨이는 소비자 구독을 통해 요청을 중계하고, 게이트웨이에 연결된 omp는 요청을 Claude Code인 것처럼 보냅니다. Relay는 둘 중 하나를 켜기 전에 이 조항을 보여 주고 수락을 요청하며, `relay` CLI는 `--yes`를 요구합니다.
-- **Relay가 하는 일.** Relay는 Claude 앱을 전환하고 한도를 읽기 위해 계정들의 로그인을 사용자의 컴퓨터에 암호화해 보관합니다. 게이트웨이는 여기서 더 나아가, 그 로그인으로 Claude Code 요청을 사용자의 계정에 보내며, omp가 연결되어 있으면 omp의 요청도 Claude Code의 요청과 같은 형태로 Claude에 도달합니다.
+- **Relay가 하는 일.** Relay는 Claude 앱을 전환하고 한도를 읽기 위해 계정들의 로그인을 사용자의 컴퓨터에 암호화해 보관합니다. 게이트웨이는 여기서 더 나아가, 그 로그인으로 Claude Code 요청을 사용자의 계정에 보내며, omp가 연결되어 있으면 omp의 요청도 Claude Code의 요청과 같은 형태로 Claude에 도달합니다. 세션은 각 제공업체의 명령줄 도구를 시작할 뿐이며, Relay가 이를 위해 직접 모델 요청을 보내지 않습니다.
 - **일어날 수 있는 일.** Anthropic은 이러한 요청을 차단하거나, 이를 사용하는 계정을 제한하거나 정지할 수 있습니다. Relay는 이를 막을 수 없으며, 사용에 따른 위험은 사용자 본인이 부담합니다([라이선스](LICENSE) 참고).
 - **위험의 정도.** Claude 앱 전환과 한도 읽기는 일반적인 사용에 가장 가깝습니다. 게이트웨이는 그보다 멀고, Claude 계정을 통한 omp 사용이 가장 멉니다. 게이트웨이는 직접 켜기 전까지 꺼져 있으며, 이 위험을 감수하고 싶지 않다면 꺼 둔 채로 두세요.
 - **업무 계정.** Team 또는 Enterprise 시트에는 회사와 Anthropic 사이의 계약도 적용됩니다. 추가하기 전에 관리자에게 문의하고, 본인 소유의 계정만 사용하세요.

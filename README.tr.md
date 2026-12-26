@@ -24,7 +24,7 @@ her 5 saatlik ve haftalık limiti tek bakışta gör, işi yerel bir ağ geçidi
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
-  <img src="docs/images/overview-light.webp" width="900" alt="Relay Genel bakış: kullanılan hesap ve 5 saatlik, haftalık ve model limitleri, geçilecek sıradaki hesap ve tüm Claude, Codex ve Antigravity hesaplarının limitleri">
+  <img src="docs/images/overview-light.webp" width="900" alt="Relay Genel bakış: Claude, Codex ve Antigravity için kullanılan hesap, geçerli limiti ve değişeceği zaman, altında öbür hesaplar">
 </picture>
 
 </div>
@@ -38,6 +38,7 @@ Relay bunu menü çubuğundan çözer:
 - **Tek tıkla geçiş.** Relay Claude uygulamasını kapatır, diğer hesabın kayıtlı girişini geri koyar ve yeniden açar. Yeniden yazılacak şifre ya da tarayıcı turu yok.
 - **Code geçmişin seninle gelir.** Seçtiğin hesapların Claude Code sohbetleri ve projeleri birleştirilir; her geçişten sonra aynı sohbet, izin moduyla birlikte orada olur.
 - **Her hesabın her limiti.** Claude, OpenAI Codex ve Google Antigravity hesapları için 5 saatlik, haftalık ve modele özel (Opus, Fable) limitler, yenilenme zamanlarıyla, arka planda güncellenir.
+- **Ajanların tek pencerede.** Claude Code, Codex ve Antigravity projelerinde çalışır, seni bekleyen en üstte durur, istersen kendi telefonun da katılır.
 - **Günün için bir plan.** Relay her hesabın 5 saatlik dönemlerini çalışma saatlerine yayar; biri dolmadan sıradaki hazır olur.
 - **Doğru hesabı harcayan bir ağ geçidi.** Claude Code, Codex CLI veya omp'yi tek bir yerel adrese yönlendir; her istek yeri olan hesaba gider, oturumlar ve önbellekler kendi hesabında kalır. Varsayılan olarak kapalıdır; açmadan önce [Koşullar ve risk](#koşullar-ve-risk) bölümünü oku.
 
@@ -49,8 +50,8 @@ Relay ücretsizdir, açık kaynaktır (MIT), tamamen Mac'inde çalışır ve zat
 | --- | --- | --- |
 | **macOS 14+** (Apple silicon) | [`Relay-<sürüm>-arm64.dmg`](https://github.com/ahmetcankacar54/relay/releases/latest) | Ana platform: menü çubuğu paneli, widget, otomatik geçiş. |
 | **Windows 10/11** (x64) | [`Relay-Setup-<sürüm>-x64.exe`](https://github.com/ahmetcankacar54/relay/releases/latest) | Elle geçiş, limitler, hesaplar, ağ geçidi. WebView2 gerekir (Windows 11'de yerleşik). Deneysel: henüz gerçek bir makinede denenmedi. |
-| **Linux** (x64) | [`Relay-<sürüm>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Linux için resmi Claude Desktop ile çalışır. webkit2gtk-4.1 gerekir (Ubuntu 22.04 ve sonrası). |
-| **CLI** (macOS) | `npm i -g @ahmetcankacar/relay` | `relay switch`, `relay usage`, `relay run` … [CLI rehberi](cli/README.tr.md). |
+| **Linux** (x64) | [`Relay-<sürüm>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Linux için resmi Claude Desktop ile çalışır. Ubuntu 22.04 ya da sonrası gerekir (glibc 2.35). |
+| **CLI** (macOS, Linux, Windows) | `npm i -g @ahmetcankacar/relay` | `relay usage`, `relay run`, `relay switch` (macOS) … [CLI rehberi](cli/README.tr.md). |
 
 Her sürümde bir `SHA256SUMS.txt` vardır; Relay kendini GitHub Releases'tan günceller.
 
@@ -71,6 +72,7 @@ Relay 1.0, Tauri ile yapılmış yerel bir uygulamadır: aynı React arayüzün�
 | Tek hesapla girişli Claude uygulaması | **Hesaplar → Hesap ekle**. Relay o girişi kaydeder, bu Mac'teki Codex CLI girişlerini de bulur. |
 | Başka bir Claude hesabı | **Hesap ekle → Başka bir Claude hesabıyla gir**. Claude uygulaması giriş ekranında açılır; gir ve Code'u bir kez aç, Relay kendisi kaydeder. |
 | Eklenmiş hesaplar | Menü çubuğunda ya da Genel bakışta bir hesabın yanındaki **Geç**'e tıkla. |
+| Bir ajanın çalışacağı proje | **Oturumlar → Proje ekle**, sonra ajanı seç ve ne yapılacağını yaz. |
 | Birkaç hesap ve bir iş günü | **Planlama** → hesapları ve çalışma saatlerini seç. |
 | Terminalde Claude Code veya Codex CLI | **Proxy ve Ağ Geçidi → Araçlar → Bağla** onları tek tıkla ağ geçidine yönlendirir (ve geri alır). |
 
@@ -80,19 +82,32 @@ Relay 1.0, Tauri ile yapılmış yerel bir uygulamadır: aynı React arayüzün�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp">
-  <img src="docs/images/accounts-light.webp" width="900" alt="Sağlayıcı ve çalışma grubuna göre gruplanmış Hesaplar sayfası">
+  <img src="docs/images/accounts-light.webp" width="900" alt="Sağlayıcıya göre gruplanmış Hesaplar sayfası, her hesap bir satır: adı, sıradaki adımı ve değişeceği zamanla birlikte geçerli limiti">
 </picture>
 
-- Claude, OpenAI Codex ve Google Antigravity hesapları tek listede; sağlayıcıya ve çalışma grubuna göre gruplu, ada, 5 saat kullanımına ya da sonraki yenilenmeye göre sıralı. Kapattığın gruplar hatırlanır.
-- Her hesap için tek durum (Hazır, Kullanımda, Dolmak üzere, Limit verisi eski…) ve en fazla bir işlem: geç, yenile ya da yeniden bağlan.
+- Claude, OpenAI Codex ve Google Antigravity hesapları tek listede; sağlayıcıya ya da çalışma grubuna göre gruplu, ada, 5 saat kullanımına ya da sonraki yenilenmeye göre sıralı. Kapattığın gruplar hatırlanır.
+- Her hesap bir satır: adı, gereken tek adım (geç, yenile, girişi kaydet) ve değişeceği zamanla birlikte geçerli limit. Plan, adres ve öbür limitler satırın üzerine gelince görünür.
 - Hesabın bağlantıları tek yerde: Claude uygulaması girişi, limit okuma girişi, Claude tarayıcı eklentisi ve terminaldeki `claude`.
 
 ### İşini koruyan geçiş
 
 - Menü çubuğundan, pencereden, widget'tan ya da CLI'dan **geç**. Bu, değiştirdiği dosyaların şifreli yedeği alındıktan sonra Claude uygulamasının temiz bir yeniden başlatılmasıdır; yarıda kalan geçiş geri yüklenebilir.
 - **Ortak Code geçmişi**: seçtiğin hesapların (şirketler arası da) sohbetleri ve yerel projeleri her geçişte birleştirilir. Silinen sohbetler silinmiş kalır; Bypass izin modu asla taşınmaz.
-- **Otomatik geçiş** (isteğe bağlı): Claude uygulamasını kapattığında ya da — deneysel, macOS — kullanılan hesabın limiti dolduğunda Relay en çok yeri olan hesabı seçer, bir kez geçer ve duran her sohbete tek bir devam mesajı gönderir.
+- **Otomatik geçiş** (isteğe bağlı): Claude uygulamasını kapattığında ya da — deneysel, macOS — kullanılan hesabın limiti dolduğunda Relay sıradaki hesabı senin kuralına göre seçer (en iyisi, önce haftalık yenilenen ya da önce bitir), bir kez geçer ve duran her sohbete tek bir devam mesajı gönderir.
 - Claude uygulamasında gönderilmeden kalan taslaklar geçişte kaydedilir, geri kopyalamaya hazırdır (macOS'ta Relay onları senin yerine yazabilir — deneysel).
+
+### Oturumlar: ajanların tek pencerede
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sessions-dark.webp">
+  <img src="docs/images/sessions-light.webp" width="900" alt="Oturumlar sayfası: en üstte onay ya da yanıt bekleyen oturumlar, altında projeler ve oturumları, ortada açık bir oturum, yanında projenin değişiklikleri">
+</picture>
+
+- Claude Code, Codex ve Antigravity projelerinde, her biri kendi komut satırı aracıyla çalışır. Onayını ya da yanıtını bekleyen oturumlar listenin en üstünde durur.
+- Onay, sen izin vermeden önce komutun ya da değişikliğin tamamını gösterir. Bir ajanın sormadan ne kadarını yapabileceğini “Salt okunur”dan “Tam erişim”e kadar sen seçersin; yeni oturumlar “Düzenleyebilir” ile başlar.
+- Model, düşünme düzeyi ve hesap mesaj kutusunun yanında durur, hesabın limitinin ne kadarının dolduğuyla birlikte. Bir limit oturumu durdurursa oturum, limit yenilenince kendiliğinden devam edebilir.
+- **Değişiklikler** projenin farkını gösterir: satırlarına yorum yaz, bilgisayarında commit’le. Relay hiçbir zaman push yapmaz. Bir oturum projenin kendi kopyasında (git worktree) da çalışabilir; orada bir tur geri alınabilir.
+- **Telefonunda** (isteğe bağlı): aynı sayfa, [Tailscale](https://tailscale.com) üzerinden kendi telefonunda. Her telefonu tek kullanımlık bir kodla eşlersin ve telefonların hangi projeleri ve Claude hesaplarını göreceğini seçersin. Relay telefonlar için yalnızca bu bilgisayarda dinler.
 
 ### Limitler, geçmiş ve maliyet
 
@@ -126,17 +141,18 @@ Relay 1.0, Tauri ile yapılmış yerel bir uygulamadır: aynı React arayüzün�
 - Claude Code, Codex CLI ve omp için yerel, anahtarla korunan tek bir uç nokta. İstekler haftası önce biten ve hâlâ yeri olan hesaba gider; yer gerçek kapasiteyle karşılaştırılır (%85 dolu bir Max 20×'in yeni bir Pro'dan daha çok yeri vardır).
 - Oturumlar kendi hesabında ve istem önbelleğinde kalır; dolan bir hesap bir istemin ortasında değil başında boşaltılır.
 - Yalnızca bu Mac'i ya da seçersen Tailscale ağını dinler.
-- **API anahtarlarına taşma.** Tüm abonelik hesapları limitteyken Claude istekleri başarısız olmak yerine bir API anahtarına gidebilir: Anthropic API, OpenRouter, DeepSeek, Kimi, GLM ya da Anthropic uyumlu herhangi bir URL, senin sıranla. Her isteğin maliyeti akışta görünür; dolar cinsinden günlük tavan dolunca taşma o günün geri kalanında durur. Anahtarlar girişler gibi şifreli saklanır ve hiçbir zaman tamamı gösterilmez. API anahtarları token başına ücretlendirilir ve bu kullanım içindir; bu yüzden taşma abonelik riskini taşımaz. Codex istekleri hiç taşmaz.
+- **API anahtarlarına taşma.** Tüm abonelik hesapları limitteyken Claude istekleri başarısız olmak yerine bir API anahtarına gidebilir: Anthropic API, OpenRouter, DeepSeek, Kimi, GLM ya da Anthropic uyumlu herhangi bir URL, senin sıranla. Her isteğin maliyeti akışta görünür; dolar cinsinden günlük tavan dolunca taşma o günün geri kalanında durur. Kimi, GLM ve başka adresler için önce fiyatlarını gir; yoksa maliyetleri tavana sayılmaz. Anahtarlar girişler gibi şifreli saklanır ve hiçbir zaman tamamı gösterilmez. API anahtarları token başına ücretlendirilir ve bu kullanım içindir; bu yüzden taşma abonelik riskini taşımaz. Codex istekleri hiç taşmaz.
 - Sen açana kadar kapalıdır. Relay'in olağan kullanımdan en uzak parçası budur; bkz. [Koşullar ve risk](#koşullar-ve-risk).
 
 ### Menü çubuğu, widget ve CLI
 
-<img src="docs/images/panel-dark.webp" width="300" align="right" alt="Relay menü çubuğu paneli">
+<img src="docs/images/panel-dark.webp" width="300" align="right" alt="Relay menü çubuğu paneli: seni bekleyen oturumlar, kullanılan hesap ve limitleri, limite yaklaşan hesaplar ve önerilen geçiş, otomasyon durumu">
 
-- **Menü çubuğu paneli**: kullanılan hesap, limitleri, önerilen sıradaki hesap ve tek tıkla geçiş. Menü çubuğu başlığında ne görüneceğini seç (5 saat kullanımı, kalan süre, bugünkü token ya da API karşılığı).
+- **Menü çubuğu paneli**: kullanılan hesap, limitleri, tek tıkla geçilen önerilen sıradaki hesap ve seni bekleyen oturumlar. Menü çubuğu başlığında ne görüneceğini seç (5 saat kullanımı, kalan süre, bugünkü token ya da API karşılığı).
 - **Masaüstü widget'ları** (macOS): hesabın, tüm hesaplar, bugün ve son 7 gün.
-- **`relay` CLI**: `relay status`, `relay switch is`, `relay usage`, `relay run is` (o hesapla Claude Code), `relay tokens`, `relay proxy start`. Betikler için `--json`.
-- Klavyeyle rahat: sayfalar için ⌘1–⌘8, hesap aramak için ⌘K, listelerde ok tuşları.
+- **Bildirimler** tek tek seçilir; [ntfy](https://ntfy.sh) ile telefonuna ya da bir webhook’a da gidebilir. Kısayollar her uygulamadan Relay’i açar ya da sorduktan sonra önerilen hesaba geçer.
+- **`relay` CLI**: `relay status`, `relay switch is`, `relay usage`, `relay run is` (o hesapla Claude Code), `relay tokens`, `relay proxy start`. `relay mcp` ile bir kodlama ajanı limitlerini okuyabilir ve bir işi Codex’e ya da Antigravity’ye verebilir. Betikler için `--json`.
+- Klavyeyle rahat: sayfalar için ⌘1–⌘9; komutlar, sayfalar, ayar bölümleri, hesaplar ve oturumlar için ⌘K; listede aramak için ⌘F; listelerde ok tuşları.
 
 <br clear="right">
 
@@ -153,21 +169,26 @@ English, Türkçe, Deutsch, Français, Español, Português (Brasil), Italiano, 
 | Claude uygulamasını hesaplar arasında geçirme | ✅ | ✅ | ✅ |
 | Ortak Claude Code geçmişi | ✅ | ✅ | ✅ |
 | Limitler, geçmiş, token ve ücret | ✅ | ✅ | ✅ |
+| Claude Code, Codex ve Antigravity oturumları | ✅ | ✅ | ✅ |
 | Claude Code / Codex CLI / omp için ağ geçidi | ✅ | ✅ | ✅ |
 | Planlayıcı | ✅ | ✅ | ✅ |
 | 5 saatlik dönemleri önceden başlatma | ✅ | — | ✅ |
 | Claude uygulamasını kapatınca otomatik geçiş | ✅ | — | ✅ |
 | Limit dolunca geç ve devam et (deneysel) | ✅ | — | — |
-| Menü çubuğu paneli, widget, `relay` CLI | ✅ | — | — |
+| `relay` CLI | ✅ | ✅ ¹ | ✅ ¹ |
+| Menü çubuğu paneli, widget | ✅ | — | — |
 
-Ana platform macOS'tur. Windows sürümü henüz gerçek bir makinede denenmedi; geri bildirimler memnuniyetle karşılanır.
+¹ CLI’dan Claude uygulaması hesabı kaydetmek ve geçmek yalnızca macOS’ta çalışır.
+
+Ana platform macOS’tur. Windows sürümü henüz gerçek bir makinede denenmedi, Oturumlar da yalnızca macOS’ta denendi; geri bildirimler memnuniyetle karşılanır.
 
 **Kaynak kullanımı:** menü çubuğunda boşta beklerken Relay, tüm süreçleriyle birlikte %1 CPU ve 250 MB bellek sınırının altında tutulur ve Anahtar Zinciri izni sormaz ([nasıl ölçüldüğü](docs/development.md#resource-use)).
 
 ## Gizlilik ve güvenlik
 
 - **Yalnızca yerel.** Relay'in hesabı, sunucusu ve **telemetrisi ya da analitiği yoktur**. Verileri `~/Library/Application Support/Relay` (macOS) ya da `~/.config/Relay` (Linux) içindedir.
-- **Konuştuğu yerler:** hesaplarının zaten kullandığı servisler — `claude.ai`, `api.anthropic.com` (kullanım ve profil), `chatgpt.com` / `api.openai.com` (Codex), `cloudcode-pa.googleapis.com` (Antigravity) —, kendi güncellemeleri için `api.github.com` ve sürümü sabit, SHA-256'sı denetlenen yardımcı aracı (CLIProxyAPI) bir Antigravity hesabı için ilk gerektiğinde ve bir güncelleme yeni bir sürüm sabitlediğinde indirmek için `github.com`.
+- **Konuştuğu yerler:** hesaplarının zaten kullandığı servisler — `claude.ai`, `api.anthropic.com` (kullanım ve profil), `chatgpt.com` / `api.openai.com` (Codex), `cloudcode-pa.googleapis.com` (Antigravity) —, kendi güncellemeleri için `api.github.com` ve sürümü sabit, SHA-256'sı denetlenen yardımcı aracı (CLIProxyAPI) bir Antigravity hesabı için ilk gerektiğinde ve bir güncelleme yeni bir sürüm sabitlediğinde indirmek için `github.com`. Yalnızca sen kurarsan: ntfy sunucun ya da webhook’un, taşma anahtarlarının sağlayıcıları ve Copilot, Cursor ve Gemini CLI limitleri için GitHub, Cursor ya da Google.
+- **Oturumlar** her üreticinin kendi komut satırı aracını, o araçta zaten olan girişle başlatır; Claude’da bu, seçtiğin hesabın girişidir. Telefon erişimi sen açana kadar kapalıdır ve Relay telefonlar için yalnızca bu bilgisayarda dinler.
 - **Kimlik bilgileri** arayüze hiç ulaşmaz. Kayıtlı Claude uygulaması girişleri macOS Anahtar Zinciri'nde (Linux'ta Secret Service ya da KWallet) tutulan bir anahtarla şifrelenir. Ağ geçidi anahtarını içeren dosyalar yalnızca senin okuyabileceğin şekilde yazılır.
 - **Claude uygulamasının dosyaları** yalnızca uygulama kapalıyken, şifreli bir yedek ve yazma günlüğünden sonra değiştirilir.
 - **Sağlamlaştırılmış uygulama:** sürümlerde geliştirici araçları yok, uygulamaya yalnızca Relay'in kendi sayfaları erişebilir ve sıkı bir içerik güvenliği politikası.
@@ -180,7 +201,7 @@ Relay resmi değil ve yaptığı işlerin bir kısmı, Anthropic'in üçüncü t
 
 - **Anthropic'in koşulları ne diyor?** [Claude Code yasal ve uyum sayfası](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use), abonelik oturumlarının (Free, Pro, Max, Ultra) Claude Code'un ve Anthropic'in kendi uygulamalarının olağan kullanımı için olduğunu; üçüncü taraf araçların bu oturumları saklamaması, yönlendirmemesi ve aracılık etmemesi gerektiğini; duyurulan limitlerin olağan, bireysel kullanıma göre olduğunu söyler. Anthropic bunu haber vermeden uygulayabileceğini belirtir.
 - **Anthropic'in Kullanım Politikası (12 Kasım 2026'dan beri geçerli).** [Kullanım Politikası](https://www.anthropic.com/legal/aup) şunu yasaklar: "Resell, proxy, or otherwise provide access to Claude through unauthorized means, including services that route requests through consumer subscriptions or misrepresent the product or client being used." (Claude'u yeniden satmak, proxy'lemek ya da izinsiz yollarla erişime açmak; buna istekleri tüketici abonelikleri üzerinden yönlendiren veya kullanılan ürünü ya da istemciyi farklı gösteren hizmetler de dahildir.) Relay'in iki özelliği bu maddeye girer: Claude abonelik hesaplarıyla ağ geçidi istekleri tüketici abonelikleri üzerinden yönlendirir; ağ geçidine bağlı omp ise isteklerini Claude Code olarak gönderir. Relay bu maddeyi gösterir ve ikisinden biri açılmadan önce onayını ister; `relay` CLI'ı `--yes` ister.
-- **Relay ne yapıyor?** Relay, Claude uygulamasını hesaplar arasında geçirebilmek ve limitleri okuyabilmek için hesaplarının oturumlarını bilgisayarında, şifreli olarak saklar. Ağ geçidi bir adım daha ileri gider: Claude Code isteklerini bu oturumlarla hesaplarına gönderir; omp bağlıysa omp'nin istekleri de Claude'a Claude Code'unkilerle aynı biçimde ulaşır.
+- **Relay ne yapıyor?** Relay, Claude uygulamasını hesaplar arasında geçirebilmek ve limitleri okuyabilmek için hesaplarının oturumlarını bilgisayarında, şifreli olarak saklar. Ağ geçidi bir adım daha ileri gider: Claude Code isteklerini bu oturumlarla hesaplarına gönderir; omp bağlıysa omp'nin istekleri de Claude'a Claude Code'unkilerle aynı biçimde ulaşır. Oturumlar üreticilerin kendi komut satırı araçlarını başlatır; Relay onlar için kendisi hiçbir model isteği göndermez.
 - **Ne olabilir?** Anthropic bu istekleri engelleyebilir ya da bunları kullanan bir hesabı kısıtlayabilir veya askıya alabilir. Relay bunu önleyemez; riski sen üstlenirsin (bkz. [lisans](LICENSE)).
 - **Risk nerede?** Claude uygulamasını geçirmek ve limitleri okumak olağan kullanıma en yakın kısımdır. Ağ geçidi bundan daha uzaktır; omp'yi bir Claude hesabıyla kullanmak ise en uzağıdır. Ağ geçidi sen açana kadar kapalıdır; bu riski almak istemiyorsan kapalı bırak.
 - **İş hesapları.** Team veya Enterprise koltukları şirketinin Anthropic ile yaptığı sözleşmeye de tabidir. Eklemeden önce yöneticine sor ve yalnızca sana ait hesapları kullan.
