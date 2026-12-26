@@ -1,7 +1,8 @@
 name: CLI release
 # A `cli-v<version>` tag builds the Rust `relay` CLI for every platform, publishes the npm
 # packages (each platform package, then the @ahmetcankacar/relay shim that installs the right one)
-# and attaches the archives to the GitHub release of that tag.
+# and attaches the archives to the GitHub release of that tag. Push it right after the app's
+# release, not before: the CLI does not change the account list of an older Relay.
 on:
   push:
     tags: ["cli-v*"]
@@ -58,6 +59,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # npm takes this job's identity in place of a token for a package that names this workflow as
+      # its trusted publisher (`npm trust github`). A package must exist for that, so the first
+      # version of each goes out with NPM_TOKEN. npm means to end publishing with such tokens on
+      # 28 February 2027.
+      id-token: write
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -94,6 +100,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           prerelease=$(case "$GITHUB_REF_NAME" in *-*) echo --prerelease ;; esac)
+          # Never the repository's latest release: Relay's updater and the site's download links
+          # read that one, and it must stay the app's.
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" $prerelease --title "Relay CLI ${GITHUB_REF_NAME#cli-v}" --notes "Prebuilt \`relay\` binaries. Install with \`npm i -g @ahmetcankacar/relay\`, or unpack the archive for your platform."
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" $prerelease --latest=false --title "Relay CLI ${GITHUB_REF_NAME#cli-v}" --notes "Prebuilt \`relay\` binaries. Install with \`npm i -g @ahmetcankacar/relay\`, or unpack the archive for your platform."
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/relay-*.tar.gz dist/relay-*.zip

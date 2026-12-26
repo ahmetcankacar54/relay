@@ -42,7 +42,7 @@ use crate::i18n::{T, pick_lang};
 use crate::io::{CliError, CliIo, exit};
 
 /// The CLI's own version; tests keep it equal to cli/package.json's.
-pub const CLI_VERSION: &str = "0.2.0";
+pub const CLI_VERSION: &str = "0.3.0";
 
 /// What a command is called with; it opens its own context with the needs it has.
 pub struct CommandRun<'a> {
