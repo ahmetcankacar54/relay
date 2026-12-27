@@ -1,0 +1,860 @@
+//! Agents that give each other work, over scripted agents: `call <tool> <json>` in a message makes
+//! the agent that runs it call one of Relay's own tools.
+
+#[path = "support/rights.rs"]
+mod rights;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use relay_agents::calls;
+use relay_agents::engine::{Engine, MAX_RUNNING, MAX_RUNNING_SUBS, NewThread, Policy};
+use relay_agents::model::{
+    AccessMode, Agent, Caller, Capabilities, Item, ItemKind, ItemStatus, Model, Thread, ThreadState,
+};
+use relay_agents::provider::{
+    AccountInfo, Accounts, OpenAccount, Provider, Sink, Stop, TurnEnd, TurnRequest,
+};
+use relay_agents::providers::fake::FakeProvider;
+use relay_agents::store::Store;
+use relay_core::process_lock::LockBy;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const PHONE: &str = "phone-1";
+
+/// The scripted agent, which keeps what each of its turns was offered and allowed.
+struct Agent1 {
+    fake: FakeProvider,
+    agent: Agent,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    thread: String,
+    access: AccessMode,
+    folder: PathBuf,
+    /// The folder of its calls, and what it was offered there.
+    calls: Option<PathBuf>,
+    offer: Option<calls::Offer>,
+}
+
+impl Provider for Agent1 {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            accounts: self.agent == Agent::Claude,
+            ..self.fake.capabilities()
+        }
+    }
+    fn models(&self, account_id: Option<&str>) -> Vec<Model> {
+        self.fake.models(account_id)
+    }
+    fn run_turn(&self, request: &TurnRequest, sink: &dyn Sink, stop: &Stop) -> TurnEnd {
+        self.seen.lock().unwrap().push(Seen {
+            thread: request.thread.id.clone(),
+            access: request.options.access,
+            folder: request.folder.clone(),
+            calls: request.agents.as_ref().map(|agents| agents.dir.clone()),
+            offer: request
+                .agents
+                .as_ref()
+                .map(|agents| calls::offered(&agents.dir)),
+        });
+        self.fake.run_turn(request, sink, stop)
+    }
+}
+
+/// Two Claude accounts, and the one its app is signed in with.
+#[derive(Default)]
+struct People {
+    in_use: Mutex<Option<String>>,
+    signed_out: Mutex<HashSet<String>>,
+}
+
+impl Accounts for People {
+    fn list(&self, agent: Agent) -> Vec<AccountInfo> {
+        let out = self.signed_out.lock().unwrap();
+        ["alto", "vertex"]
+            .into_iter()
+            .filter(|_| agent == Agent::Claude)
+            .map(|id| AccountInfo {
+                id: id.to_owned(),
+                name: id.to_uppercase(),
+                signed_in: Some(!out.contains(id)),
+            })
+            .collect()
+    }
+    fn open(&self, _agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+        Ok(OpenAccount {
+            name: account_id.to_owned(),
+            profile: PathBuf::from("/nowhere"),
+            guard: Box::new(()),
+        })
+    }
+    fn in_use(&self, _agent: Agent) -> Option<String> {
+        self.in_use.lock().unwrap().clone()
+    }
+}
+
+/// What the owner chose in the settings.
+#[derive(Default)]
+struct Choices {
+    off: AtomicBool,
+    on_phone: Mutex<HashSet<String>>,
+}
+
+struct Chosen(Arc<Choices>);
+
+impl Policy for Chosen {
+    fn delegation(&self) -> bool {
+        !self.0.off.load(Ordering::SeqCst)
+    }
+    fn account_on_phone(&self, account_id: &str) -> bool {
+        self.0.on_phone.lock().unwrap().contains(account_id)
+    }
+    fn full_on_phone(&self, _device_id: &str) -> bool {
+        true
+    }
+}
+
+struct World {
+    tmp: TempDir,
+    engine: Arc<Engine>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    people: Arc<People>,
+    choices: Arc<Choices>,
+    project: String,
+}
+
+impl World {
+    fn new() -> World {
+        World::at(tempfile::tempdir().unwrap())
+    }
+
+    fn at(tmp: TempDir) -> World {
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let agents = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+        let providers: HashMap<Agent, Arc<dyn Provider>> = agents
+            .into_iter()
+            .map(|agent| {
+                let provider: Arc<dyn Provider> = Arc::new(Agent1 {
+                    fake: FakeProvider::for_agent(agent, Duration::ZERO),
+                    agent,
+                    seen: Arc::clone(&seen),
+                });
+                (agent, provider)
+            })
+            .collect();
+        let people = Arc::new(People::default());
+        let choices = Arc::new(Choices::default());
+        let store = Store::open(&tmp.path().join("sessions"), LockBy::Cli).unwrap();
+        let engine = Engine::with_policy_and_accounts(
+            store,
+            providers,
+            Arc::new(Chosen(Arc::clone(&choices))),
+            Arc::clone(&people) as Arc<dyn Accounts>,
+        )
+        .unwrap();
+        engine.set_agents_command(Some(PathBuf::from("/opt/relay")));
+        let mut world = World {
+            engine: rights::allowing(engine),
+            tmp,
+            seen,
+            people,
+            choices,
+            project: String::new(),
+        };
+        world.project = world.add_project("shop");
+        world
+    }
+
+    fn add_project(&self, name: &str) -> String {
+        let folder = self.tmp.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        self.engine.add_project(&folder).unwrap().id
+    }
+
+    fn thread(&self, agent: Agent, account: Option<&str>) -> Thread {
+        self.thread_in(&self.project, agent, account)
+    }
+
+    fn thread_in(&self, project: &str, agent: Agent, account: Option<&str>) -> Thread {
+        self.engine
+            .create_thread(NewThread {
+                project_id: project.to_owned(),
+                agent,
+                account_id: account.map(str::to_owned),
+                account_name: None,
+                native_id: None,
+                title: "Parent".to_owned(),
+                model: None,
+                effort: None,
+                access: AccessMode::Edit,
+            })
+            .unwrap()
+    }
+
+    fn call(&self, caller: &Caller, method: &str, params: Value) -> Value {
+        self.engine
+            .call(caller, method, params)
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"))
+    }
+
+    fn start_as(&self, caller: &Caller, thread: &Thread, access: AccessMode, text: &str) {
+        self.call(
+            caller,
+            "thread.send",
+            json!({ "id": thread.id, "clientMsgId": relay_agents::model::new_id(), "text": text,
+                    "options": { "access": access } }),
+        );
+    }
+
+    fn start(&self, thread: &Thread, text: &str) {
+        self.start_as(&Caller::Desktop, thread, AccessMode::Edit, text);
+    }
+
+    /// Sends `text` and waits for the turn's end.
+    fn run(&self, thread: &Thread, text: &str) -> Thread {
+        self.start(thread, text);
+        self.ended(&thread.id)
+    }
+
+    fn get(&self, id: &str) -> Option<Thread> {
+        self.engine.with_store(|store| store.thread(id)).unwrap()
+    }
+
+    fn until<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(found) = found() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "never came: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn ended(&self, id: &str) -> Thread {
+        self.until("the end of a turn", || {
+            self.get(id).filter(|thread| {
+                matches!(thread.state, ThreadState::Idle | ThreadState::Failed) && thread.turn > 0
+            })
+        })
+    }
+
+    fn subs(&self, parent: &Thread) -> Vec<Thread> {
+        self.engine
+            .with_store(|store| store.sub_threads(&parent.id))
+            .unwrap()
+    }
+
+    fn items(&self, thread: &Thread) -> Vec<Item> {
+        self.engine
+            .with_store(|store| store.items(&thread.id, None, 500))
+            .unwrap()
+    }
+
+    /// The work the thread shows, as its title, whether it went on, how it stands and its answer.
+    fn given(&self, thread: &Thread) -> Vec<(String, bool, ItemStatus, Option<String>)> {
+        self.items(thread)
+            .into_iter()
+            .filter_map(|item| match item.kind {
+                ItemKind::Delegation {
+                    title,
+                    continued,
+                    answer,
+                    ..
+                } => Some((title, continued, item.status, answer)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the agent was told of each of its calls, in order.
+    fn told(&self, thread: &Thread) -> Vec<Value> {
+        self.items(thread)
+            .into_iter()
+            .filter_map(|item| match item.kind {
+                ItemKind::AssistantMessage { text, .. } => {
+                    Some(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn seen_of(&self, thread: &Thread) -> Seen {
+        let seen = self.seen.lock().unwrap();
+        let of_it = seen.iter().rev().find(|seen| seen.thread == thread.id);
+        of_it.expect("a turn of it").clone()
+    }
+}
+
+fn give(to: &str, task: &str) -> String {
+    give_with(to, task, json!({}))
+}
+
+fn give_with(to: &str, task: &str, more: Value) -> String {
+    let mut arguments = json!({ "to": to, "task": task, "title": format!("Work for {to}") });
+    for (key, value) in more.as_object().unwrap() {
+        arguments[key] = value.clone();
+    }
+    format!("call delegate {arguments}")
+}
+
+#[test]
+fn work_is_done_in_a_sub_session_and_its_last_words_come_back() {
+    let world = World::new();
+    let parent = world.thread(Agent::Claude, Some("alto"));
+    let ended = world.run(&parent, &give("codex", "say looking\nsay the cart is done"));
+    assert_eq!(ended.state, ThreadState::Idle);
+
+    let [sub] = &world.subs(&parent)[..] else {
+        panic!("one sub-session");
+    };
+    assert_eq!(sub.parent_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(
+        (sub.agent, sub.title.as_str()),
+        (Agent::Codex, "Work for codex")
+    );
+    assert_eq!((sub.state, sub.turn), (ThreadState::Idle, 1));
+    // The agent that gave the work reads it, not the owner; its own turn is news as ever.
+    assert!(!sub.unread && ended.unread);
+
+    // One item for the work, none for the call, and the answer for the agent.
+    let done = Some("the cart is done".to_owned());
+    assert_eq!(
+        world.given(&parent),
+        [("Work for codex".into(), false, ItemStatus::Completed, done)]
+    );
+    assert!(
+        !world
+            .items(&parent)
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::ToolCall { .. }))
+    );
+    assert_eq!(
+        world.told(&parent),
+        [
+            json!({ "session": sub.id, "agent": "codex", "status": "finished", "answer": "the cart is done" })
+        ]
+    );
+}
+
+#[test]
+fn more_work_goes_on_where_the_agent_worked_before() {
+    let world = World::new();
+    let parent = world.thread(Agent::Claude, Some("alto"));
+    let twice = [
+        give("codex", "say one"),
+        give("antigravity", "say two"),
+        give("codex", "say three"),
+    ];
+    world.run(&parent, &twice.join("\n"));
+    world.run(&parent, &give("codex", "say four"));
+    let subs = world.subs(&parent);
+    assert_eq!(
+        subs.iter()
+            .map(|sub| (sub.agent, sub.turn))
+            .collect::<Vec<_>>(),
+        [(Agent::Codex, 3), (Agent::Antigravity, 1)]
+    );
+    let went_on: Vec<bool> = world.given(&parent).iter().map(|given| given.1).collect();
+    assert_eq!(went_on, [false, false, true, true]);
+
+    // Unrelated work starts anew when the agent says so, and an id names one of its own.
+    world.run(
+        &parent,
+        &give_with("codex", "say five", json!({ "session": "new" })),
+    );
+    world.run(
+        &parent,
+        &give_with("codex", "say six", json!({ "session": subs[0].id })),
+    );
+    let turns: Vec<i64> = world.subs(&parent).iter().map(|sub| sub.turn).collect();
+    assert_eq!(turns, [4, 1, 1]);
+    let other = world.thread(Agent::Codex, None);
+    world.run(
+        &other,
+        &give_with("codex", "say no", json!({ "session": subs[0].id })),
+    );
+    assert_eq!(
+        world.told(&other),
+        [json!("This session gave that sub-session no work.")]
+    );
+    assert!(world.subs(&other).is_empty());
+}
+
+#[test]
+fn work_gets_no_more_access_than_the_turn_that_gives_it() {
+    let world = World::new();
+    for (giver, gets) in [
+        (AccessMode::Read, AccessMode::Read),
+        (AccessMode::Ask, AccessMode::Ask),
+        (AccessMode::Full, AccessMode::Auto),
+    ] {
+        let parent = world.thread(Agent::Codex, None);
+        world.start_as(
+            &Caller::Desktop,
+            &parent,
+            giver,
+            &give("antigravity", "say ok"),
+        );
+        world.ended(&parent.id);
+        let sub = world.subs(&parent).remove(0);
+        assert_eq!(world.seen_of(&sub).access, gets, "{giver:?}");
+        // Only a turn that may read says so of its tool: an agent that plans may still ask.
+        let offer = world.seen_of(&parent).offer.unwrap();
+        assert_eq!(
+            offer.tools[0]["annotations"]["readOnlyHint"],
+            giver == AccessMode::Read
+        );
+    }
+    let parent = world.thread(Agent::Codex, None);
+    world.run(
+        &parent,
+        &give_with("antigravity", "say ok", json!({ "read_only": true })),
+    );
+    assert_eq!(
+        world.seen_of(&world.subs(&parent)[0]).access,
+        AccessMode::Read
+    );
+}
+
+#[test]
+fn claude_works_as_the_account_the_owner_last_used_in_the_project() {
+    let world = World::new();
+    *world.people.in_use.lock().unwrap() = Some("alto".into());
+    let account = |parent: &Thread| {
+        world.run(parent, &give("claude", "say ok"));
+        world
+            .subs(parent)
+            .first()
+            .and_then(|sub| sub.account_id.clone())
+    };
+    let gpt = |project: &str| world.thread_in(project, Agent::Codex, None);
+    // Never used here: the one its app is signed in with.
+    assert_eq!(account(&gpt(&world.project)).as_deref(), Some("alto"));
+    // Used here: that one, and work Claude did in between chooses nothing.
+    let own = world.thread(Agent::Claude, Some("vertex"));
+    world.run(&own, "say hello");
+    assert_eq!(account(&gpt(&world.project)).as_deref(), Some("vertex"));
+    assert_eq!(account(&gpt(&world.project)).as_deref(), Some("vertex"));
+    // A Claude session's own account before both.
+    let alto = world.thread(Agent::Claude, Some("alto"));
+    assert_eq!(account(&alto).as_deref(), Some("alto"));
+
+    // One that is signed out is no choice; with none left Claude is not offered, and says why.
+    world
+        .people
+        .signed_out
+        .lock()
+        .unwrap()
+        .insert("alto".into());
+    let parent = gpt(&world.add_project("other"));
+    assert_eq!(account(&parent), None);
+    let offer = world.seen_of(&parent).offer.unwrap();
+    assert_eq!(
+        offer.tools[0]["inputSchema"]["properties"]["to"]["enum"],
+        json!(["codex", "antigravity"])
+    );
+    assert!(!offer.instructions.to_lowercase().contains("claude"));
+    assert!(
+        offer
+            .instructions
+            .starts_with("Give work to Gemini on this computer")
+    );
+    let said = world.told(&parent)[0].to_string();
+    assert!(said.contains("claude has no signed-in account"), "{said}");
+}
+
+#[test]
+fn turns_that_wait_for_their_work_never_keep_it_from_starting() {
+    let world = World::new();
+    let parents: Vec<Thread> = (0..MAX_RUNNING)
+        .map(|_| world.thread(Agent::Codex, None))
+        .collect();
+    for parent in &parents {
+        world.start(parent, &give("antigravity", "say ok"));
+    }
+    for parent in &parents {
+        world.ended(&parent.id);
+        assert_eq!(world.given(parent)[0].2, ItemStatus::Completed);
+    }
+}
+
+#[test]
+fn stop_ends_the_work_that_runs_and_the_work_that_waits() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    let more = json!({ "session": "new", "background": true });
+    let mut lines: Vec<String> = (0..MAX_RUNNING_SUBS + 2)
+        .map(|_| give_with("antigravity", "wait", more.clone()))
+        .collect();
+    lines.push("wait".into());
+    world.start(&parent, &lines.join("\n"));
+    let states =
+        || -> Vec<ThreadState> { world.subs(&parent).iter().map(|sub| sub.state).collect() };
+    world.until("the last one waits", || {
+        (states()
+            .iter()
+            .filter(|state| **state == ThreadState::Queued)
+            .count()
+            == 2)
+            .then_some(())
+    });
+    assert_eq!(world.told(&parent)[0]["status"], "working");
+    assert_eq!(
+        world.told(&parent).last().unwrap()["status"],
+        "waiting for its turn to start"
+    );
+
+    world.engine.stop(&parent.id).unwrap();
+    world.until("all of it stops", || {
+        states()
+            .iter()
+            .all(|state| *state == ThreadState::Idle)
+            .then_some(())
+    });
+    world.ended(&parent.id);
+    let given = world.given(&parent);
+    assert_eq!(given.len(), MAX_RUNNING_SUBS + 2);
+    assert!(
+        given.iter().all(|given| given.2 == ItemStatus::Cancelled),
+        "{given:?}"
+    );
+    // The two that waited never ran, and never will.
+    let turns: i64 = world.subs(&parent).iter().map(|sub| sub.turn).sum();
+    assert_eq!(turns, MAX_RUNNING_SUBS as i64);
+    for sub in world.subs(&parent) {
+        assert!(
+            world
+                .engine
+                .with_store(|store| store.queued(&sub.id))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn work_in_the_background_is_asked_for_later() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(
+        &parent,
+        &give_with("antigravity", "say ready", json!({ "background": true })),
+    );
+    let sub = world.subs(&parent).remove(0);
+    world.ended(&sub.id);
+    // It ended after the turn that gave it, whose item says so all the same.
+    assert_eq!(world.given(&parent)[0].2, ItemStatus::Completed);
+    let ask = json!({ "session": sub.id });
+    world.run(&parent, &format!("call delegate_result {ask}"));
+    assert_eq!(world.told(&parent)[1]["answer"], "ready");
+    // One that goes on is waited for only as long as the agent says.
+    let more = json!({ "background": true });
+    let ask = json!({ "session": sub.id, "wait_seconds": 0 });
+    let lines = [
+        give_with("antigravity", "wait", more),
+        format!("call delegate_result {ask}"),
+    ];
+    world.run(&parent, &lines.join("\n"));
+    assert_eq!(world.told(&parent).last().unwrap()["status"], "working");
+}
+
+#[test]
+fn a_failure_is_told_and_a_sub_session_gives_no_work_on() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, &give("antigravity", "fail usage-limit"));
+    assert_eq!(world.told(&parent)[0]["status"], "failed");
+    assert_eq!(world.told(&parent)[0]["error"], "Usage limit reached");
+    assert_eq!(world.given(&parent)[0].2, ItemStatus::Failed);
+
+    world.run(&parent, &give("antigravity", &give("codex", "say no")));
+    let sub = world.subs(&parent).remove(0);
+    assert!(world.seen_of(&sub).offer.is_none());
+    assert_eq!(world.told(&parent)[1]["status"], "failed");
+    assert!(world.subs(&sub).is_empty());
+}
+
+#[test]
+fn the_host_looks_for_the_agents_before_a_turn_starts_whoever_starts_it() {
+    let world = World::new();
+    let looks = Arc::new(Mutex::new(0));
+    world.engine.set_look_for_agents({
+        let looks = Arc::clone(&looks);
+        Arc::new(move || *looks.lock().unwrap() += 1)
+    });
+    let since = |before: usize| *looks.lock().unwrap() - before;
+    world.call(
+        &Caller::Desktop,
+        "project.phone",
+        json!({ "id": world.project, "on": true }),
+    );
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, "say hello");
+    assert_eq!(since(0), 1);
+    // From a phone, and for work an agent gives.
+    let phone = Caller::Device { id: PHONE.into() };
+    world.start_as(
+        &phone,
+        &parent,
+        AccessMode::Edit,
+        &give("antigravity", "say ok"),
+    );
+    world.ended(&parent.id);
+    assert_eq!(since(1), 2);
+    world.call(&Caller::Desktop, "state.get", json!({}));
+    assert_eq!(since(3), 0);
+}
+
+#[test]
+fn nothing_is_offered_while_the_owner_has_it_turned_off() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, "say hello");
+    assert!(world.seen_of(&parent).offer.is_some());
+    world.choices.off.store(true, Ordering::SeqCst);
+    world.run(&parent, "say hello");
+    assert!(world.seen_of(&parent).offer.is_none());
+}
+
+#[test]
+fn a_session_takes_its_sub_sessions_with_it() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, &give("antigravity", "say ok"));
+    let update = |patch: Value| {
+        let mut params = json!({ "id": parent.id });
+        for (key, value) in patch.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        world.call(&Caller::Desktop, "thread.update", params);
+        world.subs(&parent).remove(0)
+    };
+    assert!(update(json!({ "archived": true })).archived);
+    assert!(!update(json!({ "archived": false })).archived);
+    assert!(update(json!({ "notForPhones": true })).not_for_phones);
+    // One made later is kept from phones too.
+    world.run(&parent, &give("codex", "say ok"));
+    assert!(world.subs(&parent)[1].not_for_phones);
+
+    // Removed with it, also while they work.
+    world.start(&parent, &give("antigravity", "wait"));
+    let sub = world.subs(&parent).remove(0);
+    world.until("it works", || {
+        (world.get(&sub.id)?.state == ThreadState::Running).then_some(())
+    });
+    world.call(
+        &Caller::Desktop,
+        "thread.remove",
+        json!({ "id": parent.id }),
+    );
+    assert!(world.get(&parent.id).is_none() && world.get(&sub.id).is_none());
+    assert!(world.subs(&parent).is_empty());
+}
+
+#[test]
+fn a_removed_sub_session_leaves_its_work_stopped() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.start(&parent, &give("antigravity", "wait"));
+    let sub = world.until("the sub-session", || world.subs(&parent).pop());
+    world.until("it works", || {
+        (world.get(&sub.id)?.state == ThreadState::Running).then_some(())
+    });
+    world.engine.remove_thread(&sub.id).unwrap();
+    world.ended(&parent.id);
+    assert_eq!(world.given(&parent)[0].2, ItemStatus::Cancelled);
+    assert_eq!(world.told(&parent)[0]["status"], "stopped");
+}
+
+#[test]
+fn a_phones_turn_gives_work_only_where_the_phone_could_start_a_session() {
+    let world = World::new();
+    let phone = Caller::Device { id: PHONE.into() };
+    *world.people.in_use.lock().unwrap() = Some("alto".into());
+    let desktop = &Caller::Desktop;
+    world.call(
+        desktop,
+        "project.phone",
+        json!({ "id": world.project, "on": true }),
+    );
+    let parent = world.thread(Agent::Codex, None);
+    world.start_as(&phone, &parent, AccessMode::Edit, &give("claude", "say ok"));
+    world.ended(&parent.id);
+    assert!(world.subs(&parent).is_empty());
+
+    world.choices.on_phone.lock().unwrap().insert("alto".into());
+    world.start_as(&phone, &parent, AccessMode::Edit, &give("claude", "say ok"));
+    world.ended(&parent.id);
+    let sub = world.subs(&parent).remove(0);
+    assert_eq!(sub.account_id.as_deref(), Some("alto"));
+    let message = world.engine.with_store(|store| store.last_started(&sub.id));
+    assert_eq!(message.unwrap().unwrap().device.as_deref(), Some(PHONE));
+    let state = world.call(&phone, "state.get", json!({}));
+    assert_eq!(state["threads"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn work_that_waited_when_relay_quit_does_not_start_when_it_opens_again() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    let more = json!({ "session": "new", "background": true });
+    let mut lines: Vec<String> = (0..=MAX_RUNNING_SUBS)
+        .map(|_| give_with("antigravity", "wait", more.clone()))
+        .collect();
+    lines.push("wait".into());
+    world.start(&parent, &lines.join("\n"));
+    world.until("one waits", || {
+        let subs = world.subs(&parent);
+        let last = subs.get(MAX_RUNNING_SUBS)?;
+        (last.state == ThreadState::Queued).then_some(())
+    });
+    world.engine.shutdown();
+    let World { tmp, engine, .. } = world;
+    drop(engine);
+    let world = World::at(tmp);
+    let given = world.given(&parent);
+    assert_eq!(given.len(), MAX_RUNNING_SUBS + 1);
+    assert!(given.iter().all(|given| given.2 == ItemStatus::Cancelled));
+    let last = world.subs(&parent).pop().unwrap();
+    let queued = world.engine.with_store(|store| store.queued(&last.id));
+    assert!(queued.unwrap().is_empty());
+}
+
+#[test]
+fn a_folder_of_calls_the_system_cleaned_away_is_made_again() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, &give("antigravity", "say one"));
+    let folder = world.seen_of(&parent).calls.unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    world.run(&parent, &give("antigravity", "say two"));
+    assert_eq!(world.told(&parent)[1]["answer"], "two");
+    assert_ne!(world.seen_of(&parent).calls.unwrap(), folder);
+}
+
+#[test]
+fn work_cut_short_by_a_quit_is_stopped_and_can_go_on_after_it() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, &give("antigravity", "say one"));
+    world.start(&parent, &give("antigravity", "wait"));
+    world.until("it works", || {
+        (world.subs(&parent)[0].state == ThreadState::Running).then_some(())
+    });
+    // As in a crash: nothing is said goodbye to.
+    let World { tmp, engine, .. } = world;
+    drop(engine);
+    let world = World::at(tmp);
+    let statuses: Vec<ItemStatus> = world.given(&parent).iter().map(|given| given.2).collect();
+    assert_eq!(statuses, [ItemStatus::Completed, ItemStatus::Cancelled]);
+    world.run(&parent, &give("antigravity", "say two"));
+    assert_eq!(world.subs(&parent).len(), 1);
+    assert!(world.given(&parent)[2].1);
+}
+
+fn git(folder: &std::path::Path, arguments: &[&str]) {
+    let settings = [
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    let done = std::process::Command::new("git")
+        .current_dir(folder)
+        .args(settings)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "git {arguments:?}: {done:?}");
+}
+
+#[test]
+fn work_is_done_in_the_working_copy_of_the_session_that_gives_it() {
+    let world = World::new();
+    let folder = world.tmp.path().join("shop");
+    git(&folder, &["init", "-q", "-b", "main"]);
+    std::fs::write(folder.join("cart.txt"), "cart\n").unwrap();
+    git(&folder, &["add", "."]);
+    git(&folder, &["commit", "-q", "-m", "first"]);
+    world
+        .engine
+        .set_worktree_folder(world.tmp.path().join("copies"));
+    let desktop = &Caller::Desktop;
+    let base = world.call(
+        desktop,
+        "worktree.base",
+        json!({ "projectId": world.project }),
+    );
+    let made = world.call(
+        desktop,
+        "thread.create",
+        json!({ "projectId": world.project, "agent": "codex", "access": "edit",
+                "worktree": { "base": base["base"]["commit"], "name": "cart" } }),
+    );
+    let parent: Thread = serde_json::from_value(made["thread"].clone()).unwrap();
+    let copy = std::fs::canonicalize(&parent.worktree.as_ref().unwrap().path).unwrap();
+    world.run(&parent, &give("antigravity", "say ok"));
+    let sub = world.subs(&parent).remove(0);
+    assert_eq!(world.seen_of(&sub).folder, copy);
+    // What Changes shows of it is the copy too.
+    std::fs::write(copy.join("cart.txt"), "changed\n").unwrap();
+    let changes = world.call(desktop, "changes.get", json!({ "threadId": sub.id }));
+    assert_eq!(changes["files"][0]["path"], "cart.txt");
+
+    // While the sub-session may write there nothing takes the copy away or commits it.
+    let seen = world.call(
+        desktop,
+        "worktree.inspect",
+        json!({ "threadId": parent.id }),
+    );
+    world.call(
+        desktop,
+        "thread.send",
+        json!({ "id": sub.id, "clientMsgId": "own", "text": "wait" }),
+    );
+    let refused = |method: &str, params: Value| {
+        let error = world.engine.call(desktop, method, params).unwrap_err();
+        serde_json::to_value(error.code).unwrap()
+    };
+    let remove = json!({ "threadId": parent.id, "fingerprint": seen["worktree"]["fingerprint"] });
+    assert_eq!(refused("worktree.remove", remove.clone()), "busy");
+    assert_eq!(
+        refused("commit.preview", json!({ "threadId": parent.id })),
+        "busy"
+    );
+    assert_eq!(
+        refused(
+            "restore.preview",
+            json!({ "threadId": parent.id, "turn": 1 })
+        ),
+        "busy"
+    );
+    // The project's own folder is nothing to it.
+    let beside = world.thread(Agent::Codex, None);
+    world.call(desktop, "commit.preview", json!({ "threadId": beside.id }));
+
+    world.engine.stop(&sub.id).unwrap();
+    world.ended(&sub.id);
+    world.call(desktop, "worktree.remove", remove);
+    // Without the copy it has nowhere to work.
+    world.call(
+        desktop,
+        "thread.send",
+        json!({ "id": sub.id, "clientMsgId": "late", "text": "say hello" }),
+    );
+    let failed = world.until("the refusal", || {
+        world.get(&sub.id).filter(|sub| sub.error.is_some())
+    });
+    assert!(failed.error.unwrap().text.contains("working copy"));
+}

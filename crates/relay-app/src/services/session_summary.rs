@@ -60,12 +60,15 @@ enum Count {
     None,
 }
 
+/// A sub-session counts only while it waits for the owner: the rest of it is part of the session
+/// that gave it its work.
 fn count_of(thread: &Thread) -> Count {
     if thread.archived {
         return Count::None;
     }
     match thread.state {
         ThreadState::WaitingApproval | ThreadState::WaitingInput => Count::Waiting,
+        _ if thread.parent_id.is_some() => Count::None,
         ThreadState::Failed => Count::Stuck,
         ThreadState::Running | ThreadState::Queued => Count::Running,
         ThreadState::Idle | ThreadState::Interrupted if thread.unread => Count::Unread,
@@ -260,6 +263,7 @@ mod tests {
             continue_at: None,
             worktree: None,
             restore: None,
+            parent_id: None,
         }
     }
 
@@ -319,6 +323,37 @@ mod tests {
         );
         assert_eq!(summary.rows.len(), 3);
         assert_eq!(summary.more, 0);
+    }
+
+    #[test]
+    fn a_sub_session_counts_only_while_it_waits_for_the_owner() {
+        let threads = [
+            ThreadState::WaitingApproval,
+            ThreadState::Failed,
+            ThreadState::Running,
+            ThreadState::Queued,
+            ThreadState::Idle,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, state)| {
+            with(thread(&format!("t{n}"), state, 1), |t| {
+                t.parent_id = Some("parent".to_owned());
+                t.unread = true;
+            })
+        })
+        .collect::<Vec<_>>();
+        let summary = summarize(&[], &threads);
+        assert_eq!(
+            (
+                summary.waiting,
+                summary.stuck,
+                summary.unread,
+                summary.running
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(summary.rows.len(), 1);
     }
 
     #[test]

@@ -43,6 +43,11 @@ pub trait Accounts: Send + Sync {
     fn limits(&self, _agent: Agent, _account_id: Option<&str>) -> Option<Limits> {
         None
     }
+    /// The account of [`Accounts::list`] that `agent`'s own app is signed in with now, for work
+    /// where the owner chose none. Never a work account: that is only used where the owner does.
+    fn in_use(&self, _agent: Agent) -> Option<String> {
+        None
+    }
 }
 
 /// Default [`Accounts`] implementation: no accounts exist and opening always fails.
@@ -84,6 +89,39 @@ pub struct TurnRequest {
     /// What the provider asked to keep with the thread's native session
     /// ([`ProviderEvent::NativeRecord`]), as it was when the turn started.
     pub native_record: Option<String>,
+    /// The tool server through which the turn's agent gives work to other agents; none for a
+    /// sub-session, and while the owner has that turned off.
+    pub agents: Option<AgentsServer>,
+}
+
+/// How an agent's CLI runs the tool server of [`crate::calls`], over stdin and stdout. Its tools
+/// need no permission: what they start is held to the turn's own access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentsServer {
+    /// The `relay` executable.
+    pub command: PathBuf,
+    /// The thread's folder of calls.
+    pub dir: PathBuf,
+}
+
+impl AgentsServer {
+    /// The longest one call takes to be answered, with room to spare: a CLI must not give up on
+    /// one before.
+    pub const CALL_LIMIT: Duration = Duration::from_secs(3600);
+
+    pub fn args(&self) -> [&'static str; 1] {
+        [crate::calls::COMMAND]
+    }
+
+    pub fn env(&self) -> [(&'static str, String); 2] {
+        [
+            (
+                crate::calls::DIR_ENV,
+                self.dir.to_string_lossy().into_owned(),
+            ),
+            (crate::calls::HOST_PID_ENV, std::process::id().to_string()),
+        ]
+    }
 }
 
 /// The owner's answer to an approval.

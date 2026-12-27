@@ -31,6 +31,10 @@ pub trait Tools: Send + Sync {
         let _ = cancel;
         self.call(name, arguments)
     }
+    /// When to use the tools, for the client to tell its model.
+    fn instructions(&self) -> Option<String> {
+        None
+    }
     /// The client went away: stop whatever is still running.
     fn shutdown(&self) {}
 }
@@ -80,14 +84,15 @@ fn answer(message: &Value, tools: &dyn Tools, cancel: Arc<AtomicBool>) -> Option
             let version = asked
                 .filter(|v| KNOWN_PROTOCOLS.contains(v))
                 .unwrap_or(PROTOCOL);
-            result(
-                id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "relay", "version": CLI_VERSION },
-                }),
-            )
+            let mut hello = json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "relay", "version": CLI_VERSION },
+            });
+            if let Some(instructions) = tools.instructions() {
+                hello["instructions"] = json!(instructions);
+            }
+            result(id, hello)
         }
         "ping" => result(id, json!({})),
         "tools/list" => result(id, json!({ "tools": tools.list() })),

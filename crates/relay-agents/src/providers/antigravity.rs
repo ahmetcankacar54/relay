@@ -27,8 +27,9 @@ use crate::model::{
     Model, ModelVariant, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    ApprovalAnswer, CapabilitiesChanged, ExternalMessage, ExternalSession, LimitsChanged, Provider,
-    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    AgentsServer, ApprovalAnswer, CapabilitiesChanged, ExternalMessage, ExternalSession,
+    LimitsChanged, Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnFile,
+    TurnRequest,
 };
 use crate::providers::agy_usage::UsageReader;
 pub use crate::providers::agy_usage::{USAGE_EVERY, USAGE_WAIT};
@@ -793,7 +794,7 @@ impl Provider for AntigravityProvider {
                 let params = json!({
                     "sessionId": want,
                     "cwd": folder,
-                    "mcpServers": [],
+                    "mcpServers": tool_servers(request),
                 });
                 let use_load_directly = !handshake.can_resume_session && handshake.can_load_session;
                 let primary_method = if use_load_directly {
@@ -861,7 +862,7 @@ impl Provider for AntigravityProvider {
             (None, _) => {
                 let params = json!({
                     "cwd": folder,
-                    "mcpServers": [],
+                    "mcpServers": tool_servers(request),
                 });
                 let mut mode_seen: Option<String> = None;
                 let result = match call_while_draining(
@@ -2157,8 +2158,7 @@ impl TurnState {
         self.close_text_items(sink);
 
         let key = format!("tool:{call_id}");
-        let tool = map_tool_kind(update["kind"].as_str());
-        let title = extract_tool_title(update);
+        let (tool, title) = tool_of(update);
         let raw_input = update.get("rawInput").cloned().unwrap_or(Value::Null);
         let input = short_raw_input(&raw_input);
         let locations = update.get("locations").cloned().unwrap_or(Value::Null);
@@ -2216,7 +2216,7 @@ impl TurnState {
             .entry(call_id.to_owned())
             .or_insert_with(|| ToolCallState {
                 key: format!("tool:{call_id}"),
-                tool: map_tool_kind(update["kind"].as_str()),
+                tool: ToolKind::Other,
                 title: extract_tool_title(update),
                 input: None,
                 output: None,
@@ -2227,11 +2227,12 @@ impl TurnState {
                 locations: Value::Null,
             });
 
-        if let Some(kind_str) = update["kind"].as_str().filter(|s| !s.is_empty()) {
-            entry.tool = map_tool_kind(Some(kind_str));
+        let (tool, title) = tool_of(update);
+        if update["kind"].as_str().is_some_and(|s| !s.is_empty()) {
+            entry.tool = tool;
         }
-        if let Some(title) = update["title"].as_str().filter(|s| !s.is_empty()) {
-            entry.title = title.to_owned();
+        if update["title"].as_str().is_some_and(|s| !s.is_empty()) {
+            entry.title = title;
         }
         if let Some(raw_input) = update.get("rawInput").filter(|v| !v.is_null()) {
             entry.raw_input = raw_input.clone();
@@ -2371,9 +2372,22 @@ impl TurnState {
             return;
         }
 
+        let call = &params["toolCall"];
+        // Relay's own tools need no permission: what they start is held to this turn's access.
+        if mcp_tool(call).is_some_and(|(server, _)| server == crate::calls::SERVER)
+            && let Some(allow) = options
+                .iter()
+                .find(|option| option.choice == ApprovalChoice::AllowOnce)
+        {
+            let _ = rpc.respond(
+                id,
+                json!({ "outcome": { "outcome": "selected", "optionId": allow.id } }),
+            );
+            return;
+        }
+
         self.close_text_items(sink);
 
-        let call = &params["toolCall"];
         let remembered = call["toolCallId"]
             .as_str()
             .and_then(|cid| self.tool_calls.get(cid));
@@ -2440,6 +2454,24 @@ impl TurnState {
     }
 }
 
+/// The tool servers a session is opened with: the one that lets its agent give work to others.
+fn tool_servers(request: &TurnRequest) -> Vec<Value> {
+    let server = |agents: &AgentsServer| {
+        let env: Vec<Value> = agents
+            .env()
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        json!({
+            "name": crate::calls::SERVER,
+            "command": agents.command.to_string_lossy(),
+            "args": agents.args(),
+            "env": env,
+        })
+    };
+    request.agents.iter().map(server).collect()
+}
+
 fn extract_chunk_text(update: &Value) -> Option<&str> {
     let content = &update["content"];
     if let Some(kind) = content.get("type").and_then(Value::as_str)
@@ -2472,6 +2504,25 @@ fn map_tool_status(status: Option<&str>) -> Option<ItemStatus> {
         "failed" => Some(ItemStatus::Failed),
         "cancelled" | "canceled" => Some(ItemStatus::Cancelled),
         _ => None,
+    }
+}
+
+/// The server and the tool of a call that goes to a tool server, which Antigravity makes through
+/// one tool of its own.
+fn mcp_tool(call: &Value) -> Option<(&str, &str)> {
+    let input = &call["rawInput"];
+    (call["name"] == "call_mcp_tool")
+        .then(|| Some((input["ServerName"].as_str()?, input["ToolName"].as_str()?)))?
+}
+
+/// What kind of tool a call is, and its title: `server.tool` for one of a tool server.
+fn tool_of(update: &Value) -> (ToolKind, String) {
+    match mcp_tool(update) {
+        Some((server, tool)) => (ToolKind::Mcp, format!("{server}.{tool}")),
+        None => (
+            map_tool_kind(update["kind"].as_str()),
+            extract_tool_title(update),
+        ),
     }
 }
 

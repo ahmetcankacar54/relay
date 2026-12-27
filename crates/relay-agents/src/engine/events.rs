@@ -8,6 +8,7 @@ use crate::model::{
 use crate::provider::{ApprovalAnswer, ProviderEvent, Reply};
 
 use super::coalesce::CoalesceState;
+use super::delegation::is_own_call;
 use super::subscriptions::{Audience, json_weight};
 use super::turns::{ActiveTurn, TurnLaunch, active_thread_state, spawn_turn};
 use super::{APPROVAL_EMPTY_TEXT, APPROVAL_NOT_SHOWN_TEXT, Core, Engine, LIVE_ITEMS_TEXT};
@@ -352,6 +353,9 @@ impl Engine {
         kind: ItemKind,
         launches: &mut Vec<TurnLaunch>,
     ) {
+        if is_own_call(&kind) {
+            return;
+        }
         let turn = core.running[thread_id].turn;
         let kind = cap_item_kind(kind);
         let item = match core.store.as_ref().unwrap().append_item(

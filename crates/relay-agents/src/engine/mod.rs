@@ -10,6 +10,8 @@ mod coalesce;
 mod commands;
 mod commit;
 mod continuation;
+mod delegation;
+mod desk;
 mod events;
 mod external;
 mod limits;
@@ -75,6 +77,8 @@ pub(crate) use external::ImportRequest;
 use activity::ActivityHub;
 use coalesce::timer_loop;
 use commands::CommandsBook;
+use delegation::Given;
+use desk::Desk;
 use external::Listings;
 use limits::{LimitsBook, LimitsWake};
 use phone::PhoneThread;
@@ -82,8 +86,11 @@ use subscriptions::{ReplayEntry, SubscriberEntry};
 use threads::CachedModels;
 use turns::ActiveTurn;
 
-/// Maximum number of turns that may run at the same time across all threads.
+/// Maximum number of turns that may run at the same time across all threads but sub-sessions.
 pub const MAX_RUNNING: usize = 4;
+/// The same for the sub-sessions together. Counted apart, so that turns which wait for work they
+/// gave never keep it from starting.
+pub const MAX_RUNNING_SUBS: usize = 4;
 /// Maximum number of messages one thread may hold waiting; a send beyond it is refused.
 pub const MAX_QUEUED_PER_THREAD: usize = 50;
 /// How long the engine waits for a stopped provider turn to return before ending it itself.
@@ -168,6 +175,10 @@ pub trait Policy: Send + Sync {
     fn default_access(&self) -> Option<AccessMode> {
         None
     }
+    /// Whether a session's agent may give work to the other agents.
+    fn delegation(&self) -> bool {
+        false
+    }
 }
 
 /// Whether a paired device may still act: asked at the moment each of its calls is carried out,
@@ -238,6 +249,8 @@ pub struct ThreadPatch {
 /// commands, and who asked for its run.
 pub(super) struct Waiting {
     pub(super) thread_id: String,
+    /// It is a sub-session, and waits for a slot of theirs ([`MAX_RUNNING_SUBS`]).
+    pub(super) sub: bool,
     /// Who asked for the run (`thread.resume`, a send, a continuation): their rights are asked
     /// again when it would start. `None`: nobody in particular (the thread's queue going on after
     /// a completed turn).
@@ -389,6 +402,12 @@ struct Core {
     /// By thread, how many of its restore points are being made now ([`restore`]): it cannot be
     /// restored meanwhile.
     making_points: HashMap<String, usize>,
+    /// The work agents gave to others that has not ended ([`delegation`]), by the id of the
+    /// message that carries it.
+    given: HashMap<String, Given>,
+    desk: Desk,
+    /// The host's look for the agents' CLIs ([`Engine::set_look_for_agents`]).
+    look_for_agents: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How long restore points are kept ([`Engine::set_restore_keep`]).
     restore_keep: restore::Keep,
 }
@@ -456,6 +475,9 @@ impl Core {
             commands: CommandsBook::default(),
             continuations,
             making_points: HashMap::new(),
+            given: HashMap::new(),
+            desk: Desk::default(),
+            look_for_agents: None,
             restore_keep: restore::Keep::default(),
         }
     }
@@ -505,28 +527,39 @@ impl Core {
         self.wait_queue.remove(pos)
     }
 
-    /// Thread `thread_id` waits for a free slot, last, as `by` asked (see [`Waiting`]); a thread
-    /// that waits already keeps its place.
+    /// `thread` waits for a free slot, last, as `by` asked (see [`Waiting`]); a thread that waits
+    /// already keeps its place.
     pub(super) fn wait_for_slot(
         &mut self,
-        thread_id: &str,
+        thread: &Thread,
         by: Option<Caller>,
         continuation: Option<i64>,
     ) {
-        if self.is_waiting(thread_id) {
+        if self.is_waiting(&thread.id) {
             return;
         }
         self.wait_queue.push_back(Waiting {
-            thread_id: thread_id.to_owned(),
+            thread_id: thread.id.clone(),
+            sub: thread.parent_id.is_some(),
             by,
             continuation,
         });
     }
 
-    /// Whether a turn of thread `thread_id` may start now: a slot is free and no
-    /// `thread.stopCommands` ends its commands ([`commands`]).
-    pub(super) fn may_start_now(&self, thread_id: &str) -> bool {
-        self.running.len() < MAX_RUNNING && !self.commands.ending(thread_id)
+    /// Whether a turn of `thread` may start now: a slot is free and no `thread.stopCommands` ends
+    /// its commands ([`commands`]).
+    pub(super) fn may_start_now(&self, thread: &Thread) -> bool {
+        self.slot_free(thread.parent_id.is_some()) && !self.commands.ending(&thread.id)
+    }
+
+    /// Whether a slot is free, for a sub-session (`sub`) or for any other thread.
+    pub(super) fn slot_free(&self, sub: bool) -> bool {
+        let taken = self
+            .running
+            .values()
+            .filter(|active| active.thread.parent_id.is_some() == sub)
+            .count();
+        taken < if sub { MAX_RUNNING_SUBS } else { MAX_RUNNING }
     }
 
     fn store(&self) -> Result<&Store, EngineError> {
@@ -750,6 +783,7 @@ impl Engine {
                 return;
             }
             core.shutting_down = true;
+            core.drop_all_waiting_work();
             core.wait_queue.clear();
 
             let stop_grace = core.stop_grace;
@@ -811,6 +845,7 @@ impl Engine {
             for sub in core.subscribers.drain(..) {
                 sub.close_stopped(false);
             }
+            core.desk.folders.clear();
             (core.store.take(), core.timer_thread.take())
         };
         self.wake_timer();

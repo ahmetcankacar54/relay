@@ -1,6 +1,7 @@
 //! Every command by name, aliases included (`cli/src/commands/index.ts`).
 
 mod add;
+mod agents;
 pub mod approver;
 mod connect;
 mod doctor;
@@ -45,6 +46,7 @@ pub fn command(name: &str) -> Option<Command> {
         "doctor" => doctor::doctor,
         "mcp" => mcp::mcp,
         "remote" => remote::remote,
+        "__agents" => agents::agents,
         "__approver" => approver::approver,
         "__sessions-dev" => sessions_dev::sessions_dev,
         "proxy" => proxy::proxy_command,

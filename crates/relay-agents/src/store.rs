@@ -25,7 +25,7 @@ use crate::search::{
     MIN_MESSAGE_QUERY_CHARS, fts_phrase, item_text, searchable, snippet as snippet_around,
 };
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// A migration step to a version; it gets the time it runs at.
 type Migration = (i64, fn(&Transaction<'_>, i64) -> Result<(), StoreError>);
@@ -43,6 +43,7 @@ const MIGRATIONS: &[Migration] = &[
     (10, migrate_v10),
     (11, migrate_v11),
     (12, migrate_v12),
+    (13, migrate_v13),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -622,6 +623,107 @@ impl Store {
         })
     }
 
+    /// [`Store::create_thread`] for a sub-session of thread `parent_id`, which it is kept from
+    /// phones with.
+    pub fn create_sub_thread(
+        &self,
+        new_thread: NewThread,
+        parent_id: &str,
+    ) -> Result<Thread, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = (self.clock)();
+            let parent = load_thread(tx, parent_id)?.ok_or(StoreError::NotFound("thread"))?;
+            let mut thread = insert_thread_tx(tx, (now, now), new_thread, parent.not_for_phones)?;
+            tx.execute(
+                "UPDATE threads SET parent_id = ?2 WHERE id = ?1",
+                [&thread.id, parent_id],
+            )?;
+            thread.parent_id = Some(parent.id);
+            Ok(thread)
+        })
+    }
+
+    /// The sub-sessions of thread `parent_id`, in the order they were made.
+    pub fn sub_threads(&self, parent_id: &str) -> Result<Vec<Thread>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM threads WHERE parent_id = ?1 ORDER BY created_at, rowid",
+            )?;
+            let ids = stmt
+                .query_map([parent_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.iter()
+                .filter_map(|id| load_thread(tx, id).transpose())
+                .collect()
+        })
+    }
+
+    /// The thread of `agent` that was last used in project `project_id`, archived ones too, and
+    /// no sub-session: what the owner chose for that agent there.
+    pub fn last_used(&self, project_id: &str, agent: Agent) -> Result<Option<Thread>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM threads
+                     WHERE project_id = ?1 AND agent = ?2 AND parent_id IS NULL
+                     ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    [project_id, agent.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => load_thread(tx, &id),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// The last work thread `parent_id` gave to its sub-session `child_id`.
+    pub fn last_delegation(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<Option<Item>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, seq, turn, status, kind_json, created_at, updated_at
+                 FROM items
+                 WHERE thread_id = ?1 AND kind_type = 'delegation'
+                 ORDER BY seq DESC",
+            )?;
+            let mut rows = stmt.query([parent_id])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_item(row)?;
+                if matches!(&item.kind, ItemKind::Delegation { child_id: of, .. } if of == child_id)
+                {
+                    return Ok(Some(item));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// The agent's last message in turn `turn` of thread `thread_id`.
+    pub fn last_words(&self, thread_id: &str, turn: i64) -> Result<Option<String>, StoreError> {
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT kind_json FROM items
+                 WHERE thread_id = ?1 AND turn = ?2 AND kind_type = 'assistant-message'
+                 ORDER BY seq DESC",
+            )?;
+            let mut rows = stmt.query(params![thread_id, turn])?;
+            while let Some(row) = rows.next()? {
+                if let ItemKind::AssistantMessage { text, .. } =
+                    serde_json::from_str(&row.get::<_, String>(0)?)?
+                    && !text.trim().is_empty()
+                {
+                    return Ok(Some(text));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Where thread `id`'s working copy resolved when it was made (every link followed); `None`
     /// for a thread without one. Never sent: a turn's check compares against it.
     pub fn worktree_real_path(&self, id: &str) -> Result<Option<String>, StoreError> {
@@ -895,7 +997,7 @@ impl Store {
                         error_json, turn, created_at, updated_at, not_for_phones,
                         background_commands, continue_at, worktree_path, worktree_branch,
                         worktree_base, worktree_removed, restore_turn, restore_at,
-                        restore_partial
+                        restore_partial, parent_id
                  FROM threads
                  WHERE (?1 = 1 OR archived = 0)
                  ORDER BY updated_at DESC, rowid DESC",
@@ -1212,6 +1314,7 @@ fn insert_thread_tx(
         continue_at: None,
         worktree: None,
         restore: None,
+        parent_id: None,
     };
     tx.execute(
         "INSERT INTO threads (
@@ -2506,6 +2609,25 @@ fn migrate_v12(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Version 13: a sub-session names the thread whose agent gave it its work (`parent_id`), and
+/// goes with it. Every row is kept.
+fn migrate_v13(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
+    let known = tx
+        .prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = 'parent_id'")?
+        .exists([])?;
+    if !known {
+        tx.execute_batch(
+            "ALTER TABLE threads
+                 ADD COLUMN parent_id TEXT REFERENCES threads(id) ON DELETE CASCADE;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_id)
+             WHERE parent_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 /// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
 /// folder.
 pub fn real_folder(path: &Path) -> Option<String> {
@@ -2839,7 +2961,8 @@ fn load_thread(tx: &Transaction<'_>, id: &str) -> Result<Option<Thread>, StoreEr
                 title, model, effort, access, state, unread, pinned, archived,
                 error_json, turn, created_at, updated_at, not_for_phones,
                 background_commands, continue_at, worktree_path, worktree_branch,
-                worktree_base, worktree_removed, restore_turn, restore_at, restore_partial
+                worktree_base, worktree_removed, restore_turn, restore_at, restore_partial,
+                parent_id
          FROM threads
          WHERE id = ?1",
     )?;
@@ -2911,6 +3034,7 @@ fn row_to_thread(row: &Row<'_>) -> Result<Thread, StoreError> {
         continue_at: row.get(20)?,
         worktree,
         restore,
+        parent_id: row.get(28)?,
     })
 }
 

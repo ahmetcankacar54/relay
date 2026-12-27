@@ -21,15 +21,19 @@ use super::messages::{
 };
 use super::threads::load_visible_thread;
 use super::{
-    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, MAX_RUNNING, STORAGE_ERROR_TEXT, Worker,
-    map_store_err, same_provider,
+    Core, Engine, EngineError, MAX_AUTO_TITLE_CHARS, STORAGE_ERROR_TEXT, Worker, map_store_err,
+    same_provider,
 };
 
 pub(super) struct ActiveTurn {
     pub(super) token: u64,
     pub(super) turn: i64,
     pub(super) thread: Thread,
-    message_id: String,
+    pub(super) message_id: String,
+    /// The access it runs with; `thread` never says full access.
+    pub(super) access: AccessMode,
+    /// The paired phone whose message it runs.
+    pub(super) device: Option<String>,
     started_at: Instant,
     pub(super) stop: Stop,
     /// The owner's Stop was accepted for this turn: it ends as stopped whatever the provider
@@ -79,15 +83,9 @@ impl Engine {
                 thread = saved;
             }
 
-            let stop_grace = core.stop_grace;
-            if let Some(active) = core.running.get_mut(thread_id) {
-                active.stop.set();
-                active.stop_requested = true;
-                active.pending_approvals.clear();
-                active.pending_questions.clear();
-                if active.stop_deadline.is_none() {
-                    active.stop_deadline = Some(Instant::now() + stop_grace);
-                }
+            if let Some(token) = self.stop_running_locked(&mut core, thread_id) {
+                // The work it waits for, or left going, ends with it.
+                self.stop_given_locked(&mut core, thread_id, token, None);
                 wake = true;
             } else if core.unwait(thread_id).is_some() {
                 halt_full(&mut core, thread_id);
@@ -101,6 +99,21 @@ impl Engine {
             self.wake_timer();
         }
         Ok(())
+    }
+
+    /// The owner's Stop for the running turn of thread `thread_id`, when one runs: its token. The
+    /// caller wakes the timer.
+    pub(super) fn stop_running_locked(&self, core: &mut Core, thread_id: &str) -> Option<u64> {
+        let stop_grace = core.stop_grace;
+        let active = core.running.get_mut(thread_id)?;
+        active.stop.set();
+        active.stop_requested = true;
+        active.pending_approvals.clear();
+        active.pending_questions.clear();
+        if active.stop_deadline.is_none() {
+            active.stop_deadline = Some(Instant::now() + stop_grace);
+        }
+        Some(active.token)
     }
 
     pub(super) fn fail_turn_for_store_error_locked(
@@ -178,7 +191,8 @@ impl Engine {
 
         let mut active = core.running.remove(thread_id).unwrap();
         let mark = UnreadMark {
-            keeps_read: core.keeps_read(thread_id),
+            // Work given to it is for the agent that gave it to read.
+            keeps_read: core.keeps_read(thread_id) || core.given.contains_key(&active.message_id),
             stopped_by_owner: active.stop_requested,
         };
         // Drop any waiting approval/question reply handles immediately.
@@ -226,7 +240,11 @@ impl Engine {
                 }
             }
         }
+        core.settle_work(&active.message_id);
         let completed_turn = matches!(end, TurnEnd::Completed);
+        if !completed_turn {
+            self.stop_given_locked(core, thread_id, token, None);
+        }
         // A turn that failed or was stopped halts its queue: a waiting message that asks for
         // full access needs the owner's confirmation again before it runs.
         if !completed_turn {
@@ -275,7 +293,8 @@ impl Engine {
             && let Ok(queued) = core.store.as_ref().unwrap().queued(thread_id)
             && !queued.is_empty()
         {
-            if core.wait_queue.is_empty() && core.running.len() < MAX_RUNNING {
+            let sub = active.thread.parent_id.is_some();
+            if core.slot_free(sub) && !core.wait_queue.iter().any(|waiting| waiting.sub == sub) {
                 // A message that asks for full access and waited across a halt stays waiting
                 // for the owner's confirmation; the thread is idle with its queue.
                 if let Ok(Some(thread)) = core.store.as_ref().unwrap().thread(thread_id)
@@ -292,7 +311,7 @@ impl Engine {
                 if let Ok(saved) = core.store.as_ref().unwrap().save_thread(&thread) {
                     core.emit_thread_upsert(saved);
                 }
-                core.wait_for_slot(thread_id, None, None);
+                core.wait_for_slot(&thread, None, None);
             }
         }
 
@@ -310,17 +329,14 @@ impl Engine {
         if core.shutting_down || core.store.is_none() {
             return launches;
         }
-        let mut kept = Vec::new();
-        while core.running.len() < MAX_RUNNING {
-            let Some(waiting) = core.wait_queue.pop_front() else {
-                break;
-            };
+        while let Some(waiting) = core
+            .wait_queue
+            .iter()
+            .position(|next| core.slot_free(next.sub) && !core.commands.ending(&next.thread_id))
+            .and_then(|at| core.wait_queue.remove(at))
+        {
             let next_tid = waiting.thread_id.clone();
             if core.removing.contains(&next_tid) || core.running.contains_key(&next_tid) {
-                continue;
-            }
-            if core.commands.ending(&next_tid) {
-                kept.push(waiting);
                 continue;
             }
             let Ok(Some(mut thread)) = core.store.as_ref().unwrap().thread(&next_tid) else {
@@ -370,10 +386,6 @@ impl Engine {
                 }
                 Err(_) => {}
             }
-        }
-        // The threads that keep their place go back to the front, in their order.
-        for waiting in kept.into_iter().rev() {
-            core.wait_queue.push_front(waiting);
         }
         launches
     }
@@ -707,12 +719,14 @@ fn fail_turn_start_locked(
         Ok(ended) => {
             left_queue(core, &thread.id, message_id);
             core.emit_thread_upsert(ended.thread);
+            core.settle_work(message_id);
             Some(ended.message)
         }
         Err(_) => {
             if shown {
                 core.emit_thread_upsert(thread);
             }
+            core.settle_work(message_id);
             None
         }
     }
@@ -879,6 +893,8 @@ pub(super) fn start_turn_locked(
 
             thread: saved_thread.clone(),
             message_id: started_msg.id.clone(),
+            access: started_msg.options.access,
+            device: started_msg.device.clone(),
             started_at: Instant::now(),
             stop: stop.clone(),
             stop_requested: false,
@@ -894,6 +910,12 @@ pub(super) fn start_turn_locked(
         },
     );
 
+    let started_by = match &started_msg.device {
+        Some(id) => Caller::Device { id: id.clone() },
+        None => Caller::Desktop,
+    };
+    let access = started_msg.options.access;
+    let agents = core.agents_server(engine_weak, &saved_thread, access, &started_by);
     let request = TurnRequest {
         thread: saved_thread.clone(),
         folder,
@@ -903,6 +925,7 @@ pub(super) fn start_turn_locked(
         files,
         account: open_account,
         native_record,
+        agents,
     };
 
     let launch = TurnLaunch {

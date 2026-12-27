@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use relay_core::sessions::{IndexedSession, assert_contained, scan_sessions};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approval;
 use crate::delegate::{
@@ -30,8 +30,8 @@ use crate::model::{
     NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    AccountInfo, Accounts, ApprovalAnswer, ExternalMessage, ExternalSession, Provider,
-    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
+    AccountInfo, Accounts, AgentsServer, ApprovalAnswer, ExternalMessage, ExternalSession,
+    Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::claude_catalog::{self, Catalog, words};
 use crate::providers::cli::{VERSION_WAIT, cli_version};
@@ -745,30 +745,50 @@ fn build_args(
     if !request.files.is_empty() {
         args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
     }
+    let mut servers = Map::new();
+    let mut about_tools = Vec::new();
     if let (Some(approver), Some(dir)) = (approver, approval_dir) {
         let server = json!({
-            "mcpServers": {
-                APPROVAL_SERVER: {
-                    "command": approver.to_string_lossy(),
-                    "args": ["__approver"],
-                    "timeout": APPROVAL_MCP_TIMEOUT_MS,
-                    "env": {
-                        APPROVAL_DIR_ENV: dir.to_string_lossy(),
-                        APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
-                        // The approver stops waiting once this process is gone.
-                        APPROVAL_HOST_PID_ENV: std::process::id().to_string(),
-                    },
-                }
-            }
+            "command": approver.to_string_lossy(),
+            "args": ["__approver"],
+            "timeout": APPROVAL_MCP_TIMEOUT_MS,
+            "env": {
+                APPROVAL_DIR_ENV: dir.to_string_lossy(),
+                APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
+                // The approver stops waiting once this process is gone.
+                APPROVAL_HOST_PID_ENV: std::process::id().to_string(),
+            },
         });
-        args.extend([
-            "--mcp-config".to_owned(),
-            server.to_string(),
+        servers.insert(APPROVAL_SERVER.to_owned(), server);
+        about_tools.extend([
             "--permission-prompt-tool".to_owned(),
             format!("mcp__{APPROVAL_SERVER}__{APPROVAL_TOOL}"),
         ]);
     }
-    // The permission mode comes after `--mcp-config` (which accepts multiple values), and the
+    if let Some(agents) = &request.agents {
+        let server = json!({
+            "command": agents.command.to_string_lossy(),
+            "args": agents.args(),
+            "timeout": AgentsServer::CALL_LIMIT.as_millis() as u64,
+            "env": agents.env().into_iter().collect::<HashMap<_, _>>(),
+            // Its tools are there from the start, not only once Claude Code searched for them.
+            "alwaysLoad": true,
+        });
+        servers.insert(crate::calls::SERVER.to_owned(), server);
+        about_tools.extend([
+            "--allowedTools".to_owned(),
+            format!("mcp__{}", crate::calls::SERVER),
+        ]);
+    }
+    if !servers.is_empty() {
+        args.extend([
+            "--mcp-config".to_owned(),
+            json!({ "mcpServers": servers }).to_string(),
+        ]);
+        args.extend(about_tools);
+    }
+    // The permission mode comes after `--mcp-config` (which accepts multiple values, as
+    // `--allowedTools` does), and the
     // owner's text comes last after `--` so a leading dash is never parsed as an option. With
     // images the text goes to stdin instead, beside them.
     args.extend([

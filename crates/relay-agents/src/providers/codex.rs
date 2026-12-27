@@ -25,8 +25,8 @@ use crate::model::{
     TurnUsage,
 };
 use crate::provider::{
-    ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider, ProviderEvent,
-    Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
+    AgentsServer, ApprovalAnswer, ExternalMessage, ExternalSession, LimitsChanged, Provider,
+    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::diff::{TextKind, exact_file_diff, whole_file_diff};
 use crate::providers::rpc::{Dialect, Incoming, RpcClient, RpcError, stop_cuts_writes};
@@ -1544,11 +1544,14 @@ impl Provider for CodexProvider {
         {
             Some(existing) if server.inner.is_thread_loaded(existing) => existing.to_owned(),
             Some(existing) => {
-                let params = json!({
-                    "threadId": existing,
-                    "cwd": folder,
-                    "excludeTurns": true,
-                });
+                let params = with_agents(
+                    json!({
+                        "threadId": existing,
+                        "cwd": folder,
+                        "excludeTurns": true,
+                    }),
+                    request,
+                );
                 match self.call(
                     &server.inner.rpc,
                     "thread/resume",
@@ -1573,7 +1576,7 @@ impl Provider for CodexProvider {
                 }
             }
             None => {
-                let params = json!({ "cwd": folder });
+                let params = with_agents(json!({ "cwd": folder }), request);
                 match self.call(
                     &server.inner.rpc,
                     "thread/start",
@@ -2099,6 +2102,23 @@ fn access_overrides(access: AccessMode) -> Option<AccessOverrides> {
         },
         AccessMode::Refuse => return None,
     })
+}
+
+/// `params` of `thread/start` or `thread/resume`, with the tool server that lets the thread's agent
+/// give work to others. Codex keeps the server as long as it holds the thread.
+fn with_agents(mut params: Value, request: &TurnRequest) -> Value {
+    if let Some(agents) = &request.agents {
+        let server = json!({
+            "command": agents.command.to_string_lossy(),
+            "args": agents.args(),
+            "env": agents.env().into_iter().collect::<HashMap<_, _>>(),
+            "tool_timeout_sec": AgentsServer::CALL_LIMIT.as_secs(),
+            // Codex asks before a tool that is not said to be fine, or refuses it unasked.
+            "default_tools_approval_mode": "approve",
+        });
+        params["config"] = json!({ "mcp_servers": { crate::calls::SERVER: server } });
+    }
+    params
 }
 
 fn build_turn_input(request: &TurnRequest) -> Value {

@@ -460,12 +460,12 @@ impl Engine {
                 return Err(EngineError::Invalid(RESUME_FULL_TEXT.to_owned()));
             }
         }
-        if !core.may_start_now(&thread.id) {
+        if !core.may_start_now(&thread) {
             thread.state = ThreadState::Queued;
             thread.updated_at = core.store()?.now();
             let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
             core.emit_thread_upsert(saved);
-            core.wait_for_slot(&thread.id, Some(caller.clone()), Some(at));
+            core.wait_for_slot(&thread, Some(caller.clone()), Some(at));
             return Ok(None);
         }
         // The confirmation kept with the continuation counts for this start only.

@@ -20,6 +20,12 @@ pub(super) struct CachedModels {
     fetched_at: Instant,
 }
 
+impl CachedModels {
+    pub(super) fn models(&self) -> &[Model] {
+        &self.models
+    }
+}
+
 impl Engine {
     pub fn create_thread(&self, new: NewThread) -> Result<Thread, EngineError> {
         self.create_thread_inner(&Caller::Desktop, new, false)
@@ -388,24 +394,19 @@ impl Engine {
         if let Some(unread) = patch.unread {
             thread.unread = unread;
         }
-        // Leave `thread.updated_at` untouched (Rule 12).
-        let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
-        if let Some(active) = core.running.get_mut(thread_id) {
-            active.thread = saved.clone();
+        // Its sub-sessions are archived and kept from phones with it.
+        if patch.archived.is_some() || patch.not_for_phones.is_some() {
+            for mut sub in core
+                .store()?
+                .sub_threads(thread_id)
+                .map_err(map_store_err)?
+            {
+                sub.archived = patch.archived.unwrap_or(sub.archived);
+                sub.not_for_phones = patch.not_for_phones.unwrap_or(sub.not_for_phones);
+                core.save_changed(&sub)?;
+            }
         }
-        // A thread that left the devices' view is removed for them after the desktop learns of
-        // the change; one that entered it arrives with the change itself.
-        let (was, now) = core.place_on_phone(&saved);
-        core.emit_thread_upsert(saved.clone());
-        if was && !now {
-            core.emit_op(
-                Op::ThreadRemove {
-                    id: saved.id.clone(),
-                },
-                Audience::devices_only(),
-            );
-        }
-        Ok(saved)
+        core.save_changed(&thread)
     }
 
     pub fn remove_thread(&self, thread_id: &str) -> Result<(), EngineError> {
@@ -418,13 +419,41 @@ impl Engine {
         thread_id: &str,
     ) -> Result<(), EngineError> {
         let _activity = self.activity_scope();
+        let subs = {
+            let mut core = self.lock_core();
+            load_visible_thread(&core, caller, thread_id)?;
+            let subs = core
+                .store()?
+                .sub_threads(thread_id)
+                .map_err(map_store_err)?;
+            // From here on it gives no more work, and what it gave stops with it, all at once.
+            core.removing.insert(thread_id.to_owned());
+            if let Some(token) = self.stop_running_locked(&mut core, thread_id) {
+                self.stop_given_locked(&mut core, thread_id, token, None);
+            }
+            subs
+        };
+        let removed = subs
+            .iter()
+            .try_for_each(|sub| match self.remove_checked(&sub.id) {
+                // The owner removed that one meanwhile.
+                Err(EngineError::NotFound) => Ok(()),
+                removed => removed,
+            })
+            .and_then(|()| self.remove_checked(thread_id));
+        if removed.is_err() {
+            self.lock_core().removing.remove(thread_id);
+        }
+        removed
+    }
+
+    /// Removes thread `thread_id`, whatever may see it, once its running turn has ended.
+    fn remove_checked(&self, thread_id: &str) -> Result<(), EngineError> {
         let mut launches = Vec::new();
         let forget;
         let leftovers;
         {
             let mut core = self.lock_core();
-            load_visible_thread(&core, caller, thread_id)?;
-
             core.removing.insert(thread_id.to_owned());
             core.unwait(thread_id);
             super::messages::halt_full(&mut core, thread_id);
@@ -464,6 +493,7 @@ impl Engine {
                 core = guard;
             }
 
+            core.settle_works_of(thread_id);
             core.removing.remove(thread_id);
             forget = forget_of(&core, thread_id);
             let remove_res = core
@@ -485,6 +515,7 @@ impl Engine {
             core.fallback_titles.remove(thread_id);
             core.held_said.remove(thread_id);
             core.continuations.remove(thread_id);
+            core.desk.folders.remove(thread_id);
             let devices_saw_it = core.forget_on_phone(thread_id);
             core.emit_op(
                 Op::ThreadRemove {
@@ -505,6 +536,28 @@ impl Engine {
 }
 
 impl Core {
+    /// Saves what the owner changed of `thread` (its place in the lists stays) and tells it.
+    fn save_changed(&mut self, thread: &Thread) -> Result<Thread, EngineError> {
+        // Leave `thread.updated_at` untouched (Rule 12).
+        let saved = self.store()?.save_thread(thread).map_err(map_store_err)?;
+        if let Some(active) = self.running.get_mut(&saved.id) {
+            active.thread = saved.clone();
+        }
+        // A thread that left the devices' view is removed for them after the desktop learns of
+        // the change; one that entered it arrives with the change itself.
+        let (was, now) = self.place_on_phone(&saved);
+        self.emit_thread_upsert(saved.clone());
+        if was && !now {
+            self.emit_op(
+                Op::ThreadRemove {
+                    id: saved.id.clone(),
+                },
+                Audience::devices_only(),
+            );
+        }
+        Ok(saved)
+    }
+
     /// Every check `thread.create` makes before anything is stored, for `caller`: the project is
     /// there (and, for a device, open to it), the agent is, its access mode is offered (when
     /// `validate_access`), and its account is one it has. `new` comes out as it is kept: the

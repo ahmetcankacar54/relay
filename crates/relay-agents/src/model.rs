@@ -167,6 +167,11 @@ pub struct Thread {
     /// next turn starts. Absent when there is nothing to undo. Devices receive it too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<ThreadRestore>,
+    /// The thread whose agent gave this one its work: it is a sub-session of that one, runs in
+    /// its folder, and is kept from phones, archived and removed with it. A sub-session's agent
+    /// gives no work on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// A restore of a thread's working copy that can be undone.
@@ -387,6 +392,29 @@ pub enum ItemKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TurnUsage>,
     },
+    /// Work the thread's agent gave to another agent, which does it in a sub-session
+    /// ([`Thread::parent_id`]). In progress until that sub-session's turn ends, also past the end
+    /// of the turn it was given in; it ends as that turn did.
+    Delegation {
+        /// The sub-session.
+        child_id: String,
+        agent: Agent,
+        /// What the work is called.
+        title: String,
+        /// The brief, as the agent wrote it.
+        task: String,
+        /// The sub-session had worked before and goes on with this.
+        continued: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// The sub-session's last message; for a failed item, why it did not finish.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+        /// `task` or `answer` was cut.
+        truncated: bool,
+    },
 }
 
 impl ItemKind {
@@ -401,6 +429,7 @@ impl ItemKind {
             ItemKind::Question { .. } => "question",
             ItemKind::Notice { .. } => "notice",
             ItemKind::TurnSummary { .. } => "turn-summary",
+            ItemKind::Delegation { .. } => "delegation",
         }
     }
 }

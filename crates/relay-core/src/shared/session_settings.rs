@@ -60,6 +60,8 @@ pub struct SessionChoices {
     /// A session's notification on this Mac shows its thread's title.
     pub notification_titles: bool,
     pub keep_awake: bool,
+    /// A session's agent may give work to the owner's other agents.
+    pub delegation: bool,
     pub cli_paths: SessionCliPaths,
     /// The working copies folder the owner chose; `None` for the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,7 +79,8 @@ pub const DEFAULT_SESSION_NOTIFY: SessionNotifyChoices = SessionNotifyChoices {
 
 /// What a registry from before the Sessions settings reads as: a new session that can edit (as
 /// one started before the setting existed), the notifications above with the thread's title in
-/// them, the Mac kept awake while an agent works, and the CLIs Relay finds. A stored access word
+/// them, the Mac kept awake while an agent works, agents that may give each other work, and the
+/// CLIs Relay finds. A stored access word
 /// that is not offered is another matter: it reads as `ask` ([`SessionAccess::read`]).
 pub fn default_session_settings() -> SessionChoices {
     SessionChoices {
@@ -85,6 +88,7 @@ pub fn default_session_settings() -> SessionChoices {
         notify: DEFAULT_SESSION_NOTIFY,
         notification_titles: true,
         keep_awake: true,
+        delegation: true,
         cli_paths: SessionCliPaths::default(),
         worktree_folder: None,
     }
@@ -108,6 +112,7 @@ pub fn session_settings(sessions: Option<&SessionSettings>) -> SessionChoices {
         },
         notification_titles: s.notification_titles.unwrap_or(d.notification_titles),
         keep_awake: s.keep_awake.unwrap_or(d.keep_awake),
+        delegation: s.delegation.unwrap_or(d.delegation),
         cli_paths: SessionCliPaths {
             codex: path(cli_paths.codex),
             antigravity: path(cli_paths.antigravity),

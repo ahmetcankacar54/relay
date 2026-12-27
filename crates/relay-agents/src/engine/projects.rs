@@ -158,6 +158,7 @@ impl Engine {
             }
 
             for tid in &thread_ids {
+                core.settle_works_of(tid);
                 core.removing.remove(tid);
             }
             core.removing_projects.remove(project_id);
@@ -187,6 +188,7 @@ impl Engine {
             for tid in thread_ids {
                 core.fallback_titles.remove(&tid);
                 core.held_said.remove(&tid);
+                core.desk.folders.remove(&tid);
                 let devices_saw_it = core.forget_on_phone(&tid);
                 core.emit_op(
                     Op::ThreadRemove { id: tid },

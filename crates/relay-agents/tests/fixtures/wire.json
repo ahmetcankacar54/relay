@@ -133,7 +133,8 @@
       "turn": 2,
       "at": 1750000008000,
       "partial": true
-    }
+    },
+    "parentId": "thread-parent"
   },
   "threadMinimal": {
     "id": "55555555666666667777777788888888",
@@ -309,6 +310,27 @@
       "durationMs": 150,
       "steps": 1,
       "files": []
+    },
+    {
+      "type": "delegation",
+      "childId": "99999999888888887777777766666666",
+      "agent": "codex",
+      "title": "Cart summary",
+      "task": "Merge the summary box. Run its tests and say what you changed.",
+      "continued": true,
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "answer": "Merged; 12 tests pass.",
+      "truncated": false
+    },
+    {
+      "type": "delegation",
+      "childId": "99999999888888887777777766666667",
+      "agent": "antigravity",
+      "title": "Empty cart drawing",
+      "task": "Draw the empty cart.",
+      "continued": false,
+      "truncated": false
     }
   ],
   "items": [
@@ -548,6 +570,41 @@
       "files": [],
       "createdAt": 1750000011300,
       "updatedAt": 1750000011350
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0015",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 15,
+      "turn": 1,
+      "status": "failed",
+      "type": "delegation",
+      "childId": "99999999888888887777777766666666",
+      "agent": "codex",
+      "title": "Cart summary",
+      "task": "Merge the summary box. Run its tests and say what you changed.",
+      "continued": true,
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "answer": "Merged; 12 tests pass.",
+      "truncated": false,
+      "createdAt": 1750000011400,
+      "updatedAt": 1750000011450
+    },
+    {
+      "id": "aaaa0000bbbb0000cccc0000dddd0016",
+      "threadId": "11111111222222223333333344444444",
+      "seq": 16,
+      "turn": 1,
+      "status": "cancelled",
+      "type": "delegation",
+      "childId": "99999999888888887777777766666667",
+      "agent": "antigravity",
+      "title": "Empty cart drawing",
+      "task": "Draw the empty cart.",
+      "continued": false,
+      "truncated": false,
+      "createdAt": 1750000011500,
+      "updatedAt": 1750000011550
     }
   ],
   "turnOptionsFull": {
@@ -691,7 +748,8 @@
           "turn": 2,
           "at": 1750000008000,
           "partial": true
-        }
+        },
+        "parentId": "thread-parent"
       }
     },
     {
@@ -871,7 +929,8 @@
           "turn": 2,
           "at": 1750000008000,
           "partial": true
-        }
+        },
+        "parentId": "thread-parent"
       }
     },
     {
@@ -1275,7 +1334,8 @@
         "turn": 2,
         "at": 1750000008000,
         "partial": true
-      }
+      },
+      "parentId": "thread-parent"
     },
     "items": [
       {
