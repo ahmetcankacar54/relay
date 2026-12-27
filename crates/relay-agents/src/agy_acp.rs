@@ -661,7 +661,7 @@ impl Reader {
         let dir = std::env::temp_dir().join(format!("relay-agy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).ok()?;
         // The agent reports its folder as the system names it, with links resolved.
-        let dir = dir.canonicalize().unwrap_or(dir);
+        let dir = relay_core::fs_util::real_path(&dir).unwrap_or(dir);
         let Some(mut agent) = Agent::spawn(exe, &["acp".to_string()], &dir, env) else {
             let _ = std::fs::remove_dir_all(&dir);
             return None;

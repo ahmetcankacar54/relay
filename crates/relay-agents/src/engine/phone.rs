@@ -14,6 +14,8 @@
 
 use std::path::{Path, PathBuf};
 
+use relay_core::fs_util::real_path;
+
 use crate::model::{Caller, Op, Thread};
 use crate::store::real_folder;
 
@@ -69,7 +71,7 @@ pub(super) fn overlaps(folder: &Path, data: &[PathBuf]) -> bool {
 /// longest existing ancestor, every link followed, with the rest appended as given: a folder not
 /// made yet under a linked parent (`/var` is `/private/var`) is still seen where it would be.
 pub fn resolved(folder: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(folder) {
+    if let Ok(real) = real_path(folder) {
         return real;
     }
     let mut rest = Vec::new();
@@ -84,7 +86,7 @@ pub fn resolved(folder: &Path) -> PathBuf {
             return folder.to_path_buf();
         };
         ancestor = parent;
-        if let Ok(mut real) = std::fs::canonicalize(ancestor) {
+        if let Ok(mut real) = real_path(ancestor) {
             for name in rest.iter().rev() {
                 real.push(name);
             }
@@ -422,15 +424,26 @@ impl Engine {
     }
 }
 
-// Folder links are made with a Unix call.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_resolves_as_git_takes_it_made_or_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = resolved(tmp.path());
+        // Windows's own way to write it, which git does not know.
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        let later = Path::new("later").join("work");
+        assert_eq!(resolved(&tmp.path().join(&later)), real.join(&later));
+    }
+
+    // Folder links are made with a Unix call.
+    #[cfg(unix)]
+    #[test]
     fn a_folder_not_made_yet_under_a_linked_parent_resolves_where_it_would_be() {
         let tmp = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+        let real = real_path(tmp.path()).unwrap().join("real");
         std::fs::create_dir_all(&real).unwrap();
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();

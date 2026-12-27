@@ -18,6 +18,7 @@ use relay_agents::engine::{Accounts, Engine, NoAccounts, Policy, RelayAccounts};
 use relay_agents::http::{Gate, Stopper, TokenGate, serve};
 use relay_agents::providers::{self, InstalledOptions};
 use relay_agents::store::Store as SessionsStore;
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use relay_core::shared::session_settings::session_settings;
 
@@ -63,7 +64,7 @@ fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
     let mut tail: Vec<OsString> = Vec::new();
     let mut cur = cleaned.as_path();
     loop {
-        if let Ok(real) = std::fs::canonicalize(cur) {
+        if let Ok(real) = real_path(cur) {
             let mut full = real;
             for part in tail.into_iter().rev() {
                 full.push(part);

@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use relay_core::fs_util::real_path;
 use sha2::{Digest, Sha256};
 
 use crate::changes::{GIT_TIME, MAX_LIST, Repository, end_group, git_env, owner_env, repository};
@@ -360,7 +361,7 @@ pub fn create(plan: &Plan<'_>, env: &Env) -> Result<Made, Refusal> {
     let added = git.run_os(&add, 64 * 1024);
     let ended = match added {
         Ran::Ended(0, _) => {
-            let made = std::fs::canonicalize(&folder)
+            let made = real_path(&folder)
                 .ok()
                 .and_then(|real| Some((record_of(&real)?, real)))
                 .filter(|(record, _)| mark_record(record));
@@ -509,10 +510,9 @@ pub fn remove(
 /// repository. Reads files only; runs no git.
 pub fn is_copy_of(copy: &Path, project: &Path, record: &Path) -> bool {
     let common_of = |folder: &Path| match repository(folder) {
-        Repository::At { git_dir, common } => Some((
-            std::fs::canonicalize(git_dir).ok()?,
-            std::fs::canonicalize(common).ok()?,
-        )),
+        Repository::At { git_dir, common } => {
+            Some((real_path(&git_dir).ok()?, real_path(&common).ok()?))
+        }
         _ => None,
     };
     match (common_of(copy), common_of(project)) {
@@ -526,7 +526,7 @@ pub fn is_copy_of(copy: &Path, project: &Path, record: &Path) -> bool {
 /// Whether the git folder `git_dir` of a working copy is the record `record` Relay made: it
 /// resolves to it, and Relay's mark is in it ([`RECORD_MARK`], a regular file).
 pub fn is_record(git_dir: &Path, record: &Path) -> bool {
-    std::fs::canonicalize(git_dir).ok().as_deref() == Some(record)
+    real_path(git_dir).ok().as_deref() == Some(record)
         && std::fs::symlink_metadata(record.join(RECORD_MARK)).is_ok_and(|meta| meta.is_file())
 }
 
@@ -548,9 +548,7 @@ pub fn mark_record(record: &Path) -> bool {
 /// ([`repository`]); `None` for anything else, a repository's own folder included.
 pub fn record_of(folder: &Path) -> Option<PathBuf> {
     match repository(folder) {
-        Repository::At { git_dir, common } if git_dir != common => {
-            std::fs::canonicalize(git_dir).ok()
-        }
+        Repository::At { git_dir, common } if git_dir != common => real_path(&git_dir).ok(),
         _ => None,
     }
 }
@@ -816,7 +814,7 @@ impl Git {
             Repository::At { git_dir, common } => (git_dir, common),
             Repository::None | Repository::Hidden => return Err(Refusal::NotRepository),
         };
-        let common = std::fs::canonicalize(&common).map_err(|_| Refusal::NotRepository)?;
+        let common = real_path(&common).map_err(|_| Refusal::NotRepository)?;
         let exe = find_executable(env, "git").ok_or(Refusal::NoGit)?;
         let mut env = git_env(env, &exe);
         // No system attributes file either (the global one is off on each command line).
@@ -1046,13 +1044,13 @@ impl Git {
         let Some(record) = record else {
             return false;
         };
-        if std::fs::canonicalize(real).ok().as_deref() != Some(real) {
+        if real_path(real).ok().as_deref() != Some(real) {
             return false;
         }
         match repository(real) {
             Repository::At { git_dir, common } => {
                 git_dir != common
-                    && std::fs::canonicalize(common).ok() == Some(self.common.clone())
+                    && real_path(&common).ok() == Some(self.common.clone())
                     && is_record(&git_dir, record)
             }
             _ => false,
@@ -1131,9 +1129,8 @@ impl Git {
             Ran::Ended(0, out) => out,
             _ => return true,
         };
-        let ours = |listed: &Path| {
-            listed == except || std::fs::canonicalize(listed).ok().as_deref() == Some(except)
-        };
+        let ours =
+            |listed: &Path| listed == except || real_path(listed).ok().as_deref() == Some(except);
         let mut current: Option<PathBuf> = None;
         for field in out.split(|b| *b == b'\n') {
             let field = String::from_utf8_lossy(field);

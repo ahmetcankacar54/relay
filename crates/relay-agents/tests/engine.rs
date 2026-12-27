@@ -25,6 +25,7 @@ use relay_agents::provider::{
 };
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use tempfile::tempdir;
 
@@ -1800,7 +1801,7 @@ fn turn_request_carries_folder_options_and_attachment_files_and_missing_provider
 
     let req = captured.lock().unwrap().clone().expect("request captured");
     // The folder as it was resolved and checked when the turn started.
-    assert_eq!(req.folder, std::fs::canonicalize(&folder).unwrap());
+    assert_eq!(req.folder, real_path(&folder).unwrap());
     assert_eq!(req.text, "look at this");
     assert_eq!(req.options, override_opts);
     assert_eq!(req.files.len(), 1);
