@@ -161,13 +161,19 @@ fn tokens_adds_what_codex_and_antigravity_used() {
     let out = f.out();
     assert!(out.contains("Other Codex accounts"), "{out}");
     assert!(out.contains("Anthropic, OpenAI and Google APIs"), "{out}");
-    // Still being read, it says so; one it cannot read is left out.
+    // Still being read, it says so; one it does not know is an error, not a smaller sum.
     write_private(&file, &agents(false).to_string());
     f.clear();
     assert_eq!(f.run(&["tokens", "--json"]), 0);
     let view: Value = serde_json::from_str(&f.out()).unwrap();
     assert_eq!(view["progress"]["complete"], false);
-    write_private(&file, "{}");
+    for unknown in ["{}", "[]", r#"{"version":2}"#] {
+        write_private(&file, unknown);
+        f.clear();
+        assert_ne!(f.run(&["tokens", "--json"]), 0, "{unknown}");
+        assert_eq!(f.out(), "", "{unknown}");
+    }
+    std::fs::remove_file(&file).unwrap();
     f.clear();
     assert_eq!(f.run(&["tokens", "--json"]), 0);
     let view: Value = serde_json::from_str(&f.out()).unwrap();

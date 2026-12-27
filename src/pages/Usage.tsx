@@ -16,7 +16,7 @@ import { formatPercent } from "@/lib/meter";
 import type { PandaScene } from "@/mascot/scenes";
 import { DailyChart } from "./usage/DailyChart";
 import { LimitHits } from "./usage/LimitHits";
-import { StatisticsHeader, type UsageFilter } from "./usage/StatisticsHeader";
+import { StatisticsHeader, agentsOf, type UsageFilter } from "./usage/StatisticsHeader";
 import { SummaryTiles } from "./usage/SummaryTiles";
 import { TokenUsage } from "./usage/TokenUsage";
 import { LostFound } from "./usage/LostFound";
@@ -103,7 +103,8 @@ function StatisticsContent(props: SectionProps) {
   return (
     <div className="grid gap-7" aria-busy={loading || undefined}>
       <WeeklyLimits history={view.weekly} range={view.range} zone={zone} />
-      {view.weekly.accounts.length > 0 && <LimitHits view={view} zone={zone} />}
+      {/* Without a week to show, Claude's hits stand under its five-hour periods. */}
+      {(view.weekly.accounts.length > 0 || !ofClaude(props)) && <LimitHits view={view} zone={zone} />}
       <FiveHourStatistics {...props} />
     </div>
   );
@@ -244,10 +245,12 @@ export function Usage({ section = "limits" }: { section?: UsageSection }) {
     lastFilter = { ...lastFilter, chosen: next };
     setChosenState(next);
   };
-  // A deleted account falls back to all accounts, and so does an agent with none left.
+  // A deleted account falls back to all accounts, and so does an agent that is no choice any more:
+  // it has none left, or is the only one.
+  const agents = agentsOf(accounts);
   const filter: UsageFilter = accounts.some((a) => a.id === chosen.accountId)
     ? { accountId: chosen.accountId }
-    : accounts.some((a) => agentOf(a) === chosen.agent)
+    : chosen.agent && agents.length > 1 && agents.includes(chosen.agent)
       ? { agent: chosen.agent }
       : {};
   const filtered = section === "limits" || section === "tokens";

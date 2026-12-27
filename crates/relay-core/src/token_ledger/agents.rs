@@ -21,11 +21,13 @@ use super::{
     TokenLedgerError, Usage, bucket, counts_fields, counts_usage, hash_of, price_slots,
     slot_bucket, slot_fields, tokens_of,
 };
-use crate::continuation_journal::{OwnFile, read_own_file, read_private_json, write_private_json};
+use crate::continuation_journal::{
+    OwnFile, PrivateJsonError, read_own_file, read_private_json, write_private_json,
+};
 use crate::fs_util::dirname;
 use crate::shared::planning::{local_date, local_slot};
 use crate::shared::time_zones::valid_time_zone;
-use crate::shared::types::js::JsMap;
+use crate::shared::types::js::{JsMap, ser_num};
 use crate::shared::vendor_prices::response_cost;
 
 const VERSION: u8 = 1;
@@ -94,16 +96,21 @@ pub struct SignedInNow {
 }
 
 /// How full a plan's limit was when an answer came.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LimitReading {
     /// The ChatGPT account.
     pub account: String,
     /// Epoch ms.
+    #[serde(serialize_with = "ser_num")]
     pub at: f64,
     /// The window's length.
+    #[serde(serialize_with = "ser_num")]
     pub minutes: f64,
+    #[serde(serialize_with = "ser_num")]
     pub percent: f64,
     /// Epoch ms.
+    #[serde(serialize_with = "ser_num")]
     pub resets_at: f64,
 }
 
@@ -139,6 +146,9 @@ struct Kept {
     antigravity: Agent<ConversationState>,
     /// By date, answers of Antigravity's whose numbers Relay could not make out.
     unread: JsMap<u64>,
+    /// Limit readings nobody has taken over yet: no log is read twice, so they are saved with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limits: Vec<LimitReading>,
     days: LedgerDays,
     slots: LedgerSlots,
     /// The length of each day's seen file that goes with these files.
@@ -264,7 +274,6 @@ pub struct AgentTokenLedger {
     /// Bytes of the files this pass still has to read, and of all it found.
     left_bytes: f64,
     all_bytes: f64,
-    limits: Vec<LimitReading>,
 }
 
 impl AgentTokenLedger {
@@ -290,7 +299,6 @@ impl AgentTokenLedger {
             cursor: None,
             left_bytes: 0.0,
             all_bytes: 0.0,
-            limits: Vec::new(),
         };
         ledger.load();
         ledger
@@ -321,9 +329,16 @@ impl AgentTokenLedger {
             .sum()
     }
 
-    /// The limit readings found since they were last taken.
-    pub fn take_limits(&mut self) -> Vec<LimitReading> {
-        std::mem::take(&mut self.limits)
+    /// The limit readings found, until [`Self::limits_kept`] says that they are saved elsewhere.
+    /// After a crash in between they come again.
+    pub fn limits(&self) -> &[LimitReading] {
+        &self.kept.limits
+    }
+
+    /// The first `count` of the limit readings are saved elsewhere.
+    pub fn limits_kept(&mut self, count: usize) {
+        self.dirty |= count > 0;
+        self.kept.limits.drain(..count.min(self.kept.limits.len()));
     }
 
     /// One budgeted step of a pass, with who is signed in now. The result says whether it
@@ -354,12 +369,11 @@ impl AgentTokenLedger {
             self.kept.zone = Some(tick.zone.clone());
             self.dirty = true;
         }
-        self.notice(signed_in);
         let mut pass = match self.pass.take() {
             Some(pass) => pass,
             None => self.look(started),
         };
-        let done = self.steps(&mut pass, &tick);
+        let done = self.steps(&mut pass, &tick, signed_in);
         let complete = matches!(done, Ok(true));
         if !complete {
             self.pass = Some(pass);
@@ -381,8 +395,10 @@ impl AgentTokenLedger {
     }
 
     fn notice(&mut self, signed_in: &SignedInNow) {
-        if let SignedIn::Account(id) = &signed_in.antigravity.who {
-            self.only_google = signed_in.one_google.then(|| id.clone());
+        match &signed_in.antigravity.who {
+            _ if !signed_in.one_google => self.only_google = None,
+            SignedIn::Account(id) => self.only_google = Some(id.clone()),
+            SignedIn::Unknown | SignedIn::Another => {}
         }
         let Kept {
             codex, antigravity, ..
@@ -439,10 +455,22 @@ impl AgentTokenLedger {
     }
 
     /// At least one step per tick, so a tiny budget still gets on. Whether the pass is done.
-    fn steps(&mut self, pass: &mut Pass, tick: &Tick) -> Result<bool, TokenLedgerError> {
+    fn steps(
+        &mut self,
+        pass: &mut Pass,
+        tick: &Tick,
+        signed_in: &SignedInNow,
+    ) -> Result<bool, TokenLedgerError> {
+        let mut noticed = false;
         loop {
             if let Some(rollout) = pass.met.pop_front() {
                 self.meet(&rollout);
+            } else if !noticed {
+                // After the logs that were opened before this look: a sighting between two others
+                // tells less when it comes last.
+                self.notice(signed_in);
+                noticed = true;
+                continue;
             } else if let Some(rollout) = pass.rollouts.front() {
                 if self.read_rollout(rollout, tick) {
                     self.left_bytes -= rollout.size;
@@ -583,7 +611,7 @@ impl AgentTokenLedger {
                 percent: window.percent,
                 resets_at: window.resets_at,
             });
-            self.limits.extend(readings);
+            self.kept.limits.extend(readings);
         }
         let who = who(CODEX, account);
         if let Some((usage, prompt)) = state.add(&tokens) {
@@ -808,15 +836,18 @@ fn only_codex<C>(days: &mut JsMap<JsMap<C>>) {
     });
 }
 
-fn read_saved(file: &Path) -> Option<Kept> {
-    let saved: Kept = serde_json::from_value(read_private_json(file, MAX_BYTES).ok()?).ok()?;
-    (saved.version == VERSION).then_some(saved)
-}
-
-/// The ledger as it was last saved, for a reader that never counts: `relay tokens`.
-pub fn read_agent_ledger(file: &Path) -> Option<LedgerSnapshot> {
-    let saved = read_saved(file)?;
-    Some(LedgerSnapshot {
+/// The ledger as it was last saved, for a reader that never counts: `relay tokens`. None when
+/// there is none yet; one this Relay does not know is a [`PrivateJsonError::Json`].
+pub fn read_agent_ledger(file: &Path) -> Result<Option<LedgerSnapshot>, PrivateJsonError> {
+    let saved = match read_private_json(file, MAX_BYTES) {
+        Err(error) if error.is_not_found() => return Ok(None),
+        saved => serde_json::from_value::<Kept>(saved?)?,
+    };
+    if saved.version != VERSION {
+        let error: serde_json::Error = serde::de::Error::custom("another version");
+        return Err(error.into());
+    }
+    Ok(Some(LedgerSnapshot {
         days: saved.days,
         slots: Some(saved.slots),
         slots_since: Some(0.0),
@@ -824,7 +855,7 @@ pub fn read_agent_ledger(file: &Path) -> Option<LedgerSnapshot> {
             complete: saved.complete,
             ..LedgerProgress::default()
         },
-    })
+    }))
 }
 
 /// Gives tokens counted while their model had no price an estimated cost, now that it has one.

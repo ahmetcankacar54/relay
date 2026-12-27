@@ -126,22 +126,22 @@ const rankOf = (totals: number[], day: number) => {
   return lines(view, view.days[day].date).find((l) => l.key === "rank");
 };
 
-test("a day says what Claude wrote, in pages and a book, and what it read, in reading time", () => {
+test("a day says what the agents wrote, in pages and a book, and what they read, in reading time", () => {
   const view = viewOf({ [TODAY]: { a: cell(counts(50_000, 650_000, 0, 2_899_950_000)) } });
   const all = lines(view, TODAY);
   // The cache share is the same nearly every day, so it is no line.
   assert.deepEqual(all.map((l) => l.key), ["wrote", "read", "carried"]);
   // 650 000 tokens are 1,000 pages of 500 words.
-  assert.match(all[0].tr, /^Claude bugün ≈ 1\.000 sayfa yazdı; (≈ [\d,]+ .+|aşağı yukarı bir .+) kadar\.$/);
-  assert.match(all[0].en, /^Claude wrote ≈ 1,000 pages today, (≈ [\d.]+× .+|about as much as .+)\.$/);
+  assert.match(all[0].tr, /^Ajanların bugün ≈ 1\.000 sayfa yazdı; (≈ [\d,]+ .+|aşağı yukarı bir .+) kadar\.$/);
+  assert.match(all[0].en, /^Your agents wrote ≈ 1,000 pages today, (≈ [\d.]+× .+|about as much as .+)\.$/);
   // 2.9 billion tokens at 238 words a minute.
-  assert.equal(all[1].tr, "Claude bugün 2,9 milyar token okudu; bir insan durmadan okusa 18 yıl sürerdi.");
-  assert.equal(all[1].en, "Claude read 2.9 billion tokens today; a person who reads nonstop needs 18 years for that.");
+  assert.equal(all[1].tr, "Ajanların bugün 2,9 milyar token okudu; bir insan durmadan okusa 18 yıl sürerdi.");
+  assert.equal(all[1].en, "Your agents read 2.9 billion tokens today; a person who reads nonstop needs 18 years for that.");
   const earlier = viewOf({ "2026-10-12": { a: cell(counts(500_000, 100_000)) } });
   const past = lines(earlier, "2026-10-12");
-  assert.match(past[0].tr, /^Claude bu gün ≈ 150 sayfa yazdı/);
-  assert.match(past[1].tr, /^Claude bu gün 500 bin token okudu;/);
-  assert.match(past[1].en, /^Claude read 500 thousand tokens this day;/);
+  assert.match(past[0].tr, /^Ajanların bu gün ≈ 150 sayfa yazdı/);
+  assert.match(past[1].tr, /^Ajanların bu gün 500 bin token okudu;/);
+  assert.match(past[1].en, /^Your agents read 500 thousand tokens this day;/);
   // Under a page of output there is nothing to say about writing.
   assert.deepEqual(keys(viewOf({ [TODAY]: { a: cell(counts(1_000, 649)) } }), TODAY), ["read", "carried"]);
 });
@@ -205,7 +205,7 @@ test("nobody carries a day when the range has one row, or when the top row is no
   assert.ok(!keys(unknown, TODAY).includes("carried"));
 });
 
-test("an estimated day says so; the range says how much Claude wrote and its busiest model", () => {
+test("an estimated day says so; the range says how much the agents wrote and their busiest model", () => {
   const view = viewOf(
     { "2026-10-13": { a: cell(counts(900_000, 100_000), true) } },
     {
@@ -219,9 +219,9 @@ test("an estimated day says so; the range says how much Claude wrote and its bus
   );
   const all = lines(view, "2026-10-13");
   assert.deepEqual(all.map((l) => l.key), ["wrote", "read", "carried", "estimated", "range-wrote", "model"]);
-  assert.equal(all[3].tr, "Bu günü limit ölçümlerinden tahmin ettim; ≈ işaretleri ondan.");
-  assert.match(all[4].tr, /^Bu 30 günde Claude ≈ 4\.600 sayfa yazdı; (≈ [\d,]+ .+|aşağı yukarı bir .+) kadar\.$/);
-  assert.match(all[4].en, /^Over these 30 days Claude wrote ≈ 4,600 pages, /);
+  assert.equal(all[3].tr, "Bu günün bazı token’larında hesabı tahmin ettim; ≈ işaretleri ondan.");
+  assert.match(all[4].tr, /^Bu 30 günde ajanların ≈ 4\.600 sayfa yazdı; (≈ [\d,]+ .+|aşağı yukarı bir .+) kadar\.$/);
+  assert.match(all[4].en, /^Over these 30 days your agents wrote ≈ 4,600 pages, /);
   assert.equal(all[5].tr, "Bu aralıkta en çok Opus 5.5 çalıştı: %64.");
   assert.equal(all[5].en, "Opus 5.5 worked the most in this range: 64%.");
 });

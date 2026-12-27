@@ -579,20 +579,20 @@ test("the panda takes the busiest day apart: its parts and its lines one by one,
     assert.match(bench, /^14 Ekim ÇarşambaToplam 2,2 Mn/);
     assert.match(bench, /Önbellek okuma805 B %37Önbellek yazma50 B %2,3Girdi1,1 Mn %51Çıktı220 B %10/);
     // 220 000 output tokens are about 340 pages.
-    assert.match(line(), /^Claude bugün ≈ 340 sayfa yazdı; .+ kadar\.$/);
+    assert.match(line(), /^Ajanların bugün ≈ 340 sayfa yazdı; .+ kadar\.$/);
     // Screen readers hear the day and the line once, when asked.
     assert.equal(textOf(slot("panda-say")), `14 Ekim Çarşamba: ${line()}`);
     // That day stays lit on the chart and the others fade; the bar itself does not move.
     assert.equal(attr(slot("token-chart-box")!, "data-taken"), "2026-10-14");
     assert.equal(classed("token-taken"), 0);
     await click("Bir daha");
-    assert.equal(line(), "Claude bugün 2 milyon token okudu; bir insan durmadan okusa 4 gün sürerdi.");
-    assert.equal(textOf(slot("panda-say")), "14 Ekim Çarşamba: Claude bugün 2 milyon token okudu; bir insan durmadan okusa 4 gün sürerdi.");
+    assert.equal(line(), "Ajanların bugün 2 milyon token okudu; bir insan durmadan okusa 4 gün sürerdi.");
+    assert.equal(textOf(slot("panda-say")), "14 Ekim Çarşamba: Ajanların bugün 2 milyon token okudu; bir insan durmadan okusa 4 gün sürerdi.");
     await click("Bir daha");
     assert.equal(line(), "Bu günün yükünü büyük ölçüde Kişisel · Max çekti: %94.");
     // Asking about the same day again is one more line, too.
     await click("Panda anlatsın");
-    assert.match(line(), /^Bu 7 günde Claude ≈ 500 sayfa yazdı/);
+    assert.match(line(), /^Bu 7 günde ajanların ≈ 500 sayfa yazdı/);
     await click("Kapat");
     assert.equal(slot("panda-bench"), undefined);
     assert.equal(textOf(slot("panda-say")), "");

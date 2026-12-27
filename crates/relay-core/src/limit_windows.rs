@@ -20,6 +20,7 @@ use crate::shared::types::{
 use crate::shared::usage_rollups::{LimitHitKind, UsageRollups};
 use crate::shared::usage_statistics::{UsageSample, history_identity, usage_sample};
 use crate::shared::usage_statistics_view::StatisticsHit;
+use crate::shared::work_hours::shift_date;
 use crate::token_ledger::LimitReading;
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -173,7 +174,7 @@ pub struct LimitWindows {
     kept: Kept,
     /// Nothing was kept before this run.
     new: bool,
-    /// What was kept could not be opened: this run looks back on nothing and saves nothing over it.
+    /// What was kept cannot be opened now: nothing is saved over it before it is.
     shut: bool,
     dirty: bool,
     saved_at: f64,
@@ -306,34 +307,38 @@ impl LimitWindows {
         if !known || at > (self.now)() || percent > 100.0 {
             return;
         }
+        let seen = Seen {
+            resets_at,
+            percent,
+            from: at,
+            to: at,
+            full_at: (percent >= 100.0).then_some(at),
+        };
+        self.add(series, length, seen);
+    }
+
+    /// Takes in what was seen of a window, at one time or over a while.
+    fn add(&mut self, series: &str, length: Length, new: Seen) {
         let series = self
             .kept
             .series
             .entry_or_insert_with(series, Series::default);
         let windows = series.of(length);
-        let full_at = (percent >= 100.0).then_some(at);
-        let same = |seen: &&mut Seen| (seen.resets_at - resets_at).abs() <= length.near();
+        let same = |seen: &&mut Seen| (seen.resets_at - new.resets_at).abs() <= length.near();
         let Some(seen) = windows.iter_mut().rev().find(same) else {
-            let place = windows.partition_point(|seen| seen.resets_at < resets_at);
-            let seen = Seen {
-                resets_at,
-                percent,
-                from: at,
-                to: at,
-                full_at,
-            };
-            windows.insert(place, seen);
+            let place = windows.partition_point(|seen| seen.resets_at < new.resets_at);
+            windows.insert(place, new);
             self.dirty = true;
             return;
         };
         let before = seen.clone();
-        if at >= seen.to {
+        if new.to >= seen.to {
             // Its latest word on the reset stands.
-            (seen.to, seen.resets_at) = (at, resets_at);
+            (seen.to, seen.resets_at) = (new.to, new.resets_at);
         }
-        seen.from = seen.from.min(at);
-        seen.percent = seen.percent.max(percent);
-        seen.full_at = match (seen.full_at, full_at) {
+        seen.from = seen.from.min(new.from);
+        seen.percent = seen.percent.max(new.percent);
+        seen.full_at = match (seen.full_at, new.full_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -348,10 +353,13 @@ impl LimitWindows {
         }
     }
 
-    /// Saves what is new, as before Relay quits.
-    pub fn save(&mut self) {
+    /// Saves what is new, as before Relay quits. Whether everything is saved.
+    pub fn save(&mut self) -> bool {
+        if self.shut {
+            self.open_again();
+        }
         if !self.dirty || self.shut {
-            return;
+            return !self.shut;
         }
         let now = (self.now)();
         for series in self.kept.series.values_mut() {
@@ -365,14 +373,29 @@ impl LimitWindows {
         self.kept.version = VERSION;
         self.saved_at = now;
         self.dirty = write_private_json(&self.file, &self.kept, MAX_BYTES).is_err();
+        !self.dirty
+    }
+
+    /// Opens what was kept, and adds what was seen since to it.
+    fn open_again(&mut self) {
+        let found = read_own_file(&self.file, MAX_BYTES, |kept: &Kept| kept.version == VERSION);
+        self.shut = found == OwnFile::Shut;
+        let OwnFile::Read(kept) = found else {
+            return;
+        };
+        for (name, mut series) in std::mem::replace(&mut self.kept, kept).series {
+            for length in [Length::FiveHours, Length::Week] {
+                for seen in std::mem::take(series.of(length)) {
+                    self.add(&name, length, seen);
+                }
+            }
+        }
     }
 
     /// The accounts' weeks in a range, and when Codex's and Antigravity's limits were full.
     pub fn history(&self, input: &LimitHistoryInput<'_>) -> LimitHistory {
-        let first = local_date(
-            input.now - (f64::from(input.range) - 1.0) * DAY_MS,
-            input.zone,
-        );
+        let today = local_date(input.now, input.zone);
+        let first = shift_date(&today, 1.0 - f64::from(input.range));
         let from = wall_time(&first, "00:00", input.zone)
             .unwrap_or(input.now - f64::from(input.range) * DAY_MS);
         let mut history = LimitHistory {

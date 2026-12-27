@@ -451,6 +451,29 @@ fn it_is_saved_at_most_every_ten_minutes_and_forgets_after_a_hundred_days() {
 }
 
 #[test]
+fn a_range_counts_days_on_the_calendar_also_where_the_clocks_changed() {
+    let fx = Fx::new();
+    let windows = fx.windows();
+    let from = |now: &str, range: u32, zone: &str| {
+        let input = LimitHistoryInput {
+            accounts: &accounts(),
+            range,
+            account_id: None,
+            agent: None,
+            zone,
+            now: date_parse(now),
+        };
+        windows.history(&input).from
+    };
+    // Half past midnight on the 9th in New York, a day after its clocks went forward: from the
+    // 3rd on, which began at 5 o'clock in UTC.
+    assert_eq!(
+        from("2026-03-09T04:30:00.000Z", 7, "America/New_York"),
+        "2026-03-03T05:00:00.000Z"
+    );
+}
+
+#[test]
 fn a_saved_look_back_that_makes_no_sense_is_set_aside_and_one_that_is_shut_is_not_written_over() {
     let fx = Fx::new();
     let read = reading(
@@ -482,13 +505,19 @@ fn a_saved_look_back_that_makes_no_sense_is_set_aside_and_one_that_is_shut_is_no
         if std::fs::read(fx.file()).is_err() {
             let mut windows = fx.windows();
             assert!(!windows.is_new());
-            windows.take_readings(&[LimitReading {
+            let fuller = LimitReading {
                 percent: 90.0,
+                at: read.at + 60_000.0,
                 ..read
-            }]);
-            windows.save();
+            };
+            windows.take_readings(&[fuller]);
+            assert!(!windows.save());
             allow(0o600).unwrap();
             assert_eq!(std::fs::read(fx.file()).unwrap(), saved);
+            // Opened again, what was seen meanwhile joins what was kept.
+            assert!(windows.save());
+            let history = look(&fx.windows(), 30);
+            assert_eq!(weeks(&history), ["Codex: 12-17 12:00–12-24 12:00 90…"]);
         }
     }
 }

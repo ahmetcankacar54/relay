@@ -231,7 +231,7 @@ export function pandaLines(input: DayInput, t: T, language: Language): PandaLine
   const when = date === today ? "today" : "past";
   const rank = rankLine(view, date, total, t, language);
   if (rank) lines.push(rank);
-  // What Claude wrote: its output, in pages and in a book.
+  // What the agents wrote: their output, in pages and in a book.
   if (kinds.output >= TOKENS_PER_PAGE) {
     const book = pickBook(kinds.output, `${date}:wrote`);
     const pages = formatPages(kinds.output, language);
@@ -242,7 +242,7 @@ export function pandaLines(input: DayInput, t: T, language: Language): PandaLine
         : t("pandaFacts.claudeWrotePages", { when, pages }),
     });
   }
-  // What it read to do so: everything it was given, cached or not.
+  // What they read to do so: everything they were given, cached or not.
   const read = kinds.input + kinds.cacheWrite + kinds.cacheRead;
   if (read > 0) {
     lines.push({

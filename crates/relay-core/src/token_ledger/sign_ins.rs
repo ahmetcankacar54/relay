@@ -49,10 +49,11 @@ impl SignIns {
                 before.to = before.to.max(time);
                 return false;
             }
-            if time <= before.to {
-                // Between two sightings of another account: that one came back afterwards.
-                let back = one(&before.account, time, before.to);
-                before.to = time;
+            if time < before.to {
+                // Between two sightings of another account, of which only the first and the last
+                // are known: when it left and when it was back nobody saw.
+                let back = one(&before.account, before.to, before.to);
+                before.to = before.from;
                 spans.insert(next, one(account, time, time));
                 spans.insert(next + 1, back);
                 return true;
@@ -134,11 +135,20 @@ mod tests {
             seen(&[("b", 40.0), ("a", 20.0), ("b", 30.0), ("a", 10.0)]),
             sorted
         );
-        // One of `b` inside `a`: `a` was back afterwards.
+        // One of `b` inside `a`: `a` was back by its next sighting, and until then it is likely `b`.
         let back = seen(&[("a", 10.0), ("a", 30.0), ("b", 20.0)]);
-        assert_eq!(back.at(15.0), Some(("a", true)));
-        assert_eq!(back.at(25.0), Some(("a", true)));
+        assert_eq!(back.at(10.0), Some(("a", true)));
+        assert_eq!(back.at(15.0), Some(("a", false)));
+        assert_eq!(back.at(20.0), Some(("b", true)));
+        assert_eq!(back.at(25.0), Some(("b", false)));
+        assert_eq!(back.at(30.0), Some(("a", true)));
         assert_eq!(back.only(), None);
+        assert_eq!(back, seen(&[("a", 10.0), ("b", 20.0), ("a", 30.0)]));
+        // Two at once: the one told last.
+        assert_eq!(
+            seen(&[("a", 10.0), ("b", 10.0)]).at(10.0),
+            Some(("b", true))
+        );
         // Nothing is known from no account, or from no time.
         assert!(!SignIns::default().seen("", 1.0));
         assert!(!SignIns::default().seen("a", f64::NAN));
