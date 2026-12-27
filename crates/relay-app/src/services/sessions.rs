@@ -228,6 +228,13 @@ impl AccountUsageView for AppUsage {
             Agent::Codex | Agent::Claude => None,
         }
     }
+
+    fn app_account(&self, agent: Agent) -> Option<String> {
+        match agent {
+            Agent::Claude => STATE.observed_desktop()?.active_profile_id,
+            Agent::Codex | Agent::Antigravity => None,
+        }
+    }
 }
 
 /// Whether an engine runs that can be told about the app's accounts.
@@ -281,8 +288,8 @@ pub fn accounts_changed(agent: Agent, account_id: Option<&str>) {
                 let Some(engine) = engine() else {
                     continue;
                 };
-                // The limits are read every few minutes: often enough for a phone, whose turns do
-                // not come through the page's calls.
+                // The limits are read every few minutes: often enough for a session that continues
+                // by itself, which no call starts.
                 find_claude_again();
                 for (agent, account_id) in next {
                     engine.accounts_changed(agent, account_id.as_deref());
@@ -365,6 +372,8 @@ fn open_engine_from(
         Engine::with_policy_and_accounts(store, providers, policy, Arc::clone(&source.accounts))
             .map_err(|error| error.to_string())?;
     engine.set_device_rights(devices);
+    // The bundled CLI also carries the work agents give each other.
+    engine.set_agents_command(source.approver.clone());
     Ok(engine)
 }
 
@@ -589,7 +598,17 @@ fn session_folder_of(
     let copy = match thread_id {
         Some(thread_id) => {
             let thread = engine
-                .with_store(|store| store.thread(thread_id))
+                .with_store(|store| {
+                    let thread = store.thread(thread_id)?;
+                    // A sub-session works where the one it belongs to does.
+                    match thread
+                        .as_ref()
+                        .and_then(|thread| thread.parent_id.as_deref())
+                    {
+                        Some(parent) => store.thread(parent),
+                        None => Ok(thread),
+                    }
+                })
                 .map_err(|_| FOLDER_NOT_CHECKED.to_owned())?;
             thread
                 .is_some_and(|thread| {
@@ -808,6 +827,7 @@ pub fn start() {
     // The engine tells running and waiting turns directly, not through the stream below.
     keep_awake::set_enabled(choices.keep_awake);
     engine.set_activity_listener(Arc::new(keep_awake::activity));
+    engine.set_look_for_agents(Arc::new(find_claude_again));
     let sub = engine.subscribe(Caller::Desktop);
     // The threads as they are once the stream is read: nothing is raised for them.
     let seen = snapshot(&engine).unwrap_or_default();
@@ -960,7 +980,7 @@ fn refresh_running(agents: &[Agent]) {
 
 /// Looks for Claude Code again: it was updated, or the copy the Claude app keeps was replaced by a
 /// later one, which removes the old one. A few file checks when nothing changed.
-pub fn find_claude_again() {
+fn find_claude_again() {
     refresh_running(&[Agent::Claude]);
 }
 

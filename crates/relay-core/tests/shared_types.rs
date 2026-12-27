@@ -29,7 +29,7 @@ fn default_settings_match_the_ts_defaults() {
 }
 
 /// `JSON.stringify(sessionSettings(DEFAULT_SETTINGS))` (shared/session-settings.ts).
-const DEFAULT_SESSION_SETTINGS_JSON: &str = r#"{"defaultAccess":"edit","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"notificationTitles":true,"keepAwake":true,"cliPaths":{}}"#;
+const DEFAULT_SESSION_SETTINGS_JSON: &str = r#"{"defaultAccess":"edit","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"notificationTitles":true,"keepAwake":true,"delegation":true,"cliPaths":{}}"#;
 
 #[test]
 fn session_settings_match_the_ts_defaults() {

@@ -29,7 +29,7 @@ pub mod time;
 pub mod usage_reader;
 pub mod util;
 
-pub use relay_agents::{agy_acp, approval, codex_app, delegate};
+pub use relay_agents::{agy_acp, approval, calls, codex_app, delegate};
 
 use relay_i18n::Locale;
 

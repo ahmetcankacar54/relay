@@ -197,6 +197,7 @@ fn samples() -> WireSamples {
             at: 1_750_000_008_000,
             partial: true,
         }),
+        parent_id: Some("thread-parent".to_string()),
     };
     let thread_minimal = Thread {
         id: "55555555666666667777777788888888".to_string(),
@@ -222,6 +223,7 @@ fn samples() -> WireSamples {
         continue_at: None,
         worktree: None,
         restore: None,
+        parent_id: None,
     };
     let file_diff = FileDiff {
         path: "src/lib.rs".to_string(),
@@ -352,6 +354,28 @@ fn samples() -> WireSamples {
             steps: 1,
             files: vec![],
             usage: None,
+        },
+        ItemKind::Delegation {
+            child_id: "99999999888888887777777766666666".to_string(),
+            agent: Agent::Codex,
+            title: "Cart summary".to_string(),
+            task: "Merge the summary box. Run its tests and say what you changed.".to_string(),
+            continued: true,
+            model: Some("gpt-6.3-astra".to_string()),
+            effort: Some("high".to_string()),
+            answer: Some("Merged; 12 tests pass.".to_string()),
+            truncated: false,
+        },
+        ItemKind::Delegation {
+            child_id: "99999999888888887777777766666667".to_string(),
+            agent: Agent::Antigravity,
+            title: "Empty cart drawing".to_string(),
+            task: "Draw the empty cart.".to_string(),
+            continued: false,
+            model: None,
+            effort: None,
+            answer: None,
+            truncated: false,
         },
     ];
 
@@ -727,6 +751,7 @@ fn samples() -> WireSamples {
                 continue_at: None,
                 worktree: None,
                 restore: None,
+                parent_id: None,
             },
         },
         limits_get: limits_sample(),

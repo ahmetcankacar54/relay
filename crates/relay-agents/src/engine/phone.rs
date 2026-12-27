@@ -4,8 +4,8 @@
 //! A device may see a thread while its project is open to phones, its account (when it runs as
 //! one) is open to phones ([`Policy::account_on_phone`]), it is not marked "not for phones"
 //! ([`Thread::not_for_phones`]) and the device keeps its right to act ([`DeviceRights`]),
-//! checked at the moment it acts. A thread it may not see answers exactly as one that does not
-//! exist.
+//! checked at the moment it acts; and a sub-session only while it may see the thread that gave it
+//! its work, too. A thread it may not see answers exactly as one that does not exist.
 //!
 //! Besides, a project's folder must stay where it was: no project is, holds or lies inside
 //! Relay's own data folder, and its folder is resolved again whenever it is used.
@@ -47,8 +47,16 @@ pub(super) fn phone_rule(
 pub(super) struct PhoneThread {
     not_for_phones: bool,
     account_id: Option<String>,
+    parent_id: Option<String>,
     /// Devices were last told that they see it.
     shown: bool,
+}
+
+/// `threads` with each sub-session after the thread it is under: whether devices see it depends on
+/// that one's place in their view.
+pub(super) fn parents_first(mut threads: Vec<Thread>) -> Vec<Thread> {
+    threads.sort_by_key(|thread| thread.parent_id.is_some());
+    threads
 }
 
 /// Whether a folder overlaps one of `data`: is one, holds one or lies inside one.
@@ -95,8 +103,14 @@ impl Core {
                 true,
                 known.not_for_phones,
                 known.account_id.as_deref(),
-            )
+            ) && self.parent_on_phone(known.parent_id.as_deref())
         })
+    }
+
+    /// Whether devices may see the thread that gave a sub-session its work, from the devices'
+    /// view; true for a thread that is no sub-session.
+    pub(super) fn parent_on_phone(&self, parent_id: Option<&str>) -> bool {
+        parent_id.is_none_or(|id| self.thread_on_phone(id))
     }
 
     /// Whether a device may see `thread` now, read from the store: what every method asks.
@@ -106,12 +120,19 @@ impl Core {
             .project(&thread.project_id)
             .map_err(map_store_err)?
             .is_some_and(|project| project.phone);
-        Ok(phone_rule(
+        let seen = phone_rule(
             self.policy.as_ref(),
             project_open,
             thread.not_for_phones,
             thread.account_id.as_deref(),
-        ))
+        );
+        match &thread.parent_id {
+            Some(parent_id) if seen => {
+                let parent = self.store()?.thread(parent_id).map_err(map_store_err)?;
+                parent.map_or(Ok(false), |parent| self.device_may_see(&parent))
+            }
+            _ => Ok(seen),
+        }
     }
 
     /// Whether devices may get an operation sent for `devices` now.
@@ -155,21 +176,21 @@ impl Core {
     /// Reads the devices' view from the store, as the engine starts: nobody has been told
     /// anything yet, so each thread counts as shown when the rule holds for it.
     pub(super) fn load_phone_view(&mut self) -> Result<(), EngineError> {
-        let threads = self.store()?.threads(true).map_err(map_store_err)?;
-        for thread in threads {
-            if self.phone_projects.contains(&thread.project_id) {
-                self.phone_threads.insert(
-                    thread.id.clone(),
-                    PhoneThread {
-                        not_for_phones: thread.not_for_phones,
-                        account_id: thread.account_id.clone(),
-                        shown: false,
-                    },
-                );
-                let shown = self.thread_on_phone(&thread.id);
-                if let Some(known) = self.phone_threads.get_mut(&thread.id) {
-                    known.shown = shown;
-                }
+        let mut threads = self.store()?.threads(true).map_err(map_store_err)?;
+        threads.retain(|thread| self.phone_projects.contains(&thread.project_id));
+        for thread in parents_first(threads) {
+            self.phone_threads.insert(
+                thread.id.clone(),
+                PhoneThread {
+                    not_for_phones: thread.not_for_phones,
+                    account_id: thread.account_id,
+                    parent_id: thread.parent_id,
+                    shown: false,
+                },
+            );
+            let shown = self.thread_on_phone(&thread.id);
+            if let Some(known) = self.phone_threads.get_mut(&thread.id) {
+                known.shown = shown;
             }
         }
         Ok(())
@@ -191,7 +212,7 @@ impl Core {
             project_open,
             thread.not_for_phones,
             thread.account_id.as_deref(),
-        );
+        ) && self.parent_on_phone(thread.parent_id.as_deref());
         if was != will {
             self.flush_coalesced_for_thread(&thread.id);
         }
@@ -201,6 +222,7 @@ impl Core {
                 PhoneThread {
                     not_for_phones: thread.not_for_phones,
                     account_id: thread.account_id.clone(),
+                    parent_id: thread.parent_id.clone(),
                     shown: will,
                 },
             );

@@ -15,9 +15,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use relay_core::sessions::{IndexedSession, assert_contained, scan_sessions};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approval;
+use crate::calls;
 use crate::delegate::{
     APPROVAL_DIR_ENV, APPROVAL_HOST_PID_ENV, APPROVAL_SERVER, APPROVAL_TOOL, APPROVAL_WAIT_ENV,
     Agent, end, is_model, is_session_id,
@@ -30,8 +31,8 @@ use crate::model::{
     NoticeLevel, PlanEntry, PlanStatus, ToolKind, TurnUsage, capped,
 };
 use crate::provider::{
-    AccountInfo, Accounts, ApprovalAnswer, ExternalMessage, ExternalSession, Provider,
-    ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
+    AccountInfo, Accounts, AgentsServer, ApprovalAnswer, ExternalMessage, ExternalSession,
+    Provider, ProviderEvent, Reply, ReplyReceiver, Sink, Stop, TurnEnd, TurnRequest,
 };
 use crate::providers::claude_catalog::{self, Catalog, words};
 use crate::providers::cli::{VERSION_WAIT, cli_version};
@@ -92,20 +93,18 @@ const APPROVAL_NOT_DELIVERED_TEXT: &str =
     "Relay could not pass your answer to Claude Code. It will keep trying while this turn runs.";
 const ALLOW_NOT_DELIVERED_TEXT: &str = "Relay could not pass your permission to Claude Code, so nothing was allowed and the turn ended.";
 
-/// Private temporary folder holding `<id>.request.json` and `<id>.decision` files for one turn.
+/// Private folder holding `<id>.request.json` and `<id>.decision` files for one turn. Whoever can
+/// write there answers for the owner, so it lies where Relay keeps its own ([`TurnRequest::runs`]).
 /// Removed automatically when the turn finishes or unwinds.
 struct ApprovalDir {
     path: PathBuf,
 }
 
 impl ApprovalDir {
-    fn create() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
+    fn create(runs: &Path) -> std::io::Result<Self> {
+        relay_core::fs_util::create_private_dir_all(runs)?;
         for _ in 0..8 {
-            let path = base.join(format!(
-                "relay-claude-approvals-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let path = runs.join(format!("approvals-{}", uuid::Uuid::new_v4().simple()));
             match relay_core::fs_util::create_private_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -481,7 +480,7 @@ impl Provider for ClaudeProvider {
         };
 
         let approval_dir = if needs_approver {
-            match ApprovalDir::create() {
+            match ApprovalDir::create(&request.runs) {
                 Ok(dir) => Some(dir),
                 Err(err) => {
                     return TurnEnd::Failed(Failure {
@@ -745,30 +744,50 @@ fn build_args(
     if !request.files.is_empty() {
         args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
     }
+    let mut servers = Map::new();
+    let mut about_tools = Vec::new();
     if let (Some(approver), Some(dir)) = (approver, approval_dir) {
         let server = json!({
-            "mcpServers": {
-                APPROVAL_SERVER: {
-                    "command": approver.to_string_lossy(),
-                    "args": ["__approver"],
-                    "timeout": APPROVAL_MCP_TIMEOUT_MS,
-                    "env": {
-                        APPROVAL_DIR_ENV: dir.to_string_lossy(),
-                        APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
-                        // The approver stops waiting once this process is gone.
-                        APPROVAL_HOST_PID_ENV: std::process::id().to_string(),
-                    },
-                }
-            }
+            "command": approver.to_string_lossy(),
+            "args": ["__approver"],
+            "timeout": APPROVAL_MCP_TIMEOUT_MS,
+            "env": {
+                APPROVAL_DIR_ENV: dir.to_string_lossy(),
+                APPROVAL_WAIT_ENV: APPROVAL_WAIT_SECS.to_string(),
+                // The approver stops waiting once this process is gone.
+                APPROVAL_HOST_PID_ENV: std::process::id().to_string(),
+            },
         });
-        args.extend([
-            "--mcp-config".to_owned(),
-            server.to_string(),
+        servers.insert(APPROVAL_SERVER.to_owned(), server);
+        about_tools.extend([
             "--permission-prompt-tool".to_owned(),
             format!("mcp__{APPROVAL_SERVER}__{APPROVAL_TOOL}"),
         ]);
     }
-    // The permission mode comes after `--mcp-config` (which accepts multiple values), and the
+    if let Some(agents) = &request.agents {
+        let server = json!({
+            "command": agents.command.to_string_lossy(),
+            "args": agents.args(),
+            "timeout": AgentsServer::CALL_LIMIT.as_millis() as u64,
+            "env": agents.env().into_iter().collect::<HashMap<_, _>>(),
+            // Its tools are there from the start, not only once Claude Code searched for them.
+            "alwaysLoad": true,
+        });
+        servers.insert(calls::SERVER.to_owned(), server);
+        // Each by its whole name: a rule for the server would speak for one that only starts so.
+        let own =
+            [calls::GIVE, calls::RESULT].map(|tool| format!("mcp__{}__{tool}", calls::SERVER));
+        about_tools.extend(["--allowedTools".to_owned(), own.join(",")]);
+    }
+    if !servers.is_empty() {
+        args.extend([
+            "--mcp-config".to_owned(),
+            json!({ "mcpServers": servers }).to_string(),
+        ]);
+        args.extend(about_tools);
+    }
+    // The permission mode comes after `--mcp-config` (which accepts multiple values, as
+    // `--allowedTools` does), and the
     // owner's text comes last after `--` so a leading dash is never parsed as an option. With
     // images the text goes to stdin instead, beside them.
     args.extend([

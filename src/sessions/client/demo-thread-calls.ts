@@ -174,6 +174,30 @@ export function createDemoThreadCalls(
     continuations.clear();
   }
 
+  /** The sub-sessions of a thread: they are archived and removed with it. */
+  function subsOf(threadId: string): string[] {
+    return [...threads.values()]
+      .filter((thread) => thread.parentId === threadId)
+      .map((thread) => thread.id);
+  }
+
+  function removeOne(threadId: string): void {
+    cancelContinuation(threadId, false);
+    const active = running.get(threadId);
+    if (active) {
+      signalStop(active);
+      finishTurn(threadId, active.token, { kind: "interrupted" }, true);
+    }
+    const idx = waitQueue.indexOf(threadId);
+    if (idx >= 0) waitQueue.splice(idx, 1);
+    threads.delete(threadId);
+    itemsByThread.delete(threadId);
+    queuedByThread.delete(threadId);
+    autoTitled.delete(threadId);
+    dropThreadAttachments(threadId);
+    emit({ op: "thread-remove", id: threadId });
+  }
+
   /** The thread methods of `call`; anything else is an unknown method. */
   function threadCall<M extends keyof SessionsMethods>(
     method: M,
@@ -542,20 +566,7 @@ export function createDemoThreadCalls(
         if (!threads.has(p.id)) {
           throw new SessionsError("not-found", "Not found.");
         }
-        cancelContinuation(p.id, false);
-        const active = running.get(p.id);
-        if (active) {
-          signalStop(active);
-          finishTurn(p.id, active.token, { kind: "interrupted" }, true);
-        }
-        const idx = waitQueue.indexOf(p.id);
-        if (idx >= 0) waitQueue.splice(idx, 1);
-        threads.delete(p.id);
-        itemsByThread.delete(p.id);
-        queuedByThread.delete(p.id);
-        autoTitled.delete(p.id);
-        dropThreadAttachments(p.id);
-        emit({ op: "thread-remove", id: p.id });
+        for (const id of [...subsOf(p.id), p.id]) removeOne(id);
         return {} as SessionsMethods[M]["result"];
       }
 
@@ -576,6 +587,13 @@ export function createDemoThreadCalls(
         };
         threads.set(p.id, updated);
         emit({ op: "thread-upsert", thread: updated });
+        if (p.archived !== undefined) {
+          for (const id of subsOf(p.id)) {
+            const sub: Thread = { ...threads.get(id)!, archived: p.archived };
+            threads.set(id, sub);
+            emit({ op: "thread-upsert", thread: sub });
+          }
+        }
         return { thread: clone(updated) } as SessionsMethods[M]["result"];
       }
 

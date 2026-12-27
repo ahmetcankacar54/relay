@@ -116,7 +116,8 @@ impl Core {
     /// project's repository that Relay made, known by git's record of it
     /// ([`Core::copy_record`]; [`COPY_MOVED_TEXT`], also for a copy whose record is not known);
     /// for a device (`for_device`), while it does not overlap Relay's data folder
-    /// ([`DATA_FOLDER_TEXT`]). The folder comes as resolved.
+    /// ([`DATA_FOLDER_TEXT`]). A sub-session runs where the thread it belongs to does. The folder
+    /// comes as resolved.
     pub(super) fn checked_thread_folder(
         &self,
         thread: &Thread,
@@ -126,6 +127,7 @@ impl Core {
             Ok(folder) => folder,
             Err(why) => return Ok(Err(why)),
         };
+        let thread = &self.folder_owner(thread)?;
         let Some(worktree) = &thread.worktree else {
             return Ok(Ok(project));
         };
@@ -154,6 +156,16 @@ impl Core {
             return Ok(Err(DATA_FOLDER_TEXT));
         }
         Ok(Ok(now))
+    }
+
+    /// The thread whose folder `thread` runs in: its own, or, for a sub-session, the one it belongs
+    /// to.
+    pub(super) fn folder_owner(&self, thread: &Thread) -> Result<Thread, EngineError> {
+        let owner = match &thread.parent_id {
+            Some(id) => self.store()?.thread(id).map_err(map_store_err)?,
+            None => None,
+        };
+        Ok(owner.unwrap_or_else(|| thread.clone()))
     }
 
     /// The folder of git's record of thread `thread_id`'s working copy, as kept when it was made;

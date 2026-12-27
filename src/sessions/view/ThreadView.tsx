@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/data/i18n";
 import { newSessionDraftKey, threadDraftKey } from "../lib/drafts";
+import { focusIsLost } from "../lib/focus";
 import { isActiveThreadState } from "../lib/threads";
 import { canUndoFromHere } from "../lib/restore";
 import { reverseTurn, turnEdits } from "../lib/reverse-patch";
@@ -319,6 +320,17 @@ export function ThreadView({
   }, []);
   const onOpenLink = canOpenLinks ? handleRequestOpenLink : undefined;
 
+  // A sub-session from its line, or the session it came from out of its header: what was pressed
+  // goes with the thread it was in, so the focus it had goes to the message box. A phone's
+  // keyboard would come up for that.
+  const openRelated = (id: string) => {
+    void store.openThread(id);
+    if (isNarrow) return;
+    requestAnimationFrame(() => {
+      if (focusIsLost()) activeComposerRef.current?.focus();
+    });
+  };
+
   const listButton =
     showListButton && onOpenList ? (
       <Button
@@ -447,6 +459,7 @@ export function ThreadView({
         listButton={listButton}
         isNarrow={isNarrow}
         rename={rename}
+        onOpenParent={openRelated}
         onTogglePin={() => void actions.handleTogglePin()}
         onToggleArchive={() => void actions.handleToggleArchive()}
         onMarkUnread={() => void actions.handleMarkUnread()}
@@ -462,8 +475,9 @@ export function ThreadView({
         stoppingCommands={actions.stoppingCommands}
         onStopCommands={() => void actions.handleStopCommands()}
         onTogglePhones={
-          // Only the desktop changes it, and only where phones could see the thread at all.
-          store.client.desktop === true && project?.phone
+          // Only the desktop changes it, and only where phones could see the thread at all; a
+          // sub-session is kept from them with the session that gave it its work.
+          store.client.desktop === true && project?.phone && !thread.parentId
             ? () => void actions.handleTogglePhones()
             : undefined
         }
@@ -492,6 +506,7 @@ export function ThreadView({
         scroll={scroll}
         responses={responses}
         onOpenLink={onOpenLink}
+        onOpenThread={openRelated}
         onRetryPending={(clientMsgId) =>
           void store.retrySend(activeThreadId, clientMsgId)
         }

@@ -8,7 +8,7 @@ use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profil
 use relay_core::shared::quota_windows::model_only_usage;
 use relay_core::shared::types::js::date_parse;
 use relay_core::shared::types::{
-    Account, AccountProvider, AccountUsage, ModelWindowPeriod, UsageStatus,
+    Account, AccountKind, AccountProvider, AccountUsage, ModelWindowPeriod, UsageStatus,
 };
 use relay_core::store::Store as AccountStore;
 
@@ -22,6 +22,10 @@ pub trait AccountUsageView: Send + Sync {
     fn usage(&self, account_id: &str) -> Option<AccountUsage>;
     /// The Relay account `agent`'s own CLI is signed in with, when the app knows it.
     fn cli_account(&self, _agent: Agent) -> Option<String> {
+        None
+    }
+    /// The Relay account `agent`'s own app is signed in with, when the app knows it.
+    fn app_account(&self, _agent: Agent) -> Option<String> {
         None
     }
 }
@@ -204,6 +208,13 @@ impl Accounts for RelayAccounts {
         }
     }
 
+    fn in_use(&self, agent: Agent) -> Option<String> {
+        let account_id = self.usage.as_ref()?.app_account(agent)?;
+        let account = self.store.account(&account_id).ok()?;
+        (is_account_of(&account, agent) && account.kind == AccountKind::Personal)
+            .then_some(account_id)
+    }
+
     fn open(&self, agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
         if agent != Agent::Claude {
             return Err("This agent does not use Relay accounts.".to_owned());
@@ -236,7 +247,7 @@ impl Accounts for RelayAccounts {
 
 #[cfg(test)]
 mod tests {
-    use relay_core::shared::types::{AccountKind, CreateAccount};
+    use relay_core::shared::types::CreateAccount;
     use relay_core::store::StoreOptions;
 
     use super::*;
@@ -295,5 +306,41 @@ mod tests {
             "This account's Claude Code profile is busy."
         );
         drop(exclusive);
+    }
+
+    #[test]
+    fn work_the_owner_chose_no_account_for_never_runs_as_a_work_account() {
+        struct SignedIn(std::sync::Mutex<String>);
+        impl AccountUsageView for SignedIn {
+            fn usage(&self, _account_id: &str) -> Option<AccountUsage> {
+                None
+            }
+            fn app_account(&self, _agent: Agent) -> Option<String> {
+                Some(self.0.lock().unwrap().clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(home.path(), StoreOptions::default()).unwrap());
+        let made = |name: &str, kind, provider| {
+            let new = CreateAccount {
+                name: name.to_owned(),
+                kind,
+                group: None,
+                provider: Some(provider),
+            };
+            store.create(&new).unwrap().id
+        };
+        let own = made("Alto", AccountKind::Personal, AccountProvider::Claude);
+        let work = made("Vertex", AccountKind::Work, AccountProvider::Claude);
+        let codex = made("Codex", AccountKind::Personal, AccountProvider::Codex);
+        let view = Arc::new(SignedIn(std::sync::Mutex::new(own.clone())));
+        let accounts = RelayAccounts::new(Arc::clone(&store), home.path().join("locks"));
+        assert_eq!(accounts.in_use(Agent::Claude), None);
+        let accounts = accounts.with_usage(Arc::clone(&view) as Arc<dyn AccountUsageView>);
+        assert_eq!(accounts.in_use(Agent::Claude), Some(own));
+        for other in [work, codex, "gone".to_owned()] {
+            *view.0.lock().unwrap() = other;
+            assert_eq!(accounts.in_use(Agent::Claude), None);
+        }
     }
 }

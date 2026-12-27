@@ -12,11 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
-import {
-  hiddenMark,
-  type ArrangedList,
-  type ListedProject,
-} from "../lib/threads";
+import type { ArrangedList, ListedProject } from "../lib/threads";
 import { StateMark } from "./StateMark";
 import type { ListView } from "./useListView";
 
@@ -136,10 +132,9 @@ function ProjectGroup({
   onContinue,
   onRemoveProject,
 }: ProjectSectionsProps & { group: ListedProject }) {
-  const { project, threads, shown, hidden, closed, folds } = group;
+  const { project, threads, shown, hidden, mark, closed, folds } = group;
   const listId = `sessions-project-${project.id}`;
   const line = roomy ? "min-h-11 text-xs" : "h-7 text-sm";
-  const mark = hiddenMark(hidden);
   const empty = threads.length === 0 && !group.elsewhere && !closed;
   const hasMenu = canRemove || (canContinue && !project.missing);
   const buttons = (project.missing ? 0 : 1) + (hasMenu ? 1 : 0);

@@ -352,6 +352,9 @@ impl Engine {
         kind: ItemKind,
         launches: &mut Vec<TurnLaunch>,
     ) {
+        if core.is_own_call(thread_id, &kind) {
+            return;
+        }
         let turn = core.running[thread_id].turn;
         let kind = cap_item_kind(kind);
         let item = match core.store.as_ref().unwrap().append_item(

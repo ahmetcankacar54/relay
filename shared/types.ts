@@ -1126,6 +1126,9 @@ export interface SessionSettings {
   notificationTitles?: boolean;
   /** Keep this Mac awake while an agent works (never the display); missing means on. */
   keepAwake?: boolean;
+  /** A session's agent can give a piece of its work to another agent, which does it in a
+   * sub-session; missing means on. */
+  delegation?: boolean;
   /** As the store keeps them; set only through `sessionsSetCliPath` and `sessionsPickCli`. */
   cliPaths?: SessionCliPaths;
   /**

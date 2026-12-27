@@ -465,6 +465,7 @@ const state: Snapshot = {
       defaultAccess: "edit",
       notify: { approval: true, answer: true, failure: true, finished: false },
       keepAwake: true,
+      delegation: true,
     },
     // Phone access on, the first (personal) account open to phones (Settings → Phone access).
     phone: { enabled: true, accounts: [ids[0]] },

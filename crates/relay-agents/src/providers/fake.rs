@@ -285,6 +285,37 @@ impl Provider for FakeProvider {
                     }
                     None => return TurnEnd::Interrupted,
                 }
+            } else if let Some((tool, arguments)) = line
+                .strip_prefix("call ")
+                .and_then(|rest| rest.trim().split_once(' '))
+            {
+                // `call delegate {"to":"codex","task":"say hello"}`: one of Relay's own tools,
+                // with the step a CLI shows for it.
+                sink.event(ProviderEvent::Started {
+                    key: format!("{key}-call"),
+                    kind: ItemKind::ToolCall {
+                        tool: ToolKind::Mcp,
+                        title: format!("{}.{tool}", crate::calls::SERVER),
+                        input: Some(arguments.to_owned()),
+                        output: None,
+                        truncated: false,
+                        exit_code: None,
+                        diffs: vec![],
+                    },
+                });
+                let Some(agents) = &request.agents else {
+                    return TurnEnd::Failed(build_failure("no other agents"));
+                };
+                let call = crate::calls::Call {
+                    tool: tool.to_owned(),
+                    arguments: serde_json::from_str(arguments).unwrap_or_default(),
+                };
+                let never = std::sync::atomic::AtomicBool::new(false);
+                let said = crate::calls::call(&agents.dir, &call, &never, &|| stop.is_set())
+                    .map_or_else(|why| why, |report| report.to_string());
+                if stream_text(sink, stop, &key, &said, false) {
+                    return TurnEnd::Interrupted;
+                }
             } else if let Some(class_name) = line.strip_prefix("fail ") {
                 return TurnEnd::Failed(build_failure(class_name.trim()));
             } else if let Some(kib_str) = line.strip_prefix("big ")

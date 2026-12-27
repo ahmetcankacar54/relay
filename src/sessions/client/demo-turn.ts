@@ -14,6 +14,7 @@ import {
   type DemoState,
   type TurnEnd,
 } from "./demo-engine";
+import { createDemoDelegation } from "./demo-delegation";
 import type { DemoRecords } from "./demo-records";
 import { createDemoScript } from "./demo-script";
 
@@ -29,6 +30,10 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
     autoTitled,
   } = s;
   const { emit, appendItem, updateItem, appendChunk } = records;
+  const delegation = createDemoDelegation(s, records, {
+    startTurn,
+    signalStop,
+  });
 
   function waitStep(active: ActiveTurn): Promise<boolean> {
     if (active.stopped || s.shutDown) return Promise.resolve(true);
@@ -217,13 +222,16 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
       ...thread,
       updatedAt: Date.now(),
     };
+    // Work given by another session is that one's to read.
+    const keepsRead =
+      s.focused === threadId || delegation.isGiven(active.messageId);
     if (end.kind === "completed") {
       updatedThread.state = "idle";
-      updatedThread.unread = s.focused !== threadId || thread.unread;
+      updatedThread.unread = !keepsRead || thread.unread;
       delete updatedThread.error;
     } else if (end.kind === "failed") {
       updatedThread.state = "failed";
-      updatedThread.unread = s.focused !== threadId || thread.unread;
+      updatedThread.unread = !keepsRead || thread.unread;
       updatedThread.error = end.failure;
     } else {
       updatedThread.state = "idle";
@@ -231,6 +239,7 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
     }
     threads.set(threadId, updatedThread);
     emit({ op: "thread-upsert", thread: updatedThread });
+    delegation.settle(active, end);
 
     if (suppressAutoStart) return;
 
@@ -281,6 +290,7 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
     waitUntilStopped,
     streamText,
     finishTurn,
+    giveWork: delegation.give,
   });
 
   function startTurn(thread: Thread, message: Message): Message {
@@ -352,7 +362,8 @@ export function createDemoTurns(s: DemoState, records: DemoRecords) {
     };
     running.set(thread.id, active);
 
-    void Promise.resolve().then(() => runScriptedTurn(active, message.text));
+    const script = delegation.scriptOf(message.id) ?? message.text;
+    void Promise.resolve().then(() => runScriptedTurn(active, script));
     return message;
   }
 

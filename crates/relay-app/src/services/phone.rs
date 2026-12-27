@@ -45,10 +45,8 @@ use relay_agents::model::{AccessMode, Caller};
 use relay_agents::providers::cli::cli_output;
 use relay_core::process_lock::LockBy;
 use relay_core::shared::phone_settings::{PHONE_ADDRESS_FILE, PhoneChoices, phone_settings};
-use relay_core::shared::session_settings::session_settings;
-use relay_core::shared::types::{
-    AccountKind, AccountProvider, PhoneSettings, RelaySettings, SessionAccess,
-};
+use relay_core::shared::session_settings::{SessionChoices, session_settings};
+use relay_core::shared::types::{AccountKind, AccountProvider, PhoneSettings, RelaySettings};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -309,8 +307,9 @@ struct OpenToPhones {
 
 /// The engine's [`Policy`] from what the owner chose: the Claude accounts open to phones and the
 /// CLIs' limits (kept here, set from the settings at start and by this module's calls), Full
-/// access per device (`devices.json`, read each time it is asked), and the access new sessions
-/// start with (the owner's "Default access for new sessions", read each time it is asked).
+/// access per device (`devices.json`, read each time it is asked), and the owner's choices for
+/// sessions (their default access, and whether agents may give each other work), read each time
+/// they are asked.
 pub struct AppPolicy {
     files: DeviceFiles,
     open: Mutex<OpenToPhones>,
@@ -319,8 +318,8 @@ pub struct AppPolicy {
     /// Whether an id is one of Relay's accounts now: an id left open after its account went is
     /// open to no phone.
     exists: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    /// The owner's "Default access for new sessions" now.
-    default_access: Box<dyn Fn() -> SessionAccess + Send + Sync>,
+    /// The owner's choices for sessions now.
+    sessions: Box<dyn Fn() -> SessionChoices + Send + Sync>,
 }
 
 impl AppPolicy {
@@ -331,7 +330,7 @@ impl AppPolicy {
             open: Mutex::new(OpenToPhones::default()),
             changing: Mutex::new(()),
             exists: Box::new(|_| true),
-            default_access: Box::new(|| session_settings(None).default_access),
+            sessions: Box::new(|| session_settings(None)),
         };
         policy.set(choices);
         policy
@@ -343,13 +342,13 @@ impl AppPolicy {
         self
     }
 
-    /// Answers the owner's "Default access for new sessions" as `read` gives it each time it is
-    /// asked (else the default a registry without the setting reads as).
-    pub fn with_default_access(
+    /// Answers the owner's choices for sessions as `read` gives them each time one is asked (else
+    /// the defaults a registry without them reads as).
+    pub fn with_sessions(
         mut self,
-        read: impl Fn() -> SessionAccess + Send + Sync + 'static,
+        read: impl Fn() -> SessionChoices + Send + Sync + 'static,
     ) -> Self {
-        self.default_access = Box::new(read);
+        self.sessions = Box::new(read);
         self
     }
 
@@ -387,7 +386,11 @@ impl Policy for AppPolicy {
     }
 
     fn default_access(&self) -> Option<AccessMode> {
-        AccessMode::parse((self.default_access)().as_str())
+        AccessMode::parse((self.sessions)().default_access.as_str())
+    }
+
+    fn delegation(&self) -> bool {
+        (self.sessions)().delegation
     }
 }
 
@@ -1060,10 +1063,11 @@ pub fn policy() -> Arc<AppPolicy> {
                         .store
                         .with_state(|state| state.accounts.iter().any(|account| account.id == id))
                 })
-                .with_default_access(|| {
-                    STATE.service().store.with_state(|state| {
-                        session_settings(state.settings.sessions.as_ref()).default_access
-                    })
+                .with_sessions(|| {
+                    STATE
+                        .service()
+                        .store
+                        .with_state(|state| session_settings(state.settings.sessions.as_ref()))
                 }),
         )
     }))
@@ -1447,6 +1451,7 @@ mod tests {
     use relay_agents::engine::{DefaultPolicy, DeviceRights};
     use relay_agents::store::Store;
     use relay_core::shared::phone_settings::default_phone_settings;
+    use relay_core::shared::types::SessionAccess;
 
     use super::*;
 
@@ -1738,24 +1743,27 @@ mod tests {
         assert!(!policy.full_on_phone(&device.id));
     }
 
-    /// The policy answers the owner's "Default access for new sessions" as the settings hold it
-    /// each time it is asked, "edit" when the owner never chose; `agents.get` carries it to the
-    /// desktop and to a paired phone alike.
+    /// The policy answers the owner's choices for sessions as the settings hold them each time one
+    /// is asked, the defaults when the owner never chose; `agents.get` carries the default access
+    /// to the desktop and to a paired phone alike.
     #[test]
-    fn the_policy_answers_the_owners_default_access_for_new_sessions() {
+    fn the_policy_answers_the_owners_choices_for_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let files = files(dir.path());
-        assert_eq!(
-            AppPolicy::new(files.clone(), &default_phone_settings()).default_access(),
-            Some(AccessMode::Edit)
-        );
-        let chosen = Arc::new(Mutex::new(SessionAccess::Read));
-        let policy =
-            AppPolicy::new(files.clone(), &default_phone_settings()).with_default_access({
-                let chosen = Arc::clone(&chosen);
-                move || *lock(&chosen)
-            });
+        let never = AppPolicy::new(files.clone(), &default_phone_settings());
+        assert_eq!(never.default_access(), Some(AccessMode::Edit));
+        assert!(never.delegation());
+        let chosen = Arc::new(Mutex::new(SessionChoices {
+            default_access: SessionAccess::Read,
+            delegation: false,
+            ..session_settings(None)
+        }));
+        let policy = AppPolicy::new(files.clone(), &default_phone_settings()).with_sessions({
+            let chosen = Arc::clone(&chosen);
+            move || lock(&chosen).clone()
+        });
         assert_eq!(policy.default_access(), Some(AccessMode::Read));
+        assert!(!policy.delegation());
 
         let store = Store::open(&dir.path().join("sessions"), LockBy::App).unwrap();
         let engine = Engine::with_policy_and_accounts(
@@ -1782,7 +1790,7 @@ mod tests {
         let phone = Caller::Device { id };
         assert_eq!(answered(&Caller::Desktop), "read");
         assert_eq!(answered(&phone), "read");
-        *lock(&chosen) = SessionAccess::Auto;
+        lock(&chosen).default_access = SessionAccess::Auto;
         assert_eq!(answered(&Caller::Desktop), "auto");
         assert_eq!(answered(&phone), "auto");
         engine.shutdown();

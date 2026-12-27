@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Op, Project, Thread};
 use crate::provider::TurnEnd;
 
-use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT};
+use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT, parents_first};
 use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{Core, Engine, EngineError, forget_of, forget_threads, map_store_err};
@@ -158,6 +158,7 @@ impl Engine {
             }
 
             for tid in &thread_ids {
+                core.settle_works_of(tid);
                 core.removing.remove(tid);
             }
             core.removing_projects.remove(project_id);
@@ -187,6 +188,7 @@ impl Engine {
             for tid in thread_ids {
                 core.fallback_titles.remove(&tid);
                 core.held_said.remove(&tid);
+                core.desk.folders.remove(&tid);
                 let devices_saw_it = core.forget_on_phone(&tid);
                 core.emit_op(
                     Op::ThreadRemove { id: tid },
@@ -259,7 +261,7 @@ impl Engine {
             Audience::project(&project.id),
         );
         // Each thread the rule lets devices see arrives for them as new.
-        for thread in threads {
+        for thread in parents_first(threads) {
             core.show_on_phone(&thread);
         }
         Ok(project)

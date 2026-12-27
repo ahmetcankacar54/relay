@@ -76,14 +76,18 @@ const NOTIFY = [
 
 /**
  * What a change of the Sessions group sends: a patch of `sessions` replaces the whole group but
- * the CLI paths, so it always carries all four, the ones not changed as stored.
+ * the CLI paths, so it always carries every choice, the ones not changed as stored.
  */
 export function sessionsPatch(
   current: SessionChoices,
   change: Partial<
     Pick<
       SessionChoices,
-      "defaultAccess" | "notify" | "notificationTitles" | "keepAwake"
+      | "defaultAccess"
+      | "notify"
+      | "notificationTitles"
+      | "keepAwake"
+      | "delegation"
     >
   >,
 ): SessionSettingsPatch {
@@ -92,6 +96,7 @@ export function sessionsPatch(
     notify: change.notify ?? current.notify,
     notificationTitles: change.notificationTitles ?? current.notificationTitles,
     keepAwake: change.keepAwake ?? current.keepAwake,
+    delegation: change.delegation ?? current.delegation,
   };
 }
 
@@ -110,9 +115,10 @@ function useSessionChoices() {
 }
 
 /**
- * Settings → Sessions: the access a new session starts with, the folder working copies are made
- * in, and (macOS) keeping the Mac awake while an agent works. Which session events notify is
- * chosen with every other notification (`SessionNotificationGroup`); one line here says which do.
+ * Settings → Sessions: the access a new session starts with, whether agents give each other work,
+ * the folder working copies are made in, and (macOS) keeping the Mac awake while an agent works.
+ * Which session events notify is chosen with every other notification (`SessionNotificationGroup`);
+ * one line here says which do.
  */
 export function SessionsGroup() {
   const { api, busy, action, data } = useRelay();
@@ -161,6 +167,18 @@ export function SessionsGroup() {
           </Fragment>
         ))}
       </dl>
+      <SettingRow
+        label={t("settings.sessions.delegation")}
+        htmlFor="sessions-delegation"
+        description={t("settings.sessions.delegationDescription")}
+      >
+        <Switch
+          id="sessions-delegation"
+          checked={current.delegation}
+          disabled={disabled}
+          onCheckedChange={(delegation) => save({ delegation })}
+        />
+      </SettingRow>
       <WorktreeFolderRow api={api} action={action} busy={busy} t={t} />
       {data?.diagnostics.platform === "darwin" && (
         <SettingRow

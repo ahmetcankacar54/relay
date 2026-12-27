@@ -4,15 +4,16 @@
 //! anything else is checked.
 //!
 //! Nothing is staged or committed while anything may write in the folder ([`Core::may_write`]):
-//! for a thread with a live working copy, the thread itself and every thread without one of a
-//! project whose folder lies inside the copy ([`Core::copy_writers`], which deleting and restoring
-//! a copy ask too); for a thread in its project's own folder, every thread without one of the
+//! for a thread with a live working copy, the thread itself with its sub-sessions and every thread
+//! without one of a project whose folder lies inside the copy ([`Core::copy_writers`], which
+//! deleting and restoring a copy ask too); for a thread in its project's own folder, every thread without one of the
 //! project and of every project whose folder lies inside that folder (a package of a monorepo added
 //! as a project of its own) or holds it. While a stage or a commit runs, no turn of those threads
 //! starts ([`Ending`], taken for each of them under the same lock that found them idle). The
 //! engine's lock is never held while git runs. Nothing is kept in the store and no event goes out:
 //! the page reads Changes again itself.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::commit::{
@@ -67,7 +68,7 @@ fn has_live_copy(thread: &Thread) -> bool {
 }
 
 impl Core {
-    /// The threads without a live working copy of every project whose folder, resolved now or
+    /// The threads that run in no live working copy, of every project whose folder, resolved now or
     /// where it resolved when added, is one `counts` takes.
     fn threads_in(&self, counts: impl Fn(&Path) -> bool) -> Result<Vec<Thread>, EngineError> {
         let store = self.store()?;
@@ -82,18 +83,31 @@ impl Core {
                 projects.push(project.id);
             }
         }
-        Ok(store
-            .threads(true)
-            .map_err(map_store_err)?
+        let threads = store.threads(true).map_err(map_store_err)?;
+        let copies: HashSet<String> = threads
+            .iter()
+            .filter(|thread| has_live_copy(thread))
+            .map(|thread| thread.id.clone())
+            .collect();
+        Ok(threads
             .into_iter()
-            .filter(|other| projects.contains(&other.project_id) && !has_live_copy(other))
+            .filter(|other| {
+                projects.contains(&other.project_id)
+                    && !copies.contains(other.parent_id.as_ref().unwrap_or(&other.id))
+            })
             .collect())
     }
 
-    /// The threads that may write in the live working copy of `thread`: `thread` itself, and
-    /// every thread without a live copy of a project whose folder lies inside the copy.
+    /// The threads that may write in the live working copy of `thread`: `thread` itself with its
+    /// sub-sessions, and every thread without a live copy of a project whose folder lies inside
+    /// the copy.
     pub(super) fn copy_writers(&self, thread: &Thread) -> Result<Vec<Thread>, EngineError> {
         let mut writers = vec![thread.clone()];
+        writers.extend(
+            self.store()?
+                .sub_threads(&thread.id)
+                .map_err(map_store_err)?,
+        );
         let real = self
             .store()?
             .worktree_real_path(&thread.id)
@@ -135,7 +149,7 @@ impl Core {
     /// checked now: nothing that may write in its folder runs ([`COMMIT_BUSY_TEXT`]), and the
     /// folder is used as Changes uses it (the sentences of [`Core::checked_thread_folder`]).
     fn commit_asked(&self, caller: &Caller, thread_id: &str) -> Result<Asked, EngineError> {
-        let thread = load_visible_thread(self, caller, thread_id)?;
+        let thread = self.folder_owner(&load_visible_thread(self, caller, thread_id)?)?;
         let writers = self.commit_writers(&thread)?;
         if writers.iter().any(|writer| self.may_write(writer)) {
             return Err(EngineError::Busy(COMMIT_BUSY_TEXT.to_owned()));
@@ -144,7 +158,7 @@ impl Core {
             .checked_thread_folder(&thread, false)?
             .map_err(|why| EngineError::Invalid(why.to_owned()))?;
         let record = if has_live_copy(&thread) {
-            self.copy_record(thread_id)?
+            self.copy_record(&thread.id)?
         } else {
             None
         };

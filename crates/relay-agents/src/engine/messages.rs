@@ -321,12 +321,12 @@ impl Engine {
                 thread = saved;
             }
 
-            if !core.may_start_now(thread_id) {
+            if !core.may_start_now(&thread) {
                 thread.state = ThreadState::Queued;
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
                 core.emit_thread_upsert(saved);
-                core.wait_for_slot(thread_id, Some(caller.clone()), None);
+                core.wait_for_slot(&thread, Some(caller.clone()), None);
                 None
             } else {
                 let (_, launch) = start_turn_locked(&mut core, &self.self_weak, thread, next_msg)?;
@@ -357,6 +357,7 @@ impl Engine {
             .map_err(map_store_err)?;
         full_started(&mut core, thread_id, message_id);
         left_queue(&mut core, thread_id, message_id);
+        core.settle_work(message_id);
 
         if thread.state == ThreadState::Queued
             && core
@@ -388,7 +389,7 @@ impl Engine {
 /// What follows a message a send has just stored: the thread's update, and the start of its next
 /// waiting message when it runs nothing. Nothing here fails the send: a step that fails leaves
 /// the message waiting, or failed when its start failed.
-fn after_enqueue(
+pub(super) fn after_enqueue(
     core: &mut Core,
     engine_weak: &Weak<Engine>,
     mut thread: Thread,
@@ -405,14 +406,14 @@ fn after_enqueue(
             core.emit_thread_upsert(saved);
         }
         None
-    } else if !core.may_start_now(&thread_id) {
+    } else if !core.may_start_now(&thread) {
         thread.state = ThreadState::Queued;
         thread.updated_at = now;
         if let Ok(saved) = save_thread(core, &thread) {
             core.emit_thread_upsert(saved);
         }
         // It waits for a free slot even when its state could not be saved.
-        core.wait_for_slot(&thread_id, Some(by.clone()), None);
+        core.wait_for_slot(&thread, Some(by.clone()), None);
         None
     } else {
         match take_next_allowed_queued_message(core, &thread) {
@@ -626,16 +627,22 @@ fn reject_queued_message(
         .map_err(map_store_err)?;
     full_started(core, &thread.id, &message.id);
     left_queue(core, &thread.id, &message.id);
+    core.settle_work(&message.id);
     notice(core, thread, "sender-gone", SENDER_GONE_TEXT)
 }
 
-/// The thread holds back `message`, which a phone queued, for `why`: it says so once.
+/// The thread holds back `message`, which a phone queued, for `why`: it says so once. Work an
+/// agent gave ends instead: nobody would let it go on.
 pub(super) fn hold_queued_message(
     core: &mut Core,
     thread: &Thread,
     message: &Message,
     why: &'static str,
 ) -> Result<(), EngineError> {
+    if core.given.contains_key(&message.id) {
+        core.drop_waiting_work(&thread.id, &message.id);
+        return Ok(());
+    }
     if core.held_said.get(&thread.id) == Some(&message.id) {
         return Ok(());
     }

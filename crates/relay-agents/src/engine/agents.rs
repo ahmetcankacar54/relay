@@ -10,6 +10,21 @@ use super::subscriptions::Audience;
 use super::{Engine, same_provider};
 
 impl Engine {
+    /// Names what the host does before a turn may start or an agent's models are read, whoever
+    /// asks (the desktop, a phone, another agent): it looks again which CLIs there are and tells
+    /// ([`Engine::set_provider`]), since one may have been updated and its old copy removed.
+    /// Called outside the engine's lock.
+    pub fn set_look_for_agents(&self, look: Arc<dyn Fn() + Send + Sync>) {
+        self.lock_core().look_for_agents = Some(look);
+    }
+
+    pub(crate) fn look_for_agents(&self) {
+        let look = self.lock_core().look_for_agents.clone();
+        if let Some(look) = look {
+            look();
+        }
+    }
+
     /// Makes `provider` run the future turns of `agent`; `None` leaves the agent without one, so
     /// its next turn fails as for an agent that is not installed.
     ///

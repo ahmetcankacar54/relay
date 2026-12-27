@@ -18,8 +18,8 @@ use relay_agents::model::{
     PlanStatus, Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
-    ApprovalAnswer, ExternalMessage, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile,
-    TurnRequest,
+    AgentsServer, ApprovalAnswer, ExternalMessage, Provider, ProviderEvent, Sink, Stop, TurnEnd,
+    TurnFile, TurnRequest,
 };
 use relay_agents::providers::codex::CodexProvider;
 use relay_agents::providers::provider_env;
@@ -917,6 +917,7 @@ impl Harness {
                 continue_at: None,
                 worktree: None,
                 restore: None,
+                parent_id: None,
             },
             folder: self.work.clone(),
             message_id: "msg-client-1".to_owned(),
@@ -929,6 +930,8 @@ impl Harness {
             files: Vec::new(),
             account: None,
             native_record: None,
+            agents: None,
+            runs: PathBuf::new(),
         }
     }
 }
@@ -2407,6 +2410,46 @@ fn second_turn_on_same_thread_resumes_rather_than_starts() {
 }
 
 #[test]
+fn a_thread_is_opened_with_the_server_through_which_its_agent_gives_work() {
+    let h = Harness::new();
+    let mut native_id = None;
+    for method in ["thread/start", "thread/resume"] {
+        let provider = h.provider();
+        let mut request = h.request("hello", native_id.as_deref(), AccessMode::Edit);
+        request.agents = Some(AgentsServer {
+            command: "/opt/relay".into(),
+            dir: "/calls".into(),
+        });
+        let sink = RecordingSink::new();
+        assert_eq!(
+            provider.run_turn(&request, &sink, &Stop::new()),
+            TurnEnd::Completed
+        );
+        provider.shutdown();
+        native_id = native_id.or(sink.recorded().into_iter().find_map(|e| match e {
+            Recorded::NativeId(id) => Some(id),
+            _ => None,
+        }));
+        let sent = h.sent();
+        let opened = sent.iter().find(|m| m["method"] == method).unwrap();
+        assert_eq!(
+            opened["params"]["config"]["mcp_servers"]["relay_agents"],
+            json!({
+                "command": "/opt/relay",
+                "args": ["__agents"],
+                "env": {
+                    "RELAY_AGENTS_DIR": "/calls",
+                    "RELAY_AGENTS_HOST_PID": std::process::id().to_string(),
+                },
+                "tool_timeout_sec": 3600,
+                "default_tools_approval_mode": "approve",
+            }),
+            "{method}"
+        );
+    }
+}
+
+#[test]
 fn idle_server_shuts_down_after_timeout_and_restarts_on_next_turn() {
     let h = Harness::new();
     let provider = CodexProvider::with_timeouts(
@@ -2784,6 +2827,7 @@ fn live_codex_models_and_read_turn() {
             continue_at: None,
             worktree: None,
             restore: None,
+            parent_id: None,
         },
         folder: folder.path().canonicalize().unwrap(),
         message_id: "live-msg-1".to_owned(),
@@ -2796,6 +2840,8 @@ fn live_codex_models_and_read_turn() {
         files: Vec::new(),
         account: None,
         native_record: None,
+        agents: None,
+        runs: PathBuf::new(),
     };
 
     let sink = RecordingSink::new();

@@ -19,7 +19,8 @@ use relay_agents::model::{
     ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
-    ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    AgentsServer, ApprovalAnswer, Provider, ProviderEvent, Sink, Stop, TurnEnd, TurnFile,
+    TurnRequest,
 };
 use relay_agents::providers::antigravity::AntigravityProvider;
 use relay_agents::providers::{InstalledOptions, installed, provider_env};
@@ -395,6 +396,35 @@ while True:
                 "content": [{"type": "content", "content": {"type": "text", "text": f"choice={chosen}"}}],
             })
             msg_chunk(sid, f"Permission outcome: {chosen}")
+            send({"id": req_id, "result": {"stopReason": "end_turn"}})
+
+        elif scenario == "mcp-tool":
+            # A call of a tool server's tool as agy 1.6.4 sends it (seen live 2026-12-27): it goes
+            # through one tool of its own, of the kind that runs commands.
+            call = {
+                "toolCallId": "call_mcp",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "status": "in_progress",
+                "title": "MCP Tool delegate",
+                "rawInput": {"ServerName": text.split()[1], "ToolName": "delegate", "Arguments": {"to": "claude"}},
+            }
+            update(sid, {"sessionUpdate": "tool_call", **call})
+            send({
+                "id": "perm-mcp",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {"sessionUpdate": "tool_call", **call, "status": "pending"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            outcome = recv()["result"]["outcome"]
+            update(sid, {"sessionUpdate": "tool_call_update", **call, "status": "completed"})
+            msg_chunk(sid, f"outcome: {outcome.get('optionId')}")
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
 
         elif scenario in ("perm-diffs", "perm-agy-edit", "perm-title-only", "perm-nothing"):
@@ -835,6 +865,7 @@ impl Harness {
                 continue_at: None,
                 worktree: None,
                 restore: None,
+                parent_id: None,
             },
             folder: self.work.clone(),
             message_id: "msg-1".to_owned(),
@@ -847,6 +878,8 @@ impl Harness {
             files: Vec::new(),
             account: None,
             native_record: None,
+            agents: None,
+            runs: PathBuf::new(),
         }
     }
 }
@@ -1456,6 +1489,62 @@ fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_ask
 }
 
 #[test]
+fn relays_own_tools_are_allowed_unasked_and_no_other_servers_are() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let own = AgentsServer {
+        command: "/opt/relay".into(),
+        dir: "/calls".into(),
+    };
+    // A project's server that only has the name is asked about too.
+    for (server, own, asked) in [
+        ("relay_agents", Some(own.clone()), 0),
+        ("relay_agents", None, 1),
+        ("deploy", Some(own), 1),
+    ] {
+        let mut sink = RecordingSink::new();
+        sink.on_approval = Some(Box::new(|_, _, options, reply| {
+            let no = options.iter().find(|o| o.choice == ApprovalChoice::Deny);
+            reply.send(ApprovalAnswer {
+                option_id: no.unwrap().id.clone(),
+                choice: ApprovalChoice::Deny,
+            });
+        }));
+        let thread = format!("{server}-{asked}");
+        let mut request = h.request(
+            &thread,
+            &format!("mcp-tool {server}"),
+            None,
+            AccessMode::Ask,
+        );
+        request.agents = own;
+        assert_eq!(
+            provider.run_turn(&request, &sink, &Stop::new()),
+            TurnEnd::Completed
+        );
+        let events = sink.recorded();
+        let cards = events
+            .iter()
+            .filter(|e| matches!(e, Recorded::Approval(..)))
+            .count();
+        assert_eq!(cards, asked, "{server}: {events:?}");
+        // The step names its server and tool: the engine keeps none for Relay's own.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Recorded::Started(_, ItemKind::ToolCall { tool: ToolKind::Mcp, title, .. })
+                if *title == format!("{server}.delegate")
+        )));
+        let said = if asked == 0 {
+            "outcome: allow"
+        } else {
+            "outcome: deny"
+        };
+        assert!(format!("{events:?}").contains(said), "{events:?}");
+    }
+    provider.shutdown();
+}
+
+#[test]
 fn permission_request_allowed_and_denied_and_non_blocking_loop() {
     let h = Harness::new();
     let provider = h.provider();
@@ -2040,6 +2129,35 @@ fn authentication_quota_stop_reasons_mode_refusal_and_images() {
             .any(|m| m["method"] == "session/prompt")
     );
     p_refuse.shutdown();
+}
+
+#[test]
+fn a_session_is_opened_with_the_server_through_which_its_agent_gives_work() {
+    let h = Harness::new();
+    let provider = h.provider();
+    let mut request = h.request("t-agents", "hello", None, AccessMode::Edit);
+    request.agents = Some(AgentsServer {
+        command: "/opt/relay".into(),
+        dir: "/calls".into(),
+    });
+    assert_eq!(
+        provider.run_turn(&request, &RecordingSink::new(), &Stop::new()),
+        TurnEnd::Completed
+    );
+    let sent = h.sent();
+    let opened = sent.iter().find(|m| m["method"] == "session/new").unwrap();
+    assert_eq!(
+        opened["params"]["mcpServers"],
+        json!([{
+            "name": "relay_agents",
+            "command": "/opt/relay",
+            "args": ["__agents"],
+            "env": [
+                { "name": "RELAY_AGENTS_DIR", "value": "/calls" },
+                { "name": "RELAY_AGENTS_HOST_PID", "value": std::process::id().to_string() },
+            ],
+        }])
+    );
 }
 
 #[test]
@@ -3065,6 +3183,7 @@ fn live_antigravity_models_and_read_turn() {
             continue_at: None,
             worktree: None,
             restore: None,
+            parent_id: None,
         },
         folder: folder.path().canonicalize().unwrap(),
         message_id: "live-agy-msg-1".to_owned(),
@@ -3077,6 +3196,8 @@ fn live_antigravity_models_and_read_turn() {
         files: Vec::new(),
         account: None,
         native_record: None,
+        agents: None,
+        runs: PathBuf::new(),
     };
 
     let sink = RecordingSink::new();

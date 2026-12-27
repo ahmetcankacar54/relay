@@ -143,6 +143,7 @@ const threadSchema = z.strictObject({
   continueAt: z.number().int().optional(),
   worktree: threadWorktreeSchema.optional(),
   restore: threadRestoreSchema.optional(),
+  parentId: z.string().optional(),
 });
 
 const itemStatusSchema = z.enum([
@@ -252,6 +253,18 @@ const itemKindSchema = z.discriminatedUnion("type", [
     files: z.array(z.string()),
     usage: turnUsageSchema.optional(),
   }),
+  z.strictObject({
+    type: z.literal("delegation"),
+    childId: z.string(),
+    agent: agentSchema,
+    title: z.string(),
+    task: z.string(),
+    continued: z.boolean(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+    answer: z.string().optional(),
+    truncated: z.boolean(),
+  }),
 ]);
 
 const itemBaseSchema = z.strictObject({
@@ -330,6 +343,19 @@ const itemSchema = z.discriminatedUnion("type", [
     steps: z.number().int().nonnegative(),
     files: z.array(z.string()),
     usage: turnUsageSchema.optional(),
+  }),
+  z.strictObject({
+    ...itemBaseSchema.shape,
+    type: z.literal("delegation"),
+    childId: z.string(),
+    agent: agentSchema,
+    title: z.string(),
+    task: z.string(),
+    continued: z.boolean(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+    answer: z.string().optional(),
+    truncated: z.boolean(),
   }),
 ]);
 
@@ -860,8 +886,8 @@ test("wire.json samples match every Zod schema and cover all variants", () => {
   assert.equal(new Set(parsed.enforcers).size, 5);
   assert.equal(new Set(parsed.appendFields).size, 2);
 
-  assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 9);
-  assert.equal(new Set(parsed.items.map((i) => i.type)).size, 9);
+  assert.equal(new Set(parsed.itemKinds.map((k) => k.type)).size, 10);
+  assert.equal(new Set(parsed.items.map((i) => i.type)).size, 10);
   assert.equal(new Set(parsed.ops.map((o) => o.op)).size, 11);
   assert.equal(new Set(parsed.envelopes.map((e) => e.op)).size, 11);
   // A thread kept from phones says so; the minimal thread leaves the flag out (C1a-2).

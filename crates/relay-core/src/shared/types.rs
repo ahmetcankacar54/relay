@@ -1163,6 +1163,9 @@ pub struct SessionSettings {
     pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    /// A session's agent may give work to the owner's other agents; missing means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_paths: Option<SessionCliPaths>,
     /// The folder the owner chose for sessions' working copies; missing means
@@ -1184,6 +1187,8 @@ pub struct SessionSettingsPatch {
     pub notification_titles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<bool>,
 }
 
 /// Phone access, each missing key meaning its default. Everything here that opens something to

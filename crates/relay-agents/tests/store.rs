@@ -164,7 +164,7 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
 
     let db = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     db.execute(
-        "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '14' WHERE key = 'schema_version'",
         [],
     )
     .unwrap();
@@ -177,8 +177,8 @@ fn newer_schema_version_fails_with_newer_and_releases_lock() {
         matches!(
             err,
             StoreError::Newer {
-                found: 13,
-                supported: 12
+                found: 14,
+                supported: 13
             }
         ),
         "unexpected error: {err:?}"
@@ -367,7 +367,7 @@ fn a_store_of_every_earlier_schema_version_opens_and_keeps_its_attachments() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(found, "12");
+        assert_eq!(found, "13");
     }
 }
 
@@ -417,7 +417,7 @@ fn a_store_written_by_schema_version_1_opens_and_is_moved_to_the_current_version
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "12");
+    assert_eq!(version, "13");
     drop(db);
 
     // Opening it again keeps everything (the migration does not run twice).
@@ -1537,7 +1537,7 @@ fn a_store_of_version_7_keeps_no_commands_and_no_continuation_until_told() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "12");
+    assert_eq!(version, "13");
     drop(db);
 
     // A turn that starts takes both away, in the same step.
@@ -1773,7 +1773,7 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "12");
+    assert_eq!(version, "13");
 
     // A thread with a working copy keeps it, and where it resolved; only the mark changes it.
     let copy = relay_agents::store::NewWorktree {
@@ -1810,6 +1810,87 @@ fn a_store_of_version_9_keeps_every_thread_and_none_has_a_working_copy() {
         store.set_worktree_removed(&ids[0]),
         Err(StoreError::NotFound(_))
     ));
+}
+
+#[test]
+fn a_sub_session_is_kept_under_its_thread_and_goes_with_it() {
+    let tmp = tempdir().unwrap();
+    set_clock(1_750_000_000_000);
+    let store = open_test_store(&tmp.path().join("store"));
+    let project = store.add_project(tmp.path().join("p")).unwrap().id;
+    let mut parent = store
+        .create_thread(new_thread(&project, Agent::Claude, "Parent"))
+        .unwrap();
+    parent.not_for_phones = true;
+    let parent = store.save_thread(&parent).unwrap();
+    let mut subs = Vec::new();
+    for (at, title) in ["First", "Second"].into_iter().enumerate() {
+        set_clock(1_750_000_000_010 + at as i64);
+        let new = new_thread(&project, Agent::Codex, title);
+        subs.push(store.create_sub_thread(new, &parent.id).unwrap());
+    }
+    assert!(
+        subs.iter().all(|sub| {
+            sub.parent_id.as_deref() == Some(parent.id.as_str()) && sub.not_for_phones
+        })
+    );
+    // Saved again it stays where it belongs, and in the order it was made.
+    let mut first = subs[0].clone();
+    first.updated_at += 1_000;
+    first.parent_id = None;
+    subs[0] = store.save_thread(&first).unwrap();
+    assert!(subs[0].parent_id.is_some());
+    assert_eq!(store.sub_threads(&parent.id).unwrap(), subs);
+    assert!(store.sub_threads(&subs[0].id).unwrap().is_empty());
+    assert_eq!(store.threads(true).unwrap().len(), 3);
+
+    // What the owner last used with an agent never is a sub-session.
+    assert_eq!(store.last_used(&project, Agent::Codex).unwrap(), None);
+    let own = store
+        .create_thread(new_thread(&project, Agent::Codex, "Own"))
+        .unwrap();
+    assert_eq!(store.last_used(&project, Agent::Codex).unwrap(), Some(own));
+
+    let give = |child_id: &str, title: &str| {
+        let kind = ItemKind::Delegation {
+            child_id: child_id.to_owned(),
+            agent: Agent::Codex,
+            title: title.to_owned(),
+            task: "Look".to_owned(),
+            continued: false,
+            model: None,
+            effort: None,
+            answer: None,
+            truncated: false,
+        };
+        store
+            .append_item(&parent.id, 1, kind, ItemStatus::InProgress)
+            .unwrap()
+    };
+    give(&subs[0].id, "one");
+    let second = give(&subs[0].id, "two");
+    give(&subs[1].id, "three");
+    let last = store.last_delegation(&parent.id, &subs[0].id).unwrap();
+    assert_eq!(last, Some(second));
+    assert_eq!(store.last_delegation(&parent.id, "none").unwrap(), None);
+    let say = |turn: i64, text: &str| {
+        let kind = ItemKind::AssistantMessage {
+            text: text.to_owned(),
+            truncated: false,
+        };
+        store
+            .append_item(&subs[0].id, turn, kind, ItemStatus::Completed)
+            .unwrap();
+    };
+    for (turn, text) in [(1, "Looking."), (1, "Done."), (1, "  "), (2, "More.")] {
+        say(turn, text);
+    }
+    let words = |turn: i64| store.last_words(&subs[0].id, turn).unwrap();
+    assert_eq!(words(1).as_deref(), Some("Done."));
+    assert_eq!(words(3), None);
+
+    store.remove_thread(&parent.id).unwrap();
+    assert!(store.thread(&subs[0].id).unwrap().is_none());
 }
 
 #[test]
@@ -1866,7 +1947,7 @@ fn a_store_of_version_10_keeps_every_thread_and_none_has_restore_points() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "12");
+    assert_eq!(version, "13");
 
     // Points are kept by thread, turn and kind; a second one of the same turn and kind replaces
     // the first.

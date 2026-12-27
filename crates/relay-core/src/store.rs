@@ -507,6 +507,7 @@ fn session_settings_fields(access: Schema, own: Option<(Schema, Schema)>) -> Sch
         ),
         ("notificationTitles", boolean().optional()),
         ("keepAwake", boolean().optional()),
+        ("delegation", boolean().optional()),
     ];
     if let Some((cli_paths, worktree_folder)) = own {
         fields.push(("cliPaths", cli_paths));

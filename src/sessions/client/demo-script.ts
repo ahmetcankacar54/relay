@@ -5,7 +5,8 @@
 // demo's own: one for a list with many projects, one to measure a long
 // session, one to change an agent's capabilities as a real agent's can change by itself, one for
 // an allow the agent never gets, one to wait a while so something can be opened first, one for
-// commands a turn leaves running, and one for an entry the engine says is gone).
+// commands a turn leaves running, and one for an entry the engine says is gone). A message with the
+// word "delegate" plays none of these itself: it gives them to another agent (demo-delegation.ts).
 
 import type {
   Agent,
@@ -27,6 +28,7 @@ import {
   type DemoState,
   type TurnEnd,
 } from "./demo-engine";
+import { givesWork, type GivenWork } from "./demo-delegation";
 import { limitWord, stressLimits } from "./demo-limits";
 import { longSessionItems } from "./demo-long";
 import { stressProjects } from "./demo-projects";
@@ -67,6 +69,7 @@ export interface DemoScriptTurns {
     end: TurnEnd,
     suppressAutoStart?: boolean,
   ): void;
+  giveWork(parent: Thread, turn: number, text: string): GivenWork;
 }
 
 export function createDemoScript(
@@ -84,7 +87,35 @@ export function createDemoScript(
   } = s;
   const { unreadUnlessInView, emit, appendItem, updateItem, appendChunk } =
     records;
-  const { waitStep, waitUntilStopped, streamText, finishTurn } = turns;
+  const { waitStep, waitUntilStopped, streamText, finishTurn, giveWork } =
+    turns;
+
+  /** A turn that gives its work to another agent, waits for it and says how it went. */
+  async function runDelegatingTurn(
+    active: ActiveTurn,
+    thread: Thread,
+    text: string,
+  ): Promise<void> {
+    const interrupted = () =>
+      finishTurn(active.threadId, active.token, { kind: "interrupted" });
+    if (await waitStep(active)) return interrupted();
+    if (streamText(active, "I am giving this to another agent.", false))
+      return interrupted();
+    if (await waitStep(active)) return interrupted();
+    const work = giveWork(thread, active.turn, text);
+    const end = await Promise.race([work.ended, waitUntilStopped(active)]);
+    if (end === undefined || active.stopped || s.shutDown) {
+      work.stop();
+      return interrupted();
+    }
+    const said =
+      end === "completed"
+        ? "It is done, and I checked it."
+        : "It did not finish. I left the rest as it was.";
+    if ((await waitStep(active)) || streamText(active, said, false))
+      return interrupted();
+    finishTurn(active.threadId, active.token, { kind: "completed" });
+  }
 
   async function runScriptedTurn(
     active: ActiveTurn,
@@ -106,6 +137,11 @@ export function createDemoScript(
       };
       threads.set(active.threadId, withNative);
       emit({ op: "thread-upsert", thread: withNative });
+    }
+
+    if (givesWork(thread, text)) {
+      await runDelegatingTurn(active, thread, text);
+      return;
     }
 
     for (const rawLine of text.split(/\r?\n/)) {

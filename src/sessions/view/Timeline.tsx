@@ -20,6 +20,7 @@ import {
   type PendingMessage,
 } from "../store";
 import { ApprovalTrace } from "./ApprovalTrace";
+import { DelegationRow } from "./DelegationRow";
 import { EmptyState } from "./EmptyState";
 import { MessageImages } from "./MessageImages";
 import { AnsweredQuestion } from "./QuestionCard";
@@ -53,6 +54,8 @@ export interface TimelineProps {
   scroll: ThreadScrollState;
   responses: ThreadResponsesState;
   onOpenLink?: (url: string) => void;
+  /** Opens another thread: the sub-session of work given to another agent. */
+  onOpenThread: (threadId: string) => void;
   onRetryPending: (clientMsgId: string) => void;
   /** The approval the card above the composer asks now. */
   askedApprovalId?: string;
@@ -76,6 +79,7 @@ export function Timeline({
   scroll,
   responses,
   onOpenLink,
+  onOpenThread,
   onRetryPending,
   askedApprovalId,
   onUndoFrom,
@@ -193,6 +197,11 @@ export function Timeline({
       case "notice":
         return (
           <NoticeRow key={item.id} item={item} agent={thread.agent} t={t} />
+        );
+
+      case "delegation":
+        return (
+          <DelegationRow key={item.id} item={item} onOpen={onOpenThread} />
         );
 
       case "approval": {

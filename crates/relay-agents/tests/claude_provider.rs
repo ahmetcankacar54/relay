@@ -22,7 +22,8 @@ use relay_agents::model::{
     PlanStatus, Thread, ThreadState, ToolKind, TurnOptions, TurnUsage,
 };
 use relay_agents::provider::{
-    ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile, TurnRequest,
+    AgentsServer, ApprovalAnswer, Provider, ProviderEvent, Reply, Sink, Stop, TurnEnd, TurnFile,
+    TurnRequest,
 };
 use relay_agents::providers::claude::{ClaudeProvider, claude_models};
 use relay_agents::providers::{InstalledOptions, claude_env, installed};
@@ -927,6 +928,7 @@ impl Harness {
                 continue_at: None,
                 worktree: None,
                 restore: None,
+                parent_id: None,
             },
             folder: self.project.clone(),
             message_id: "msg-1".to_owned(),
@@ -939,6 +941,8 @@ impl Harness {
             files: Vec::new(),
             account: Some(Arc::new(opened)),
             native_record: None,
+            agents: None,
+            runs: self.root.join("runs"),
         }
     }
 
@@ -2481,12 +2485,54 @@ fn resume_access_modes_leading_dash_text_and_refusals() {
             let srv = &cfg["mcpServers"]["relay_approval"];
             assert_eq!(srv["timeout"], json!(86_400_000));
             assert_eq!(srv["env"]["RELAY_APPROVAL_WAIT_SECS"], json!("86280"));
-            assert!(srv["env"]["RELAY_APPROVAL_DIR"].is_string());
+            // Among Relay's own files: whoever writes there answers for the owner.
+            let dir = Path::new(srv["env"]["RELAY_APPROVAL_DIR"].as_str().unwrap());
+            assert!(dir.starts_with(&req.runs), "{dir:?}");
             assert_eq!(
                 srv["env"]["RELAY_APPROVAL_HOST_PID"],
                 json!(std::process::id().to_string())
             );
         }
+    }
+
+    // The server through which its agent gives work to others stands beside the approver, or
+    // alone in a turn that only reads; its tools are there from the start and need no approval.
+    for access in [AccessMode::Read, AccessMode::Edit] {
+        h.clear_logs();
+        let mut req = h.turn_request("give work", access, None);
+        req.agents = Some(AgentsServer {
+            command: "/opt/relay".into(),
+            dir: "/calls".into(),
+        });
+        assert_eq!(
+            provider.run_turn(&req, &CollectingSink::new(), &Stop::new()),
+            TurnEnd::Completed
+        );
+        let args: Vec<String> = serde_json::from_value(h.logs()[0]["args"].clone()).unwrap();
+        let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].as_str();
+        let cfg: Value = serde_json::from_str(after("--mcp-config")).unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["relay_agents"],
+            json!({
+                "command": "/opt/relay",
+                "args": ["__agents"],
+                "timeout": 3_600_000,
+                "alwaysLoad": true,
+                "env": {
+                    "RELAY_AGENTS_DIR": "/calls",
+                    "RELAY_AGENTS_HOST_PID": std::process::id().to_string(),
+                },
+            })
+        );
+        assert_eq!(
+            after("--allowedTools"),
+            "mcp__relay_agents__delegate,mcp__relay_agents__delegate_result"
+        );
+        assert_eq!(
+            cfg["mcpServers"]["relay_approval"].is_object(),
+            access == AccessMode::Edit
+        );
+        assert_eq!(args[args.len() - 2..], ["--", "give work"]);
     }
 
     // 3. Owner's text starting with a dash arrives unchanged after `--`.
@@ -3282,6 +3328,7 @@ fn live_claude_read_turn() {
             continue_at: None,
             worktree: None,
             restore: None,
+            parent_id: None,
         },
         folder: tmp.path().to_path_buf(),
         message_id: "live-msg-1".to_owned(),
@@ -3298,6 +3345,8 @@ fn live_claude_read_turn() {
             guard: Box::new(()),
         })),
         native_record: None,
+        agents: None,
+        runs: tmp.path().join("runs"),
     };
 
     let end = provider.run_turn(&request, &sink, &Stop::new());

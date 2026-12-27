@@ -784,6 +784,13 @@ impl Engine {
         if !METHODS.contains(&method) {
             return Err(ApiError::invalid(format!("Unknown method: {method}.")));
         }
+        // What a new turn runs on, and the models it offers.
+        if matches!(
+            method,
+            "models.get" | "thread.create" | "thread.send" | "thread.resume" | "thread.continueAt"
+        ) {
+            self.look_for_agents();
+        }
         match method {
             "state.get" => {
                 let p: StateGetParams = parse_params(method, params)?;

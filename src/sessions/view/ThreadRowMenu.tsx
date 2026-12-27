@@ -101,19 +101,24 @@ export function ThreadRowMenu({
                 {t("sessions.rename")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem className={row} onSelect={choose("pin")}>
-              {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
-            </DropdownMenuItem>
+            {!thread.parentId && (
+              <DropdownMenuItem className={row} onSelect={choose("pin")}>
+                {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
+              </DropdownMenuItem>
+            )}
             {!thread.unread && (
               <DropdownMenuItem className={row} onSelect={choose("unread")}>
                 {t("sessions.markUnread")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem className={row} onSelect={choose("archive")}>
-              {thread.archived
-                ? t("sessions.unarchive")
-                : t("sessions.archive")}
-            </DropdownMenuItem>
+            {/* A sub-session goes with the session that gave it its work. */}
+            {!thread.parentId && (
+              <DropdownMenuItem className={row} onSelect={choose("archive")}>
+                {thread.archived
+                  ? t("sessions.unarchive")
+                  : t("sessions.archive")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             {canDeleteWorktree && liveWorktree(thread) && (
               <DropdownMenuItem

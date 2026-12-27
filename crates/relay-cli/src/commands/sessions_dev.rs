@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use relay_agents::assets::{Assets, ListedAssets, NoAssets};
 use relay_agents::devices::{DeviceFiles, DeviceGate};
-use relay_agents::engine::{Accounts, DefaultPolicy, Engine, NoAccounts, RelayAccounts};
+use relay_agents::engine::{Accounts, Engine, NoAccounts, Policy, RelayAccounts};
 use relay_agents::http::{Gate, Stopper, TokenGate, serve};
 use relay_agents::providers::{self, InstalledOptions};
 use relay_agents::store::Store as SessionsStore;
@@ -27,6 +27,16 @@ use crate::errors::CliResult;
 use crate::io::{CliError, exit};
 
 const FAKE_STEP: Duration = Duration::from_millis(150);
+
+/// Nothing more is open to phones than by default; the agents may give each other work, as the
+/// owner's default is.
+struct DevPolicy;
+
+impl Policy for DevPolicy {
+    fn delegation(&self) -> bool {
+        true
+    }
+}
 const USAGE: &str = "Usage: relay __sessions-dev --data <folder> [--port <n>] [--fake] [--phone <built page folder>]";
 
 fn lexical_clean(path: &Path) -> PathBuf {
@@ -144,6 +154,7 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
     })?;
     let actual_port = listener.local_addr()?.port();
 
+    let own_exe = (!run.deps.self_exe.as_os_str().is_empty()).then(|| run.deps.self_exe.clone());
     let (providers, accounts): (_, Arc<dyn Accounts>) = if fake {
         (providers::fake(FAKE_STEP), Arc::new(NoAccounts))
     } else {
@@ -152,8 +163,6 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
             Arc::clone(&ctx.store),
             ctx.paths.locks.clone(),
         ));
-        let approver =
-            (!run.deps.self_exe.as_os_str().is_empty()).then(|| run.deps.self_exe.clone());
         let (claude_executable, chosen) = ctx.store.with_state(|state| {
             (
                 state.executable.clone(),
@@ -164,7 +173,7 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
             &run.io.env,
             InstalledOptions {
                 accounts: Arc::clone(&accounts),
-                approver,
+                approver: own_exe.clone(),
                 claude_executable,
                 codex_executable: chosen.codex,
                 antigravity_executable: chosen.antigravity,
@@ -175,9 +184,9 @@ pub fn sessions_dev(run: &CommandRun<'_>) -> CliResult<i32> {
 
     let store = SessionsStore::open(&data_dir, LockBy::Cli)
         .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
-    let engine =
-        Engine::with_policy_and_accounts(store, providers, Arc::new(DefaultPolicy), accounts)
-            .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
+    let engine = Engine::with_policy_and_accounts(store, providers, Arc::new(DevPolicy), accounts)
+        .map_err(|err| CliError::new(err.to_string(), exit::FAILED))?;
+    engine.set_agents_command(own_exe);
     // No project may be, hold or lie inside Relay's own data folder.
     engine.set_data_folder(&relay_data);
 

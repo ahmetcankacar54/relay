@@ -1226,3 +1226,138 @@ test("thread.import creates the thread with its messages and the notice, refuses
     device.shutdown();
   }
 });
+
+/** The demo's sample session that gave work, and what its last delegation says. */
+const GIVER = "demo-thread-delegating";
+type Work = Extract<Item, { type: "delegation" }>;
+
+test("a seeded session gave work to two others: its conversation has each piece as it ended, and their conversations have it too", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  try {
+    const { threads } = await client.call("state.get", {});
+    const subs = threads.filter((t) => t.parentId === GIVER);
+    assert.deepEqual(
+      subs.map((t) => t.agent),
+      ["codex", "antigravity"],
+    );
+    const { items } = await client.call("thread.open", { id: GIVER });
+    const works = items.filter((i): i is Work => i.type === "delegation");
+    assert.deepEqual(
+      works.map((w) => [w.childId, w.status, w.continued]),
+      [
+        [subs[0].id, "completed", false],
+        [subs[1].id, "completed", false],
+        [subs[0].id, "completed", true],
+      ],
+    );
+    for (const work of works) {
+      assert.ok(work.updatedAt > work.createdAt);
+      const child = await client.call("thread.open", { id: work.childId });
+      const texts = child.items.map((i) => ("text" in i ? i.text : ""));
+      assert.ok(texts.includes(work.task) && texts.includes(work.answer!));
+    }
+  } finally {
+    client.shutdown();
+  }
+});
+
+test("a message with the word delegate gives work to a sub-session, a second one goes on with the same, and its end is the item's", async () => {
+  const client = createDemoClient({ stepMs: 0, seed: false });
+  const seen = collectEnvelopes(client);
+  const send = async (id: string, text: string) => {
+    const from = seen.mark();
+    await client.call("thread.send", { id, clientMsgId: `m${from}`, text });
+    await seen.waitFor(
+      (e) =>
+        e.op === "thread-upsert" &&
+        e.thread.id === id &&
+        e.thread.state === "idle",
+      2000,
+      from,
+    );
+    const { items } = await client.call("thread.open", { id });
+    return items.filter((i): i is Work => i.type === "delegation").at(-1)!;
+  };
+  try {
+    const { project } = await client.call("project.add", { path: "/tmp/shop" });
+    const { thread } = await client.call("thread.create", {
+      projectId: project.id,
+      agent: "claude",
+      access: "full",
+    });
+    const first = await send(thread.id, "delegate the coupon field");
+    assert.equal(first.status, "completed");
+    assert.equal(first.title, "The coupon field");
+    assert.equal(first.agent, "codex");
+    assert.equal(first.continued, false);
+    assert.match(first.answer!, /tests pass/);
+
+    const failed = await send(thread.id, "Delegate the totals\nfail provider");
+    assert.equal(failed.childId, first.childId);
+    assert.equal(failed.continued, true);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.answer, "Provider error");
+
+    const { threads } = await client.call("state.get", {});
+    const sub = threads.find((t) => t.id === first.childId)!;
+    assert.equal(threads.length, 2);
+    assert.equal(sub.parentId, thread.id);
+    assert.equal(sub.turn, 2);
+    assert.notEqual(sub.access, "full");
+    // A sub-session gives no work on: there the word is a message as any other.
+    await send(sub.id, "delegate this");
+    assert.equal((await client.call("state.get", {})).threads.length, 2);
+  } finally {
+    seen.stop();
+    client.shutdown();
+  }
+});
+
+test("Stop on the session that waits for its work stops the sub-session; archiving and removing take its sub-sessions along", async () => {
+  const client = createDemoClient({ stepMs: 0 });
+  const seen = collectEnvelopes(client);
+  try {
+    await client.call("thread.send", {
+      id: GIVER,
+      clientMsgId: "m1",
+      text: "delegate the empty cart\nask Bash",
+    });
+    await seen.waitFor(
+      (e) =>
+        e.op === "thread-upsert" &&
+        e.thread.parentId === GIVER &&
+        e.thread.state === "waiting-approval",
+    );
+    await client.call("thread.stop", { id: GIVER });
+    const ops = await seen.waitFor(
+      (e) =>
+        e.op === "item-upsert" &&
+        e.item.type === "delegation" &&
+        e.item.status === "cancelled",
+    );
+    assert.ok(ops.length > 0);
+    const state = async () =>
+      (await client.call("state.get", {})).threads.filter(
+        (t) => t.id === GIVER || t.parentId === GIVER,
+      );
+    assert.deepEqual(
+      (await state()).map((t) => t.state),
+      ["idle", "idle", "idle"],
+    );
+
+    await client.call("thread.update", { id: GIVER, archived: true });
+    assert.equal((await state()).length, 0);
+    await client.call("thread.update", { id: GIVER, archived: false });
+    assert.equal((await state()).length, 3);
+    const from = seen.mark();
+    await client.call("thread.remove", { id: GIVER });
+    assert.equal((await state()).length, 0);
+    assert.equal(
+      seen.seen.slice(from).filter((e) => e.op === "thread-remove").length,
+      3,
+    );
+  } finally {
+    seen.stop();
+    client.shutdown();
+  }
+});

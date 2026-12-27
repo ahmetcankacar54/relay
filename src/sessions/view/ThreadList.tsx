@@ -23,6 +23,7 @@ import {
   listedAgents,
   matchesFilter,
   NO_FILTER,
+  withSubs,
 } from "../lib/threads";
 import { liveWorktree } from "../lib/worktree";
 import { useSessions, useSessionsStore } from "../store";
@@ -225,7 +226,8 @@ export function ThreadList({
   /** What Up and Down walk: those, and each project's line and its "n more" at their places. */
   const walkKeys = useMemo(() => {
     if (narrowed) return rowKeys;
-    const ids = (threads: readonly Thread[]) => threads.map((t) => t.id);
+    const ids = (threads: readonly Thread[]) =>
+      withSubs(threads, arranged.subs).map((t) => t.id);
     return [
       ...ids(arranged.waiting),
       ...ids(arranged.pinned),
@@ -244,7 +246,8 @@ export function ThreadList({
     found.search.status !== "error";
 
   // A session that starts or stops waiting moves to another section, and its row is drawn anew:
-  // the focus it had goes along, or to its project where that does not list it.
+  // the focus it had goes along, or, where it is not listed any more, to the session it stood under
+  // or its project.
   const focusedRef = useRef<string>(undefined);
   focusedRef.current = focusedRowId();
   useLayoutEffect(() => {
@@ -253,6 +256,7 @@ export function ThreadList({
     const thread = listThreads.find((candidate) => candidate.id === id);
     const row =
       rowRefs.current.get(id) ??
+      rowRefs.current.get(thread?.parentId ?? "") ??
       (thread && rowRefs.current.get(projectRowKey(thread.projectId)));
     row?.focus({ preventScroll: true });
   }, [arranged, listThreads]);
@@ -395,7 +399,14 @@ export function ThreadList({
       openThread(thread);
       return;
     }
-    // Left from a project's session goes to the project, where Left again closes it.
+    // Left from a sub-session goes to the session it stands under; from a project's session to the
+    // project, where Left again closes it.
+    const parent = rowRefs.current.get(thread.parentId ?? "");
+    if (event.key === "ArrowLeft" && parent && !narrowed) {
+      event.preventDefault();
+      parent.focus();
+      return;
+    }
     const own = arranged.groups.find((group) => group.shown.includes(thread));
     if (event.key === "ArrowLeft" && own && !narrowed) {
       event.preventDefault();
@@ -405,16 +416,23 @@ export function ThreadList({
     moveFocus(event, thread.id);
   }
 
-  function renderThreadRow(thread: Thread, indented: boolean) {
+  /** A session's row, with its sub-sessions' under it (`under`: one of those). */
+  function renderThreadRow(thread: Thread, indented: boolean, under = false) {
+    const subs = under ? undefined : arranged.subs.get(thread.id);
+    const parent =
+      thread.parentId && !under
+        ? listThreads.find((candidate) => candidate.id === thread.parentId)
+        : undefined;
     return (
       <ThreadRow
         key={thread.id}
         thread={thread}
         projectName={
-          indented
+          indented || under
             ? undefined
             : projects.find((project) => project.id === thread.projectId)?.name
         }
+        parentTitle={parent && (parent.title || untitled)}
         indented={indented}
         roomy={inDrawer}
         openThreadId={openThreadId}
@@ -427,7 +445,9 @@ export function ThreadList({
         onOpen={openThread}
         onContextMenu={rows.rowProps(thread).onContextMenu}
         onKeyDown={handleRowKeyDown}
-      />
+      >
+        {subs?.map((sub) => renderThreadRow(sub, false, true))}
+      </ThreadRow>
     );
   }
 

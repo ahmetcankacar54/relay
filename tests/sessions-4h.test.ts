@@ -776,7 +776,7 @@ test("the demo refuses a device with C1, a busy thread with C2, and the sentence
     );
     // A folder that is not a repository: the engine's folder check.
     await assert.rejects(
-      demo.call("commit.preview", { threadId: "demo-thread-signed-out" }),
+      demo.call("commit.preview", { threadId: "demo-thread-images" }),
       rejectsWith(WORKTREE_SENTENCES.S1, "invalid"),
     );
     // A working copy commits on its own branch.
@@ -1780,7 +1780,7 @@ test("the panel offers Commit… on the desktop only, for a repository with file
     assert.ok(page.slot("changes-none"));
     assert.equal(page.slot("changes-commit"), undefined);
     // Not a repository, and a repository Relay does not read: none.
-    await page.openChanges("demo-thread-signed-out");
+    await page.openChanges("demo-thread-images");
     assert.ok(page.slot("changes-not-repository"));
     assert.equal(page.slot("changes-commit"), undefined);
     await page.openChanges("demo-thread-transport");

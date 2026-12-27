@@ -164,10 +164,11 @@ fn active(state: ThreadState) -> bool {
 }
 
 /// The kind a change from `before` to `thread` raises, if any. `live`: seen on the stream, where
-/// a finished turn can be told; never from a snapshot.
+/// a finished turn can be told; never from a snapshot. A sub-session raises one only when it waits
+/// for the owner: how it ended is for the agent that gave it its work.
 fn change(before: Option<Seen>, thread: &Thread, live: bool) -> Option<NoticeKind> {
     let was = before.map(|seen| seen.state);
-    match thread.state {
+    let kind = match thread.state {
         ThreadState::WaitingApproval if was != Some(ThreadState::WaitingApproval) => {
             Some(NoticeKind::Approval)
         }
@@ -187,7 +188,10 @@ fn change(before: Option<Seen>, thread: &Thread, live: bool) -> Option<NoticeKin
             Some(NoticeKind::Finished)
         }
         _ => None,
-    }
+    };
+    kind.filter(|kind| {
+        thread.parent_id.is_none() || matches!(kind, NoticeKind::Approval | NoticeKind::Answer)
+    })
 }
 
 /// The notices' memory: the threads as last seen, the removed ones, and when each thread and kind
@@ -562,6 +566,7 @@ mod tests {
             continue_at: None,
             worktree: None,
             restore: None,
+            parent_id: None,
         }
     }
 
@@ -647,6 +652,32 @@ mod tests {
             ],
         );
         assert_eq!(host.take(), vec![post("Fix the build", "Failed", T1)]);
+    }
+
+    #[test]
+    fn a_sub_session_says_only_that_it_waits_for_the_owner() {
+        let (mut notices, _clock, host) = notices();
+        host.choices.borrow_mut().finished = true;
+        let sub = |state: ThreadState, turn: i64| {
+            let mut thread = thread(T1, "Cart summary", state, turn);
+            thread.parent_id = Some(T2.to_owned());
+            env(Op::ThreadUpsert { thread })
+        };
+        notices.observe(
+            &host,
+            &[
+                sub(ThreadState::Running, 1),
+                sub(ThreadState::WaitingApproval, 1),
+                sub(ThreadState::Running, 1),
+                sub(ThreadState::Idle, 1),
+                sub(ThreadState::Running, 2),
+                sub(ThreadState::Failed, 2),
+            ],
+        );
+        assert_eq!(
+            host.take(),
+            vec![post("Cart summary", "Needs approval", T1)]
+        );
     }
 
     #[test]

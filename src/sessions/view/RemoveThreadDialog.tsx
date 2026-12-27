@@ -20,7 +20,8 @@ import { worktreeFolderText } from "./WorktreeParts";
 /**
  * Asks before a thread is removed, naming it: Relay forgets it, the agent keeps its own record of
  * the session (it can be continued again from the project's menu). A thread with a running turn
- * says that turn is stopped first; one with a working copy says the copy and its branch stay.
+ * says that turn is stopped first; one with a working copy says the copy and its branch stay; one
+ * whose agent gave work to others says those sessions go too.
  */
 export function RemoveThreadDialog({
   thread,
@@ -48,6 +49,9 @@ export function RemoveThreadDialog({
   );
   const shown = live ?? thread;
   const copy = liveWorktree(shown);
+  const subs = useSessions((s) =>
+    id ? s.threads.filter((candidate) => candidate.parentId === id).length : 0,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -99,6 +103,11 @@ export function RemoveThreadDialog({
         {shown && isActiveThreadState(shown.state) && (
           <p data-slot="remove-running" className="text-sm text-foreground">
             {t("sessions.removeRunning")}
+          </p>
+        )}
+        {subs > 0 && (
+          <p data-slot="remove-subs" className="text-sm text-foreground">
+            {t("sessions.sub.removed", { count: subs })}
           </p>
         )}
         {copy && (

@@ -119,13 +119,16 @@ export function CommandPalette({
     ) => commands.push({ key, label: text, words: [text], ...rest });
 
     if (thread) {
-      label(
-        "archive",
-        thread.archived
-          ? t("sessions.palette.unarchive")
-          : t("sessions.palette.archive"),
-        { run: () => archive.run("archive", thread) },
-      );
+      // A sub-session goes with the session that gave it its work.
+      if (!thread.parentId) {
+        label(
+          "archive",
+          thread.archived
+            ? t("sessions.palette.unarchive")
+            : t("sessions.palette.archive"),
+          { run: () => archive.run("archive", thread) },
+        );
+      }
       label(
         "changes",
         changesOpen

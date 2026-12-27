@@ -1,9 +1,10 @@
 // The demo's seed: two projects and threads in every state (idle, waiting for an approval and
-// a question, running, failed, interrupted, queued, archived, with images), as a first run of
-// the page shows them.
+// a question, running, failed, interrupted, queued, archived, with images, with sub-sessions), as
+// a first run of the page shows them.
 
 import type {
   ApprovalChoice,
+  ItemKind,
   Message,
   Project,
   Thread,
@@ -528,9 +529,10 @@ export function seedDemoData(
     false,
   );
 
+  // In the relay project, so that storefront holds no more than a project shows at first.
   addThread({
     id: "demo-thread-signed-out",
-    projectId: pStorefront.id,
+    projectId: pRelay.id,
     agent: "claude",
     accountId: "demo-account-work",
     accountName: "Work",
@@ -909,5 +911,186 @@ export function seedDemoData(
     },
     "completed",
     false,
+  );
+
+  // 13. A session whose agent gave work to two others: one built, one drew, and the first went on
+  // with what the owner asked next.
+  const cart: Thread = {
+    id: "demo-thread-delegating",
+    projectId: pStorefront.id,
+    agent: "claude",
+    accountId: "demo-account-personal",
+    accountName: "Personal",
+    nativeId: "demo-native-13",
+    title: "Simplify the cart page",
+    model: DEMO_MODEL.claude,
+    effort: "xhigh",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 2,
+    createdAt: now - 1_500_000,
+    updatedAt: now - 600_000,
+  };
+  const build: Thread = {
+    id: "demo-thread-sub-build",
+    projectId: pStorefront.id,
+    agent: "codex",
+    nativeId: "demo-native-14",
+    title: "Implementation",
+    model: DEMO_MODEL.codex,
+    effort: "high",
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 2,
+    createdAt: now - 1_480_000,
+    updatedAt: now - 610_000,
+    parentId: cart.id,
+  };
+  const draw: Thread = {
+    id: "demo-thread-sub-draw",
+    projectId: pStorefront.id,
+    agent: "antigravity",
+    nativeId: "demo-native-15",
+    title: "Drawings",
+    model: DEMO_MODEL.antigravity,
+    access: "edit",
+    state: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    turn: 1,
+    createdAt: now - 1_479_000,
+    updatedAt: now - 1_431_000,
+    parentId: cart.id,
+  };
+  for (const thread of [cart, build, draw]) addThread(thread);
+  /** An item that began and ended at those times. */
+  const addAt = (
+    threadId: string,
+    turn: number,
+    kind: ItemKind,
+    from: number,
+    to = from,
+  ) => {
+    const item = appendItem(threadId, turn, kind, "completed", false);
+    item.createdAt = from;
+    item.updatedAt = to;
+  };
+  /** A message of the owner's or of the agent that gave the work, and the answer to it. */
+  const says = (
+    threadId: string,
+    turn: number,
+    text: string,
+    answer: string,
+    from: number,
+    to: number,
+  ) => {
+    addAt(
+      threadId,
+      turn,
+      { type: "user-message", text, attachments: [] },
+      from,
+    );
+    addAt(
+      threadId,
+      turn,
+      { type: "assistant-message", text: answer, truncated: false },
+      to,
+    );
+  };
+  const given = (
+    turn: number,
+    child: Thread,
+    work: { title: string; task: string; answer: string; continued: boolean },
+    from: number,
+    to: number,
+  ) => {
+    addAt(
+      cart.id,
+      turn,
+      {
+        type: "delegation",
+        childId: child.id,
+        agent: child.agent,
+        ...work,
+        ...(child.model ? { model: child.model } : {}),
+        ...(child.effort ? { effort: child.effort } : {}),
+        truncated: false,
+      },
+      from,
+      to,
+    );
+    says(child.id, turn, work.task, work.answer, from, to);
+  };
+  says(
+    cart.id,
+    1,
+    "The cart page is too crowded. Simplify it, then have it checked.",
+    "My plan has three parts: one summary box, a folded coupon field and a single drawing for the empty cart. I give the code to **Codex** and the drawing to **Antigravity**.",
+    now - 1_500_000,
+    now - 1_485_000,
+  );
+  given(
+    1,
+    build,
+    {
+      title: "Implementation",
+      task: "Merge the two summary boxes in `CartSummary.tsx` and fold the coupon field in `CouponField.tsx`. Run the cart tests and say what you changed.",
+      answer:
+        "**Done.** `CartSummary.tsx` holds the one summary box now, and `CouponField.tsx` opens on request. All 12 cart tests pass.",
+      continued: false,
+    },
+    build.createdAt,
+    build.createdAt + 192_000,
+  );
+  given(
+    1,
+    draw,
+    {
+      title: "Drawings",
+      task: "Draw the empty cart as one line drawing, in the page's grey.",
+      answer: "Added `empty-cart.svg`.",
+      continued: false,
+    },
+    draw.createdAt,
+    draw.updatedAt,
+  );
+  addAt(
+    cart.id,
+    2,
+    {
+      type: "user-message",
+      text: "On a phone, show the coupon field open.",
+      attachments: [],
+    },
+    now - 660_000,
+  );
+  given(
+    2,
+    build,
+    {
+      title: "Implementation",
+      task: "Below 480 px the coupon field starts open. Leave the rest as it is.",
+      answer: "The coupon field starts open below 480 px. The tests pass.",
+      continued: true,
+    },
+    now - 652_000,
+    build.updatedAt,
+  );
+  addAt(
+    cart.id,
+    2,
+    {
+      type: "assistant-message",
+      text: "On a phone the coupon field is open from the start; everywhere else it stays folded.",
+      truncated: false,
+    },
+    cart.updatedAt,
   );
 }

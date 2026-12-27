@@ -61,7 +61,7 @@ fn detail(input: &Value) -> String {
 }
 
 /// Whether the process `pid` is gone for sure. Where that cannot be asked cheaply, it never is.
-fn host_gone(pid: u32) -> bool {
+pub(super) fn host_gone(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else {

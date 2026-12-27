@@ -26,7 +26,7 @@ test("a settings patch has no way to carry the CLI paths", () => {
  * (`session_settings_match_the_ts_defaults` in crates/relay-core/tests/shared_types.rs).
  */
 const RUST_DEFAULT_SESSION_SETTINGS =
-  '{"defaultAccess":"edit","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"notificationTitles":true,"keepAwake":true,"cliPaths":{}}';
+  '{"defaultAccess":"edit","notify":{"approval":true,"answer":true,"failure":true,"finished":false},"notificationTitles":true,"keepAwake":true,"delegation":true,"cliPaths":{}}';
 
 test("a registry from before the Sessions settings reads as their defaults", () => {
   assert.equal("sessions" in DEFAULT_SETTINGS, false);
@@ -53,6 +53,7 @@ test("a saved choice wins over its default, a missing key or an empty path does 
     notify: { approval: true, answer: true, failure: true, finished: true },
     notificationTitles: true,
     keepAwake: true,
+    delegation: true,
     cliPaths: { antigravity: "/opt/agy/bin/agy" },
   });
   // Titles left out of notifications only when the owner turned them off.

@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, HelpCircle, Info } from "lucide-react";
 import type { Agent, Item } from "../../../shared/sessions";
 import { Button } from "@/components/ui/button";
@@ -7,6 +6,7 @@ import { engineText, noticeText } from "../lib/engine-text";
 import { formatDuration, isImageOnly } from "../lib/timeline";
 import type { PendingMessage } from "../store";
 import { SessionSpinner } from "./StateMark";
+import { useNow } from "./useNow";
 
 /**
  * A line of the stream for something decided above the composer. Its fill (one that opens has one)
@@ -148,15 +148,7 @@ export function PendingRow({
 }
 
 export function WorkingRow({ startedAt, t }: { startedAt: number; t: T }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [startedAt]);
-
-  const elapsedMs = Math.max(0, nowMs - startedAt);
+  const elapsedMs = Math.max(0, useNow(startedAt) - startedAt);
   return (
     <div
       data-slot="working-row"
