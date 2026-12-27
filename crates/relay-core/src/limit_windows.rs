@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::continuation_journal::{read_private_json, write_private_json};
+use crate::continuation_journal::{OwnFile, read_own_file, write_private_json};
 use crate::shared::planning::{local_date, wall_time};
 use crate::shared::token_usage_view::TokenAgent;
 use crate::shared::types::js::{JsMap, date_parse, iso, ser_num, ser_opt_num};
@@ -96,7 +96,7 @@ impl Series {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Kept {
     version: u8,
@@ -173,6 +173,8 @@ pub struct LimitWindows {
     kept: Kept,
     /// Nothing was kept before this run.
     new: bool,
+    /// What was kept could not be opened: this run looks back on nothing and saves nothing over it.
+    shut: bool,
     dirty: bool,
     saved_at: f64,
 }
@@ -182,21 +184,22 @@ impl LimitWindows {
         Self::with_clock(file, || crate::clock::now_ms() as f64)
     }
 
-    /// A file that cannot be read starts anew: it is an aid to looking back, nothing more.
+    /// A file that makes no sense is set aside, and the look back starts anew.
     pub fn with_clock(
         file: impl Into<PathBuf>,
         now: impl Fn() -> f64 + Send + Sync + 'static,
     ) -> Self {
         let file = file.into();
-        let kept = read_private_json(&file, MAX_BYTES)
-            .ok()
-            .and_then(|saved| serde_json::from_value::<Kept>(saved).ok())
-            .filter(|saved| saved.version == VERSION);
+        let found = read_own_file(&file, MAX_BYTES, |kept: &Kept| kept.version == VERSION);
         LimitWindows {
             file,
             now: Box::new(now),
-            new: kept.is_none(),
-            kept: kept.unwrap_or_default(),
+            new: found == OwnFile::New,
+            shut: found == OwnFile::Shut,
+            kept: match found {
+                OwnFile::Read(kept) => kept,
+                OwnFile::New | OwnFile::Shut => Kept::default(),
+            },
             dirty: false,
             saved_at: f64::NEG_INFINITY,
         }
@@ -347,7 +350,7 @@ impl LimitWindows {
 
     /// Saves what is new, as before Relay quits.
     pub fn save(&mut self) {
-        if !self.dirty {
+        if !self.dirty || self.shut {
             return;
         }
         let now = (self.now)();

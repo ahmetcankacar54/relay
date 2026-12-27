@@ -984,3 +984,41 @@ fn a_failure_that_is_not_the_keychains_is_not_called_one() {
     assert_eq!(result.kind, Kind::Failed);
     assert_eq!(result.reason, Some(Reason::Unexpected));
 }
+
+#[test]
+fn a_look_at_who_is_signed_in_says_when_it_was_taken_and_an_old_one_is_renewed_first() {
+    let dir = temp();
+    let (world, mut ports) = fakes(Start {
+        item: Some(sign_in("one@example.test")),
+        ..Start::default()
+    });
+    let read = keychain_read(&world);
+    let locked = Arc::new(Mutex::new(false));
+    let lock = locked.clone();
+    let gated: ReadFn = Arc::new(move || match *lock.lock().unwrap() {
+        true => Err(TerminalError(TerminalReason::Locked)),
+        false => read(),
+    });
+    ports.keychain = keychain(&world, gated, keychain_write(&world));
+    let clock = Arc::new(Mutex::new(1_000.0));
+    let now = clock.clone();
+    let switcher = AntigravitySwitcher::new(
+        ports,
+        vault_in(dir.path()),
+        Arc::new(accounts),
+        None,
+        Some(Arc::new(move || *now.lock().unwrap())),
+    );
+    let look = |at: f64| {
+        *clock.lock().unwrap() = at;
+        switcher.looked(60_000.0, Duration::from_secs(60))
+    };
+    assert_eq!(look(1_000.0), Some((1_000.0, account(G1))));
+    // The owner signs in with the other account in Antigravity itself.
+    world.lock().unwrap().item = Some(sign_in("two@example.test"));
+    assert_eq!(look(60_999.0), Some((1_000.0, account(G1))));
+    assert_eq!(look(61_000.0), Some((61_000.0, account(G2))));
+    // A keychain that does not open gives the last look with its own time.
+    *locked.lock().unwrap() = true;
+    assert_eq!(look(200_000.0), Some((61_000.0, account(G2))));
+}

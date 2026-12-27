@@ -11,6 +11,9 @@ use crate::shared::types::js::ser_num;
 
 /// More changes of account than this are not kept, the oldest first.
 const MAX_SPANS: usize = 1_000;
+/// An answer that came so soon after the last look is still the same account's; later than that
+/// nobody has looked yet.
+const LOOK_HOLDS_MS: f64 = 60_000.0;
 
 /// One account, seen signed in at `from` and at `to` with no other one seen in between.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,11 +69,13 @@ impl SignIns {
     }
 
     /// The account signed in at `time`, and whether that is certain: between the last sighting
-    /// of one account and the first of the next, nobody saw when it changed.
+    /// of one account and the first of the next, nobody saw when it changed, and long after the
+    /// last look at all it may have.
     pub fn at(&self, time: f64) -> Option<(&str, bool)> {
         let next = self.0.partition_point(|span| span.from <= time);
         let span = &self.0[next.checked_sub(1)?];
-        Some((&span.account, time <= span.to || next == self.0.len()))
+        let looked = next == self.0.len() && time - span.to <= LOOK_HOLDS_MS;
+        Some((&span.account, time <= span.to || looked))
     }
 
     /// The only account ever seen, if there was just one.
@@ -114,7 +119,9 @@ mod tests {
         // Changed somewhere in between, and nobody saw when.
         assert_eq!(sign_ins.at(25.0), Some(("a", false)));
         assert_eq!(sign_ins.at(30.0), Some(("b", true)));
-        assert_eq!(sign_ins.at(99.0), Some(("b", true)));
+        // Just after the last look, and long after it: nobody has looked again.
+        assert_eq!(sign_ins.at(40.0 + 60_000.0), Some(("b", true)));
+        assert_eq!(sign_ins.at(40.0 + 60_001.0), Some(("b", false)));
         assert_eq!(sign_ins.only(), None);
         assert_eq!(seen(&[("a", 1.0), ("a", 9.0)]).only(), Some("a"));
         assert_eq!(SignIns::default().only(), None);

@@ -32,8 +32,8 @@ mod codex;
 mod sign_ins;
 
 pub use agents::{
-    ANTIGRAVITY, AgentTokenLedger, AgentTokenLedgerOptions, AntigravityNow, CODEX, ESTIMATED,
-    LimitReading, SignedInNow, read_agent_ledger,
+    ANTIGRAVITY, AgentTokenLedger, AgentTokenLedgerOptions, CODEX, ESTIMATED, LimitReading, Look,
+    SignedIn, SignedInNow, read_agent_ledger,
 };
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -219,6 +219,8 @@ pub enum TokenLedgerError {
     /// A seen file or its folder is not what the ledger wrote.
     #[error("token-ledger-seen-invalid")]
     SeenInvalid,
+    #[error("The saved token ledger cannot be opened now.")]
+    Shut,
     /// `Intl` refuses the planning zone.
     #[error("Invalid time zone specified: {0}")]
     InvalidZone(String),

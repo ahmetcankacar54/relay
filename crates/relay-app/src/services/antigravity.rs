@@ -20,6 +20,7 @@ use relay_core::shared::types::{
     CascadeLayers, OneClickCascadeResult,
 };
 use relay_core::store::StoreError;
+use relay_core::token_ledger::{Look, SignedIn};
 
 use crate::i18n::say;
 use crate::ipc::OrMessage;
@@ -30,6 +31,10 @@ pub const ANTIGRAVITY_CALLBACK_PORT: u16 = 51121;
 /// How long a browser sign-in may take.
 pub const OAUTH_TIMEOUT_MS: u64 = 10 * 60_000;
 const OAUTH_POLL: Duration = Duration::from_millis(1500);
+/// A reading of who is signed in serves the token ledger so long, and it waits so long for a new
+/// one.
+const LOOK_FRESH_MS: f64 = 60_000.0;
+const LOOK_WAIT: Duration = Duration::from_secs(2);
 
 /// When each Antigravity account's Google plan was last read (ms).
 pub static ANTIGRAVITY_TIER_READS: LazyLock<Mutex<HashMap<String, i64>>> =
@@ -51,9 +56,9 @@ static CALLBACK_SERVERS: LazyLock<Mutex<HashMap<String, CallbackServer>>> =
     LazyLock::new(Mutex::default);
 static STARTING: AtomicBool = AtomicBool::new(false);
 
-/// The Antigravity app and the Relay account it is signed in with. Read from its settings file
-/// only when some account is an Antigravity one; cheap (a few KB) and read on each snapshot.
-pub fn antigravity_app() -> Option<AntigravityAppState> {
+/// The Antigravity app by its settings file, which says who signed in last. Read only when some
+/// account is an Antigravity one; cheap (a few KB) and read on each snapshot.
+fn app_by_settings() -> Option<AntigravityAppState> {
     let accounts = STATE.accounts();
     if !accounts
         .iter()
@@ -63,11 +68,39 @@ pub fn antigravity_app() -> Option<AntigravityAppState> {
     }
     let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     let data_dir = antigravity_data_dir(Platform::current(), &home_dir().to_string_lossy(), &env);
-    let app = match_antigravity_app(
+    Some(match_antigravity_app(
         &antigravity_last_login(Path::new(&data_dir)),
         &accounts,
         cfg!(target_os = "macos"),
-    );
+    ))
+}
+
+/// Who Antigravity is signed in as and when that was read, for the token ledger. It waits a
+/// moment for a new reading rather than give an old one for what is so now.
+pub fn antigravity_look() -> Look {
+    let Some(app) = app_by_settings() else {
+        return Look::default();
+    };
+    let (at, account, other) = match STATE.antigravity_switcher.get() {
+        // The Keychain says who it is. Without a reading of it nobody knows: the settings file
+        // only names who signed in last.
+        Some(switcher) if app.installed => match switcher.looked(LOOK_FRESH_MS, LOOK_WAIT) {
+            Some((at, current)) => (at, current.account_id, current.other),
+            None => return Look::default(),
+        },
+        _ => (now_ms() as f64, app.account_id, app.other_sign_in),
+    };
+    let who = match (account, other) {
+        (Some(id), _) => SignedIn::Account(id),
+        (None, Some(true)) => SignedIn::Another,
+        _ => SignedIn::Unknown,
+    };
+    Look { at, who }
+}
+
+/// The Antigravity app and the Relay account it is signed in with.
+pub fn antigravity_app() -> Option<AntigravityAppState> {
+    let app = app_by_settings()?;
     let Some(switcher) = STATE.antigravity_switcher.get() else {
         return Some(app);
     };

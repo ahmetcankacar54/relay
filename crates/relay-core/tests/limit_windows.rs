@@ -449,3 +449,46 @@ fn it_is_saved_at_most_every_ten_minutes_and_forgets_after_a_hundred_days() {
     std::fs::write(fx.file(), "{").unwrap();
     assert!(fx.windows().is_new());
 }
+
+#[test]
+fn a_saved_look_back_that_makes_no_sense_is_set_aside_and_one_that_is_shut_is_not_written_over() {
+    let fx = Fx::new();
+    let read = reading(
+        "2026-12-19T12:00:00.000Z",
+        WEEK,
+        40.0,
+        "2026-12-24T12:00:00.000Z",
+    );
+    let later = r#"{"version":2,"series":[]}"#;
+    std::fs::write(fx.file(), later).unwrap();
+    let mut windows = fx.windows();
+    assert!(windows.is_new());
+    windows.take_readings(std::slice::from_ref(&read));
+    windows.save();
+    let aside = std::fs::read_dir(fx.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".set-aside"))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), later);
+    assert_eq!(look(&fx.windows(), 30).weekly.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let saved = std::fs::read(fx.file()).unwrap();
+        let allow = |mode| std::fs::set_permissions(fx.file(), PermissionsExt::from_mode(mode));
+        allow(0o000).unwrap();
+        // An administrator reads it all the same.
+        if std::fs::read(fx.file()).is_err() {
+            let mut windows = fx.windows();
+            assert!(!windows.is_new());
+            windows.take_readings(&[LimitReading {
+                percent: 90.0,
+                ..read
+            }]);
+            windows.save();
+            allow(0o600).unwrap();
+            assert_eq!(std::fs::read(fx.file()).unwrap(), saved);
+        }
+    }
+}

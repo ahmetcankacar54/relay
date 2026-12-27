@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::antigravity::{self, Conversation, ConversationState, Looks, Trouble};
-use super::codex::{self, Line, Rollout, RolloutState};
+use super::codex::{self, Line, Payer, Rollout, RolloutState};
 use super::sign_ins::SignIns;
 use super::{
     CHUNK_BYTES, DAY_MS, KEEP_DAYS, LedgerDays, LedgerProgress, LedgerSlots, LedgerSnapshot,
@@ -21,7 +21,7 @@ use super::{
     TokenLedgerError, Usage, bucket, counts_fields, counts_usage, hash_of, price_slots,
     slot_bucket, slot_fields, tokens_of,
 };
-use crate::continuation_journal::{read_private_json, write_private_json};
+use crate::continuation_journal::{OwnFile, read_own_file, read_private_json, write_private_json};
 use crate::fs_util::dirname;
 use crate::shared::planning::{local_date, local_slot};
 use crate::shared::time_zones::valid_time_zone;
@@ -46,7 +46,7 @@ const LAST_ANSWER_MS: f64 = 60_000.0;
 pub const CODEX: &str = "codex";
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const ESTIMATED: &str = "-est";
-/// An account Relay does not have, in the record of Antigravity's sign-ins.
+/// [`SignedIn::Another`] in the record of the sign-ins.
 const ANOTHER: &str = "?";
 
 pub struct AgentTokenLedgerOptions {
@@ -64,23 +64,33 @@ pub struct AgentTokenLedgerOptions {
     pub budget_ms: Option<f64>,
 }
 
-/// Who is signed in now, where Relay can tell.
+/// Who an agent is signed in as.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SignedInNow {
-    /// The ChatGPT account of Codex's sign-in.
-    pub codex: Option<String>,
-    pub antigravity: AntigravityNow,
-}
-
-/// The Google account Antigravity uses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum AntigravityNow {
+pub enum SignedIn {
+    /// Relay cannot tell.
     #[default]
     Unknown,
-    /// A Relay account's; `only` when Relay has no other one of Antigravity's.
-    Account { id: String, only: bool },
-    /// One Relay does not have.
+    /// An account, by ChatGPT's id for Codex and Relay's for Antigravity.
+    Account(String),
+    /// None of those: an API key, or a Google account Relay does not have.
     Another,
+}
+
+/// One look at who an agent is signed in as.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    /// When it was taken, epoch ms: an old look says nothing of what came after it.
+    pub at: f64,
+    pub who: SignedIn,
+}
+
+/// Relay's last looks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SignedInNow {
+    pub codex: Look,
+    pub antigravity: Look,
+    /// Relay has one account of Antigravity's and no other.
+    pub one_google: bool,
 }
 
 /// How full a plan's limit was when an answer came.
@@ -241,6 +251,9 @@ pub struct AgentTokenLedger {
     seen: SeenDays,
     /// The one Antigravity account Relay has, when it has just one.
     only_google: Option<String>,
+    /// The saved ledger cannot be opened now. It is tried again at every tick, and nothing is
+    /// counted before that: an empty one would be saved over it.
+    shut: bool,
     /// The seen files could not be trusted: count what goes by them anew.
     must_start_over: bool,
     dirty: bool,
@@ -268,6 +281,7 @@ impl AgentTokenLedger {
             budget_ms: options.budget_ms.unwrap_or(200.0),
             kept: Kept::default(),
             only_google: None,
+            shut: false,
             must_start_over: false,
             dirty: false,
             last_persist: f64::NEG_INFINITY,
@@ -315,6 +329,12 @@ impl AgentTokenLedger {
     /// One budgeted step of a pass, with who is signed in now. The result says whether it
     /// finished the pass.
     pub fn tick(&mut self, signed_in: &SignedInNow) -> Result<TickResult, TokenLedgerError> {
+        if self.shut {
+            self.load();
+        }
+        if self.shut {
+            return Err(TokenLedgerError::Shut);
+        }
         let started = (self.now)();
         let zone = (self.zone)();
         if !valid_time_zone(&zone) {
@@ -334,7 +354,7 @@ impl AgentTokenLedger {
             self.kept.zone = Some(tick.zone.clone());
             self.dirty = true;
         }
-        self.notice(signed_in, started);
+        self.notice(signed_in);
         let mut pass = match self.pass.take() {
             Some(pass) => pass,
             None => self.look(started),
@@ -360,19 +380,24 @@ impl AgentTokenLedger {
         Ok(TickResult { complete })
     }
 
-    fn notice(&mut self, signed_in: &SignedInNow, now: f64) {
-        if let Some(account) = &signed_in.codex {
-            self.dirty |= self.kept.codex.sign_ins.seen(account, now);
+    fn notice(&mut self, signed_in: &SignedInNow) {
+        if let SignedIn::Account(id) = &signed_in.antigravity.who {
+            self.only_google = signed_in.one_google.then(|| id.clone());
         }
-        let account = match &signed_in.antigravity {
-            AntigravityNow::Account { id, only } => {
-                self.only_google = only.then(|| id.clone());
-                id
-            }
-            AntigravityNow::Another => ANOTHER,
-            AntigravityNow::Unknown => return,
-        };
-        self.dirty |= self.kept.antigravity.sign_ins.seen(account, now);
+        let Kept {
+            codex, antigravity, ..
+        } = &mut self.kept;
+        for (sign_ins, look) in [
+            (&mut codex.sign_ins, &signed_in.codex),
+            (&mut antigravity.sign_ins, &signed_in.antigravity),
+        ] {
+            let account = match &look.who {
+                SignedIn::Unknown => continue,
+                SignedIn::Account(id) => id,
+                SignedIn::Another => ANOTHER,
+            };
+            self.dirty |= sign_ins.seen(account, look.at);
+        }
     }
 
     /// Lists what there is to read: files that are new or changed since they were last read.
@@ -449,7 +474,7 @@ impl AgentTokenLedger {
         }
         let state = RolloutState {
             own_from: opened.own_from,
-            gateway: opened.gateway,
+            payer: opened.payer,
             ..RolloutState::default()
         };
         self.keep(rollout, state);
@@ -491,7 +516,11 @@ impl AgentTokenLedger {
             let read = match cursor.reader.read(&mut chunk) {
                 Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => 0,
+                // Not its end: the next pass reads on from here.
+                Err(_) => {
+                    self.keep(rollout, state);
+                    return true;
+                }
             };
             if read == 0 {
                 (state.size, state.mtime_ms) = (rollout.size, rollout.mtime_ms);
@@ -541,10 +570,12 @@ impl AgentTokenLedger {
             }
             Line::Tokens(tokens) => tokens,
         };
-        let account = self.kept.codex.sign_ins.at(tokens.time);
-        // The gateway may have sent it to another account of the pool.
-        let account = account.map(|(account, sure)| (account, sure && !state.gateway));
-        if let Some((account, true)) = account {
+        let account = match (state.payer, self.kept.codex.sign_ins.at(tokens.time)) {
+            (Payer::SignedIn, account) => account,
+            (Payer::Likely, account) => account.map(|(account, _)| (account, false)),
+            (Payer::Nobody, _) => None,
+        };
+        if let Some((account, true)) = account.filter(|(account, _)| *account != ANOTHER) {
             let readings = tokens.windows.iter().map(|window| LimitReading {
                 account: account.to_owned(),
                 at: tokens.time,
@@ -571,18 +602,23 @@ impl AgentTokenLedger {
     /// for the next pass.
     fn read_conversation(
         &mut self,
-        conversation: &Conversation,
+        listed: &Conversation,
         tick: &Tick,
     ) -> Result<bool, TokenLedgerError> {
-        let quiet = tick.started - conversation.looks.changed_at();
+        // As it looks now: a long pass may have listed it a while ago.
+        let Some(conversation) = listed.now() else {
+            return Ok(true);
+        };
+        let quiet = (self.now)() - conversation.looks.changed_at();
         let state = self.kept.antigravity.files.get(&conversation.key);
-        let mut next = state.map_or(0, |state| state.next);
+        let mut state = state.cloned().unwrap_or_default();
         let live = conversation.is_open();
         if !live && (0.0..SETTLE_MS).contains(&quiet) {
             return Ok(true);
         }
+        // One more than are counted at a time, to know whether the last one is among them.
         let read = antigravity::open(&conversation.path, live)
-            .and_then(|db| antigravity::answers(&db, next, ANSWERS_AT_ONCE));
+            .and_then(|db| antigravity::unread(&db, &mut state, ANSWERS_AT_ONCE + 1));
         // Read without a lock and written to meanwhile: half of it may be old and half new.
         if !live && Looks::of(&conversation.path) != Some(conversation.looks) {
             return Ok(true);
@@ -591,29 +627,34 @@ impl AgentTokenLedger {
             Ok(answers) => answers,
             Err(Trouble::Busy) => return Ok(true),
             Err(Trouble::Unknown) => {
-                self.kept.note_unread(conversation.looks.changed_at(), tick);
-                self.settle(conversation, next, conversation.looks);
+                // Said once, not every time it changes.
+                if !state.odd {
+                    self.kept.note_unread(conversation.looks.changed_at(), tick);
+                }
+                (state.looks, state.odd) = (conversation.looks, true);
+                self.settle(&conversation, state);
                 return Ok(true);
             }
         };
-        let last = answers.len() < ANSWERS_AT_ONCE as usize;
+        let last = answers.len() <= ANSWERS_AT_ONCE as usize;
+        answers.truncate(ANSWERS_AT_ONCE as usize);
         let waits = last && (0.0..LAST_ANSWER_MS).contains(&quiet) && answers.pop().is_some();
         for answer in &answers {
-            self.count_answer(answer, conversation, tick)?;
-            next = answer.number + 1;
+            self.count_answer(answer, &conversation, tick)?;
+            (state.next, state.last) = (answer.number + 1, answer.mark());
         }
         // One not read to its end is read on at the next pass.
-        let looks = if last && !waits {
+        state.looks = if last && !waits {
             conversation.looks
         } else {
             Looks::default()
         };
-        self.settle(conversation, next, looks);
+        state.odd = false;
+        self.settle(&conversation, state);
         Ok(last)
     }
 
-    fn settle(&mut self, conversation: &Conversation, next: i64, looks: Looks) {
-        let state = ConversationState { looks, next };
+    fn settle(&mut self, conversation: &Conversation, state: ConversationState) {
         let files = &mut self.kept.antigravity.files;
         files.insert(conversation.key.as_str(), state);
         self.dirty = true;
@@ -727,10 +768,16 @@ impl AgentTokenLedger {
         Ok(())
     }
 
-    /// A ledger that cannot be read starts empty, and so do the seen hashes, or the next scan
+    /// A ledger that makes no sense starts empty, and so do the seen hashes, or the next scan
     /// would find every answer already counted.
     fn load(&mut self) {
-        self.kept = read_saved(&self.file).unwrap_or_default();
+        let found = read_own_file(&self.file, MAX_BYTES, |kept: &Kept| kept.version == VERSION);
+        self.shut = matches!(found, OwnFile::Shut);
+        self.kept = match found {
+            OwnFile::Read(kept) => kept,
+            OwnFile::New => Kept::default(),
+            OwnFile::Shut => return,
+        };
         let seen = &self.kept.seen;
         let seen = seen
             .iter()

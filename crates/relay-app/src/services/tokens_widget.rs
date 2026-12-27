@@ -8,7 +8,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 use relay_core::desktop_windows::SessionOwner;
-use relay_core::provider_credentials::{codex_auth_files, read_codex_cli_session};
+use relay_core::provider_credentials::{
+    codex_auth_files, read_codex_cli_session, read_open_ai_api_key,
+};
 use relay_core::shared::limit_calibration::{
     CalibrationInput, CostSlots, LimitCalibration, SlotCost, calibrate_limits,
 };
@@ -29,7 +31,7 @@ use relay_core::token_attribution::{
     AttributionDeps, SampleIndexCache, TimelineAccount, attribute,
 };
 use relay_core::token_ledger::{
-    AgentTokenLedger, AgentTokenLedgerOptions, AntigravityNow, LastTick, LedgerSnapshot,
+    AgentTokenLedger, AgentTokenLedgerOptions, LastTick, LedgerSnapshot, Look, SignedIn,
     SignedInNow, TickResult, TokenLedger, TokenLedgerOptions, TokenRoot, token_tick_delay,
 };
 use relay_core::widget_file::{WidgetFile, WidgetReload};
@@ -68,9 +70,6 @@ static LEDGER: Mutex<Option<TokenLedger>> = Mutex::new(None);
 static AGENTS: Mutex<Option<AgentTokenLedger>> = Mutex::new(None);
 /// Its last tick failed: what it has counted stands, and nobody waits for the rest.
 static AGENTS_FAILED: AtomicBool = AtomicBool::new(false);
-/// Who the agents are signed in with, and when Relay last looked.
-static SIGNED_IN: Mutex<Option<(f64, SignedInNow)>> = Mutex::new(None);
-const SIGNED_IN_REFRESH_MS: f64 = 60_000.0;
 /// The macOS widget's file, rewritten after every tick and at local midnight.
 static WIDGET_FILE: Mutex<Option<WidgetFile>> = Mutex::new(None);
 
@@ -310,35 +309,28 @@ fn codex_home() -> PathBuf {
         .map_or_else(|| user_home().join(".codex"), PathBuf::from)
 }
 
-/// Who Codex and Antigravity are signed in with, looked at once a minute: their logs do not say
-/// whose tokens an answer used.
+/// Who Codex and Antigravity are signed in as: their logs do not say whose tokens an answer used.
 fn signed_in_now() -> SignedInNow {
-    let now = now();
-    if let Some((at, signed_in)) = lock(&SIGNED_IN).as_ref()
-        && (0.0..SIGNED_IN_REFRESH_MS).contains(&(now - at))
-    {
-        return signed_in.clone();
-    }
     let mut files = vec![codex_home().join("auth.json")];
     files.extend(codex_auth_files(None));
+    let at = now();
+    let codex = match read_codex_cli_session(&files) {
+        Some(session) => session.account_id.map(SignedIn::Account),
+        // An API key in its place: what Codex uses is on no account.
+        None => read_open_ai_api_key(&files, &|_| None).map(|_| SignedIn::Another),
+    };
     let accounts = STATE.accounts();
     let google = accounts
         .iter()
         .filter(|account| account.provider == Some(AccountProvider::Antigravity));
-    let only = google.count() == 1;
-    let signed_in = SignedInNow {
-        codex: read_codex_cli_session(&files).and_then(|session| session.account_id),
-        antigravity: match crate::services::antigravity::antigravity_app() {
-            Some(app) => match (app.account_id, app.other_sign_in) {
-                (Some(id), _) => AntigravityNow::Account { id, only },
-                (None, Some(true)) => AntigravityNow::Another,
-                _ => AntigravityNow::Unknown,
-            },
-            None => AntigravityNow::Unknown,
+    SignedInNow {
+        codex: Look {
+            at,
+            who: codex.unwrap_or_default(),
         },
-    };
-    *lock(&SIGNED_IN) = Some((now, signed_in.clone()));
-    signed_in
+        one_google: google.count() == 1,
+        antigravity: crate::services::antigravity::antigravity_look(),
+    }
 }
 
 /// Reads the agents' logs on; whether everything there was is read. One that fails is tried
@@ -357,11 +349,11 @@ fn tick_agents() -> bool {
     if let Some(windows) = STATE.limit_windows.get() {
         let mut windows = lock(windows);
         windows.take_readings(&readings);
-        // The ledger never reads a log twice, so what it found there is kept once it is done.
-        if complete && !readings.is_empty() {
-            windows.save();
-        } else {
+        // The ledger never reads a log twice, so what it found there is saved at once.
+        if readings.is_empty() {
             windows.save_when_due();
+        } else {
+            windows.save();
         }
     }
     complete

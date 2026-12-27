@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use relay_core::fs_util::set_times;
 use relay_core::shared::types::js::{date_parse, iso};
 use relay_core::token_ledger::{
-    AgentTokenLedger, AgentTokenLedgerOptions, AntigravityNow, SignedInNow, TokenCounts,
+    AgentTokenLedger, AgentTokenLedgerOptions, Look, SignedIn, SignedInNow, TokenCounts,
     read_agent_ledger,
 };
 use rusqlite::Connection;
@@ -37,6 +37,14 @@ impl Fx {
 
     fn pass_time(&self, ms: f64) {
         *self.now.lock().unwrap() += ms;
+    }
+
+    /// Someone seen signed in now.
+    fn look(&self, who: SignedIn) -> Look {
+        Look {
+            at: *self.now.lock().unwrap(),
+            who,
+        }
     }
 
     fn codex(&self) -> PathBuf {
@@ -75,12 +83,24 @@ impl Fx {
 
     /// Writes a session log that `account` opened at `at`.
     fn session(&self, id: &str, at: &str, account: Option<&str>, lines: &[Value]) -> PathBuf {
+        self.session_on("openai", id, at, account, lines)
+    }
+
+    /// The same, on the models of `provider`.
+    fn session_on(
+        &self,
+        provider: &str,
+        id: &str,
+        at: &str,
+        account: Option<&str>,
+        lines: &[Value],
+    ) -> PathBuf {
         let folder = self.codex().join("sessions").join("2026").join("12");
         let folder = folder.join(&at[8..10]);
         fs::create_dir_all(&folder).unwrap();
         let file = folder.join(format!("rollout-{}-{id}.jsonl", at[..19].replace(':', "-")));
         let meta = json!({ "timestamp": at, "ordinal": 0, "type": "session_meta", "payload": {
-            "id": id, "timestamp": at, "creator_account_id": account, "model_provider": "openai",
+            "id": id, "timestamp": at, "creator_account_id": account, "model_provider": provider,
             "cwd": "/private/secret-project", "base_instructions": "a secret of the owner's" } });
         let text: String = std::iter::once(&meta)
             .chain(lines)
@@ -136,8 +156,20 @@ fn finish(ledger: &mut AgentTokenLedger, signed_in: &SignedInNow) -> usize {
         .expect("a pass that ends")
 }
 
-fn read(ledger: &mut AgentTokenLedger) -> Vec<(String, String, String, [f64; 4], f64)> {
-    finish(ledger, &SignedInNow::default());
+/// Codex signed in with the ChatGPT account `id`, seen now.
+fn chatgpt(fx: &Fx, id: &str) -> SignedInNow {
+    SignedInNow {
+        codex: fx.look(SignedIn::Account(id.into())),
+        ..SignedInNow::default()
+    }
+}
+
+fn read(
+    fx: &Fx,
+    ledger: &mut AgentTokenLedger,
+    account: &str,
+) -> Vec<(String, String, String, [f64; 4], f64)> {
+    finish(ledger, &chatgpt(fx, account));
     rows(ledger)
 }
 
@@ -209,10 +241,9 @@ fn an_answer_counts_for_the_account_signed_in_when_it_came_not_for_the_one_that_
             count("2026-12-18T12:00:00.000Z", [7, 0, 1], [7, 0, 1]),
         ],
     );
-    // Signed in with an API key: no account.
     let mut ledger = fx.ledger();
     assert_eq!(
-        read(&mut ledger),
+        read(&fx, &mut ledger, "b"),
         [
             row(
                 "2026-12-18",
@@ -267,17 +298,13 @@ fn relays_own_look_at_the_sign_in_tells_a_change_no_new_session_shows() {
         &[model("gpt-6.3-astra")],
     );
     let mut ledger = fx.ledger();
-    let b = SignedInNow {
-        codex: Some("b".into()),
-        ..SignedInNow::default()
-    };
-    finish(&mut ledger, &b);
+    finish(&mut ledger, &chatgpt(&fx, "b"));
     fx.pass_time(5.0 * MINUTE);
     fx.append(
         &log,
         &count("2026-12-20T12:04:00.000Z", [10, 0, 1], [10, 0, 1]),
     );
-    finish(&mut ledger, &b);
+    finish(&mut ledger, &chatgpt(&fx, "b"));
     assert_eq!(
         rows(&ledger),
         [row(
@@ -317,7 +344,7 @@ fn a_scan_in_small_steps_a_restart_and_an_archived_log_count_everything_once() {
     // Whatever was not saved is counted again, and only that.
     drop(ledger);
     let mut ledger = fx.ledger();
-    let all = read(&mut ledger);
+    let all = read(&fx, &mut ledger, "a");
     assert_eq!(all.len(), 5);
     assert!(
         all.iter()
@@ -334,7 +361,7 @@ fn a_scan_in_small_steps_a_restart_and_an_archived_log_count_everything_once() {
         &count("2026-12-14T11:00:00.000Z", [36, 0, 4], [6, 0, 1]),
     );
     let mut ledger = fx.ledger();
-    let all = read(&mut ledger);
+    let all = read(&fx, &mut ledger, "a");
     assert_eq!(
         all[4],
         row(
@@ -348,12 +375,135 @@ fn a_scan_in_small_steps_a_restart_and_an_archived_log_count_everything_once() {
     // A log cut short is left alone, and so is what was counted.
     fx.write(&moved, "{}\n");
     let mut ledger = fx.ledger();
-    assert_eq!(read(&mut ledger), all);
+    assert_eq!(read(&fx, &mut ledger, "a"), all);
     // The same counts for a reader that never counts.
     assert_eq!(
         read_agent_ledger(&fx.file()).unwrap().days,
         ledger.snapshot().days
     );
+}
+
+#[test]
+fn what_codex_used_on_an_api_key_or_on_another_companys_model_is_no_certain_accounts() {
+    let fx = Fx::new();
+    let used = |at: &str, n: u64| [model("gpt-6.3-astra"), count(at, [n, 0, 1], [n, 0, 1])];
+    let day = |time: &str| format!("2026-12-19T{time}:00.000Z");
+    fx.session("one", &day("09:00"), Some("a"), &used(&day("09:01"), 1));
+    // Its first line names no account, as with an API key.
+    fx.session("key", &day("10:00"), None, &used(&day("10:01"), 20));
+    // Relay's gateway may have used another account of its pool; a model on this computer none.
+    let (gateway, local) = (day("10:10"), day("10:20"));
+    fx.session_on("relay", "pool", &gateway, Some("a"), &used(&gateway, 300));
+    fx.session_on("ollama", "local", &local, Some("a"), &used(&local, 4_000));
+    fx.session("two", &day("11:00"), Some("a"), &[]);
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &chatgpt(&fx, "a"));
+    let astra = |date: &str, who: &str, input: f64, answers: f64| {
+        row(
+            date,
+            who,
+            "gpt-6.3-astra",
+            [input, answers, 0.0, 0.0],
+            answers,
+        )
+    };
+    let past = [
+        astra("2026-12-19", "codex", 4_000.0, 1.0),
+        astra("2026-12-19", "codex-est:a", 320.0, 2.0),
+        astra("2026-12-19", "codex:a", 1.0, 1.0),
+    ];
+    assert_eq!(rows(&ledger), past);
+    // Only a certain account's limits are known by it.
+    assert_eq!(ledger.take_limits().len(), 1);
+    // The owner changes to an API key: from then on it is no account's.
+    fx.pass_time(5.0 * MINUTE);
+    let key = SignedInNow {
+        codex: fx.look(SignedIn::Another),
+        ..SignedInNow::default()
+    };
+    let now = "2026-12-20T12:05:00.000Z";
+    fx.session("later", now, None, &used(now, 5));
+    finish(&mut ledger, &key);
+    assert_eq!(rows(&ledger)[..3], past);
+    assert_eq!(rows(&ledger)[3..], [astra("2026-12-20", "codex", 5.0, 1.0)]);
+    assert!(ledger.take_limits().is_empty());
+}
+
+#[test]
+fn a_log_that_cannot_be_read_to_its_end_is_read_on_at_the_next_pass() {
+    let fx = Fx::new();
+    let at = "2026-12-20T11:00:00.000Z";
+    let log = fx.session(
+        "one",
+        at,
+        Some("a"),
+        &[model("gpt-6.3-astra"), count(at, [10, 0, 1], [10, 0, 1])],
+    );
+    // A budget of nothing: this tick only finds the log.
+    let mut ledger = fx.ledger_with(Some(1.0));
+    let me = chatgpt(&fx, "a");
+    assert!(!ledger.tick(&me).unwrap().complete);
+    // Reading a folder fails, on Windows already when it is opened.
+    let kept = log.with_extension("kept");
+    fs::rename(&log, &kept).unwrap();
+    fs::create_dir(&log).unwrap();
+    finish(&mut ledger, &me);
+    assert!(rows(&ledger).is_empty());
+    fs::remove_dir(&log).unwrap();
+    fs::rename(&kept, &log).unwrap();
+    finish(&mut ledger, &me);
+    assert_eq!(rows(&ledger).len(), 1);
+}
+
+#[test]
+fn a_saved_ledger_that_cannot_be_opened_or_makes_no_sense_is_never_written_over() {
+    let fx = Fx::new();
+    let at = "2026-12-20T11:00:00.000Z";
+    let log = fx.session(
+        "one",
+        at,
+        Some("a"),
+        &[model("gpt-6.3-astra"), count(at, [10, 0, 1], [10, 0, 1])],
+    );
+    let me = chatgpt(&fx, "a");
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &me);
+    let counted = rows(&ledger);
+    assert_eq!(counted.len(), 1);
+    drop(ledger);
+    // Only the ledger still knows of it.
+    fs::remove_file(&log).unwrap();
+    let data = fx.dir.path().join("data");
+    let aside = || {
+        let names = fs::read_dir(&data).unwrap();
+        names
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with(".set-aside"))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |mode| fs::set_permissions(fx.file(), fs::Permissions::from_mode(mode));
+        allow(0o000).unwrap();
+        // An administrator reads it all the same.
+        if fs::read(fx.file()).is_err() {
+            let mut ledger = fx.ledger();
+            assert!(ledger.tick(&me).is_err());
+            assert!(rows(&ledger).is_empty());
+            allow(0o600).unwrap();
+            finish(&mut ledger, &me);
+            assert_eq!(rows(&ledger), counted);
+            assert_eq!(aside(), None);
+        }
+        allow(0o600).unwrap();
+    }
+    // One a later Relay wrote.
+    let later = r#"{"version":2,"days":"laid out another way"}"#;
+    fs::write(fx.file(), later).unwrap();
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &me);
+    assert!(rows(&ledger).is_empty());
+    assert_eq!(fs::read_to_string(aside().unwrap()).unwrap(), later);
 }
 
 #[test]
@@ -471,12 +621,11 @@ fn converse(file: &Path, at: &str, answers: &[Vec<u8>]) -> Connection {
     db
 }
 
-fn google(id: &str, only: bool) -> SignedInNow {
+/// Antigravity signed in with Relay's account `id`, seen now; `only` when Relay has no other.
+fn google(fx: &Fx, id: &str, only: bool) -> SignedInNow {
     SignedInNow {
-        antigravity: AntigravityNow::Account {
-            id: id.into(),
-            only,
-        },
+        antigravity: fx.look(SignedIn::Account(id.into())),
+        one_google: only,
         ..SignedInNow::default()
     }
 }
@@ -504,7 +653,7 @@ fn antigravitys_answers_count_once_and_a_split_off_conversations_copies_not_at_a
     fx.pass_time(5.0 * MINUTE);
     let mut ledger = fx.ledger();
     // Nobody saw who was signed in then, and Relay has more than one account.
-    finish(&mut ledger, &google("g1", false));
+    finish(&mut ledger, &google(&fx, "g1", false));
     let whole = [row(
         "2026-12-19",
         "antigravity",
@@ -521,7 +670,7 @@ fn antigravitys_answers_count_once_and_a_split_off_conversations_copies_not_at_a
     let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
     assert_eq!(names(one.parent().unwrap()), 2);
     let mut again = fx.ledger();
-    finish(&mut again, &google("g1", false));
+    finish(&mut again, &google(&fx, "g1", false));
     assert_eq!(rows(&again), whole);
 }
 
@@ -537,7 +686,7 @@ fn antigravitys_past_is_likely_the_only_accounts_and_from_now_on_it_is_the_one_s
     fx.touch(&past);
     fx.pass_time(5.0 * MINUTE);
     let mut ledger = fx.ledger();
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     let likely = row(
         "2026-12-18",
         "antigravity-est:g1",
@@ -553,20 +702,20 @@ fn antigravitys_past_is_likely_the_only_accounts_and_from_now_on_it_is_the_one_s
         "2026-12-20T12:06:00.000Z",
         &[
             answer("r2", 0, [20, 0, 0, 2], 2),
-            answer("r3", 5, [30, 0, 0, 3], 3),
+            answer("r3", 1, [30, 0, 0, 3], 3),
         ],
     ));
     fx.touch(&live);
     fx.pass_time(3.0 * MINUTE);
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     fx.pass_time(2.5 * MINUTE);
-    let other = SignedInNow {
-        antigravity: AntigravityNow::Another,
+    let other = || SignedInNow {
+        antigravity: fx.look(SignedIn::Another),
         ..SignedInNow::default()
     };
     fx.touch(&live);
     fx.pass_time(2.0 * MINUTE);
-    finish(&mut ledger, &other);
+    finish(&mut ledger, &other());
     let later = fx.conversation("later");
     drop(converse(
         &later,
@@ -575,7 +724,7 @@ fn antigravitys_past_is_likely_the_only_accounts_and_from_now_on_it_is_the_one_s
     ));
     fx.touch(&later);
     fx.pass_time(5.0 * MINUTE);
-    finish(&mut ledger, &other);
+    finish(&mut ledger, &other());
     assert_eq!(
         rows(&ledger),
         [
@@ -619,8 +768,7 @@ fn a_conversation_antigravity_has_open_is_read_from_its_log_and_its_last_answer_
     };
     touch();
     let mut ledger = fx.ledger();
-    let me = google("g1", true);
-    finish(&mut ledger, &me);
+    finish(&mut ledger, &google(&fx, "g1", true));
     let counted = |n: f64, answers: f64| {
         [row(
             "2026-12-20",
@@ -633,7 +781,7 @@ fn a_conversation_antigravity_has_open_is_read_from_its_log_and_its_last_answer_
     assert_eq!(rows(&ledger), counted(1.0, 1.0));
     // Quiet for a minute: its numbers stand.
     fx.pass_time(MINUTE);
-    finish(&mut ledger, &me);
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(rows(&ledger), counted(3.0, 2.0));
     db.execute(
         "INSERT INTO gen_metadata VALUES (2, ?1, 0)",
@@ -642,7 +790,7 @@ fn a_conversation_antigravity_has_open_is_read_from_its_log_and_its_last_answer_
     .unwrap();
     touch();
     fx.pass_time(MINUTE);
-    finish(&mut ledger, &me);
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(rows(&ledger), counted(6.0, 3.0));
 }
 
@@ -672,7 +820,10 @@ fn counting_anew_keeps_codexs_past_whose_logs_are_compressed_by_then() {
         let who = "antigravity-est:g1";
         row(date, who, NEON, [20.0, 2.0, 0.0, 0.0], 1.0)
     };
-    let me = google("g1", true);
+    let me = SignedInNow {
+        codex: fx.look(SignedIn::Account("a".into())),
+        ..google(&fx, "g1", true)
+    };
     let mut ledger = fx.ledger();
     finish(&mut ledger, &me);
     assert_eq!(
@@ -707,6 +858,186 @@ fn counting_anew_keeps_codexs_past_whose_logs_are_compressed_by_then() {
     *fx.zone.lock().unwrap() = "Nowhere/None".into();
     assert!(ledger.tick(&me).is_err());
     assert_eq!(rows(&ledger), all);
+}
+
+/// Puts `answers` in the place of a conversation's answers from number `from` on.
+fn go_back(db: &Connection, from: i64, answers: &[Vec<u8>]) {
+    db.execute("DELETE FROM gen_metadata WHERE idx >= ?1", [from])
+        .unwrap();
+    for (i, answer) in (from..).zip(answers) {
+        db.execute("INSERT INTO gen_metadata VALUES (?1, ?2, 0)", (i, answer))
+            .unwrap();
+    }
+}
+
+#[test]
+fn an_account_seen_a_while_ago_only_likely_used_what_came_since() {
+    let fx = Fx::new();
+    let file = fx.conversation("one");
+    let seen = google(&fx, "g1", false);
+    let half_past = "2026-12-20T12:00:30.000Z";
+    drop(converse(
+        &file,
+        half_past,
+        &[
+            answer("r1", 0, [10, 0, 0, 1], 1),
+            answer("r2", 3, [20, 0, 0, 2], 2),
+        ],
+    ));
+    fx.pass_time(5.0 * MINUTE);
+    fx.touch(&file);
+    fx.pass_time(2.0 * MINUTE);
+    let mut ledger = fx.ledger();
+    // The keychain is locked: Relay still has the look from seven minutes ago.
+    finish(&mut ledger, &seen);
+    let neon = |who: &str, n: f64| {
+        let used = [n * 10.0, n, 0.0, 0.0];
+        row("2026-12-20", who, NEON, used, 1.0)
+    };
+    assert_eq!(
+        rows(&ledger),
+        [neon("antigravity-est:g1", 2.0), neon("antigravity:g1", 1.0)]
+    );
+}
+
+#[test]
+fn an_answer_still_being_written_waits_also_in_a_long_pass_and_in_a_full_batch() {
+    let fx = Fx::new();
+    let at = "2026-12-20T11:50:00.000Z";
+    let log = fx.session("log", at, Some("a"), &[]);
+    // As many answers as are read at a time.
+    let mut first: Vec<Vec<u8>> = (0..50)
+        .map(|i| answer(&format!("r{i}"), i % 10, [10, 0, 0, 1], 1))
+        .collect();
+    let file = fx.conversation("long");
+    let db = converse(&file, at, &first);
+    let wal = file.with_extension("db-wal");
+    let touch = || {
+        fx.touch(&file);
+        fx.touch(&wal);
+    };
+    touch();
+    fx.pass_time(5.0 * MINUTE);
+    // A budget of nothing: one step a tick, so the pass finds the conversation quiet and comes to
+    // it only after Antigravity went on with it.
+    let mut ledger = fx.ledger_with(Some(1.0));
+    let look = || google(&fx, "g1", true);
+    assert!(!ledger.tick(&look()).unwrap().complete);
+    let write = |number: i64, answer: &Vec<u8>| {
+        db.execute("DELETE FROM gen_metadata WHERE idx = ?1", [number])
+            .unwrap();
+        db.execute(
+            "INSERT INTO gen_metadata VALUES (?1, ?2, 0)",
+            (number, answer),
+        )
+        .unwrap();
+        touch();
+    };
+    write(49, &answer("r49", 9, [10, 0, 0, 0], 0));
+    finish(&mut ledger, &look());
+    let counted = |ledger: &AgentTokenLedger| {
+        let all = rows(ledger);
+        assert_eq!(all.len(), 1, "{all:?}");
+        (all[0].3[1], all[0].4)
+    };
+    assert_eq!(counted(&ledger), (49.0, 49.0));
+    first[49] = answer("r49", 9, [10, 0, 0, 7], 7);
+    write(49, &first[49]);
+    fx.pass_time(MINUTE);
+    finish(&mut ledger, &look());
+    assert_eq!(counted(&ledger), (56.0, 50.0));
+    assert_eq!(ledger.unread_since("2026-12-01"), 0);
+    drop(log);
+}
+
+#[test]
+fn a_conversation_taken_back_to_an_earlier_step_is_counted_on_from_there() {
+    let fx = Fx::new();
+    let file = fx.conversation("back");
+    let talk = |ids: std::ops::Range<u64>| -> Vec<Vec<u8>> {
+        ids.map(|i| answer(&format!("r{i}"), i % 10, [10, 0, 0, 1], 1))
+            .collect()
+    };
+    let at = "2026-12-20T11:40:00.000Z";
+    let db = converse(&file, at, &talk(0..5));
+    fx.touch(&file);
+    let mut ledger = fx.ledger();
+    let mut answers = |after: &str| {
+        for path in [file.clone(), file.with_extension("db-wal")] {
+            fx.touch(&path);
+        }
+        fx.pass_time(5.0 * MINUTE);
+        finish(&mut ledger, &google(&fx, "g1", true));
+        let counted: f64 = rows(&ledger).iter().map(|row| row.4).sum();
+        assert_eq!(ledger.unread_since("2026-12-01"), 0, "{after}");
+        counted
+    };
+    assert_eq!(answers("the first five"), 5.0);
+    // Two of them stay; what follows has their numbers, fewer than before and then more.
+    go_back(&db, 2, &talk(5..6));
+    assert_eq!(answers("a shorter one"), 6.0);
+    go_back(&db, 1, &talk(6..15));
+    assert_eq!(answers("a longer one"), 15.0);
+    // Nothing changed but the time.
+    assert_eq!(answers("the same"), 15.0);
+}
+
+#[test]
+fn a_conversation_relay_does_not_understand_is_said_once_however_often_it_changes() {
+    let fx = Fx::new();
+    let file = fx.conversation("new layout");
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("CREATE TABLE answers (number integer, data blob)")
+        .unwrap();
+    let mut ledger = fx.ledger();
+    for i in 0..3 {
+        db.execute("INSERT INTO answers VALUES (?1, x'00')", [i])
+            .unwrap();
+        fx.touch(&file);
+        fx.pass_time(5.0 * MINUTE);
+        finish(&mut ledger, &google(&fx, "g1", true));
+        assert_eq!(ledger.unread_since("2026-12-20"), 1);
+        ledger = fx.ledger();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_conversation_antigravity_left_behind_in_a_crash_is_read_and_nothing_beside_it_changes() {
+    let fx = Fx::new();
+    let file = fx.conversation("open");
+    let db = converse(
+        &file,
+        "2026-12-20T11:50:00.000Z",
+        &[answer("r1", 0, [10, 0, 0, 1], 1)],
+    );
+    // Its log and index as they stood when Antigravity was gone, with nobody's lock on them.
+    let left = fx.conversation("left");
+    let with = |path: &Path, ending: &str| path.with_extension(ending);
+    for ending in ["db", "db-wal", "db-shm"] {
+        fs::copy(with(&file, ending), with(&left, ending)).unwrap();
+        fx.touch(&with(&left, ending));
+    }
+    drop(db);
+    fs::remove_file(&file).unwrap();
+    let folder = left.parent().unwrap();
+    let state = || {
+        let mut files: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = state();
+    assert_eq!(before.len(), 3);
+    fx.pass_time(5.0 * MINUTE);
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &google(&fx, "g1", true));
+    let counted: f64 = rows(&ledger).iter().map(|row| row.4).sum();
+    assert_eq!((counted, ledger.unread_since("2026-12-01")), (1.0, 0));
+    assert!(before == state(), "a file in Antigravity's folder changed");
 }
 
 #[test]
@@ -747,7 +1078,7 @@ fn an_answer_whose_numbers_do_not_add_up_is_said_to_be_unread_and_never_counted(
     }
     fx.pass_time(5.0 * MINUTE);
     let mut ledger = fx.ledger();
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(
         rows(&ledger),
         [row(
@@ -764,7 +1095,7 @@ fn an_answer_whose_numbers_do_not_add_up_is_said_to_be_unread_and_never_counted(
     assert_eq!(ledger.unread_since("2026-12-20"), 2);
     assert_eq!(ledger.unread_since("2026-12-21"), 0);
     // Said once, not at every look.
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(ledger.unread_since("2026-12-19"), 4);
 }
 
@@ -800,7 +1131,7 @@ fn old_files_are_not_read_old_days_are_dropped_and_no_word_of_a_conversation_is_
     fx.touch(&file);
     fx.pass_time(5.0 * MINUTE);
     let mut ledger = fx.ledger();
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(ledger.snapshot().days.len(), 2);
     let saved = fs::read_to_string(fx.file()).unwrap();
     for word in [
@@ -820,7 +1151,7 @@ fn old_files_are_not_read_old_days_are_dropped_and_no_word_of_a_conversation_is_
         assert_eq!(mode & 0o777, 0o600);
     }
     fx.pass_time(125.0 * DAY);
-    finish(&mut ledger, &google("g1", true));
+    finish(&mut ledger, &google(&fx, "g1", true));
     assert_eq!(ledger.snapshot().days.len(), 0);
     let saved: Value = serde_json::from_str(&fs::read_to_string(fx.file()).unwrap()).unwrap();
     assert_eq!(saved["codex"]["files"], json!({}));

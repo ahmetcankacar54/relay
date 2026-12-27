@@ -30,6 +30,9 @@ const ID_ENDINGS: [&str; 10] = [
     "-tiered",
 ];
 
+/// Enough of a hash to tell one answer from another that stands in its place.
+const MARK_BYTES: usize = 6;
+
 /// One conversation on disk.
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
@@ -63,6 +66,13 @@ pub(super) struct ConversationState {
     pub looks: Looks,
     /// The number of the first answer not read yet.
     pub next: i64,
+    /// A hash of the id of the answer before it. Another one in its place means that the
+    /// conversation was taken back to an earlier step and went on from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// Not laid out as Relay knows it, which was said.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub odd: bool,
 }
 
 /// One answer.
@@ -78,7 +88,22 @@ pub(super) struct Answer {
     pub usage: Option<Usage>,
 }
 
+impl Answer {
+    /// What tells it from another answer of its conversation: a hash of its id.
+    pub fn mark(&self) -> Option<String> {
+        self.id.as_deref().map(|id| sha256_hex(id, MARK_BYTES))
+    }
+}
+
 impl Conversation {
+    /// The same conversation as it looks now; none once it is gone.
+    pub fn now(&self) -> Option<Conversation> {
+        Some(Conversation {
+            looks: Looks::of(&self.path)?,
+            ..self.clone()
+        })
+    }
+
     /// Whether Antigravity has it open: its newest answers are then in the log beside it, which
     /// SQLite reads as one moment's picture.
     pub fn is_open(&self) -> bool {
@@ -99,11 +124,12 @@ impl Looks {
     pub fn of(path: &Path) -> Option<Looks> {
         let stat = Stat::lstat(path).ok().filter(|stat| stat.is_file)?;
         let log = Stat::lstat(&beside(path, "-wal")).ok();
+        // Whole times, so they are the same numbers again when the ledger is loaded.
         Some(Looks {
             size: stat.size,
-            mtime_ms: stat.mtime_ms,
+            mtime_ms: stat.mtime_ms.floor(),
             log_size: log.map_or(0.0, |log| log.size),
-            log_mtime_ms: log.map_or(0.0, |log| log.mtime_ms),
+            log_mtime_ms: log.map_or(0.0, |log| log.mtime_ms.floor()),
         })
     }
 
@@ -153,6 +179,7 @@ impl From<rusqlite::Error> for Trouble {
                 ErrorCode::DatabaseBusy
                 | ErrorCode::DatabaseLocked
                 | ErrorCode::CannotOpen
+                | ErrorCode::ReadOnly
                 | ErrorCode::SystemIoFailure
                 | ErrorCode::OutOfMemory
                 | ErrorCode::OperationInterrupted,
@@ -163,9 +190,14 @@ impl From<rusqlite::Error> for Trouble {
 }
 
 /// Opens a conversation without a trace. A closed one is read as it stands, with no lock taken
-/// and no file made beside it; one Antigravity has open (`live`) through the files it has there.
+/// and no file made beside it; one Antigravity has open (`live`) through the files it has there,
+/// none of which is written.
 pub(super) fn open(path: &Path, live: bool) -> Result<Connection, Trouble> {
-    let how = if live { "mode=ro" } else { "immutable=1" };
+    let how = if live {
+        "mode=ro&readonly_shm=1"
+    } else {
+        "immutable=1"
+    };
     let db = Connection::open_with_flags(
         format!("{}?{how}", file_uri(path)),
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -194,8 +226,28 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// The next `limit` answers, from number `from` on.
-pub(super) fn answers(db: &Connection, from: i64, limit: u32) -> Result<Vec<Answer>, Trouble> {
+/// The next `limit` answers after those `state` says were counted. The one counted last is looked
+/// at again: with another in its place the conversation was taken back and went on from an earlier
+/// step, so `state` is set back too and it is read from its start.
+pub(super) fn unread(
+    db: &Connection,
+    state: &mut ConversationState,
+    limit: u32,
+) -> Result<Vec<Answer>, Trouble> {
+    if state.next > 0 {
+        let mut found = answers(db, state.next - 1, limit + 1)?;
+        let same = |last: &Answer| last.number == state.next - 1 && last.mark() == state.last;
+        if found.first().is_some_and(same) {
+            found.remove(0);
+            return Ok(found);
+        }
+        (state.next, state.last) = (0, None);
+    }
+    answers(db, 0, limit)
+}
+
+/// Up to `limit` answers, from number `from` on.
+fn answers(db: &Connection, from: i64, limit: u32) -> Result<Vec<Answer>, Trouble> {
     // One just made has nothing in it yet.
     if db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0)) == Ok(0) {
         return Ok(Vec::new());

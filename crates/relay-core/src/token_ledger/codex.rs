@@ -14,7 +14,9 @@ use crate::shared::types::js::{date_parse, ser_num};
 
 /// `sessions/<year>/<month>/<day>` is three levels below the root.
 const MAX_DEPTH: usize = 4;
-/// Relay's own gateway, where Codex is pointed at it: the gateway picks the account.
+/// Whose models a session ran on: OpenAI's, or those of Relay's own gateway where Codex is pointed
+/// at it.
+const OPENAI: &str = "openai";
 const GATEWAY: &str = "relay";
 /// The limit the plan counts by; others are named after one model or feature.
 const PLAN_LIMIT: &str = "codex";
@@ -28,6 +30,20 @@ pub(super) struct Rollout {
     pub key: String,
     pub size: f64,
     pub mtime_ms: f64,
+}
+
+/// Who can have paid for a session's answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Payer {
+    /// The ChatGPT account signed in when an answer came.
+    #[default]
+    SignedIn,
+    /// Likely that one. Relay's gateway may have used another of its pool, and a session that
+    /// names no account may have run on an API key.
+    Likely,
+    /// No ChatGPT account: another company's model, or one on this computer.
+    Nobody,
 }
 
 /// What is kept of a session log between reads, never its text.
@@ -50,9 +66,9 @@ pub(super) struct RolloutState {
     /// Lines numbered below this were copied from the session this one was split off from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_from: Option<f64>,
-    /// It ran through Relay's gateway, which may have used another account.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub gateway: bool,
+    /// Who can have paid for its answers.
+    #[serde(default)]
+    pub payer: Payer,
     /// Cut short or replaced: never read again, and what was counted stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broken: bool,
@@ -66,7 +82,7 @@ pub(super) struct Opened {
     /// The ChatGPT account signed in then; none with an API key.
     pub account: Option<String>,
     pub own_from: Option<f64>,
-    pub gateway: bool,
+    pub payer: Payer,
 }
 
 /// How full a limit window was when an answer came.
@@ -132,7 +148,8 @@ pub(super) fn list(home: &Path) -> Vec<Rollout> {
                     key: sha256_hex(name, super::FILE_KEY_BYTES),
                     path,
                     size: stat.size,
-                    mtime_ms: stat.mtime_ms,
+                    // Whole, so it is the same number again when the ledger is loaded.
+                    mtime_ms: stat.mtime_ms.floor(),
                 });
             }
         }
@@ -164,14 +181,21 @@ pub(super) fn opened(path: &Path) -> Option<Opened> {
         .as_str()
         .or(line["timestamp"].as_str())
         .map_or(f64::NAN, date_parse);
+    let account = meta["creator_account_id"]
+        .as_str()
+        .filter(|id| super::is_id(id))
+        .map(str::to_owned);
+    let payer = match meta["model_provider"].as_str() {
+        Some(GATEWAY) => Payer::Likely,
+        Some(provider) if provider != OPENAI => Payer::Nobody,
+        _ if account.is_none() => Payer::Likely,
+        _ => Payer::SignedIn,
+    };
     at.is_finite().then(|| Opened {
         at,
-        account: meta["creator_account_id"]
-            .as_str()
-            .filter(|id| super::is_id(id))
-            .map(str::to_owned),
+        account,
         own_from: meta["subagent_history_start_ordinal"].as_f64(),
-        gateway: meta["model_provider"] == GATEWAY,
+        payer,
     })
 }
 

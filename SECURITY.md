@@ -40,8 +40,8 @@ reporting, and check that the problem is still there.
   computer: Claude Code's transcripts, Codex's session logs (`~/.codex/sessions`
   and `archived_sessions`) and Antigravity's conversations
   (`~/.gemini/antigravity*/conversations`). It keeps numbers, dates, model names,
-  account ids and hashes of file names, never a word of a conversation, changes
-  nothing in those folders and sends nothing anywhere.
+  account ids and hashes of file names and answer ids, never a word of a
+  conversation, changes nothing in those folders and sends nothing anywhere.
 - **Phone access (Settings → Phone access):** off until you turn it on. Relay's
   data folder holds, under `remote/` with mode `0600`, the paired devices (a hash
   of each device's secret, never the secret, and whether it may use Full

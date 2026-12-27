@@ -487,6 +487,34 @@ impl AntigravitySwitcher {
         }
     }
 
+    /// The last reading and when it was taken, for one who must not take an old reading for
+    /// what is so now (the token ledger). One older than `fresh` ms is renewed first and waited
+    /// for up to `wait`. After that it is the old one with its time, or none if there is none.
+    pub fn looked(&self, fresh: f64, wait: Duration) -> Option<(f64, AntigravityCurrent)> {
+        let now = self.now();
+        let peek = {
+            let mut st = self.st();
+            let serves = |(at, _): &(f64, AntigravityCurrent)| now - at < fresh;
+            if st.peeked.as_ref().is_some_and(serves) || st.op.is_some() || now < st.retry_at {
+                return st.peeked.clone();
+            }
+            match &st.peeking {
+                Some(peek) => peek.clone(),
+                None => {
+                    let peek = Peek::default();
+                    st.peeking = Some(peek.clone());
+                    let (me, run) = (self.clone(), peek.clone());
+                    std::thread::spawn(move || me.run_peek(&run));
+                    peek
+                }
+            }
+        };
+        let (slot, done) = &*peek;
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = done.wait_timeout_while(guard, wait, |read| read.is_none());
+        self.st().peeked.clone()
+    }
+
     fn run_peek(&self, peek: &Peek) -> AntigravityCurrent {
         let current = self.peek();
         *peek.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(current.clone());
