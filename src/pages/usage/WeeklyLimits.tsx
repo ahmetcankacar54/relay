@@ -5,27 +5,45 @@ import { AGENT_NAMES } from "@/lib/agents";
 import { formatPercent } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
+import { localDate, wallTimeOrNext } from "../../../shared/planning";
 import { TOKEN_AGENTS } from "../../../shared/token-usage-view";
 import type {
   LimitWeek,
   WeeklyHistory,
   WeeklyLimits,
 } from "../../../shared/usage-statistics-view";
+import { formatDay } from "./format";
 
 const DAY_MS = 86_400_000;
 /** The dates under the weeks stand this many days apart, for a range of so many days. */
 const TICK_DAYS: Record<number, number> = { 7: 1, 30: 7, 90: 21 };
 
-/** Dates from the range's end back, as shares of its width; the first keeps clear of the edge. */
+/**
+ * Dates (`YYYY-MM-DD` in `zone`) from the range's end back, as shares of its width; the first keeps
+ * clear of the edge.
+ */
 export function weekTicks(
   from: number,
   now: number,
   range: number,
-): { at: number; time: number }[] {
-  const step = (TICK_DAYS[range] ?? 7) * DAY_MS;
+  zone: string,
+): { at: number; date: string }[] {
+  const step = TICK_DAYS[range] ?? 7;
+  const today = Date.parse(`${localDate(now, zone)}T00:00:00Z`);
+  const clock = new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: zone,
+  });
   const ticks = [];
-  for (let time = now - step; time > from + step / 3; time -= step)
-    ticks.unshift({ at: (time - from) / (now - from), time });
+  const first = from + (step * DAY_MS) / 3;
+  for (let back = step; now - back * DAY_MS > first; back += step) {
+    // The same time of day so many dates ago: where the clocks changed a day is not 24 hours long.
+    const date = new Date(today - back * DAY_MS).toISOString().slice(0, 10);
+    const time =
+      wallTimeOrNext(date, clock.format(now), zone) ?? now - back * DAY_MS;
+    ticks.unshift({ at: (time - from) / (now - from), date });
+  }
   return ticks;
 }
 
@@ -204,13 +222,13 @@ export function WeeklyLimits({
             className="col-span-full grid grid-cols-subgrid border-t pt-1 text-xs text-muted-foreground"
           >
             <span className="relative col-start-2 h-4 @4xl:col-start-3">
-              {weekTicks(from, now, range).map((tick) => (
+              {weekTicks(from, now, range, zone).map((tick) => (
                 <span
-                  key={tick.time}
+                  key={tick.date}
                   className="absolute -translate-x-1/2 whitespace-nowrap tabular-nums"
                   style={{ insetInlineStart: `${tick.at * 100}%` }}
                 >
-                  {day.format(tick.time)}
+                  {formatDay(tick.date, language)}
                 </span>
               ))}
               <span className="absolute end-0 whitespace-nowrap">

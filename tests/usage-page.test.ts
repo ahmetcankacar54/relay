@@ -8,7 +8,7 @@ import { SummaryTiles } from "../src/pages/usage/SummaryTiles";
 import { DailyChart } from "../src/pages/usage/DailyChart";
 import { UsageHeatmap } from "../src/pages/usage/UsageHeatmap";
 import { LimitHits } from "../src/pages/usage/LimitHits";
-import { StatisticsHeader } from "../src/pages/usage/StatisticsHeader";
+import { StatisticsHeader, agentsOf } from "../src/pages/usage/StatisticsHeader";
 import { WeeklyLimits, weekTicks } from "../src/pages/usage/WeeklyLimits";
 import {
   StatisticsRequests,
@@ -213,10 +213,30 @@ test("every account's weeks stand under its agent, in words too, with how full t
 
 test("the dates under the weeks count back from today and keep clear of the start", () => {
   const day = 86_400_000;
-  const back = (range: number) => weekTicks(NOW - range * day, NOW, range).map((tick) => Math.round((NOW - tick.time) / day));
-  assert.deepEqual(back(7), [6, 5, 4, 3, 2, 1]);
-  assert.deepEqual(back(30), [21, 14, 7]);
-  assert.deepEqual(back(90), [63, 42, 21]);
+  const dates = (now: number, range: number, zone = ZONE) => weekTicks(now - range * day, now, range, zone).map((tick) => tick.date);
+  assert.deepEqual(dates(NOW, 7), ["2026-10-08", "2026-10-09", "2026-10-10", "2026-10-11", "2026-10-12", "2026-10-13"]);
+  assert.deepEqual(dates(NOW, 30), ["2026-09-23", "2026-09-30", "2026-10-07"]);
+  assert.deepEqual(dates(NOW, 90), ["2026-08-12", "2026-09-02", "2026-09-23"]);
+  assert.deepEqual(weekTicks(NaN, NOW, 7, ZONE), []);
+  // Half an hour into a day, two days after the clocks went forward: no date is left out.
+  const spring = Date.parse("2026-03-30T22:30:00Z");
+  assert.deepEqual(dates(spring, 7, "Europe/Berlin").slice(-3), ["2026-03-28", "2026-03-29", "2026-03-30"]);
+  // And each stands at that time of its own date: 28 March 00:30 is an hour less than three days ago.
+  const [eve] = weekTicks(spring - 7 * day, spring, 7, "Europe/Berlin").slice(-3);
+  assert.equal(iso(spring - (1 - eve.at) * 7 * day), "2026-03-27T23:30:00.000Z");
+});
+
+test("an agent without a week still says when its limits were full, and one agent alone is no filter", () => {
+  const codex: Account = { ...a, id: "o", name: "OpenAI", provider: "codex" };
+  const hit = { accountId: "o", name: "OpenAI", kind: "five-hour" as const, at: "2026-10-12T08:00:00.000Z", until: "2026-10-12T10:00:00.000Z" };
+  const shown = { ...view, status: "empty" as const, hits: [hit], weekly: { ...weekly, accounts: [] } };
+  const page = (agent?: "codex") =>
+    text(render(createElement(UsageStatisticsSection, { state: { view: shown, loading: false }, accounts: [...accounts, codex], agent, zone: ZONE })));
+  assert.match(page("codex"), /Limite takılmalar.*OpenAI5 saatlik2 sa/);
+  // Of every account Claude's own part follows, which has no data here.
+  assert.match(page(), /Bu aralıkta haftalık limit okunmadı\..*Henüz veri yok/);
+  assert.deepEqual(agentsOf([...accounts, codex]), ["claude", "codex"]);
+  assert.deepEqual(agentsOf([codex]), ["codex"]);
 });
 
 /** The daily chart's days as its screen-reader list ("Günlük değerler", "Daily values") says them, one line each. */

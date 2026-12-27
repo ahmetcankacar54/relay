@@ -9,6 +9,7 @@ use relay_core::shared::token_usage_view::{TokenAgent, TokenUsageInput, build_to
 use relay_core::shared::usage_statistics_view::{
     StatisticsHours, StatisticsInput, build_statistics_view,
 };
+use relay_core::shared::work_hours::shift_date;
 use relay_core::sidebar_main::sidebar_summary;
 use relay_core::token_ledger::{LastTick, LedgerDays};
 use relay_core::usage_statistics_input::parse_usage_statistics_input;
@@ -206,7 +207,7 @@ fn token_usage(call: &Call) -> IpcResult {
         && input
             .agent
             .is_none_or(|agent| agent == TokenAgent::Antigravity);
-    let first = local_date(now - f64::from(input.range - 1) * 86_400_000.0, &zone);
+    let first = shift_date(&local_date(now, &zone), 1.0 - f64::from(input.range));
     view.unread_answers = Some(unread_answers_since(&first)).filter(|n| all && *n > 0);
     reply(view)
 }

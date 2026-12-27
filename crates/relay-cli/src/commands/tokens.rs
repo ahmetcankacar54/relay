@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use relay_core::continuation_journal::{MAX_BYTES, read_private_json};
+use relay_core::continuation_journal::{MAX_BYTES, PrivateJsonError, read_private_json};
 use relay_core::fs_util::parse_iso_ms;
 use relay_core::shared::number_format::{format_cost, format_tokens};
 use relay_core::shared::token_usage_view::{
@@ -20,6 +20,13 @@ use crate::util::js_number;
 
 fn total(c: &TokenCounts) -> f64 {
     c.input + c.output + c.cache_write + c.cache_read
+}
+
+fn unknown_format() -> CliError {
+    CliError::new(
+        "The token ledger is in a format this relay does not know. Update relay.",
+        exit::ENVIRONMENT,
+    )
 }
 
 /// The ledger Relay.app keeps, as the view builder takes it; `None` when there is none.
@@ -43,11 +50,7 @@ fn read_ledger(file: &Path) -> CliResult<Option<LedgerSnapshot>> {
     let version = saved.get("version").and_then(Value::as_f64);
     let days = saved.get("days").filter(|d| d.is_object());
     let (Some(2.0 | 3.0), Some(days)) = (version, days) else {
-        return Err(CliError::new(
-            "The token ledger is in a format this relay does not know. Update relay.",
-            exit::ENVIRONMENT,
-        )
-        .into());
+        return Err(unknown_format().into());
     };
     let (mut scanned, mut total_bytes) = (0.0, 0.0);
     if let Some(files) = saved.get("files").and_then(Value::as_object) {
@@ -118,8 +121,10 @@ pub fn tokens(run: &CommandRun<'_>) -> CliResult<i32> {
     };
     // Codex's and Antigravity's tokens are in a ledger of their own.
     let ledger = match read_agent_ledger(&ctx.paths.data.join("agent-token-ledger.json")) {
-        Some(agents) => ledger.with(agents),
-        None => ledger,
+        Ok(Some(agents)) => ledger.with(agents),
+        Ok(None) => ledger,
+        Err(PrivateJsonError::Json(_)) => return Err(unknown_format().into()),
+        Err(error) => return Err(error.into()),
     };
     let registry = ctx.store.state();
     let accounts = &registry.accounts;

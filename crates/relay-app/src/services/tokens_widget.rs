@@ -8,9 +8,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 use relay_core::desktop_windows::SessionOwner;
-use relay_core::provider_credentials::{
-    codex_auth_files, read_codex_cli_session, read_open_ai_api_key,
-};
+use relay_core::provider_credentials::{read_codex_cli_session, read_open_ai_api_key};
 use relay_core::shared::limit_calibration::{
     CalibrationInput, CostSlots, LimitCalibration, SlotCost, calibrate_limits,
 };
@@ -311,8 +309,8 @@ fn codex_home() -> PathBuf {
 
 /// Who Codex and Antigravity are signed in as: their logs do not say whose tokens an answer used.
 fn signed_in_now() -> SignedInNow {
-    let mut files = vec![codex_home().join("auth.json")];
-    files.extend(codex_auth_files(None));
+    // Of the installation whose logs are read: another one's sign-in says nothing of them.
+    let files = [codex_home().join("auth.json")];
     let at = now();
     let codex = match read_codex_cli_session(&files) {
         Some(session) => session.account_id.map(SignedIn::Account),
@@ -342,18 +340,21 @@ fn tick_agents() -> bool {
         let Some(agents) = agents.as_mut() else {
             return true;
         };
-        (agents.tick(&signed_in), agents.take_limits())
+        (agents.tick(&signed_in), agents.limits().to_vec())
     };
     AGENTS_FAILED.store(ticked.is_err(), Ordering::Relaxed);
     let complete = ticked.map_or(true, |result| result.complete);
     if let Some(windows) = STATE.limit_windows.get() {
         let mut windows = lock(windows);
-        windows.take_readings(&readings);
-        // The ledger never reads a log twice, so what it found there is saved at once.
         if readings.is_empty() {
             windows.save_when_due();
         } else {
-            windows.save();
+            windows.take_readings(&readings);
+            let saved = windows.save();
+            drop(windows);
+            if let Some(agents) = lock(&AGENTS).as_mut().filter(|_| saved) {
+                agents.limits_kept(readings.len());
+            }
         }
     }
     complete

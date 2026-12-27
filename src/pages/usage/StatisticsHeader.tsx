@@ -20,12 +20,16 @@ export interface UsageFilter {
 const isAgent = (value: string): value is TokenAgent =>
   (TOKEN_AGENTS as string[]).includes(value);
 
+/** The agents that have accounts; one of several can be chosen. */
+export const agentsOf = (accounts: Account[]) =>
+  TOKEN_AGENTS.filter((agent) => accounts.some((a) => agentOf(a) === agent));
+
 /**
  * The accounts to choose from: with those of more than one agent each stands under its agent, which
  * can be chosen too.
  */
 function choices(accounts: Account[]) {
-  const agents = TOKEN_AGENTS.filter((agent) => accounts.some((a) => agentOf(a) === agent));
+  const agents = agentsOf(accounts);
   const option = (a: Account, indent = false) => ({ value: a.id, label: a.name, indent });
   if (agents.length < 2) return accounts.map((a) => option(a));
   return [

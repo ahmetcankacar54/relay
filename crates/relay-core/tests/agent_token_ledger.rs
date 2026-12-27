@@ -276,12 +276,17 @@ fn an_answer_counts_for_the_account_signed_in_when_it_came_not_for_the_one_that_
         ]
     );
     // What the limits stood at is told only for an account that is certain.
-    let limits = ledger.take_limits();
+    let limits = ledger.limits().to_vec();
     let accounts: Vec<&str> = limits.iter().map(|l| l.account.as_str()).collect();
     assert_eq!(accounts, ["a", "b", "b", "b"]);
     assert_eq!((limits[0].percent, limits[0].minutes), (40.0, 10_080.0));
     assert_eq!(iso(limits[0].resets_at), "2026-12-26T12:00:00.000Z");
-    assert!(ledger.take_limits().is_empty());
+    // The logs are not read again, so they stay until they are saved elsewhere, over a restart too.
+    let mut again = fx.ledger();
+    assert_eq!(again.limits(), limits);
+    again.limits_kept(3);
+    finish(&mut again, &chatgpt(&fx, "b"));
+    assert_eq!(fx.ledger().limits(), &limits[3..]);
     let days = ledger.snapshot().days;
     let astra = &days.get("2026-12-19").unwrap().get("codex:b").unwrap();
     let cost = astra.get("gpt-6.3-astra").unwrap().cost.unwrap();
@@ -304,6 +309,36 @@ fn relays_own_look_at_the_sign_in_tells_a_change_no_new_session_shows() {
         &log,
         &count("2026-12-20T12:04:00.000Z", [10, 0, 1], [10, 0, 1]),
     );
+    finish(&mut ledger, &chatgpt(&fx, "b"));
+    assert_eq!(
+        rows(&ledger),
+        [row(
+            "2026-12-20",
+            "codex:b",
+            "gpt-6.3-astra",
+            [10.0, 1.0, 0.0, 0.0],
+            1.0
+        )]
+    );
+}
+
+#[test]
+fn a_look_counts_also_when_its_tick_ended_before_every_log_was_met() {
+    let fx = Fx::new();
+    let log = fx.session(
+        "one",
+        "2026-12-20T11:00:00.000Z",
+        Some("a"),
+        &[model("gpt-6.3-astra")],
+    );
+    // One step a tick: the first only meets the log.
+    let mut ledger = fx.ledger_with(Some(1.0));
+    assert!(!ledger.tick(&chatgpt(&fx, "b")).unwrap().complete);
+    fx.append(
+        &log,
+        &count("2026-12-20T12:00:01.000Z", [10, 0, 1], [10, 0, 1]),
+    );
+    fx.pass_time(2_000.0);
     finish(&mut ledger, &chatgpt(&fx, "b"));
     assert_eq!(
         rows(&ledger),
@@ -378,7 +413,7 @@ fn a_scan_in_small_steps_a_restart_and_an_archived_log_count_everything_once() {
     assert_eq!(read(&fx, &mut ledger, "a"), all);
     // The same counts for a reader that never counts.
     assert_eq!(
-        read_agent_ledger(&fx.file()).unwrap().days,
+        read_agent_ledger(&fx.file()).unwrap().unwrap().days,
         ledger.snapshot().days
     );
 }
@@ -414,7 +449,7 @@ fn what_codex_used_on_an_api_key_or_on_another_companys_model_is_no_certain_acco
     ];
     assert_eq!(rows(&ledger), past);
     // Only a certain account's limits are known by it.
-    assert_eq!(ledger.take_limits().len(), 1);
+    assert_eq!(ledger.limits().len(), 1);
     // The owner changes to an API key: from then on it is no account's.
     fx.pass_time(5.0 * MINUTE);
     let key = SignedInNow {
@@ -426,7 +461,45 @@ fn what_codex_used_on_an_api_key_or_on_another_companys_model_is_no_certain_acco
     finish(&mut ledger, &key);
     assert_eq!(rows(&ledger)[..3], past);
     assert_eq!(rows(&ledger)[3..], [astra("2026-12-20", "codex", 5.0, 1.0)]);
-    assert!(ledger.take_limits().is_empty());
+    assert_eq!(ledger.limits().len(), 1);
+}
+
+#[test]
+fn an_account_used_in_between_keeps_its_answers_in_a_first_scan_too() {
+    let fx = Fx::new();
+    let used = |at: &str, n: u64| [model("gpt-6.3-astra"), count(at, [n, 0, 1], [n, 0, 1])];
+    let at = |day: u32, time: &str| format!("2026-12-{day}T{time}:00.000Z");
+    // `a`, for one session `b`, and `a` again until now.
+    fx.session("1", &at(17, "09:00"), Some("a"), &used(&at(17, "11:00"), 1));
+    fx.session("2", &at(17, "12:00"), Some("a"), &[]);
+    fx.session(
+        "3",
+        &at(18, "09:00"),
+        Some("b"),
+        &used(&at(18, "11:00"), 20),
+    );
+    fx.session(
+        "4",
+        &at(19, "09:00"),
+        Some("a"),
+        &used(&at(19, "11:00"), 300),
+    );
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &chatgpt(&fx, "a"));
+    let astra = |date: &str, who: &str, input: f64| {
+        row(date, who, "gpt-6.3-astra", [input, 1.0, 0.0, 0.0], 1.0)
+    };
+    assert_eq!(
+        rows(&ledger),
+        [
+            astra("2026-12-17", "codex:a", 1.0),
+            // Between the last sighting of `b` and the next of `a` nobody saw who it was.
+            astra("2026-12-18", "codex-est:b", 20.0),
+            astra("2026-12-19", "codex:a", 300.0),
+        ]
+    );
+    let accounts: Vec<&str> = ledger.limits().iter().map(|l| l.account.as_str()).collect();
+    assert_eq!(accounts, ["a", "a"]);
 }
 
 #[test]
@@ -744,6 +817,34 @@ fn antigravitys_past_is_likely_the_only_accounts_and_from_now_on_it_is_the_one_s
                 2.0
             ),
         ]
+    );
+}
+
+#[test]
+fn a_second_google_account_in_relay_ends_the_guess_that_the_past_is_the_first_ones() {
+    let fx = Fx::new();
+    let mut ledger = fx.ledger();
+    finish(&mut ledger, &google(&fx, "g1", true));
+    // Relay has another one since, and cannot tell who is signed in just now.
+    finish(&mut ledger, &SignedInNow::default());
+    let past = fx.conversation("past");
+    drop(converse(
+        &past,
+        "2026-12-18T10:00:00.000Z",
+        &[answer("r1", 0, [10, 0, 0, 1], 1)],
+    ));
+    fx.touch(&past);
+    fx.pass_time(5.0 * MINUTE);
+    finish(&mut ledger, &SignedInNow::default());
+    assert_eq!(
+        rows(&ledger),
+        [row(
+            "2026-12-18",
+            "antigravity",
+            NEON,
+            [10.0, 1.0, 0.0, 0.0],
+            1.0
+        )]
     );
 }
 
