@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::token_ledger::{ANTIGRAVITY, CODEX, ESTIMATED};
 pub use crate::token_ledger::{LedgerSnapshot, TokenCounts};
 
 use super::model_prices::PRICES_CHECKED;
@@ -12,26 +13,31 @@ use super::planning::{local_date, local_slot, wall_time};
 use super::types::js::{
     JsMap, compare_str, date_parse, iso, number_value, ser_num, ser_opt_num, sort_by,
 };
-use super::types::{Account, literal_enum};
+use super::types::{Account, AccountProvider, literal_enum};
 use super::usage_statistics_view::FORMER_KEY;
 
 const DAY_MS: f64 = 86_400_000.0;
 
 literal_enum!(TokenRowKind { Account = "account", Former = "former", Terminal = "terminal", Unknown = "unknown" });
+literal_enum!(TokenAgent { Claude = "claude", Codex = "codex", Antigravity = "antigravity" });
 
 /// One row of the token table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRow {
-    /// The account id, or "former", "terminal" or "unknown"; the key of `days[].byRow`.
+    /// The account id, or "former", "terminal", "unknown", "codex" or "antigravity"; the key of
+    /// `days[].byRow`.
     pub key: String,
     pub kind: TokenRowKind,
+    /// Whose tokens they are; absent for Claude's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<TokenAgent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
-    /// The account's name; the other kinds show `token_row_label(kind)`.
+    /// The account's name; the other rows show `token_row_label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Some of its tokens in the range were estimated from limit samples.
+    /// Some of its tokens in the range are only likely its own.
     pub estimated: bool,
     pub totals: TokenCounts,
 }
@@ -141,6 +147,9 @@ pub struct TokenUsageView {
     pub today: TokenToday,
     /// Models in the range whose tokens have no price.
     pub unpriced_models: Vec<String>,
+    /// Answers of Antigravity's in the range whose numbers Relay could not make out, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_answers: Option<u64>,
     /// The date of the price list.
     pub prices_checked: String,
 }
@@ -152,6 +161,8 @@ pub struct TokenUsageInput<'a> {
     pub accounts: &'a [Account],
     pub range: u32,
     pub account_id: Option<&'a str>,
+    /// Only this agent's tokens.
+    pub agent: Option<TokenAgent>,
     pub zone: &'a str,
     pub now: f64,
     /// When the active-account timeline began to know, epoch milliseconds.
@@ -161,13 +172,15 @@ pub struct TokenUsageInput<'a> {
 pub const TERMINAL_KEY: &str = "terminal";
 pub const UNKNOWN_KEY: &str = "unknown";
 
-/// `TOKEN_ROW_LABELS`: the message ids of the rows that are not a current account.
-pub fn token_row_label(kind: TokenRowKind) -> Option<&'static str> {
-    match kind {
-        TokenRowKind::Former => Some("tokenUsageView.formerAccount"),
-        TokenRowKind::Terminal => Some("tokenUsageView.terminalOutsideRelay"),
-        TokenRowKind::Unknown => Some("tokenUsageView.unknownAccount"),
-        TokenRowKind::Account => None,
+/// `tokenRowLabel`: the message id of a row that is not a current account.
+pub fn token_row_label(kind: TokenRowKind, agent: Option<TokenAgent>) -> Option<&'static str> {
+    match (kind, agent) {
+        (TokenRowKind::Account, _) => None,
+        (_, Some(TokenAgent::Codex)) => Some("tokenUsageView.otherCodexAccounts"),
+        (_, Some(TokenAgent::Antigravity)) => Some("tokenUsageView.antigravityAccountUnknown"),
+        (TokenRowKind::Former, _) => Some("tokenUsageView.formerAccount"),
+        (TokenRowKind::Terminal, _) => Some("tokenUsageView.terminalOutsideRelay"),
+        (TokenRowKind::Unknown, _) => Some("tokenUsageView.unknownAccount"),
     }
 }
 
@@ -219,20 +232,93 @@ fn shift_date(date: &str, days: f64) -> String {
 pub struct Who {
     pub key: String,
     pub kind: TokenRowKind,
+    pub agent: Option<TokenAgent>,
     pub account_id: Option<String>,
     pub name: Option<String>,
     pub estimated: bool,
 }
 
-/// The row a ledger `who` key counts toward: one per account, one for all former ones.
-pub fn classify(who: &str, accounts: &HashMap<&str, &Account>) -> Who {
-    if who == TERMINAL_KEY {
-        return Who {
-            key: TERMINAL_KEY.into(),
-            kind: TokenRowKind::Terminal,
+impl Who {
+    fn nobody(key: &str, kind: TokenRowKind, agent: Option<TokenAgent>) -> Self {
+        Who {
+            key: key.into(),
+            kind,
+            agent,
             account_id: None,
             name: None,
             estimated: false,
+        }
+    }
+
+    fn account(account: &Account, estimated: bool) -> Self {
+        Who {
+            key: account.id.clone(),
+            kind: TokenRowKind::Account,
+            agent: agent_of(account),
+            account_id: Some(account.id.clone()),
+            name: Some(account.name.clone()),
+            estimated,
+        }
+    }
+}
+
+/// The agent an account belongs to; none for Claude's.
+fn agent_of(account: &Account) -> Option<TokenAgent> {
+    match account.provider {
+        Some(AccountProvider::Codex) => Some(TokenAgent::Codex),
+        Some(AccountProvider::Antigravity) => Some(TokenAgent::Antigravity),
+        _ => None,
+    }
+}
+
+/// The accounts by the ids the ledgers know them by: Relay's own, and `codex:<ChatGPT account>`
+/// and `antigravity:<Relay account>` for the agents'.
+pub struct TokenAccounts<'a>(HashMap<String, &'a Account>);
+
+impl<'a> TokenAccounts<'a> {
+    pub fn new(accounts: &'a [Account]) -> Self {
+        let mut map = HashMap::new();
+        for a in accounts {
+            // `new Map(entries)` keeps the last of a repeated key.
+            map.insert(a.id.clone(), a);
+            let id = match a.provider {
+                Some(AccountProvider::Codex) => a.auth.as_ref().and_then(|x| {
+                    let id = x.account_uuid.as_ref().filter(|id| !id.is_empty())?;
+                    Some(format!("{CODEX}:{id}"))
+                }),
+                Some(AccountProvider::Antigravity) => Some(format!("{ANTIGRAVITY}:{}", a.id)),
+                _ => None,
+            };
+            if let Some(id) = id {
+                // Of two accounts with one sign-in the first has the tokens.
+                map.entry(id).or_insert(a);
+            }
+        }
+        TokenAccounts(map)
+    }
+}
+
+/// The row a ledger `who` key counts toward: one per account, one for all former ones, one for
+/// the Codex accounts Relay does not have and one for Antigravity's tokens of no known account.
+pub fn classify(who: &str, accounts: &TokenAccounts<'_>) -> Who {
+    if who == TERMINAL_KEY {
+        return Who::nobody(TERMINAL_KEY, TokenRowKind::Terminal, None);
+    }
+    for (agent, kind) in [
+        (TokenAgent::Codex, TokenRowKind::Former),
+        (TokenAgent::Antigravity, TokenRowKind::Unknown),
+    ] {
+        let Some(rest) = who.strip_prefix(agent.as_str()) else {
+            continue;
+        };
+        let likely = rest.strip_prefix(ESTIMATED);
+        let id = likely.unwrap_or(rest);
+        if !id.is_empty() && !(id.starts_with(':') && id.len() > 1) {
+            continue;
+        }
+        return match accounts.0.get(&format!("{}{id}", agent.as_str())) {
+            Some(account) => Who::account(account, likely.is_some()),
+            None => Who::nobody(agent.as_str(), kind, Some(agent)),
         };
     }
     let (estimated, id) = match (who.strip_prefix("acct:"), who.strip_prefix("est:")) {
@@ -242,45 +328,43 @@ pub fn classify(who: &str, accounts: &HashMap<&str, &Account>) -> Who {
         (_, Some(id)) if !id.is_empty() && !id.contains(['\n', '\r', '\u{2028}', '\u{2029}']) => {
             (true, id)
         }
-        _ => {
-            return Who {
-                key: UNKNOWN_KEY.into(),
-                kind: TokenRowKind::Unknown,
-                account_id: None,
-                name: None,
-                estimated: false,
-            };
-        }
+        _ => return Who::nobody(UNKNOWN_KEY, TokenRowKind::Unknown, None),
     };
-    match accounts.get(id) {
-        Some(account) => Who {
-            key: account.id.clone(),
-            kind: TokenRowKind::Account,
-            account_id: Some(account.id.clone()),
-            name: Some(account.name.clone()),
-            estimated,
-        },
+    match accounts.0.get(id) {
+        Some(account) => Who::account(account, estimated),
         None => Who {
-            key: FORMER_KEY.into(),
-            kind: TokenRowKind::Former,
-            account_id: None,
-            name: None,
             estimated,
+            ..Who::nobody(FORMER_KEY, TokenRowKind::Former, None)
         },
     }
 }
 
-fn account_map(accounts: &[Account]) -> HashMap<&str, &Account> {
-    let mut map = HashMap::new();
-    for a in accounts {
-        // `new Map(entries)` keeps the last of a repeated key.
-        map.insert(a.id.as_str(), a);
+/// Which rows a view keeps: every one, one account's, or one agent's.
+#[derive(Clone, Copy)]
+struct Only<'a> {
+    account_id: Option<&'a str>,
+    agent: Option<TokenAgent>,
+}
+
+impl<'a> Only<'a> {
+    fn of(input: &TokenUsageInput<'a>) -> Self {
+        Only {
+            account_id: input.account_id,
+            agent: input.agent,
+        }
     }
-    map
+
+    fn keeps(&self, who: &Who) -> bool {
+        self.account_id.is_none_or(|id| who.key == id)
+            && self
+                .agent
+                .is_none_or(|agent| who.agent.unwrap_or(TokenAgent::Claude) == agent)
+    }
 }
 
 /// Builds the Usage page's token model from the ledger. Days follow `zone`; the range is the last
-/// `range` local days including today. With `account_id` only that account is kept.
+/// `range` local days including today. With `account_id` only that account is kept, with `agent`
+/// only that agent's rows.
 pub fn build_token_usage_view(input: &TokenUsageInput<'_>) -> TokenUsageView {
     let (ledger, range, zone, now) = (input.ledger, input.range, input.zone, input.now);
     let today = local_date(now, zone);
@@ -290,7 +374,8 @@ pub fn build_token_usage_view(input: &TokenUsageInput<'_>) -> TokenUsageView {
             by_row: JsMap::new(),
         })
         .collect();
-    let accounts = account_map(input.accounts);
+    let accounts = TokenAccounts::new(input.accounts);
+    let only = Only::of(input);
 
     let mut rows: IndexMap<String, TokenRow> = IndexMap::new();
     let mut models: IndexMap<String, TokenCounts> = IndexMap::new();
@@ -301,7 +386,7 @@ pub fn build_token_usage_view(input: &TokenUsageInput<'_>) -> TokenUsageView {
         };
         for (who, by_model) in bucket {
             let target = classify(who, &accounts);
-            if input.account_id.is_some_and(|id| target.key != id) {
+            if !only.keeps(&target) {
                 continue;
             }
             for (model, counts) in by_model {
@@ -311,6 +396,7 @@ pub fn build_token_usage_view(input: &TokenUsageInput<'_>) -> TokenUsageView {
                 let row = rows.entry(target.key.clone()).or_insert_with(|| TokenRow {
                     key: target.key.clone(),
                     kind: target.kind,
+                    agent: target.agent,
                     account_id: target.account_id.clone().filter(|s| !s.is_empty()),
                     name: target.name.clone().filter(|s| !s.is_empty()),
                     estimated: false,
@@ -389,8 +475,9 @@ pub fn build_token_usage_view(input: &TokenUsageInput<'_>) -> TokenUsageView {
             error: progress.error.filter(|e| *e),
         },
         exact_since: input.exact_since.map(|t| local_date(t, zone)),
-        today: build_token_today(input.ledger, input.accounts, input.account_id, zone, now),
+        today: build_token_today(input),
         unpriced_models,
+        unread_answers: None,
         prices_checked: PRICES_CHECKED.to_string(),
     }
 }
@@ -399,16 +486,12 @@ const SLOTS_PER_DAY: usize = 96;
 
 /// Today so far: its tokens and cost from the day buckets, and its line from the quarter-hour
 /// slots. The change compares today with yesterday up to the same quarter hour, and only when
-/// slots were kept for all of yesterday.
-pub fn build_token_today(
-    ledger: &LedgerSnapshot,
-    accounts: &[Account],
-    account_id: Option<&str>,
-    zone: &str,
-    now: f64,
-) -> TokenToday {
-    let accounts = account_map(accounts);
-    let keep = |who: &str| account_id.is_none_or(|id| classify(who, &accounts).key == id);
+/// slots were kept for all of yesterday. Reads neither the range nor `exact_since`.
+pub fn build_token_today(input: &TokenUsageInput<'_>) -> TokenToday {
+    let (ledger, zone, now) = (input.ledger, input.zone, input.now);
+    let accounts = TokenAccounts::new(input.accounts);
+    let only = Only::of(input);
+    let keep = |who: &str| only.keeps(&classify(who, &accounts));
     let today = local_date(now, zone);
     let yesterday = shift_date(&today, -1.0);
     let current_slot = local_slot(now, zone);

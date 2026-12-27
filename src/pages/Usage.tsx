@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Account } from "../../shared/types";
 import type { StatisticsRange } from "../../shared/usage-statistics-view";
-import type { TokenUsageView } from "../../shared/token-usage-view";
+import type { TokenAgent } from "../../shared/token-usage-view";
 import { historyIdentity } from "../../shared/usage-statistics";
 import { Banner } from "@/components/Banner";
 import { PageBody, PageFrame } from "@/app/PageFrame";
@@ -11,18 +11,17 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { SectionHeading } from "@/components/SettingRow";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
+import { agentOf } from "@/lib/agents";
 import { formatPercent } from "@/lib/meter";
 import type { PandaScene } from "@/mascot/scenes";
-import { AccountBalance } from "./usage/AccountBalance";
 import { DailyChart } from "./usage/DailyChart";
 import { LimitHits } from "./usage/LimitHits";
-import { StatisticsHeader } from "./usage/StatisticsHeader";
+import { StatisticsHeader, type UsageFilter } from "./usage/StatisticsHeader";
 import { SummaryTiles } from "./usage/SummaryTiles";
-import { costSummary, type CostSummary } from "./usage/cost-summary";
-import { useTokenUsage } from "./usage/useTokenUsage";
 import { TokenUsage } from "./usage/TokenUsage";
 import { LostFound } from "./usage/LostFound";
 import { UsageHeatmap } from "./usage/UsageHeatmap";
+import { WeeklyLimits } from "./usage/WeeklyLimits";
 import {
   useUsageStatistics,
   type UsageStatisticsState,
@@ -56,11 +55,9 @@ interface SectionProps {
   state: UsageStatisticsState;
   accounts: Account[];
   accountId?: string;
+  /** Only this agent's accounts. */
+  agent?: TokenAgent;
   zone: string;
-  /** What the range's tokens are worth at API prices, when the token ledger has priced any. */
-  cost?: CostSummary;
-  /** The token ledger's view of the range: the daily chart's token and $ bars, the summary's token total. */
-  tokens?: TokenUsageView;
 }
 
 /**
@@ -95,16 +92,36 @@ export function UsageStatisticsSection(props: SectionProps) {
   );
 }
 
-function StatisticsContent({
-  state,
-  accounts,
-  accountId,
-  zone,
-}: SectionProps) {
+/**
+ * Every account's weeks and when a limit was full, whoever's it is; under them Claude's five-hour
+ * periods, which its accounts are switched by.
+ */
+function StatisticsContent(props: SectionProps) {
+  const { state, zone } = props;
+  const { view, loading } = state;
+  if (!view?.weekly) return <FiveHourStatistics {...props} />;
+  return (
+    <div className="grid gap-7" aria-busy={loading || undefined}>
+      <WeeklyLimits history={view.weekly} range={view.range} zone={zone} />
+      {view.weekly.accounts.length > 0 && <LimitHits view={view} zone={zone} />}
+      <FiveHourStatistics {...props} />
+    </div>
+  );
+}
+
+/** Whether the filter leaves any account of Claude's. */
+const ofClaude = ({ accounts, accountId, agent }: Pick<SectionProps, "accounts" | "accountId" | "agent">) =>
+  accountId === undefined
+    ? agent === undefined || agent === "claude"
+    : agentOf(accounts.find((a) => a.id === accountId) ?? {}) === "claude";
+
+function FiveHourStatistics(props: SectionProps) {
+  const { state, accounts, accountId, zone } = props;
   const { t } = useI18n();
   const { view, loading } = state;
+  if (view && !ofClaude(props)) return null;
   const selected = accounts.find((a) => a.id === accountId);
-  if (selected && !historyIdentity(selected))
+  if (selected && ofClaude(props) && !historyIdentity(selected))
     return (
       <StatisticsMessage
         scene="lookout"
@@ -141,33 +158,20 @@ function StatisticsContent({
       />
     );
   return (
-    <div className="grid gap-5" aria-busy={loading || undefined}>
+    <div data-slot="five-hour-statistics" className="grid gap-7" aria-busy={loading || undefined}>
       <SummaryTiles view={view} />
       <DailyChart view={view} accounts={accounts} zone={zone} />
-      <div className="grid items-start gap-5 @4xl:grid-cols-2">
-        <AccountBalance view={view} accounts={accounts} />
-        <LimitHits view={view} zone={zone} />
-      </div>
+      {/* With the weeks of every agent shown, their hits stand under those. */}
+      {!view.weekly?.accounts.length && <LimitHits view={view} zone={zone} />}
       <UsageHeatmap view={view} />
     </div>
   );
 }
 
-/** The Limits page: the statistics with the token ledger's tokens and API value beside them. */
-function LimitsPage({
-  range,
-  ...props
-}: Omit<SectionProps, "cost" | "tokens" | "state"> & { range: StatisticsRange }) {
-  const state = useUsageStatistics(range, props.accountId);
-  const tokens = useTokenUsage(range, props.accountId).view;
-  return (
-    <UsageStatisticsSection
-      {...props}
-      state={state}
-      cost={costSummary(tokens)}
-      tokens={tokens}
-    />
-  );
+/** The Limits page: the statistics of its range and filter. */
+function LimitsPage({ range, ...props }: Omit<SectionProps, "state"> & { range: StatisticsRange }) {
+  const state = useUsageStatistics(range, props.accountId, props.agent);
+  return <UsageStatisticsSection {...props} state={state} />;
 }
 
 /** Usage's three pages in the sidebar; each draws only its own section, so a token scan runs only on its page. */
@@ -177,7 +181,7 @@ export type UsageSection = "limits" | "tokens" | "lost";
  * The range and account filter, shared by the limits and tokens pages and kept while the window is
  * open, so going from one page to the other keeps the same view.
  */
-let lastFilter: { range: StatisticsRange; chosen?: string } = { range: 30 };
+let lastFilter: { range: StatisticsRange; chosen: UsageFilter } = { range: 30, chosen: {} };
 
 /**
  * The warning threshold as a segmented control, off while warnings are; Settings → Notifications
@@ -231,17 +235,21 @@ export function Usage({ section = "limits" }: { section?: UsageSection }) {
   const { accounts, settings } = useRelay();
   const { t } = useI18n();
   const [range, setRangeState] = useState<StatisticsRange>(lastFilter.range);
-  const [chosen, setChosenState] = useState<string | undefined>(lastFilter.chosen);
+  const [chosen, setChosenState] = useState<UsageFilter>(lastFilter.chosen);
   const setRange = (next: StatisticsRange) => {
     lastFilter = { ...lastFilter, range: next };
     setRangeState(next);
   };
-  const setChosen = (next?: string) => {
+  const setChosen = (next: UsageFilter) => {
     lastFilter = { ...lastFilter, chosen: next };
     setChosenState(next);
   };
-  // A deleted account falls back to all accounts.
-  const accountId = accounts.some((a) => a.id === chosen) ? chosen : undefined;
+  // A deleted account falls back to all accounts, and so does an agent with none left.
+  const filter: UsageFilter = accounts.some((a) => a.id === chosen.accountId)
+    ? { accountId: chosen.accountId }
+    : accounts.some((a) => agentOf(a) === chosen.agent)
+      ? { agent: chosen.agent }
+      : {};
   const filtered = section === "limits" || section === "tokens";
   const title =
     section === "tokens"
@@ -257,8 +265,8 @@ export function Usage({ section = "limits" }: { section?: UsageSection }) {
           <StatisticsHeader
             range={range}
             onRange={setRange}
-            accountId={accountId}
-            onAccount={setChosen}
+            filter={filter}
+            onFilter={setChosen}
             accounts={accounts}
           />
         ) : undefined
@@ -269,12 +277,12 @@ export function Usage({ section = "limits" }: { section?: UsageSection }) {
         {section === "limits" && (
           <LimitsPage
             accounts={accounts}
-            accountId={accountId}
+            {...filter}
             range={range}
             zone={settings.planning.timeZone}
           />
         )}
-        {section === "tokens" && <TokenUsage range={range} accountId={accountId} />}
+        {section === "tokens" && <TokenUsage range={range} {...filter} />}
         {section === "lost" && <LostFound />}
       </PageBody>
     </PageFrame>

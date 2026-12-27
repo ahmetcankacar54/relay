@@ -90,7 +90,7 @@ export const hourLabel = (hour: number) =>
   `${String(hour).padStart(2, "0")}:00`;
 
 /** Key used by `daily.byAccount`: the account id, or "former". */
-export const rowKey = (row: StatisticsRow) => row.accountId ?? FORMER_KEY;
+export const rowKey = (row: { accountId?: string }) => row.accountId ?? FORMER_KEY;
 
 /** Unmatched identities: the view names them in Turkish only. */
 export const rowName = (row: { former?: true; name: string }, t: T) =>

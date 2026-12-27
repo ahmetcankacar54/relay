@@ -5,11 +5,11 @@ import {
   busiestDay,
   dayParts,
   formatShare,
-  modelName,
   pandaLines,
   pickBook,
   readingTime as readingTimeIn,
 } from "../src/pages/usage/panda-facts";
+import { modelName } from "../src/lib/model-name";
 import type { TokenCounts, TokenRow, TokenUsageView } from "../shared/token-usage-view";
 import { testT } from "./i18n";
 
@@ -100,7 +100,14 @@ test("model ids read as family and version, without a date", () => {
   assert.equal(modelName("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
   assert.equal(modelName("claude-haiku-4-5"), "Haiku 4.5");
   assert.equal(modelName("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
-  assert.equal(modelName("gpt"), "Gpt");
+  assert.equal(modelName("claude-2024"), "claude-2024");
+  assert.equal(modelName("mystery"), "mystery");
+  assert.equal(modelName("gpt-6.3-astra"), "GPT-6.3 Astra");
+  assert.equal(modelName("gpt-5.4-mini-2026-03-05"), "GPT-5.4 Mini");
+  assert.equal(modelName("gpt-oss-120b"), "GPT-OSS 120b");
+  assert.equal(modelName("gemini-4-neon"), "Gemini 4 Neon");
+  assert.equal(modelName("gemini-3.5-flash-lite"), "Gemini 3.5 Flash Lite");
+  assert.equal(modelName("codex-auto-review"), "Codex auto review");
   assert.equal(modelName("2024"), "2024");
 });
 

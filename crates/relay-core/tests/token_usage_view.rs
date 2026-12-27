@@ -65,6 +65,7 @@ fn a_ledger_snapshot_is_what_the_view_reads() {
         accounts: &accounts,
         range: 7,
         account_id: None,
+        agent: None,
         zone: ZONE,
         now: now(),
         exact_since: None,

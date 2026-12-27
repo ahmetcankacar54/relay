@@ -5,11 +5,11 @@ mod helpers;
 
 use helpers::{from_json, named, to_json};
 use relay_core::shared::token_usage_view::{
-    LedgerSnapshot, TokenCounts, TokenRowKind, TokenUsageInput, TokenUsageView,
-    build_token_usage_view, token_row_label,
+    LedgerSnapshot, TokenAgent, TokenCounts, TokenRow, TokenRowKind, TokenUsageInput,
+    TokenUsageView, build_token_usage_view, token_row_label,
 };
-use relay_core::shared::types::Account;
 use relay_core::shared::types::js::date_parse;
+use relay_core::shared::types::{Account, AccountProvider};
 use relay_core::shared::usage_statistics_view::FORMER_KEY;
 use relay_i18n::{Args, Locale, translate};
 use serde_json::{Value, json};
@@ -72,6 +72,7 @@ struct Build {
     accounts: Vec<Account>,
     range: u32,
     account_id: Option<&'static str>,
+    agent: Option<TokenAgent>,
     zone: &'static str,
     now: f64,
     exact_since: Option<f64>,
@@ -83,6 +84,7 @@ impl Default for Build {
             accounts: accounts(),
             range: 7,
             account_id: None,
+            agent: None,
             zone: ZONE,
             now: now(),
             exact_since: None,
@@ -97,6 +99,7 @@ impl Build {
             accounts: &self.accounts,
             range: self.range,
             account_id: self.account_id,
+            agent: self.agent,
             zone: self.zone,
             now: self.now,
             exact_since: self.exact_since,
@@ -246,7 +249,7 @@ fn ids_that_are_not_relay_accounts_share_one_former_row() {
     assert_eq!(
         translate(
             Locale::Tr,
-            token_row_label(TokenRowKind::Former).unwrap(),
+            token_row_label(TokenRowKind::Former, None).unwrap(),
             &Args::new()
         ),
         "Eski hesap"
@@ -285,7 +288,7 @@ fn terminal_and_unknown_rows_carry_their_labels_and_are_never_estimated() {
     ]
     .into_iter()
     .map(|kind| {
-        let id = token_row_label(kind).unwrap();
+        let id = token_row_label(kind, None).unwrap();
         (
             translate(Locale::Tr, id, &Args::new()),
             translate(Locale::En, id, &Args::new()),
@@ -618,4 +621,97 @@ fn a_day_whose_midnight_a_dst_change_skips_starts_at_its_first_hour() {
     .today;
     assert_eq!(today.change, None);
     assert_eq!(today.yesterday_average, None);
+}
+
+/// The accounts of `accounts()` with a Codex and an Antigravity one beside them.
+fn with_agents() -> Vec<Account> {
+    let mut list = accounts();
+    let mut codex = named("cod", "Codex", "unknown");
+    codex.provider = Some(AccountProvider::Codex);
+    codex.auth.as_mut().unwrap().account_uuid = Some("gpt-1".into());
+    let mut google = named("agy", "Antigravity", "unknown");
+    google.provider = Some(AccountProvider::Antigravity);
+    list.extend([codex, google]);
+    list
+}
+
+#[test]
+fn the_other_agents_tokens_go_to_their_accounts_or_to_a_row_of_the_agents_own() {
+    let day = ledger(json!({
+        "2026-10-14": {
+            "acct:ann": { "claude-opus-5-5": cj(counts(100.0)) },
+            "codex:gpt-1": { "gpt-6.3-astra": cj(counts(40.0)) },
+            "codex-est:gpt-1": { "gpt-6.3-astra": cj(counts(2.0)) },
+            "codex:gpt-2": { "gpt-6.3-astra": cj(counts(30.0)) },
+            "codex": { "gpt-6.3-astra": cj(counts(3.0)) },
+            "antigravity:agy": { "gemini-4-neon": cj(counts(20.0)) },
+            "antigravity": { "gemini-4-neon": cj(counts(9.0)) },
+            "unknown": { "claude-opus-5-5": cj(counts(1.0)) },
+        },
+    }));
+    let build = Build {
+        accounts: with_agents(),
+        ..Build::default()
+    };
+    let view = build.run(&day);
+    let rows = |view: &TokenUsageView| -> Vec<Value> {
+        let row = |row: &TokenRow| {
+            json!([
+                row.key,
+                row.kind,
+                row.agent,
+                row.name,
+                row.estimated,
+                row.totals.input
+            ])
+        };
+        view.rows.iter().map(row).collect()
+    };
+    assert_eq!(
+        rows(&view),
+        [
+            json!(["ann", "account", null, "Ann", false, 100.0]),
+            json!(["cod", "account", "codex", "Codex", true, 42.0]),
+            json!(["codex", "former", "codex", null, false, 33.0]),
+            json!(["agy", "account", "antigravity", "Antigravity", false, 20.0]),
+            json!(["antigravity", "unknown", "antigravity", null, false, 9.0]),
+            json!(["unknown", "unknown", null, null, false, 1.0]),
+        ]
+    );
+    // Claude's rows are as they were: nothing says whose they are.
+    assert_eq!(to_json(&view.rows[0]).get("agent"), None);
+    let label = |i: usize| {
+        let id = token_row_label(view.rows[i].kind, view.rows[i].agent)?;
+        Some(translate(Locale::En, id, &Args::new()))
+    };
+    assert_eq!(label(1), None);
+    assert_eq!(label(2).as_deref(), Some("Other Codex accounts"));
+    assert_eq!(label(4).as_deref(), Some("Antigravity, account unknown"));
+    assert_eq!(label(5).as_deref(), Some("Unknown account"));
+    // One agent's rows, or one account's; today follows.
+    for (agent, total) in [
+        (TokenAgent::Claude, 101.0),
+        (TokenAgent::Codex, 75.0),
+        (TokenAgent::Antigravity, 29.0),
+    ] {
+        let view = Build {
+            accounts: with_agents(),
+            agent: Some(agent),
+            ..Build::default()
+        }
+        .run(&day);
+        assert_eq!(view.totals.input, total, "{agent:?}");
+        assert_eq!(view.today.totals.input, total, "{agent:?}");
+    }
+    let view = Build {
+        accounts: with_agents(),
+        account_id: Some("cod"),
+        ..Build::default()
+    }
+    .run(&day);
+    assert_eq!(rows(&view).len(), 1);
+    assert_eq!(view.totals.input, 42.0);
+    // A Relay account that is another agent's is not mistaken for one of the agent's.
+    let mixed = ledger(json!({ "2026-10-14": { "antigravity:ann": { "m": cj(counts(1.0)) } } }));
+    assert_eq!(rows(&build.run(&mixed))[0][0], "antigravity");
 }

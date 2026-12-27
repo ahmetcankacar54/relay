@@ -160,7 +160,8 @@ export function OptionSelect<V extends string>({
 }: {
   id?: string;
   value: V;
-  options: { value: V; label: string; disabled?: boolean }[];
+  /** An `indent`ed option belongs to the one above it that is not. */
+  options: { value: V; label: string; disabled?: boolean; indent?: boolean }[];
   onChange: (value: V) => void;
   disabled?: boolean;
   /** "default" beside a form's fields, which are as tall. */
@@ -179,7 +180,7 @@ export function OptionSelect<V extends string>({
       </SelectTrigger>
       <SelectContent align="end">
         {options.map((o) => (
-          <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
+          <SelectItem key={o.value} value={o.value} disabled={o.disabled} className={o.indent ? "ps-5" : undefined}>
             {o.label}
           </SelectItem>
         ))}

@@ -1,5 +1,6 @@
 // What the panda says about a token day (docs/superpowers/specs/2026-10-19-panda-explains-design.md).
 // A Turkish line never puts a suffix on a number or a name.
+import { modelName } from "@/lib/model-name";
 import type {
   TokenCounts,
   TokenUsageView,
@@ -175,19 +176,6 @@ export function readingTime(tokens: number, t: T) {
             ? { count: Math.round(months), unit: "month" }
             : { count: Math.round(months / 12), unit: "year" };
   return t("pandaFacts.readingTime", unit);
-}
-
-/** "claude-opus-5-5" → "Opus 5.5", "claude-3-5-sonnet-20241022" → "Sonnet 3.5"; a date is dropped; anything else as it is. */
-export function modelName(model: string) {
-  const parts = model.replace(/^claude-/, "").split("-");
-  const family = parts.findIndex((part) => /^[a-z]+$/i.test(part));
-  if (family < 0) return model;
-  const numbers = (list: string[]) =>
-    list.filter((part) => /^\d{1,2}$/.test(part));
-  const after = numbers(parts.slice(family + 1));
-  const version = after.length ? after : numbers(parts.slice(0, family));
-  const name = parts[family][0].toUpperCase() + parts[family].slice(1);
-  return version.length ? `${name} ${version.join(".")}` : name;
 }
 
 export interface DayInput {

@@ -56,5 +56,6 @@ pub mod usage;
 pub mod usage_rollups;
 pub mod usage_statistics;
 pub mod usage_statistics_view;
+pub mod vendor_prices;
 pub mod widget_snapshot;
 pub mod work_hours;

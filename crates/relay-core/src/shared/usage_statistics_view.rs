@@ -11,6 +11,7 @@ use super::types::js::{JsMap, date_parse, iso, min, round, ser_num, ser_opt_num,
 use super::types::{Account, AccountPlan, PlanningHours, literal_enum};
 use super::usage_rollups::{LimitHitKind, UsageRollups};
 use super::usage_statistics::history_identity;
+use crate::limit_windows::{LimitHistory, WeeklyLimits};
 
 literal_enum!(StatisticsStatus { Available = "available", Unavailable = "unavailable", Empty = "empty" });
 
@@ -113,6 +114,9 @@ pub struct StatisticsHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub former: Option<bool>,
     pub name: String,
+    /// The pool of Antigravity's it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     pub kind: LimitHitKind,
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +147,16 @@ pub struct UsageStatisticsView {
     pub hits: Vec<StatisticsHit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insight: Option<Insight>,
+    /// Every account's weeks, of every agent; what is above is of Claude's five-hour periods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<WeeklyHistory>,
+}
+
+/// The weeks of the range, and when it begins (an ISO time).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeeklyHistory {
+    pub from: String,
+    pub accounts: Vec<WeeklyLimits>,
 }
 
 /// The work hours the share of use is measured against.
@@ -273,6 +287,21 @@ fn empty_view(range: u32, status: StatisticsStatus, dates: &[String]) -> UsageSt
         heatmap: vec![vec![super::types::js::Num(0.0); 24]; 7],
         hits: Vec::new(),
         insight: None,
+        weekly: None,
+    }
+}
+
+impl UsageStatisticsView {
+    /// The same view with a look back at every account's weeks, and the hits of the agents the
+    /// usage history does not have.
+    pub fn with_history(mut self, history: LimitHistory) -> Self {
+        self.hits.extend(history.hits);
+        sort_by(&mut self.hits, |a, b| date_parse(&b.at) - date_parse(&a.at));
+        self.weekly = Some(WeeklyHistory {
+            from: history.from,
+            accounts: history.weekly,
+        });
+        self
     }
 }
 
@@ -494,6 +523,7 @@ pub fn build_statistics_view(input: &StatisticsInput<'_>) -> UsageStatisticsView
             name: row
                 .account
                 .map_or_else(|| FORMER_NAME.to_string(), |a| a.name.clone()),
+            pool: None,
             kind: hit.kind,
             at: hit.at.clone(),
             until: until.filter(|u| !u.is_empty()),

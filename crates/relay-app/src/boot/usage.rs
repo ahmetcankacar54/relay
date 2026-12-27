@@ -8,6 +8,7 @@ use std::time::Duration;
 use relay_core::active_account_timeline::{ActiveAccountTimeline, ActiveObservation};
 use relay_core::auto_capture::{AutoCapture, AutoCaptureDeps};
 use relay_core::desktop::{DesktopError, DesktopResult};
+use relay_core::limit_windows::LimitWindows;
 use relay_core::linux_safe_storage::{linux_keyring_reachable, process_env};
 use relay_core::profile_lock::{ProfileLockKind, acquire_profile_lock};
 use relay_core::provider_credentials::{CodexReadOptions, read_codex_credential};
@@ -267,6 +268,12 @@ pub fn boot_usage() -> Result<(), String> {
     let _ = STATE
         .usage_history
         .set(Mutex::new(UsageHistory::new(&data_dir)));
+    let mut windows = LimitWindows::new(data_dir.join("limit-windows.json"));
+    if windows.is_new() {
+        let history = lock(STATE.usage_history());
+        windows.take_past(&history.recent_samples(0.0), history.rollups().as_ref());
+    }
+    let _ = STATE.limit_windows.set(Mutex::new(windows));
     let _ = STATE.tempo.set(TempoTracker::new(AppTempoSource));
 
     let read: relay_core::usage::CredentialRead = Arc::new(read_usage_credential);
@@ -294,6 +301,11 @@ pub fn boot_usage() -> Result<(), String> {
         // The notice first: a failed history write must not hold it back.
         crate::services::notifications::observe_limits(account, value);
         lock(STATE.usage_history()).record(account, value);
+        {
+            let mut windows = lock(STATE.limit_windows());
+            windows.observe(account, value);
+            windows.save_when_due();
+        }
         crate::services::statusline::schedule_statusline();
         // The sessions' Limits row shows the same figures.
         crate::services::sessions::account_usage_changed(account);

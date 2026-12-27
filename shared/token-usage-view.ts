@@ -28,7 +28,11 @@ export interface SlotCounts {
 }
 /** The token ledger's snapshot (crates/relay-core token_ledger). */
 export interface LedgerSnapshot {
-  /** date → who → model → counts; who = `acct:<id>` | `est:<id>` | "terminal" | "unknown". */
+  /**
+   * date → who → model → counts; who = `acct:<id>` | `est:<id>` | "terminal" | "unknown" for Claude's
+   * tokens, `codex[-est]:<ChatGPT account>` | "codex" and `antigravity[-est]:<id>` | "antigravity"
+   * for the other agents'.
+   */
   days: Record<string, Record<string, Record<string, TokenCounts>>>;
   /** date → who → quarter hour (0–95) → counts, for the last 8 days. */
   slots?: Record<string, Record<string, Record<string, SlotCounts>>>;
@@ -44,14 +48,23 @@ export interface LedgerSnapshot {
   };
 }
 
+/** The agents whose tokens Relay counts. */
+export type TokenAgent = "claude" | "codex" | "antigravity";
+export const TOKEN_AGENTS: TokenAgent[] = ["claude", "codex", "antigravity"];
+
 export interface TokenRow {
-  /** The account id, or "former", "terminal" or "unknown"; the key of `days[].byRow`. */
+  /**
+   * The account id, or "former", "terminal", "unknown", "codex" or "antigravity"; the key of
+   * `days[].byRow`.
+   */
   key: string;
   kind: "account" | "former" | "terminal" | "unknown";
+  /** Whose tokens they are; absent for Claude's. */
+  agent?: Exclude<TokenAgent, "claude">;
   accountId?: string;
-  /** The account's name; the other kinds have none and show `TOKEN_ROW_LABELS[kind]`. */
+  /** The account's name; the other rows have none and show `tokenRowLabel`. */
   name?: string;
-  /** Some of its tokens in the range were estimated from limit samples. */
+  /** Some of its tokens in the range are only likely its own. */
   estimated: boolean;
   totals: TokenCounts;
 }
@@ -94,6 +107,8 @@ export interface TokenUsageView {
   unpricedModels: string[];
   /** The date of the price list. */
   pricesChecked: string;
+  /** Answers of Antigravity's in the range whose numbers Relay could not make out, if any. */
+  unreadAnswers?: number;
 }
 
 export interface TokenUsageInput {
@@ -101,6 +116,8 @@ export interface TokenUsageInput {
   accounts: Account[];
   range: StatisticsRange;
   accountId?: string;
+  /** Only this agent's tokens. */
+  agent?: TokenAgent;
   zone: string;
   now: number;
   /** When the active-account timeline began to know, epoch milliseconds. */
@@ -110,15 +127,22 @@ export interface TokenUsageInput {
 export const TERMINAL_KEY = "terminal";
 export const UNKNOWN_KEY = "unknown";
 
-/** The labels of the rows that are not a current account. */
-export const TOKEN_ROW_LABELS: Record<Exclude<TokenRow["kind"], "account">, MessageId> = {
+const ROW_LABELS: Record<Exclude<TokenRow["kind"], "account">, MessageId> = {
   former: "tokenUsageView.formerAccount",
   terminal: "tokenUsageView.terminalOutsideRelay",
   unknown: "tokenUsageView.unknownAccount",
 };
+const AGENT_LABELS: Record<NonNullable<TokenRow["agent"]>, MessageId> = {
+  codex: "tokenUsageView.otherCodexAccounts",
+  antigravity: "tokenUsageView.antigravityAccountUnknown",
+};
+/** The message id of a row that is not a current account; none for one that is. */
+export const tokenRowLabel = (row: Pick<TokenRow, "kind" | "agent">): MessageId | undefined =>
+  row.kind === "account" ? undefined : row.agent ? AGENT_LABELS[row.agent] : ROW_LABELS[row.kind];
 
 const DAY_MS = 86_400_000;
 const BUCKET = /^(acct|est):(.+)$/;
+const AGENT_BUCKET = /^(codex|antigravity)(-est)?(?::(.+))?$/;
 /** Where a row kind sorts: accounts and the former row by total, then unknown, then terminal. */
 const TAIL: Record<TokenRow["kind"], number> = {
   account: 0,
@@ -159,13 +183,54 @@ function shiftDate(date: string, days: number): string {
 interface Who {
   key: string;
   kind: TokenRow["kind"];
+  agent?: TokenRow["agent"];
   accountId?: string;
   name?: string;
   estimated: boolean;
 }
 
-/** The row a ledger `who` key counts toward: one per account, one for all former ones. */
+/**
+ * The accounts by the ids the ledgers know them by: Relay's own, and `codex:<ChatGPT account>` and
+ * `antigravity:<Relay account>` for the agents'.
+ */
+export function tokenAccounts(accounts: Account[]): Map<string, Account> {
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  for (const a of accounts) {
+    const id =
+      a.provider === "codex" && a.auth?.accountUuid
+        ? `codex:${a.auth.accountUuid}`
+        : a.provider === "antigravity"
+          ? `antigravity:${a.id}`
+          : undefined;
+    // Of two accounts with one sign-in the first has the tokens.
+    if (id !== undefined && !byId.has(id)) byId.set(id, a);
+  }
+  return byId;
+}
+
+const accountRow = (account: Account, estimated: boolean): Who => ({
+  key: account.id,
+  kind: "account",
+  ...(account.provider === "codex" || account.provider === "antigravity"
+    ? { agent: account.provider }
+    : {}),
+  accountId: account.id,
+  name: account.name,
+  estimated,
+});
+
+/**
+ * The row a ledger `who` key counts toward: one per account, one for all former ones, one for the
+ * Codex accounts Relay does not have and one for Antigravity's tokens of no known account.
+ */
 export function classify(who: string, accounts: Map<string, Account>): Who {
+  const other = AGENT_BUCKET.exec(who);
+  if (other) {
+    const agent = other[1] as NonNullable<TokenRow["agent"]>;
+    const account = other[3] === undefined ? undefined : accounts.get(`${agent}:${other[3]}`);
+    if (account) return accountRow(account, other[2] !== undefined);
+    return { key: agent, kind: agent === "codex" ? "former" : "unknown", agent, estimated: false };
+  }
   if (who === TERMINAL_KEY)
     return {
       key: TERMINAL_KEY,
@@ -181,22 +246,21 @@ export function classify(who: string, accounts: Map<string, Account>): Who {
     };
   const estimated = match[1] === "est";
   const account = accounts.get(match[2]);
-  if (account)
-    return {
-      key: account.id,
-      kind: "account",
-      accountId: account.id,
-      name: account.name,
-      estimated,
-    };
+  if (account) return accountRow(account, estimated);
   return { key: FORMER_KEY, kind: "former", estimated };
 }
+
+/** Whether a view of one account or one agent keeps a row. */
+const keeps = (only: Pick<TokenUsageInput, "accountId" | "agent">, who: Who) =>
+  (only.accountId === undefined || who.key === only.accountId) &&
+  (only.agent === undefined || (who.agent ?? "claude") === only.agent);
 
 /**
  * Builds the Usage page's token model from the ledger. Days follow `zone`;
  * the range is the last `range` local days including today. The ledger's
  * `acct:` and `est:` buckets of one account become one row, estimated where
- * any of its tokens were; with `accountId` only that account is kept.
+ * any of its tokens were; with `accountId` only that account is kept, with
+ * `agent` only that agent's rows.
  */
 export function buildTokenUsageView(input: TokenUsageInput): TokenUsageView {
   const { ledger, range, zone, now } = input;
@@ -208,7 +272,7 @@ export function buildTokenUsageView(input: TokenUsageInput): TokenUsageView {
       byRow: {},
     }),
   );
-  const accounts = new Map(input.accounts.map((a) => [a.id, a]));
+  const accounts = tokenAccounts(input.accounts);
 
   const rows = new Map<string, TokenRow>();
   const models = new Map<string, TokenCounts>();
@@ -218,8 +282,7 @@ export function buildTokenUsageView(input: TokenUsageInput): TokenUsageView {
     if (!bucket) continue;
     for (const [who, byModel] of Object.entries(bucket)) {
       const target = classify(who, accounts);
-      if (input.accountId !== undefined && target.key !== input.accountId)
-        continue;
+      if (!keeps(input, target)) continue;
       for (const [model, counts] of Object.entries(byModel)) {
         if (isEmpty(counts)) continue;
         let row = rows.get(target.key);
@@ -227,6 +290,7 @@ export function buildTokenUsageView(input: TokenUsageInput): TokenUsageView {
           row = {
             key: target.key,
             kind: target.kind,
+            ...(target.agent ? { agent: target.agent } : {}),
             ...(target.accountId ? { accountId: target.accountId } : {}),
             ...(target.name ? { name: target.name } : {}),
             estimated: false,
@@ -298,13 +362,11 @@ const SLOTS_PER_DAY = 96;
  * same quarter hour, and only when slots were kept for all of yesterday.
  */
 export function buildTokenToday(
-  input: Pick<TokenUsageInput, "ledger" | "accounts" | "accountId" | "zone" | "now">,
+  input: Pick<TokenUsageInput, "ledger" | "accounts" | "accountId" | "agent" | "zone" | "now">,
 ): TokenToday {
   const { ledger, zone, now } = input;
-  const accounts = new Map(input.accounts.map((a) => [a.id, a]));
-  const keep = (who: string) =>
-    input.accountId === undefined ||
-    classify(who, accounts).key === input.accountId;
+  const accounts = tokenAccounts(input.accounts);
+  const keep = (who: string) => keeps(input, classify(who, accounts));
   const today = localDate(now, zone);
   const yesterday = shiftDate(today, -1);
   const currentSlot = localSlot(now, zone);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { StatisticsRange } from "../../../shared/usage-statistics-view";
-import type { TokenUsageView } from "../../../shared/token-usage-view";
+import type { TokenAgent, TokenUsageView } from "../../../shared/token-usage-view";
 import { useRelay } from "@/data/relay-context";
 import {
   StatisticsRequests,
@@ -15,7 +15,7 @@ export type TokenUsageState = UsageStatisticsState<TokenUsageView>;
 export const TOKEN_SCAN_POLL_MS = 5_000;
 
 /**
- * Fetches the token view on mount and whenever the range or account changes,
+ * Fetches the token view on mount and whenever the range or the filter changes,
  * and again on `relay:changed`, at most once per statistics throttle interval.
  * While the scan is incomplete it also asks every few seconds, so the progress
  * moves; a failed fetch stops that until the next change. A new range or
@@ -25,6 +25,7 @@ export const TOKEN_SCAN_POLL_MS = 5_000;
 export function useTokenUsage(
   range: StatisticsRange,
   accountId?: string,
+  agent?: TokenAgent,
 ): TokenUsageState {
   const { api } = useRelay();
   const [state, setState] = useState<TokenUsageState>({ loading: true });
@@ -37,7 +38,7 @@ export function useTokenUsage(
       pending.current = undefined;
       const id = requests.start(Date.now());
       setState(fresh ? { loading: true } : statisticsLoading);
-      api.tokenUsage({ range, ...(accountId ? { accountId } : {}) }).then(
+      api.tokenUsage({ range, ...(accountId ? { accountId } : {}), ...(agent ? { agent } : {}) }).then(
         (view) => {
           if (requests.current(id)) setState({ view, loading: false });
         },
@@ -46,7 +47,7 @@ export function useTokenUsage(
         },
       );
     },
-    [api, range, accountId, requests],
+    [api, range, accountId, agent, requests],
   );
   // A trailing timer must load the current range, not the one it was set for.
   const latestLoad = useRef(load);

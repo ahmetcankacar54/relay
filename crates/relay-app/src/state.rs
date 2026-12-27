@@ -17,6 +17,7 @@ use relay_core::draft_main::DraftScheduler;
 use relay_core::fleet_continuation::FleetContinuation;
 use relay_core::global_shortcuts::GlobalShortcuts;
 use relay_core::host::{AppPaths, Shell, Webviews};
+use relay_core::limit_windows::LimitWindows;
 use relay_core::menu_bar_title::MenuBarTitle;
 use relay_core::process_lock::ProcessLock;
 use relay_core::service::Service;
@@ -98,6 +99,7 @@ pub struct AppState {
     /// The global shortcuts (Settings → Keyboard shortcuts), registered once the tray exists.
     pub global_shortcuts: OnceLock<Mutex<GlobalShortcuts>>,
     pub usage_history: OnceLock<Mutex<UsageHistory>>,
+    pub limit_windows: OnceLock<Mutex<LimitWindows>>,
     pub active_timeline: OnceLock<Mutex<ActiveAccountTimeline>>,
     pub tempo: OnceLock<Tempo>,
     /// The saved language choice (language.json); `crate::i18n::locale` is what it resolves to.
@@ -161,6 +163,7 @@ impl AppState {
             last_tray_snapshot: Mutex::new(None),
             global_shortcuts: OnceLock::new(),
             usage_history: OnceLock::new(),
+            limit_windows: OnceLock::new(),
             active_timeline: OnceLock::new(),
             tempo: OnceLock::new(),
             language_pref: RwLock::new(LanguagePref::System),
@@ -192,6 +195,7 @@ impl AppState {
         usage_credential_refresher: Arc<UsageCredentialRefresher>,
         auto_switch: Arc<AutoSwitchManager>,
         usage_history: Mutex<UsageHistory>,
+        limit_windows: Mutex<LimitWindows>,
         active_timeline: Mutex<ActiveAccountTimeline>,
         tempo: Tempo,
         keeper: Arc<WindowKeeper>,

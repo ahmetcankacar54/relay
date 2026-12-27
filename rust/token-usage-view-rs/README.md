@@ -6,10 +6,10 @@ the bindings' JSON (`undefined` members, `{"$num": ...}` markers) into the relay
 
 ## Functions
 
-- `classify` (`shared/token-usage-view.ts:134`): the accounts `Map` arrives as `{"$map": [...]}`;
+- `classify` (`shared/token-usage-view.ts:226`): the accounts `Map` arrives as `{"$map": [...]}`;
   the result is `Who` in the TS key order, absent fields left out.
-- `buildTokenUsageView` (`shared/token-usage-view.ts:167`)
-- `buildTokenToday` (`shared/token-usage-view.ts:266`)
+- `buildTokenUsageView` (`shared/token-usage-view.ts:265`)
+- `buildTokenToday` (`shared/token-usage-view.ts:364`)
 
 ## Loop
 

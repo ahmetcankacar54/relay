@@ -26,6 +26,16 @@ use crate::shared::time_zones::valid_time_zone;
 use crate::shared::types::js::{JsMap, compare_str, date_parse, ser_num, ser_opt_num};
 use crate::token_attribution::{Attribution, AttributionRow};
 
+mod agents;
+mod antigravity;
+mod codex;
+mod sign_ins;
+
+pub use agents::{
+    ANTIGRAVITY, AgentTokenLedger, AgentTokenLedgerOptions, CODEX, ESTIMATED, LimitReading, Look,
+    SignedIn, SignedInNow, read_agent_ledger,
+};
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenCounts {
@@ -113,6 +123,37 @@ pub struct LedgerSnapshot {
     pub progress: LedgerProgress,
 }
 
+impl LedgerSnapshot {
+    /// Both ledgers' counts as one. No account is in both.
+    pub fn with(mut self, other: LedgerSnapshot) -> LedgerSnapshot {
+        for (date, by_who) in other.days {
+            let day = self.days.entry_or_insert_with(&date, JsMap::new);
+            for (who, by_model) in by_who {
+                day.insert(who, by_model);
+            }
+        }
+        if let (Some(slots), Some(more)) = (&mut self.slots, other.slots) {
+            for (date, by_who) in more {
+                let day = slots.entry_or_insert_with(&date, JsMap::new);
+                for (who, by_slot) in by_who {
+                    day.insert(who, by_slot);
+                }
+            }
+        }
+        self.slots_since = match (self.slots_since, other.slots_since) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        self.progress = LedgerProgress {
+            scanned_bytes: self.progress.scanned_bytes + other.progress.scanned_bytes,
+            total_bytes: self.progress.total_bytes + other.progress.total_bytes,
+            complete: self.progress.complete && other.progress.complete,
+            error: self.progress.error.or(other.progress.error),
+        };
+        self
+    }
+}
+
 /// Between finished passes the ledger is ticked this often.
 pub const TOKEN_TICK_MS: u64 = 5 * 60_000;
 /// While a pass is unfinished, ticks run back to back at this pace.
@@ -178,6 +219,8 @@ pub enum TokenLedgerError {
     /// A seen file or its folder is not what the ledger wrote.
     #[error("token-ledger-seen-invalid")]
     SeenInvalid,
+    #[error("The saved token ledger cannot be opened now.")]
+    Shut,
     /// `Intl` refuses the planning zone.
     #[error("Invalid time zone specified: {0}")]
     InvalidZone(String),

@@ -1,6 +1,5 @@
 import type { UsageStatisticsView } from "../../../shared/usage-statistics-view";
 import type { PlanningHours } from "../../../shared/types";
-import { Card } from "@/components/ui/card";
 import { PageSection } from "@/components/PageSection";
 import { useI18n } from "@/data/i18n";
 import { useRelay } from "@/data/relay-context";
@@ -69,12 +68,11 @@ export function UsageHeatmap({ view }: { view: UsageStatisticsView }) {
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground" aria-hidden="true">
           {t("usageHeatmap.less")}
           {STEP_OPACITY.slice(1).map((opacity) => (
-            <span key={opacity} className="size-3 rounded-[3px] bg-brand" style={{ opacity }} />
+            <span key={opacity} className="size-3 rounded-[3px] bg-meter" style={{ opacity }} />
           ))}
           {t("usageHeatmap.more")}
         </span>
       }>
-    <Card className="gap-3 px-4 py-3.5">
       <div
         role="img"
         aria-label={
@@ -108,7 +106,7 @@ export function UsageHeatmap({ view }: { view: UsageStatisticsView }) {
                     ? t("usageHeatmap.ofTheBusiestHour", { cellName: cellName(weekday, hour), relative: relative(value) })
                     : t("usageHeatmap.noUsage", { cellName: cellName(weekday, hour) })
                 }
-                className={step ? "aspect-square rounded-[3px] bg-brand" : "aspect-square rounded-[3px] bg-track"}
+                className={step ? "aspect-square rounded-[3px] bg-meter" : "aspect-square rounded-[3px] bg-track"}
                 style={step ? { opacity: STEP_OPACITY[step] } : undefined}
               />
             );
@@ -132,7 +130,6 @@ export function UsageHeatmap({ view }: { view: UsageStatisticsView }) {
         <span />
       </div>
       {!window && <p className="text-sm text-muted-foreground">{t("usageHeatmap.noUsageInThisRange")}</p>}
-    </Card>
     </PageSection>
   );
 }

@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { UsageStatisticsView } from "../../../shared/usage-statistics-view";
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { PageSection } from "@/components/PageSection";
 import { useI18n } from "@/data/i18n";
 import { formatClock } from "@/lib/time";
@@ -31,13 +30,12 @@ export function LimitHits({
   });
   return (
     <PageSection title={t("limitHits.limitHits")} slot="limit-hits">
-    <Card padded>
       {hits.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {t("limitHits.noLimitHitsInThisRange")}
         </p>
       ) : (
-        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] gap-x-4 text-sm">
+        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] gap-x-6 text-sm">
           <div className="col-span-full grid grid-cols-subgrid pb-1.5 text-xs text-muted-foreground">
             <span>{t("limitHits.when")}</span>
             <span>{t("common.account")}</span>
@@ -49,13 +47,16 @@ export function LimitHits({
             const until = hit.until ? Date.parse(hit.until) : undefined;
             return (
               <div
-                key={`${hit.accountId ?? "former"}-${hit.kind}-${hit.at}`}
-                className="col-span-full grid grid-cols-subgrid border-t py-1.5"
+                key={`${hit.accountId ?? "former"}-${hit.pool ?? ""}-${hit.kind}-${hit.at}`}
+                className="col-span-full grid min-h-9 grid-cols-subgrid items-center border-t"
               >
                 <time dateTime={hit.at} className="text-muted-foreground tabular-nums">
                   {`${day.format(at)} ${formatClock(at, language, zone)}`}
                 </time>
-                <b className="truncate">{rowName(hit, t)}</b>
+                <span className="truncate">
+                  {rowName(hit, t)}
+                  {hit.pool && <span className="text-muted-foreground"> · {hit.pool}</span>}
+                </span>
                 <span>{hit.kind === "five-hour" ? t("limitHits.n5Hour") : t("limitHits.weekly")}</span>
                 <span className="text-right tabular-nums">
                   {until === undefined ? (
@@ -73,7 +74,7 @@ export function LimitHits({
         <Button
           variant="link"
           size="sm"
-          className="h-auto self-start px-0 pt-1"
+          className="h-auto justify-self-start px-0 pt-1"
           onClick={() => setAll(!all)}
         >
           {all
@@ -81,7 +82,6 @@ export function LimitHits({
             : t("limitHits.showAll", { hitsLength: hits.length })}
         </Button>
       )}
-    </Card>
     </PageSection>
   );
 }

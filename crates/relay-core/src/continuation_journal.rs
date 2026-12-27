@@ -98,6 +98,49 @@ pub fn read_private_json(file: &Path, max_bytes: u64) -> Result<Value, PrivateJs
     Ok(crate::lenient_json::from_str(text)?)
 }
 
+/// What [`read_own_file`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnFile<T> {
+    Read(T),
+    /// There is none, or none any more: one that made no sense goes on under another name.
+    New,
+    /// It is there and cannot be opened now. Nothing may be written over it.
+    Shut,
+}
+
+/// Reads a file that may be the only place its numbers are in, so that it is never written over
+/// unread. One that cannot be opened, as while a virus scanner holds it, is tried again for a
+/// moment. One that `known` does not take is set aside, under another name beside it.
+pub fn read_own_file<T: serde::de::DeserializeOwned>(
+    file: &Path,
+    max_bytes: u64,
+    known: impl Fn(&T) -> bool,
+) -> OwnFile<T> {
+    for wait in [50, 150, 400, 0] {
+        match read_private_json(file, max_bytes) {
+            Ok(value) => match serde_json::from_value(value) {
+                Ok(saved) if known(&saved) => return OwnFile::Read(saved),
+                _ => return set_aside(file),
+            },
+            Err(error) if error.is_not_found() => return OwnFile::New,
+            Err(PrivateJsonError::Io(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            Err(_) => return set_aside(file),
+        }
+    }
+    OwnFile::Shut
+}
+
+fn set_aside<T>(file: &Path) -> OwnFile<T> {
+    let mut aside = file.as_os_str().to_owned();
+    aside.push(format!(".{}.set-aside", crate::clock::now_ms()));
+    match fs::rename(file, aside) {
+        Ok(()) => OwnFile::New,
+        Err(_) => OwnFile::Shut,
+    }
+}
+
 /// Replaces `file` with compact JSON of at most `max_bytes` through a private temporary file,
 /// returning once the file and its folder entry are durable. Never writes through a symbolic
 /// link.

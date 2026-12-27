@@ -1,7 +1,7 @@
 import type { TerminalMode, TerminalOutcome, TerminalStatus } from "./terminal-identity";
 import type { UsageStatisticsView } from "./usage-statistics-view";
 export type { UsageStatisticsView } from "./usage-statistics-view";
-import type { TokenUsageView } from "./token-usage-view";
+import type { TokenAgent, TokenUsageView } from "./token-usage-view";
 export type { TokenUsageView } from "./token-usage-view";
 import type { LostFoundCollection } from "./lost-found";
 export type { LostFoundCollection, LostFoundWeek, LostItem } from "./lost-found";
@@ -797,10 +797,12 @@ export interface RelayAPI {
   usageStatistics(input: {
     range: 7 | 30 | 90;
     accountId?: string;
+    agent?: TokenAgent;
   }): Promise<UsageStatisticsView>;
   tokenUsage(input: {
     range: 7 | 30 | 90;
     accountId?: string;
+    agent?: TokenAgent;
   }): Promise<TokenUsageView>;
   /** Each kind's finds over every week within reach, for the collection. */
   lostFoundCollection(): Promise<LostFoundCollection>;

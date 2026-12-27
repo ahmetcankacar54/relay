@@ -66,6 +66,7 @@ pub mod language_file;
 pub mod legacy_unseal;
 pub mod lenient_json;
 pub mod limit_notice;
+pub mod limit_windows;
 pub mod linux_safe_storage;
 pub mod login_item;
 pub mod mac_update;

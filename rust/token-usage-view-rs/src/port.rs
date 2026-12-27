@@ -8,9 +8,9 @@
 
 mod args;
 
-use std::collections::HashMap;
-
-use relay_core::shared::token_usage_view::{self, LedgerSnapshot, TokenUsageInput};
+use relay_core::shared::token_usage_view::{
+    self, LedgerSnapshot, TokenAccounts, TokenAgent, TokenUsageInput,
+};
 use relay_core::shared::types::Account;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -34,25 +34,42 @@ struct Input {
     range: u32,
     #[serde(default)]
     account_id: Option<String>,
+    #[serde(default)]
+    agent: Option<TokenAgent>,
     zone: String,
     now: f64,
     #[serde(default)]
     exact_since: Option<f64>,
 }
 
-/// Port of `classify` (`shared/token-usage-view.ts:134`): `Who` in the TS key order, optional
+impl Input {
+    fn read(&self) -> TokenUsageInput<'_> {
+        TokenUsageInput {
+            ledger: &self.ledger,
+            accounts: &self.accounts,
+            range: self.range,
+            account_id: self.account_id.as_deref(),
+            agent: self.agent,
+            zone: &self.zone,
+            now: self.now,
+            exact_since: self.exact_since,
+        }
+    }
+}
+
+/// Port of `classify` (`shared/token-usage-view.ts:226`): `Who` in the TS key order, optional
 /// fields left out when absent.
 pub fn classify(who: String, accounts: serde_json::Value) -> Result<serde_json::Value, String> {
     let accounts: JsMapEntries<Account> = arg(accounts)?;
-    let by_key: HashMap<&str, &Account> = accounts
-        .entries
-        .iter()
-        .map(|(k, a)| (k.as_str(), a))
-        .collect();
-    let who = token_usage_view::classify(&who, &by_key);
+    // The TS map holds each account by its id and the agents' ids: `tokenAccounts` of the accounts.
+    let accounts: Vec<Account> = accounts.entries.into_iter().map(|(_, a)| a).collect();
+    let who = token_usage_view::classify(&who, &TokenAccounts::new(&accounts));
     let mut out = Map::new();
     out.insert("key".into(), json!(who.key));
     out.insert("kind".into(), json!(who.kind));
+    if let Some(agent) = who.agent {
+        out.insert("agent".into(), json!(agent));
+    }
     if let Some(id) = who.account_id {
         out.insert("accountId".into(), json!(id));
     }
@@ -63,30 +80,16 @@ pub fn classify(who: String, accounts: serde_json::Value) -> Result<serde_json::
     Ok(Value::Object(out))
 }
 
-/// Port of `buildTokenUsageView` (`shared/token-usage-view.ts:167`).
+/// Port of `buildTokenUsageView` (`shared/token-usage-view.ts:265`).
 pub fn build_token_usage_view(input: serde_json::Value) -> Result<serde_json::Value, String> {
     let input: Input = arg(input)?;
-    let view = token_usage_view::build_token_usage_view(&TokenUsageInput {
-        ledger: &input.ledger,
-        accounts: &input.accounts,
-        range: input.range,
-        account_id: input.account_id.as_deref(),
-        zone: &input.zone,
-        now: input.now,
-        exact_since: input.exact_since,
-    });
+    let view = token_usage_view::build_token_usage_view(&input.read());
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
-/// Port of `buildTokenToday` (`shared/token-usage-view.ts:266`).
+/// Port of `buildTokenToday` (`shared/token-usage-view.ts:364`).
 pub fn build_token_today(input: serde_json::Value) -> Result<serde_json::Value, String> {
     let input: Input = arg(input)?;
-    let today = token_usage_view::build_token_today(
-        &input.ledger,
-        &input.accounts,
-        input.account_id.as_deref(),
-        &input.zone,
-        input.now,
-    );
+    let today = token_usage_view::build_token_today(&input.read());
     serde_json::to_value(today).map_err(|e| e.to_string())
 }

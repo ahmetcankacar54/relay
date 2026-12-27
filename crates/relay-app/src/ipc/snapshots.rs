@@ -2,8 +2,10 @@
 //! (port of electron/main/ipc/snapshots.ts).
 
 use relay_core::draft_main::draft_summaries;
+use relay_core::limit_windows::LimitHistoryInput;
 use relay_core::shared::lost_found::{LostFoundInput, LostSegment, lost_found_collection};
-use relay_core::shared::token_usage_view::{TokenUsageInput, build_token_usage_view};
+use relay_core::shared::planning::local_date;
+use relay_core::shared::token_usage_view::{TokenAgent, TokenUsageInput, build_token_usage_view};
 use relay_core::shared::usage_statistics_view::{
     StatisticsHours, StatisticsInput, build_statistics_view,
 };
@@ -15,8 +17,8 @@ use serde_json::{Map, Value};
 
 use super::{Call, IpcResult, Registry, reply, zod_message};
 use crate::services::tokens_widget::{
-    TOKEN_FRESH_MS, TOKEN_REFRESH_BUDGET_MS, has_ledger, ledger_snapshot, token_last_tick,
-    token_tick, token_ticked_at,
+    TOKEN_FRESH_MS, TOKEN_REFRESH_BUDGET_MS, claude_ledger_snapshot, has_ledger, ledger_snapshot,
+    token_last_tick, token_tick, token_ticked_at, unread_answers_since,
 };
 use crate::state::{STATE, lock};
 
@@ -132,19 +134,32 @@ fn usage_statistics(call: &Call) -> IpcResult {
         let history = lock(STATE.usage_history());
         (history.rollups(), history.rollups_available)
     };
-    reply(build_statistics_view(&StatisticsInput {
-        rollups: rollups.as_ref(),
+    let now = now();
+    // The usage history is of Claude's accounts.
+    let claude = input.agent.is_none_or(|agent| agent == TokenAgent::Claude);
+    let view = build_statistics_view(&StatisticsInput {
+        rollups: rollups.as_ref().filter(|_| claude),
         available,
-        accounts: &accounts,
+        accounts: if claude { &accounts } else { &[] },
         range: input.range,
         account_id: input.account_id.as_deref(),
         zone: &planning.time_zone,
-        now: now(),
+        now,
         hours: Some(&StatisticsHours {
             weekday: planning.weekday.clone(),
             weekend: planning.weekend.clone(),
         }),
-    }))
+    });
+    reply(
+        view.with_history(lock(STATE.limit_windows()).history(&LimitHistoryInput {
+            accounts: &accounts,
+            range: input.range,
+            account_id: input.account_id.as_deref(),
+            agent: input.agent,
+            zone: &planning.time_zone,
+            now,
+        })),
+    )
 }
 
 fn token_usage(call: &Call) -> IpcResult {
@@ -175,19 +190,29 @@ fn token_usage(call: &Call) -> IpcResult {
         .service()
         .store
         .with_state(|s| (s.accounts.clone(), s.settings.planning.time_zone.clone()));
-    reply(build_token_usage_view(&TokenUsageInput {
+    let now = now();
+    let mut view = build_token_usage_view(&TokenUsageInput {
         ledger: &ledger,
         accounts: &accounts,
         range: input.range,
         account_id: input.account_id.as_deref(),
+        agent: input.agent,
         zone: &zone,
-        now: now(),
+        now,
         exact_since,
-    }))
+    });
+    // Nobody can say whose they are, only that they are Antigravity's.
+    let all = input.account_id.is_none()
+        && input
+            .agent
+            .is_none_or(|agent| agent == TokenAgent::Antigravity);
+    let first = local_date(now - f64::from(input.range - 1) * 86_400_000.0, &zone);
+    view.unread_answers = Some(unread_answers_since(&first)).filter(|n| all && *n > 0);
+    reply(view)
 }
 
 fn lost_found(_: &Call) -> IpcResult {
-    let ledger = ledger_snapshot();
+    let ledger = claude_ledger_snapshot();
     let rollups = lock(STATE.usage_history()).rollups();
     let segments: Vec<LostSegment> = lock(STATE.active_timeline())
         .list()
