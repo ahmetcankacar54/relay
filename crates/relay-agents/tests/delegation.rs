@@ -73,6 +73,8 @@ impl Provider for Agent1 {
 struct People {
     in_use: Mutex<Option<String>>,
     signed_out: Mutex<HashSet<String>>,
+    /// The profile of every account is in use elsewhere.
+    busy: AtomicBool,
 }
 
 impl Accounts for People {
@@ -89,6 +91,9 @@ impl Accounts for People {
             .collect()
     }
     fn open(&self, _agent: Agent, account_id: &str) -> Result<OpenAccount, String> {
+        if self.busy.load(Ordering::SeqCst) {
+            return Err("This account's Claude Code profile is busy.".to_owned());
+        }
         Ok(OpenAccount {
             name: account_id.to_owned(),
             profile: PathBuf::from("/nowhere"),
@@ -581,6 +586,92 @@ fn a_failure_is_told_and_a_sub_session_gives_no_work_on() {
     assert!(world.seen_of(&sub).offer.is_none());
     assert_eq!(world.told(&parent)[1]["status"], "failed");
     assert!(world.subs(&sub).is_empty());
+}
+
+#[test]
+fn work_that_cannot_start_or_that_the_owner_takes_away_keeps_nobody_waiting() {
+    let world = World::new();
+    *world.people.in_use.lock().unwrap() = Some("alto".into());
+    let parent = world.thread(Agent::Codex, None);
+    world.people.busy.store(true, Ordering::SeqCst);
+    world.run(&parent, &give("claude", "say no"));
+    let why = "This account's Claude Code profile is busy.";
+    assert_eq!(world.told(&parent)[0]["error"], why);
+    let given = world.given(&parent);
+    assert_eq!(
+        (given[0].2, given[0].3.as_deref()),
+        (ItemStatus::Failed, Some(why))
+    );
+
+    // Work that waits for a slot, taken out of its queue on the page.
+    let more = json!({ "session": "new", "background": true });
+    let mut lines: Vec<String> = (0..MAX_RUNNING_SUBS)
+        .map(|_| give_with("antigravity", "wait", more.clone()))
+        .collect();
+    lines.push(give_with("codex", "say never", json!({ "session": "new" })));
+    world.start(&parent, &lines.join("\n"));
+    let last = world.until("the one that waits", || {
+        let sub = world.subs(&parent).pop()?;
+        (sub.agent == Agent::Codex && sub.state == ThreadState::Queued).then_some(sub)
+    });
+    let queued = world.engine.with_store(|store| store.queued(&last.id));
+    let message = queued.unwrap().remove(0);
+    world.engine.remove_queued(&last.id, &message.id).unwrap();
+    world.ended(&parent.id);
+    assert_eq!(world.told(&parent).last().unwrap()["status"], "stopped");
+    assert_eq!(world.get(&last.id).unwrap().turn, 0);
+}
+
+#[test]
+fn work_ends_when_its_agent_gives_up_the_call_that_gave_it() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.start(&parent, "say hello\nwait");
+    let seen = world.until("the turn", || {
+        let seen = world.seen.lock().unwrap();
+        seen.last().and_then(|seen| seen.calls.clone())
+    });
+    // As the agent's own tool server does, from another process.
+    let call = |tool: &str, arguments: Value| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let answer = {
+            let (dir, cancel) = (seen.clone(), Arc::clone(&cancel));
+            let call = calls::Call {
+                tool: tool.to_owned(),
+                arguments,
+            };
+            std::thread::spawn(move || calls::call(&dir, &call, &cancel, &|| false))
+        };
+        (cancel, answer)
+    };
+    let work = json!({ "to": "antigravity", "task": "wait", "title": "Look" });
+    let (cancel, answer) = call("delegate", work);
+    let sub = world.until("the work", || {
+        world
+            .subs(&parent)
+            .pop()
+            .filter(|sub| sub.state == ThreadState::Running)
+    });
+    // Giving up only the wait for it leaves it going.
+    let (late, waits) = call("delegate_result", json!({ "session": sub.id }));
+    std::thread::sleep(Duration::from_millis(400));
+    late.store(true, Ordering::SeqCst);
+    assert!(waits.join().unwrap().is_err());
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(world.get(&sub.id).unwrap().state, ThreadState::Running);
+
+    cancel.store(true, Ordering::SeqCst);
+    assert!(answer.join().unwrap().is_err());
+    world.ended(&sub.id);
+    world.until("the item", || {
+        (world.given(&parent)[0].2 == ItemStatus::Cancelled).then_some(())
+    });
+    // A tool it has not, and a sub-session it has not.
+    let (_, unknown) = call("reboot", json!({}));
+    assert!(unknown.join().unwrap().unwrap_err().contains("reboot"));
+    let (_, nobody) = call("delegate_result", json!({ "session": "someone" }));
+    assert!(nobody.join().unwrap().is_err());
+    world.engine.stop(&parent.id).unwrap();
 }
 
 #[test]
