@@ -2580,7 +2580,7 @@ export default {
   "sessions.modelIsDefault": "デフォルト",
   "sessions.modelMenu": "モデルと思考レベル",
   "sessions.modelNeedsUpdate": "更新が必要",
-  "sessions.modelNeedsVersion": "Claude Code {version} が必要です。ターミナルで「claude update」を実行してください。",
+  "sessions.modelNeedsVersion": "Claude Code {version} が必要です。更新する（ターミナルで「claude update」）か、設定で新しいものを選んでください。",
   "sessions.modelNotInList": "一覧にありません",
   "sessions.modelsLoadFailed": "モデルを読み込めませんでした。",
   "sessions.moreModels": "ほか{count}件のモデル",

@@ -2573,7 +2573,7 @@
   "sessions.modelIsDefault": "默认",
   "sessions.modelMenu": "模型和思考强度",
   "sessions.modelNeedsUpdate": "需要更新",
-  "sessions.modelNeedsVersion": "需要 Claude Code {version}。请在终端中运行“claude update”。",
+  "sessions.modelNeedsVersion": "需要 Claude Code {version}。请更新（在终端中运行“claude update”），或在设置中选择更新的版本。",
   "sessions.modelNotInList": "不在列表中",
   "sessions.modelsLoadFailed": "无法加载模型。",
   "sessions.moreModels": "还有 {count} 个模型",

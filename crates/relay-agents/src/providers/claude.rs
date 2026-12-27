@@ -2961,10 +2961,15 @@ pub fn claude_models(configs: &[Value]) -> Vec<Model> {
         if offered.iter().any(|m| m.id.starts_with(&prefix)) {
             continue;
         }
+        let version = newest(kind).map(Vec::as_slice).unwrap_or_default();
         models.push(Model {
             id: kind.to_owned(),
-            name: claude_label(kind, newest(kind).map(Vec::as_slice).unwrap_or_default()),
-            efforts: efforts.clone(),
+            name: claude_label(kind, version),
+            efforts: if takes_effort(kind, version) {
+                efforts.clone()
+            } else {
+                Vec::new()
+            },
             ..Model::default()
         });
     }
@@ -2982,6 +2987,11 @@ fn kind_and_version(id: &str) -> Option<(&str, Vec<u32>)> {
         .map(|part| part.parse().ok())
         .collect::<Option<_>>()?;
     (!version.is_empty() && version.len() <= 2).then_some((kind, version))
+}
+
+/// Whether a model lets its effort be chosen: Haiku did not before 5.5. No version is the newest.
+fn takes_effort(kind: &str, version: &[u32]) -> bool {
+    kind != "haiku" || version.is_empty() || *version >= [5, 5][..]
 }
 
 /// A kind and its version as they read on the page: "Opus 5.5", or "Opus" with no version known.
@@ -3025,16 +3035,15 @@ fn mark_claude_default(models: &mut Vec<Model>, name: &str) {
         models[at].is_default = true;
         return;
     }
-    // Haiku took no effort before 5.5.
-    let takes_effort = full
+    let effort = full
         .as_ref()
-        .is_none_or(|(kind, version)| *kind != "haiku" || *version.as_slice() >= [5, 5][..]);
+        .is_none_or(|(kind, version)| takes_effort(kind, version));
     models.push(Model {
         id: name.to_owned(),
         name: label.unwrap_or_else(|| name.to_owned()),
         efforts: CLAUDE_EFFORTS
             .iter()
-            .filter(|_| takes_effort)
+            .filter(|_| effort)
             .map(|effort| (*effort).to_owned())
             .collect(),
         is_default: true,

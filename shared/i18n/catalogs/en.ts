@@ -2577,7 +2577,7 @@ export const en = {
   "sessions.modelIsDefault": "default",
   "sessions.modelMenu": "Model and effort",
   "sessions.modelNeedsUpdate": "needs an update",
-  "sessions.modelNeedsVersion": "Needs Claude Code {version}. Run “claude update” in a terminal.",
+  "sessions.modelNeedsVersion": "Needs Claude Code {version}. Update it (“claude update” in a terminal) or choose a newer one in Settings.",
   "sessions.modelNotInList": "Not in the list",
   "sessions.modelsLoadFailed": "Could not load models.",
   "sessions.moreModels": "{count, plural, one {# more model} other {# more models}}",

@@ -2573,7 +2573,7 @@
   "sessions.modelIsDefault": "Standard",
   "sessions.modelMenu": "Modell und Denkaufwand",
   "sessions.modelNeedsUpdate": "Update nötig",
-  "sessions.modelNeedsVersion": "Benötigt Claude Code {version}. Führe „claude update“ im Terminal aus.",
+  "sessions.modelNeedsVersion": "Benötigt Claude Code {version}. Aktualisiere es („claude update“ im Terminal) oder wähle in den Einstellungen ein neueres.",
   "sessions.modelNotInList": "Nicht in der Liste",
   "sessions.modelsLoadFailed": "Modelle konnten nicht geladen werden.",
   "sessions.moreModels": "{count, plural, one {# weiteres Modell} other {# weitere Modelle}}",

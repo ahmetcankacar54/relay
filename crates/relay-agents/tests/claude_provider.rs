@@ -1060,6 +1060,14 @@ fn capabilities_models_and_installed_discovery_match_spec() {
         "account guard must be dropped immediately after reading models"
     );
 
+    // Knowing no later Haiku than 4.5, which takes no effort, the short name offers none.
+    let old = json!({ "additionalModelCostsCache": { "claude-haiku-4-5-20251001": {} } });
+    let models = claude_models(&[old]);
+    let haiku = models.iter().find(|m| m.id == "haiku").unwrap();
+    assert_eq!((haiku.name.as_str(), haiku.efforts.len()), ("Haiku 4.5", 0));
+    let opus = models.iter().find(|m| m.id == "opus").unwrap();
+    assert_eq!((opus.name.as_str(), opus.efforts.len()), ("Opus", 5));
+
     // Account with no .claude.json -> short names still offered.
     let bare = provider.models(Some("acct-empty"));
     assert_eq!(bare.len(), 4);

@@ -1946,7 +1946,14 @@ fn tokens_counted_before_their_model_had_a_price_get_one_at_the_next_start() {
         dir.join("token-ledger.json"),
         serde_json::to_string(&json!({
             "version": 3, "zone": ZONE, "complete": true, "files": {}, "seen": {},
-            "pricedAt": 1, "slotsSince": 1, "slots": {},
+            "pricedAt": 1, "slotsSince": 1,
+            // The day's line: its first quarter hour was counted without a price.
+            "slots": { "2026-10-17": { "acct:a1": {
+                "40": { "input": 3_000_000, "output": 1_000_000, "cacheWrite": 0, "cacheRead": 0, "cost": 0 },
+                "41": { "input": 1_000_000, "output": 0, "cacheWrite": 0, "cacheRead": 0, "cost": 6 },
+            }, "acct:a2": {
+                "41": { "input": 1, "output": 0, "cacheWrite": 0, "cacheRead": 0, "cost": 1 },
+            } } },
             "days": { "2026-10-17": { "acct:a1": {
                 // None of it had a price.
                 "claude-opus-5-6": { "input": 1_000_000, "output": 1_000_000, "cacheWrite": 0,
@@ -1979,6 +1986,49 @@ fn tokens_counted_before_their_model_had_a_price_get_one_at_the_next_start() {
     let known = counts("claude-opus-5-5");
     near(known.cost, 4.0);
     assert_eq!(known.cost_estimated, None);
+    // The $26 found later is in the day's line too, by the tokens of its quarter hours.
+    let slots = ledger.snapshot().slots.unwrap();
+    let cost = |who: &str, slot: &str| {
+        let day = slots.get("2026-10-17").unwrap().get(who).unwrap();
+        Some(day.get(slot).unwrap().cost)
+    };
+    near(cost("acct:a1", "40"), 26.0 * 4.0 / 5.0);
+    near(cost("acct:a1", "41"), 6.0 + 26.0 / 5.0);
+    near(cost("acct:a2", "41"), 1.0);
+}
+
+#[test]
+fn a_response_that_goes_on_after_its_model_got_a_price_is_priced_from_there() {
+    let dir = temp_dir();
+    let dir = dir.path();
+    let file = dir.join("projects").join("p").join("s.jsonl");
+    let row = |output: u64| {
+        a("msg_V")
+            .model("claude-tale-7")
+            .usage(json!({ "input_tokens": 1_000_000, "output_tokens": output,
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0 }))
+            .line()
+    };
+    write(&file, &row(1_000_000));
+    let mut ledger = plain(dir, &dir.join("projects"));
+    ledger.tick().unwrap();
+    let counts = |ledger: &TokenLedger| counts_at(ledger, "2026-10-18", "acct:a1", "claude-tale-7");
+    assert_eq!(counts(&ledger).unpriced, Some(2_000_000.0));
+    relay_core::shared::model_prices::learn(&json!({ "additionalModelCostsCache": {
+        "claude-tale-7": { "inputTokens": 2, "outputTokens": 10, "promptCacheWriteTokens": 2.5,
+            "promptCacheWrite1hTokens": 4, "promptCacheReadTokens": 0.2 } } }));
+    append(&file, &row(3_000_000));
+    ledger.tick().unwrap();
+    // The two million it grew by; what was counted before waits for the next start.
+    let grown = counts(&ledger);
+    near(grown.cost, 20.0);
+    assert_eq!(
+        (grown.unpriced, grown.cost_estimated),
+        (Some(2_000_000.0), Some(true))
+    );
+    let slots = ledger.snapshot().slots.unwrap();
+    let day = slots.get("2026-10-18").unwrap().get("acct:a1").unwrap();
+    near(Some(day.values().map(|slot| slot.cost).sum()), 20.0);
 }
 
 #[test]

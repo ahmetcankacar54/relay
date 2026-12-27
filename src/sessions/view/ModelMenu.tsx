@@ -198,8 +198,10 @@ export function ModelMenuContent({
       ? all.slice(0, foldAt)
       : all;
   const rest = folded ? all.length - foldAt : 0;
-  const filterShown =
-    filter !== undefined || (firstOlder < 0 && models.length > FILTER_OVER);
+  // A long list has the field at once; one with its earlier versions apart is short enough.
+  const filterStays =
+    models.length > FILTER_OVER && !all.some((row) => row.older);
+  const filterShown = filter !== undefined || filterStays;
 
   const efforts = ready ? modelState.availableEfforts : [];
   const recommended = modelState.activeModel?.defaultEffort;
@@ -377,7 +379,7 @@ export function ModelMenuContent({
                     const typed = event.target.value;
                     setFilter(typed || undefined);
                     // Emptied, the field goes: the keys are back on the list, once it is there.
-                    if (!typed && models.length <= FILTER_OVER)
+                    if (!typed && !filterStays)
                       requestAnimationFrame(() =>
                         startRef.current.modelKeys.focus(0),
                       );

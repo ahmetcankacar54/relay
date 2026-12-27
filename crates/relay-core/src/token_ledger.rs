@@ -330,12 +330,12 @@ fn price_old_bucket(model: &str, counts: &mut TokenCounts) {
 }
 
 /// Give the tokens counted while their model had no price an estimated cost, now that it has one:
-/// their share of what the whole bucket would cost.
-fn price_unpriced(model: &str, counts: &mut TokenCounts) {
+/// their share of what the whole bucket would cost. What it added.
+fn price_unpriced(model: &str, counts: &mut TokenCounts) -> f64 {
     let unpriced = counts.unpriced.unwrap_or(0.0);
     let all = tokens_of(&counts_usage(counts));
     if unpriced <= 0.0 || all <= 0.0 {
-        return;
+        return 0.0;
     }
     let sums = model_prices::TokenCounts {
         input: counts.input,
@@ -343,11 +343,28 @@ fn price_unpriced(model: &str, counts: &mut TokenCounts) {
         cache_write: counts.cache_write,
         cache_read: counts.cache_read,
     };
-    if let Some(estimate) = estimate_cost(model, &sums) {
-        let share = (unpriced / all).min(1.0);
-        counts.cost = Some(counts.cost.unwrap_or(0.0) + estimate * share);
-        counts.unpriced = Some(0.0);
-        counts.cost_estimated = Some(true);
+    let Some(estimate) = estimate_cost(model, &sums) else {
+        return 0.0;
+    };
+    let added = estimate * (unpriced / all).min(1.0);
+    counts.cost = Some(counts.cost.unwrap_or(0.0) + added);
+    counts.unpriced = Some(0.0);
+    counts.cost_estimated = Some(true);
+    added
+}
+
+/// Spread a cost found later over the quarter hours its tokens may be from, by their tokens, so
+/// the day's line still adds up to the day.
+fn price_slots(slots: &mut LedgerSlots, date: &str, who: &str, added: f64) {
+    let Some(by_slot) = slots.get_mut(date).and_then(|day| day.get_mut(who)) else {
+        return;
+    };
+    let tokens = |slot: &SlotCounts| slot.input + slot.output + slot.cache_write + slot.cache_read;
+    let all: f64 = by_slot.values().map(tokens).sum();
+    if all > 0.0 {
+        for slot in by_slot.values_mut() {
+            slot.cost += added * tokens(slot) / all;
+        }
     }
 }
 
@@ -1290,7 +1307,7 @@ impl Counter {
                 }
                 _ => None,
             };
-            let before = tokens_of(&last.usage());
+            let mut grown = Usage::default();
             for (i, (field, kept)) in counts_fields(counts)
                 .into_iter()
                 .zip(last.fields())
@@ -1298,6 +1315,7 @@ impl Counter {
             {
                 if usage.0[i] > *kept {
                     let grew = usage.0[i] - *kept;
+                    grown.0[i] = grew;
                     *field += grew;
                     if let Some(slot) = slot.as_deref_mut() {
                         *slot_fields(slot)[i] += grew;
@@ -1306,8 +1324,27 @@ impl Counter {
                 }
             }
             if last.cost < 0.0 {
-                counts.unpriced =
-                    Some(counts.unpriced.unwrap_or(0.0) + tokens_of(&last.usage()) - before);
+                // Its model had no price when it began; what was counted then is estimated at the
+                // next start, and what it still grows by at once if the model has one by now.
+                let [input, output, cache_write, cache_read] = grown.0;
+                let sums = model_prices::TokenCounts {
+                    input,
+                    output,
+                    cache_write,
+                    cache_read,
+                };
+                match estimate_cost(&last.model, &sums) {
+                    Some(more) => {
+                        counts.cost = Some(counts.cost.unwrap_or(0.0) + more);
+                        counts.cost_estimated = Some(true);
+                        if let Some(slot) = slot {
+                            slot.cost += more;
+                        }
+                    }
+                    None => {
+                        counts.unpriced = Some(counts.unpriced.unwrap_or(0.0) + tokens_of(&grown));
+                    }
+                }
                 return Ok(());
             }
             // The row's whole cost, less what its earlier rows added.
@@ -1921,6 +1958,8 @@ impl TokenLedger {
                 }
             }
         }
+        // What pricing unpriced tokens adds, for the quarter hours restored after the days.
+        let mut added: Vec<(String, String, f64)> = Vec::new();
         if let Some(days) = value.get("days").and_then(Value::as_object) {
             for (date, by_who) in days {
                 let Some(by_who) = by_who.as_object().filter(|_| is_date(date)) else {
@@ -1953,7 +1992,10 @@ impl TokenLedger {
                         if priced.is_none() {
                             price_old_bucket(model, counts);
                         } else {
-                            price_unpriced(model, counts);
+                            let more = price_unpriced(model, counts);
+                            if more > 0.0 {
+                                added.push((date.clone(), who.clone(), more));
+                            }
                         }
                     }
                 }
@@ -1988,6 +2030,9 @@ impl TokenLedger {
                     }
                 }
             }
+        }
+        for (date, who, more) in added {
+            price_slots(&mut self.counter.slots, &date, &who, more);
         }
         let since = finite(value.get("slotsSince"));
         if let (Some(_), Some(since)) = (priced, since) {

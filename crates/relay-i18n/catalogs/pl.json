@@ -2573,7 +2573,7 @@
   "sessions.modelIsDefault": "domyślny",
   "sessions.modelMenu": "Model i wysiłek",
   "sessions.modelNeedsUpdate": "wymaga aktualizacji",
-  "sessions.modelNeedsVersion": "Wymaga Claude Code {version}. Uruchom „claude update” w terminalu.",
+  "sessions.modelNeedsVersion": "Wymaga Claude Code {version}. Zaktualizuj go („claude update” w terminalu) lub wybierz nowszy w Ustawieniach.",
   "sessions.modelNotInList": "Brak na liście",
   "sessions.modelsLoadFailed": "Nie udało się wczytać modeli.",
   "sessions.moreModels": "{count, plural, one {Jeszcze # model} few {Jeszcze # modele} many {Jeszcze # modeli} other {Jeszcze # modelu}}",

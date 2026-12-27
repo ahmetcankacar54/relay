@@ -2582,7 +2582,7 @@ export default {
   "sessions.modelIsDefault": "par défaut",
   "sessions.modelMenu": "Modèle et effort",
   "sessions.modelNeedsUpdate": "mise à jour requise",
-  "sessions.modelNeedsVersion": "Nécessite Claude Code {version}. Lancez « claude update » dans un terminal.",
+  "sessions.modelNeedsVersion": "Nécessite Claude Code {version}. Mettez-le à jour (« claude update » dans un terminal) ou choisissez-en un plus récent dans Réglages.",
   "sessions.modelNotInList": "Absent de la liste",
   "sessions.modelsLoadFailed": "Impossible de charger les modèles.",
   "sessions.moreModels": "{count, plural, one {# autre modèle} other {# autres modèles}}",

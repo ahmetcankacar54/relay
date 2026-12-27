@@ -2573,7 +2573,7 @@
   "sessions.modelIsDefault": "varsayılan",
   "sessions.modelMenu": "Model ve düşünme düzeyi",
   "sessions.modelNeedsUpdate": "güncelleme gerekir",
-  "sessions.modelNeedsVersion": "Claude Code {version} gerekir. Terminal’de “claude update” çalıştır.",
+  "sessions.modelNeedsVersion": "Claude Code {version} gerekir. Güncelle (Terminal’de “claude update”) ya da Ayarlar’da daha yenisini seç.",
   "sessions.modelNotInList": "Listede yok",
   "sessions.modelsLoadFailed": "Modeller yüklenemedi.",
   "sessions.moreModels": "{count} model daha",

@@ -2573,7 +2573,7 @@
   "sessions.modelIsDefault": "standaard",
   "sessions.modelMenu": "Model en denkniveau",
   "sessions.modelNeedsUpdate": "update nodig",
-  "sessions.modelNeedsVersion": "Vereist Claude Code {version}. Voer ‘claude update’ uit in een terminal.",
+  "sessions.modelNeedsVersion": "Vereist Claude Code {version}. Werk het bij (‘claude update’ in een terminal) of kies een nieuwere in Instellingen.",
   "sessions.modelNotInList": "Niet in de lijst",
   "sessions.modelsLoadFailed": "Kan modellen niet laden.",
   "sessions.moreModels": "{count, plural, one {Nog # model} other {Nog # modellen}}",

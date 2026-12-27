@@ -2582,7 +2582,7 @@ export default {
   "sessions.modelIsDefault": "по умолчанию",
   "sessions.modelMenu": "Модель и глубина размышлений",
   "sessions.modelNeedsUpdate": "нужно обновление",
-  "sessions.modelNeedsVersion": "Нужен Claude Code {version}. Выполните «claude update» в терминале.",
+  "sessions.modelNeedsVersion": "Нужен Claude Code {version}. Обновите его («claude update» в терминале) или выберите более новый в настройках.",
   "sessions.modelNotInList": "Нет в списке",
   "sessions.modelsLoadFailed": "Не удалось загрузить модели.",
   "sessions.moreModels": "{count, plural, one {Ещё # модель} few {Ещё # модели} many {Ещё # моделей} other {Ещё # модели}}",
