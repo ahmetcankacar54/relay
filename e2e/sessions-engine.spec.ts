@@ -151,6 +151,102 @@ test.describe("sessions against the real engine", () => {
       fs.rmSync(projectDir, { recursive: true, force: true });
     }
   });
+
+  test("an agent gives work to another: a sub-session that asks, is answered in, and whose answer comes back", async ({
+    page,
+  }) => {
+    const engineUrl = process.env.RELAY_SESSIONS_DEV_URL!;
+    const token = process.env.RELAY_SESSIONS_DEV_TOKEN!;
+    const projectDir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "relay-sessions-e2e-shop-")),
+    );
+    const shot = async (name: string) => {
+      const folder = process.env.RELAY_E2E_SHOTS;
+      if (folder)
+        await page.screenshot({ path: path.join(folder, `${name}.png`) });
+    };
+    try {
+      const { project } = await callEngine<{ project: { id: string } }>(
+        engineUrl,
+        token,
+        "project.add",
+        { path: projectDir },
+      );
+      const { thread } = await callEngine<{ thread: { id: string } }>(
+        engineUrl,
+        token,
+        "thread.create",
+        {
+          projectId: project.id,
+          agent: "claude",
+          access: "edit",
+          title: "Cart",
+        },
+      );
+      await page.goto(`/?sessions=http#/oturumlar/${thread.id}`);
+      await page.locator('[data-slot="risk-accept"]').click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+
+      const work = {
+        to: "codex",
+        title: "Cart summary",
+        task: "say Looking.\nask Bash\nsay All **12** cart tests pass.",
+      };
+      const composer = page.locator("#sessions-composer");
+      await composer.fill(
+        `say I give this to Codex.\ncall delegate ${JSON.stringify(work)}\nsay Both parts are done.`,
+      );
+      await page.locator('[data-slot="composer-send"]').click();
+
+      // The parent waits; its line says for what, and the sub-session stands with those that wait.
+      const line = page.locator('[data-slot="delegation"]');
+      await expect(line.locator('[data-slot="delegation-title"]')).toHaveText(
+        "Cart summary",
+        { timeout: 15_000 },
+      );
+      const state = line.locator('[data-slot="delegation-state"]');
+      await expect(state).toHaveText("needs approval", { timeout: 15_000 });
+      const row = page.locator('[data-slot="thread-row"]', {
+        hasText: "Cart summary",
+      });
+      await expect(row).toHaveCount(1);
+      await shot("engine-waits");
+
+      await line.locator('[data-slot="delegation-open"]').click();
+      const header = page.locator('[data-slot="thread-header"]');
+      await expect(header.locator("h2")).toHaveText("Cart summary");
+      const allow = page.locator(
+        '[data-slot="approval-bar-card"] [data-slot="approval-option"][data-choice="allow-once"][data-armed="true"]',
+      );
+      await expect(allow).toBeVisible({ timeout: 15_000 });
+      await shot("engine-sub");
+      await allow.click();
+      await expect(
+        page.locator('[data-slot="assistant-message"]').last(),
+      ).toContainText("All 12 cart tests pass.", { timeout: 15_000 });
+
+      // Back in the parent: the work is done, its answer is the agent's, who went on with it.
+      await header.locator('[data-slot="thread-parent"]').click();
+      await expect(header.locator("h2")).toHaveText("Cart");
+      await expect(state).toHaveText("done", { timeout: 15_000 });
+      await expect(line.locator('[data-slot="delegation-words"]')).toHaveText(
+        "All 12 cart tests pass.",
+      );
+      const said = page.locator('[data-slot="assistant-message"]');
+      await expect(said.last()).toContainText("Both parts are done.", {
+        timeout: 15_000,
+      });
+      await expect(said.nth(1)).toContainText('"status":"finished"');
+      // It stands under its parent, and is no news of its own.
+      await expect(
+        page.locator('[data-slot="sub-sessions"] [data-slot="thread-row"]'),
+      ).toHaveText(/Cart summary/);
+      await expect(page.locator('[data-slot="step-row"]')).toHaveCount(0);
+      await shot("engine-done");
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
 });
 
 /** Makes `folder` a git repository on the branch `fix/header`, with a file edited and one new. */

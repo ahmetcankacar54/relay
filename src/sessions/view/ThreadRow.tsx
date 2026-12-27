@@ -1,4 +1,4 @@
-import type { KeyboardEvent, MouseEvent } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import type { Thread } from "../../../shared/sessions";
 import { ProviderLogo } from "@/components/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
@@ -6,10 +6,12 @@ import type { T } from "@/data/i18n";
 import { cn } from "@/lib/utils";
 import { ThreadStateMark } from "./StateMark";
 
-/** One thread in the list: its agent, title, archived tag and its state, in a word where it has one. */
+/** One thread in the list: its agent, title, archived tag and its state, in a word where it has one,
+ * with its sub-sessions under it. */
 export function ThreadRow({
   thread,
   projectName,
+  parentTitle,
   indented,
   roomy,
   openThreadId,
@@ -22,10 +24,13 @@ export function ThreadRow({
   onOpen,
   onContextMenu,
   onKeyDown,
+  children,
 }: {
   thread: Thread;
   /** Where the row stands outside its project: said with its title. */
   projectName?: string;
+  /** The session that gave it its work, where the row does not stand under that one. */
+  parentTitle?: string;
   /** Under its project's line. */
   indented: boolean;
   /** As tall as a finger. */
@@ -40,6 +45,8 @@ export function ThreadRow({
   onOpen: (thread: Thread) => void;
   onContextMenu: (event: MouseEvent<HTMLAnchorElement>) => void;
   onKeyDown: (event: KeyboardEvent<HTMLAnchorElement>, thread: Thread) => void;
+  /** The rows of its sub-sessions listed now, if any. */
+  children?: ReactNode;
 }) {
   const selected = thread.id === openThreadId;
   return (
@@ -67,7 +74,7 @@ export function ThreadRow({
         <ProviderLogo provider={thread.agent} size={roomy ? "lg" : "md"} />
         <span
           data-slot="thread-row-title"
-          title={[thread.title || untitled, projectName]
+          title={[thread.title || untitled, parentTitle, projectName]
             .filter(Boolean)
             .join(" · ")}
           className={cn(
@@ -90,6 +97,21 @@ export function ThreadRow({
           t={t}
         />
       </a>
+      {children && (
+        // Along a line that runs down from the middle of the logo above.
+        <ul
+          aria-label={t("sessions.sub.list", {
+            title: thread.title || untitled,
+          })}
+          data-slot="sub-sessions"
+          className={cn(
+            "border-l border-border",
+            indented ? "ml-[31px]" : "ml-[15px]",
+          )}
+        >
+          {children}
+        </ul>
+      )}
     </li>
   );
 }

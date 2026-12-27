@@ -112,7 +112,7 @@ const checkedIn = (html: string) => (id: string) =>
     ?.slice(1)
     .find(Boolean);
 
-test("Settings has a Sessions section: the default access with what it does, the working copies' folder, keeping the Mac awake, and which events notify in one line", async () => {
+test("Settings has a Sessions section: the default access with what it does, agents that give each other work, the working copies' folder, keeping the Mac awake, and which events notify in one line", async () => {
   const { Settings } = await loadViews();
   const section = (tab: "oturumlar" | "genel", settings = DEFAULT_SETTINGS) =>
     renderToStaticMarkup(
@@ -131,13 +131,15 @@ test("Settings has a Sessions section: the default access with what it does, the
     />Codex<\/dt><dd>Edits and runs commands inside the project and temporary folders; asks before reaching outside\./,
     />Antigravity<\/dt><dd>Edits files without asking; asks before commands, which start in its sandbox\./,
     /A project you already used keeps the access you chose there\./,
-    />Folder for working copies</,
+    // Right after what the default access does.
+    /data-slot="default-access-notes"[\s\S]*>Agents can give each other work<[\s\S]*with no more access than the session has\.[\s\S]*>Folder for working copies</,
     />Keep this Mac awake while an agent works<[\s\S]*The display may still sleep\./,
     // Which events notify has its home with the other notifications: one line here, and the way there.
     />Notifications<[\s\S]*data-slot="sessions-notifying">Approvals, Questions,? and Failed turns<[\s\S]*href="#\/ayarlar\/bildirimler"/,
   ])
     assert.match(group, re);
   assert.equal(checkedIn(group)("sessions-keep-awake"), "true");
+  assert.equal(checkedIn(group)("sessions-delegation"), "true");
   assert.doesNotMatch(group, /sessions-notify-|sessions-notification-titles/);
   // Where each CLI is has its home in Advanced only.
   assert.doesNotMatch(group, /Codex CLI|Antigravity CLI|Choose file/);
@@ -280,6 +282,8 @@ test("each control of the Sessions groups writes its setting and keeps the other
       notify: { approval: true, answer: false, failure: true, finished: true },
       notificationTitles: false,
       keepAwake: false,
+      // Never chosen in this store: on, and carried so.
+      delegation: true,
     };
     // Every switch sends the whole group (a patch of `sessions` replaces it), never a CLI path.
     for (const [id, expected] of [
@@ -301,6 +305,7 @@ test("each control of the Sessions groups writes its setting and keeps the other
       ],
       ["sessions-notification-titles", { ...stored, notificationTitles: true }],
       ["sessions-keep-awake", { ...stored, keepAwake: true }],
+      ["sessions-delegation", { ...stored, delegation: false }],
     ] as const) {
       updates.length = 0;
       await act(async () => env.dispatch(byId(id), "click", { detail: 1 }));
@@ -324,6 +329,7 @@ test("the default access select lists the four modes, never Full access, and a c
     notify: { approval: true, answer: false, failure: true, finished: true },
     notificationTitles: true,
     keepAwake: false,
+    delegation: true,
     cliPaths: { codex: "/opt/codex/bin/codex" },
   };
   assert.deepEqual(sessionsPatch(stored, { defaultAccess: "auto" }), {
@@ -331,18 +337,28 @@ test("the default access select lists the four modes, never Full access, and a c
     notify: stored.notify,
     notificationTitles: true,
     keepAwake: false,
+    delegation: true,
   });
   assert.deepEqual(sessionsPatch(stored, { keepAwake: true }), {
     defaultAccess: "read",
     notify: stored.notify,
     notificationTitles: true,
     keepAwake: true,
+    delegation: true,
+  });
+  assert.deepEqual(sessionsPatch(stored, { delegation: false }), {
+    defaultAccess: "read",
+    notify: stored.notify,
+    notificationTitles: true,
+    keepAwake: false,
+    delegation: false,
   });
   assert.deepEqual(sessionsPatch(stored, { notificationTitles: false }), {
     defaultAccess: "read",
     notify: stored.notify,
     notificationTitles: false,
     keepAwake: false,
+    delegation: true,
   });
 });
 

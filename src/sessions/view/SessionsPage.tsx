@@ -218,12 +218,25 @@ function SessionsLayout({
     if (listOrder.includes(openThreadId)) return;
     const at = before.indexOf(openThreadId);
     if (at < 0) return;
+    // The session it stands under and its sub-sessions go with it, each a moment after another.
+    const { parentId } = openThread.thread;
+    const stays = new Set(
+      threads
+        .filter(
+          (t) =>
+            t.id !== parentId &&
+            t.parentId !== openThreadId &&
+            (parentId === undefined || t.parentId !== parentId),
+        )
+        .map((t) => t.id),
+    );
+    const isNext = (id: string) => stays.has(id) && listOrder.includes(id);
     const next =
-      before.slice(at + 1).find((id) => listOrder.includes(id)) ??
-      [...before.slice(0, at)].reverse().find((id) => listOrder.includes(id));
+      before.slice(at + 1).find(isNext) ??
+      [...before.slice(0, at)].reverse().find(isNext);
     if (next) void store.openThread(next);
     else store.closeThread();
-  }, [listOrder, openThreadId, openThread, includeArchived, store]);
+  }, [listOrder, threads, openThreadId, openThread, includeArchived, store]);
 
   // ⌘N (and the palette's New session): a new session, with the composer focused.
   const startNewSession = () => {

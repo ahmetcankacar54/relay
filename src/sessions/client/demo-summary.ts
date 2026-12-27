@@ -3,7 +3,7 @@ import type {
   SessionsSummary,
   SessionsSummaryRow,
 } from "../../../shared/types";
-import { threadSortPriority } from "../lib/threads";
+import { threadSortPriority, waitsForOwner } from "../lib/threads";
 import type { Batch } from "./types";
 
 /** The panel lists at most this many sessions; the rest are counted in `more`. */
@@ -18,15 +18,18 @@ const listed = (thread: Thread): thread is Listed =>
 
 /**
  * The browser preview's sessions summary, read from the demo engine as the app reads its own
- * (crates/relay-app services/session_summary.rs): archived threads left out, waiting and failed
- * ones listed in the Sessions list's order.
+ * (crates/relay-app services/session_summary.rs): archived threads left out, and sub-sessions that
+ * do not wait for the owner (their session has their answer); waiting and failed ones listed in the
+ * Sessions list's order.
  */
 export function demoSessionsSummary(
   projects: readonly Project[],
   threads: readonly Thread[],
 ): SessionsSummary {
   const names = new Map(projects.map((project) => [project.id, project.name]));
-  const shown = threads.filter((thread) => !thread.archived);
+  const shown = threads.filter(
+    (thread) => !thread.archived && (!thread.parentId || waitsForOwner(thread)),
+  );
   const count = (pick: (thread: Thread) => boolean) =>
     shown.filter(pick).length;
   const rows = shown.filter(listed).sort((a, b) => {

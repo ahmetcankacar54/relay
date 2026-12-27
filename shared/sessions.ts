@@ -77,6 +77,9 @@ export interface Thread {
   /** The last restore of its working copy, while it can be undone (until its next turn starts)
    * (R4g). Absent when there is nothing to undo. Devices receive it too, and never act on it. */
   restore?: ThreadRestore;
+  /** The thread whose agent gave this one its work: it is a sub-session of that one, shown under
+   * it, and is kept from phones, archived and removed with it. */
+  parentId?: string;
 }
 
 /** A thread's last restore of its working copy (R4g). */
@@ -336,6 +339,27 @@ export type ItemKind =
       steps: number;
       files: string[];
       usage?: TurnUsage;
+    }
+  | {
+      /** Work the thread's agent gave to another agent, which does it in a sub-session. In
+       * progress until that sub-session's turn ends, also past the end of the turn it was given
+       * in; it ends as that turn did. */
+      type: "delegation";
+      /** The sub-session. */
+      childId: string;
+      agent: Agent;
+      /** What the work is called. */
+      title: string;
+      /** The brief, as the agent wrote it. */
+      task: string;
+      /** The sub-session had worked before and goes on with this. */
+      continued: boolean;
+      model?: string;
+      effort?: string;
+      /** The sub-session's last message; for a failed item, why it did not finish. */
+      answer?: string;
+      /** `task` or `answer` was cut. */
+      truncated: boolean;
     };
 
 export interface ItemBase {

@@ -108,14 +108,17 @@ export const PROJECT_FIRST = 5;
 
 export interface ListedProject {
   project: Project;
-  /** Its sessions that are not listed above it, in order. */
+  /** Its sessions that are not listed above it, in order; those that stand under another one
+   * (`ArrangedList.subs`) are not among them. */
   threads: Thread[];
   /** Some of its sessions are listed above: they wait for the owner, or are pinned. */
   elsewhere: boolean;
   closed: boolean;
-  /** The sessions listed now; the open one is always among them. */
+  /** The sessions listed now; the open one, or the one it stands under, is always among them. */
   shown: Thread[];
   hidden: Thread[];
+  /** What says most about the hidden ones. */
+  mark: HiddenMark | undefined;
   /** It has more than it shows at first: it can show more, and then less. */
   folds: boolean;
 }
@@ -140,6 +143,9 @@ export interface ArrangedList {
   waiting: Thread[];
   pinned: Thread[];
   groups: ListedProject[];
+  /** The sub-sessions listed under a session, by its id, in the order they were made in. Only
+   * while it or one of them is open, or one of them is at work or waits. */
+  subs: ReadonlyMap<string, Thread[]>;
   /** Every session of the list in its order, those a closed or folded project hides too. */
   orderedIds: string[];
   /** The sessions listed now, in the order they stand in. */
@@ -148,10 +154,37 @@ export interface ArrangedList {
   matches: number;
 }
 
+/** `threads`, each with the sub-sessions listed under it. */
+export function withSubs(
+  threads: readonly Thread[],
+  subs: ReadonlyMap<string, readonly Thread[]>,
+): Thread[] {
+  return threads.flatMap((thread) => [thread, ...(subs.get(thread.id) ?? [])]);
+}
+
+/** The sub-sessions of every session among `threads`, by its id, in the order they were made in. */
+function subsByParent(threads: readonly Thread[]): Map<string, Thread[]> {
+  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const parentOf = (thread: Thread) =>
+    thread.parentId === undefined ? undefined : byId.get(thread.parentId);
+  const subs = new Map<string, Thread[]>();
+  for (const thread of threads) {
+    const parent = parentOf(thread);
+    // Nothing stands under a sub-session: a session given by one is listed as any other.
+    if (!parent || parentOf(parent)) continue;
+    subs.set(parent.id, [...(subs.get(parent.id) ?? []), thread]);
+  }
+  for (const own of subs.values()) {
+    own.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
+  return subs;
+}
+
 /**
  * The list: what waits for the owner, the pinned sessions, then each project with its own. A
- * session is listed once. Words and a filter show every match, whatever is closed or folded, and
- * leave out the projects with none.
+ * session is listed once: a sub-session under the session that gave it its work, or with those that
+ * wait. Words and a filter show every match, whatever is closed or folded, each as a line of its
+ * own, and leave out the projects with none.
  */
 export function arrangeList({
   projects,
@@ -166,9 +199,33 @@ export function arrangeList({
   const narrowed = query.trim().length > 0 || isFiltering(filter);
   const found = filterThreads(threads, query, untitled);
   const waiting = sortThreads(found.filter(waitsForOwner));
+  // Every sub-session of a listed session; a narrowed list is flat.
+  const family = narrowed ? new Map<string, Thread[]>() : subsByParent(threads);
+  const nested = new Set([...family.values()].flat());
   const rest = found.filter(
-    (thread) => !waitsForOwner(thread) && matchesFilter(thread, filter),
+    (thread) =>
+      !waitsForOwner(thread) &&
+      !nested.has(thread) &&
+      matchesFilter(thread, filter),
   );
+  /** Those that stand under their session, listed now or not: one that waits stands above. */
+  const under = new Map<string, Thread[]>();
+  const subs = new Map<string, Thread[]>();
+  const holdsOpen = (thread: Thread) =>
+    thread.id === openThreadId ||
+    (family.get(thread.id) ?? []).some((sub) => sub.id === openThreadId);
+  for (const thread of threads) {
+    const own = family.get(thread.id);
+    if (!own) continue;
+    const quiet = own.filter((sub) => !waitsForOwner(sub));
+    under.set(thread.id, quiet);
+    if (
+      quiet.length > 0 &&
+      (holdsOpen(thread) || own.some((sub) => isActiveThreadState(sub.state)))
+    ) {
+      subs.set(thread.id, quiet);
+    }
+  }
   const pinned = sortThreads(rest.filter((thread) => thread.pinned));
 
   const groups: ListedProject[] = [];
@@ -188,8 +245,8 @@ export function arrangeList({
         ? own.slice(0, PROJECT_FIRST)
         : own;
     const listed = new Set(first);
-    const isShown = (thread: Thread) =>
-      listed.has(thread) || thread.id === openThreadId;
+    const isShown = (thread: Thread) => listed.has(thread) || holdsOpen(thread);
+    const hidden = own.filter((thread) => !isShown(thread));
     groups.push({
       project,
       threads: own,
@@ -198,33 +255,35 @@ export function arrangeList({
       ),
       closed: isClosed,
       shown: own.filter(isShown),
-      hidden: own.filter((thread) => !isShown(thread)),
+      hidden,
+      mark: hiddenMark(withSubs(hidden, subs)),
       folds,
     });
   }
 
   const above = [...waiting, ...pinned];
-  const idsWith = (key: "threads" | "shown") =>
-    [...above, ...groups.flatMap((group) => group[key])].map(
+  const idsWith = (key: "threads" | "shown", below: typeof subs) =>
+    withSubs([...above, ...groups.flatMap((group) => group[key])], below).map(
       (thread) => thread.id,
     );
   return {
     waiting,
     pinned,
     groups,
-    orderedIds: idsWith("threads"),
-    visibleIds: idsWith("shown"),
+    subs,
+    orderedIds: idsWith("threads", under),
+    visibleIds: idsWith("shown", subs),
     matches: isFiltering(filter) ? rest.length : waiting.length + rest.length,
   };
 }
+
+export type HiddenMark = "failed" | "unread" | "working";
 
 /**
  * The mark that says most about sessions a closed or folded project hides: a failure the owner has
  * not seen, then one unread, then one at work. (None of them waits: those stand first.)
  */
-export function hiddenMark(
-  threads: readonly Thread[],
-): "failed" | "unread" | "working" | undefined {
+export function hiddenMark(threads: readonly Thread[]): HiddenMark | undefined {
   const unread = threads.filter((thread) => thread.unread);
   if (unread.some((thread) => thread.state === "failed")) return "failed";
   if (unread.length > 0) return "unread";

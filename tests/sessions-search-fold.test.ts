@@ -4,7 +4,7 @@ import type { Envelope, Model, Project, Thread } from "../shared/sessions";
 import type { SessionsClient } from "../src/sessions/client/types";
 import { filterModels } from "../src/sessions/lib/pickers";
 import { foldForSearch, searchMatches } from "../src/sessions/lib/search-fold";
-import { snippetParts } from "../src/sessions/lib/snippet";
+import { plainWords, snippetParts } from "../src/sessions/lib/snippet";
 import { arrangeList, filterThreads } from "../src/sessions/lib/threads";
 import {
   createSearchController,
@@ -141,4 +141,22 @@ test("shown results are asked for again when a title that now holds the words fo
   search.observe(upsert("İstanbul gezisi"));
   await fire();
   assert.deepEqual(asked, ["istanbul", "istanbul"]);
+});
+
+test("a text's first words are shown without its Markdown marks, and names with stars and lines stay whole", () => {
+  for (const [markdown, words] of [
+    [
+      "## Done\n\n- **Merged** the `CartSummary.tsx` box\n- [x] ran _tests_, see [notes](https://a.b/c)",
+      "Done Merged the CartSummary.tsx box ran tests, see notes",
+    ],
+    ["src/**/*.ts, a_b_c and 2 * 3 * 4", "src/**/*.ts, a_b_c and 2 * 3 * 4"],
+    ["*really* ~~no~~ __bold__ `**kept**`", "really no bold **kept**"],
+    ["**bold with `code` in** it", "bold with code in it"],
+    ["```ts\nconst a = 1;\n```\nThen done.", "const a = 1; Then done."],
+    ["| a | b |\n| --- | :-: |\n| 1 | 2 |\n\nls | wc", "a b 1 2 ls | wc"],
+    ["1. one\n2) two\n> quote\n---\nend", "one two quote end"],
+    ["  \n", ""],
+  ] as const) {
+    assert.equal(plainWords(markdown), words);
+  }
 });

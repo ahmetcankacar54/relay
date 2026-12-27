@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { engineText } from "../lib/engine-text";
 import { ChangesButton, useThreadSummary } from "./ChangesButton";
 import { WorktreeChip, worktreeFolderText } from "./WorktreeParts";
+import { useKnownThread } from "./useKnownThread";
 import { TITLE_MAX_CHARS, type RenameInPlace } from "./useRenameInPlace";
 
 export interface ThreadHeaderProps {
@@ -24,6 +25,8 @@ export interface ThreadHeaderProps {
   isNarrow: boolean;
   /** The title as a field while it is being renamed. */
   rename: RenameInPlace;
+  /** Opens the session that gave this one its work. */
+  onOpenParent: (threadId: string) => void;
   onTogglePin: () => void;
   onToggleArchive: () => void;
   onMarkUnread: () => void;
@@ -105,23 +108,54 @@ export function BackgroundCommands({
  * nothing before the branch is at its least. */
 const BRANCH_CLASS = "min-w-14 shrink-[9999] truncate";
 
+/** The way back from a sub-session to the session that gave it its work: of a line too long for its
+ * room, the first to give way. As tall as a finger on a phone, without a taller line. */
+function ParentLink({ title, onOpen }: { title: string; onOpen: () => void }) {
+  const { t } = useI18n();
+  return (
+    <button
+      type="button"
+      data-slot="thread-parent"
+      data-tauri-drag-region="false"
+      aria-label={t("sessions.sub.back", { title })}
+      title={title}
+      onClick={onOpen}
+      className="-my-4 flex max-w-60 min-w-8 shrink-[99999999] items-center gap-1 rounded-sm outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+    >
+      <span aria-hidden="true">‹</span>
+      <span className="min-w-0 truncate">{title}</span>
+    </button>
+  );
+}
+
 /**
- * Where the thread works, beside its title (under it where the header is narrow): the project, its
- * folder in the tooltip, and the branch checked out there or the thread's own working copy. The
- * agent and the account are the composer's to say.
+ * Where the thread works, beside its title (under it where the header is narrow): the session that
+ * gave it its work, if one did, then the project, its folder in the tooltip, and the branch checked
+ * out there or the thread's own working copy. The agent and the account are the composer's to say.
  */
 function ThreadPlace({
   thread,
   project,
   homeDir,
+  onOpenParent,
 }: {
   thread: Thread;
   project?: Project;
   homeDir?: string;
+  onOpenParent: (threadId: string) => void;
 }) {
   const { t } = useI18n();
   const branch = useThreadSummary(thread)?.branch;
+  const parent = useKnownThread(thread.parentId);
   const parts: ReactNode[] = [];
+  if (parent) {
+    parts.push(
+      <ParentLink
+        title={parent.title || t("sessions.untitled")}
+        onOpen={() => onOpenParent(parent.id)}
+      />,
+    );
+  }
   if (project) {
     parts.push(
       <span
@@ -181,6 +215,7 @@ export function ThreadHeader({
   listButton,
   isNarrow,
   rename,
+  onOpenParent,
   onTogglePin,
   onToggleArchive,
   onMarkUnread,
@@ -269,7 +304,12 @@ export function ThreadHeader({
               {engineText(renameError, t, language)}
             </p>
           ) : (
-            <ThreadPlace thread={thread} project={project} homeDir={homeDir} />
+            <ThreadPlace
+              thread={thread}
+              project={project}
+              homeDir={homeDir}
+              onOpenParent={onOpenParent}
+            />
           )}
         </div>
       </div>
@@ -316,19 +356,24 @@ export function ThreadHeader({
             >
               {t("sessions.rename")}
             </DropdownMenuItem>
-            <DropdownMenuItem className={row} onSelect={onTogglePin}>
-              {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
-            </DropdownMenuItem>
+            {!thread.parentId && (
+              <DropdownMenuItem className={row} onSelect={onTogglePin}>
+                {thread.pinned ? t("sessions.unpin") : t("sessions.pin")}
+              </DropdownMenuItem>
+            )}
             {!thread.unread && (
               <DropdownMenuItem className={row} onSelect={onMarkUnread}>
                 {t("sessions.markUnread")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem className={row} onSelect={onToggleArchive}>
-              {thread.archived
-                ? t("sessions.unarchive")
-                : t("sessions.archive")}
-            </DropdownMenuItem>
+            {/* A sub-session goes with the session that gave it its work. */}
+            {!thread.parentId && (
+              <DropdownMenuItem className={row} onSelect={onToggleArchive}>
+                {thread.archived
+                  ? t("sessions.unarchive")
+                  : t("sessions.archive")}
+              </DropdownMenuItem>
+            )}
             {onTogglePhones && (
               <DropdownMenuItem
                 data-slot="thread-phones"

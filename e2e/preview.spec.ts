@@ -4044,6 +4044,10 @@ for (const viewport of SIZES) {
     await expect(notes).toContainText(
       "Asks before every command and edit, reading included.",
     );
+    const delegation = page.locator("#sessions-delegation");
+    await expect(delegation).toHaveAttribute("aria-checked", "true");
+    await delegation.click();
+    await expect(delegation).toHaveAttribute("aria-checked", "false");
     // A switch keeps the choice made in the select, here and where the notifications are.
     await page.locator("#sessions-keep-awake").click();
     await expect(page.locator("#sessions-keep-awake")).toHaveAttribute(
@@ -4051,6 +4055,7 @@ for (const viewport of SIZES) {
       "false",
     );
     await expect(select).toHaveText("Ask first");
+    await expect(delegation).toHaveAttribute("aria-checked", "false");
     await group.getByRole("link", { name: "Notifications" }).click();
     expect(new URL(page.url()).hash).toBe("#/ayarlar/bildirimler");
     const events = page.locator(
@@ -4660,6 +4665,34 @@ test.describe("phone page", () => {
     await expectPhoneSurface(page, root, "a scheduled continuation");
   });
 
+  test("phone page: a session that gave work and its sub-session fit a finger, pass axe and are cut nowhere", async ({
+    page,
+  }, testInfo) => {
+    await openPhone(page);
+    const root = page.locator('[data-slot="phone-root"]');
+    const drawer = page.locator(
+      '[data-slot="sheet-content"][data-side="left"]',
+    );
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+    await drawer.getByRole("link", { name: /Simplify the cart page/ }).click();
+    await expect(drawer).toHaveCount(0);
+    const open = page.locator('[data-slot="delegation-open"]');
+    await expect(open).toHaveCount(3);
+    await shoot(page, testInfo, "phone-delegating.png");
+    await expectPhoneSurface(page, root, "a session that gave work");
+    await page.getByRole("button", { name: "Open sessions list" }).click();
+    await expect(drawer.locator('[data-slot="sub-sessions"] a')).toHaveCount(2);
+    await expectPhoneSurface(page, drawer, "the list with sub-sessions");
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    await open.last().click();
+    await expect(
+      page.getByRole("button", { name: /^Back to the session that gave/ }),
+    ).toBeVisible();
+    await shoot(page, testInfo, "phone-sub-session.png");
+    await expectPhoneSurface(page, root, "a sub-session");
+  });
+
   test("phone page: a session row's menu, opened with a long press, keeps the page's type and fits a finger", async ({
     page,
   }) => {
@@ -5161,7 +5194,7 @@ for (const [width, onOneLine] of [
       return parts.map((part) => part.cut);
     };
     // A folder that is no repository: its name alone.
-    await openThread(page, /Summarize release notes/);
+    await openThread(page, /Match the login page/);
     await expect(place).toHaveText("storefront");
     expect(await cuts()).toEqual([false]);
     // Its `HEAD` is on no branch.
@@ -5185,6 +5218,70 @@ for (const [width, onOneLine] of [
     expect((await cuts())[0], "the project's name").toBe(false);
     expect((await measure()).parts[1].width).toBeGreaterThanOrEqual(56);
     expect(await pageScrollsSideways(page)).toBe(false);
+  });
+}
+
+for (const width of [1280, 720, 390]) {
+  test(`sessions sub-sessions: the lines of work given to others fit, their session opens and leads back past a very long title, and axe finds nothing at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "#/oturumlar", "Sessions");
+    await openThread(page, /Simplify the cart page/);
+    const column = page.locator('[data-slot="thread-column"]');
+    const header = page.locator('[data-slot="thread-header"]');
+    // The session is renamed to as long a title as fits none of these widths.
+    await header.getByRole("button", { name: "Session actions" }).click();
+    await page.getByRole("menuitem", { name: "Rename" }).click();
+    const field = page.locator('[data-slot="rename-field"]');
+    await field.fill(`Simplify the cart page ${"and the rest ".repeat(8)}`);
+    await field.press("Enter");
+    await expect(field).toHaveCount(0);
+
+    const lines = page.locator('[data-slot="delegation"]');
+    await expect(lines).toHaveCount(3);
+    for (const line of await lines.all()) {
+      const [title, facts, button] = await Promise.all(
+        ["delegation-title", "delegation-facts", "delegation-open"].map(
+          (slot) => settledBox(line.locator(`[data-slot="${slot}"]`)),
+        ),
+      );
+      const middle = (box: { y: number; height: number }) =>
+        box.y + box.height / 2;
+      expect(Math.abs(middle(title!) - middle(button!))).toBeLessThan(2);
+      if (width === 1280)
+        expect(Math.abs(middle(title!) - middle(facts!))).toBeLessThan(2);
+      else expect(facts!.y).toBeGreaterThanOrEqual(title!.y + title!.height);
+    }
+    await expectNothingCut(column, "a session that gave work");
+    expect(await pageScrollsSideways(page)).toBe(false);
+    const serious = await seriousViolations(page);
+    expect(serious, JSON.stringify(serious, null, 2)).toEqual([]);
+
+    // By keyboard: the focus goes on to the message box with the session it opens.
+    await lines.first().locator('[data-slot="delegation-open"]').focus();
+    await page.keyboard.press("Enter");
+    await expect(header.getByRole("heading")).toHaveText("Implementation");
+    const textarea = page.locator('[data-slot="composer"] textarea');
+    if (width >= 720) await expect(textarea).toBeFocused();
+    const back = header.locator('[data-slot="thread-parent"]');
+    const widths = await header
+      .locator('[data-slot="thread-place"] > :not([aria-hidden])')
+      .evaluateAll((parts) =>
+        parts.map((part) => {
+          const words = part.lastElementChild ?? part;
+          return {
+            width: part.clientWidth,
+            cut: words.scrollWidth > words.clientWidth,
+          };
+        }),
+      );
+    expect(widths[0].cut, "the way back gives way first").toBe(true);
+    expect(widths[0].width).toBeGreaterThanOrEqual(32);
+    expect(widths[1].cut, "the project's name").toBe(false);
+    await expectNothingCut(header, "a sub-session's header");
+    await back.click();
+    await expect(header.getByRole("heading")).toHaveText(/^Simplify the cart/);
   });
 }
 

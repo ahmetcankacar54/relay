@@ -211,3 +211,157 @@ test("closed projects are remembered; what is stored and cannot be read closes n
     assert.deepEqual([...loadClosedProjects(storage)], []);
   }
 });
+
+/** A parent with two sub-sessions, between two other sessions. */
+const family = (
+  more: Partial<Record<"p" | "a" | "b", Partial<Thread>>> = {},
+) => [
+  thread("before", "relay"),
+  thread("p", "relay", more.p),
+  // Newer than the rest and given first by time: they keep the order they were made in.
+  thread("b", "relay", {
+    parentId: "p",
+    createdAt: 20,
+    updatedAt: 9_000,
+    ...more.b,
+  }),
+  thread("a", "relay", { parentId: "p", createdAt: 10, ...more.a }),
+  thread("after", "relay"),
+];
+const under = (list: ReturnType<typeof arrange>) =>
+  Object.fromEntries([...list.subs].map(([id, subs]) => [id, ids(subs)]));
+
+test("sub-sessions stand under their session, in the order they were made, only while one of them or it is open, at work or waiting", () => {
+  const projects = [project("relay")];
+  const quiet = arrange({ projects, threads: family() });
+  assert.deepEqual(ids(quiet.groups[0].threads), ["before", "p", "after"]);
+  assert.deepEqual(under(quiet), {}, "the session's row stands alone");
+  assert.deepEqual(quiet.visibleIds, ["before", "p", "after"]);
+  // The palette finds them all the same.
+  assert.deepEqual(quiet.orderedIds, ["before", "p", "a", "b", "after"]);
+
+  for (const openThreadId of ["p", "a", "b"]) {
+    const open = arrange({ projects, threads: family(), openThreadId });
+    assert.deepEqual(under(open), { p: ["a", "b"] }, openThreadId);
+    assert.deepEqual(open.visibleIds, ["before", "p", "a", "b", "after"]);
+  }
+  assert.deepEqual(
+    under(arrange({ projects, threads: family(), openThreadId: "after" })),
+    {},
+  );
+  for (const state of ["running", "queued"] as const) {
+    const works = arrange({ projects, threads: family({ b: { state } }) });
+    assert.deepEqual(under(works), { p: ["a", "b"] }, state);
+  }
+  const failed = arrange({
+    projects,
+    threads: family({ b: { state: "failed" } }),
+  });
+  assert.deepEqual(under(failed), {});
+
+  const equal = family({ a: { createdAt: 5 }, b: { createdAt: 5 } });
+  assert.deepEqual(
+    under(arrange({ projects, threads: equal, openThreadId: "p" })),
+    { p: ["a", "b"] },
+    "made at the same time: by id",
+  );
+});
+
+test("a sub-session that waits stands with the others that wait, and its siblings under their session, wherever that is", () => {
+  const projects = [project("relay")];
+  const asks = family({ a: { state: "waiting-approval" } });
+  const list = arrange({ projects, threads: asks, openThreadId: "a" });
+  assert.deepEqual(ids(list.waiting), ["a"]);
+  assert.deepEqual(under(list), { p: ["b"] });
+  assert.deepEqual(list.visibleIds, ["a", "before", "p", "b", "after"]);
+  assert.deepEqual(list.orderedIds, list.visibleIds);
+
+  const pinned = arrange({
+    projects,
+    threads: family({ p: { pinned: true }, a: { state: "running" } }),
+  });
+  assert.deepEqual(ids(pinned.pinned), ["p"]);
+  assert.deepEqual(under(pinned), { p: ["a", "b"] });
+  assert.deepEqual(pinned.visibleIds, ["p", "a", "b", "before", "after"]);
+
+  const both = arrange({
+    projects,
+    threads: family({
+      p: { state: "waiting-input" },
+      a: { state: "waiting-approval" },
+    }),
+  });
+  assert.deepEqual(both.visibleIds, ["p", "b", "a", "before", "after"]);
+});
+
+test("a project counts its sessions without their sub-sessions, and the open sub-session brings its session along", () => {
+  const projects = [project("relay")];
+  const six = [...many("relay", 5), ...family().slice(1, 4)];
+  const list = arrange({ projects, threads: six });
+  assert.equal(list.groups[0].threads.length, 6);
+  assert.equal(list.groups[0].folds, false);
+
+  const eight = [...many("relay", 6), ...family().slice(1)];
+  const folded = arrange({ projects, threads: eight, openThreadId: "b" });
+  assert.deepEqual(ids(folded.groups[0].shown).slice(-2), ["relay-5", "p"]);
+  assert.deepEqual(folded.visibleIds.slice(-3), ["p", "a", "b"]);
+  const closed = arrange({
+    projects,
+    threads: eight,
+    closed: new Set(["relay"]),
+    openThreadId: "b",
+  });
+  assert.deepEqual(closed.visibleIds, ["p", "a", "b"]);
+
+  // A hidden session's sub-session at work is said by the line that hides it; one that ended is
+  // not, since opening the project would not show it either.
+  const mark = (b: Partial<Thread>) =>
+    arrange({
+      projects,
+      threads: family({ b }),
+      closed: new Set(["relay"]),
+    }).groups[0].mark;
+  assert.equal(mark({ state: "running" }), "working");
+  assert.equal(mark({ unread: true }), undefined);
+});
+
+test("a sub-session whose session is not listed is listed as any other, and words or a filter make a flat list", () => {
+  const projects = [project("relay")];
+  const alone = arrange({
+    projects,
+    threads: family().filter((t) => t.id !== "p"),
+    openThreadId: "a",
+  });
+  assert.deepEqual(alone.visibleIds, ["b", "before", "a", "after"]);
+  assert.deepEqual(under(alone), {});
+
+  const found = arrange({
+    projects,
+    threads: family({ a: { title: "find me" }, p: { title: "find it" } }),
+    query: "find",
+    openThreadId: "p",
+  });
+  assert.deepEqual(found.visibleIds, ["p", "a"]);
+  assert.deepEqual(under(found), {});
+  const codex = arrange({
+    projects,
+    threads: family({ b: { agent: "codex" } }),
+    filter: { agent: "codex" },
+  });
+  assert.deepEqual(codex.visibleIds, ["b"]);
+  assert.equal(codex.matches, 1);
+
+  // Nothing stands under a sub-session, and no session is lost, whatever the engine sends.
+  const deep = [
+    thread("top", "relay"),
+    thread("mid", "relay", { parentId: "top" }),
+    thread("low", "relay", { parentId: "mid" }),
+    thread("self", "relay", { parentId: "self" }),
+  ];
+  assert.deepEqual(arrange({ projects, threads: deep }).orderedIds, [
+    "top",
+    "mid",
+    "low",
+    "self",
+  ]);
+});

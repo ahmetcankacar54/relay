@@ -486,3 +486,27 @@ test("the preview reads its summary from the demo engine as the app does", () =>
     true,
   );
 });
+
+test("a sub-session counts in the summary only while it waits for the owner", () => {
+  const sub = { parentId: "p" };
+  const got = demoSessionsSummary(
+    [],
+    [
+      thread("p", "running", 9),
+      thread("works", "running", 8, sub),
+      thread("failed", "failed", 7, sub),
+      thread("done", "idle", 6, { ...sub, unread: true }),
+      thread("asks", "waiting-approval", 5, sub),
+      thread("gone", "waiting-input", 4, { ...sub, archived: true }),
+    ],
+  );
+  assert.ok(got.available);
+  assert.deepEqual(
+    [got.waiting, got.stuck, got.unread, got.running, got.more],
+    [1, 0, 0, 1, 0],
+  );
+  assert.deepEqual(
+    got.rows.map((r) => r.threadId),
+    ["asks"],
+  );
+});
