@@ -219,7 +219,7 @@ test("an estimated day says so; the range says how much the agents wrote and the
   );
   const all = lines(view, "2026-10-13");
   assert.deepEqual(all.map((l) => l.key), ["wrote", "read", "carried", "estimated", "range-wrote", "model"]);
-  assert.equal(all[3].tr, "Bu günün bazı token’larında hesabı tahmin ettim; ≈ işaretleri ondan.");
+  assert.equal(all[3].tr, "Bu günün bazı token’larının hangi hesaba ait olduğunu tahmin ettim; ≈ işaretleri ondan.");
   assert.match(all[4].tr, /^Bu 30 günde ajanların ≈ 4\.600 sayfa yazdı; (≈ [\d,]+ .+|aşağı yukarı bir .+) kadar\.$/);
   assert.match(all[4].en, /^Over these 30 days your agents wrote ≈ 4,600 pages, /);
   assert.equal(all[5].tr, "Bu aralıkta en çok Opus 5.5 çalıştı: %64.");

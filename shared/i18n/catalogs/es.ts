@@ -1663,7 +1663,7 @@ export default {
   "pandaFacts.claudeWrotePagesAmount": "Tus agentes escribieron ≈ {pages} páginas {when, select, today {hoy} other {este día}}, {amount}.",
   "pandaFacts.crimeAndPunishment": "Crimen y castigo",
   "pandaFacts.englishWikipedia": "la Wikipedia en inglés",
-  "pandaFacts.iEstimatedThisDayFromLimit": "He estimado la cuenta de algunos tokens de este día; ≈ marca las estimaciones.",
+  "pandaFacts.iEstimatedThisDayFromLimit": "He estimado a qué cuenta pertenecen algunos tokens de este día; ≈ marca las estimaciones.",
   "pandaFacts.madonnaInAFurCoat": "La Madonna del abrigo de piel",
   "pandaFacts.nothingHereIHadALittle": "Aquí no hay nada. Yo también me eché una siestecita.",
   "pandaFacts.overTheseDaysClaudeWrote": "En estos {range} días, tus agentes escribieron ≈ {pages} páginas.",

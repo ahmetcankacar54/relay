@@ -323,6 +323,36 @@ fn relays_own_look_at_the_sign_in_tells_a_change_no_new_session_shows() {
 }
 
 #[test]
+fn a_look_counts_also_when_its_tick_ended_before_every_log_was_met() {
+    let fx = Fx::new();
+    let log = fx.session(
+        "one",
+        "2026-12-20T11:00:00.000Z",
+        Some("a"),
+        &[model("gpt-6.3-astra")],
+    );
+    // One step a tick: the first only meets the log.
+    let mut ledger = fx.ledger_with(Some(1.0));
+    assert!(!ledger.tick(&chatgpt(&fx, "b")).unwrap().complete);
+    fx.append(
+        &log,
+        &count("2026-12-20T12:00:01.000Z", [10, 0, 1], [10, 0, 1]),
+    );
+    fx.pass_time(2_000.0);
+    finish(&mut ledger, &chatgpt(&fx, "b"));
+    assert_eq!(
+        rows(&ledger),
+        [row(
+            "2026-12-20",
+            "codex:b",
+            "gpt-6.3-astra",
+            [10.0, 1.0, 0.0, 0.0],
+            1.0
+        )]
+    );
+}
+
+#[test]
 fn a_scan_in_small_steps_a_restart_and_an_archived_log_count_everything_once() {
     let fx = Fx::new();
     let mut logs = Vec::new();

@@ -259,6 +259,8 @@ pub struct AgentTokenLedger {
     kept: Kept,
     /// Antigravity's answers already counted.
     seen: SeenDays,
+    /// Looks at who is signed in that wait for the session logs a pass has yet to meet.
+    looks: VecDeque<SignedInNow>,
     /// The one Antigravity account Relay has, when it has just one.
     only_google: Option<String>,
     /// The saved ledger cannot be opened now. It is tried again at every tick, and nothing is
@@ -289,6 +291,7 @@ impl AgentTokenLedger {
                 .unwrap_or_else(|| Box::new(|| crate::clock::now_ms() as f64)),
             budget_ms: options.budget_ms.unwrap_or(200.0),
             kept: Kept::default(),
+            looks: VecDeque::new(),
             only_google: None,
             shut: false,
             must_start_over: false,
@@ -373,7 +376,8 @@ impl AgentTokenLedger {
             Some(pass) => pass,
             None => self.look(started),
         };
-        let done = self.steps(&mut pass, &tick, signed_in);
+        self.looks.push_back(signed_in.clone());
+        let done = self.steps(&mut pass, &tick);
         let complete = matches!(done, Ok(true));
         if !complete {
             self.pass = Some(pass);
@@ -455,21 +459,15 @@ impl AgentTokenLedger {
     }
 
     /// At least one step per tick, so a tiny budget still gets on. Whether the pass is done.
-    fn steps(
-        &mut self,
-        pass: &mut Pass,
-        tick: &Tick,
-        signed_in: &SignedInNow,
-    ) -> Result<bool, TokenLedgerError> {
-        let mut noticed = false;
+    fn steps(&mut self, pass: &mut Pass, tick: &Tick) -> Result<bool, TokenLedgerError> {
         loop {
             if let Some(rollout) = pass.met.pop_front() {
                 self.meet(&rollout);
-            } else if !noticed {
-                // After the logs that were opened before this look: a sighting between two others
-                // tells less when it comes last.
-                self.notice(signed_in);
-                noticed = true;
+            } else if let Some(look) = self.looks.pop_front() {
+                // After the logs that were opened before it: a sighting between two others tells
+                // less when it comes last. Every look counts, also one of a tick that ended
+                // before all logs were met.
+                self.notice(&look);
                 continue;
             } else if let Some(rollout) = pass.rollouts.front() {
                 if self.read_rollout(rollout, tick) {

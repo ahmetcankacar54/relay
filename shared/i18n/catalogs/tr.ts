@@ -1657,7 +1657,7 @@ export default {
   "pandaFacts.claudeWrotePagesAmount": "Ajanların {when, select, today {bugün} other {bu gün}} ≈ {pages} sayfa yazdı; {amount}.",
   "pandaFacts.crimeAndPunishment": "Suç ve Ceza",
   "pandaFacts.englishWikipedia": "İngilizce Vikipedi",
-  "pandaFacts.iEstimatedThisDayFromLimit": "Bu günün bazı token’larında hesabı tahmin ettim; ≈ işaretleri ondan.",
+  "pandaFacts.iEstimatedThisDayFromLimit": "Bu günün bazı token’larının hangi hesaba ait olduğunu tahmin ettim; ≈ işaretleri ondan.",
   "pandaFacts.madonnaInAFurCoat": "Kürk Mantolu Madonna",
   "pandaFacts.nothingHereIHadALittle": "Bu gün boş. Ben de biraz kestirdim.",
   "pandaFacts.overTheseDaysClaudeWrote": "Bu {range} günde ajanların ≈ {pages} sayfa yazdı.",

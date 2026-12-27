@@ -1655,7 +1655,7 @@
   "pandaFacts.claudeWrotePagesAmount": "Seus agentes escreveram ≈ {pages} páginas {when, select, today {hoje} other {neste dia}}, {amount}.",
   "pandaFacts.crimeAndPunishment": "Crime e Castigo",
   "pandaFacts.englishWikipedia": "a Wikipédia em inglês",
-  "pandaFacts.iEstimatedThisDayFromLimit": "Estimei a conta de alguns tokens deste dia; ≈ marca as estimativas.",
+  "pandaFacts.iEstimatedThisDayFromLimit": "Estimei a que conta pertencem alguns tokens deste dia; ≈ marca as estimativas.",
   "pandaFacts.madonnaInAFurCoat": "Madona de Casaco de Pele",
   "pandaFacts.nothingHereIHadALittle": "Nada aqui. Eu também tirei um cochilo.",
   "pandaFacts.overTheseDaysClaudeWrote": "Nestes {range} dias, seus agentes escreveram ≈ {pages} páginas.",

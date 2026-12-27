@@ -219,7 +219,11 @@ test("the dates under the weeks count back from today and keep clear of the star
   assert.deepEqual(dates(NOW, 90), ["2026-08-12", "2026-09-02", "2026-09-23"]);
   assert.deepEqual(weekTicks(NaN, NOW, 7, ZONE), []);
   // Half an hour into a day, two days after the clocks went forward: no date is left out.
-  assert.deepEqual(dates(Date.parse("2026-03-30T22:30:00Z"), 7, "Europe/Berlin").slice(-3), ["2026-03-28", "2026-03-29", "2026-03-30"]);
+  const spring = Date.parse("2026-03-30T22:30:00Z");
+  assert.deepEqual(dates(spring, 7, "Europe/Berlin").slice(-3), ["2026-03-28", "2026-03-29", "2026-03-30"]);
+  // And each stands at that time of its own date: 28 March 00:30 is an hour less than three days ago.
+  const [eve] = weekTicks(spring - 7 * day, spring, 7, "Europe/Berlin").slice(-3);
+  assert.equal(iso(spring - (1 - eve.at) * 7 * day), "2026-03-27T23:30:00.000Z");
 });
 
 test("an agent without a week still says when its limits were full, and one agent alone is no filter", () => {

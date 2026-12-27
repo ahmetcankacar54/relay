@@ -5,7 +5,7 @@ import { AGENT_NAMES } from "@/lib/agents";
 import { formatPercent } from "@/lib/meter";
 import { cn } from "@/lib/utils";
 import { FORMAT_LOCALE } from "../../../shared/i18n/locales";
-import { localDate } from "../../../shared/planning";
+import { localDate, wallTimeOrNext } from "../../../shared/planning";
 import { TOKEN_AGENTS } from "../../../shared/token-usage-view";
 import type {
   LimitWeek,
@@ -29,15 +29,21 @@ export function weekTicks(
   zone: string,
 ): { at: number; date: string }[] {
   const step = TICK_DAYS[range] ?? 7;
-  // Days are counted on the calendar: where the clocks changed one is not 24 hours long.
   const today = Date.parse(`${localDate(now, zone)}T00:00:00Z`);
+  const clock = new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: zone,
+  });
   const ticks = [];
   const first = from + (step * DAY_MS) / 3;
-  for (let back = step; now - back * DAY_MS > first; back += step)
-    ticks.unshift({
-      at: (now - back * DAY_MS - from) / (now - from),
-      date: new Date(today - back * DAY_MS).toISOString().slice(0, 10),
-    });
+  for (let back = step; now - back * DAY_MS > first; back += step) {
+    // The same time of day so many dates ago: where the clocks changed a day is not 24 hours long.
+    const date = new Date(today - back * DAY_MS).toISOString().slice(0, 10);
+    const time =
+      wallTimeOrNext(date, clock.format(now), zone) ?? now - back * DAY_MS;
+    ticks.unshift({ at: (time - from) / (now - from), date });
+  }
   return ticks;
 }
 

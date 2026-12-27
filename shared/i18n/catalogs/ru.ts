@@ -1664,7 +1664,7 @@ export default {
   "pandaFacts.claudeWrotePagesAmount": "Ваши агенты написали ≈ {pages} стр. {when, select, today {сегодня} other {в этот день}}, {amount}.",
   "pandaFacts.crimeAndPunishment": "«Преступление и наказание»",
   "pandaFacts.englishWikipedia": "английская Википедия",
-  "pandaFacts.iEstimatedThisDayFromLimit": "Для части токенов этого дня я оценила, чей это аккаунт; ≈ отмечает оценки.",
+  "pandaFacts.iEstimatedThisDayFromLimit": "Для части токенов этого дня я оценила, к какому аккаунту они относятся; ≈ отмечает оценки.",
   "pandaFacts.madonnaInAFurCoat": "«Мадонна в меховом манто»",
   "pandaFacts.nothingHereIHadALittle": "Здесь пусто. Я тоже немного вздремнула.",
   "pandaFacts.overTheseDaysClaudeWrote": "За эти {range} дн. ваши агенты написали ≈ {pages} стр.",

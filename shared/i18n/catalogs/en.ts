@@ -1659,7 +1659,7 @@ export const en = {
   "pandaFacts.claudeWrotePagesAmount": "Your agents wrote ≈ {pages} pages {when, select, today {today} other {this day}}, {amount}.",
   "pandaFacts.crimeAndPunishment": "Crime and Punishment",
   "pandaFacts.englishWikipedia": "English Wikipedia",
-  "pandaFacts.iEstimatedThisDayFromLimit": "I estimated whose some of this day’s tokens are; ≈ marks the estimates.",
+  "pandaFacts.iEstimatedThisDayFromLimit": "I estimated which account some of this day’s tokens belong to; ≈ marks the estimates.",
   "pandaFacts.madonnaInAFurCoat": "Madonna in a Fur Coat",
   "pandaFacts.nothingHereIHadALittle": "Nothing here. I had a little nap too.",
   "pandaFacts.overTheseDaysClaudeWrote": "Over these {range} days your agents wrote ≈ {pages} pages.",
