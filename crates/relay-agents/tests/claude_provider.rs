@@ -942,6 +942,7 @@ impl Harness {
             account: Some(Arc::new(opened)),
             native_record: None,
             agents: None,
+            runs: self.root.join("runs"),
         }
     }
 
@@ -2484,7 +2485,9 @@ fn resume_access_modes_leading_dash_text_and_refusals() {
             let srv = &cfg["mcpServers"]["relay_approval"];
             assert_eq!(srv["timeout"], json!(86_400_000));
             assert_eq!(srv["env"]["RELAY_APPROVAL_WAIT_SECS"], json!("86280"));
-            assert!(srv["env"]["RELAY_APPROVAL_DIR"].is_string());
+            // Among Relay's own files: whoever writes there answers for the owner.
+            let dir = Path::new(srv["env"]["RELAY_APPROVAL_DIR"].as_str().unwrap());
+            assert!(dir.starts_with(&req.runs), "{dir:?}");
             assert_eq!(
                 srv["env"]["RELAY_APPROVAL_HOST_PID"],
                 json!(std::process::id().to_string())
@@ -2521,7 +2524,10 @@ fn resume_access_modes_leading_dash_text_and_refusals() {
                 },
             })
         );
-        assert_eq!(after("--allowedTools"), "mcp__relay_agents");
+        assert_eq!(
+            after("--allowedTools"),
+            "mcp__relay_agents__delegate,mcp__relay_agents__delegate_result"
+        );
         assert_eq!(
             cfg["mcpServers"]["relay_approval"].is_object(),
             access == AccessMode::Edit
@@ -3340,6 +3346,7 @@ fn live_claude_read_turn() {
         })),
         native_record: None,
         agents: None,
+        runs: tmp.path().join("runs"),
     };
 
     let end = provider.run_turn(&request, &sink, &Stop::new());

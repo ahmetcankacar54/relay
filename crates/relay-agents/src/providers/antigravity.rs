@@ -1150,7 +1150,7 @@ impl Provider for AntigravityProvider {
         };
 
         // 5-9. Stream updates and handle agent requests until `session/prompt` answers.
-        let mut turn_state = TurnState::new(session_id.clone(), request.folder.clone());
+        let mut turn_state = TurnState::new(session_id.clone(), request);
         let mut cancel_deadline: Option<Instant> = None;
 
         let end_result = loop {
@@ -1891,13 +1891,16 @@ struct TurnState {
     pending_prompts: Vec<PendingPrompt>,
     last_usage: TurnUsage,
     latest_mode: Option<String>,
+    /// The session has Relay's own tool server.
+    has_own_tools: bool,
 }
 
 impl TurnState {
-    fn new(session_id: String, folder: PathBuf) -> Self {
+    fn new(session_id: String, request: &TurnRequest) -> Self {
         Self {
             session_id,
-            folder,
+            folder: request.folder.clone(),
+            has_own_tools: request.agents.is_some(),
             next_msg_seq: 0,
             next_thought_seq: 0,
             active_message: None,
@@ -2374,7 +2377,8 @@ impl TurnState {
 
         let call = &params["toolCall"];
         // Relay's own tools need no permission: what they start is held to this turn's access.
-        if mcp_tool(call).is_some_and(|(server, _)| server == crate::calls::SERVER)
+        if self.has_own_tools
+            && mcp_tool(call).is_some_and(|(server, tool)| crate::calls::is_own(server, tool))
             && let Some(allow) = options
                 .iter()
                 .find(|option| option.choice == ApprovalChoice::AllowOnce)

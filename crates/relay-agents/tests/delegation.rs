@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use relay_agents::calls;
 use relay_agents::engine::{Engine, MAX_RUNNING, MAX_RUNNING_SUBS, NewThread, Policy};
 use relay_agents::model::{
-    AccessMode, Agent, Caller, Capabilities, Item, ItemKind, ItemStatus, Model, Thread, ThreadState,
+    AccessMode, Agent, Caller, Capabilities, Item, ItemKind, ItemStatus, Model, Op, Thread,
+    ThreadState,
 };
 use relay_agents::provider::{
     AccountInfo, Accounts, OpenAccount, Provider, Sink, Stop, TurnEnd, TurnRequest,
@@ -156,7 +157,15 @@ impl World {
             .collect();
         let people = Arc::new(People::default());
         let choices = Arc::new(Choices::default());
-        let store = Store::open(&tmp.path().join("sessions"), LockBy::Cli).unwrap();
+        // Whoever of an engine before this one still works lets go of its store in a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let store = loop {
+            match Store::open(&tmp.path().join("sessions"), LockBy::Cli) {
+                Ok(store) => break store,
+                Err(error) => assert!(Instant::now() < deadline, "{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         let engine = Engine::with_policy_and_accounts(
             store,
             providers,
@@ -292,11 +301,48 @@ impl World {
             .collect()
     }
 
+    fn queued(&self, thread: &Thread) -> usize {
+        let queued = self.engine.with_store(|store| store.queued(&thread.id));
+        queued.unwrap().len()
+    }
+
+    /// Every slot of the sub-sessions is taken, until the thread this returns is stopped.
+    fn fill_the_slots(&self) -> Thread {
+        let filler = self.thread(Agent::Codex, None);
+        let more = json!({ "session": "new", "background": true });
+        let mut lines = vec![give_with("antigravity", "wait", more); MAX_RUNNING_SUBS];
+        lines.push("wait".into());
+        self.start(&filler, &lines.join("\n"));
+        self.until("the slots are taken", || {
+            let subs = self.subs(&filler);
+            let running = subs.iter().filter(|sub| sub.state == ThreadState::Running);
+            (running.count() == MAX_RUNNING_SUBS).then_some(())
+        });
+        filler
+    }
+
     fn seen_of(&self, thread: &Thread) -> Seen {
         let seen = self.seen.lock().unwrap();
         let of_it = seen.iter().rev().find(|seen| seen.thread == thread.id);
         of_it.expect("a turn of it").clone()
     }
+}
+
+/// A call as the agent's own tool server makes it, from another process: what gives it up, and
+/// its answer.
+fn call_in(
+    dir: &std::path::Path,
+    tool: &str,
+    arguments: Value,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<calls::Answer>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (dir, given_up) = (dir.to_owned(), Arc::clone(&cancel));
+    let call = calls::Call {
+        tool: tool.to_owned(),
+        arguments,
+    };
+    let answer = std::thread::spawn(move || calls::call(&dir, &call, &given_up, &|| false));
+    (cancel, answer)
 }
 
 fn give(to: &str, task: &str) -> String {
@@ -584,6 +630,11 @@ fn a_failure_is_told_and_a_sub_session_gives_no_work_on() {
     world.run(&parent, &give("antigravity", &give("codex", "say no")));
     let sub = world.subs(&parent).remove(0);
     assert!(world.seen_of(&sub).offer.is_none());
+    // Relay gave it no tools: a call of a server that only has the name is shown as any other.
+    assert!(world.items(&sub).iter().any(|item| matches!(
+        &item.kind,
+        ItemKind::ToolCall { title, .. } if title == "relay_agents.delegate"
+    )));
     assert_eq!(world.told(&parent)[1]["status"], "failed");
     assert!(world.subs(&sub).is_empty());
 }
@@ -602,6 +653,8 @@ fn work_that_cannot_start_or_that_the_owner_takes_away_keeps_nobody_waiting() {
         (given[0].2, given[0].3.as_deref()),
         (ItemStatus::Failed, Some(why))
     );
+    // The agent that gave it was told: it is no news for the owner.
+    assert!(!world.subs(&parent)[0].unread);
 
     // Work that waits for a slot, taken out of its queue on the page.
     let more = json!({ "session": "new", "background": true });
@@ -620,6 +673,83 @@ fn work_that_cannot_start_or_that_the_owner_takes_away_keeps_nobody_waiting() {
     world.ended(&parent.id);
     assert_eq!(world.told(&parent).last().unwrap()["status"], "stopped");
     assert_eq!(world.get(&last.id).unwrap().turn, 0);
+
+    // The same by Stop, in the sub-session; the first ones still hold the slots.
+    let other = world.thread(Agent::Codex, None);
+    world.start(&other, &give("antigravity", "say never"));
+    let sub = world.until("it waits", || {
+        let sub = world.subs(&other).pop()?;
+        (sub.state == ThreadState::Queued).then_some(sub)
+    });
+    world.engine.stop(&sub.id).unwrap();
+    world.ended(&other.id);
+    assert_eq!(world.told(&other)[0]["status"], "stopped");
+    assert_eq!((world.queued(&sub), world.subs(&other)[0].turn), (0, 0));
+}
+
+#[test]
+fn work_never_starts_what_the_owner_left_waiting_in_a_sub_session() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.run(&parent, &give("antigravity", "say one"));
+    let sub = world.subs(&parent).remove(0);
+    let stands = |state: ThreadState| {
+        world.until("its state", || {
+            (world.get(&sub.id)?.state == state).then_some(())
+        });
+    };
+    let there = give_with("antigravity", "say no", json!({ "session": sub.id }));
+    // The owner writes there: it is busy, and after Stop what they wrote last still waits.
+    world.start(&sub, "wait");
+    stands(ThreadState::Running);
+    world.start(&sub, "say later");
+    for state in [ThreadState::Running, ThreadState::Idle] {
+        world.run(&parent, &there);
+        let said = world.told(&parent).pop().unwrap().to_string();
+        assert!(said.contains("takes no work now"), "{said}");
+        if state == ThreadState::Running {
+            world.engine.stop(&sub.id).unwrap();
+            stands(ThreadState::Idle);
+        }
+    }
+    world.run(&parent, &give("antigravity", "say two"));
+    assert_eq!(world.told(&parent).last().unwrap()["answer"], "two");
+    assert_eq!((world.queued(&sub), world.subs(&parent).len()), (1, 2));
+
+    // Nor does it go on in one the owner put away.
+    let second = world.subs(&parent).pop().unwrap();
+    let away = json!({ "id": second.id, "archived": true });
+    world.call(&Caller::Desktop, "thread.update", away);
+    world.run(&parent, &give("antigravity", "say three"));
+    assert_eq!(world.subs(&parent).len(), 3);
+}
+
+#[test]
+fn each_call_is_answered_with_its_own_work() {
+    let world = World::new();
+    let parent = world.thread(Agent::Codex, None);
+    world.start(&parent, "say hello\nwait");
+    let dir = world.until("the turn", || {
+        let seen = world.seen.lock().unwrap();
+        seen.last().and_then(|seen| seen.calls.clone())
+    });
+    let work = |task: &str, more: Value| {
+        let mut work = json!({ "to": "antigravity", "task": task, "title": "Look" });
+        for (key, value) in more.as_object().unwrap() {
+            work[key] = value.clone();
+        }
+        call_in(&dir, "delegate", work).1
+    };
+    let first = work("say one", json!({}));
+    world.until("its end", || {
+        (world.given(&parent).first()?.2 == ItemStatus::Completed).then_some(())
+    });
+    // The folder is looked at every 150 ms: the first call is most likely not answered yet.
+    let sub = world.subs(&parent).remove(0);
+    let second = work("say two", json!({ "session": sub.id }));
+    assert_eq!(first.join().unwrap().unwrap()["answer"], "one");
+    assert_eq!(second.join().unwrap().unwrap()["answer"], "two");
+    world.engine.stop(&parent.id).unwrap();
 }
 
 #[test]
@@ -631,19 +761,7 @@ fn work_ends_when_its_agent_gives_up_the_call_that_gave_it() {
         let seen = world.seen.lock().unwrap();
         seen.last().and_then(|seen| seen.calls.clone())
     });
-    // As the agent's own tool server does, from another process.
-    let call = |tool: &str, arguments: Value| {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let answer = {
-            let (dir, cancel) = (seen.clone(), Arc::clone(&cancel));
-            let call = calls::Call {
-                tool: tool.to_owned(),
-                arguments,
-            };
-            std::thread::spawn(move || calls::call(&dir, &call, &cancel, &|| false))
-        };
-        (cancel, answer)
-    };
+    let call = |tool: &str, arguments: Value| call_in(&seen, tool, arguments);
     let work = json!({ "to": "antigravity", "task": "wait", "title": "Look" });
     let (cancel, answer) = call("delegate", work);
     let sub = world.until("the work", || {
@@ -794,42 +912,124 @@ fn a_phones_turn_gives_work_only_where_the_phone_could_start_a_session() {
 }
 
 #[test]
-fn work_that_waited_when_relay_quit_does_not_start_when_it_opens_again() {
-    let world = World::new();
-    let parent = world.thread(Agent::Codex, None);
-    let more = json!({ "session": "new", "background": true });
-    let mut lines: Vec<String> = (0..=MAX_RUNNING_SUBS)
-        .map(|_| give_with("antigravity", "wait", more.clone()))
-        .collect();
-    lines.push("wait".into());
-    world.start(&parent, &lines.join("\n"));
-    world.until("one waits", || {
-        let subs = world.subs(&parent);
-        let last = subs.get(MAX_RUNNING_SUBS)?;
-        (last.state == ThreadState::Queued).then_some(())
-    });
-    world.engine.shutdown();
-    let World { tmp, engine, .. } = world;
-    drop(engine);
-    let world = World::at(tmp);
-    let given = world.given(&parent);
-    assert_eq!(given.len(), MAX_RUNNING_SUBS + 1);
-    assert!(given.iter().all(|given| given.2 == ItemStatus::Cancelled));
-    let last = world.subs(&parent).pop().unwrap();
-    let queued = world.engine.with_store(|store| store.queued(&last.id));
-    assert!(queued.unwrap().is_empty());
+fn work_that_waited_when_relay_quit_or_crashed_does_not_start_when_it_opens_again() {
+    for crash in [false, true] {
+        let world = World::new();
+        let filler = world.fill_the_slots();
+        let parent = world.thread(Agent::Codex, None);
+        world.start(&parent, &give("codex", "say old"));
+        let sub = world.until("it waits", || {
+            let sub = world.subs(&parent).pop()?;
+            (sub.state == ThreadState::Queued).then_some(sub)
+        });
+        if !crash {
+            world.engine.shutdown();
+        }
+        let World { tmp, engine, .. } = world;
+        drop(engine);
+        // What a crash leaves of the running turns' files is nobody's.
+        let left = tmp.path().join("sessions/runs/calls-left");
+        std::fs::create_dir_all(&left).unwrap();
+        let world = World::at(tmp);
+        assert!(!left.exists());
+        for thread in [&filler, &parent] {
+            let given = world.given(thread);
+            assert!(given.iter().all(|given| given.2 == ItemStatus::Cancelled));
+        }
+        assert_eq!(world.queued(&sub), 0, "crash: {crash}");
+        // The next work is all that runs there.
+        world.run(&parent, &give("codex", "say new"));
+        assert_eq!(world.told(&sub), [json!("new")]);
+    }
 }
 
 #[test]
-fn a_folder_of_calls_the_system_cleaned_away_is_made_again() {
+fn calls_come_through_a_folder_of_relays_own_that_stays_the_same() {
     let world = World::new();
     let parent = world.thread(Agent::Codex, None);
     world.run(&parent, &give("antigravity", "say one"));
+    // Not among the temporary files, where a sandboxed agent of another session may write.
     let folder = world.seen_of(&parent).calls.unwrap();
+    assert!(folder.starts_with(world.tmp.path().join("sessions")));
+    // Codex keeps the server it was given at first: should the folder go, it comes back there.
     std::fs::remove_dir_all(&folder).unwrap();
     world.run(&parent, &give("antigravity", "say two"));
     assert_eq!(world.told(&parent)[1]["answer"], "two");
-    assert_ne!(world.seen_of(&parent).calls.unwrap(), folder);
+    assert_eq!(world.seen_of(&parent).calls.unwrap(), folder);
+}
+
+#[test]
+fn a_phone_sees_a_sub_session_only_while_it_sees_the_session_above_it() {
+    let world = World::new();
+    let phone = Caller::Device { id: PHONE.into() };
+    let desktop = &Caller::Desktop;
+    let open_project = |on: bool| {
+        let project = json!({ "id": world.project, "on": on });
+        world.call(desktop, "project.phone", project);
+    };
+    open_project(true);
+    // Claude works as an account that is closed to phones, GPT as none that could be.
+    let parent = world.thread(Agent::Claude, Some("vertex"));
+    world.run(&parent, &give("codex", "say ok"));
+    let sub = world.subs(&parent).remove(0);
+    let sees = || -> HashSet<String> {
+        let state = world.call(&phone, "state.get", json!({}));
+        let threads = state["threads"].as_array().unwrap().iter();
+        threads
+            .map(|thread| thread["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(sees().is_empty());
+    let send = json!({ "id": sub.id, "clientMsgId": "m1", "text": "say hi" });
+    let refused = world.engine.call(&phone, "thread.send", send).unwrap_err();
+    assert_eq!(serde_json::to_value(refused.code).unwrap(), "not-found");
+
+    // Whatever opens or closes the one above opens or closes it, for a page that listens too.
+    let both = HashSet::from([parent.id.clone(), sub.id.clone()]);
+    let heard = world.engine.subscribe(phone.clone());
+    let told = |arrive: bool| {
+        let mut ids = HashSet::new();
+        world.until("both told", || {
+            while let Ok(envelope) = heard.recv_timeout(Duration::from_millis(1)) {
+                match envelope.op {
+                    Op::ThreadUpsert { thread } if arrive => ids.insert(thread.id),
+                    Op::ThreadRemove { id } if !arrive => ids.insert(id),
+                    _ => false,
+                };
+            }
+            (ids == both).then_some(())
+        });
+        let now = if arrive { both.clone() } else { HashSet::new() };
+        assert_eq!(sees(), now);
+    };
+    let account = |on: bool| {
+        let mut open = world.choices.on_phone.lock().unwrap();
+        if on {
+            open.insert("vertex".into());
+        } else {
+            open.clear();
+        }
+        drop(open);
+        world.engine.phone_policy_changed();
+    };
+    let keep = |on: bool| {
+        let update = json!({ "id": parent.id, "notForPhones": on });
+        world.call(desktop, "thread.update", update);
+    };
+    account(true);
+    told(true);
+    account(false);
+    told(false);
+    account(true);
+    told(true);
+    keep(true);
+    told(false);
+    keep(false);
+    told(true);
+    open_project(false);
+    told(false);
+    open_project(true);
+    told(true);
 }
 
 #[test]

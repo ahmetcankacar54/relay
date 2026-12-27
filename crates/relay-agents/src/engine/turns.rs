@@ -93,6 +93,7 @@ impl Engine {
                 thread.updated_at = core.store()?.now();
                 let saved = core.store()?.save_thread(&thread).map_err(map_store_err)?;
                 core.emit_thread_upsert(saved);
+                core.drop_stranded_work();
             }
         }
         if wake {
@@ -387,6 +388,7 @@ impl Engine {
                 Err(_) => {}
             }
         }
+        core.drop_stranded_work();
         launches
     }
 }
@@ -700,7 +702,7 @@ fn fail_turn_start_locked(
     thread.state = ThreadState::Failed;
     thread.error = Some(failure);
     // A turn that failed before it reached its agent ended as failed, like any other.
-    if !core.keeps_read(&thread.id) {
+    if !core.keeps_read(&thread.id) && !core.given.contains_key(message_id) {
         thread.unread = true;
     }
     let Ok(store) = core.store() else {
@@ -766,7 +768,7 @@ pub(super) fn start_turn_locked(
         }
     };
 
-    let (files, native_record) = {
+    let (files, native_record, runs) = {
         let store = core.store()?;
         let native_record = store.native_record(&thread.id).map_err(map_store_err)?;
 
@@ -783,7 +785,7 @@ pub(super) fn start_turn_locked(
                 mime: att.mime,
             });
         }
-        (files, native_record)
+        (files, native_record, store.runs_folder())
     };
 
     let now = core.store()?.now();
@@ -926,6 +928,7 @@ pub(super) fn start_turn_locked(
         account: open_account,
         native_record,
         agents,
+        runs,
     };
 
     let launch = TurnLaunch {

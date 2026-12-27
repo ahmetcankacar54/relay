@@ -931,6 +931,7 @@ impl Harness {
             account: None,
             native_record: None,
             agents: None,
+            runs: PathBuf::new(),
         }
     }
 }
@@ -2840,6 +2841,7 @@ fn live_codex_models_and_read_turn() {
         account: None,
         native_record: None,
         agents: None,
+        runs: PathBuf::new(),
     };
 
     let sink = RecordingSink::new();

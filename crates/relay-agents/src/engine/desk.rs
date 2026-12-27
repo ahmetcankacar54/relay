@@ -44,13 +44,14 @@ pub(super) struct Desk {
     staffed: bool,
 }
 
-/// A call whose answer waits for a sub-session.
+/// A call whose answer waits for work.
 struct Waiting {
     dir: PathBuf,
     call: String,
     giver: String,
     token: u64,
-    child: String,
+    /// The item that shows the work.
+    work: String,
     until: Instant,
     /// It gave the work, so the work ends when nobody waits for it any more.
     gave: bool,
@@ -70,13 +71,13 @@ impl Core {
         let offered = thread.parent_id.is_none() && self.policy.delegation();
         if offered {
             let offer = self.offer_for(thread, access, caller).ok()?;
-            let kept = self.desk.folders.get(&thread.id);
-            // One the system cleaned away is made again.
-            if kept.is_none_or(|folder| folder.offer(&offer).is_err()) {
-                let folder = CallFolder::create().ok()?;
-                folder.offer(&offer).ok()?;
-                self.desk.folders.insert(thread.id.clone(), folder);
-            }
+            let runs = self.store().ok()?.runs_folder();
+            self.desk
+                .folders
+                .entry(thread.id.clone())
+                .or_insert_with(|| CallFolder::new(&runs, &thread.id))
+                .offer(&offer)
+                .ok()?;
         }
         // A server from an earlier turn may still ask something: it hears that it may not.
         let dir = self.desk.folders.get(&thread.id)?.path().to_owned();
@@ -131,13 +132,13 @@ impl Engine {
         for (giver, token, dir) in folders {
             let arrived = calls::arrived(&dir);
             for (call_id, call) in arrived.calls {
-                match self.take_call(&giver, token, &call) {
-                    Ok((child, wait, gave)) => waiting.push(Waiting {
+                match call.and_then(|call| self.take_call(&giver, token, &call)) {
+                    Ok((work, wait, gave)) => waiting.push(Waiting {
                         dir: dir.clone(),
                         call: call_id,
                         giver: giver.clone(),
                         token,
-                        child,
+                        work,
                         until: Instant::now() + wait,
                         gave,
                     }),
@@ -152,7 +153,7 @@ impl Engine {
                 if given_up.gave {
                     let _activity = self.activity_scope();
                     let mut core = self.lock_core();
-                    self.stop_given_locked(&mut core, &giver, token, Some(&given_up.child));
+                    self.stop_given_locked(&mut core, &giver, token, Some(&given_up.work));
                 }
             }
         }
@@ -166,8 +167,9 @@ impl Engine {
         true
     }
 
-    /// Does what a call of turn `token` of thread `giver` asks for: the sub-session its answer
-    /// waits for, for how long at most, and whether it gave the work. The error is for the agent.
+    /// Does what a call of turn `token` of thread `giver` asks for: the item of the work its
+    /// answer waits for, for how long at most, and whether it gave that work. The error is for the
+    /// agent.
     fn take_call(
         &self,
         giver: &str,
@@ -181,32 +183,33 @@ impl Engine {
             longest_wait(active.thread.agent)
         };
         match call.tool.as_str() {
-            "delegate" => {
+            calls::GIVE => {
                 let work = Work::from_arguments(&call.arguments)?;
                 self.look_for_agents();
                 let given = {
                     let mut core = self.lock_core();
                     self.give_work_locked(&mut core, giver, token, work)
                 };
-                let (child, launch) = given.map_err(|error| error.to_string())?;
+                let (work, launch) = given.map_err(|error| error.to_string())?;
                 if let Some(launch) = launch {
                     spawn_turn(launch);
                 }
                 let background = argument("background").and_then(Value::as_bool) == Some(true);
                 let wait = if background { Duration::ZERO } else { longest };
-                Ok((child, wait, true))
+                Ok((work, wait, true))
             }
-            "delegate_result" => {
+            calls::RESULT => {
                 let child = argument("session")
                     .and_then(Value::as_str)
                     .ok_or("`session` is required.")?;
-                self.lock_core()
-                    .work_report(giver, child)
+                let work = self
+                    .lock_core()
+                    .last_work(giver, child)
                     .map_err(|error| error.to_string())?;
                 let wait = argument("wait_seconds")
                     .and_then(Value::as_u64)
                     .map_or(longest, Duration::from_secs);
-                Ok((child.to_owned(), wait.min(longest), false))
+                Ok((work, wait.min(longest), false))
             }
             other => Err(format!("Relay has no tool called {other}.")),
         }
@@ -222,12 +225,11 @@ impl Engine {
         if !goes_on {
             return Some(Err(OVER_TEXT.to_owned()));
         }
-        if core.does_given_work(&call.child) && Instant::now() < call.until {
+        if core.work_goes_on(&call.work) && Instant::now() < call.until {
             return None;
         }
         Some(
-            core.work_report(&call.giver, &call.child)
-                .map(|(report, _)| report)
+            core.work_report(&call.work)
                 .map_err(|error| error.to_string()),
         )
     }

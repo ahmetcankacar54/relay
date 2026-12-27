@@ -92,6 +92,10 @@ pub struct TurnRequest {
     /// The tool server through which the turn's agent gives work to other agents; none for a
     /// sub-session, and while the owner has that turned off.
     pub agents: Option<AgentsServer>,
+    /// A folder of Relay's own for what the turn passes through files, out of the reach of the
+    /// commands of a sandboxed agent, which may write among the temporary files. It may not be
+    /// there yet, and what is left in it goes when Relay opens again.
+    pub runs: PathBuf,
 }
 
 /// How an agent's CLI runs the tool server of [`crate::calls`], over stdin and stdout. Its tools

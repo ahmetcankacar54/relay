@@ -635,6 +635,8 @@ impl Engine {
         accounts: Arc<dyn Accounts>,
     ) -> Result<Arc<Engine>, EngineError> {
         store.recover().map_err(map_store_err)?;
+        // What turns a crash cut short passed through files is nobody's now.
+        let _ = std::fs::remove_dir_all(store.runs_folder());
         // Images left unsent for a day, and files and rows that lost each other, go before
         // anyone is served.
         attachments::sweep_at_start(&store);

@@ -46,9 +46,7 @@ use relay_agents::providers::cli::cli_output;
 use relay_core::process_lock::LockBy;
 use relay_core::shared::phone_settings::{PHONE_ADDRESS_FILE, PhoneChoices, phone_settings};
 use relay_core::shared::session_settings::{SessionChoices, session_settings};
-use relay_core::shared::types::{
-    AccountKind, AccountProvider, PhoneSettings, RelaySettings, SessionAccess,
-};
+use relay_core::shared::types::{AccountKind, AccountProvider, PhoneSettings, RelaySettings};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -1453,6 +1451,7 @@ mod tests {
     use relay_agents::engine::{DefaultPolicy, DeviceRights};
     use relay_agents::store::Store;
     use relay_core::shared::phone_settings::default_phone_settings;
+    use relay_core::shared::types::SessionAccess;
 
     use super::*;
 

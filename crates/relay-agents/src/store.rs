@@ -433,6 +433,12 @@ impl Store {
         (self.clock)()
     }
 
+    /// The folder for what running turns pass through files. It lies here, not among the
+    /// temporary files, where every agent whose sandbox lets it write may leave some.
+    pub fn runs_folder(&self) -> PathBuf {
+        self.dir.join("runs")
+    }
+
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1518,6 +1524,16 @@ impl Store {
         self.with_tx(TransactionBehavior::Immediate, |tx| enqueue_tx(tx, message))
     }
 
+    /// [`Store::enqueue`] for work another thread's agent gives: [`Store::recover`] takes it out
+    /// of the queue again when it never started.
+    pub fn enqueue_work(&self, message: Message) -> Result<Message, StoreError> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let (message, _) = enqueue_tx(tx, message)?;
+            tx.execute("UPDATE messages SET given = 1 WHERE id = ?1", [&message.id])?;
+            Ok(message)
+        })
+    }
+
     pub fn queued(&self, thread_id: &str) -> Result<Vec<Message>, StoreError> {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             let mut stmt = tx.prepare(
@@ -2005,6 +2021,13 @@ impl Store {
                 "UPDATE items
                  SET status = 'cancelled', updated_at = ?1
                  WHERE status = 'in-progress'",
+                [now],
+            )?;
+            // Nobody waits any more for work that had not started.
+            tx.execute(
+                "UPDATE messages
+                 SET state = 'removed', ended_at = ?1
+                 WHERE state = 'queued' AND given = 1",
                 [now],
             )?;
             // What ran in the background ended with the agents' processes.
@@ -2610,16 +2633,20 @@ fn migrate_v12(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
 }
 
 /// Version 13: a sub-session names the thread whose agent gave it its work (`parent_id`), and
-/// goes with it. Every row is kept.
+/// goes with it; a message that carries such work says so (`given`). Every row is kept.
 fn migrate_v13(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
-    let known = tx
-        .prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = 'parent_id'")?
-        .exists([])?;
-    if !known {
+    let knows = |table: &str, column: &str| {
+        tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists([table, column])
+    };
+    if !knows("threads", "parent_id")? {
         tx.execute_batch(
             "ALTER TABLE threads
                  ADD COLUMN parent_id TEXT REFERENCES threads(id) ON DELETE CASCADE;",
         )?;
+    }
+    if !knows("messages", "given")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN given INTEGER NOT NULL DEFAULT 0;")?;
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_id)

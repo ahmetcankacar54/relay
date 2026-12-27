@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Op, Project, Thread};
 use crate::provider::TurnEnd;
 
-use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT};
+use super::phone::{INSIDE_DATA_FOLDER_TEXT, PHONE_DATA_FOLDER_TEXT, parents_first};
 use super::subscriptions::{Audience, removal_audience};
 use super::turns::spawn_turn;
 use super::{Core, Engine, EngineError, forget_of, forget_threads, map_store_err};
@@ -261,7 +261,7 @@ impl Engine {
             Audience::project(&project.id),
         );
         // Each thread the rule lets devices see arrives for them as new.
-        for thread in threads {
+        for thread in parents_first(threads) {
             core.show_on_phone(&thread);
         }
         Ok(project)

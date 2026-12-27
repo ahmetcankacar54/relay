@@ -631,13 +631,18 @@ fn reject_queued_message(
     notice(core, thread, "sender-gone", SENDER_GONE_TEXT)
 }
 
-/// The thread holds back `message`, which a phone queued, for `why`: it says so once.
+/// The thread holds back `message`, which a phone queued, for `why`: it says so once. Work an
+/// agent gave ends instead: nobody would let it go on.
 pub(super) fn hold_queued_message(
     core: &mut Core,
     thread: &Thread,
     message: &Message,
     why: &'static str,
 ) -> Result<(), EngineError> {
+    if core.given.contains_key(&message.id) {
+        core.drop_waiting_work(&thread.id, &message.id);
+        return Ok(());
+    }
     if core.held_said.get(&thread.id) == Some(&message.id) {
         return Ok(());
     }

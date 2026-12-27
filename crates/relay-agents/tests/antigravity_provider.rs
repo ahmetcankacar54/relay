@@ -879,6 +879,7 @@ impl Harness {
             account: None,
             native_record: None,
             agents: None,
+            runs: PathBuf::new(),
         }
     }
 }
@@ -1491,7 +1492,16 @@ fn a_permission_with_file_changes_carries_exact_diffs_and_nothing_unknown_is_ask
 fn relays_own_tools_are_allowed_unasked_and_no_other_servers_are() {
     let h = Harness::new();
     let provider = h.provider();
-    for (server, asked) in [("relay_agents", 0), ("deploy", 1)] {
+    let own = AgentsServer {
+        command: "/opt/relay".into(),
+        dir: "/calls".into(),
+    };
+    // A project's server that only has the name is asked about too.
+    for (server, own, asked) in [
+        ("relay_agents", Some(own.clone()), 0),
+        ("relay_agents", None, 1),
+        ("deploy", Some(own), 1),
+    ] {
         let mut sink = RecordingSink::new();
         sink.on_approval = Some(Box::new(|_, _, options, reply| {
             let no = options.iter().find(|o| o.choice == ApprovalChoice::Deny);
@@ -1500,7 +1510,14 @@ fn relays_own_tools_are_allowed_unasked_and_no_other_servers_are() {
                 choice: ApprovalChoice::Deny,
             });
         }));
-        let request = h.request(server, &format!("mcp-tool {server}"), None, AccessMode::Ask);
+        let thread = format!("{server}-{asked}");
+        let mut request = h.request(
+            &thread,
+            &format!("mcp-tool {server}"),
+            None,
+            AccessMode::Ask,
+        );
+        request.agents = own;
         assert_eq!(
             provider.run_turn(&request, &sink, &Stop::new()),
             TurnEnd::Completed
@@ -3180,6 +3197,7 @@ fn live_antigravity_models_and_read_turn() {
         account: None,
         native_record: None,
         agents: None,
+        runs: PathBuf::new(),
     };
 
     let sink = RecordingSink::new();

@@ -2105,7 +2105,9 @@ fn access_overrides(access: AccessMode) -> Option<AccessOverrides> {
 }
 
 /// `params` of `thread/start` or `thread/resume`, with the tool server that lets the thread's agent
-/// give work to others. Codex keeps the server as long as it holds the thread.
+/// give work to others. Codex keeps the server as long as it holds the thread, and gives none to a
+/// thread it holds already: one that ran while the owner had this turned off gets it when Relay
+/// opens again.
 fn with_agents(mut params: Value, request: &TurnRequest) -> Value {
     if let Some(agents) = &request.agents {
         let server = json!({

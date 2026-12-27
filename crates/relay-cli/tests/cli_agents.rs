@@ -58,7 +58,7 @@ fn next_call(folder: &CallFolder) -> (String, Call) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(call) = calls::arrived(folder.path()).calls.pop() {
-            return call;
+            return (call.0, call.1.unwrap());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -67,7 +67,8 @@ fn next_call(folder: &CallFolder) -> (String, Call) {
 
 #[test]
 fn it_offers_what_the_engine_left_and_passes_calls_on() {
-    let folder = CallFolder::create().unwrap();
+    let runs = tempfile::tempdir().unwrap();
+    let folder = CallFolder::new(runs.path(), "one");
     let tools = vec![json!({ "name": "delegate", "inputSchema": { "type": "object" } })];
     let offer = Offer {
         instructions: "Others can work for you.".into(),
@@ -125,7 +126,8 @@ fn it_offers_what_the_engine_left_and_passes_calls_on() {
 
 #[test]
 fn without_an_engine_it_offers_nothing_and_answers_at_once() {
-    let folder = CallFolder::create().unwrap();
+    let runs = tempfile::tempdir().unwrap();
+    let folder = CallFolder::new(runs.path(), "one");
     let mut server = Server::start(&folder);
     drop(folder);
     server.say(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));

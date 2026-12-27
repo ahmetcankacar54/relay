@@ -289,7 +289,20 @@ impl Provider for FakeProvider {
                 .strip_prefix("call ")
                 .and_then(|rest| rest.trim().split_once(' '))
             {
-                // `call delegate {"to":"codex","task":"say hello"}`: one of Relay's own tools.
+                // `call delegate {"to":"codex","task":"say hello"}`: one of Relay's own tools,
+                // with the step a CLI shows for it.
+                sink.event(ProviderEvent::Started {
+                    key: format!("{key}-call"),
+                    kind: ItemKind::ToolCall {
+                        tool: ToolKind::Mcp,
+                        title: format!("{}.{tool}", crate::calls::SERVER),
+                        input: Some(arguments.to_owned()),
+                        output: None,
+                        truncated: false,
+                        exit_code: None,
+                        diffs: vec![],
+                    },
+                });
                 let Some(agents) = &request.agents else {
                     return TurnEnd::Failed(build_failure("no other agents"));
                 };

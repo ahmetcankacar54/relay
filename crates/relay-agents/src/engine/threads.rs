@@ -86,7 +86,8 @@ impl Engine {
                     open.contains(t.project_id.as_str()),
                     t.not_for_phones,
                     t.account_id.as_deref(),
-                ) && !core.removing.contains(&t.id)
+                ) && core.parent_on_phone(t.parent_id.as_deref())
+                    && !core.removing.contains(&t.id)
             });
         }
         core.given_from_now(caller);
@@ -394,6 +395,7 @@ impl Engine {
         if let Some(unread) = patch.unread {
             thread.unread = unread;
         }
+        let saved = core.save_changed(&thread)?;
         // Its sub-sessions are archived and kept from phones with it.
         if patch.archived.is_some() || patch.not_for_phones.is_some() {
             for mut sub in core
@@ -406,7 +408,7 @@ impl Engine {
                 core.save_changed(&sub)?;
             }
         }
-        core.save_changed(&thread)
+        Ok(saved)
     }
 
     pub fn remove_thread(&self, thread_id: &str) -> Result<(), EngineError> {
