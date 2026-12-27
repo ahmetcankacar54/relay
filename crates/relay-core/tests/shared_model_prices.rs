@@ -5,8 +5,9 @@ mod helpers;
 
 use helpers::near;
 use relay_core::shared::model_prices::{
-    ResponseUsage, TokenCounts, estimate_cost, price_key, response_cost,
+    ResponseUsage, TokenCounts, estimate_cost, learn, price_key, response_cost,
 };
+use serde_json::json;
 
 const M: f64 = 1_000_000.0;
 
@@ -168,4 +169,72 @@ fn an_estimate_prices_every_cache_write_as_1_hour() {
         0.1,
     );
     assert_eq!(estimate_cost("mystery", &TokenCounts::default()), None);
+}
+
+#[test]
+fn the_newest_models_have_their_price() {
+    let all = usage(M, M, M, M);
+    near(
+        response_cost("claude-opus-5-6", &all),
+        4.0 + 20.0 + 5.0 + 0.2,
+    );
+    near(
+        response_cost("claude-sonnet-5-6", &all),
+        2.0 + 10.0 + 2.5 + 0.1,
+    );
+}
+
+#[test]
+fn a_model_with_no_row_is_priced_as_claude_code_says() {
+    let model = "claude-new-9-1";
+    assert_eq!(response_cost(model, &usage(M, 0.0, 0.0, 0.0)), None);
+    let price = |input: f64, output: f64| {
+        json!({
+            "inputTokens": input, "outputTokens": output, "promptCacheWriteTokens": input,
+            "promptCacheWrite1hTokens": input * 2.0, "promptCacheReadTokens": input / 10.0,
+        })
+    };
+    let mut new = price(3.0, 12.0);
+    new["fast"] = price(6.0, 24.0);
+    new["longPrompt"] = price(30.0, 120.0);
+    new["longPrompt"]["abovePromptTokens"] = json!(2_000_000);
+    learn(&json!({ "additionalModelCostsCache": {
+        "claude-new-9-1-20270101": new,
+        // Not a price, not a Claude model, and one with a row, which is not replaced.
+        "claude-new-9-2": { "inputTokens": -1, "outputTokens": "free" },
+        "gpt-9": price(1.0, 1.0),
+        "claude-opus-5-5": price(900.0, 900.0),
+    } }));
+
+    near(response_cost(model, &usage(M, M, 0.0, M)), 3.0 + 12.0 + 0.3);
+    near(
+        response_cost(
+            model,
+            &ResponseUsage {
+                speed: Some("fast".into()),
+                ..usage(M, M, 0.0, M)
+            },
+        ),
+        6.0 + 24.0 + 0.6,
+    );
+    near(response_cost(model, &usage(3.0 * M, 0.0, 0.0, 0.0)), 90.0);
+    near(
+        estimate_cost(
+            "claude-new-9-1[1m]",
+            &TokenCounts {
+                cache_write: M,
+                ..Default::default()
+            },
+        ),
+        6.0,
+    );
+    assert_eq!(price_key("claude-new-9-2"), None);
+    assert_eq!(price_key("gpt-9"), None);
+    near(
+        response_cost("claude-opus-5-5", &usage(M, 0.0, 0.0, 0.0)),
+        4.0,
+    );
+    // Nothing there, or something else: nothing is learned and nothing breaks.
+    learn(&json!({}));
+    learn(&json!({ "additionalModelCostsCache": [1] }));
 }

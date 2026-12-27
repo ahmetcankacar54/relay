@@ -66,6 +66,9 @@ static LEDGER: Mutex<Option<TokenLedger>> = Mutex::new(None);
 /// The macOS widget's file, rewritten after every tick and at local midnight.
 static WIDGET_FILE: Mutex<Option<WidgetFile>> = Mutex::new(None);
 
+/// When the prices Claude Code keeps were last read, and how long until they are again.
+static PRICES_READ: Mutex<Option<f64>> = Mutex::new(None);
+const PRICES_REFRESH_MS: f64 = 3_600_000.0;
 /// Today's tokens and API value for the menu bar title, taken from the ledger when the widget is
 /// written.
 static TRAY_TODAY: Mutex<Option<TrayToday>> = Mutex::new(None);
@@ -212,10 +215,40 @@ fn refresh_inputs() {
     }
 }
 
+/// The prices Claude Code keeps, for a model newer than Relay's own table: from the config of the
+/// terminal's Claude Code and of every account's profile, once an hour.
+fn refresh_prices() {
+    let now = now();
+    {
+        let mut read = lock(&PRICES_READ);
+        if read.is_some_and(|at| (0.0..PRICES_REFRESH_MS).contains(&(now - at))) {
+            return;
+        }
+        *read = Some(now);
+    }
+    let mut folders = vec![user_home()];
+    if let Some(service) = STATE.service.get() {
+        folders.extend(
+            STATE
+                .accounts()
+                .iter()
+                .filter_map(|account| service.store.profile(&account.id).ok()),
+        );
+    }
+    for folder in folders {
+        if let Ok(text) = std::fs::read_to_string(folder.join(".claude.json"))
+            && let Ok(config) = serde_json::from_str(&text)
+        {
+            relay_core::shared::model_prices::learn(&config);
+        }
+    }
+}
+
 fn token_tick_once() {
     if !has_ledger() {
         return;
     }
+    refresh_prices();
     add_token_roots();
     refresh_inputs();
     if let Some(windows) = STATE.desktop_windows.get() {
@@ -485,14 +518,19 @@ fn ledger_options(roots: Vec<TokenRoot>) -> TokenLedgerOptions {
     }
 }
 
-/// `startTokenScan`.
-pub fn start_token_scan() {
-    let home = std::env::var_os("HOME")
+fn user_home() -> PathBuf {
+    std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `startTokenScan`.
+pub fn start_token_scan() {
+    // Before the ledger is read: what was counted without a price gets one there.
+    refresh_prices();
     let roots = vec![TokenRoot {
-        dir: home.join(".claude").join("projects"),
+        dir: user_home().join(".claude").join("projects"),
         profile_account_id: None,
     }];
     *lock(&LEDGER) = Some(TokenLedger::new(ledger_options(roots)));

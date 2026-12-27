@@ -14,6 +14,7 @@ use crate::provider::{Accounts, NoAccounts, Provider};
 mod agy_usage;
 pub mod antigravity;
 pub mod claude;
+mod claude_catalog;
 pub mod cli;
 pub mod codex;
 pub mod diff;
@@ -174,8 +175,10 @@ pub fn claude_env(profile: &Path, env: &Env, exe: &Path) -> Env {
 }
 
 /// Finds the Claude Code CLI: the owner's chosen path first (ignoring Claude Desktop), else
-/// `~/.local/bin/claude`, `PATH` in `env`, the usual install folders, and Claude Desktop's
-/// verified bundled Claude Code. Checks the filesystem only and starts no child processes.
+/// `~/.local/bin/claude`, `PATH` in `env`, the usual install folders, or Claude Desktop's
+/// verified bundled Claude Code where there is no other or it is a later version: the app keeps
+/// its own copy current, while the one in a terminal is updated by being used there, and a new
+/// model asks for a new Claude Code. Checks the filesystem only and starts no child processes.
 pub fn find_claude_executable(env: &Env, chosen: Option<&str>) -> Option<PathBuf> {
     let explicit = chosen.filter(|c| {
         !c.is_empty()
@@ -218,23 +221,41 @@ pub fn find_claude_executable(env: &Env, chosen: Option<&str>) -> Option<PathBuf
             out
         }
     };
-    if let Some(found) = candidates.into_iter().find(|candidate| {
+    let found = candidates.into_iter().find(|candidate| {
         let text = candidate.to_string_lossy();
         relay_core::environment::usable_file(&text)
-    }) {
-        return Some(found);
-    }
+    });
     if explicit.is_some() {
-        return None;
+        return found;
     }
-    let home = home?;
-    relay_core::environment::desktop_bundled_claude(
-        &home,
-        relay_core::relay_paths::Platform::current(),
-        &relay_core::environment::usable_file,
-        &|k| env_get(env, k).map(OsString::from),
-    )
-    .map(PathBuf::from)
+    let bundled = home.and_then(|home| {
+        relay_core::environment::desktop_bundled_claude(
+            &home,
+            relay_core::relay_paths::Platform::current(),
+            &relay_core::environment::usable_file,
+            &|k| env_get(env, k).map(OsString::from),
+        )
+        .map(PathBuf::from)
+    });
+    match (found, bundled) {
+        (Some(found), Some(bundled)) => {
+            let known = claude_version_in(&found);
+            let later = known.is_some() && claude_version_in(&bundled) > known;
+            Some(if later { bundled } else { found })
+        }
+        (found, bundled) => found.or(bundled),
+    }
+}
+
+/// The version in the path a Claude Code executable leads to: its installer keeps it as
+/// `versions/<version>`, Claude Desktop in `claude-code/<version>/`. `None` for one installed
+/// another way.
+fn claude_version_in(exe: &Path) -> Option<Vec<u32>> {
+    let real = relay_core::fs_util::real_path(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let mut parts = real.components().rev();
+    parts.find_map(|part| {
+        claude_catalog::version(part.as_os_str().to_str()?).filter(|numbers| numbers.len() == 3)
+    })
 }
 
 /// Host dependencies needed by [`installed`] to construct providers (in particular Claude Code).
@@ -563,6 +584,64 @@ mod tests {
         let in_local = local_bin.join("claude");
         make_exec(&in_local);
         assert_eq!(find_claude_executable(&env, None), Some(in_local));
+    }
+
+    /// Where Claude Desktop keeps Claude Code differs by system; on Windows it is not looked for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_later_of_the_terminals_claude_code_and_the_apps_own_is_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let env = Env::from([("HOME".to_owned(), home.to_string_lossy().into_owned())]);
+        let make_exec = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let in_app = |version: &str| {
+            let folder = home
+                .join("Library/Application Support/Claude/claude-code")
+                .join(version)
+                .join("abc123");
+            let exe = folder.join("claude.app/Contents/MacOS/claude");
+            make_exec(&exe);
+            std::fs::write(folder.join(".verified"), "").unwrap();
+            exe
+        };
+        let app = in_app("2.1.354");
+        let in_terminal = home.join(".local/bin/claude");
+        let install = |version: &str| {
+            let exe = home.join(".local/share/claude/versions").join(version);
+            make_exec(&exe);
+            let _ = std::fs::remove_file(&in_terminal);
+            std::fs::create_dir_all(in_terminal.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&exe, &in_terminal).unwrap();
+        };
+        // As numbers: 2.1.99 is before 2.1.354.
+        for (version, runs) in [
+            ("2.1.353", &app),
+            ("2.1.99", &app),
+            ("2.1.354", &in_terminal),
+            ("2.1.1000", &in_terminal),
+        ] {
+            install(version);
+            assert_eq!(find_claude_executable(&env, None).as_ref(), Some(runs));
+        }
+        // One whose path says no version is the owner's own: it stays.
+        std::fs::remove_file(&in_terminal).unwrap();
+        make_exec(&in_terminal);
+        assert_eq!(
+            find_claude_executable(&env, None),
+            Some(in_terminal.clone())
+        );
+        // A chosen one is never replaced.
+        install("2.1.353");
+        assert_eq!(
+            find_claude_executable(&env, Some(&in_terminal.to_string_lossy())),
+            Some(in_terminal)
+        );
     }
 
     #[cfg(unix)]

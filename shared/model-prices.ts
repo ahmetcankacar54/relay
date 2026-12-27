@@ -1,9 +1,11 @@
 /**
  * Anthropic API list prices, to show what Claude Code usage would cost on the
- * API. Hand-maintained: a new model needs a row and a release; until then its
- * tokens are reported as unpriced. Nothing is fetched at runtime.
+ * API. Hand-maintained; the app takes the price of a model that has no row here
+ * from the list Claude Code keeps on this computer (relay-core's `model_prices`),
+ * and reports its tokens as unpriced while that has none either. Nothing is
+ * fetched at runtime.
  */
-export const PRICES_CHECKED = "2026-11-11";
+export const PRICES_CHECKED = "2026-12-27";
 export const PRICES_SOURCE =
   "https://platform.claude.com/docs/en/about-claude/pricing";
 
@@ -45,6 +47,7 @@ const OPUS_5_5: ModelPrice = {
   fast: { input: 8, output: 40 },
   usGeo: true,
 };
+const OPUS_5_6: ModelPrice = { ...rates(4, 5, 8, 0.2, 20), usGeo: true };
 const OPUS_5: ModelPrice = {
   ...rates(5, 6.25, 10, 0.5, 25),
   fast: { input: 10, output: 50 },
@@ -72,6 +75,7 @@ const PRICES: Record<string, ModelPrice> = {
   "claude-mythos-5-1": FABLE_5_1,
   "claude-fable-5": FABLE_5,
   "claude-mythos-5": FABLE_5,
+  "claude-opus-5-6": OPUS_5_6,
   "claude-opus-5-5": OPUS_5_5,
   "claude-opus-5": OPUS_5,
   "claude-opus-4-8": OPUS_5,
@@ -80,6 +84,7 @@ const PRICES: Record<string, ModelPrice> = {
   "claude-opus-4-5": OPUS_4_5,
   "claude-opus-4-1": OPUS_4,
   "claude-opus-4": OPUS_4,
+  "claude-sonnet-5-6": SONNET_5_5,
   "claude-sonnet-5-5": SONNET_5_5,
   "claude-sonnet-5": SONNET_5,
   "claude-sonnet-4-6": SONNET_4_6,

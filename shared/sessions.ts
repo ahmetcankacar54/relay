@@ -416,6 +416,13 @@ export interface Model {
   defaultEffort?: string;
   isDefault: boolean;
   variants: ModelVariant[];
+  /** An earlier version, which the vendor lists after its current ones. */
+  older?: boolean;
+  /**
+   * The version of the agent's CLI the model needs, when the one here is before it: the model is
+   * listed, and cannot be chosen until the CLI is updated.
+   */
+  needsVersion?: string;
 }
 
 export interface Cursor {

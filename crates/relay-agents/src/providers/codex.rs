@@ -3752,6 +3752,7 @@ fn map_model(entry: &Value) -> Option<Model> {
         default_effort,
         is_default,
         variants: Vec::new(),
+        ..Model::default()
     })
 }
 

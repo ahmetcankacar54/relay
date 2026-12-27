@@ -96,8 +96,17 @@ struct ProviderSource {
     env: Env,
     accounts: Arc<dyn Accounts>,
     approver: Option<PathBuf>,
-    /// The file each agent's provider runs, as found when it was built; `None`: it has none.
-    built: Arc<Mutex<HashMap<Agent, Option<PathBuf>>>>,
+    /// The CLI each agent's provider runs, as found when it was built; `None`: it has none.
+    built: Arc<Mutex<HashMap<Agent, Option<FoundCli>>>>,
+}
+
+/// An agent's CLI as it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundCli {
+    file: PathBuf,
+    /// When Claude Code's file was written: it is updated in place, and which models it runs is
+    /// asked of it once and kept.
+    written: Option<std::time::SystemTime>,
 }
 
 impl ProviderSource {
@@ -120,9 +129,13 @@ impl ProviderSource {
         }
     }
 
-    /// The file `agent`'s CLI is found at now with `choices` (starts nothing).
-    fn found(&self, agent: Agent, choices: &CliChoices) -> Option<PathBuf> {
-        find_agent_executable(&self.env, agent, self.options(choices).chosen(agent))
+    /// `agent`'s CLI as it is found now with `choices` (starts nothing).
+    fn found(&self, agent: Agent, choices: &CliChoices) -> Option<FoundCli> {
+        let file = find_agent_executable(&self.env, agent, self.options(choices).chosen(agent))?;
+        let written = (agent == Agent::Claude)
+            .then(|| std::fs::metadata(&file).ok()?.modified().ok())
+            .flatten();
+        Some(FoundCli { file, written })
     }
 
     /// Builds `agent`'s provider from `choices`, noting the CLI it runs.
@@ -134,12 +147,12 @@ impl ProviderSource {
     }
 
     /// The CLI `agent`'s provider was last built with; `None` when it has none.
-    fn runs(&self, agent: Agent) -> Option<PathBuf> {
+    fn runs(&self, agent: Agent) -> Option<FoundCli> {
         lock(&self.built).get(&agent).cloned().flatten()
     }
 
     /// Whether the CLI found for `agent` now is not the one its provider runs: another file, one
-    /// it had none of, or none where it had one.
+    /// it had none of, none where it had one, or a Claude Code updated since.
     fn changed(&self, agent: Agent, choices: &CliChoices) -> bool {
         self.found(agent, choices) != self.runs(agent)
     }
@@ -268,6 +281,9 @@ pub fn accounts_changed(agent: Agent, account_id: Option<&str>) {
                 let Some(engine) = engine() else {
                     continue;
                 };
+                // The limits are read every few minutes: often enough for a phone, whose turns do
+                // not come through the page's calls.
+                find_claude_again();
                 for (agent, account_id) in next {
                     engine.accounts_changed(agent, account_id.as_deref());
                 }
@@ -940,6 +956,12 @@ fn refresh_running(agents: &[Agent]) {
     for agent in agents {
         refresh_provider(&engine, source.as_ref(), *agent, &choices);
     }
+}
+
+/// Looks for Claude Code again: it was updated, or the copy the Claude app keeps was replaced by a
+/// later one, which removes the old one. A few file checks when nothing changed.
+pub fn find_claude_again() {
+    refresh_running(&[Agent::Claude]);
 }
 
 /// Claude Code's chosen file changed (Settings, "Choose…"): its provider is built again from
@@ -2508,7 +2530,8 @@ mod tests {
             &choices
         ));
         assert!(available(&engine, "codex"));
-        assert!(source.runs(Agent::Codex).unwrap().ends_with("chosen/codex"));
+        let file_of = |agent| source.runs(agent).map(|cli| cli.file);
+        assert!(file_of(Agent::Codex).unwrap().ends_with("chosen/codex"));
         assert!(agents_changed());
         // The same CLI again: left as it is.
         assert!(!refresh_provider(
@@ -2523,12 +2546,7 @@ mod tests {
         stand_in(&chosen, "codex-two", &log, "exit 0");
         let two = codex_at("codex-two");
         assert!(refresh_provider(&engine, Some(&source), Agent::Codex, &two));
-        assert!(
-            source
-                .runs(Agent::Codex)
-                .unwrap()
-                .ends_with("chosen/codex-two")
-        );
+        assert!(file_of(Agent::Codex).unwrap().ends_with("chosen/codex-two"));
 
         // Gone: the agent has none.
         std::fs::remove_file(chosen.join("codex-two")).unwrap();
@@ -2546,9 +2564,13 @@ mod tests {
             };
             assert!(source.changed(Agent::Claude, &choices));
             swap_provider(&engine, Some(&source), Agent::Claude, &choices);
-            assert_eq!(source.runs(Agent::Claude).as_ref(), Some(file));
+            assert_eq!(file_of(Agent::Claude).as_ref(), Some(file));
             assert!(available(&engine, "claude"));
             assert!(!source.changed(Agent::Claude, &choices));
+            // Updated in place: the same file is a later Claude Code, which may run more models.
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            relay_core::fs_util::set_times(file, later).unwrap();
+            assert!(source.changed(Agent::Claude, &choices));
         }
         assert!(runs(&log).is_empty(), "nothing was run: {:?}", runs(&log));
         engine.shutdown();

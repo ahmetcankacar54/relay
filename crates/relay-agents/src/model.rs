@@ -633,7 +633,7 @@ pub struct ModelVariant {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
@@ -646,6 +646,13 @@ pub struct Model {
     pub is_default: bool,
     /// When the effort is part of the model id.
     pub variants: Vec<ModelVariant>,
+    /// An earlier version, which the vendor lists after its current ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub older: bool,
+    /// The version of the agent's CLI the model needs, when the one here is before it: the model
+    /// is listed, and cannot be chosen until the CLI is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

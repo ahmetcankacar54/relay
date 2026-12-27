@@ -1835,6 +1835,24 @@ const claudeList = (version: string): Model[] =>
     isDefault: false,
     variants: [],
   }));
+/**
+ * What Claude Code offers where it keeps no list: the short names, with their versions once an
+ * account is chosen, and Fable then by its full name.
+ */
+const shortNames = (accountId?: string): Model[] => {
+  const version = accountId ? " 5.5" : "";
+  const fable = {
+    efforts: [...CLAUDE_EFFORTS],
+    isDefault: false,
+    variants: [],
+  };
+  return [
+    ...claudeList(version),
+    accountId
+      ? { ...fable, id: "claude-fable-5-2", name: "Fable 5.2" }
+      : { ...fable, id: "fable", name: "Fable" },
+  ];
+};
 const TWO_ACCOUNTS: AccountInfo[] = [
   { id: "acc-personal", name: "Personal" },
   { id: "acc-work", name: "Work" },
@@ -1872,8 +1890,8 @@ test("a Claude model is found by either of its names, the short one only for the
   const found = (models: Model[], id: string) =>
     findModelById(models, id)?.listed.id;
   // Without an account the short names, and no versions; with one, Fable by its full name.
-  const early = modelsFor("claude");
-  const own = modelsFor("claude", "acc-1");
+  const early = shortNames();
+  const own = shortNames("acc-1");
   assert.equal(found(own, "fable"), "claude-fable-5-2");
   assert.equal(found(early, "claude-fable-5-2"), "fable");
   assert.equal(found(early, "claude-opus-4-8"), "opus");
@@ -1979,7 +1997,8 @@ test("a model and an effort chosen before the account stay chosen when the accou
   const script = makeScriptedClient({
     agents: [CLAUDE_AGENT],
     accountsByAgent: { claude: TWO_ACCOUNTS },
-    modelsHandler: (agent, accountId) => modelsFor(agent, accountId),
+    modelsHandler: (agent, accountId) =>
+      agent === "claude" ? shortNames(accountId) : modelsFor(agent),
   });
   const page = await mountNewSession(script);
   try {
@@ -2025,7 +2044,7 @@ test("the model list has a Default line only while nobody can name the default, 
     modelMenuRows({ models, selectedModelId, newSession, t }).map(
       (row) => `${row.selected ? "*" : ""}${row.key}`,
     );
-  const early = modelsFor("claude", "acc-1");
+  const early = shortNames("acc-1");
   const known = early.map((m) => ({ ...m, isDefault: m.id === "opus" }));
   const ids = ["opus", "sonnet", "haiku", "claude-fable-5-2"];
   assert.deepEqual(rows(early, undefined, true), ["*__default__", ...ids]);
@@ -2043,6 +2062,66 @@ test("the model list has a Default line only while nobody can name the default, 
     "*claude-fable-5-2",
   ]);
   assert.deepEqual(rows(known, "gone", true), ["*missing:gone", ...ids]);
+});
+
+test("a list with earlier versions shows them all under their own heading, and one this Claude Code is too old for is read, not chosen", async () => {
+  const listed = modelsFor("claude").map((model, index) =>
+    index === 0 ? { ...model, needsVersion: "2.1.354" } : model,
+  );
+  // A short name chosen before stands for the newest version that runs here, not the one that
+  // does not.
+  assert.equal(findModelById(listed, "opus")?.listed.id, "claude-opus-5");
+  assert.equal(
+    findModelById(modelsFor("claude"), "opus")?.listed.id,
+    "claude-opus-5-5",
+  );
+
+  const script = makeScriptedClient({
+    agents: [CLAUDE_AGENT],
+    accountsByAgent: { claude: [TWO_ACCOUNTS[0]] },
+    modelsHandler: () => listed,
+  });
+  const page = await mountNewSession(script);
+  const rows = () =>
+    collect(page.env.body).filter((n) => attr(n, "data-slot") === "model-row");
+  const row = (id: string) =>
+    page.slot("model-row", (n) => attr(n, "data-model-id") === id);
+  try {
+    await page.press(page.slot("model-chip"));
+    assert.deepEqual(
+      rows().map((n) => attr(n, "data-model-id")),
+      ["__default__", ...listed.map((model) => model.id)],
+    );
+    assert.equal(page.slot("model-menu-more"), undefined);
+    assert.equal(page.slot("model-menu-filter"), undefined);
+    // The heading stands before the first earlier version, and is no option of the list.
+    const order = collect(page.env.body)
+      .map((n) =>
+        attr(n, "data-slot") === "model-menu-older"
+          ? textOf(n)
+          : attr(n, "data-model-id"),
+      )
+      .filter(Boolean);
+    assert.equal(order[order.indexOf("Earlier versions") + 1], "claude-opus-5");
+
+    const blocked = row("claude-opus-5-5");
+    assert.equal(attr(blocked, "aria-disabled"), "true");
+    assert.match(textOf(blocked), /Opus 5\.5\s*needs an update/);
+    assert.match(attr(blocked, "title") ?? "", /Needs Claude Code 2\.1\.354/);
+    await page.press(blocked);
+    assert.match(textOf(page.slot("model-chip")), /^\s*Default/);
+    assert.ok(row("claude-opus-5"), "the menu stays open");
+
+    await page.press(row("claude-opus-5"));
+    await page.press(
+      page.slot("effort-option", (n) => attr(n, "data-effort") === "high"),
+    );
+    assert.match(textOf(page.slot("model-chip")), /^\s*Opus 5\s+High\s*$/);
+    await page.send("Hello");
+    assert.equal(script.createdThreads[0].model, "claude-opus-5");
+  } finally {
+    await page.unmount();
+  }
 });
 
 test("a long model list shows its first five and the rest on request, or at once when the chosen one is among them", async () => {
@@ -2088,7 +2167,8 @@ test("changing to another agent and back keeps what each was given; another proj
     projects: [makeProject("p1", "relay"), makeProject("p2", "storefront")],
     agents: [CLAUDE_AGENT, CODEX_AGENT],
     accountsByAgent: { claude: [TWO_ACCOUNTS[0]] },
-    modelsHandler: (agent, accountId) => modelsFor(agent, accountId),
+    modelsHandler: (agent, accountId) =>
+      agent === "claude" ? shortNames(accountId) : modelsFor(agent),
   });
   const page = await mountNewSession(script);
   const agent = (id: Agent) =>

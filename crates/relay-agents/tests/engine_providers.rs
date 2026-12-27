@@ -84,6 +84,7 @@ impl Provider for Probe {
             default_effort: None,
             is_default: true,
             variants: vec![],
+            ..Model::default()
         }]
     }
 

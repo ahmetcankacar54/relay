@@ -3327,6 +3327,7 @@ pub fn parse_models(output: &str) -> Vec<Model> {
                 default_effort: Some(default_pair.0.to_owned()),
                 is_default: false,
                 variants,
+                ..Model::default()
             });
         } else {
             models.push(Model {
@@ -3337,6 +3338,7 @@ pub fn parse_models(output: &str) -> Vec<Model> {
                 default_effort: None,
                 is_default: false,
                 variants: Vec::new(),
+                ..Model::default()
             });
         }
     }
