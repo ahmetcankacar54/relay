@@ -32,14 +32,14 @@
       width: 1280px;
       height: 800px;
     }
-    /* Recent requests' rows, under the stats (proxy-on.png: rows from y 376 to the window's edge). */
+    /* Recent requests' rows, under the stats (proxy-on.png: rows from y 458 to the window's edge). */
     #gw-rows-cover {
       position: absolute;
-      left: 852px;
-      top: 376px;
-      width: 383px;
-      height: 424px;
-      background: #ffffff;
+      left: 884px;
+      top: 458px;
+      width: 368px;
+      height: 342px;
+      background: #f5f4f2;
     }
     #gw-win .lights i {
       position: absolute;
@@ -72,8 +72,8 @@
     const cam = (s, fx, fy) => ({ scale: s, x: 960 - fx * s, y: 540 - fy * s });
     const home = cam(0.96, 375, 400);
     // Punch-ins put the frame's left edge at x 224, past the sidebar; the window's right edge shows.
-    const toggle = cam(1.7, 789, 260); // the page's own line and the gateway switch
-    const requests = cam(1.8, 757, 508); // the pool (Full, 22 %) beside Recent requests
+    const toggle = cam(1.7, 789, 240); // the page's own line, the gateway switch and its note
+    const requests = cam(1.8, 757, 562); // the pool (Full, 35 %) beside Recent requests
 
     // The window waits at the home stage, then pushes in on the switch.
     tl.fromTo("#gw-win", home, { ...toggle, duration: 0.6, ease: "power2.inOut" }, 0.1);
@@ -82,7 +82,8 @@
     tl.fromTo("#gw-on", { opacity: 0 }, { opacity: 1, duration: 0.034, ease: "none" }, 1.1);
     tl.to("#gw-win", { ...requests, duration: 0.6, ease: "power2.inOut" }, 1.5);
     // The newest requests arrive top down: Personal · Backup answers, Personal · Max's 429 moves on.
-    const rowTops = [51, 119, 189, 239, 291, 342, 393, 424];
+    // The row the window's bottom edge would cut stays covered.
+    const rowTops = [48, 115, 182, 231, 280, 329];
     tl.fromTo(
       "#gw-rows-cover",
       { clipPath: "inset(0px 0px 0px 0px)" },

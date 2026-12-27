@@ -64,7 +64,7 @@
   </style>
   <div id="root" data-composition-id="overview" data-width="1920" data-height="1080">
     <div id="ov-win">
-      <img src="assets/ui/overview.png" alt="Relay's Overview: Personal · Backup in use, and every Claude, Codex and Antigravity account with its 5-hour and weekly limits" />
+      <img src="assets/ui/overview.png" alt="Relay's Overview: Personal · Backup in use at 35 %, the Codex and Antigravity accounts in use beside it, and the other accounts under them" />
       <div class="lights">
         <i style="left: 16px; background: #ff5f57"></i>
         <i style="left: 36px; background: #febc2e"></i>
@@ -81,13 +81,13 @@
   <script>
     const tl = gsap.timeline({ paused: true });
     const cam = (s, fx, fy) => ({ scale: s, x: 960 - fx * s, y: 540 - fy * s });
-    const close = cam(1.7, 789, 318); // the account in use; the frame's left edge is past the sidebar
+    const close = cam(1.7, 789, 300); // the accounts in use; the frame's left edge is past the sidebar
     const home = cam(0.96, 375, 400); // the whole window on the right, titles on the left
 
-    // The switch window's card lands in the account card as the window settles around it.
+    // The switch window's card lands on the account in use as the window settles around it.
     tl.fromTo("#ov-win", cam(1.9, 800, 300), { ...close, duration: 0.6, ease: "expo.out" }, 0);
     tl.fromTo("#ov-win", { opacity: 0 }, { opacity: 1, duration: 0.3, ease: "power1.out" }, 0);
-    // Hold on "Personal · Backup … In use", then pull back to the whole window.
+    // Hold on "Personal · Backup, 35 % used", then pull back to the whole window.
     tl.to("#ov-win", { ...home, duration: 0.6, ease: "power2.inOut" }, 1.85);
     const words = { opacity: 1, filter: "blur(0px)", duration: 0.16, ease: "power2.out", stagger: 0.07 };
     tl.fromTo("#ov-title h2 span", { opacity: 0, filter: "blur(8px)" }, words, 2.55);

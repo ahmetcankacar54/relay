@@ -36,11 +36,11 @@
       box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14);
     }
     /* One strip per timeline row of the Today chart, cut from planning.png
-       (planning-bare.png eval: the rows' tracks start at x 398 and are 845 px wide). */
+       (planning-bare.png eval: the rows' tracks start at x 426 and are 805 px wide). */
     #pl-win .strip {
       position: absolute;
-      left: 398px;
-      width: 845px;
+      left: 426px;
+      width: 805px;
       background-image: url("assets/ui/planning.png");
       background-size: 1280px 800px;
       background-repeat: no-repeat;
@@ -73,10 +73,10 @@
   <div id="root" data-composition-id="planning" data-width="1920" data-height="1080">
     <div id="pl-win">
       <img src="assets/ui/planning-bare.png" alt="Relay's Planning page: today's chart with Personal · Max, Personal · Backup and Studio, and This plan: No gaps · 2 switches" />
-      <div id="pl-row-forecast" class="strip" style="top: 165px; height: 26px; background-position: -398px -165px"></div>
-      <div id="pl-row-max" class="strip" style="top: 196px; height: 18px; background-position: -398px -196px"></div>
-      <div id="pl-row-backup" class="strip" style="top: 223px; height: 18px; background-position: -398px -223px"></div>
-      <div id="pl-row-studio" class="strip" style="top: 250px; height: 18px; background-position: -398px -250px"></div>
+      <div id="pl-row-forecast" class="strip" style="top: 165px; height: 26px; background-position: -426px -165px"></div>
+      <div id="pl-row-max" class="strip" style="top: 196px; height: 18px; background-position: -426px -196px"></div>
+      <div id="pl-row-backup" class="strip" style="top: 223px; height: 18px; background-position: -426px -223px"></div>
+      <div id="pl-row-studio" class="strip" style="top: 250px; height: 18px; background-position: -426px -250px"></div>
       <div class="lights">
         <i style="left: 16px; background: #ff5f57"></i>
         <i style="left: 36px; background: #febc2e"></i>
@@ -94,7 +94,7 @@
     const tl = gsap.timeline({ paused: true });
     const cam = (s, fx, fy) => ({ scale: s, x: 960 - fx * s, y: 540 - fy * s });
     const home = cam(0.96, 375, 400);
-    const chart = cam(1.65, 806, 327); // the Today chart and "This plan: No gaps · 2 switches"
+    const chart = cam(1.65, 806, 322); // the Today chart and "This plan: No gaps · 2 switches"
     const words = { opacity: 1, filter: "blur(0px)", duration: 0.16, ease: "power2.out", stagger: 0.07 };
     const hidden = { opacity: 0, filter: "blur(8px)" };
 

@@ -13,8 +13,8 @@ It is rendered by `scripts/homebrew-cask.mjs` from a release's `SHA256SUMS.txt`,
 never edited by hand:
 
 ```sh
-gh release download v0.29.0 --pattern SHA256SUMS.txt
-node scripts/homebrew-cask.mjs 0.29.0 SHA256SUMS.txt --output packaging/homebrew/Casks/relay.rb
+gh release download v1.0.0 --pattern SHA256SUMS.txt
+node scripts/homebrew-cask.mjs 1.0.0 SHA256SUMS.txt --output packaging/homebrew/Casks/relay.rb
 ```
 
 `npm run release` writes the same file to `release/homebrew/Casks/relay.rb`.

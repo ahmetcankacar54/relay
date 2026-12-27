@@ -197,6 +197,7 @@ a:hover { text-decoration-thickness: 2px; }
     linear-gradient(var(--rule-strong), var(--rule-strong)) 0 100% / 100% 1px no-repeat;
 }
 #switching { --at: 14%; }
+#sessions { --at: 22%; }
 #limits { --at: 30%; }
 #planner { --at: 46%; }
 #gateway { --at: 62%; }

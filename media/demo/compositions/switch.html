@@ -49,8 +49,8 @@
       0.06,
     );
     // The story plays: leaving 0-1.2 s, waiting 1.2-1.7 s, returning 1.7-4.2 s (the video holds after).
-    // 4.35 s: carried into the Overview's account card (centre 904, 185 at the Overview's 1.7x).
-    tl.to("#sw-card", { x: -56, y: -355, scale: 0.42, duration: 0.42, ease: "power3.inOut" }, 4.35);
+    // 4.35 s: carried into the Overview's account in use (centre 311, 251 at the Overview's 1.7x).
+    tl.to("#sw-card", { x: -649, y: -289, scale: 0.42, duration: 0.42, ease: "power3.inOut" }, 4.35);
     tl.fromTo("#sw-card", { filter: "blur(0px)" }, { filter: "blur(6px)", duration: 0.2, ease: "power2.in" }, 4.4);
     tl.to("#sw-card", { opacity: 0, duration: 0.18, ease: "power2.in" }, 4.6);
     window.__timelines["switch"] = tl;

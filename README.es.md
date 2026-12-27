@@ -26,7 +26,7 @@ ve de un vistazo cada límite de 5 horas y semanal, y deja que una pasarela loca
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
-  <img src="docs/images/overview-light.webp" width="900" alt="El Resumen de Relay: la cuenta en uso con sus límites de 5 horas, semanal y por modelo, la siguiente cuenta a la que cambiar, y cada cuenta de Claude, Codex y Antigravity con sus límites">
+  <img src="docs/images/overview-light.webp" width="900" alt="El Resumen de Relay: para Claude, Codex y Antigravity, la cuenta en uso con el límite que cuenta y cuándo cambia, y debajo las demás cuentas">
 </picture>
 
 </div>
@@ -40,6 +40,7 @@ Relay lo resuelve desde la barra de menús:
 - **Cambio con un clic.** Relay cierra la app de Claude, restaura la sesión guardada de la otra cuenta y la vuelve a abrir. Nada que volver a escribir, sin idas y vueltas por el navegador.
 - **Tu historial de Code te acompaña.** Las conversaciones y los proyectos de Claude Code se combinan entre las cuentas que elijas, así que la misma conversación está ahí después de cada cambio, con su modo de permisos.
 - **Todos los límites, todas las cuentas.** Límites de 5 horas, semanales y por modelo (Opus, Fable) con sus horas de reinicio, para cuentas de Claude, OpenAI Codex y Google Antigravity, actualizados en segundo plano.
+- **Tus agentes en una sola ventana.** Claude Code, Codex y Antigravity trabajan en tus proyectos, lo que te espera queda arriba, y tu propio teléfono también puede participar.
 - **Un plan para tu día.** Relay escalona los periodos de 5 horas de cada cuenta a lo largo de tu horario de trabajo, para que la siguiente cuenta esté lista antes de que se agote la actual.
 - **Una pasarela que gasta la cuenta adecuada.** Apunta Claude Code, Codex CLI u omp a una sola dirección local; cada solicitud va a la cuenta que tiene margen, y las sesiones y cachés se quedan en su cuenta. Está desactivada por defecto; lee [Términos y riesgos](#términos-y-riesgos) antes de activarla.
 
@@ -51,8 +52,8 @@ Relay es gratuito, de código abierto (MIT), funciona por completo en tu Mac y n
 | --- | --- | --- |
 | **macOS 14+** (Apple silicon) | [`Relay-<version>-arm64.dmg`](https://github.com/ahmetcankacar54/relay/releases/latest) | La plataforma principal: panel de la barra de menús, widget, cambio automático. |
 | **Windows 10/11** (x64) | [`Relay-Setup-<version>-x64.exe`](https://github.com/ahmetcankacar54/relay/releases/latest) | Cambio manual, límites, cuentas, pasarela. Necesita WebView2 (incluido en Windows 11). Experimental: aún no probado en una máquina real. |
-| **Linux** (x64) | [`Relay-<version>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Funciona con el Claude Desktop oficial para Linux. Necesita webkit2gtk-4.1 (Ubuntu 22.04 o posterior). |
-| **CLI** (macOS) | `npm i -g @ahmetcankacar/relay` | `relay switch`, `relay usage`, `relay run` … consulta la [guía de la CLI](cli/README.md). |
+| **Linux** (x64) | [`Relay-<version>-x86_64.AppImage`](https://github.com/ahmetcankacar54/relay/releases/latest) | Funciona con el Claude Desktop oficial para Linux. Necesita Ubuntu 22.04 o posterior (glibc 2.35). |
+| **CLI** (macOS, Linux, Windows) | `npm i -g @ahmetcankacar/relay` | `relay usage`, `relay run`, `relay switch` (macOS) … consulta la [guía de la CLI](cli/README.md). |
 
 Cada versión incluye un `SHA256SUMS.txt` y se actualiza sola desde GitHub Releases.
 
@@ -73,6 +74,7 @@ Relay 1.0 es una app nativa hecha con Tauri: un núcleo en Rust bajo la misma in
 | La app de Claude con sesión iniciada en una cuenta | **Cuentas → Añadir cuenta**. Relay guarda esa sesión y también encuentra las sesiones de Codex CLI en este Mac. |
 | Otra cuenta de Claude | **Añadir cuenta → Iniciar sesión con otra cuenta de Claude**. La app de Claude se abre en su pantalla de inicio de sesión; inicia sesión y abre Code una vez, y Relay la guarda por sí solo. |
 | Cuentas añadidas | Haz clic en **Cambiar** junto a una cuenta en la barra de menús o en el Resumen. |
+| Un proyecto en el que debe trabajar un agente | **Sesiones → Añadir proyecto**; después elige el agente y escribe qué hacer. |
 | Varias cuentas y una jornada de trabajo | **Planificación** → elige las cuentas y tu horario de trabajo. |
 | Claude Code o Codex CLI en una terminal | **Proxy y pasarela → Herramientas → Conectar** los dirige a la pasarela con un clic (y los devuelve). |
 
@@ -82,19 +84,32 @@ Relay 1.0 es una app nativa hecha con Tauri: un núcleo en Rust bajo la misma in
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp">
-  <img src="docs/images/accounts-light.webp" width="900" alt="La página Cuentas agrupada por proveedor y grupo de trabajo, con el estado de cada cuenta, su uso de 5 horas y semanal, y su siguiente acción">
+  <img src="docs/images/accounts-light.webp" width="900" alt="La página Cuentas agrupada por proveedor, una línea por cuenta: su nombre, su siguiente paso y el límite que cuenta, con el momento en que cambia">
 </picture>
 
-- Cuentas de Claude, OpenAI Codex y Google Antigravity en una sola lista, agrupadas por proveedor y grupo de trabajo, ordenadas por nombre, uso de 5 horas o próximo reinicio; los grupos contraídos se recuerdan.
-- Un estado por cuenta (Lista, En uso, Casi agotado, Datos de uso desactualizados…) y como mucho una acción: cambiar, actualizar o volver a conectar.
+- Cuentas de Claude, OpenAI Codex y Google Antigravity en una sola lista, agrupadas por proveedor o por grupo de trabajo, ordenadas por nombre, uso de 5 horas o próximo reinicio; los grupos contraídos se recuerdan.
+- Una línea por cuenta: su nombre, el único paso que necesita (cambiar, actualizar, guardar la sesión) y el límite que cuenta, con el momento en que cambia. El plan, la dirección y los demás límites aparecen al pasar el puntero.
 - Las conexiones de cada cuenta en un solo lugar: la sesión de la app de Claude, la sesión de uso, la extensión de navegador de Claude y el `claude` de la terminal.
 
 ### Cambios que conservan tu trabajo
 
 - **Cambia** desde la barra de menús, la ventana, el widget o la CLI. Es un reinicio limpio de la app de Claude, tras una copia de seguridad cifrada de los archivos que modifica; un cambio interrumpido se puede restaurar.
 - **Historial de Code compartido**: las conversaciones y los proyectos locales de las cuentas que elijas (también entre empresas) se combinan en cada cambio. Las conversaciones eliminadas siguen eliminadas; el modo de permisos Bypass nunca se traslada.
-- **Cambio automático** (opcional): cuando cierras la app de Claude, o —experimental, macOS— cuando la cuenta activa llega a su límite, Relay elige la cuenta con más margen utilizable, cambia una vez y envía un mensaje de continuación a cada conversación que se detuvo.
+- **Cambio automático** (opcional): cuando cierras la app de Claude, o —experimental, macOS— cuando la cuenta activa llega a su límite, Relay elige la siguiente cuenta según tu regla (la mejor, primero el reinicio semanal o agotar primero), cambia una vez y envía un mensaje de continuación a cada conversación que se detuvo.
 - Los borradores que dejaste sin enviar en la app de Claude se guardan al cambiar, listos para copiarlos de vuelta (en macOS, Relay puede volver a escribirlos por ti; experimental).
+
+### Sesiones: tus agentes en una sola ventana
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sessions-dark.webp">
+  <img src="docs/images/sessions-light.webp" width="900" alt="La página Sesiones: arriba, las sesiones que esperan una aprobación o una respuesta; debajo, los proyectos con sus sesiones; una sesión abierta y, a su lado, los cambios del proyecto">
+</picture>
+
+- Claude Code, Codex y Antigravity trabajan en tus proyectos, cada uno con su propia herramienta de línea de comandos. Las sesiones que necesitan tu aprobación o una respuesta quedan al principio de la lista.
+- Una aprobación muestra el comando o el cambio completo antes de que lo permitas. Tú eliges cuánto puede hacer un agente sin preguntar, desde «Solo lectura» hasta «Acceso completo»; las sesiones nuevas empiezan en «Puede editar».
+- El modelo, el esfuerzo y la cuenta están junto al cuadro de mensaje, con la parte ya usada del límite de la cuenta. Cuando un límite detiene una sesión, puede continuar por sí sola en cuanto el límite se renueva.
+- **Cambios** muestra el diff del proyecto: comenta sus líneas y haz commits en tu ordenador. Relay nunca hace push. Una sesión también puede trabajar en su propia copia del proyecto (un worktree de git), donde un turno se puede deshacer.
+- **En tu teléfono** (opcional): la misma página en tu propio teléfono, a través de [Tailscale](https://tailscale.com). Vinculas cada teléfono con un código de un solo uso y eliges qué proyectos y cuentas de Claude pueden ver los teléfonos. Para los teléfonos, Relay solo escucha en tu ordenador.
 
 ### Límites, historial y costo
 
@@ -128,17 +143,18 @@ Relay 1.0 es una app nativa hecha con Tauri: un núcleo en Rust bajo la misma in
 - Un endpoint local, protegido con clave, para Claude Code, Codex CLI y omp. Las solicitudes van a la cuenta cuya semana termina antes y que todavía tiene margen, comparado en capacidad real (un Max 20× al 85 % todavía tiene más margen que un Pro recién reiniciado).
 - Las sesiones se quedan en su cuenta y en su caché de prompts; una cuenta ocupada se vacía al inicio de un prompt, no a mitad.
 - Solo escucha en este Mac, o en tu red de Tailscale si así lo eliges.
-- **Desbordamiento a claves de API.** Cuando todas las cuentas de suscripción están en su límite, las solicitudes de Claude pueden ir a una clave de API en lugar de fallar: la API de Anthropic, OpenRouter, DeepSeek, Kimi, GLM o cualquier URL compatible con Anthropic, en el orden que elijas. El coste de cada solicitud aparece en el registro, y un tope diario en dólares detiene el desbordamiento el resto del día. Las claves se guardan cifradas como los inicios de sesión y nunca se muestran completas. Las claves de API se cobran por token y están pensadas para este uso, así que el desbordamiento no tiene el riesgo de las suscripciones. Las solicitudes de Codex nunca se desbordan.
+- **Desbordamiento a claves de API.** Cuando todas las cuentas de suscripción están en su límite, las solicitudes de Claude pueden ir a una clave de API en lugar de fallar: la API de Anthropic, OpenRouter, DeepSeek, Kimi, GLM o cualquier URL compatible con Anthropic, en el orden que elijas. El coste de cada solicitud aparece en el registro, y un tope diario en dólares detiene el desbordamiento el resto del día; para Kimi, GLM y otras URL, introduce antes sus precios o su coste no contará para el tope. Las claves se guardan cifradas como los inicios de sesión y nunca se muestran completas. Las claves de API se cobran por token y están pensadas para este uso, así que el desbordamiento no tiene el riesgo de las suscripciones. Las solicitudes de Codex nunca se desbordan.
 - Desactivada hasta que la actives. Es la parte de Relay más alejada del uso ordinario; consulta [Términos y riesgos](#términos-y-riesgos).
 
 ### Barra de menús, widget y CLI
 
-<img src="docs/images/panel-dark.webp" width="300" align="right" alt="El panel de la barra de menús de Relay: la cuenta en uso con sus límites, las cuentas cerca del límite con un cambio sugerido y el estado de la automatización">
+<img src="docs/images/panel-dark.webp" width="300" align="right" alt="El panel de la barra de menús de Relay: las sesiones que te esperan, la cuenta en uso con sus límites, las cuentas cerca del límite con un cambio sugerido y el estado de la automatización">
 
-- **Panel de la barra de menús**: la cuenta en uso, sus límites, la siguiente cuenta sugerida y un cambio con un clic. Elige qué muestra el título de la barra de menús (uso de 5 horas, tiempo restante, tokens o valor API de hoy).
+- **Panel de la barra de menús**: la cuenta en uso, sus límites, la siguiente cuenta sugerida con un cambio en un clic y las sesiones que te esperan. Elige qué muestra el título de la barra de menús (uso de 5 horas, tiempo restante, tokens o valor API de hoy).
 - **Widgets de escritorio** (macOS): tu cuenta, todas las cuentas, hoy y los últimos 7 días.
-- **CLI `relay`**: `relay status`, `relay switch work`, `relay usage`, `relay run work` (Claude Code con esa cuenta), `relay tokens`, `relay proxy start`. `--json` para scripts.
-- Todo se maneja bien con el teclado: ⌘1–⌘8 para las páginas, ⌘K para buscar cuentas, flechas para recorrer las listas.
+- **Notificaciones** que eliges una a una, también en tu teléfono con [ntfy](https://ntfy.sh) o en un webhook. Los atajos abren Relay, o cambian a la cuenta sugerida después de preguntar, desde cualquier app.
+- **CLI `relay`**: `relay status`, `relay switch work`, `relay usage`, `relay run work` (Claude Code con esa cuenta), `relay tokens`, `relay proxy start`. `relay mcp` permite que un agente de programación lea tus límites y pase una tarea a Codex o Antigravity. `--json` para scripts.
+- Todo se maneja bien con el teclado: ⌘1–⌘9 para las páginas; ⌘K para comandos, páginas, secciones de Ajustes, cuentas y sesiones; ⌘F para buscar en una lista; flechas para recorrer las listas.
 
 <br clear="right">
 
@@ -155,21 +171,26 @@ English, Türkçe, Deutsch, Français, Español, Português (Brasil), Italiano, 
 | Cambiar la app de Claude entre cuentas | ✅ | ✅ | ✅ |
 | Historial de Claude Code compartido | ✅ | ✅ | ✅ |
 | Límites, historial, tokens y costo | ✅ | ✅ | ✅ |
+| Sesiones con Claude Code, Codex y Antigravity | ✅ | ✅ | ✅ |
 | Pasarela para Claude Code / Codex CLI / omp | ✅ | ✅ | ✅ |
 | Planificador | ✅ | ✅ | ✅ |
 | Inicio anticipado de los periodos de 5 horas | ✅ | — | ✅ |
 | Cambio automático al cerrar la app de Claude | ✅ | — | ✅ |
 | Cambiar y continuar al llegar al límite (experimental) | ✅ | — | — |
-| Panel de la barra de menús, widget, CLI `relay` | ✅ | — | — |
+| CLI `relay` | ✅ | ✅ ¹ | ✅ ¹ |
+| Panel de la barra de menús, widget | ✅ | — | — |
 
-macOS es la plataforma principal. La versión para Windows todavía no se ha probado en una máquina real; los informes son bienvenidos.
+¹ Guardar cuentas de la app de Claude y cambiar entre ellas desde la CLI solo funciona en macOS.
+
+macOS es la plataforma principal. La versión para Windows todavía no se ha probado en una máquina real, y Sesiones solo se ha probado en macOS; los informes son bienvenidos.
 
 **Uso de recursos:** en reposo en la barra de menús, Relay se mantiene por debajo del 1 % de CPU y de 250 MB de memoria entre todos sus procesos, y no muestra ningún aviso del Llavero ([cómo se mide](docs/development.md#resource-use)).
 
 ## Privacidad y seguridad
 
 - **Solo local.** Relay no tiene cuenta, ni servidor, ni **telemetría ni analíticas**. Sus datos están en `~/Library/Application Support/Relay` (macOS) o en `~/.config/Relay` (Linux).
-- **Con quién se comunica:** con los servicios que tus cuentas ya usan —`claude.ai`, `api.anthropic.com` (uso y perfil), `chatgpt.com` / `api.openai.com` (Codex), `cloudcode-pa.googleapis.com` (Antigravity)—, con `api.github.com` para sus propias actualizaciones y con `github.com` para descargar un asistente de versión fija (CLIProxyAPI, con su SHA-256 comprobado) la primera vez que Relay lo necesita para una cuenta de Antigravity, y de nuevo cuando una actualización fija una versión nueva.
+- **Con quién se comunica:** con los servicios que tus cuentas ya usan —`claude.ai`, `api.anthropic.com` (uso y perfil), `chatgpt.com` / `api.openai.com` (Codex), `cloudcode-pa.googleapis.com` (Antigravity)—, con `api.github.com` para sus propias actualizaciones y con `github.com` para descargar un asistente de versión fija (CLIProxyAPI, con su SHA-256 comprobado) la primera vez que Relay lo necesita para una cuenta de Antigravity, y de nuevo cuando una actualización fija una versión nueva. Solo si los configuras: tu servidor ntfy o tu webhook, los proveedores de tus claves de desbordamiento, y GitHub, Cursor o Google para los límites de Copilot, Cursor y Gemini CLI.
+- **Las sesiones** inician la herramienta de línea de comandos propia de cada proveedor con el inicio de sesión que ya tiene; en Claude, el de la cuenta que eliges. El acceso desde el teléfono está desactivado hasta que lo actives, y Relay solo escucha a los teléfonos en este ordenador.
 - **Las credenciales** nunca llegan a la interfaz. Las sesiones guardadas de la app de Claude se cifran con una clave guardada en el Llavero de macOS (Keychain), o en Secret Service o KWallet en Linux. Los archivos que contienen la clave de la pasarela se escriben para que solo tú puedas leerlos.
 - **Los archivos de la app de Claude** solo se modifican mientras está cerrada, tras una copia de seguridad cifrada y un registro de escritura.
 - **App reforzada:** sin herramientas de desarrollo en las versiones publicadas, solo las propias páginas de Relay pueden llamar a la app, y una política de seguridad de contenido estricta.
@@ -182,7 +203,7 @@ Relay no es oficial, y parte de lo que hace no es la forma en que Anthropic quie
 
 - **Qué dicen los términos de Anthropic.** La [página legal y de cumplimiento de Claude Code](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) dice que las sesiones de suscripción (Free, Pro, Max, Ultra) son para el uso ordinario de Claude Code y de las apps propias de Anthropic; que las herramientas de terceros no deben almacenar, enrutar ni intermediar esas sesiones; y que los límites anunciados presuponen un uso ordinario e individual. Anthropic dice que puede hacer cumplir esto sin previo aviso.
 - **La Política de uso de Anthropic (vigente desde el 12 de noviembre de 2026).** La [Política de uso](https://www.anthropic.com/legal/aup) prohíbe a los usuarios: "Resell, proxy, or otherwise provide access to Claude through unauthorized means, including services that route requests through consumer subscriptions or misrepresent the product or client being used." (Revender, hacer de proxy o dar acceso a Claude por medios no autorizados, incluidos los servicios que enrutan solicitudes a través de suscripciones de consumo o que falsean el producto o el cliente usado). Dos funciones de Relay caen bajo esta cláusula: la pasarela con cuentas de suscripción de Claude enruta solicitudes a través de suscripciones de consumo, y omp conectado a la pasarela envía sus solicitudes como Claude Code. Relay muestra esta cláusula y te pide aceptarla antes de activar cualquiera de las dos; la CLI `relay` pide `--yes`.
-- **Qué hace Relay.** Relay guarda las sesiones de tus cuentas en tu equipo, cifradas, para poder cambiar la app de Claude y leer los límites. La pasarela va más allá: envía solicitudes de Claude Code a tus cuentas con esas sesiones y, cuando omp está conectado, las solicitudes de omp llegan a Claude con la misma forma que las de Claude Code.
+- **Qué hace Relay.** Relay guarda las sesiones de tus cuentas en tu equipo, cifradas, para poder cambiar la app de Claude y leer los límites. La pasarela va más allá: envía solicitudes de Claude Code a tus cuentas con esas sesiones y, cuando omp está conectado, las solicitudes de omp llegan a Claude con la misma forma que las de Claude Code. Las sesiones inician las herramientas de línea de comandos de los propios proveedores; Relay no envía por su cuenta ninguna solicitud a un modelo para ellas.
 - **Qué puede pasar.** Anthropic puede bloquear esas solicitudes, o limitar o suspender una cuenta que las use. Relay no puede impedirlo, y lo usas bajo tu propio riesgo (consulta la [licencia](LICENSE)).
 - **Dónde está el riesgo.** Cambiar la app de Claude y leer los límites es lo más cercano al uso ordinario. La pasarela está más lejos, y omp a través de una cuenta de Claude es lo más lejano. La pasarela está desactivada hasta que la actives; déjala desactivada si prefieres no asumir ese riesgo.
 - **Cuentas de trabajo.** Un puesto Team o Enterprise también se rige por el acuerdo de tu empresa con Anthropic. Pregunta a tu administrador antes de añadirlo, y usa solo cuentas que sean tuyas.
