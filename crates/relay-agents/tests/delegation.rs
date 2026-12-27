@@ -1052,29 +1052,27 @@ fn work_cut_short_by_a_quit_is_stopped_and_can_go_on_after_it() {
     assert!(world.given(&parent)[2].1);
 }
 
+#[cfg(unix)]
 fn git(folder: &std::path::Path, arguments: &[&str]) {
-    let settings = [
-        "-c",
-        "user.name=A",
-        "-c",
-        "user.email=a@example.com",
-        "-c",
-        "commit.gpgsign=false",
-    ];
     let done = std::process::Command::new("git")
         .current_dir(folder)
-        .args(settings)
+        .args(["-c", "commit.gpgsign=false"])
         .args(arguments)
         .output()
         .unwrap();
     assert!(done.status.success(), "git {arguments:?}: {done:?}");
 }
 
+// As the working copies' own tests (`worktrees.rs`).
+#[cfg(unix)]
 #[test]
 fn work_is_done_in_the_working_copy_of_the_session_that_gives_it() {
     let world = World::new();
     let folder = world.tmp.path().join("shop");
     git(&folder, &["init", "-q", "-b", "main"]);
+    // The computer may have no name of its own for commits.
+    git(&folder, &["config", "user.name", "A"]);
+    git(&folder, &["config", "user.email", "a@example.com"]);
     std::fs::write(folder.join("cart.txt"), "cart\n").unwrap();
     git(&folder, &["add", "."]);
     git(&folder, &["commit", "-q", "-m", "first"]);
