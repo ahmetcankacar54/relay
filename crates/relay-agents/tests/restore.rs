@@ -13,14 +13,14 @@
 //!
 //! This process's `HOME` is the tests' own too: its `.gitconfig` names an ignore file that lists
 //! `.env`.
-
-#![cfg(unix)]
+//!
+//! Windows runs no such script: there the real git runs, and the tests that need the script are
+//! left out.
 
 #[path = "support/rights.rs"]
 mod rights;
 
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,6 +40,7 @@ use relay_agents::restore::{
 };
 use relay_agents::store::{Continuation, ContinueTarget, RestorePoint, Store};
 use relay_agents::worktrees::{COPY_BUSY_TEXT, COPY_DELETED_TEXT, COPY_MOVED_TEXT, NO_COPY_TEXT};
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -60,27 +61,7 @@ fn real_git() -> &'static Path {
 fn fake_git() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let real = real_git().display().to_string();
         let bin = tempfile::tempdir().unwrap().keep();
-        let script = bin.join("git");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-                 for a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
-                 case \" $* \" in\n\
-                 *\" add -A \"*) if [ -e \"$w.slow-point\" ]; then : > \"$w.adding\"; sleep 2; fi;;\n\
-                 *\" commit-tree \"*) if [ -e \"$w.fail-point\" ]; then exit 1; fi;;\n\
-                 *\" checkout-index \"*) \
-                 if [ -e \"$w.slow-write\" ]; then : > \"$w.writing\"; sleep 1; fi\n\
-                 if [ -e \"$w.swap\" ]; then '{real}' \"$@\"; s=$?; \
-                 mv \"$w/sub\" \"$w.sub-moved\"; ln -s \"$(cat \"$w.swap\")\" \"$w/sub\"; exit $s; fi;;\n\
-                 esac\n\
-                 exec '{real}' \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = bin.join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("ignore"), ".env\n").unwrap();
@@ -89,12 +70,37 @@ fn fake_git() -> &'static Path {
             "[core]\n\texcludesFile = ~/ignore\n",
         )
         .unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let real = real_git().display().to_string();
+            let script = bin.join("git");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     for a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
+                     case \" $* \" in\n\
+                     *\" add -A \"*) if [ -e \"$w.slow-point\" ]; then : > \"$w.adding\"; sleep 2; fi;;\n\
+                     *\" commit-tree \"*) if [ -e \"$w.fail-point\" ]; then exit 1; fi;;\n\
+                     *\" checkout-index \"*) \
+                     if [ -e \"$w.slow-write\" ]; then : > \"$w.writing\"; sleep 1; fi\n\
+                     if [ -e \"$w.swap\" ]; then '{real}' \"$@\"; s=$?; \
+                     mv \"$w/sub\" \"$w.sub-moved\"; ln -s \"$(cat \"$w.swap\")\" \"$w/sub\"; exit $s; fi;;\n\
+                     esac\n\
+                     exec '{real}' \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::var("PATH").unwrap_or_default();
+            // SAFETY: as below.
+            unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        }
         // SAFETY: set once, before this test binary starts an engine or any child process.
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("XDG_CONFIG_HOME");
-            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
         }
         bin
     })
@@ -201,8 +207,59 @@ impl Copy {
     }
 
     /// A file beside the copy's folder that steers the `git` script.
+    #[cfg(unix)]
     fn marker(&self, name: &str) -> PathBuf {
         PathBuf::from(format!("{}.{name}", self.real.display()))
+    }
+
+    /// `ro/f.txt` cannot be written until what this answers is dropped.
+    fn stuck(&self) -> Stuck {
+        Stuck::new(self.path("ro/f.txt"))
+    }
+}
+
+/// Keeps a file from being written: read-only, in a read-only folder; on Windows open in another
+/// program, which lets others only read it.
+struct Stuck {
+    #[cfg(unix)]
+    file: PathBuf,
+    #[cfg(windows)]
+    _open: std::fs::File,
+}
+
+impl Stuck {
+    #[cfg(unix)]
+    fn new(file: PathBuf) -> Self {
+        Self::allow(&file, 0o444, 0o555);
+        Self { file }
+    }
+
+    #[cfg(windows)]
+    fn new(file: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = std::fs::OpenOptions::new();
+        let options = options.read(true).share_mode(FILE_SHARE_READ);
+        Self {
+            _open: options.open(file).unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn allow(file: &Path, of_file: u32, of_folder: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(file, of_file);
+        set(file.parent().unwrap(), of_folder);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        Self::allow(&self.file, 0o644, 0o755);
     }
 }
 
@@ -310,7 +367,7 @@ impl Setup {
         Copy {
             folder,
             thread: thread.id,
-            real: std::fs::canonicalize(&worktree.path).unwrap(),
+            real: real_path(Path::new(&worktree.path)).unwrap(),
             branch: worktree.branch,
         }
     }
@@ -627,6 +684,7 @@ fn a_copy_past_either_limit_gets_no_point_and_its_turn_still_runs() {
     std::fs::remove_file(c.path("big.bin")).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_point_that_cannot_be_made_never_stops_the_turn() {
     let s = Setup::new();
@@ -646,6 +704,7 @@ fn a_point_that_cannot_be_made_never_stops_the_turn() {
     std::fs::remove_file(c.marker("fail-point")).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_while_the_start_point_is_made_ends_the_turn_without_running_the_agent() {
     let s = Setup::new();
@@ -897,16 +956,19 @@ fn a_path_that_changes_between_a_file_a_folder_and_a_link_is_refused() {
         TYPE_CHANGED_TEXT,
     );
     // A file turned into a link.
-    let c = s.with_copy("link");
-    s.turn(&c.thread, || {
-        std::fs::remove_file(c.path("a.txt")).unwrap();
-        std::os::unix::fs::symlink("b.txt", c.path("a.txt")).unwrap();
-    });
-    refused(
-        s.preview(&c.thread, Some(1)),
-        ApiCode::Invalid,
-        TYPE_CHANGED_TEXT,
-    );
+    #[cfg(unix)]
+    {
+        let c = s.with_copy("link");
+        s.turn(&c.thread, || {
+            std::fs::remove_file(c.path("a.txt")).unwrap();
+            std::os::unix::fs::symlink("b.txt", c.path("a.txt")).unwrap();
+        });
+        refused(
+            s.preview(&c.thread, Some(1)),
+            ApiCode::Invalid,
+            TYPE_CHANGED_TEXT,
+        );
+    }
     // An ignored file where a file would come back.
     let c = s.with_copy("ignored");
     s.turn(&c.thread, || {
@@ -1045,21 +1107,23 @@ fn a_restore_changes_nothing_when_the_copy_changed_while_a_turn_runs_or_without_
         s.engine.activity().running == 0
     });
 
-    // T7a: the recovery point cannot be written (its folder of refs is read-only).
+    // T7a: the recovery point cannot be written (another git command holds its ref).
     let refs = PathBuf::from(s.git(&c.folder, &["rev-parse", "--absolute-git-dir"]))
         .join("refs/relay")
         .join(&c.thread);
-    std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let lock = refs.join("recovery.lock");
+    std::fs::write(&lock, "").unwrap();
     let preview = s.preview(&c.thread, Some(1)).unwrap();
     let files = Setup::files(&c);
     let status = s.status(&c);
     let refusal = s.apply(&c.thread, Some(1), preview["fingerprint"].as_str().unwrap());
-    std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_file(&lock).unwrap();
     refused(refusal, ApiCode::Invalid, NO_WAY_BACK_TEXT);
     assert_eq!((Setup::files(&c), s.status(&c)), (files, status));
     assert_eq!(s.thread(&c.thread).restore, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_deletion_never_follows_a_link_out_of_the_copy() {
     let s = Setup::new();
@@ -1106,12 +1170,10 @@ fn a_restore_that_fails_part_way_says_so_and_can_be_undone() {
         c.write("new.txt", "new\n");
     });
     let after = (Setup::files(&c), s.status(&c));
-    // A file that cannot be written back: read-only, in a read-only folder.
-    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    // A file that cannot be written back.
+    let stuck = c.stuck();
     let refusal = s.restore(&c.thread, Some(1));
-    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(stuck);
     refused(refusal, ApiCode::Invalid, PART_WAY_TEXT);
     let restore = s.thread(&c.thread).restore.unwrap();
     assert_eq!((restore.turn, restore.partial), (1, true));
@@ -1205,6 +1267,7 @@ fn deleting_the_copy_deletes_its_restore_points() {
     assert!(s.points(&c.thread).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_deletion_never_walks_through_a_folder_swapped_for_a_link_back_into_the_copy() {
     let s = Setup::new();
@@ -1411,6 +1474,7 @@ fn a_second_restore_keeps_the_way_back_to_before_the_first() {
     assert_eq!(thread.restore, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_restore_is_on_record_as_part_way_before_it_changes_the_copy() {
     let s = Setup::new();
@@ -1525,11 +1589,9 @@ fn an_undo_that_stops_part_way_says_so() {
     s.restore(&c.thread, Some(1)).unwrap();
     assert_eq!(c.read("ro/f.txt"), "one\n");
     // The undo cannot write the agent's file back.
-    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let stuck = c.stuck();
     let refusal = s.restore(&c.thread, None);
-    std::fs::set_permissions(c.path("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(c.path("ro/f.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(stuck);
     refused(refusal, ApiCode::Invalid, PART_WAY_TEXT);
     let restore = s.thread(&c.thread).restore.unwrap();
     assert_eq!((restore.turn, restore.partial), (1, true));

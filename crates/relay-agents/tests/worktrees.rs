@@ -8,8 +8,9 @@
 //! - `.half-remove` runs, then says it failed, as git does when it removed the copy part way;
 //! - `.take-branch` runs, then checks out the branch the file names in the project's folder, as
 //!   another working copy would take the copy's branch at that moment.
-
-#![cfg(unix)]
+//!
+//! Windows runs no such script: there the real git runs, and the tests that need the script are
+//! left out.
 
 #[path = "support/rights.rs"]
 mod rights;
@@ -32,6 +33,7 @@ use relay_agents::worktrees::{
     DESKTOP_ONLY_TEXT, FILTERS_TEXT, NESTED_TEXT, NO_COMMIT_TEXT, NO_COPY_TEXT, NOT_A_COMMIT_TEXT,
     NOT_A_REPOSITORY_TEXT, NOT_DELETED_TEXT, NOT_MADE_TEXT, PARTIAL_CLONE_TEXT, SUBMODULES_TEXT,
 };
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -49,6 +51,7 @@ fn real_git() -> &'static Path {
 
 /// The folder of the shared `git` script, put first on `PATH` once, before any test starts an
 /// engine or a child process.
+#[cfg(unix)]
 fn fake_git() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -151,6 +154,7 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        #[cfg(unix)]
         fake_git();
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.gitconfig");
@@ -307,7 +311,7 @@ impl Setup {
 
     /// The copy's folder as it resolves now.
     fn real(thread: &Thread) -> PathBuf {
-        std::fs::canonicalize(&thread.worktree.as_ref().unwrap().path).unwrap()
+        real_path(Path::new(&thread.worktree.as_ref().unwrap().path)).unwrap()
     }
 
     fn branch_tip(&self, folder: &Path, branch: &str) -> Option<String> {
@@ -331,6 +335,12 @@ impl Drop for Setup {
         self.codex.hold(false);
         self.engine.shutdown();
     }
+}
+
+/// `path` with `/` between its parts on Windows too, as git writes it and as the shell git runs a
+/// hook or a filter with takes it.
+fn slashes(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
 }
 
 fn refused(answer: Result<impl std::fmt::Debug, ApiError>, code: ApiCode, text: &str) {
@@ -455,17 +465,20 @@ fn the_base_refuses_what_gets_no_working_copy() {
 
 #[test]
 fn a_repository_whose_configuration_names_hooks_gets_a_copy_and_no_hook_runs() {
-    use std::os::unix::fs::PermissionsExt;
     let s = Setup::new();
     let folder = s.repo("husky");
     let marker = s.dir.path().join("hook-ran");
-    let hook = format!("#!/bin/sh\necho ran >> '{}'\n", marker.display());
+    let hook = format!("#!/bin/sh\necho ran >> '{}'\n", slashes(&marker));
     for dir in [folder.join(".husky"), folder.join(".git").join("hooks")] {
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["post-checkout", "reference-transaction"] {
             let file = dir.join(name);
             std::fs::write(&file, &hook).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
     s.git(&folder, &["config", "core.hooksPath", ".husky"]);
@@ -497,7 +510,7 @@ fn a_filter_the_repository_names_never_runs_when_relay_reads_or_deletes_a_copy()
     let (folder, _, thread) = s.with_copy("app");
     let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
     let marker = s.dir.path().join("filter-ran");
-    let command = format!("sh -c 'echo ran >> \"{}\"; cat'", marker.display());
+    let command = format!("sh -c 'echo ran >> \"{}\"; cat'", slashes(&marker));
     s.git(&folder, &["config", "filter.evil.clean", &command]);
     s.git(&folder, &["config", "filter.evil.required", "true"]);
     // Asked for after the copy was made, by something working in it.
@@ -539,9 +552,14 @@ fn a_copy_is_made_locked_on_its_own_branch_at_the_base_and_its_name_is_made_uniq
     assert_eq!(s.head(Path::new(&copy.path)), base);
     let listed = s.git(&folder, &["worktree", "list", "--porcelain"]);
     let real = Setup::real(&first);
+    // git writes its path with `/` on Windows too.
+    let is_copy = |entry: &str| {
+        let path = entry.lines().next().unwrap().strip_prefix("worktree ");
+        real_path(Path::new(path.unwrap())).is_ok_and(|path| path == real)
+    };
     let entry = listed
         .split("\n\n")
-        .find(|entry| entry.starts_with(&format!("worktree {}", real.display())))
+        .find(|entry| is_copy(entry))
         .unwrap_or_else(|| panic!("{listed}"));
     assert!(entry.contains("\nlocked"), "{entry}");
     // The page learns it with the thread.
@@ -783,8 +801,8 @@ fn a_linked_copy_is_read_only_while_its_pointer_and_its_record_lead_to_each_othe
     let recorded = std::fs::read_to_string(record.join("gitdir")).unwrap();
 
     // Both written relative, as git 2.48 and later may write them.
-    let real_copy = std::fs::canonicalize(&copy).unwrap();
-    let real_record = std::fs::canonicalize(&record).unwrap();
+    let real_copy = real_path(&copy).unwrap();
+    let real_record = real_path(&record).unwrap();
     let up = |from: &Path, to: &Path| {
         let from: Vec<_> = from.components().collect();
         let to: Vec<_> = to.components().collect();
@@ -798,29 +816,36 @@ fn a_linked_copy_is_read_only_while_its_pointer_and_its_record_lead_to_each_othe
         }
         path
     };
-    std::fs::write(
-        copy.join(".git"),
-        format!("gitdir: {}\n", up(&real_copy, &real_record).display()),
-    )
-    .unwrap();
+    // A new file each time: git hides the pointer on Windows, where creating a file over a hidden
+    // one fails.
+    let point = |text: &str| {
+        std::fs::remove_file(copy.join(".git")).unwrap();
+        std::fs::write(copy.join(".git"), text).unwrap();
+    };
+    point(&format!(
+        "gitdir: {}\n",
+        slashes(&up(&real_copy, &real_record))
+    ));
     std::fs::write(
         record.join("gitdir"),
-        format!("{}\n", up(&real_record, &real_copy.join(".git")).display()),
+        format!("{}\n", slashes(&up(&real_record, &real_copy.join(".git")))),
     )
     .unwrap();
     assert_eq!(read(&copy), (true, false));
-    std::fs::write(copy.join(".git"), &pointer).unwrap();
+    point(&pointer);
     std::fs::write(record.join("gitdir"), &recorded).unwrap();
 
     // The pointer is a link.
-    let linked = s.dir.path().join("linked-pointer");
-    std::fs::write(&linked, &pointer).unwrap();
-    std::fs::remove_file(copy.join(".git")).unwrap();
-    std::os::unix::fs::symlink(&linked, copy.join(".git")).unwrap();
-    assert_eq!(read(&copy), (true, true));
-    std::fs::remove_file(copy.join(".git")).unwrap();
-    std::fs::write(copy.join(".git"), &pointer).unwrap();
-    assert_eq!(read(&copy), (true, false));
+    #[cfg(unix)]
+    {
+        let linked = s.dir.path().join("linked-pointer");
+        std::fs::write(&linked, &pointer).unwrap();
+        std::fs::remove_file(copy.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&linked, copy.join(".git")).unwrap();
+        assert_eq!(read(&copy), (true, true));
+        point(&pointer);
+        assert_eq!(read(&copy), (true, false));
+    }
 
     // The pointer leads to another repository's record.
     let other = s.repo("other");
@@ -830,9 +855,9 @@ fn a_linked_copy_is_read_only_while_its_pointer_and_its_record_lead_to_each_othe
         &["worktree", "add", "-q", other_copy.to_str().unwrap()],
     );
     let other_pointer = std::fs::read_to_string(other_copy.join(".git")).unwrap();
-    std::fs::write(copy.join(".git"), &other_pointer).unwrap();
+    point(&other_pointer);
     assert_eq!(read(&copy), (true, true));
-    std::fs::write(copy.join(".git"), &pointer).unwrap();
+    point(&pointer);
 
     // The record's `gitdir` leads elsewhere.
     std::fs::write(
@@ -1083,6 +1108,7 @@ fn a_copy_whose_folder_is_gone_is_forgotten_and_marked() {
     assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
 }
 
+#[cfg(unix)]
 #[test]
 fn no_turn_starts_while_the_copy_is_deleted_and_the_waiting_message_then_fails() {
     let s = Setup::new();
@@ -1234,15 +1260,16 @@ fn a_status_cut_short_says_so() {
     let s = Setup::new();
     let (_, _, thread) = s.with_copy("app");
     let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
-    // More than 512 KB of status lines.
-    for i in 0..2_700 {
-        std::fs::write(copy.join(format!("{i:0>200}")), "x").unwrap();
+    // More than 512 KB of status lines, of names a Windows path still has room for.
+    for i in 0..3_600 {
+        std::fs::write(copy.join(format!("{i:0>150}")), "x").unwrap();
     }
     let found = s.inspect(&thread.id).unwrap();
     assert_eq!(found["changedMore"], true);
-    assert!(found["changed"].as_u64().unwrap() < 2_700);
+    assert!(found["changed"].as_u64().unwrap() < 3_600);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_branch_another_working_copy_takes_while_the_copy_is_deleted_is_kept() {
     let s = Setup::new();
@@ -1268,9 +1295,19 @@ fn a_branch_another_working_copy_takes_while_the_copy_is_deleted_is_kept() {
 fn a_copy_git_removed_part_way_is_marked_deleted_and_said_not_deleted() {
     let s = Setup::new();
     let (folder, _, thread) = s.with_copy("app");
-    let copy = thread.worktree.clone().unwrap();
+    let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
     let found = s.inspect(&thread.id).unwrap();
+    #[cfg(unix)]
     std::fs::write(folder.join(".half-remove"), "").unwrap();
+    // Windows deletes no file that another program keeps open: git leaves it and says it failed.
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = std::fs::OpenOptions::new();
+        let options = options.read(true).share_mode(FILE_SHARE_READ);
+        options.open(copy.join("a.txt")).unwrap()
+    };
     refused(
         s.remove(&thread.id, found["fingerprint"].as_str().unwrap()),
         ApiCode::Invalid,
@@ -1282,7 +1319,10 @@ fn a_copy_git_removed_part_way_is_marked_deleted_and_said_not_deleted() {
     assert!(s.thread(&thread.id).worktree.unwrap().removed);
     s.send(&Caller::Desktop, &thread.id, "m-1");
     assert_eq!(s.failure(&thread.id), COPY_DELETED_TEXT);
-    assert!(!Path::new(&copy.path).exists());
+    #[cfg(unix)]
+    assert!(!copy.exists());
+    #[cfg(windows)]
+    drop(open);
 }
 
 #[test]
@@ -1336,7 +1376,7 @@ fn a_copy_made_before_relay_kept_its_record_is_found_again_where_it_can_be() {
         .with_store(|store| store.worktree_record(&found.id))
         .unwrap()
         .expect("a copy keeps its record");
-    assert!(kept.ends_with("/.git/worktrees/work"), "{kept}");
+    assert!(Path::new(&kept).ends_with(".git/worktrees/work"), "{kept}");
     s.engine.shutdown();
 
     // As version 11 kept them: no record, and no mark of Relay's in git's records. One of them is
@@ -1448,7 +1488,7 @@ fn a_filter_only_the_copy_s_own_configuration_names_never_runs() {
     let (folder, _, thread) = s.with_copy("app");
     let copy = PathBuf::from(&thread.worktree.as_ref().unwrap().path);
     let marker = s.dir.path().join("filter-ran");
-    let command = format!("sh -c 'echo ran >> \"{}\"; cat'", marker.display());
+    let command = format!("sh -c 'echo ran >> \"{}\"; cat'", slashes(&marker));
     s.git(&folder, &["config", "core.repositoryFormatVersion", "1"]);
     s.git(&folder, &["config", "extensions.worktreeConfig", "true"]);
     s.git(

@@ -1,9 +1,8 @@
 //! `changes.get` through `Engine::call`: who may ask, and that git runs outside the engine's lock.
 //! git is found on this process's `PATH`, so every test here shares one `git` placed first on it:
 //! a script that runs the real git, after a pause in the first call (the configuration check)
-//! when the work tree holds a `.slow` file.
-
-#![cfg(unix)]
+//! when the work tree holds a `.slow` file. Windows runs no such script: there the real git runs,
+//! and the one test that needs the pause is left out.
 
 #[path = "support/rights.rs"]
 mod rights;
@@ -11,11 +10,13 @@ mod rights;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(unix)]
+use std::{sync::OnceLock, time::Instant};
 
 use relay_agents::api::ApiCode;
-use relay_agents::engine::{Engine, Subscription};
+use relay_agents::engine::Engine;
 use relay_agents::model::{Agent, Caller, Op, ThreadState};
 use relay_agents::provider::Provider;
 use relay_agents::providers::fake::FakeProvider;
@@ -24,10 +25,12 @@ use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[cfg(unix)]
 const SLOW: Duration = Duration::from_secs(3);
 
 /// The folder of the shared `git` script, put first on `PATH` once, before any test starts an
 /// engine or a child process.
+#[cfg(unix)]
 fn fake_git() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -67,6 +70,7 @@ impl Setup {
     }
 
     fn with_provider(provider: Arc<dyn Provider>) -> Self {
+        #[cfg(unix)]
         fake_git();
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.gitconfig");
@@ -284,7 +288,8 @@ fn a_thread_being_removed_is_not_found() {
     s.engine.shutdown();
 }
 
-fn wait_idle(sub: &Subscription, thread_id: &str, deadline: Instant) {
+#[cfg(unix)]
+fn wait_idle(sub: &relay_agents::engine::Subscription, thread_id: &str, deadline: Instant) {
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -300,6 +305,7 @@ fn wait_idle(sub: &Subscription, thread_id: &str, deadline: Instant) {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_turn_is_not_held_up_while_git_runs() {
     let s = Setup::new();
