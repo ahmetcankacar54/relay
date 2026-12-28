@@ -392,13 +392,14 @@ fn a_restore_keeps_a_file_git_would_not_convert_any_more() {
     is_kept("no text file", &case);
 }
 
-/// What a filter does only the owner's git knows: Relay's runs none.
+/// What a filter does only the owner's git knows: Relay's runs none. The repository calls every
+/// file text as well, with the line endings Relay wrote: without `eol=lf` Windows has CRLF ones.
 #[test]
 fn a_restore_keeps_what_a_filter_stores_otherwise() {
     // As Git LFS does.
     let point = "\tclean = \"cat > /dev/null; echo pointer\"\n";
     let case = Case::new(&format!("[filter \"point\"]\n{point}"));
-    case.write(".gitattributes", "* text=auto\nb.txt filter=point\n");
+    case.write(".gitattributes", "* text=auto eol=lf\nb.txt filter=point\n");
     commit(&case, "the content\n", "pointer\n");
     is_kept("pointer", &case);
 
@@ -407,7 +408,7 @@ fn a_restore_keeps_what_a_filter_stores_otherwise() {
     let case = Case::new(&format!("{ATTRIBUTES}[filter \"strip\"]\n{strip}"));
     let attributes = case.dir.path().join("home").join("attributes");
     std::fs::write(attributes, "b.txt filter=strip\n").unwrap();
-    case.write(".gitattributes", "* text=auto\n");
+    case.write(".gitattributes", "* text=auto eol=lf\n");
     commit(&case, "one\noutput\ntwo\n", "one\ntwo\n");
     is_kept("stripped", &case);
 }
