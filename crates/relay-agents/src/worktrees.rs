@@ -11,6 +11,9 @@
 //! monitor, every transport, the global attributes file and automatic housekeeping, and it
 //! empties every filter driver the repository's configuration names (and, in a copy, the drivers
 //! its own `config.worktree` names). A partial clone never fetches what it lacks ([`git_env`]).
+//! What says how the owner's git reads files is taken over where files are looked at, and runs
+//! nothing ([`crate::owner`]); a copy is made without it, with the line endings the repository
+//! asks for.
 //! Every call names `Relay <relay@localhost>` as its author and committer unless it gives a name
 //! of its own, so a reflog line git writes never carries the computer account's name and host. A
 //! repository whose base commit (or `info/attributes`) asks for a filter, that has submodules or
@@ -34,6 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::changes::{GIT_TIME, MAX_LIST, Repository, end_group, git_env, owner_env, repository};
 use crate::delegate::find_executable;
 use crate::env::Env;
+use crate::owner::{self, Settings};
 
 /// S1: the project's folder has no repository Relay reads.
 pub const NOT_A_REPOSITORY_TEXT: &str = "This project's folder is not a git repository.";
@@ -97,13 +101,15 @@ pub const RECORD_MARK: &str = "relay-copy";
 /// The most of a commit object read for its subject, of `info/attributes`, and of the names a
 /// configuration lists.
 const MAX_OBJECT: usize = 256 * 1024;
-/// The most of the listing of a base commit's tree read to find a gitlink: about 55 bytes and the
-/// path an entry, room for millions of files. A listing cut there refuses the copy.
-const MAX_TREE_LIST: usize = 256 * 1024 * 1024;
+/// The most of the listing of a tree read, a base commit's to find a gitlink for one: about 55
+/// bytes and the path an entry, room for millions of files. A listing cut there refuses the copy.
+pub(crate) const MAX_TREE_LIST: usize = 256 * 1024 * 1024;
 /// The most ignored files and folders an inspection counts.
 pub const MAX_IGNORED: usize = 1_000;
 /// The most commits on no branch, tag or remote-tracking ref an inspection counts.
 pub const MAX_LOST_COMMITS: usize = 1_000;
+/// The most of the owner's settings read.
+const MAX_OWNER: usize = 256 * 1024;
 
 /// Why a working copy could not be looked at, made or deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,7 +342,8 @@ pub fn create(plan: &Plan<'_>, env: &Env) -> Result<Made, Refusal> {
     if !is_full_id(plan.base) {
         return Err(Refusal::NotACommit);
     }
-    let git = Git::open(plan.project, env, Instant::now() + CREATE_TIME)?;
+    let mut git = Git::open(plan.project, env, Instant::now() + CREATE_TIME)?;
+    git.take_long_paths_as_owner();
     let named = format!("{}^{{commit}}", plan.base);
     match git.run(&["rev-parse", "--verify", "--quiet", &named], 256) {
         Ran::Ended(0, out) if full_id(&out).as_deref() == Some(plan.base) => {}
@@ -388,7 +395,8 @@ pub fn create(plan: &Plan<'_>, env: &Env) -> Result<Made, Refusal> {
 /// branch; git never deletes a folder it does not know as a copy of the repository.
 pub fn undo(project: &Path, folder: &Path, branch: &str, base: &str, env: &Env) {
     let ok = match Git::open(project, env, Instant::now() + REMOVE_TIME) {
-        Ok(git) => {
+        Ok(mut git) => {
+            git.take_long_paths_as_owner();
             let path = folder.as_os_str();
             let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
             let removed = matches!(
@@ -423,21 +431,23 @@ pub fn undo(project: &Path, folder: &Path, branch: &str, base: &str, env: &Env) 
 
 /// What the copy holds now ([`Inspected`]). Takes at most
 /// [`GIT_TIME`](crate::changes::GIT_TIME); `Err` when git could not read it, or when another
-/// repository is inside it ([`Refusal::Nested`]). What the owner's git ignores is ignored here too.
+/// repository is inside it ([`Refusal::Nested`]). A file is changed, or ignored, when the owner's
+/// git says so ([`Git::look_as_owner`]).
 pub fn inspect(copy: &WorkingCopy<'_>, env: &Env) -> Result<Inspected, Refusal> {
     let mut git = Git::open(copy.project, env, Instant::now() + GIT_TIME)?;
-    git.ignore_as_owner()?;
+    git.look_as_owner()?;
     git.look(copy)
 }
 
 /// Deletes the copy: unlocks it and lets git remove it, by force only when `force` (it has
-/// changes the owner saw) or when its folder is gone (git then only forgets its entry). Anything
-/// at the copy's place that is not the copy (another record, or a copy whose record Relay does
-/// not know) is refused before git runs: git finds a copy by its path. Then, unless
-/// `keep_branch` (what the owner was shown: [`Inspected::keeps_branch`]), its branch is deleted,
-/// only while it still points at its base, and only while no other working copy has it checked
-/// out, asked again right before. A copy git would not remove is locked again; one git removed
-/// part way and no longer knows ([`Refusal::HalfRemoved`]) is not. Takes at most
+/// changes the owner saw) or when its folder is gone (git then only forgets its entry). Without
+/// force git looks for changes once more, and is told what an inspection is, so that it sees no
+/// more than the owner did. Anything at the copy's place that is not the copy (another record, or
+/// a copy whose record Relay does not know) is refused before git runs: git finds a copy by its
+/// path. Then, unless `keep_branch` (what the owner was shown: [`Inspected::keeps_branch`]), its
+/// branch is deleted, only while it still points at its base, and only while no other working copy
+/// has it checked out, asked again right before. A copy git would not remove is locked again; one
+/// git removed part way and no longer knows ([`Refusal::HalfRemoved`]) is not. Takes at most
 /// [`REMOVE_TIME`].
 pub fn remove(
     copy: &WorkingCopy<'_>,
@@ -445,10 +455,14 @@ pub fn remove(
     keep_branch: bool,
     env: &Env,
 ) -> Result<(), Refusal> {
-    let git = Git::open(copy.project, env, Instant::now() + REMOVE_TIME)?;
+    let mut git = Git::open(copy.project, env, Instant::now() + REMOVE_TIME)?;
+    git.look_as_owner()?;
     let exists = git.holds(copy.real, copy.record);
     if !exists && std::fs::symlink_metadata(copy.real).is_ok() {
         return Err(Refusal::Failed);
+    }
+    if exists {
+        git.empty_filters_of(copy.real)?;
     }
     let path = copy.real.as_os_str();
     let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
@@ -654,7 +668,8 @@ struct Inside {
 /// What `inside` (git on a copy, [`Git::inside`]) reads for an inspection; [`Refusal::Nested`] when
 /// another repository is in the copy. git lists one as an untracked folder, without what it holds;
 /// or, once it was added, as a gitlink of the index, which the status leaves out (a copy starts
-/// from a commit without any: [`Git::gates`]).
+/// from a commit without any: [`Git::gates`]); or, when it is ignored, as any ignored folder. What
+/// lies deeper in an ignored folder is not looked at.
 fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
     let (status, status_cut) = match inside.run(
         &[
@@ -704,6 +719,16 @@ fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
         Ran::Cut(out) => (out, true),
         other => return Err(other.refusal()),
     };
+    let is_repository = |folder: &[u8]| {
+        let folder = inside.folder().join(native_path(folder));
+        std::fs::symlink_metadata(folder.join(".git")).is_ok()
+    };
+    if ignored
+        .split(|b| *b == 0)
+        .any(|entry| entry.ends_with(b"/") && is_repository(entry))
+    {
+        return Err(Refusal::Nested);
+    }
     let most = format!("--max-count={MAX_LOST_COMMITS}");
     let lost = match inside.run(
         &[
@@ -772,6 +797,8 @@ pub(crate) struct Git {
     deadline: Instant,
     /// `-c` settings every call gets.
     guards: Vec<OsString>,
+    /// The owner's attributes file, for a call that asks for it ([`Git::with_owner_attributes`]).
+    owner_attributes: Option<String>,
 }
 
 /// The settings every call gets, before the filter drivers are emptied. `core.hooksPath` turns
@@ -831,6 +858,7 @@ impl Git {
             common,
             deadline,
             guards: Vec::new(),
+            owner_attributes: None,
         };
         for guard in GUARDS {
             git.guards.push("-c".into());
@@ -852,6 +880,7 @@ impl Git {
             common: self.common.clone(),
             deadline: self.deadline,
             guards: self.guards.clone(),
+            owner_attributes: self.owner_attributes.clone(),
         };
         inside.empty_filters()?;
         Ok(inside)
@@ -901,6 +930,15 @@ impl Git {
                 self.guards
                     .push(format!("filter.{driver}.{key}={value}").into());
             }
+        }
+        Ok(())
+    }
+
+    /// Empties the filter drivers that only the own configuration of the working copy at `folder`
+    /// names, for a call here that has git look at that copy's files.
+    fn empty_filters_of(&mut self, folder: &Path) -> Result<(), Refusal> {
+        if let Repository::At { git_dir, .. } = repository(folder) {
+            self.guards = self.inside(folder, git_dir)?.guards;
         }
         Ok(())
     }
@@ -1166,20 +1204,64 @@ impl Git {
         self.run_plain(&args, cap, &own)
     }
 
+    /// The owner's settings that `pattern` names ([`Git::owner_config`]). When they name no
+    /// attributes file, git's default one stands for it, where there is one: the guards turn
+    /// that off.
+    pub(crate) fn owner_settings(&self, pattern: &str) -> Result<Settings, Ran> {
+        let mut settings = match self.owner_config(&["-z", "--get-regexp", pattern], MAX_OWNER) {
+            Ran::Ended(0, out) => Settings::parse(&out),
+            // None of them is set.
+            Ran::Ended(1, _) => Settings::default(),
+            other => return Err(other),
+        };
+        settings.name_default_attributes(&self.env);
+        Ok(settings)
+    }
+
+    /// The owner's settings for files ([`owner::FILES`]), without the values git ends with an
+    /// error on.
+    fn owner_files(&self) -> Result<Settings, Refusal> {
+        let mut settings = self
+            .owner_settings(owner::FILES_PATTERN)
+            .map_err(|ran| ran.refusal())?;
+        settings.drop_unreadable();
+        Ok(settings)
+    }
+
+    /// From now on this runner looks at files as the owner's git does ([`owner::FILES`]).
+    fn look_as_owner(&mut self) -> Result<(), Refusal> {
+        let settings = self.owner_files()?;
+        self.add_settings(&settings.of(&owner::FILES));
+        Ok(())
+    }
+
     /// From now on this runner ignores what the owner's git ignores: their `core.excludesFile`,
     /// passed on to every later call. Without one git reads its default file itself, in the
-    /// `XDG_CONFIG_HOME` or `HOME` of [`git_env`].
+    /// `XDG_CONFIG_HOME` or `HOME` of [`git_env`]. It goes on reading and writing every file as it
+    /// is, whatever line endings the owner's git would give it.
     pub(crate) fn ignore_as_owner(&mut self) -> Result<(), Refusal> {
-        const KEY: &str = "core.excludesFile";
-        match self.owner_config(&["-z", "--get", KEY], 64 * 1024) {
-            Ran::Ended(0, out) => {
-                let value = String::from_utf8_lossy(&out);
-                self.add_settings(&[(KEY, Some(value.trim_end_matches('\0')))]);
-                Ok(())
-            }
-            // Not set.
-            Ran::Ended(1, _) => Ok(()),
-            other => Err(other.refusal()),
+        let settings = self.owner_files()?;
+        self.add_settings(&settings.of(&["core.excludesfile", "core.longpaths"]));
+        self.owner_attributes = settings.text("core.attributesfile").map(str::to_owned);
+        Ok(())
+    }
+
+    /// This runner with the owner's attributes file too, for a call that only asks what their git
+    /// makes of a file; `None` when they have none. Known only after [`Git::ignore_as_owner`].
+    pub(crate) fn with_owner_attributes(&self) -> Option<Git> {
+        let file = self.owner_attributes.as_deref()?;
+        let mut git = self.clone();
+        git.add_settings(&[("core.attributesfile", Some(file))]);
+        Some(git)
+    }
+
+    /// From now on this runner takes paths longer than Windows does by itself, when the owner's git
+    /// does (`core.longpaths`). Elsewhere there is no such limit, and nothing is read.
+    fn take_long_paths_as_owner(&mut self) {
+        if cfg!(windows)
+            && let Ok(settings) = self.owner_files()
+        {
+            self.add_settings(&settings.of(&["core.longpaths"]));
         }
     }
 
@@ -1192,7 +1274,7 @@ impl Git {
     /// to every later call of this runner, after the guards: such as the owner's own
     /// `core.autocrlf`, so that files are staged as the owner's git stages them. Coming later, a
     /// key given here overrides a guard of the same key: only the owner's `core.attributesFile`
-    /// is ever given so (a commit's, [`crate::commit`]), which runs no program.
+    /// is ever given so ([`owner::FILES`]), which runs no program.
     pub(crate) fn add_settings(&mut self, settings: &[(&str, Option<&str>)]) {
         for (key, value) in settings {
             self.guards.push("-c".into());

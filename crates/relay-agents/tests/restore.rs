@@ -1525,6 +1525,13 @@ fn what_the_owner_s_git_ignores_is_in_no_point_and_no_restore_touches_it() {
         .unwrap();
     assert_eq!(found["worktree"]["ignored"], 1);
     assert_eq!(found["worktree"]["changed"], 0);
+    // And git, which looks for changes itself, deletes it with that.
+    s.call(
+        "worktree.remove",
+        json!({ "threadId": c.thread, "fingerprint": found["worktree"]["fingerprint"] }),
+    )
+    .unwrap();
+    assert!(!c.real.exists());
 }
 
 #[test]
@@ -1641,6 +1648,27 @@ fn a_file_marked_assume_unchanged_is_still_read_and_a_sparse_copy_gets_no_point(
         ApiCode::Invalid,
         NO_POINT_TEXT,
     );
+}
+
+#[test]
+fn a_restore_leaves_no_mark_of_the_turn_in_the_index() {
+    let s = Setup::new();
+    let c = s.with_copy("app");
+    c.write("empty.txt", "");
+    s.git(&c.real, &["add", "empty.txt"]);
+    s.git(&c.real, &["commit", "-q", "-m", "Empty"]);
+    s.turn(&c.thread, || {
+        c.write("a.txt", "two\n");
+        s.git(&c.real, &["update-index", "--assume-unchanged", "a.txt"]);
+        // No longer in the index, but named there: git stores it as it does an empty file.
+        s.git(&c.real, &["rm", "-q", "--cached", "empty.txt"]);
+        s.git(&c.real, &["add", "-N", "empty.txt"]);
+    });
+    s.restore(&c.thread, Some(1)).unwrap();
+    assert_eq!(c.read("a.txt"), "one\n");
+    assert_eq!(s.git(&c.real, &["status", "--porcelain"]), "");
+    let marked = s.git(&c.real, &["ls-files", "-v"]);
+    assert!(marked.lines().all(|l| l.starts_with("H ")), "{marked}");
 }
 
 #[test]

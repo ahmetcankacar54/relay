@@ -1018,7 +1018,14 @@ fn a_look_at_who_is_signed_in_says_when_it_was_taken_and_an_old_one_is_renewed_f
     world.lock().unwrap().item = Some(sign_in("two@example.test"));
     assert_eq!(look(60_999.0), Some((1_000.0, account(G1))));
     assert_eq!(look(61_000.0), Some((61_000.0, account(G2))));
+    // Asked again as soon as it was answered, a minute later each time, it looks again each time.
+    let mut last = 61_000.0;
+    for (mail, id) in [("one@example.test", G1), ("two@example.test", G2)].repeat(500) {
+        world.lock().unwrap().item = Some(sign_in(mail));
+        last += 60_000.0;
+        assert_eq!(look(last), Some((last, account(id))));
+    }
     // A keychain that does not open gives the last look with its own time.
     *locked.lock().unwrap() = true;
-    assert_eq!(look(200_000.0), Some((61_000.0, account(G2))));
+    assert_eq!(look(last + 200_000.0), Some((last, account(G2))));
 }

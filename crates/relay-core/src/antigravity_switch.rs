@@ -517,12 +517,16 @@ impl AntigravitySwitcher {
 
     fn run_peek(&self, peek: &Peek) -> AntigravityCurrent {
         let current = self.peek();
+        // Over before anyone is told: who asks again at once starts a reading of their own, and is
+        // not given this one.
+        {
+            let mut st = self.st();
+            if st.peeking.as_ref().is_some_and(|p| Arc::ptr_eq(p, peek)) {
+                st.peeking = None;
+            }
+        }
         *peek.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(current.clone());
         peek.1.notify_all();
-        let mut st = self.st();
-        if st.peeking.as_ref().is_some_and(|p| Arc::ptr_eq(p, peek)) {
-            st.peeking = None;
-        }
         current
     }
 

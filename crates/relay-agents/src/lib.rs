@@ -21,6 +21,7 @@ pub mod external;
 pub mod http;
 pub mod images;
 pub mod model;
+mod owner;
 pub mod provider;
 pub mod providers;
 pub mod restore;
