@@ -21,7 +21,7 @@ use crate::approval;
 use crate::calls;
 use crate::delegate::{
     APPROVAL_DIR_ENV, APPROVAL_HOST_PID_ENV, APPROVAL_SERVER, APPROVAL_TOOL, APPROVAL_WAIT_ENV,
-    Agent, end, is_model, is_session_id,
+    Agent, end, is_model, is_session_id, spawn_in_group,
 };
 use crate::env::Env;
 use crate::external;
@@ -863,12 +863,7 @@ fn spawn_claude(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    command.spawn()
+    spawn_in_group(&mut command)
 }
 
 /// Gives `claude` up to `grace` to exit by itself, then ends its whole process group, always: a
