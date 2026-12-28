@@ -265,7 +265,9 @@ smoke, `npm run test:boot` (`scripts/smoke-boot.mjs`), on `target/debug/relay-ap
 built with `cargo build -p relay-app --features smoke`. The smoke starts Relay with
 a fresh profile in a temporary folder, waits until its main page has loaded the
 app's state, lets it quit by itself and fails unless the process ends with exit
-code 0 within 120 s and nothing in `main-errors.log`.
+code 0 within 120 s and nothing in `main-errors.log`. The tests of the sessions'
+Changes, working copies, commits and restores run on Windows against the
+runner's Git for Windows, with a scripted agent in place of the real CLIs.
 
 It does not cover anything that needs the Claude app, an account, the network,
 the installer, SmartScreen, DPAPI with a real user profile, login items or

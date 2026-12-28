@@ -765,7 +765,9 @@ impl Service {
         if !fs::metadata(&cwd)?.is_dir() {
             return fail("Relay cannot find the project folder. Select it again.");
         }
-        let actual_cwd = fs::canonicalize(&cwd)?.to_string_lossy().into_owned();
+        let actual_cwd = crate::fs_util::real_path(Path::new(&cwd))?
+            .to_string_lossy()
+            .into_owned();
         if self
             .runner
             .list()

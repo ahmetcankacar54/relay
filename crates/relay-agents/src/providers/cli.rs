@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::delegate::end;
+use crate::delegate::{end, spawn_in_group};
 use crate::env::Env;
 use crate::provider::Stop;
 
@@ -134,13 +134,8 @@ pub fn cli_output(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     let mut child = VersionChild {
-        child: command.spawn().ok()?,
+        child: spawn_in_group(&mut command).ok()?,
         finished: false,
     };
     let stdout = child.child.stdout.take()?;

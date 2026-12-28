@@ -2655,10 +2655,10 @@ fn migrate_v13(tx: &Transaction<'_>, _now: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The folder `path` leads to now, every link followed; `None` when it does not resolve to a
-/// folder.
+/// The folder `path` leads to now, every link followed, written as git and the agents' CLIs take it
+/// ([`relay_core::fs_util::real_path`]); `None` when it does not resolve to a folder.
 pub fn real_folder(path: &Path) -> Option<String> {
-    let real = fs::canonicalize(path).ok()?;
+    let real = relay_core::fs_util::real_path(path).ok()?;
     real.is_dir().then(|| real.to_string_lossy().into_owned())
 }
 

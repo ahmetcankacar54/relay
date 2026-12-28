@@ -37,6 +37,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use relay_core::fs_util::real_path;
 use sha2::{Digest, Sha256};
 
 use crate::changes::MAX_LIST;
@@ -545,7 +546,7 @@ impl Root {
     /// is not what is at `path` now.
     pub fn open(path: &Path) -> io::Result<Root> {
         let moved = || io::Error::other("the folder no longer resolves to itself");
-        if std::fs::canonicalize(path)? != path {
+        if real_path(path)? != path {
             return Err(moved());
         }
         #[cfg(unix)]
@@ -558,7 +559,7 @@ impl Root {
             let opened = file.metadata()?;
             let there = std::fs::symlink_metadata(path)?;
             if (opened.dev(), opened.ino()) != (there.dev(), there.ino())
-                || std::fs::canonicalize(path)? != path
+                || real_path(path)? != path
             {
                 return Err(moved());
             }
@@ -726,7 +727,7 @@ mod at {
 #[cfg(not(unix))]
 fn delete_by_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let parent = match std::fs::canonicalize(root.join(parent)) {
+    let parent = match real_path(&root.join(parent)) {
         Ok(parent) => parent,
         // Nothing is there to delete.
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -747,7 +748,7 @@ fn delete_by_path(root: &Path, path: &str) -> Result<(), DeleteRefusal> {
     let mut folder = Path::new(path).parent();
     while let Some(relative) = folder.filter(|f| !f.as_os_str().is_empty()) {
         let full = root.join(relative);
-        if std::fs::canonicalize(&full).ok().as_deref() != Some(full.as_path())
+        if real_path(&full).ok().as_deref() != Some(full.as_path())
             || std::fs::remove_dir(&full).is_err()
         {
             break;
@@ -1365,7 +1366,7 @@ mod tests {
     /// A copy's real folder with `inside/file.txt`, and a folder outside it with `secret.txt`.
     fn copy_and_outside() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = real_path(dir.path()).unwrap();
         let copy = root.join("copy");
         let outside = root.join("outside");
         std::fs::create_dir_all(copy.join("inside")).unwrap();

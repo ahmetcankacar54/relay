@@ -254,7 +254,9 @@ pub fn resolve(path: &Path) -> PathBuf {
     out
 }
 
-/// Node's `fs.realpathSync`: `canonicalize` without Windows's `\\?\` prefix.
+/// Node's `fs.realpathSync`: `canonicalize` without Windows's `\\?\` prefix, for every folder that
+/// another program is given: git finds no repository under a path that starts so, and `cmd.exe`
+/// does not start in one.
 pub fn real_path(path: &Path) -> io::Result<PathBuf> {
     let real = fs::canonicalize(path)?;
     #[cfg(windows)]

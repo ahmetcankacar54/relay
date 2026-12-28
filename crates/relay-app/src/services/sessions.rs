@@ -1137,6 +1137,7 @@ mod tests {
     use super::*;
     use relay_agents::devices::DeviceFiles;
     use relay_agents::engine::{AccountInfo, NoAccounts, SUBSCRIPTION_QUEUE};
+    use relay_core::fs_util::real_path;
     use relay_core::process_lock::ProcessLock;
     use relay_core::profile_lock::{ProfileLockError, ProfileLockKind, acquire_profile_lock};
     use relay_core::shared::types::{AccountKind, AccountProvider, CreateAccount};
@@ -1146,7 +1147,6 @@ mod tests {
         Arc::new(NoAccounts)
     }
 
-    #[cfg(unix)]
     fn no_devices(dir: &Path) -> Arc<PairedDevices> {
         PairedDevices::new(DeviceFiles::new(dir.join("remote"), LockBy::App))
     }
@@ -1281,7 +1281,7 @@ mod tests {
         let added = engine.add_project(&folder).unwrap();
         assert_eq!(
             folder_of(&engine, &added.id),
-            Ok(folder.canonicalize().unwrap())
+            Ok(real_path(&folder).unwrap())
         );
         // A path is never an id, and an id the engine does not have names nothing.
         assert_eq!(
@@ -1326,7 +1326,7 @@ mod tests {
         let added = engine.add_project(&link).unwrap();
         assert_eq!(
             folder_of(&engine, &added.id),
-            Ok(first.canonicalize().unwrap())
+            Ok(real_path(&first).unwrap())
         );
 
         std::fs::remove_file(&link).unwrap();
@@ -2633,7 +2633,6 @@ mod tests {
 
     /// A repository at `folder` with one commit, made with the real git and no configuration of
     /// the owner's; its `HEAD`.
-    #[cfg(unix)]
     fn repository(folder: &Path) -> String {
         let empty = folder.with_extension("gitconfig");
         std::fs::write(&empty, "").unwrap();
@@ -2659,7 +2658,6 @@ mod tests {
     }
 
     /// The engine of a test, with the fake providers.
-    #[cfg(unix)]
     fn test_engine(dir: &Path) -> Arc<Engine> {
         let source = ProviderSource::new(Env::new(), no_accounts(), None);
         open_engine_from(
@@ -2727,7 +2725,6 @@ mod tests {
 
     /// The engine hears the folder in use when it starts and whenever it changes; a refused one
     /// changes nothing, and `null` goes back to the default.
-    #[cfg(unix)]
     #[test]
     fn the_engine_hears_the_working_copies_folder_at_start_and_on_each_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -2821,7 +2818,6 @@ mod tests {
     }
 
     /// From a session with a working copy, the palette opens the copy; otherwise the project.
-    #[cfg(unix)]
     #[test]
     fn the_open_folder_call_opens_a_session_s_working_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -2847,11 +2843,11 @@ mod tests {
         let id = with_copy["id"].as_str().unwrap();
         let copy = PathBuf::from(with_copy["worktree"]["path"].as_str().unwrap());
         let plain = create(None);
-        let app_real = app.canonicalize().unwrap();
+        let app_real = real_path(&app).unwrap();
 
         assert_eq!(
             session_folder_of(&engine, &project, Some(id)),
-            Ok(copy.canonicalize().unwrap())
+            Ok(real_path(&copy).unwrap())
         );
         assert_eq!(
             session_folder_of(&engine, &project, None),
@@ -2864,7 +2860,7 @@ mod tests {
         // A session of another project, or one the engine does not have: that project's folder.
         assert_eq!(
             session_folder_of(&engine, &other_project, Some(id)),
-            Ok(other.canonicalize().unwrap())
+            Ok(real_path(&other).unwrap())
         );
         assert_eq!(
             session_folder_of(&engine, &project, Some(&"0".repeat(32))),

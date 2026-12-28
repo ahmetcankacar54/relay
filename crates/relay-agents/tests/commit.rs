@@ -15,14 +15,14 @@
 //! An `update-ref` whose work tree has `<w>.fail-update` beside it updates the ref and then fails.
 //! A `diff --text` whose work tree has `<w>.fail-text` beside it fails.
 //! Every call whose work tree has `<w>.args` beside it adds its command line to that file.
-
-#![cfg(unix)]
+//!
+//! Windows runs no such script: there the real git runs, and the tests that need the script are
+//! left out.
 
 #[path = "support/rights.rs"]
 mod rights;
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,6 +42,7 @@ use relay_agents::providers::fake::FakeProvider;
 use relay_agents::restore::RESTORE_BUSY_TEXT;
 use relay_agents::store::Store;
 use relay_agents::worktrees::{COPY_BUSY_TEXT, COPY_DELETED_TEXT, NOT_A_REPOSITORY_TEXT};
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -65,7 +66,6 @@ fn real_git() -> &'static Path {
 fn prepare() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let real = real_git().display().to_string();
         let root = tempfile::tempdir().unwrap().keep();
         let home = root.join("home");
         let xdg = root.join("xdg");
@@ -76,37 +76,53 @@ fn prepare() {
             format!("[user]\n\tname = {NAME}\n\temail = {EMAIL}\n"),
         )
         .unwrap();
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let script = bin.join("git");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-                 for a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
-                 if [ -n \"$w\" ] && [ -e \"$w.args\" ]; then printf '%s\\n' \"$*\" >> \"$w.args\"; fi\n\
-                 case \" $* \" in *\" commit-tree \"*)\n\
-                 if [ -e \"$w.slow-commit\" ]; then : > \"$w.committing\"; sleep 2; fi\n\
-                 if [ -e \"$w.move-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
-                 update-ref HEAD \"$(cat \"$w.move-head\")\"; fi\n\
-                 if [ -e \"$w.switch-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
-                 symbolic-ref HEAD \"refs/heads/$(cat \"$w.switch-head\")\"; fi;;\n\
-                 *\" --text \"*) if [ -e \"$w.fail-text\" ]; then exit 1; fi;;\n\
-                 *\" update-ref \"*) if [ -e \"$w.fail-update\" ]; then '{real}' \"$@\"; exit 1; fi;;\n\
-                 esac\n\
-                 exec '{real}' \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
+        #[cfg(unix)]
+        {
+            let real = real_git().display().to_string();
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = bin.join("git");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     for a in \"$@\"; do case \"$a\" in --work-tree=*) w=\"${{a#--work-tree=}}\";; esac; done\n\
+                     if [ -n \"$w\" ] && [ -e \"$w.args\" ]; then printf '%s\\n' \"$*\" >> \"$w.args\"; fi\n\
+                     case \" $* \" in *\" commit-tree \"*)\n\
+                     if [ -e \"$w.slow-commit\" ]; then : > \"$w.committing\"; sleep 2; fi\n\
+                     if [ -e \"$w.move-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
+                     update-ref HEAD \"$(cat \"$w.move-head\")\"; fi\n\
+                     if [ -e \"$w.switch-head\" ]; then '{real}' -C \"$w\" -c core.hooksPath=/dev/null \
+                     symbolic-ref HEAD \"refs/heads/$(cat \"$w.switch-head\")\"; fi;;\n\
+                     *\" --text \"*) if [ -e \"$w.fail-text\" ]; then exit 1; fi;;\n\
+                     *\" update-ref \"*) if [ -e \"$w.fail-update\" ]; then '{real}' \"$@\"; exit 1; fi;;\n\
+                     esac\n\
+                     exec '{real}' \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            runnable(&script);
+            let path = std::env::var("PATH").unwrap_or_default();
+            // SAFETY: as below.
+            unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        }
         // SAFETY: set once, before this test binary starts an engine or any child process.
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("XDG_CONFIG_HOME", &xdg);
-            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
         }
     });
+}
+
+/// Marks the script at `path` as one that can be run; Windows has no such mark.
+fn runnable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// A test's own owner: a `HOME` whose `.gitconfig` is `config`, and an empty `XDG_CONFIG_HOME`.
@@ -144,7 +160,7 @@ impl Owner {
     fn repo(&self, name: &str) -> PathBuf {
         let folder = self.dir.path().join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        let folder = std::fs::canonicalize(folder).unwrap();
+        let folder = real_path(&folder).unwrap();
         git(&folder, &["init", "-q"]);
         for file in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "old.txt"] {
             std::fs::write(folder.join(file), format!("{file}\nline two\n")).unwrap();
@@ -158,7 +174,7 @@ impl Owner {
     fn empty_repo(&self, name: &str) -> PathBuf {
         let folder = self.dir.path().join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        let folder = std::fs::canonicalize(folder).unwrap();
+        let folder = real_path(&folder).unwrap();
         git(&folder, &["init", "-q"]);
         folder
     }
@@ -243,7 +259,13 @@ fn write(folder: &Path, path: &str, text: &str) {
 fn executable(path: &Path, script: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runnable(path);
+}
+
+/// `path` as a value in a git configuration file, or in a shell's command: with `/` between its
+/// parts, since a `\` there starts an escape.
+fn config_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
 }
 
 fn file<'a>(preview: &'a CommitPreview, path: &str) -> &'a CommitFile {
@@ -411,9 +433,13 @@ fn secrets_are_marked_by_name_and_by_content_but_never_through_a_link() {
     // An untracked file with a key.
     write(&folder, "notes.txt", &format!("notes\n{KEY_LINE}"));
     // A link to a key outside the folder is not read.
-    let outside = owner.dir.path().join("outside.txt");
-    std::fs::write(&outside, KEY_LINE).unwrap();
-    std::os::unix::fs::symlink(&outside, folder.join("link.txt")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = owner.dir.path().join("outside.txt");
+        std::fs::write(&outside, KEY_LINE).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("link.txt")).unwrap();
+        assert!(!file(&owner.preview(&folder).unwrap(), "link.txt").secret);
+    }
     write(&folder, "fine.txt", "-----BEGIN PUBLIC KEY-----\n");
 
     let preview = owner.preview(&folder).unwrap();
@@ -429,7 +455,7 @@ fn secrets_are_marked_by_name_and_by_content_but_never_through_a_link() {
     ] {
         assert!(file(&preview, name).secret, "{name}");
     }
-    for name in [".env.example", "link.txt", "fine.txt"] {
+    for name in [".env.example", "fine.txt"] {
         assert!(!file(&preview, name).secret, "{name}");
     }
     let wire = serde_json::to_value(&preview).unwrap();
@@ -467,10 +493,14 @@ fn hooks_are_found_where_git_would_run_them() {
     let hooks = folder.join(".git/hooks");
     executable(&hooks.join("pre-commit"), "#!/bin/sh\nexit 0\n");
     executable(&hooks.join("post-commit"), "#!/bin/sh\nexit 0\n");
-    // Not executable: git would not run it.
+    // Not executable: git would not run it, but on Windows, where files have no such mark.
     std::fs::write(hooks.join("commit-msg"), "#!/bin/sh\nexit 0\n").unwrap();
     let preview = owner.preview(&folder).unwrap();
-    assert_eq!(preview.hooks, vec!["pre-commit", "post-commit"]);
+    if cfg!(windows) {
+        assert_eq!(preview.hooks, ["pre-commit", "commit-msg", "post-commit"]);
+    } else {
+        assert_eq!(preview.hooks, ["pre-commit", "post-commit"]);
+    }
 
     // The owner's `core.hooksPath` takes their place.
     let elsewhere = owner.dir.path().join("my-hooks");
@@ -479,7 +509,7 @@ fn hooks_are_found_where_git_would_run_them() {
     let with_path = Owner::new(&format!(
         "{}[core]\n\thooksPath = {}\n",
         identity(),
-        elsewhere.display()
+        config_path(&elsewhere)
     ));
     let preview = with_path.preview(&folder).unwrap();
     assert_eq!(preview.hooks, vec!["prepare-commit-msg", "commit-msg"]);
@@ -538,7 +568,7 @@ fn files_the_owner_ignores_in_their_own_excludes_file_are_not_listed() {
     let owner = Owner::new(&format!(
         "{}[core]\n\texcludesFile = {}\n",
         identity(),
-        ignore.display()
+        config_path(&ignore)
     ));
     let folder = owner.repo("excludes");
     write(&folder, "notes.scratch", "mine\n");
@@ -630,12 +660,12 @@ fn staging_and_unstaging_move_exactly_the_paths_asked_read_literally() {
     write(&folder, "c.txt", "changed too\n");
     std::fs::remove_file(folder.join("d.txt")).unwrap();
     write(&folder, "with space.txt", "spaced\n");
-    write(&folder, "star*.txt", "a star\n");
+    write(&folder, "star[XY].txt", "a star\n");
     write(&folder, "starX.txt", "a glob would take this\n");
 
     let preview = owner.stage_now(
         &folder,
-        &["a.txt", "d.txt", "with space.txt", "star*.txt"],
+        &["a.txt", "d.txt", "with space.txt", "star[XY].txt"],
         true,
     );
     use Staged as S;
@@ -643,20 +673,20 @@ fn staging_and_unstaging_move_exactly_the_paths_asked_read_literally() {
     assert_eq!(parts(&preview, "a.txt"), (Some(S::Modified), None));
     assert_eq!(parts(&preview, "d.txt"), (Some(S::Deleted), None));
     assert_eq!(parts(&preview, "with space.txt"), (Some(S::Added), None));
-    assert_eq!(parts(&preview, "star*.txt"), (Some(S::Added), None));
+    assert_eq!(parts(&preview, "star[XY].txt"), (Some(S::Added), None));
     assert_eq!(parts(&preview, "starX.txt"), (None, Some(U::Untracked)));
     assert_eq!(parts(&preview, "c.txt"), (None, Some(U::Modified)));
 
     let preview = owner.stage(
         &folder,
-        &["a.txt", "d.txt", "star*.txt"],
+        &["a.txt", "d.txt", "star[XY].txt"],
         false,
         &preview.fingerprint,
     );
     let preview = preview.unwrap();
     assert_eq!(parts(&preview, "a.txt"), (None, Some(U::Modified)));
     assert_eq!(parts(&preview, "d.txt"), (None, Some(U::Deleted)));
-    assert_eq!(parts(&preview, "star*.txt"), (None, Some(U::Untracked)));
+    assert_eq!(parts(&preview, "star[XY].txt"), (None, Some(U::Untracked)));
     assert_eq!(parts(&preview, "with space.txt"), (Some(S::Added), None));
     assert_eq!(parts(&preview, "starX.txt"), (None, Some(U::Untracked)));
 
@@ -1104,7 +1134,7 @@ fn no_hook_runs() {
     ] {
         executable(
             &folder.join(".git/hooks").join(hook),
-            &format!("#!/bin/sh\n: > '{}/{hook}'\n", marks.display()),
+            &format!("#!/bin/sh\n: > '{}/{hook}'\n", config_path(&marks)),
         );
     }
     write(&folder, "a.txt", "changed\n");
@@ -1169,16 +1199,19 @@ fn a_commit_refuses_what_changed_since_the_preview_and_changes_nothing() {
     assert_eq!(git(&folder, &["write-tree"]), index);
 
     // `HEAD` moved between Relay's check and its `update-ref`.
-    let preview = owner.preview(&folder).unwrap();
-    let before = git(&folder, &["rev-parse", "HEAD^"]);
-    let marker = PathBuf::from(format!("{}.move-head", folder.display()));
-    std::fs::write(&marker, &before).unwrap();
-    let raced = owner.apply(&folder, "Raced", &preview.fingerprint);
-    std::fs::remove_file(&marker).unwrap();
-    assert_eq!(raced, Err(Refusal::Changed));
-    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), before);
-    assert_eq!(git(&folder, &["write-tree"]), index);
-    assert_ne!(git(&folder, &["log", "-1", "--format=%s"]), "Raced");
+    #[cfg(unix)]
+    {
+        let preview = owner.preview(&folder).unwrap();
+        let before = git(&folder, &["rev-parse", "HEAD^"]);
+        let marker = PathBuf::from(format!("{}.move-head", folder.display()));
+        std::fs::write(&marker, &before).unwrap();
+        let raced = owner.apply(&folder, "Raced", &preview.fingerprint);
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(raced, Err(Refusal::Changed));
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&folder, &["write-tree"]), index);
+        assert_ne!(git(&folder, &["log", "-1", "--format=%s"]), "Raced");
+    }
 }
 
 #[test]
@@ -1318,7 +1351,7 @@ fn the_owner_s_attributes_file_counts() {
         format!(
             "{}[core]\n\tattributesFile = {}\n",
             identity(),
-            attributes.display()
+            config_path(&attributes)
         ),
     )
     .unwrap();
@@ -1364,11 +1397,11 @@ fn partial_clone(owner: &Owner, name: &str) -> PathBuf {
             "-q",
             "--no-checkout",
             "--filter=blob:none",
-            &format!("file://{}", origin.display()),
+            &format!("file://{}", config_path(&origin)),
             &folder.display().to_string(),
         ],
     );
-    std::fs::canonicalize(folder).unwrap()
+    real_path(&folder).unwrap()
 }
 
 #[test]
@@ -1390,7 +1423,7 @@ fn no_git_call_reaches_a_transport_in_a_partial_clone() {
             &[
                 "config",
                 "core.sshCommand",
-                &format!("touch '{}'; false", mark.display()),
+                &format!("touch '{}'; false", config_path(&mark)),
             ],
         );
         if let Some(protocol) = allowed {
@@ -1414,7 +1447,7 @@ fn no_git_call_reaches_a_transport_in_a_partial_clone() {
             &[
                 "config",
                 "remote.origin.uploadpack",
-                &format!("touch '{}'; git-upload-pack", mark.display()),
+                &format!("touch '{}'; git-upload-pack", config_path(&mark)),
             ],
         );
         if let Some(protocol) = allowed {
@@ -1435,6 +1468,7 @@ fn no_git_call_reaches_a_transport_in_a_partial_clone() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn every_guarded_git_call_turns_hooks_and_transports_off() {
     let owner = Owner::known();
@@ -1477,6 +1511,7 @@ fn every_guarded_git_call_turns_hooks_and_transports_off() {
     assert!(guarded > 10, "{lines}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_commit_lands_on_the_branch_the_owner_was_shown() {
     let owner = Owner::known();
@@ -1499,6 +1534,7 @@ fn a_commit_lands_on_the_branch_the_owner_was_shown() {
     assert_eq!(git(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/other");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_commit_git_made_is_answered_even_when_update_ref_then_fails() {
     let owner = Owner::known();
@@ -1586,16 +1622,19 @@ fn text_git_calls_binary_is_counted_whatever_its_name_and_listed_when_git_fails(
     }
 
     // git cannot give their text: they are listed without lines, and can still be unstaged.
-    std::fs::write(format!("{}.fail-text", folder.display()), "").unwrap();
-    let preview = owner.preview(&folder).unwrap();
-    for name in names {
-        let file = file(&preview, name);
-        assert_eq!(file.staged, Some(Staged::Added));
-        assert_eq!((file.added, file.removed), (None, None), "{name}");
+    #[cfg(unix)]
+    {
+        std::fs::write(format!("{}.fail-text", folder.display()), "").unwrap();
+        let preview = owner.preview(&folder).unwrap();
+        for name in names {
+            let file = file(&preview, name);
+            assert_eq!(file.staged, Some(Staged::Added));
+            assert_eq!((file.added, file.removed), (None, None), "{name}");
+        }
+        owner
+            .stage(&folder, &names, false, &preview.fingerprint)
+            .unwrap();
     }
-    owner
-        .stage(&folder, &names, false, &preview.fingerprint)
-        .unwrap();
 }
 
 // The engine.
@@ -1716,7 +1755,7 @@ impl Setup {
                 .clone(),
         )
         .unwrap();
-        let real = std::fs::canonicalize(&thread.worktree.as_ref().unwrap().path).unwrap();
+        let real = real_path(Path::new(&thread.worktree.as_ref().unwrap().path)).unwrap();
         (thread.id, real)
     }
 
@@ -1958,6 +1997,7 @@ fn nothing_is_staged_or_committed_while_a_session_may_write_in_the_folder() {
     assert!(s.preview(&thread).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_message_sent_while_a_commit_runs_waits_for_it() {
     let s = Setup::new();

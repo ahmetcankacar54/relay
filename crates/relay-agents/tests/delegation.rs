@@ -5,7 +5,7 @@
 mod rights;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use relay_agents::provider::{
 };
 use relay_agents::providers::fake::FakeProvider;
 use relay_agents::store::Store;
+use relay_core::fs_util::real_path;
 use relay_core::process_lock::LockBy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -242,7 +243,7 @@ impl World {
     }
 
     fn until<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(found) = found() {
                 return found;
@@ -1052,18 +1053,10 @@ fn work_cut_short_by_a_quit_is_stopped_and_can_go_on_after_it() {
     assert!(world.given(&parent)[2].1);
 }
 
-fn git(folder: &std::path::Path, arguments: &[&str]) {
-    let settings = [
-        "-c",
-        "user.name=A",
-        "-c",
-        "user.email=a@example.com",
-        "-c",
-        "commit.gpgsign=false",
-    ];
+fn git(folder: &Path, arguments: &[&str]) {
     let done = std::process::Command::new("git")
         .current_dir(folder)
-        .args(settings)
+        .args(["-c", "commit.gpgsign=false"])
         .args(arguments)
         .output()
         .unwrap();
@@ -1075,6 +1068,9 @@ fn work_is_done_in_the_working_copy_of_the_session_that_gives_it() {
     let world = World::new();
     let folder = world.tmp.path().join("shop");
     git(&folder, &["init", "-q", "-b", "main"]);
+    // The computer may have no name of its own for commits.
+    git(&folder, &["config", "user.name", "A"]);
+    git(&folder, &["config", "user.email", "a@example.com"]);
     std::fs::write(folder.join("cart.txt"), "cart\n").unwrap();
     git(&folder, &["add", "."]);
     git(&folder, &["commit", "-q", "-m", "first"]);
@@ -1094,7 +1090,9 @@ fn work_is_done_in_the_working_copy_of_the_session_that_gives_it() {
                 "worktree": { "base": base["base"]["commit"], "name": "cart" } }),
     );
     let parent: Thread = serde_json::from_value(made["thread"].clone()).unwrap();
-    let copy = std::fs::canonicalize(&parent.worktree.as_ref().unwrap().path).unwrap();
+    let copy = real_path(Path::new(&parent.worktree.as_ref().unwrap().path)).unwrap();
+    // As git and the agents' CLIs take it: on Windows without the `\\?\` `canonicalize` begins with.
+    assert!(!copy.to_string_lossy().starts_with(r"\\?\"), "{copy:?}");
     world.run(&parent, &give("antigravity", "say ok"));
     let sub = world.subs(&parent).remove(0);
     assert_eq!(world.seen_of(&sub).folder, copy);
@@ -1137,7 +1135,14 @@ fn work_is_done_in_the_working_copy_of_the_session_that_gives_it() {
 
     world.engine.stop(&sub.id).unwrap();
     world.ended(&sub.id);
-    world.call(desktop, "worktree.remove", remove);
+    // Its worker counts as writing there for a moment longer.
+    world.until("the copy is deleted", || {
+        let removed = world
+            .engine
+            .call(desktop, "worktree.remove", remove.clone());
+        removed.ok()
+    });
+    assert!(!copy.exists());
     // Without the copy it has nowhere to work.
     world.call(
         desktop,

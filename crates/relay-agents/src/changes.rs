@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use relay_core::fs_util::real_path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -453,7 +454,7 @@ fn linked(folder: &Path, dot_git: &Path) -> Option<Repository> {
     if target.is_empty() {
         return None;
     }
-    let record = std::fs::canonicalize(folder.join(target)).ok()?;
+    let record = real_path(&folder.join(target)).ok()?;
     if !record.is_dir() {
         return None;
     }
@@ -468,15 +469,15 @@ fn linked(folder: &Path, dot_git: &Path) -> Option<Repository> {
     // The repository's own record of where this copy is leads back to this very `.git`.
     let recorded = small_file(&record.join("gitdir"), MAX_RECORD)?;
     let recorded = first_line(&recorded)?;
-    let back = std::fs::canonicalize(record.join(recorded)).ok()?;
-    if back != std::fs::canonicalize(dot_git).ok()? {
+    let back = real_path(&record.join(recorded)).ok()?;
+    if back != real_path(dot_git).ok()? {
         return None;
     }
     // Without a `commondir` file git takes the record itself as the common folder, not the
     // folder two levels up: such a record is not read.
     let named = small_file(&record.join("commondir"), MAX_RECORD)?;
     let named = first_line(&named)?;
-    if std::fs::canonicalize(record.join(named)).ok()? != common {
+    if real_path(&record.join(named)).ok()? != common {
         return None;
     }
     Some(Repository::At {
