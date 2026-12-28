@@ -4,8 +4,9 @@
 //! Every doubt ends in "not shown", never in "read anyway": only a folder whose own `.git` is a
 //! real directory, or a working copy git made of a repository whose own record leads back to it
 //! ([`repository`]), is read; git runs with an environment and a configuration of its own (of the
-//! owner's it takes only which files they ignore), and a repository whose own configuration names
-//! anything git would run (a filter, a diff command, hooks, an include) is not read at all.
+//! owner's it takes only what says how files are read, [`owner::FILES`]: their line endings and
+//! which ones they ignore), and a repository whose own configuration names anything git would run
+//! (a filter, a diff command, hooks, an include) is not read at all.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::delegate::find_executable;
 use crate::env::{Env, env_get};
+use crate::owner::{self, Settings};
 use crate::providers::provider_env;
 
 /// How much of a folder's changes one answer carries.
@@ -142,8 +144,8 @@ enum Run {
     /// It printed this (at most the cap) and ended well, or was ended because it printed more
     /// (`true`).
     Done(Vec<u8>, bool),
-    /// It could not start, failed, or printed nothing readable.
-    Failed,
+    /// It could not start, or failed, with this exit code when it had one.
+    Failed(Option<i32>),
     /// The answer's time ran out.
     Late,
 }
@@ -157,40 +159,78 @@ struct Git {
     folder: PathBuf,
     git_dir: PathBuf,
     deadline: Instant,
+    /// The owner's settings for files, for the command line ([`Git::owner_files`]).
+    owner: Vec<String>,
 }
 
 impl Git {
-    /// `git status` in the given format, without the files the owner's git ignores.
-    fn status(&self, format: &[&str], cap: usize) -> Run {
-        let ignored = self.owner_ignores();
-        let mut settings = GUARDS.to_vec();
-        if let Some(ignored) = &ignored {
-            settings.extend(["-c", ignored.as_str()]);
-        }
+    /// `git status` in the given format, without the files the owner's git ignores: the first call
+    /// that looks at files. When it fails with the owner's settings (an attributes file git ends
+    /// with an error on), it and the calls after it are made without them.
+    fn status(&mut self, format: &[&str], cap: usize) -> Run {
         let mut args = vec!["status"];
         args.extend(format);
         args.extend(["--untracked-files=all", "--ignore-submodules=all"]);
-        self.run(&settings, &args, cap)
+        match self.look(&args, cap) {
+            Run::Failed(_) if !self.owner.is_empty() => {
+                self.owner.clear();
+                self.look(&args, cap)
+            }
+            run => run,
+        }
     }
 
-    /// The owner's `core.excludesFile` as a setting for the command line (the file git looks for
-    /// by default it finds itself, [`GIT_KEEP`]). `None` when it is not set, and when git cannot
-    /// read their configuration or make a path of it (`~nobody/ignore`), which would fail
-    /// `git status` too: the files it names are listed then, never opened.
-    fn owner_ignores(&self) -> Option<String> {
-        const KEY: &str = "core.excludesFile";
+    /// Runs a call that looks at the work tree's files, as the owner's git reads them.
+    fn look(&self, args: &[&str], cap: usize) -> Run {
+        let mut settings = GUARDS.to_vec();
+        settings.extend(self.owner.iter().map(String::as_str));
+        self.run(&settings, args, cap)
+    }
+
+    /// The owner's settings for files ([`owner::FILES`]) as arguments for the command line. A value
+    /// git ends with an error on is left out, and so is a file it cannot make a path of
+    /// (`~nobody/ignore`): the calls they are passed to would fail. A configuration it cannot read
+    /// counts as none; the files they ignore are listed then, never opened. An ignore or
+    /// attributes file that is not named git finds where it looks by default ([`GIT_KEEP`]).
+    fn owner_files(&self) -> Vec<String> {
         let own = Git {
             env: owner_env(&self.env),
             ..self.clone()
         };
-        let args = ["config", "-z", "--type=path", "--get", KEY];
-        match own.run(&[], &args, MAX_CONFIG) {
-            Run::Done(value, false) => {
-                let value = String::from_utf8_lossy(&value);
-                Some(format!("{KEY}={}", value.trim_end_matches('\0')))
+        let config = ["config", "-z", "--get-regexp"];
+        let paths = ["config", "-z", "--type=path", "--get-regexp"];
+        let read =
+            |kind: &[&str], pattern: &str| own.run(&[], &[kind, &[pattern]].concat(), MAX_CONFIG);
+        let mut settings = match read(&paths, owner::FILES_PATTERN) {
+            Run::Done(all, false) => Settings::parse(&all),
+            // None of them is set.
+            Run::Failed(Some(1)) => return Vec::new(),
+            // One is no path git can make, or has no value: each kind by itself.
+            _ => {
+                let mut found = Settings::default();
+                let [ignores, attributes] = owner::FILE_PATTERNS;
+                for (kind, pattern) in [
+                    (&config[..], owner::NO_FILE_PATTERN),
+                    (&paths, ignores),
+                    (&paths, attributes),
+                ] {
+                    if let Run::Done(some, false) = read(kind, pattern) {
+                        found.0.extend(Settings::parse(&some).0);
+                    }
+                }
+                found
             }
-            _ => None,
+        };
+        settings.drop_unreadable();
+        let mut args = Vec::new();
+        for (key, value) in settings.of(&owner::FILES) {
+            args.push("-c".to_owned());
+            args.push(match value {
+                Some(value) => format!("{key}={value}"),
+                None => key.to_owned(),
+            });
         }
+        args
     }
 
     /// Runs git with `settings` and `args`, reads at most `cap` bytes of what it prints and ends
@@ -228,11 +268,11 @@ impl Git {
             command.process_group(0);
         }
         let Ok(mut child) = command.spawn() else {
-            return Run::Failed;
+            return Run::Failed(None);
         };
         let Some(pipe) = child.stdout.take() else {
             end_group(&mut child);
-            return Run::Failed;
+            return Run::Failed(None);
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -273,7 +313,7 @@ impl Git {
         }
         match done {
             Some(status) if status.success() => Run::Done(bytes, false),
-            Some(_) => Run::Failed,
+            Some(status) => Run::Failed(status.code()),
             None => Run::Late,
         }
     }
@@ -524,12 +564,13 @@ fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
     let Some(exe) = find_executable(env, "git") else {
         return Gate::NotRepository;
     };
-    let git = Git {
+    let mut git = Git {
         env: git_env(env, &exe),
         exe,
         folder: folder.to_path_buf(),
         git_dir,
         deadline,
+        owner: Vec::new(),
     };
     // Every name git would read here (the system and global configuration are off), and none
     // of our own settings, so that one the repository names itself is seen.
@@ -544,6 +585,7 @@ fn open(folder: &Path, env: &Env, deadline: Instant) -> Gate {
                 .lines()
                 .any(|name| runs_something(name.trim())) =>
         {
+            git.owner = git.owner_files();
             Gate::Open(git)
         }
         _ => Gate::Hidden,
@@ -557,22 +599,22 @@ pub fn read(folder: &Path, env: &Env) -> Changes {
 
 /// As [`read`], with `limit` for the whole answer instead of [`GIT_TIME`].
 pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
-    let git = match open(folder, env, Instant::now() + limit) {
+    let mut git = match open(folder, env, Instant::now() + limit) {
         Gate::NotRepository => return Changes::outside(),
         Gate::Hidden => return Changes::hidden(),
         Gate::Open(git) => git,
     };
-    let (mut out, base) = match list(&git) {
+    let (mut out, base) = match list(&mut git) {
         Listed::Whole(out, base) => (out, base),
         Listed::Ended(out) => return out,
     };
     let patch: Vec<&str> = against(&base).collect();
-    match git.run(GUARDS, &patch, MAX_DIFF) {
+    match git.look(&patch, MAX_DIFF) {
         Run::Done(bytes, cut) => {
             out.diff = String::from_utf8_lossy(&bytes).into_owned();
             out.truncated |= cut;
         }
-        Run::Failed => return Changes::hidden(),
+        Run::Failed(_) => return Changes::hidden(),
         Run::Late => return late(out),
     }
     out
@@ -581,10 +623,10 @@ pub fn read_within(folder: &Path, env: &Env, limit: Duration) -> Changes {
 /// The branch and the counts of `folder`, without its patch, within [`SUMMARY_TIME`]. A folder
 /// that is no repository, or one that is not read, answers `repository: false`.
 pub fn read_summary(folder: &Path, env: &Env) -> ChangesSummary {
-    let Gate::Open(git) = open(folder, env, Instant::now() + SUMMARY_TIME) else {
+    let Gate::Open(mut git) = open(folder, env, Instant::now() + SUMMARY_TIME) else {
         return ChangesSummary::default();
     };
-    let (Listed::Whole(changes, _) | Listed::Ended(changes)) = list(&git);
+    let (Listed::Whole(changes, _) | Listed::Ended(changes)) = list(&mut git);
     if changes.hidden {
         return ChangesSummary::default();
     }
@@ -623,7 +665,7 @@ fn against(base: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The branch and the files of an open repository, with their counts.
-fn list(git: &Git) -> Listed {
+fn list(git: &mut Git) -> Listed {
     let hidden = || Listed::Ended(Changes::hidden());
     let mut out = Changes {
         repository: true,
@@ -637,7 +679,7 @@ fn list(git: &Git) -> Listed {
                 .strip_prefix("refs/heads/")
                 .map(str::to_owned);
         }
-        Run::Done(..) | Run::Failed => {}
+        Run::Done(..) | Run::Failed(_) => {}
         Run::Late => return Listed::Ended(late(out)),
     }
     let has_head = match git.run(
@@ -646,7 +688,7 @@ fn list(git: &Git) -> Listed {
         256,
     ) {
         Run::Done(..) => true,
-        Run::Failed => false,
+        Run::Failed(_) => false,
         Run::Late => return Listed::Ended(late(out)),
     };
     match git.status(&["--porcelain=v1", "-z"], MAX_LIST) {
@@ -655,7 +697,7 @@ fn list(git: &Git) -> Listed {
             out.files = files;
             out.truncated |= cut || more;
         }
-        Run::Failed => return hidden(),
+        Run::Failed(_) => return hidden(),
         Run::Late => return Listed::Ended(late(out)),
     }
 
@@ -678,7 +720,7 @@ fn list(git: &Git) -> Listed {
         }
     };
     let numstat: Vec<&str> = against(&base).chain(["--numstat", "-z"]).collect();
-    match git.run(GUARDS, &numstat, MAX_LIST) {
+    match git.look(&numstat, MAX_LIST) {
         Run::Done(bytes, cut) => {
             let counts = parse_numstat(&bytes);
             for file in &mut out.files {
@@ -692,7 +734,7 @@ fn list(git: &Git) -> Listed {
             }
             out.truncated |= cut;
         }
-        Run::Failed => return hidden(),
+        Run::Failed(_) => return hidden(),
         Run::Late => return Listed::Ended(late(out)),
     }
     Listed::Whole(out, base)
@@ -707,7 +749,7 @@ fn late(mut out: Changes) -> Changes {
 /// with this process's environment.
 pub fn summary(folder: &Path) -> Value {
     let env: Env = std::env::vars().collect();
-    let git = match open(folder, &env, Instant::now() + GIT_TIME) {
+    let mut git = match open(folder, &env, Instant::now() + GIT_TIME) {
         Gate::NotRepository => return json!({ "repository": false }),
         Gate::Hidden => return json!({ "repository": true, "hidden": true }),
         Gate::Open(git) => git,
@@ -718,11 +760,11 @@ pub fn summary(folder: &Path) -> Value {
     };
     let against_head: Vec<&str> = ["diff", "HEAD"].iter().chain(SHAPE).copied().collect();
     let unstaged: Vec<&str> = ["diff"].iter().chain(SHAPE).copied().collect();
-    let (diff, diff_cut) = match git.run(GUARDS, &against_head, MAX_DIFF) {
+    let (diff, diff_cut) = match git.look(&against_head, MAX_DIFF) {
         Run::Done(bytes, cut) => (bytes, cut),
-        Run::Failed => match git.run(GUARDS, &unstaged, MAX_DIFF) {
+        Run::Failed(_) => match git.look(&unstaged, MAX_DIFF) {
             Run::Done(bytes, cut) => (bytes, cut),
-            Run::Failed | Run::Late => Default::default(),
+            Run::Failed(_) | Run::Late => Default::default(),
         },
         Run::Late => Default::default(),
     };

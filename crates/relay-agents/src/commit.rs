@@ -7,9 +7,9 @@
 //! configuration, every filter driver emptied, its process group and one deadline for the whole
 //! operation ([`COMMIT_TIME`]). The one exception is the first call of each operation, which
 //! reads the owner's own settings ([`OWNER_SETTINGS`]) with the owner's configuration and runs
-//! nothing but `git config`; five of them are then passed on to every later call (the owner's
-//! attributes file among them, overriding the runner's, or git's default one when it exists), so
-//! files are staged and listed as the owner's git would.
+//! nothing but `git config`; those for files ([`owner::FILES`]) are then passed on to every later
+//! call (the owner's attributes file among them, overriding the runner's, or git's default one
+//! when it exists), so files are staged and listed as the owner's git would.
 //!
 //! A commit is made of the staging area exactly as git would commit it, and only as the owner was
 //! shown it (the fingerprint of [`preview`]): `write-tree`, `commit-tree` with the owner's
@@ -23,10 +23,10 @@
 //! committed ([`is_secret_name`], [`holds_private_key`]); one git runs a filter for is never
 //! staged. Nothing here holds the engine's lock.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changes::{MAX_DIFF, parse_numstat};
 use crate::env::{Env, env_get};
+use crate::owner::{self, Settings, git_bool};
 use crate::worktrees::{
     COPY_MOVED_TEXT, Git, MAX_SUBJECT_CHARS, NO_GIT_TEXT, NOT_A_REPOSITORY_TEXT, Ran, full_id,
     is_record, native_path, subject_of,
@@ -103,15 +104,7 @@ const BATCH: usize = 8 * 1024 * 1024;
 const READ_BACK: Duration = Duration::from_secs(5);
 /// The owner's settings read before anything else, and no other: as `git config --get-regexp`
 /// names them (section and key in lower case).
-pub const OWNER_SETTINGS: &str = r"^(user\.(name|email)|commit\.gpgsign|core\.(autocrlf|eol|safecrlf|excludesfile|hookspath|attributesfile))$";
-/// The owner's settings passed on as `-c` settings to every later call of an operation.
-const PASSED_ON: [&str; 5] = [
-    "core.autocrlf",
-    "core.eol",
-    "core.safecrlf",
-    "core.excludesfile",
-    "core.attributesfile",
-];
+pub const OWNER_SETTINGS: &str = r"^(user\.(name|email)|commit\.gpgsign|core\.(autocrlf|eol|safecrlf|longpaths|excludesfile|hookspath|attributesfile))$";
 /// The commit hooks git would run, in this order.
 const HOOKS: [&str; 4] = [
     "pre-commit",
@@ -675,60 +668,13 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Reads git's boolean as git does: no value, `true`, `yes`, `on` or a number other than 0 is
-/// true. A value git could not read counts as true, so a commit is never made unsigned that the
-/// owner's git would refuse or sign.
-fn git_bool(value: Option<&str>) -> bool {
-    let Some(value) = value else {
-        return true;
-    };
-    let value = value.trim().to_ascii_lowercase();
-    if value.is_empty() || matches!(value.as_str(), "false" | "no" | "off") {
-        return false;
-    }
-    let digits = value.trim_end_matches(['k', 'm', 'g']);
-    let digits = digits
-        .strip_prefix(['-', '+'])
-        .unwrap_or(digits)
-        .trim_start_matches('0');
-    !(digits.is_empty() && value.trim_start_matches(['-', '+']).starts_with('0'))
-}
-
 /// `GIT_LITERAL_PATHSPECS=1`, for every call that takes paths.
 fn literal() -> (&'static str, &'static OsStr) {
     ("GIT_LITERAL_PATHSPECS", OsStr::new("1"))
 }
 
-/// The owner's settings ([`OWNER_SETTINGS`]): each key's last value, `None` for a key set
-/// without one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Settings(BTreeMap<String, Option<String>>);
-
+/// What a commit needs of [`OWNER_SETTINGS`] besides those for files.
 impl Settings {
-    /// From `git config -z --get-regexp`: `key\nvalue\0`, or `key\0` for a key with no value.
-    fn parse(bytes: &[u8]) -> Settings {
-        let mut out = BTreeMap::new();
-        let mut entries: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
-        entries.pop();
-        for entry in entries {
-            let entry = String::from_utf8_lossy(entry);
-            match entry.split_once('\n') {
-                Some((key, value)) => out.insert(key.to_owned(), Some(value.to_owned())),
-                None => out.insert(entry.into_owned(), None),
-            };
-        }
-        Settings(out)
-    }
-
-    fn get(&self, key: &str) -> Option<Option<&str>> {
-        self.0.get(key).map(Option::as_deref)
-    }
-
-    /// A key set to text that is not empty.
-    fn text(&self, key: &str) -> Option<&str> {
-        self.get(key).flatten().filter(|value| !value.is_empty())
-    }
-
     fn identity(&self) -> Option<CommitIdentity> {
         Some(CommitIdentity {
             name: self.text("user.name")?.to_owned(),
@@ -736,21 +682,16 @@ impl Settings {
         })
     }
 
+    /// A value git could not read counts as true, so a commit is never made unsigned that the
+    /// owner's git would refuse or sign.
     fn signs(&self) -> bool {
-        self.get("commit.gpgsign").is_some_and(git_bool)
-    }
-
-    fn passed_on(&self) -> Vec<(&str, Option<&str>)> {
-        PASSED_ON
-            .iter()
-            .filter_map(|key| Some((*key, self.get(key)?)))
-            .collect()
+        self.get("commit.gpgsign")
+            .is_some_and(|value| git_bool(value).unwrap_or(true))
     }
 }
 
-/// git on the folder until `deadline`, with the owner's settings read first and those passed on
-/// added: when the owner names no attributes file, git's default one ([`default_attributes`])
-/// when it exists.
+/// git on the folder until `deadline`, with the owner's settings read first and those for files
+/// added.
 fn open(folder: &Folder<'_>, env: &Env, deadline: Instant) -> Result<(Git, Settings), Refusal> {
     let mut git = Git::open(folder.path, env, deadline).map_err(|refusal| match refusal {
         crate::worktrees::Refusal::NotRepository => Refusal::NotRepository,
@@ -764,42 +705,9 @@ fn open(folder: &Folder<'_>, env: &Env, deadline: Instant) -> Result<(Git, Setti
     {
         return Err(Refusal::Moved);
     }
-    let settings = owner_settings(&git)?;
-    let mut passed = settings.passed_on();
-    let default = default_attributes(git.env());
-    if settings.get("core.attributesfile").is_none() {
-        if let Some(default) = &default {
-            passed.push(("core.attributesfile", Some(default.as_str())));
-        }
-    }
-    git.add_settings(&passed);
+    let settings = git.owner_settings(OWNER_SETTINGS).map_err(ran_refusal)?;
+    git.add_settings(&settings.of(&owner::FILES));
     Ok((git, settings))
-}
-
-/// git's own place for the owner's attributes file when `core.attributesFile` is not set:
-/// `$XDG_CONFIG_HOME/git/attributes`, or `$HOME/.config/git/attributes` without one; only when a
-/// file is there.
-fn default_attributes(env: &Env) -> Option<String> {
-    let base = match env_get(env, "XDG_CONFIG_HOME").filter(|xdg| !xdg.is_empty()) {
-        Some(xdg) => PathBuf::from(xdg),
-        None => Path::new(env_get(env, "HOME").filter(|home| !home.is_empty())?).join(".config"),
-    };
-    let path = base.join("git").join("attributes");
-    std::fs::metadata(&path)
-        .ok()
-        .filter(std::fs::Metadata::is_file)?;
-    path.to_str().map(str::to_owned)
-}
-
-/// The owner's settings, read with the owner's own configuration ([`Git::owner_config`]).
-fn owner_settings(git: &Git) -> Result<Settings, Refusal> {
-    match git.owner_config(&["-z", "--get-regexp", OWNER_SETTINGS], MAX_SMALL) {
-        Ran::Ended(0, out) => Ok(Settings::parse(&out)),
-        // None of them is set.
-        Ran::Ended(1, _) => Ok(Settings::default()),
-        Ran::Late => Err(Refusal::TooLong),
-        _ => Err(Refusal::NotCommitted),
-    }
 }
 
 /// `refusal`, or [`Refusal::Locked`] when the staging area's lock is in the git folder now.
@@ -1873,31 +1781,6 @@ mod tests {
     }
 
     #[test]
-    fn booleans_are_read_as_git_reads_them() {
-        for value in [
-            None,
-            Some("true"),
-            Some("YES"),
-            Some("on"),
-            Some("1"),
-            Some("2k"),
-            Some("x"),
-        ] {
-            assert!(git_bool(value), "{value:?}");
-        }
-        for value in [
-            Some("false"),
-            Some("No"),
-            Some("off"),
-            Some("0"),
-            Some("00"),
-            Some(""),
-        ] {
-            assert!(!git_bool(value), "{value:?}");
-        }
-    }
-
-    #[test]
     fn settings_keep_the_last_value_and_keys_without_one() {
         let settings = Settings::parse(
             b"user.name\nFirst\0user.name\nSecond Name\0user.email\na@b.c\0commit.gpgsign\0core.autocrlf\ninput\0",
@@ -1906,7 +1789,12 @@ mod tests {
         assert_eq!(identity.name, "Second Name");
         assert_eq!(identity.email, "a@b.c");
         assert!(settings.signs());
-        assert_eq!(settings.passed_on(), vec![("core.autocrlf", Some("input"))]);
+        let unreadable = Settings::parse(b"commit.gpgsign\nx\0");
+        assert!(unreadable.signs());
+        assert_eq!(
+            settings.of(&owner::FILES),
+            [("core.autocrlf", Some("input"))]
+        );
         assert!(
             Settings::parse(b"user.name\nx\0user.email\n\0")
                 .identity()

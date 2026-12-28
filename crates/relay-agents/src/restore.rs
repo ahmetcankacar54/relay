@@ -15,12 +15,17 @@
 //! fingerprint check passed, and after the copy as it was is kept as the recovery point. A
 //! deletion never leaves the copy and never follows a link ([`Root`]).
 //!
-//! What a point holds is what git stores: a file git converts (line endings by `core.autocrlf`
-//! or the `text` and `eol` attributes) is kept as git converts it, so two copies whose files
-//! differ only that way have the same point, and putting one back writes the file as git writes
-//! it. Every flag of the index that hides a file from `git add` is cleared in the copy first
-//! (`assume-unchanged`); a copy git checks out only in part (a sparse checkout, or any
-//! `skip-worktree` entry) gets no point at all.
+//! What a point holds is what git stores: a file the repository has git convert (line endings by
+//! its own `core.autocrlf` or the `text` and `eol` attributes) is kept as git converts it, so two
+//! copies whose files differ only that way have the same point, and putting one back writes the
+//! file as git writes it. The owner's settings convert nothing here: a point keeps the bytes that
+//! are on disk and puts them back, the LF line endings of the files Relay wrote as well as the
+//! CRLF ones of those the owner's git wrote since (Git for Windows is installed with
+//! `core.autocrlf=true`), and the content of a file for which their git stores a pointer (Git LFS).
+//! git remembers such a file as unchanged; that is dropped in the copy of the index first, so that
+//! it is read ([`of_other_size`]). Every flag of the index that hides a file from `git add` is
+//! cleared there too (`assume-unchanged`); a copy git checks out only in part (a sparse checkout,
+//! or any `skip-worktree` entry) gets no point at all.
 //!
 //! Every ref Relay writes or deletes is named itself, never the ref a symbolic one leads to
 //! (`update-ref --no-deref`): a symbolic ref planted under `refs/relay/` moves no branch.
@@ -28,8 +33,8 @@
 //! Every git call runs through the working copies' runner ([`Git`]): its guards (no hooks,
 //! filters, file-system monitor, global or system configuration), its environment, its process
 //! group and one deadline for the whole operation. Of the owner's configuration only what it
-//! ignores counts ([`Git::ignore_as_owner`]): a file the owner's git ignores is in no point, and a
-//! restore never touches it. Nothing here holds the engine's lock.
+//! ignores is passed on ([`Git::ignore_as_owner`]): a file the owner's git ignores is in no point,
+//! and a restore never touches it. Nothing here holds the engine's lock.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -44,7 +49,8 @@ use crate::changes::MAX_LIST;
 use crate::env::Env;
 use crate::model::new_id;
 use crate::worktrees::{
-    COPY_CHANGED_TEXT, Git, Ran, full_id, is_record, native_path, record_of, status_paths,
+    COPY_CHANGED_TEXT, Git, MAX_TREE_LIST, Ran, full_id, is_record, native_path, record_of,
+    status_paths,
 };
 
 /// T1: no point was made for the turn, or making it failed.
@@ -83,7 +89,8 @@ pub const POINT_TIME: Duration = Duration::from_secs(30);
 pub const RESTORE_TIME: Duration = Duration::from_secs(120);
 /// A point is not made when the copy has more uncommitted entries than this.
 pub const MAX_POINT_ENTRIES: usize = 5_000;
-/// A point is not made when the files of its uncommitted entries hold more bytes than this.
+/// A point is not made when the files of its uncommitted entries, with those that git stores in
+/// other bytes ([`of_other_size`]), hold more bytes than this.
 pub const MAX_POINT_BYTES: u64 = 200 * 1024 * 1024;
 /// The most paths a preview lists; the rest are counted.
 pub const MAX_PATHS_SHOWN: usize = 500;
@@ -418,12 +425,12 @@ pub fn preview(ask: &Ask<'_>, env: &Env) -> Result<Preview, Refusal> {
 /// ([`Refusal::NoWayBack`] and nothing touched when it cannot be). `before_change` is called then,
 /// right before the copy is first changed, to put the restore on record; when it says no, nothing
 /// is touched ([`Refusal::NoWayBack`]), and any refusal after it is [`Refusal::PartWay`]. Then the
-/// files that come back or change are written from the target, the files it does not have are
-/// deleted from the folder opened (never through a link, never outside it), the folders that
-/// emptied are removed, and the index is set to the target's. The copy is then read again, the
-/// paths that came back included even when ignored now: it must equal the target, else
-/// [`Refusal::PartWay`] (the recovery point stays). An undo that succeeded deletes the recovery
-/// point. Takes at most [`RESTORE_TIME`].
+/// files that come back or change are written from the target (`.gitattributes` files before any
+/// other), the files it does not have are deleted from the folder opened (never through a link,
+/// never outside it), the folders that emptied are removed, and the index is set to the target's.
+/// The copy is then read again, the paths that came back included even when ignored now: it must
+/// equal the target, else [`Refusal::PartWay`] (the recovery point stays). An undo that succeeded
+/// deletes the recovery point. Takes at most [`RESTORE_TIME`].
 pub fn apply(
     ask: &Ask<'_>,
     fingerprint: &str,
@@ -456,24 +463,29 @@ pub fn apply(
     if !before_change() {
         return Err(Refusal::NoWayBack);
     }
-    // From here on the copy changes: whatever fails leaves it part way.
-    write_back(&git, &plan).ok_or(Refusal::PartWay)?;
-    let mut failed = false;
-    for (path, change) in &plan.changes {
-        if *change == Change::Gone && delete_path(&root, path).is_err() {
-            failed = true;
+    // From here on the copy changes: whatever fails leaves it part way. The attributes files come
+    // first: git writes the others as those on disk say.
+    let (attributes, others): (Vec<_>, Vec<_>) = plan.changes.iter().partition(|(path, _)| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.eq_ignore_ascii_case(".gitattributes")
+    });
+    for changes in [attributes, others] {
+        put_back(&git, &root, &plan.target.w, &changes).ok_or(Refusal::PartWay)?;
+    }
+    // What git remembers of each file that stays is kept: one it calls unchanged although it is on
+    // disk in other bytes than git stores ([`of_other_size`]) goes on being so. An entry that is
+    // only meant to be added (`git add -N`) would stay too; the tree the index makes now is without
+    // it.
+    clear_flags(&git, &[]).map_err(|_| Refusal::PartWay)?;
+    for tree in [&plan.now.i, &plan.target.i] {
+        if !matches!(
+            git.run(&["read-tree", "-i", "--reset", tree], 4096),
+            Ran::Ended(0, _)
+        ) {
+            return Err(Refusal::PartWay);
         }
     }
-    if failed {
-        return Err(Refusal::PartWay);
-    }
-    if !matches!(
-        git.run(&["read-tree", &plan.target.i], 4096),
-        Ran::Ended(0, _)
-    ) {
-        return Err(Refusal::PartWay);
-    }
-    // The stat cache of the index git just wrote, so the files are not read again each time; it
+    // The stat cache of the files just written, so that they are not read again each time; it
     // says nothing when it fails.
     let _ = git.run(&["update-index", "-q", "--refresh"], MAX_LIST);
     // Every path that came back is read again even when it is ignored now: one ignored meanwhile
@@ -1106,12 +1118,25 @@ fn changed_since(git: &Git, left: &str, now: &str) -> Option<HashSet<String>> {
     }
 }
 
-/// Writes every path that comes back or changes from the target's working tree: an index of
-/// Relay's own read from it, then `checkout-index` for exactly those paths. `None` when git
-/// failed.
-fn write_back(git: &Git, plan: &Plan) -> Option<()> {
+/// Writes the files of `changes` that come back or change from the working tree `tree`, then
+/// deletes those it does not have. `None` when any of it failed.
+fn put_back(git: &Git, root: &Root, tree: &str, changes: &[&(String, Change)]) -> Option<()> {
+    write_back(git, tree, changes)?;
+    let mut failed = false;
+    for (path, change) in changes {
+        if *change == Change::Gone && delete_path(root, path).is_err() {
+            failed = true;
+        }
+    }
+    (!failed).then_some(())
+}
+
+/// Writes every path of `changes` that comes back or changes from the working tree `tree`: an
+/// index of Relay's own read from it, then `checkout-index` for exactly those paths. `None` when
+/// git failed.
+fn write_back(git: &Git, tree: &str, changes: &[&(String, Change)]) -> Option<()> {
     let mut input = Vec::new();
-    for (path, change) in &plan.changes {
+    for (path, change) in changes {
         if *change != Change::Gone {
             input.extend_from_slice(path.as_bytes());
             input.push(0);
@@ -1123,7 +1148,7 @@ fn write_back(git: &Git, plan: &Plan) -> Option<()> {
     let index = TempIndex::new();
     let with = [("GIT_INDEX_FILE", index.path.as_os_str())];
     if !matches!(
-        git.run_with(&os(&["read-tree", &plan.target.w]), 4096, &with, None),
+        git.run_with(&os(&["read-tree", tree]), 4096, &with, None),
         Ran::Ended(0, _)
     ) {
         return None;
@@ -1141,9 +1166,9 @@ fn write_back(git: &Git, plan: &Plan) -> Option<()> {
 }
 
 /// The trees of the copy now, written through one copy of its index (its real index is never
-/// written): `I` first, as the index holds it; then, with the flags that hide files from
-/// `git add` cleared ([`clear_flags`]), `W` from `add -A`, and from `add -f` of each path of
-/// `force` (paths that must be read even when they are ignored now). With `limits`, a copy past
+/// written): `I` first, as the index holds it; then, with what hides files from `git add` cleared
+/// ([`clear_flags`], [`forget`]), `W` from `add -A`, and from `add -f` of each path of `force`
+/// (paths that must be read even when they are ignored now). With `limits`, a copy past
 /// [`MAX_POINT_ENTRIES`] or [`MAX_POINT_BYTES`] is [`PointState::TooLarge`] before its files are
 /// added.
 fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, PointState> {
@@ -1162,6 +1187,7 @@ fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, Point
         _ => return Err(PointState::Failed),
     };
     clear_flags(git, &with)?;
+    let converted = of_other_size(git, &i)?;
     if limits {
         let status = match git.run_with(
             &os(&[
@@ -1179,12 +1205,14 @@ fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, Point
             Ran::Cut(_) => return Err(PointState::TooLarge),
             _ => return Err(PointState::Failed),
         };
-        let paths = status_paths(&status);
-        if paths.len() > MAX_POINT_ENTRIES {
+        let changed = status_paths(&status);
+        if changed.len() > MAX_POINT_ENTRIES {
             return Err(PointState::TooLarge);
         }
+        let mut read: HashSet<&[u8]> = changed.into_iter().collect();
+        read.extend(converted.iter().map(|file| file.path.as_slice()));
         let mut bytes: u64 = 0;
-        for path in paths {
+        for path in read {
             // Only looked at, never read; by the name git wrote, UTF-8 or not.
             if let Ok(meta) = std::fs::symlink_metadata(git.folder().join(native_path(path)))
                 && meta.is_file()
@@ -1196,6 +1224,7 @@ fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, Point
             return Err(PointState::TooLarge);
         }
     }
+    forget(git, &with, &converted)?;
     if !matches!(
         git.run_with(&os(&["add", "-A"]), MAX_LIST, &with, None),
         Ran::Ended(0, _)
@@ -1235,10 +1264,11 @@ fn point_trees(git: &Git, limits: bool, force: &[String]) -> Result<Trees, Point
     Ok(Trees { w, i, h })
 }
 
-/// Readies the copy of the index named in `with` for `git add`: a copy git checks out only in part
-/// (`core.sparseCheckout`, or any `skip-worktree` entry) is [`PointState::Failed`], since its
-/// point could not hold what is on disk; and every `assume-unchanged` entry (shown in lower case
-/// by `ls-files -v`) has that flag cleared, so `add -A` reads its file.
+/// Readies the index named in `with` (the copy's own without one) for `git add`: a copy git checks
+/// out only in part (`core.sparseCheckout`, or any `skip-worktree` entry) is
+/// [`PointState::Failed`], since its point could not hold what is on disk; and every
+/// `assume-unchanged` entry (shown in lower case by `ls-files -v`) has that flag cleared, so
+/// `add -A` reads its file.
 fn clear_flags(git: &Git, with: &[(&str, &OsStr)]) -> Result<(), PointState> {
     match git.run(&["config", "--bool", "--get", "core.sparseCheckout"], 256) {
         Ran::Ended(0, out) if String::from_utf8_lossy(&out).trim() == "true" => {
@@ -1273,6 +1303,158 @@ fn clear_flags(git: &Git, with: &[(&str, &OsStr)]) -> Result<(), PointState> {
         with,
         Some(&assumed),
     ) {
+        Ran::Ended(0, _) => Ok(()),
+        _ => Err(PointState::Failed),
+    }
+}
+
+/// A file that is on disk in another size than git stores it.
+struct OtherSize {
+    /// `<mode> <id>`, as the index has it.
+    entry: String,
+    path: Vec<u8>,
+    /// How many bytes git stores, and how many are on disk.
+    stored: u64,
+    on_disk: u64,
+}
+
+/// The files of `tree`, what the index holds, that are on disk in another size. Most were changed
+/// since, which git finds by itself. The rest it calls unchanged: the owner's git converted them as
+/// it wrote or added them, and only it knows how (their `core.autocrlf` or attributes file, or a
+/// filter such as Git LFS). A file to which a filter gives other bytes, but as many, is not seen.
+fn of_other_size(git: &Git, tree: &str) -> Result<Vec<OtherSize>, PointState> {
+    let listed = match git.run(&["ls-tree", "-r", "-l", "-z", tree], MAX_TREE_LIST) {
+        Ran::Ended(0, out) => out,
+        _ => return Err(PointState::Failed),
+    };
+    let mut files = Vec::new();
+    // Each entry: `<mode> <type> <id> <size>\t<path>`, the size padded with spaces.
+    for entry in listed.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t');
+        let (head, path) = entry.split_at(tab.ok_or(PointState::Failed)?);
+        let (head, path) = (String::from_utf8_lossy(head), &path[1..]);
+        let words: Vec<&str> = head.split_whitespace().collect();
+        // Files only, not links.
+        let [mode @ ("100644" | "100755"), _, id, size] = words[..] else {
+            continue;
+        };
+        let stored: u64 = size.parse().map_err(|_| PointState::Failed)?;
+        if let Ok(meta) = std::fs::symlink_metadata(git.folder().join(native_path(path)))
+            && meta.is_file()
+            && meta.len() != stored
+        {
+            files.push(OtherSize {
+                entry: format!("{mode} {id}"),
+                path: path.to_vec(),
+                stored,
+                on_disk: meta.len(),
+            });
+        }
+    }
+    leave_out_converted(git, &mut files);
+    Ok(files)
+}
+
+/// What decides how git converts a file, as `check-attr` is asked for it: first its line endings
+/// (`crlf` is the older name of `text`), then the rest.
+const CONVERSIONS: [&str; 6] = [
+    "text",
+    "crlf",
+    "eol",
+    "ident",
+    "working-tree-encoding",
+    "filter",
+];
+
+/// Leaves out of `files` those of which git stores nothing else when it reads them again: the
+/// repository has it turn their CRLF line endings into LF ones, by its attributes or its own
+/// `core.autocrlf`, and the owner's git converts them no other way. On Windows that is every text
+/// file of a repository with `* text=auto`. A file of which git does not tell stays: it is read.
+fn leave_out_converted(git: &Git, files: &mut Vec<OtherSize>) {
+    // Line endings make a file at most twice as large; anything else is another conversion.
+    let by_endings =
+        |file: &OtherSize| file.on_disk > file.stored && file.on_disk <= 2 * file.stored;
+    let mut paths = Vec::new();
+    for file in files.iter().filter(|file| by_endings(file)) {
+        paths.extend_from_slice(&file.path);
+        paths.push(0);
+    }
+    if paths.is_empty() {
+        return;
+    }
+    let mut args = os(&["check-attr", "-z", "--stdin"]);
+    args.extend(os(&CONVERSIONS));
+    let ask = |git: &Git| match git.run_with(&args, MAX_TREE_LIST, &[], Some(&paths)) {
+        Ran::Ended(0, out) => Some(out),
+        _ => None,
+    };
+    let Some(here) = ask(git) else { return };
+    // An attributes file of the owner's may name a filter of theirs, for one.
+    let theirs = match git.with_owner_attributes().map(|theirs| ask(&theirs)) {
+        Some(Some(theirs)) => theirs,
+        Some(None) => return,
+        None => here.clone(),
+    };
+    // The repository's own setting, for the files of which its attributes say nothing.
+    let own = match git.run(&["config", "--bool", "--get", "core.autocrlf"], 256) {
+        Ran::Ended(0, out) => out.trim_ascii() == b"true",
+        // `input`, which is no boolean, converts what is stored.
+        Ran::Ended(code, _) => code != 1,
+        _ => return,
+    };
+    // For each path, one after the other as asked: the path, an attribute and its value.
+    let (here, theirs): (Vec<&[u8]>, Vec<&[u8]>) = (
+        here.split(|b| *b == 0).collect(),
+        theirs.split(|b| *b == 0).collect(),
+    );
+    let each = 3 * CONVERSIONS.len();
+    let converted: HashSet<&[u8]> = here
+        .chunks_exact(each)
+        .zip(theirs.chunks_exact(each))
+        .filter(|(here, theirs)| {
+            let values: Vec<&[u8]> = here.iter().skip(2).step_by(3).copied().collect();
+            here == theirs && converts_endings(&values, own)
+        })
+        .map(|(here, _)| here[0])
+        .collect();
+    files.retain(|file| !(by_endings(file) && converted.contains(file.path.as_slice())));
+}
+
+/// Whether git turns CRLF line endings into LF ones, and runs no filter, when it reads a file for
+/// which [`CONVERSIONS`] have these `values`; `own` for one of which they say nothing.
+fn converts_endings(values: &[&[u8]], own: bool) -> bool {
+    let [text, crlf, eol, .., filter] = values else {
+        return false;
+    };
+    let is_text = |value: &[u8]| match value {
+        b"unset" => Some(false),
+        b"set" | b"auto" | b"input" => Some(true),
+        _ => None,
+    };
+    // `eol` alone makes a text file of one.
+    let by_eol = matches!(*eol, b"lf" | b"crlf");
+    matches!(*filter, b"unspecified" | b"unset")
+        && is_text(text)
+            .or_else(|| is_text(crlf))
+            .unwrap_or(by_eol || own)
+}
+
+/// Drops what the copy of the index named in `with` remembers of `files`, so that `git add` reads
+/// them.
+fn forget(git: &Git, with: &[(&str, &OsStr)], files: &[OtherSize]) -> Result<(), PointState> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // As `update-index --index-info` reads it: `<mode> <id>\t<path>`.
+    let mut input = Vec::new();
+    for file in files {
+        input.extend_from_slice(file.entry.as_bytes());
+        input.push(b'\t');
+        input.extend_from_slice(&file.path);
+        input.push(0);
+    }
+    let args = os(&["update-index", "-z", "--index-info"]);
+    match git.run_with(&args, MAX_LIST, with, Some(&input)) {
         Ran::Ended(0, _) => Ok(()),
         _ => Err(PointState::Failed),
     }
@@ -1378,6 +1560,32 @@ mod tests {
 
     fn root(copy: &Path) -> Root {
         Root::open(copy).unwrap()
+    }
+
+    #[test]
+    fn line_endings_are_converted_as_the_attributes_say_and_else_as_the_setting_does() {
+        const NOTHING: &str = "unspecified";
+        // `text`, `crlf`, `eol` and `filter`, and whether git converts then: without the
+        // repository's own `core.autocrlf`, and with it.
+        for (said, converts) in [
+            ([NOTHING; 4], [false, true]),
+            (["auto", NOTHING, NOTHING, NOTHING], [true, true]),
+            (["set", NOTHING, "crlf", NOTHING], [true, true]),
+            (["unset", NOTHING, "crlf", NOTHING], [false, false]),
+            (["unset", "set", NOTHING, NOTHING], [false, false]),
+            ([NOTHING, "input", NOTHING, NOTHING], [true, true]),
+            ([NOTHING, "unset", "lf", NOTHING], [false, false]),
+            ([NOTHING, NOTHING, "lf", NOTHING], [true, true]),
+            ([NOTHING, NOTHING, "other", NOTHING], [false, true]),
+            (["auto", NOTHING, NOTHING, "lfs"], [false, false]),
+            (["auto", NOTHING, NOTHING, "unset"], [true, true]),
+        ] {
+            let [text, crlf, eol, filter] = said;
+            let values = [text, crlf, eol, NOTHING, NOTHING, filter].map(str::as_bytes);
+            assert_eq!(values.len(), CONVERSIONS.len());
+            let found = [false, true].map(|own| converts_endings(&values, own));
+            assert_eq!(found, converts, "{said:?}");
+        }
     }
 
     #[test]

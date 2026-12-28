@@ -628,12 +628,99 @@ fn files_the_owner_ignores_in_their_own_excludes_file_are_not_listed() {
     };
     let all = ["a.txt", "docs/kept.md", "docs/notes.mine"];
     assert_eq!(listed(b"[core]\n\texcludesFile = ~/ignore\n"), all[..2]);
+    // Beside a key without a value, and beside a file git makes no path of.
+    for other in ["autocrlf", "attributesFile = ~nobody-here/attributes"] {
+        let config = format!("[core]\n\t{other}\n\texcludesFile = ~/ignore\n");
+        assert_eq!(listed(config.as_bytes()), all[..2], "{other}");
+    }
     assert_eq!(listed(b""), all);
     assert_eq!(listed(b"[core\n"), all);
     assert_eq!(
         listed(b"[core]\n\texcludesFile = ~nobody-here/ignore\n"),
         all
     );
+}
+
+/// Files the owner's git wrote with CRLF line endings, as Git for Windows does by default, are read
+/// as that git reads them: the endings are no change, in the list, the counts or the patch.
+#[test]
+fn line_endings_the_owner_s_git_writes_are_no_change() {
+    let s = Scratch::new();
+    let lines: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+    let files = [("a.txt", lines.as_bytes()), ("b.txt", lines.as_bytes())];
+    let origin = s.repo("origin", &files);
+    let repo = s.dir.path().join("clone");
+    let from_to = [origin.to_str().unwrap(), repo.to_str().unwrap()];
+    s.git(
+        s.dir.path(),
+        &[
+            "-c",
+            "core.autocrlf=true",
+            "clone",
+            "-q",
+            from_to[0],
+            from_to[1],
+        ],
+    );
+    let crlf = lines.replace('\n', "\r\n");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), crlf);
+    let home = s.path("home");
+    write(&home.join("attributes"), b"*.txt text eol=crlf\n");
+    let mut env = env();
+    env.insert("HOME".into(), home.display().to_string());
+    env.remove("XDG_CONFIG_HOME");
+    let shown = |config: &str| {
+        write(&home.join(".gitconfig"), config.as_bytes());
+        let changes = changes::read(&repo, &env);
+        assert!(
+            changes.repository && !changes.hidden,
+            "{config}: {changes:#?}"
+        );
+        let files: Vec<_> = changes
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.added, file.removed))
+            .collect();
+        let summary = changes::read_summary(&repo, &env);
+        assert_eq!(summary.files as usize, files.len(), "{config}: {summary:?}");
+        (files, changes.diff)
+    };
+    let converting = [
+        "[core]\n\tautocrlf = true\n",
+        // Set without a value, it is on.
+        "[core]\n\tautocrlf\n",
+        "[core]\n\tattributesFile = ~/attributes\n",
+        // One that git makes no path of takes none of the others with it.
+        "[core]\n\tautocrlf = true\n\texcludesFile = ~nobody-here/ignore\n",
+    ];
+    // As cloned, and with a file written again as it was, which git then has to read.
+    for config in converting {
+        assert_eq!(shown(config), (vec![], String::new()), "{config}");
+    }
+    write(&repo.join("b.txt"), crlf.as_bytes());
+    let edited = crlf.replace("line 50\r\n", "line fifty\r\n");
+    write(&repo.join("a.txt"), edited.as_bytes());
+    for config in converting {
+        let (files, diff) = shown(config);
+        let one = ("a.txt".to_owned(), Some(1), Some(1));
+        assert_eq!(files, [one], "{config}");
+        assert!(
+            diff.contains("\n-line 50\n+line fifty\n"),
+            "{config}: {diff}"
+        );
+        assert!(!diff.contains('\r'), "{config}: {diff}");
+    }
+    // A git that converts nothing sees every line changed; and so it is with a value git cannot
+    // read, which hides nothing.
+    let all = |path: &str| (path.to_owned(), Some(100), Some(100));
+    for value in ["false", "maybe", "\"true \"", "3g"] {
+        let (files, _) = shown(&format!("[core]\n\tautocrlf = {value}\n"));
+        assert_eq!(files, [all("a.txt"), all("b.txt")], "{value}");
+    }
+    // Nor does an attributes file git ends with an error on.
+    write(&home.join("attributes"), b"*.txt working-tree-encoding\n");
+    let (files, _) = shown("[core]\n\tautocrlf = true\n\tattributesFile = ~/attributes\n");
+    assert_eq!(files, [all("a.txt"), all("b.txt")]);
 }
 
 #[cfg(unix)]
