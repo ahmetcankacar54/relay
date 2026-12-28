@@ -346,8 +346,8 @@ pub fn agy_usage_rows(stdout: &str) -> Vec<AgyUsageRow> {
 #[cfg(unix)]
 const BUSY_RETRY: Duration = Duration::from_secs(1);
 
-/// Starts `exe` in its own process group with all three pipes, as a protocol client needs. A
-/// program that is "text file busy" is tried again for up to [`BUSY_RETRY`].
+/// Starts `exe` in its own process group with all three pipes, as a protocol client needs
+/// ([`spawn_in_group`]).
 pub fn spawn_piped(
     exe: &Path,
     args: &[String],
@@ -363,6 +363,12 @@ pub fn spawn_piped(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    spawn_in_group(&mut command)
+}
+
+/// Starts an agent's CLI in a process group of its own, so that all it starts ends with it. A
+/// program that is "text file busy" is tried again for up to [`BUSY_RETRY`].
+pub(crate) fn spawn_in_group(command: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1025,13 +1031,7 @@ impl Delegates {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let spawned = command.spawn();
-        let mut child = match spawned {
+        let mut child = match spawn_in_group(&mut command) {
             Ok(child) => child,
             Err(error) => {
                 return Finished {
@@ -1742,6 +1742,25 @@ impl Delegates {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Linux runs no file that is open for writing, as a CLI is while it is updated.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_still_written_is_started_as_soon_as_it_can_be() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cli");
+        std::fs::write(&exe, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(&exe).unwrap();
+        let written = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let mut child = spawn_in_group(&mut Command::new(&exe)).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        written.join().unwrap();
+    }
 
     #[test]
     fn a_run_that_prints_without_end_keeps_a_bounded_tail_and_still_gives_its_answer() {
