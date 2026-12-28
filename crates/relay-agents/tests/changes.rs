@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use relay_agents::changes::{
     self, ChangeStatus, ChangedFile, Changes, ChangesSummary, MAX_DIFF, MAX_FILES,
@@ -669,8 +668,14 @@ fn line_endings_the_owner_s_git_writes_are_no_change() {
     let mut env = env();
     env.insert("HOME".into(), home.display().to_string());
     env.remove("XDG_CONFIG_HOME");
+    // `git diff` writes down which files it found unchanged, and none of those is read again. With
+    // another time each round `b.txt` is, by every configuration below.
+    let rounds = std::cell::Cell::new(0);
     let shown = |config: &str| {
         write(&home.join(".gitconfig"), config.as_bytes());
+        rounds.set(rounds.get() + 60);
+        let earlier = SystemTime::now() - Duration::from_secs(rounds.get());
+        relay_core::fs_util::set_times(&repo.join("b.txt"), earlier).unwrap();
         let changes = changes::read(&repo, &env);
         assert!(
             changes.repository && !changes.hidden,
