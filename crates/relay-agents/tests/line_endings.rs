@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use relay_agents::env::Env;
 use relay_agents::restore::{self, Ask, PointKind, Target};
-use relay_agents::worktrees::{self, Made, Plan, WorkingCopy};
+use relay_agents::worktrees::{self, Made, Plan, Refusal, WorkingCopy};
 use tempfile::TempDir;
 
 const LF: &str = "one\ntwo\nthree\n";
@@ -21,7 +21,7 @@ const THREAD: &str = "thread-1";
 /// default, and an attributes file of the owner's.
 const AUTOCRLF: &str = "[core]\n\tautocrlf = true\n";
 const ATTRIBUTES: &str = "[core]\n\tattributesFile = ~/attributes\n";
-/// The owner's git ignores `*.mine` everywhere.
+/// The owner's git ignores `*.mine` and `scratch/` everywhere.
 const IGNORE: &str = "[core]\n\texcludesFile = ~/ignore\n";
 
 /// A repository with `a.txt`, `b.txt` and `c.txt` of [`LF`], a working copy Relay made of it, and
@@ -45,7 +45,7 @@ impl Case {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("attributes"), "*.txt text eol=crlf\n").unwrap();
-        std::fs::write(home.join("ignore"), "*.mine\n").unwrap();
+        std::fs::write(home.join("ignore"), "*.mine\nscratch/\n").unwrap();
         let owner = "[user]\n\tname = Test Owner\n\temail = owner@example.com\n";
         std::fs::write(home.join(".gitconfig"), format!("{owner}{config}")).unwrap();
         let mut env: Env = std::env::vars().collect();
@@ -220,6 +220,11 @@ fn git_with(env: &Env, dir: &Path, args: &[&str], input: &str) -> String {
     String::from_utf8_lossy(&done.stdout).into_owned()
 }
 
+/// `path` with `/` between its parts, as the shell git runs a filter with takes it.
+fn slashes(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 #[test]
 fn a_copy_is_looked_at_and_deleted_as_the_owner_s_git_reads_it() {
     for config in [AUTOCRLF, ATTRIBUTES] {
@@ -243,6 +248,64 @@ fn a_copy_with_only_what_the_owner_ignores_is_deleted() {
     assert_eq!((found.changed, found.ignored), (0, 1));
     worktrees::remove(&case.copy(), false, found.keeps_branch, &case.env).unwrap();
     assert!(!case.made.real.exists());
+}
+
+/// An ignored folder is deleted with the copy; not one that is a repository, whose commits may be
+/// nowhere else, whoever ignores it.
+#[test]
+fn a_repository_in_an_ignored_folder_keeps_the_copy() {
+    let by_the_project = |_: &Env, repo: &Path| {
+        std::fs::write(repo.join(".gitignore"), "scratch/\n").unwrap();
+    };
+    for case in [Case::new(IGNORE), Case::in_repository("", by_the_project)] {
+        let scratch = case.at("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("work.txt"), LF).unwrap();
+        let found = worktrees::inspect(&case.copy(), &case.env).unwrap();
+        assert_eq!((found.changed, found.ignored), (0, 1));
+        git(&case.env, &scratch, &["init", "-q"]);
+        let found = worktrees::inspect(&case.copy(), &case.env);
+        assert_eq!(found, Err(Refusal::Nested));
+    }
+}
+
+/// git looks for changes itself before it deletes a copy that has none: in the copy, with the
+/// copy's own configuration.
+#[test]
+fn deleting_a_copy_runs_no_filter_its_own_configuration_names() {
+    let by_the_owner = |case: &Case| {
+        let file = case.dir.path().join("home").join("attributes");
+        std::fs::write(file, "*.txt filter=evil\n").unwrap();
+    };
+    let by_a_commit = |case: &Case| {
+        case.write(".gitattributes", "*.txt filter=evil\n");
+        case.git(&["add", "-A"]);
+        case.git(&["commit", "-q", "-m", "Attributes"]);
+    };
+    for (config, named) in [
+        (ATTRIBUTES, &by_the_owner as &dyn Fn(&Case)),
+        ("", &by_a_commit),
+    ] {
+        let case = Case::new(config);
+        named(&case);
+        let marker = case.dir.path().join("filter-ran");
+        let command = format!("sh -c 'echo ran >> \"{}\"; cat'", slashes(&marker));
+        case.git(&["config", "core.repositoryFormatVersion", "1"]);
+        case.git(&["config", "extensions.worktreeConfig", "true"]);
+        case.git(&["config", "--worktree", "filter.evil.clean", &command]);
+        // Written again as it was: git reads it, through the filter.
+        case.write("a.txt", LF);
+        case.git(&["status", "--porcelain"]);
+        assert!(marker.exists(), "the filter is not set up to run");
+        std::fs::remove_file(&marker).unwrap();
+        case.write("a.txt", LF);
+
+        let found = worktrees::inspect(&case.copy(), &case.env).unwrap();
+        assert_eq!(found.changed, 0, "{config}");
+        worktrees::remove(&case.copy(), false, found.keeps_branch, &case.env).unwrap();
+        assert!(!case.made.real.exists(), "{config}");
+        assert!(!marker.exists(), "{config}: a filter ran");
+    }
 }
 
 /// A turn that changes a file Relay wrote, with LF line endings, one the owner's git wrote, with

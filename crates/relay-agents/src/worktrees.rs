@@ -461,6 +461,9 @@ pub fn remove(
     if !exists && std::fs::symlink_metadata(copy.real).is_ok() {
         return Err(Refusal::Failed);
     }
+    if exists {
+        git.empty_filters_of(copy.real)?;
+    }
     let path = copy.real.as_os_str();
     let _ = git.run_os(&["worktree".into(), "unlock".into(), path.into()], 4096);
     let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
@@ -665,7 +668,8 @@ struct Inside {
 /// What `inside` (git on a copy, [`Git::inside`]) reads for an inspection; [`Refusal::Nested`] when
 /// another repository is in the copy. git lists one as an untracked folder, without what it holds;
 /// or, once it was added, as a gitlink of the index, which the status leaves out (a copy starts
-/// from a commit without any: [`Git::gates`]).
+/// from a commit without any: [`Git::gates`]); or, when it is ignored, as any ignored folder. What
+/// lies deeper in an ignored folder is not looked at.
 fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
     let (status, status_cut) = match inside.run(
         &[
@@ -715,6 +719,16 @@ fn look_inside(inside: &Git) -> Result<Inside, Refusal> {
         Ran::Cut(out) => (out, true),
         other => return Err(other.refusal()),
     };
+    let is_repository = |folder: &[u8]| {
+        let folder = inside.folder().join(native_path(folder));
+        std::fs::symlink_metadata(folder.join(".git")).is_ok()
+    };
+    if ignored
+        .split(|b| *b == 0)
+        .any(|entry| entry.ends_with(b"/") && is_repository(entry))
+    {
+        return Err(Refusal::Nested);
+    }
     let most = format!("--max-count={MAX_LOST_COMMITS}");
     let lost = match inside.run(
         &[
@@ -916,6 +930,15 @@ impl Git {
                 self.guards
                     .push(format!("filter.{driver}.{key}={value}").into());
             }
+        }
+        Ok(())
+    }
+
+    /// Empties the filter drivers that only the own configuration of the working copy at `folder`
+    /// names, for a call here that has git look at that copy's files.
+    fn empty_filters_of(&mut self, folder: &Path) -> Result<(), Refusal> {
+        if let Repository::At { git_dir, .. } = repository(folder) {
+            self.guards = self.inside(folder, git_dir)?.guards;
         }
         Ok(())
     }
