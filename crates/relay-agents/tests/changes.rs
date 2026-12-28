@@ -668,14 +668,8 @@ fn line_endings_the_owner_s_git_writes_are_no_change() {
     let mut env = env();
     env.insert("HOME".into(), home.display().to_string());
     env.remove("XDG_CONFIG_HOME");
-    // `git diff` writes down which files it found unchanged, and none of those is read again. With
-    // another time each round `b.txt` is, by every configuration below.
-    let rounds = std::cell::Cell::new(0);
     let shown = |config: &str| {
         write(&home.join(".gitconfig"), config.as_bytes());
-        rounds.set(rounds.get() + 60);
-        let earlier = SystemTime::now() - Duration::from_secs(rounds.get());
-        relay_core::fs_util::set_times(&repo.join("b.txt"), earlier).unwrap();
         let changes = changes::read(&repo, &env);
         assert!(
             changes.repository && !changes.hidden,
@@ -759,18 +753,37 @@ fn a_computer_without_git_has_no_repository() {
     }
 }
 
+/// Also where git had to read files to know that they are unchanged, as when an agent took its edit
+/// back. `git diff` writes that down by itself, and an agent's `git add` fails while it does.
 #[test]
 fn reading_writes_nothing_to_the_repository() {
     let s = Scratch::new();
-    let repo = s.repo("repo", &[("a.txt", b"one\n")]);
+    let (text, image): (&[u8], &[u8]) = (b"one\n", b"\x89PNG\0one");
+    let repo = s.repo(
+        "repo",
+        &[("a.txt", text), ("b.txt", text), ("c.png", image)],
+    );
     write(&repo.join("a.txt"), b"two\n");
+    let earlier = SystemTime::now() - Duration::from_secs(3600);
+    for (name, content) in [("b.txt", text), ("c.png", image)] {
+        write(&repo.join(name), content);
+        relay_core::fs_util::set_times(&repo.join(name), earlier).unwrap();
+    }
     let before = snapshot(&repo.join(".git"));
-    let _ = read(&repo);
+    let changes = read(&repo);
     assert_eq!(snapshot(&repo.join(".git")), before);
+    let listed: Vec<_> = changes.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(listed, ["a.txt"]);
+    assert_eq!(
+        changes.diff.matches("diff --git").count(),
+        1,
+        "{}",
+        changes.diff
+    );
 }
 
 /// Every file under `dir` with its length and change time.
-fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {

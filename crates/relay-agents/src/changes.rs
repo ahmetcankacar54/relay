@@ -43,7 +43,9 @@ const MAX_CONFIG: usize = 64 * 1024;
 
 /// Settings every reading git call gets: no file-system monitor, no hooks and no transport (with
 /// [`git_env`]'s `GIT_ALLOW_PROTOCOL`, which a repository's own `protocol.<name>.allow` cannot
-/// open again).
+/// open again). Nor does `git diff` write to the index which files it found unchanged: it holds
+/// `index.lock` for that, whatever `GIT_OPTIONAL_LOCKS` says, and an agent's own `git add` fails
+/// meanwhile. Until some other git command writes it, each answer reads those files again.
 const GUARDS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
@@ -51,6 +53,8 @@ const GUARDS: &[&str] = &[
     "core.hooksPath=/dev/null",
     "-c",
     "protocol.allow=never",
+    "-c",
+    "diff.autoRefreshIndex=false",
 ];
 /// The diff's shape: plain text, nothing outside git run for it, submodules not entered.
 const SHAPE: &[&str] = &[
